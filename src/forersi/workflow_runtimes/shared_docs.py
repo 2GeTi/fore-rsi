@@ -37,6 +37,22 @@ PER_ITEM_WRAPPER_RE = re.compile(r"(?:^|[_.-])item[_-]?\d+(?:[_.-]|$)", re.IGNOR
 SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+MESSAGE_HEADER_RE = re.compile(
+    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
+    flags=re.MULTILINE,
+)
+INLINE_MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+INLINE_MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
+
+
+def clean_shared_preview_line(line: str) -> str:
+    """Strip Markdown list/quote prefixes, bold markers, links, and backticks from a preview line."""
+    cleaned = re.sub(r"^\s*(?:>+|\#{1,6}|[-*+•]|\d+\.)\s+", "", line.strip())
+    cleaned = INLINE_MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = INLINE_MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
+    return " ".join(cleaned.replace("`", "").split())
+
+
 @dataclass(frozen=True, slots=True)
 class SharedDocEntry:
     """Metadata, visibility scope, and disk location for one readable file in `<session>/shared/`."""
@@ -52,6 +68,8 @@ class SharedDocEntry:
     scope: SharedVisibilityScope = "global"
     audience: str = "global"
     is_message_channel: bool = False
+    message_count: int = 0
+    latest_timestamp: str = ""
 
     @property
     def scope_label(self) -> str:
@@ -303,6 +321,8 @@ def build_shared_entry(
         raw_text = ""
 
     head = raw_text[:4096]
+    message_count = 0
+    latest_timestamp = ""
     if is_markdown and head:
         lines = [line.strip() for line in head.splitlines()]
         for line in lines:
@@ -312,13 +332,21 @@ def build_shared_entry(
                     title = heading
                     break
         if is_message_channel and raw_text:
-            tail_lines = [
-                ln.strip()
-                for ln in raw_text[-4096:].splitlines()
-                if ln.strip() and not ln.lstrip().startswith(("#", "---", "<!--"))
+            header_matches = list(MESSAGE_HEADER_RE.finditer(raw_text))
+            message_count = len(header_matches)
+            if header_matches:
+                latest_timestamp = header_matches[-1].group(2)
+                last_body = raw_text[header_matches[-1].end() :].strip()
+            else:
+                last_body = raw_text[-4096:]
+            body_candidates = [
+                clean_shared_preview_line(ln)
+                for ln in last_body.splitlines()
+                if ln.strip() and not ln.lstrip().startswith(("#", "---", "<!--", "```"))
             ]
-            if tail_lines:
-                summary = " ".join(tail_lines[-1].replace("`", "").split())[:160]
+            body_candidates = [ln for ln in body_candidates if ln]
+            if body_candidates:
+                summary = " ".join(body_candidates[:2])[:180]
         else:
             body_lines: list[str] = []
             for line in lines:
@@ -326,15 +354,16 @@ def build_shared_entry(
                     if body_lines:
                         break
                     continue
-                cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", line)
-                body_lines.append(cleaned)
+                cleaned = clean_shared_preview_line(line)
+                if cleaned:
+                    body_lines.append(cleaned)
                 if sum(len(part) for part in body_lines) >= 160:
                     break
-            summary = " ".join(" ".join(body_lines).replace("`", "").split())
+            summary = " ".join(body_lines)
     elif head:
         for line in head.splitlines():
             stripped = line.strip()
-            if not stripped or stripped.startswith("#!"):
+            if not stripped or stripped.startswith("#!") or stripped in ("{", "}", "[", "]", "{}", "[]"):
                 continue
             if stripped.startswith(("#", "//", '"""', "'''")):
                 cleaned = stripped.lstrip("#/\"' ").rstrip("\"' ")
@@ -357,6 +386,8 @@ def build_shared_entry(
         scope=scope,
         audience=audience,
         is_message_channel=is_message_channel,
+        message_count=message_count,
+        latest_timestamp=latest_timestamp,
     )
 
 

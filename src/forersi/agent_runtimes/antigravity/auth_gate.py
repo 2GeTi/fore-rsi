@@ -26,7 +26,7 @@ import time
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 from weakref import WeakKeyDictionary
 
 from loguru import logger
@@ -40,6 +40,7 @@ from forersi.utils.paths import write_private_text
 
 __all__ = [
     "AGY_AUTH_POLL_INTERVAL_SECONDS",
+    "AGY_AUTH_PROBE_TIMEOUT_SECONDS",
     "AGY_AUTH_STAMP_TTL_SECONDS",
     "AGY_AUTH_WAIT_TIMEOUT_SECONDS",
     "AGY_HEADLESS_AUTH_LOCK_FILENAME",
@@ -56,6 +57,7 @@ AGY_HEADLESS_AUTH_STATE_FILENAME = "agy_headless_auth.json"
 AGY_HEADLESS_AUTH_LOCK_FILENAME = "agy_headless_auth.lock"
 AGY_AUTH_STAMP_TTL_SECONDS = 15.0
 AGY_AUTH_POLL_INTERVAL_SECONDS = 4.0
+AGY_AUTH_PROBE_TIMEOUT_SECONDS = 30.0
 AGY_AUTH_WAIT_TIMEOUT_SECONDS = 180.0
 
 AGY_SESSION_AUTH_ERROR_RE = re.compile(
@@ -124,9 +126,19 @@ async def ensure_agy_headless_auth(
         if already_verified or has_fresh_agy_auth_stamp(executable):
             notify(True)
             return
-        if await probe_agy_account_models(executable, environment):
+        probe_status = await probe_agy_account_status(executable, environment)
+        if probe_status == "timeout" and time.monotonic() < deadline:
+            probe_status = await probe_agy_account_status(executable, environment)
+        if probe_status == "ok":
             write_agy_auth_stamp(executable, status="ok")
             notify(True)
+            return
+        if probe_status == "timeout":
+            logger.warning(
+                "Antigravity 'agy models' probe timed out twice ({:.0f}s each); proceeding without "
+                "marking session unauthenticated so transient backend latency does not stall turns.",
+                AGY_AUTH_PROBE_TIMEOUT_SECONDS,
+            )
             return
 
         write_agy_auth_stamp(executable, status="unauthenticated")
@@ -144,7 +156,7 @@ async def ensure_agy_headless_auth(
                 min(bounded_poll, max(0.05, deadline - time.monotonic())),
                 cancel_check=cancel_check,
             )
-            if await probe_agy_account_models(executable, environment):
+            if await probe_agy_account_status(executable, environment) == "ok":
                 write_agy_auth_stamp(executable, status="ok")
                 notify(True)
                 logger.info("Antigravity fresh account login detected; resuming headless turns.")
@@ -167,11 +179,11 @@ def is_agy_session_auth_error(detail: str | None) -> bool:
     return bool(detail and AGY_SESSION_AUTH_ERROR_RE.search(detail))
 
 
-async def probe_agy_account_models(
+async def probe_agy_account_status(
     executable: Path,
     environment: Mapping[str, str],
-) -> bool:
-    """Run `agy models` non-interactively (zero browser popups) and return whether signed in."""
+) -> Literal["ok", "unauthenticated", "timeout"]:
+    """Run `agy models` non-interactively and distinguish sign-in status from RPC timeouts."""
     clean_env = {
         key: value
         for key, value in environment.items()
@@ -181,16 +193,27 @@ async def probe_agy_account_models(
         returncode, stdout, stderr = await run_auth_probe(
             [str(executable), "models"],
             environment=clean_env,
-            timeout_seconds=15.0,
+            timeout_seconds=AGY_AUTH_PROBE_TIMEOUT_SECONDS,
         )
-    except (OSError, TimeoutError):
-        return False
-    return (
+    except TimeoutError:
+        return "timeout"
+    except OSError:
+        return "unauthenticated"
+    is_ok = (
         returncode == 0
         and "Error:" not in stdout
         and "Error:" not in stderr
         and any("\t" in line for line in stdout.splitlines())
     )
+    return "ok" if is_ok else "unauthenticated"
+
+
+async def probe_agy_account_models(
+    executable: Path,
+    environment: Mapping[str, str],
+) -> bool:
+    """Run `agy models` non-interactively (zero browser popups) and return whether signed in."""
+    return await probe_agy_account_status(executable, environment) == "ok"
 
 
 @asynccontextmanager

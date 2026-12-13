@@ -30,6 +30,8 @@ from .detail_widgets import (
     TABLE_MAX_WIDTH,
     DisclosureBody,
     MaxWidthBlock,
+    ProseText,
+    clean_inline_latex,
     format_overview_number,
     normalize_prose_markdown,
     split_balanced_chunks,
@@ -80,29 +82,16 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         parts.append(Text(""))
 
     # Section 1: Outcome, adoption, or blocker callouts inside a quiet vertical rail.
-    callout = Text()
-    items_by_id = {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
-    }
-    node_color = resolve_node_display_color(
-        item, app.display_status(item), baselines=app.baselines, items_by_id=items_by_id
-    )
+    callout_blocks: list[RenderableType] = []
     if item.analysis_summary:
-        summary_style = (
-            f"bold {node_color}"
-            if item.adopted_conditions and node_color in (COLOR_GREEN, COLOR_LIME)
-            else (f"bold {COLOR_GREEN}" if item.adopted_conditions else f"bold {COLOR_BLUE}")
+        cleaned_conclusion = clean_inline_latex(
+            " ".join(normalize_prose_markdown(item.analysis_summary).split())
         )
-        append_meta_line(
-            callout,
-            app.tr("Conclusion"),
-            " ".join(normalize_prose_markdown(item.analysis_summary).split()),
-            label_style=summary_style,
-            value_style="",
-        )
+        callout_blocks.append(ProseText(cleaned_conclusion))
+    meta_callout = ProseText()
     if item.adopted_conditions:
         append_meta_line(
-            callout,
+            meta_callout,
             app.tr("Adopted conditions"),
             ", ".join(item.adopted_conditions),
             label_style="dim",
@@ -112,28 +101,32 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
         cleaned_stop := format_branch_stop_reason(details, item)
     ):
         append_meta_line(
-            callout,
+            meta_callout,
             app.tr("Branch stop reason"),
-            cleaned_stop,
+            clean_inline_latex(cleaned_stop),
             label_style=f"bold {COLOR_AMBER}",
             value_style="",
         )
     if blocker := app.item_blocker(item):
         append_meta_line(
-            callout,
+            meta_callout,
             app.tr("Blocked"),
-            blocker,
+            clean_inline_latex(blocker),
             label_style=f"bold {COLOR_LAVENDER}",
             value_style=COLOR_LAVENDER,
         )
-    if callout:
+    if meta_callout:
+        callout_blocks.append(meta_callout)
+    if callout_blocks:
         callout_heading, callout_expanded = details.collapsible_section_heading(
             app.tr("Conclusion"),
             section_key="node:conclusion",
         )
         parts.append(callout_heading)
         if callout_expanded:
-            parts.append(DisclosureBody(MaxWidthBlock(callout, max_width=PROSE_MAX_WIDTH)))
+            parts.append(
+                DisclosureBody(MaxWidthBlock(Group(*callout_blocks), max_width=PROSE_MAX_WIDTH))
+            )
         parts.append(Text(""))
 
     # Section 2: Collapsible plain-language proposal summary.
@@ -170,12 +163,22 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     status = app.display_status(item)
     inactive = app.inactive_exploration_label(status, item)
 
-    # Section 1: Calm normal-weight outcome summary (never multi-line bold walls).
+    # Section 1: Collapsible normal-weight outcome summary symmetric with `Conclusion`.
     if item.experiment_summary:
-        summary_line = Text()
-        summary_line.append(f"{app.tr('Outcome')}  ", style=f"bold {COLOR_BLUE}")
-        summary_line.append(" ".join(normalize_prose_markdown(item.experiment_summary).split()))
-        parts.append(MaxWidthBlock(summary_line, max_width=PROSE_MAX_WIDTH))
+        outcome_heading, outcome_expanded = details.collapsible_section_heading(
+            app.tr("Outcome"),
+            section_key="node:outcome",
+        )
+        parts.append(outcome_heading)
+        if outcome_expanded:
+            cleaned_outcome = clean_inline_latex(
+                " ".join(normalize_prose_markdown(item.experiment_summary).split())
+            )
+            parts.append(
+                DisclosureBody(
+                    MaxWidthBlock(ProseText(cleaned_outcome), max_width=PROSE_MAX_WIDTH)
+                )
+            )
     elif status == "experimenting" and not inactive:
         parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
     elif status == "queued_for_experiment" and not inactive:
@@ -306,7 +309,7 @@ def render_node_header_block(
                 format_usd(node_usage.cost_usd, partial=node_usage.unpriced_tokens > 0)
             )
         detail_bits = [
-            app.tr("{turns} calls").format(turns=node_usage.turns),
+            app.tr("{turns} calls").format(turns=f"{node_usage.turns:,}"),
             app.tr("{tokens} tok").format(tokens=format_token_count(node_usage.total_tokens)),
         ]
         lead = (
@@ -480,7 +483,8 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     ref_chunks: list[list[str]] = (
         split_balanced_chunks(reference_targets, max_ref_cols) if reference_targets else [[]]
     )
-    multi_condition = len(by_condition) > 1 or len(item.measurements) > 1
+    multi_condition = len(by_condition) > 1
+    single_condition_name = next(iter(by_condition)) if len(by_condition) == 1 else ""
 
     meas_heading, meas_expanded = details.collapsible_section_heading(
         app.tr("Measurements"),
@@ -490,6 +494,8 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     blocks: list[RenderableType] = [meas_heading]
     if not meas_expanded:
         return blocks
+    if single_condition_name:
+        blocks.append(Text(f"  ◆ {single_condition_name}", style=f"bold {COLOR_BLUE}"))
 
     for chunk_idx, ref_chunk in enumerate(ref_chunks):
         if chunk_idx > 0:
@@ -593,13 +599,12 @@ def format_measurement_metric_cell(
     multi_condition: bool,
 ) -> Text:
     """Format `<metric> (<short_unit>) ↑/↓` for one row of the `Measurements` table."""
+    del condition
     arrow = "↑" if result.direction == "higher" else "↓"
     short_unit = compact_metric_unit(result.unit)
     metric_cell = Text()
     if multi_condition:
         metric_cell.append("  ")
-    else:
-        metric_cell.append(f"{condition} · ", style=COLOR_BLUE)
     metric_cell.append(result.metric)
     if short_unit:
         metric_cell.append(f" ({short_unit}) ", style="dim")

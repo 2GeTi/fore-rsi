@@ -204,10 +204,13 @@ def format_dormant_member_transcript(
     live_headless: bool = False,
 ) -> str:
     """Build the ANSI-styled header, saved transcript body, and optional live footer."""
+    from forersi.ui.tui.work_progress.detail_widgets import render_markdown_math
+
     clean_model = normalize_transcript_model_label(model_label)
     badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
-    body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
+    raw_body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
+    body = render_markdown_math(raw_body) if raw_body else ""
     is_zh = read_ui_language(ui_language_path()) == "zh"
     if live_headless:
         live_notice = (

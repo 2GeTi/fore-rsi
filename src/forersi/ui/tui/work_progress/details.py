@@ -31,16 +31,20 @@ from .detail_widgets import (
     CleanMarkdown,
     DisclosureBody,
     MaxWidthBlock,
+    ProseText,
     SelectableBody,
+    clean_inline_latex,
+    format_inline_code_title,
     normalize_prose_markdown,
     read_companion_preview,
     read_document,
     section_heading,
     split_markdown_h2_sections,
+    strip_markdown_inline,
     summarize_lead_text,
 )
 from .exploration_graph import HORIZONTAL_WHEEL_CELLS
-from .i18n import COLOR_BLUE
+from .i18n import COLOR_BLUE, localize_workgroup_name
 from .node_tabs import render_experiments_view, render_proposal_view
 from .overview_tab import OVERVIEW_NOTE_CELLS, render_overview_view
 
@@ -87,7 +91,6 @@ class ProgressDetails(Vertical):
         self.commands_expanded = False
         self.controls_expanded = False
         self.result_expanded = False
-        self.members_expanded = False
         self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
@@ -137,6 +140,16 @@ class ProgressDetails(Vertical):
         for key in [k for k in self.section_states if k.startswith("node:")]:
             self.section_states.pop(key, None)
         self.read_error = ""
+
+    @property
+    def members_expanded(self) -> bool:
+        """Return whether the `Cost & usage -> Members` table is expanded."""
+        return self.section_states.get("cost:by_member", False)
+
+    @members_expanded.setter
+    def members_expanded(self, value: bool) -> None:
+        """Update the unified `cost:by_member` section expansion flag."""
+        self.section_states["cost:by_member"] = bool(value)
 
     def is_section_expanded(self, section_key: str, *, default: bool = True) -> bool:
         """Return whether `section_key` is currently expanded (`default` when untouched)."""
@@ -460,17 +473,18 @@ class ProgressDetails(Vertical):
 
         parts: list[RenderableType] = []
         sections = (
-            ("kb:knowledge", "Domain knowledge ({count})", knowledge_entries),
-            ("kb:meta", "Meta-knowledge ({count})", meta_entries),
+            ("kb:knowledge", "Domain knowledge", knowledge_entries),
+            ("kb:meta", "Meta-knowledge", meta_entries),
         )
-        for sec_key, label_template, entries in sections:
+        for sec_key, label_key, entries in sections:
             if not entries:
                 continue
             if parts:
                 parts.append(Text(""))
             sec_heading, sec_expanded = self.collapsible_section_heading(
-                self.app.tr(label_template).format(count=len(entries)),
+                self.app.tr(label_key),
                 section_key=sec_key,
+                subtitle=str(len(entries)),
             )
             parts.append(sec_heading)
             if not sec_expanded:
@@ -485,8 +499,9 @@ class ProgressDetails(Vertical):
                     if cat_idx > 0:
                         parts.append(Text(""))
                     cat_heading, cat_expanded = self.collapsible_section_heading(
-                        f"{cat_title} ({len(cat_entries)})",
+                        cat_title,
                         section_key=f"{sec_key}:cat:{cat_title}",
+                        subtitle=str(len(cat_entries)),
                         indent="  ",
                     )
                     parts.append(cat_heading)
@@ -567,10 +582,11 @@ class ProgressDetails(Vertical):
                             )
                 parts.append(DisclosureBody(Group(*expanded_blocks)))
             elif entry.summary:
-                snippet, _ = summarize_lead_text(entry.summary, OVERVIEW_NOTE_CELLS)
+                cleaned_summary = strip_markdown_inline(entry.summary)
+                snippet, _ = summarize_lead_text(cleaned_summary, OVERVIEW_NOTE_CELLS)
                 parts.append(
                     MaxWidthBlock(
-                        Text(snippet, style="dim"),
+                        ProseText(snippet, style="dim"),
                         max_width=PROSE_MAX_WIDTH,
                         indent=f"{indent}  ",
                     )
@@ -587,16 +603,24 @@ class ProgressDetails(Vertical):
             by_group[entry.group].append(entry)
 
         def shared_group_rank(group_key: str) -> tuple[int, str]:
-            if group_key == "":
-                return (0, "")
             if group_key == "messages (global)":
-                return (1, "")
+                return (0, "")
             if group_key.startswith("workgroup:"):
-                return (3, group_key)
+                return (1, group_key)
             if group_key == "messages (direct)":
-                return (4, "")
-            return (2, group_key)
+                return (2, "")
+            if group_key == "":
+                return (3, "")
+            return (4, group_key)
 
+        folder_label_keys = {
+            "benchmarks": "Shared benchmarks",
+            "profiles": "Shared profiles",
+            "tools": "Shared tools",
+            "sim": "Shared simulators",
+            "scripts": "Shared scripts",
+            "fixtures": "Shared fixtures",
+        }
         group_order = sorted(by_group, key=shared_group_rank)
         parts: list[RenderableType] = []
         for group in group_order:
@@ -607,36 +631,26 @@ class ProgressDetails(Vertical):
                 parts.append(Text(""))
             count = len(group_entries)
             if group == "":
-                heading = self.app.tr("Global shared ({count})").format(count=count)
+                heading = self.app.tr("Global shared")
             elif group == "messages (global)":
-                heading = self.app.tr("Global messages ({count})").format(count=count)
+                heading = self.app.tr("Global messages")
             elif group.startswith("workgroup:"):
-                wg_name = group.removeprefix("workgroup:")
-                heading = self.app.tr("Workgroup · {name} ({count})").format(
-                    name=wg_name, count=count
+                wg_name = localize_workgroup_name(
+                    group.removeprefix("workgroup:"), self.app.language
                 )
+                heading = self.app.tr("Workgroup · {name}").format(name=wg_name)
             elif group == "messages (direct)":
-                heading = self.app.tr("Direct messages ({count})").format(count=count)
+                heading = self.app.tr("Direct messages")
+            elif folder_key := folder_label_keys.get(group):
+                heading = self.app.tr(folder_key)
             elif self.app.language == "zh":
-                zh_folder_keys = {
-                    "benchmarks": "Shared benchmarks ({count})",
-                    "profiles": "Shared profiles ({count})",
-                    "tools": "Shared tools ({count})",
-                    "sim": "Shared simulators ({count})",
-                    "scripts": "Shared scripts ({count})",
-                    "fixtures": "Shared fixtures ({count})",
-                }
-                if folder_key := zh_folder_keys.get(group):
-                    heading = self.app.tr(folder_key).format(count=count)
-                else:
-                    heading = self.app.tr("Shared folder · {name} ({count})").format(
-                        name=group, count=count
-                    )
+                heading = self.app.tr("Shared module · {name}").format(name=group)
             else:
-                heading = f"{group} ({count})"
+                heading = group
             group_heading, group_expanded = self.collapsible_section_heading(
                 heading,
                 section_key=f"shared:group:{group or 'global'}",
+                subtitle=str(count),
             )
             parts.append(group_heading)
             if not group_expanded:
@@ -645,33 +659,58 @@ class ProgressDetails(Vertical):
                 if idx > 0:
                     parts.append(Text(""))
                 expanded = entry.key in self.expanded_shared_keys
+                display_title = format_shared_entry_title(self, entry)
                 parts.append(
                     self.collapsible_header(
-                        entry.title,
+                        display_title,
                         expanded=expanded,
                         action=f"app.toggle_shared_entry({entry.key!r})",
-                        badge=format_shared_entry_badge(entry),
+                        badge=format_shared_entry_badge(self, entry),
                         indent="  ",
                     )
                 )
                 if expanded:
-                    body = self.render_disclosed_document(
-                        entry.path,
-                        fallback=self.app.tr("Loading report…"),
-                        title=entry.title if entry.is_markdown else None,
-                    )
+                    if entry.is_message_channel:
+                        body = self.render_disclosed_message_channel(
+                            entry.path,
+                            fallback=self.app.tr("Loading report…"),
+                        )
+                    else:
+                        body = self.render_disclosed_document(
+                            entry.path,
+                            fallback=self.app.tr("Loading report…"),
+                            title=entry.title if entry.is_markdown else None,
+                        )
                     max_w = PROSE_MAX_WIDTH if entry.is_markdown else TABLE_MAX_WIDTH
                     parts.append(DisclosureBody(MaxWidthBlock(body, max_width=max_w)))
                 elif entry.summary:
-                    snippet, _ = summarize_lead_text(entry.summary, OVERVIEW_NOTE_CELLS)
+                    cleaned_summary = strip_markdown_inline(entry.summary)
+                    snippet, _ = summarize_lead_text(cleaned_summary, OVERVIEW_NOTE_CELLS)
                     parts.append(
                         MaxWidthBlock(
-                            Text(snippet, style="dim"),
+                            ProseText(snippet, style="dim"),
                             max_width=PROSE_MAX_WIDTH,
                             indent="    ",
                         )
                     )
         return Group(*parts)
+
+    def render_disclosed_message_channel(
+        self, path: Path, *, fallback: str
+    ) -> RenderableType:
+        """Format an expanded message channel with clean `sender · timestamp` headers."""
+        cached = self.file_cache.get(path)
+        if cached is None or cached[3] is None:
+            return Text(fallback, style="dim")
+        source = cached[2].lstrip("\ufeff").strip()
+        lines = source.splitlines()
+        if lines and lines[0].lstrip().startswith("# "):
+            source = "\n".join(lines[1:]).strip()
+        cleaned = CHANNEL_MESSAGE_HEADING_RE.sub(
+            lambda m: f"#### `{m.group(2).strip()}` · {m.group(1)}",
+            source,
+        ).strip()
+        return self.cached_markdown(cleaned) if cleaned else Text(fallback, style="dim")
 
     def render_disclosed_document(
         self, path: Path, *, fallback: str, title: str | None
@@ -760,6 +799,7 @@ class ProgressDetails(Vertical):
             else f"app.toggle_section({section_key!r}, {default_expanded!r})"
         )
         icon = "▾" if expanded else "▸"
+        clean_title = clean_inline_latex(title.replace("`", ""))
         heading = Text(indent)
         if not indent:
             heading.append(
@@ -771,12 +811,12 @@ class ProgressDetails(Vertical):
                 style=Style(color=COLOR_BLUE, meta={"@click": resolved_action}),
             )
             heading.append(
-                title,
+                clean_title,
                 style=Style(bold=True, meta={"@click": resolved_action}),
             )
         else:
             heading.append(
-                f"{icon} {title}",
+                f"{icon} {clean_title}",
                 style=Style(
                     color=COLOR_BLUE,
                     bold=expanded,
@@ -798,9 +838,13 @@ class ProgressDetails(Vertical):
     ) -> Text:
         """Build a clean minimal `▸/▾ Title  badge` clickable disclosure header."""
         link_style = Style(color=COLOR_BLUE, bold=expanded, meta={"@click": action})
+        code_style = Style(color=COLOR_BLUE, bold=True, meta={"@click": action})
         icon = "▾" if expanded else "▸"
         header = Text(indent)
-        header.append(f"{icon} {title}", style=link_style)
+        header.append(f"{icon} ", style=link_style)
+        header.append_text(
+            format_inline_code_title(title, base_style=link_style, code_style=code_style)
+        )
         if badge:
             header.append(f"  {badge}", style="dim")
         return header
@@ -973,16 +1017,44 @@ class DetailScroll(VerticalScroll):
             event.stop()
 
 
-def format_shared_entry_badge(entry: SharedDocEntry) -> str:
+CHANNEL_MESSAGE_HEADING_RE = re.compile(
+    r"^###\s+\[([0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?\]\s+`?([^`\n]+?)`?\s*->\s*`?[^`\n]+?`?\s*$",
+    flags=re.MULTILINE,
+)
+
+
+def format_shared_entry_title(details: ProgressDetails, entry: SharedDocEntry) -> str:
+    """Format a localized, non-repetitive title for `Message space` channels and shared files."""
+    app = details.app
+    if not entry.is_message_channel:
+        return entry.title
+    if entry.scope == "global":
+        return app.tr("Team broadcast")
+    if entry.scope == "workgroup":
+        return app.tr("Group channel")
+    if "/" in entry.audience:
+        wg, agent = entry.audience.split("/", 1)
+        return f"{localize_workgroup_name(wg, app.language)} / {agent}"
+    return entry.audience
+
+
+def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:
     """Build a concise `Message space` metadata badge without repeating `global` or `entry.title`."""
+    app = details.app
     size_part = entry.badge.rpartition(" · ")[2].strip() or entry.badge
     bits: list[str] = []
-    if entry.scope == "member" or (
-        entry.scope == "workgroup" and not entry.group.startswith("workgroup:")
-    ):
-        bits.append(entry.audience)
-    if entry.title != entry.path.name and not entry.is_message_channel:
-        bits.append(entry.key)
+    if entry.is_message_channel:
+        if entry.message_count > 0:
+            bits.append(app.tr("{count} msgs").format(count=entry.message_count))
+        if entry.latest_timestamp:
+            bits.append(app.tr("latest {time}").format(time=entry.latest_timestamp))
+    else:
+        if entry.scope == "member" or (
+            entry.scope == "workgroup" and not entry.group.startswith("workgroup:")
+        ):
+            bits.append(entry.audience)
+        if entry.title != entry.path.name:
+            bits.append(entry.key)
     if size_part:
         bits.append(size_part)
     return " · ".join(bits)

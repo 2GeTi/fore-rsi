@@ -281,8 +281,9 @@ class ExperimenterAgent(BaseAgent):
         leader_ids = (
             frontier_leader_exploration_ids(exploration_pool) if menu_item_ids else set()
         )
-        menu_entries: list[dict[str, object]] = []
-        for candidate_id in menu_item_ids:
+        frontier_best = build_frontier_metric_reference(all_items_by_id)
+        ranked_menu: list[tuple[tuple[int, int, float, int], dict[str, object]]] = []
+        for arrival_idx, candidate_id in enumerate(menu_item_ids):
             if candidate_id in assigned_id_set:
                 continue
             entry = team.entries.get(candidate_id)
@@ -311,29 +312,41 @@ class ExperimenterAgent(BaseAgent):
                 for unit in free_now
                 if (lvl := unit_warm_level(team, cand_item, unit, free_set, now)) >= 1
             )
-            menu_entries.append({
-                "exploration_item": cand_item,
-                "ancestor_ids": ancestors,
-                "retired_ancestors": retired_ancs,
-                "exploration_record_path": exploration_pool.exploration_record_path(
-                    candidate_id, name=cand_item.name
-                ),
-                "artifacts_directory": artifacts_directory,
-                "report_path": exploration_pool.item_file(
-                    candidate_id, EXPERIMENT_REPORT_FILENAME, name=cand_item.name
-                ),
-                "report_markdown_path": exploration_pool.item_file(
-                    candidate_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=cand_item.name
-                ),
-                "evaluation_mode": entry.hint.evaluation_mode,
-                "requested_direction": entry.hint.priority == "high",
-                "coalescing_capacity": bool(entry.deferred_by),
-                "warm_free_units": [
-                    {"unit": u, "warm_level": -neg_lvl, "last_exploration_id": last_id}
-                    for neg_lvl, u, last_id in warm_units
-                ],
-                "node_spend": self.workflow.node_spend_telemetry(candidate_id),
-            })
+            is_requested = entry.hint.priority == "high"
+            expected_comparisons, bucket, neg_gain = evaluate_candidate_expectations(
+                cand_item,
+                frontier_best,
+            )
+            sort_key = (0 if is_requested else 1, bucket, neg_gain, arrival_idx)
+            ranked_menu.append((
+                sort_key,
+                {
+                    "exploration_item": cand_item,
+                    "ancestor_ids": ancestors,
+                    "retired_ancestors": retired_ancs,
+                    "exploration_record_path": exploration_pool.exploration_record_path(
+                        candidate_id, name=cand_item.name
+                    ),
+                    "artifacts_directory": artifacts_directory,
+                    "report_path": exploration_pool.item_file(
+                        candidate_id, EXPERIMENT_REPORT_FILENAME, name=cand_item.name
+                    ),
+                    "report_markdown_path": exploration_pool.item_file(
+                        candidate_id, EXPERIMENT_REPORT_MARKDOWN_FILENAME, name=cand_item.name
+                    ),
+                    "evaluation_mode": entry.hint.evaluation_mode,
+                    "requested_direction": is_requested,
+                    "coalescing_capacity": bool(entry.deferred_by),
+                    "expected_comparisons": expected_comparisons,
+                    "warm_free_units": [
+                        {"unit": u, "warm_level": -neg_lvl, "last_exploration_id": last_id}
+                        for neg_lvl, u, last_id in warm_units
+                    ],
+                    "node_spend": self.workflow.node_spend_telemetry(candidate_id),
+                },
+            ))
+        ranked_menu.sort(key=lambda pair: pair[0])
+        menu_entries: list[dict[str, object]] = [item_dict for _, item_dict in ranked_menu]
 
         menu_mode = not bool(batch_entries)
         if menu_mode and (not menu_entries or not team.has_actionable_menu_capacity(self)):
@@ -661,3 +674,83 @@ class ExperimenterAgent(BaseAgent):
             "No report",
             resources_released=False,
         )
+
+
+type FrontierMetricMap = dict[tuple[str, str, str], tuple[float, str]]
+
+
+def build_frontier_metric_reference(
+    items_by_id: dict[str, ExplorationItem],
+) -> FrontierMetricMap:
+    """Return strongest measured `(best_value, exploration_id)` per `(condition, metric, direction)`."""
+    best: FrontierMetricMap = {}
+    for target_status in ("valid", "reference"):
+        for item_id, item in items_by_id.items():
+            if item.status == "rejected":
+                continue
+            for m in item.measurements:
+                if m.status != target_status or m.value is None:
+                    continue
+                key = (m.condition, m.metric, m.direction)
+                if target_status == "reference" and key in best:
+                    continue
+                cur = best.get(key)
+                if (
+                    cur is None
+                    or (m.direction == "higher" and m.value > cur[0])
+                    or (m.direction == "lower" and m.value < cur[0])
+                ):
+                    best[key] = (float(m.value), item_id)
+    return best
+
+
+def evaluate_candidate_expectations(
+    item: ExplorationItem,
+    frontier_best: FrontierMetricMap,
+) -> tuple[list[str], int, float]:
+    """Compare `item.target_metrics` against `frontier_best` for menu ordering and Experimenter review.
+
+    Returns `(expected_comparisons, rank_bucket, neg_best_relative_gain)`:
+        - bucket `0`: numeric `expected_value` beats current frontier (`neg_gain < 0`, highest gain first)
+        - bucket `1`: numeric `expected_value` declared before a reference measurement exists
+        - bucket `2`: no numeric `expected_value` declared (arrival order preserved)
+        - bucket `3`: numeric `expected_value` is already dominated (`<= 0%` vs current frontier)
+    """
+    comparisons: list[str] = []
+    best_rel_gain: float | None = None
+    has_numeric = False
+    for target in item.target_metrics:
+        if target.expected_value is None:
+            comparisons.append(
+                f"{target.condition}/{target.metric} ({target.unit}, {target.direction})"
+            )
+            continue
+        has_numeric = True
+        exp_val = float(target.expected_value)
+        ref = frontier_best.get((target.condition, target.metric, target.direction))
+        if ref is None:
+            comparisons.append(
+                f"{target.condition}/{target.metric}={exp_val:g} ({target.unit}, {target.direction})"
+            )
+            continue
+        best_val, best_id = ref
+        raw_delta = (exp_val - best_val) if target.direction == "higher" else (best_val - exp_val)
+        denom = abs(best_val) if abs(best_val) > 1e-12 else 1.0
+        rel_gain = raw_delta / denom
+        best_rel_gain = rel_gain if best_rel_gain is None else max(best_rel_gain, rel_gain)
+        pct = rel_gain * 100.0
+        if rel_gain > 0:
+            comparisons.append(
+                f"{target.condition}/{target.metric}={exp_val:g} (+{pct:.1f}% vs #{best_id}={best_val:g})"
+            )
+        else:
+            comparisons.append(
+                f"{target.condition}/{target.metric}={exp_val:g} ({pct:.1f}% vs #{best_id}={best_val:g}, dominated)"
+            )
+    if best_rel_gain is not None and best_rel_gain > 0:
+        return comparisons, 0, -best_rel_gain
+    if has_numeric and best_rel_gain is None:
+        return comparisons, 1, 0.0
+    if not has_numeric:
+        return comparisons, 2, 0.0
+    return comparisons, 3, -(best_rel_gain or 0.0)

@@ -497,13 +497,13 @@ def format_token_count(tokens: int) -> str:
 
 
 def format_usd(amount: float, *, partial: bool = False) -> str:
-    """Format USD cost clearly (`$0.00`, `$0.0042`, `$0.42`, `$12.80`), appending `+` if `partial`."""
+    """Format USD cost clearly (`$0.00`, `$0.0042`, `$0.42`, `$1,280.00`), appending `+` if `partial`."""
     suffix = "+" if partial else ""
     if amount <= 0.0:
         return f"$0.00{suffix}"
     if amount < 0.01:
         return f"${amount:.4f}{suffix}" if amount < 0.001 else f"${amount:.3f}{suffix}"
-    return f"${amount:.2f}{suffix}"
+    return f"${amount:,.2f}{suffix}"
 
 
 def normalize_short_harness(harness: str) -> str:

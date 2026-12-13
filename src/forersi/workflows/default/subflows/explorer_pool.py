@@ -199,10 +199,9 @@ class ExplorerSlot:
         self.continuation_is_finish = is_finish
 
     def reset_round_counters(self) -> None:
-        """Clear per-node review, abort, and stall-streak counters when a branch finishes."""
+        """Clear per-node review and abort counters without erasing cross-node unadopted streaks."""
         self.finish_review_attempts = 0
         self.consecutive_aborted_rounds = 0
-        self.rounds_without_progress = 0
         self.round_started_at = None
 
     def clear_pause(self) -> None:
@@ -348,6 +347,15 @@ class ExplorerPoolBase:
             existing = ExplorerSlot(explorer_name=explorer_name)
             self.slots[explorer_name] = existing
         return existing
+
+    def effective_max_rounds_without_progress(self) -> int:
+        """Return consecutive unadopted-node threshold (`X`) before resetting an Explorer's context."""
+        current = self.workflow.task.current_task
+        if current is not None:
+            override = current.task_submission.agent_team.max_rounds_without_progress
+            if override is not None:
+                return int(override)
+        return max(1, int(self.workflow.config.max_rounds_without_progress))
 
     def can_start_new_direction(self) -> bool:
         """Apply async queue backpressure only once a deep multi-wave buffer of unmeasured items waits."""
@@ -609,6 +617,7 @@ class ExplorerPoolBase:
             changed = True
 
         if changed:
+            self.publish_explorer_slots()
             self.workflow.save_checkpoint()
 
     async def ensure_initial_slot(self) -> ExplorerSlot | None:

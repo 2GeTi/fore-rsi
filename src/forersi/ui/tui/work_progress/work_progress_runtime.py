@@ -63,7 +63,12 @@ async def prepare_progress_runtime(
     origin = distribution("forersi").read_text("direct_url.json")
     editable = bool(origin and json.loads(origin).get("dir_info", {}).get("editable"))
     if not editable and running and target.is_file():
-        return target
+        pkg_mtime_ns = installed_ui_package_mtime_ns()
+        try:
+            if target.stat().st_mtime_ns >= pkg_mtime_ns:
+                return target
+        except OSError:
+            pass
 
     sources: list[tuple[Path, str]] = []
     editable_roots: tuple[str, ...] = ()
@@ -113,6 +118,19 @@ async def prepare_progress_runtime(
     if editable:
         write_archive_stamp(stamp_path, target, len(sources), max_source_mtime_ns)
     return target
+
+
+def installed_ui_package_mtime_ns() -> int:
+    """Return the latest `st_mtime_ns` across `forersi/__init__.py` and `ui/tui/work_progress/*.py`."""
+    pkg_init = Path(forersi.__file__).resolve()
+    ui_dir = pkg_init.parent / "ui" / "tui" / "work_progress"
+    latest = 0
+    for candidate in (pkg_init, *(ui_dir.glob("*.py") if ui_dir.is_dir() else ())):
+        try:
+            latest = max(latest, candidate.stat().st_mtime_ns)
+        except OSError:
+            continue
+    return latest
 
 
 def archive_matches_sources(

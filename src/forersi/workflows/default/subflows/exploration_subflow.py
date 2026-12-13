@@ -786,6 +786,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         if slot.round_started_at is None:
             slot.round_started_at = self.workflow.task.elapsed_seconds
 
+        explorer.unadopted_reflection = await self.prepare_unadopted_reflection(slot)
         slot.proposing_direction = True
         try:
             exploration_item_id = await explorer.propose_direction(
@@ -793,6 +794,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 assignment.required_parent_exploration_id,
             )
         finally:
+            explorer.unadopted_reflection = None
             had_focus = bool(slot.working_focus)
             slot.proposing_direction = False
             slot.working_focus = None
@@ -820,7 +822,6 @@ class ExplorationSubflow(ExplorerPoolBase):
 
         if exploration_item_id is None:
             if explorer.reported_no_viable_direction and not was_unconstrained:
-                slot.rounds_without_progress = 0
                 return NewExplorationRound()
             if explorer.reported_no_viable_direction:
                 has_in_flight = any(
@@ -1023,7 +1024,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                     branch_stop_reason=stop_reason,
                 )
                 slot.consecutive_aborted_rounds = 0
-                slot.rounds_without_progress = 0 if stop_reason else streak
+                slot.rounds_without_progress += 1
                 resolved_next = (
                     self.claim_next_round_assignment()
                     if (stop_reason or next_round.required_parent_exploration_id is None)
@@ -1138,7 +1139,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                 status="mature" if publish else "retired",
                 branch_stop_reason=stop_reason,
             )
-            slot.rounds_without_progress = 0 if (publish or made_progress or stop_reason) else streak
+            if publish or made_progress:
+                slot.rounds_without_progress = 0
+            else:
+                slot.rounds_without_progress += 1
             self.record_settlement_telemetry()
             if publish and not stopped_by_checker and not self.workflow.task.should_stop:
                 broadcast_mature_node_notice(self, exploration_item_id, exclude_explorer=explorer)
@@ -1319,7 +1323,84 @@ class ExplorationSubflow(ExplorerPoolBase):
         )
         if exploration_item_id == BASELINE_ID:
             self.mark_baseline_settled()
+        elif status == "retired":
+            slot.rounds_without_progress += 1
         slot.finish_review_attempts = 0
+
+    def recent_unadopted_items(
+        self,
+        explorer_name: str,
+        *,
+        limit: int,
+    ) -> list[dict[str, object]]:
+        """Return up to `limit` trailing consecutive `retired` items authored by `explorer_name`."""
+        if limit <= 0:
+            return []
+        authored = [
+            it
+            for it in self.workflow.exploration_pool.list()
+            if it.explorer_name == explorer_name
+            and it.exploration_id is not None
+            and it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "retired")
+        ]
+        trailing: list[dict[str, object]] = []
+        for it in reversed(authored):
+            if it.status == "mature":
+                break
+            reason = (
+                it.analysis_summary
+                or it.branch_stop_reason
+                or it.experiment_summary
+                or "Retired without frontier adoption."
+            )
+            trailing.append({
+                "exploration_id": it.exploration_id,
+                "name": it.name,
+                "parents": list(it.parent_exploration_ids),
+                "reason": " ".join(str(reason).split())[:260],
+            })
+            if len(trailing) >= limit:
+                break
+        trailing.reverse()
+        return trailing
+
+    async def prepare_unadopted_reflection(
+        self,
+        slot: ExplorerSlot,
+    ) -> dict[str, object] | None:
+        """Build reflection context after unadopted rounds, resetting context once `streak >= X`."""
+        explorer = slot.explorer
+        streak = slot.rounds_without_progress
+        if explorer is None or streak <= 0:
+            return None
+        threshold = self.effective_max_rounds_without_progress()
+        recent_items = self.recent_unadopted_items(explorer.agent_name, limit=max(streak, threshold))
+        if streak >= threshold:
+            context_reset = await explorer.reset_conversation()
+            logger.info(
+                "{} reached {} consecutive unadopted nodes (threshold={}); conversation_reset={}",
+                explorer.get_full_name(),
+                streak,
+                threshold,
+                context_reset,
+            )
+            slot.rounds_without_progress = 0
+            self.workflow.save_checkpoint()
+            return {
+                "streak": streak,
+                "threshold": threshold,
+                "context_reset": context_reset,
+                "items": recent_items[-streak:],
+            }
+        if not recent_items:
+            return None
+        return {
+            "streak": streak,
+            "threshold": threshold,
+            "context_reset": False,
+            "items": recent_items[-streak:],
+        }
 
 
 def unpromoted_continuation_streak(

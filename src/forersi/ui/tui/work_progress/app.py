@@ -117,6 +117,7 @@ from .subworkflow_sessions import (
     resolve_node_inner_sessions,
     summarize_inner_sessions,
 )
+from .work_progress_runtime import installed_ui_package_mtime_ns
 
 __all__ = [
     "ProgressDivider",
@@ -279,6 +280,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             else None
         )
         self.entry_archive_sig = file_stat_signature(self.entry_archive_path)
+        self.ui_package_mtime_ns = installed_ui_package_mtime_ns()
         self.pool = ExplorationPool(self.session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
         self.pool_changes_lock = threading.Lock()
@@ -684,6 +686,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if archive_sig is not None and archive_sig != self.entry_archive_sig:
                 self.exit("reload")
                 return
+        current_pkg_mtime = installed_ui_package_mtime_ns()
+        if self.ui_package_mtime_ns and current_pkg_mtime > self.ui_package_mtime_ns:
+            self.exit("reload")
+            return
 
         self.sync_language()
 
@@ -858,11 +864,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         tuple[InnerSessionSummary, ...],
     ]:
         """Execute all synchronous session disk reads inside a single background thread."""
+        workflow = WorkflowRunner.read_workflow_session(self.session_directory)
+        raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
+        state_changed = raw_state != (
+            None if self.workflow_state is None else self.workflow_state.value
+        )
         with self.pool_changes_lock:
             changed = (
                 False if self.pool_changes_closed else bool(next(self.pool_changes, False))
             )
-        if changed:
+        if changed or state_changed:
             self.items, self.session_progress = self.pool.read_progress()
             baseline_index, groups = group_measurements(self.items)
             self.comparable_groups = comparable_groups(self.items, groups)
@@ -875,7 +886,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         paths = self.watchdog_reports.list()
         task_goal, task_budgets = self.read_task_metadata()
         task_stop = read_task_stop(self.session_directory)
-        workflow = WorkflowRunner.read_workflow_session(self.session_directory)
         has_report = self.task_report_path.is_file()
         knowledge_entries = self.knowledge_base.list_session(KNOWLEDGE_KIND)
         meta_knowledge_entries = self.knowledge_base.list_session(META_KNOWLEDGE_KIND)
@@ -905,10 +915,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             else self.root_inner_sessions
         )
 
-        raw_state = None if workflow is None else str(workflow.get("state", WorkflowState.UNKNOWN))
-        state_changed = raw_state != (
-            None if self.workflow_state is None else self.workflow_state.value
-        )
         scan_usage = changed or state_changed or (self.usage_poll_tick % 3 == 0)
         self.usage_poll_tick += 1
         usage = (

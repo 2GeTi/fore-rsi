@@ -1558,6 +1558,8 @@ def build_agent_team_snapshot(
                 or ((fallback_cid,) if fallback_cid is not None else ())
             )
         is_resource_pool = wg == "experimenters" or bool(units)
+        if state == "ready" and wg != "global" and role != "Coordinator" and step_name:
+            state = "running"
         members.append(
             AgentMemberSnapshot(
                 workgroup=wg,

@@ -40,6 +40,7 @@ __all__ = [
     "MEMBER_INDEX_SUFFIX_RE",
     "ROLE_NOUNS_ZH",
     "STATUS_STYLES",
+    "WORKGROUP_NAMES_ZH",
     "ZH_TRANSLATIONS",
     "DisplayStatus",
     "GainTier",
@@ -51,6 +52,7 @@ __all__ = [
     "compact_node_owner_badge",
     "format_model_effort_badge",
     "localize_role_noun",
+    "localize_workgroup_name",
     "measurement_parent_gains",
     "read_saved_agent_model",
     "resolve_cached_reference_model",
@@ -275,6 +277,45 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Curator": "编纂者",
     "Designer": "设计者",
 }
+
+
+WORKGROUP_NAMES_ZH: dict[str, str] = {
+    "global": "全局",
+    "explorers": "探索组",
+    "experimenters": "实验组",
+    "checkers": "审查组",
+    "watchdogs": "巡检组",
+    "supervisors": "监督组",
+    "curators": "编纂组",
+    "designers": "设计组",
+}
+
+
+def localize_workgroup_name(workgroup: str, language: UiLanguage) -> str:
+    """Return a clean human workgroup label (`探索组` in Chinese, `Explorers` in English)."""
+    cleaned = workgroup.strip()
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    if language == "zh":
+        if zh := WORKGROUP_NAMES_ZH.get(lower):
+            return zh
+        role = infer_role_name(lower.rstrip("s"), {})
+        tr_role = translate(role, language)
+        if tr_role != role:
+            return f"{tr_role}组"
+        return cleaned
+    builtin_en = {
+        "global": "Global",
+        "explorers": "Explorers",
+        "experimenters": "Experimenters",
+        "checkers": "Checkers",
+        "watchdogs": "Watchdogs",
+        "supervisors": "Supervisors",
+        "curators": "Curators",
+        "designers": "Designers",
+    }
+    return builtin_en.get(lower, cleaned)
 
 
 def localize_role_noun(role: str, language: UiLanguage) -> str:
@@ -573,6 +614,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Show full goal": "展开全文",
     "Collapse goal": "收起",
     "Explorations": "探索进展",
+    "Unadopted": "未采纳",
     "Unadopted ({count})": "未采纳（{count}）",
     "Benchmark comparison": "实测对比",
     "Subworkflows": "子工作流",
@@ -590,6 +632,21 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cost & usage": "成本与用量",
     "Message space": "消息空间",
     "Message space ({count})": "消息空间（{count} 条）",
+    "Global shared": "全局共享",
+    "Global messages": "全局消息",
+    "Workgroup · {name}": "同组可见 · {name}",
+    "Direct messages": "定向消息",
+    "Shared benchmarks": "基准与验证",
+    "Shared profiles": "性能画像",
+    "Shared tools": "共享工具",
+    "Shared simulators": "模拟与重放",
+    "Shared scripts": "运行脚本",
+    "Shared fixtures": "测试样本",
+    "Shared module · {name}": "共享模块 · {name}",
+    "Team broadcast": "全局广播",
+    "Group channel": "组内频道",
+    "{count} msgs": "{count} 条消息",
+    "latest {time}": "最新 {time}",
     "Global shared ({count})": "全局共享（{count} 项）",
     "Global messages ({count})": "全局消息（{count} 频道）",
     "Workgroup · {name} ({count})": "同组可见 · {name}（{count} 项）",
@@ -603,6 +660,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Shared folder · {name} ({count})": "{name}（{count} 项）",
     "No messages in message space yet": "消息空间暂无内容",
     "Task knowledge": "任务知识库",
+    "Domain knowledge": "领域知识",
+    "Meta-knowledge": "元知识",
     "Domain knowledge ({count})": "知识（{count} 篇）",
     "Meta-knowledge ({count})": "元知识（{count} 篇）",
     "+{count} files": "+{count} 个文件",

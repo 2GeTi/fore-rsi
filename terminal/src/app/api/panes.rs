@@ -607,6 +607,15 @@ impl App {
                     )
                 });
             }
+            if self
+                .state
+                .workspaces
+                .get(ws_idx)
+                .and_then(|ws| ws.pane_state(pane_id))
+                .is_some()
+            {
+                return Ok(String::new());
+            }
             return Err((
                 "pane_not_found",
                 format!("pane not found: {}", params.pane_id),

@@ -986,6 +986,13 @@ class BaseWorkflow(ABC):
             or agent.role_name == "Coordinator"
         ):
             return "auth_required"
+        if (
+            raw == "ready"
+            and not agent.agent_runtime.is_entry_pane
+            and agent.role_name != "Coordinator"
+            and agent.active_step_name is not None
+        ):
+            return "running"
         return raw
 
     def set_harness_auth_required(self, harness_name: str, required: bool) -> None:

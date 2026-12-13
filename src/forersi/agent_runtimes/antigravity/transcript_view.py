@@ -9,6 +9,8 @@ import json
 from contextlib import suppress
 from pathlib import Path
 
+from forersi.ui.tui.work_progress.detail_widgets import clean_inline_latex
+
 from .acp import extract_user_request, format_tool_label
 from .usage import find_agy_transcript
 
@@ -89,7 +91,7 @@ def format_native_transcript(
                         blocks.append("\n".join(tool_group))
                         tool_group.clear()
                     assert isinstance(raw_content, str)
-                    blocks.append(raw_content.strip())
+                    blocks.append(clean_inline_latex(raw_content.strip()))
         if tool_group:
             blocks.append("\n".join(tool_group))
             tool_group.clear()
@@ -107,7 +109,7 @@ def extract_thinking_headline(raw_thinking: str) -> str:
     ]
     if not candidates:
         return ""
-    chosen = candidates[-1]
+    chosen = clean_inline_latex(candidates[-1].replace("`", ""))
     return chosen if len(chosen) <= 120 else chosen[:119].rstrip() + "…"
 
 
@@ -143,7 +145,14 @@ def format_transcript_tool_call(call: dict[str, object], *, server_name: str = "
         return f"  \x1b[{verb_color}m• {raw_name}\x1b[0m{detail}"
     if raw_name == "run_command":
         summary = decode_transcript_arg(str(args.get("toolSummary") or ""))
-        cmd = " ".join(decode_transcript_arg(str(args.get("CommandLine") or "")).split())
+        raw_cmd = decode_transcript_arg(str(args.get("CommandLine") or ""))
+        cmd_lines = [ln.strip() for ln in raw_cmd.splitlines() if ln.strip()]
+        if not cmd_lines:
+            cmd = ""
+        elif len(cmd_lines) > 1:
+            cmd = f"{' '.join(cmd_lines[0].split())} …"
+        else:
+            cmd = " ".join(cmd_lines[0].split())
         if len(cmd) > 76:
             cmd = cmd[:75].rstrip() + "…"
         title = summary or "run_command"
@@ -223,14 +232,37 @@ def summarize_mcp_arguments(raw_args: object) -> str:
     return ", ".join(highlights)
 
 
+def has_unescaped_closing_quote(text: str) -> bool:
+    """Return True when `text` has length `>= 2` and ends with an unescaped `"`."""
+    if len(text) < 2 or text[-1] != '"':
+        return False
+    backslashes = 0
+    idx = len(text) - 2
+    while idx >= 1 and text[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return backslashes % 2 == 0
+
+
 def decode_transcript_arg(value: str) -> str:
-    """Unwrap a JSON-encoded string argument from `transcript.jsonl` `tool_calls[].args`."""
+    """Unwrap a JSON-encoded (or truncated JSON-quoted) string argument from `tool_calls[].args`."""
     stripped = value.strip()
-    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+    closed = stripped.startswith('"') and has_unescaped_closing_quote(stripped)
+    if closed:
         try:
             decoded = json.loads(stripped)
             if isinstance(decoded, str):
                 return decoded.strip()
         except json.JSONDecodeError:
-            return stripped[1:-1].strip()
+            pass
+    if stripped.startswith('"'):
+        inner = stripped[1:-1] if closed else stripped[1:]
+        inner = (
+            inner.replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\\t", " ")
+            .replace('\\"', '"')
+            .replace("\\\\", "\\")
+        )
+        return inner.strip()
     return stripped

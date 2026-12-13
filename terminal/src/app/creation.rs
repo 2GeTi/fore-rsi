@@ -338,7 +338,7 @@ impl App {
             .terminals
             .get(terminal_id)
             .filter(|t| t.dormant && t.restore_error.is_none())?;
-        let raw = terminal.dormant_text.as_deref()?;
+        let raw = terminal.dormant_text.as_deref().unwrap_or("");
         let inner_rect = terminal
             .dormant_inner_rect()
             .or_else(|| {

@@ -77,6 +77,7 @@ class ExplorerAgent(BaseAgent):
         self.submitted_evaluation_mode: EvaluationMode | None = None
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
+        self.unadopted_reflection: dict[str, object] | None = None
         tools: list[AgentTool] = [
             announce_exploration_focus,
             submit_exploration_item,
@@ -235,6 +236,7 @@ class ExplorerAgent(BaseAgent):
             explorer_lane=explorer_lane,
             selecting_peers=selecting_peers,
             active_items=self.workflow.exploration_pool.active_items_summary(),
+            unadopted_reflection=self.unadopted_reflection,
         ):
             return self.current_exploration_item_id
         return None

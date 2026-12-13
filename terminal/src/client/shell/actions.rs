@@ -575,6 +575,14 @@ impl ClientShellState {
         if let PendingEndpointKind::PaneLinkResolve { target } = pending.kind {
             return self.complete_link_hover(target, result);
         }
+        if let PendingEndpointKind::WordSelection {
+            pane_id,
+            absolute_row,
+            generation,
+        } = pending.kind
+        {
+            return self.complete_word_selection_row(pane_id, absolute_row, generation, result);
+        }
         if result.is_ok() {
             let timeout_key = ClientEndpointNoticeKey {
                 boot_id: boot_id.to_owned(),
@@ -592,10 +600,14 @@ impl ClientShellState {
                 self.pending_workspace_highlight = None;
             }
             let code = error.code.as_deref().unwrap_or("invalid_response");
-            if !matches!(
-                code,
-                "confirmation_required" | "stale_content" | "stale_target"
-            ) {
+            let silent_selection_copy = matches!(pending.kind, PendingEndpointKind::SelectionCopy)
+                && matches!(code, "selection_unavailable" | "pane_not_found");
+            if !silent_selection_copy
+                && !matches!(
+                    code,
+                    "confirmation_required" | "stale_content" | "stale_target"
+                )
+            {
                 let (kind, notice_code, title, body) = match code {
                     "endpoint_timeout" => (
                         ClientEndpointNoticeKind::Timeout,
@@ -712,13 +724,7 @@ impl ClientShellState {
                     Err(_) => (true, Vec::new()),
                 };
             }
-            PendingEndpointKind::WordSelection {
-                pane_id,
-                absolute_row,
-                generation,
-            } => {
-                return self.complete_word_selection_row(pane_id, absolute_row, generation, result);
-            }
+            PendingEndpointKind::WordSelection { .. } => unreachable!("handled above"),
             PendingEndpointKind::PaneLinkActivate {
                 pane_id,
                 inner_rect,

@@ -29,7 +29,9 @@ from .detail_widgets import (
     TABLE_MAX_WIDTH,
     MaxWidthBlock,
     OverviewNoteBlock,
+    ProseText,
     clean_goal_display,
+    clean_inline_latex,
     display_cell_len,
     format_metric_column_header,
     format_overview_number,
@@ -124,17 +126,17 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         )
         parts.append(goal_heading)
         if goal_sec_expanded:
-            compact_goal = " ".join(goal.split())
+            compact_goal = clean_inline_latex(" ".join(goal.split()))
             is_long_goal = (
                 display_cell_len(compact_goal) > GOAL_COLLAPSE_CELLS or goal.count("\n") >= 3
             )
             if not is_long_goal:
                 parts.append(
-                    MaxWidthBlock(Text(compact_goal), max_width=PROSE_MAX_WIDTH, indent="  ")
+                    MaxWidthBlock(ProseText(compact_goal), max_width=PROSE_MAX_WIDTH, indent="  ")
                 )
             elif not details.goal_expanded:
                 snippet = summarize_goal_preview(compact_goal, GOAL_PREVIEW_CELLS)
-                preview = Text(snippet)
+                preview = ProseText(snippet)
                 preview.append(
                     f"  ▸ {app.tr('Show full goal')}",
                     style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
@@ -653,8 +655,9 @@ def render_overview_explorations(
         append_overview_branch_rows(details, blocks, primary_items)
         blocks.append(Text(""))
         unadopted_heading, unadopted_expanded = details.collapsible_section_heading(
-            app.tr("Unadopted ({count})").format(count=len(unadopted_items)),
+            app.tr("Unadopted"),
             section_key="overview:explorations:unadopted",
+            subtitle=str(len(unadopted_items)),
             default_expanded=len(unadopted_items) <= 8,
             indent="  ",
         )
@@ -804,7 +807,7 @@ def format_overview_item_summary(
     app = details.app
     eid = item.exploration_id or ""
     muted = status in ("retired", "rejected")
-    summary = Text()
+    summary = ProseText()
     if item.adopted_conditions:
         adopted_label = app.tr("Adopted {conditions}").format(
             conditions=", ".join(item.adopted_conditions)
@@ -835,7 +838,9 @@ def format_overview_item_summary(
             summary.append(footer_text, style="dim" if muted else footer_style)
             return summary
     if item.branch_stop_reason:
-        snippet, _ = summarize_lead_text(item.branch_stop_reason, OVERVIEW_NOTE_CELLS)
+        snippet, _ = summarize_lead_text(
+            strip_markdown_inline(item.branch_stop_reason), OVERVIEW_NOTE_CELLS
+        )
         if summary:
             summary.append(" · ", style="dim")
         summary.append(snippet, style="dim")

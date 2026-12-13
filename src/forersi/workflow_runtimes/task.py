@@ -153,6 +153,14 @@ class AgentTeam(BaseModel):
             "use null only when Watchdog is disabled or paused with quota 0)."
         ),
     )
+    max_rounds_without_progress: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "Consecutive unadopted (retired) exploration nodes on an Explorer before resetting "
+            "that Explorer's conversation context with a concise failure-reflection brief "
+            "(defaults to workflow config `--max-rounds-without-progress`, 3 when omitted or null)."
+        ),
+    )
     team_comments: list[str]
 
     @property

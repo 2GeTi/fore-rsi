@@ -428,6 +428,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         entry.completion.cancel()
         if retire:
+            retired_item = self.exploration_pool.get(clean_id)
             stop_note = f"Retired from experiment queue by {actor}: {clean_reason}"
             self.exploration_pool.update(
                 clean_id,
@@ -437,6 +438,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 branch_stop_reason=stop_note,
                 record_entry=f"\n**Retired from experiment queue ({actor}):** {clean_reason}\n",
             )
+            if (
+                exploration is not None
+                and retired_item.explorer_name
+                and (author_slot := exploration.slots.get(retired_item.explorer_name)) is not None
+            ):
+                author_slot.rounds_without_progress += 1
             protected = (
                 exploration.active_continuation_parent_ids()
                 if exploration is not None

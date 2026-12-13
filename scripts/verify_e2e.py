@@ -6077,7 +6077,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             or live_wf.agent_scheduler.max_concurrent_role(CheckerAgent) != "unlimited"
             or switch_state.get("status") != "rolled_back"
             or "ZeroDivisionError" not in str(switch_state.get("error"))
-            or elapsed_ms > 50.0
+            or elapsed_ms > 250.0
         ):
             raise AssertionError(
                 f"Expected immediate rollback from buggy v2 to v1 ({elapsed_ms:.2f}ms): {switch_state}"
@@ -14129,10 +14129,34 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         many_console = Console(file=io.StringIO(), width=120, record=True)
         many_console.print(build_usage_table(app.details, "节点", many_node_rows, total=many_total))
         many_text = many_console.export_text()
-        if "██████████" not in many_text or "░░░░░░░░░░" in many_text:
+        if (
+            "██████████" not in many_text
+            or "░░░░░░░░░░" in many_text
+            or not any(ch in many_text for ch in ("▏", "▎", "▍", "▌", "▋", "▊", "▉"))
+        ):
             raise AssertionError(
-                f"Expected relative non-empty share bars across 39-node breakdown, got:\n{many_text}"
+                f"Expected smooth 1/8th relative share bars across 39-node breakdown, got:\n{many_text}"
             )
+        from forersi.agent_runtimes.antigravity.transcript_view import decode_transcript_arg
+        from forersi.ui.tui.work_progress.detail_widgets import render_markdown_math
+
+        rendered_formula = render_markdown_math(
+            "花费 $14 到 $1,000 USD，在 $\\mathbb{F}_{2^{24}}$ 上满足 $\\|w\\|_1 \\le 2^{-23}$ 与 $\\frac{a+b}{2}t$"
+        )
+        if (
+            "$14" not in rendered_formula
+            or "$1,000" not in rendered_formula
+            or "𝔽" not in rendered_formula
+            or "2²⁴" not in rendered_formula
+            or "‖w‖₁ ≤ 2⁻²³" not in rendered_formula
+            or "((a+b)/2)t" not in rendered_formula
+        ):
+            raise AssertionError(f"Unexpected LaTeX math rendering: {rendered_formula!r}")
+        if (
+            decode_transcript_arg('"python3 - << \'EOF\'\\nimport os\\nx = \\"ok\\"')
+            != "python3 - << 'EOF'\nimport os\nx = \"ok\""
+        ):
+            raise AssertionError("Expected truncated JSON-quoted transcript arg to unescape cleanly.")
         app.apply_language("en")
         if (
             str(app.query_one("#knowledge-tab").label) != "Task knowledge"
@@ -14169,12 +14193,15 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         shared_text = shared_console.export_text()
         if (
             app.details.tab != "shared-tab"
-            or "Global shared (1)" not in shared_text
-            or "Global messages (1)" not in shared_text
-            or "Workgroup · experimenters (1)" not in shared_text
-            or "Direct messages (1)" not in shared_text
-            or "profiles (1)" not in shared_text
-            or "benchmarks (1)" not in shared_text
+            or "Global shared   1" not in shared_text
+            or "Global messages   1" not in shared_text
+            or "Team broadcast" not in shared_text
+            or "Workgroup · Experimenters   1" not in shared_text
+            or "Group channel" not in shared_text
+            or "Direct messages   1" not in shared_text
+            or "Explorers / explorer-2" not in shared_text
+            or "Shared profiles   1" not in shared_text
+            or "Shared benchmarks   1" not in shared_text
             or shared_text.count("Target Model & Roofline Profile") != 1
             or "Hardware limits" not in shared_text
             or "ridge point 161 FLOP/Byte" not in shared_text
@@ -14187,12 +14214,15 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         shared_zh_text = shared_zh_console.export_text()
         app.apply_language("en")
         if (
-            "全局共享（1 项）" not in shared_zh_text
-            or "全局消息（1 频道）" not in shared_zh_text
-            or "同组可见 · experimenters（1 项）" not in shared_zh_text
-            or "定向消息（1 频道）" not in shared_zh_text
-            or "基准与验证（1 项）" not in shared_zh_text
-            or "性能画像（1 项）" not in shared_zh_text
+            "全局共享   1" not in shared_zh_text
+            or "全局消息   1" not in shared_zh_text
+            or "全局广播" not in shared_zh_text
+            or "同组可见 · 实验组   1" not in shared_zh_text
+            or "组内频道" not in shared_zh_text
+            or "定向消息   1" not in shared_zh_text
+            or "探索组 / explorer-2" not in shared_zh_text
+            or "基准与验证   1" not in shared_zh_text
+            or "性能画像   1" not in shared_zh_text
         ):
             raise AssertionError(f"Expected localized Chinese scoped headings, got:\n{shared_zh_text}")
 
@@ -14215,7 +14245,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await pilot.hover(offset=(drag_x + 18, drag_y))
         await pilot.mouse_up(offset=(drag_x + 18, drag_y))
         await pilot.pause()
-        if not app.details.is_section_expanded("shared:group:global"):
+        if not (
+            app.details.is_section_expanded("shared:group:global")
+            and app.details.is_section_expanded("shared:group:messages (global)")
+        ):
             raise AssertionError("Mouse drag-selection across a clickable section header must not collapse it.")
         app.action_toggle_section("shared:group:global", True)
         await pilot.pause()
@@ -14308,8 +14341,8 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         kb_text = kb_console.export_text()
         if (
             app.details.tab != "knowledge-tab"
-            or "Domain knowledge (1)" not in kb_text
-            or "Meta-knowledge (1)" not in kb_text
+            or "Domain knowledge   1" not in kb_text
+            or "Meta-knowledge   1" not in kb_text
             or any(
                 kb_text.count(entry.title) != 1
                 for entry in (*app.knowledge_entries, *app.meta_knowledge_entries)

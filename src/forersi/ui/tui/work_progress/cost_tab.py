@@ -26,15 +26,24 @@ from forersi.workflow_runtimes.exploration_pool import format_seconds
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
     TABLE_MAX_WIDTH,
-    DisclosureBody,
     MaxWidthBlock,
+    display_cell_len,
 )
-from .i18n import COLOR_AMBER, COLOR_BLUE, COLOR_GREEN, localize_role_noun
+from .i18n import (
+    COLOR_AMBER,
+    COLOR_BLUE,
+    COLOR_GREEN,
+    localize_role_noun,
+    localize_workgroup_name,
+)
 
 if TYPE_CHECKING:
     from .details import ProgressDetails
 
-__all__ = ["build_usage_table", "render_cost_view"]
+__all__ = ["build_usage_table", "format_share_bar", "render_cost_view"]
+
+SHARE_BAR_EIGHTHS: tuple[str, ...] = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+SHARE_BAR_WIDTH = 10
 
 
 def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> RenderableType:
@@ -47,33 +56,37 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     parts: list[RenderableType] = []
     tot = summary.total
 
-    # Section 1: Clean, breathable KPI strip without nested parenthetical token noise.
-    kpi = Text()
+    # Section 1: Clean, non-splitting KPI pills arranged into adaptive rows.
+    kpi_pills: list[Text] = []
     if (
         tot.total_tokens > 0
         or budgets.cost_budget is not None
         or budgets.token_budget is not None
     ):
-        kpi.append(f"{app.tr('Estimated cost')}  ", style="dim")
+        cost_pill = Text(no_wrap=True)
+        cost_pill.append(f"{app.tr('Estimated cost')}  ", style="dim")
         if tot.has_cost or budgets.cost_budget is not None:
-            kpi.append(
+            cost_pill.append(
                 format_usd(tot.cost_usd, partial=bool(summary.unpriced_models)),
                 style=f"bold {COLOR_GREEN}",
             )
             if budgets.cost_budget is not None:
-                kpi.append(f" / {format_usd(budgets.cost_budget)}", style="dim")
+                cost_pill.append(f" / {format_usd(budgets.cost_budget)}", style="dim")
         else:
-            kpi.append(app.tr("Unpriced"), style=f"bold {COLOR_AMBER}")
+            cost_pill.append(app.tr("Unpriced"), style=f"bold {COLOR_AMBER}")
+        kpi_pills.append(cost_pill)
 
-        kpi.append(f"      {app.tr('Total tokens')}  ", style="dim")
-        kpi.append(format_token_count(tot.total_tokens), style="bold")
+        tok_pill = Text(no_wrap=True)
+        tok_pill.append(f"{app.tr('Total tokens')}  ", style="dim")
+        tok_pill.append(format_token_count(tot.total_tokens), style="bold")
         if budgets.token_budget is not None:
-            kpi.append(f" / {format_token_count(budgets.token_budget)}", style="dim")
+            tok_pill.append(f" / {format_token_count(budgets.token_budget)}", style="dim")
         if tot.turns > 0:
-            kpi.append(
+            tok_pill.append(
                 " · " + app.tr("{turns} calls").format(turns=f"{tot.turns:,}"),
                 style="dim",
             )
+        kpi_pills.append(tok_pill)
 
         if tot.cache_hit_rate is not None:
             pct = tot.cache_hit_rate * 100.0
@@ -82,32 +95,36 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
                 if pct >= 50.0
                 else (COLOR_AMBER if pct >= 20.0 else "dim")
             )
-            kpi.append(f"      {app.tr('Cache hit')}  ", style="dim")
-            kpi.append(f"{pct:.0f}%", style=hit_style)
+            cache_pill = Text(no_wrap=True)
+            cache_pill.append(f"{app.tr('Cache hit')}  ", style="dim")
+            cache_pill.append(f"{pct:.0f}%", style=hit_style)
+            kpi_pills.append(cache_pill)
 
     if (summary.active_seconds and summary.active_seconds >= 1.0) or budgets.time_budget is not None:
-        if kpi:
-            kpi.append("      ")
-        kpi.append(f"{app.tr('Active runtime')}  ", style="dim")
-        kpi.append(format_seconds(round(summary.active_seconds or 0.0)))
+        runtime_pill = Text(no_wrap=True)
+        runtime_pill.append(f"{app.tr('Active runtime')}  ", style="dim")
+        runtime_pill.append(format_seconds(round(summary.active_seconds or 0.0)))
         if budgets.time_budget is not None:
-            kpi.append(f" / {format_seconds(round(budgets.time_budget))}", style="dim")
+            runtime_pill.append(f" / {format_seconds(round(budgets.time_budget))}", style="dim")
+        kpi_pills.append(runtime_pill)
 
     if summary.experiment_seconds > 0:
-        if kpi:
-            kpi.append("      ")
-        kpi.append(f"{app.tr('Experiment compute')}  ", style="dim")
+        exp_pill = Text(no_wrap=True)
+        exp_pill.append(f"{app.tr('Experiment compute')}  ", style="dim")
         wall_str = format_seconds(summary.experiment_seconds)
         if summary.experiment_unit_seconds > summary.experiment_seconds:
             unit_str = format_seconds(summary.experiment_unit_seconds)
-            kpi.append(
+            exp_pill.append(
                 app.tr("{wall} ({units} unit-time)").format(wall=wall_str, units=unit_str),
                 style=COLOR_AMBER,
             )
         else:
-            kpi.append(wall_str, style=COLOR_AMBER)
-    if kpi:
-        parts.append(MaxWidthBlock(kpi, max_width=TABLE_MAX_WIDTH))
+            exp_pill.append(wall_str, style=COLOR_AMBER)
+        kpi_pills.append(exp_pill)
+
+    if kpi_pills:
+        max_kpi_width = min(TABLE_MAX_WIDTH, details.available_content_width())
+        parts.extend(layout_kpi_pills(kpi_pills, max_width=max_kpi_width))
 
     if summary.unpriced_models:
         unpriced_line = Text()
@@ -269,7 +286,6 @@ def build_usage_table(
     table.add_column(app.tr("Output"), justify="right")
     table.add_column(app.tr("Est. cost"), justify="right")
 
-    bar_width = 10
     denom = total.cost_usd if use_cost_share else float(max(1, total.total_tokens))
     max_numer = max(
         (u.cost_usd if use_cost_share else float(u.total_tokens) for _, u in sorted_rows),
@@ -278,22 +294,11 @@ def build_usage_table(
     bar_color = COLOR_GREEN if use_cost_share else COLOR_BLUE
     for name, u in sorted_rows:
         numer = u.cost_usd if use_cost_share else float(u.total_tokens)
-        ratio = min(1.0, max(0.0, numer / denom)) if denom > 0 else 0.0
-        rel = min(1.0, max(0.0, numer / max_numer)) if max_numer > 0 else 0.0
-        filled = max(1, round(rel * bar_width)) if numer > 0 and max_numer > 0 else 0
-        pct = ratio * 100.0
-        if pct <= 0.0:
-            pct_label = "   0%"
-        elif pct < 0.1:
-            pct_label = "<0.1%"
-        elif pct < 10.0:
-            pct_label = f"{pct:4.1f}%"
-        else:
-            pct_label = f"{pct:4.0f}%"
-        share_cell = Text.assemble(
-            ("█" * filled, bar_color),
-            ("░" * (bar_width - filled), "dim"),
-            (f" {pct_label}", "dim"),
+        share_cell = format_share_bar(
+            numer=numer,
+            denom=denom,
+            max_numer=max_numer,
+            bar_color=bar_color,
         )
         prompt_tokens = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens
         input_cell = Text(format_token_count(prompt_tokens))
@@ -324,26 +329,97 @@ def build_usage_table(
     return table
 
 
+def layout_kpi_pills(pills: list[Text], *, max_width: int) -> list[Text]:
+    """Pack atomic `Text` KPI pills into clean rows without splitting any single metric mid-value."""
+    sep = "     "
+    sep_len = len(sep)
+    rows: list[Text] = []
+    cur = Text(no_wrap=True)
+    cur_width = 0
+    for pill in pills:
+        pill_w = display_cell_len(pill.plain)
+        needed = pill_w if cur_width == 0 else cur_width + sep_len + pill_w
+        if cur_width > 0 and needed > max_width:
+            rows.append(cur)
+            cur = Text(no_wrap=True)
+            cur.append_text(pill)
+            cur_width = pill_w
+        else:
+            if cur_width > 0:
+                cur.append(sep)
+                cur_width += sep_len
+            cur.append_text(pill)
+            cur_width += pill_w
+    if cur_width > 0:
+        rows.append(cur)
+    return rows
+
+
+def format_share_bar(
+    *,
+    numer: float,
+    denom: float,
+    max_numer: float,
+    bar_color: str,
+    bar_width: int = SHARE_BAR_WIDTH,
+) -> Text:
+    """Format an 80-step Unicode 1/8th sparkbar scaled to `max_numer` alongside total share `%`."""
+    ratio = min(1.0, max(0.0, numer / denom)) if denom > 0 else 0.0
+    rel = min(1.0, max(0.0, numer / max_numer)) if max_numer > 0 else 0.0
+    eighths = max(1, round(rel * bar_width * 8)) if numer > 0 and max_numer > 0 else 0
+    full_cells, rem_eighths = divmod(min(bar_width * 8, eighths), 8)
+    partial_glyph = SHARE_BAR_EIGHTHS[rem_eighths] if rem_eighths and full_cells < bar_width else ""
+    bar_glyphs = "█" * full_cells + partial_glyph
+    pad_spaces = " " * max(0, bar_width - full_cells - (1 if partial_glyph else 0))
+
+    pct = ratio * 100.0
+    if pct <= 0.0:
+        pct_label = "   0%"
+    elif pct < 0.1:
+        pct_label = "<0.1%"
+    elif pct < 10.0:
+        pct_label = f"{pct:4.1f}%"
+    else:
+        pct_label = f"{pct:4.0f}%"
+    return Text.assemble(
+        (bar_glyphs, bar_color),
+        (f"{pad_spaces} {pct_label}", "dim"),
+        no_wrap=True,
+    )
+
+
 def render_collapsible_members(
     details: ProgressDetails,
     summary: SessionUsageSummary,
 ) -> list[RenderableType]:
     """Render a clickable major-section toggle and optional per-agent token/cost table."""
     app = details.app
-    header, _ = details.collapsible_section_heading(
+    header, expanded = details.collapsible_section_heading(
         app.tr("Members"),
         section_key="cost:by_member",
         subtitle=str(len(summary.members)),
-        default_expanded=details.members_expanded,
-        action="app.toggle_members",
+        default_expanded=False,
     )
-    if not details.members_expanded:
+    if not expanded:
         return [header]
 
+    tot = summary.total
+    use_cost_share = tot.fully_priced and tot.cost_usd > 0.0
     ordered = sorted(
         summary.members,
-        key=lambda m: (-m.usage.cost_usd, -m.usage.total_tokens, m.workgroup, m.agent),
+        key=lambda m: (
+            -(m.usage.cost_usd if use_cost_share else m.usage.total_tokens),
+            m.workgroup,
+            m.agent,
+        ),
     )
+    denom = tot.cost_usd if use_cost_share else float(max(1, tot.total_tokens))
+    max_numer = max(
+        (m.usage.cost_usd if use_cost_share else float(m.usage.total_tokens) for m in ordered),
+        default=0.0,
+    )
+    bar_color = COLOR_GREEN if use_cost_share else COLOR_BLUE
+
     table = Table(
         expand=True,
         padding=(0, 2),
@@ -354,23 +430,38 @@ def render_collapsible_members(
     )
     table.add_column(app.tr("Member"), ratio=2, no_wrap=True, overflow="ellipsis")
     table.add_column(app.tr("Role"), ratio=1, no_wrap=True, overflow="ellipsis")
-    table.add_column(app.tr("Harness"), ratio=1, no_wrap=True)
+    table.add_column(app.tr("Share"), width=17, no_wrap=True)
     table.add_column(app.tr("Model"), ratio=2, no_wrap=True, overflow="ellipsis")
     table.add_column(app.tr("Calls"), justify="right")
     table.add_column(app.tr("Total"), justify="right")
     table.add_column(app.tr("Est. cost"), justify="right")
     for member in ordered:
         u = member.usage
+        numer = u.cost_usd if use_cost_share else float(u.total_tokens)
+        wg_disp = localize_workgroup_name(member.workgroup, app.language)
+        member_label = (
+            f"{wg_disp} / {member.agent}"
+            if app.language == "zh"
+            else f"{member.workgroup}/{member.agent}"
+        )
+        model_text = ", ".join(member.models) or "—"
+        if member.harness:
+            model_text = f"{member.harness} · {model_text}" if model_text != "—" else member.harness
         table.add_row(
-            Text(f"{member.workgroup}/{member.agent}", style=COLOR_BLUE),
+            Text(member_label, style=f"bold {COLOR_BLUE}"),
             Text(localize_role_noun(member.role, app.language)),
-            Text(member.harness, style="dim"),
-            Text(", ".join(member.models) or "—", style="dim"),
-            Text(str(u.turns), style="dim"),
+            format_share_bar(
+                numer=numer,
+                denom=denom,
+                max_numer=max_numer,
+                bar_color=bar_color,
+            ),
+            Text(model_text, style="dim"),
+            Text(f"{u.turns:,}", style="dim"),
             Text(format_token_count(u.total_tokens)),
             format_cost_cell(details, u),
         )
-    return [header, DisclosureBody(MaxWidthBlock(table, max_width=TABLE_MAX_WIDTH))]
+    return [header, MaxWidthBlock(table, max_width=TABLE_MAX_WIDTH, indent="  ")]
 
 
 def format_cost_cell(details: ProgressDetails, usage: TokenUsage) -> Text:

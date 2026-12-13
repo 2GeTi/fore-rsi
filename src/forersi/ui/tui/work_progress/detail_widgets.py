@@ -10,12 +10,21 @@ import unicodedata
 from pathlib import Path
 from typing import ClassVar
 
-from rich.console import Console, ConsoleOptions, JustifyMethod, RenderableType, RenderResult
-from rich.markdown import CodeBlock, Heading, Markdown, MarkdownElement
+from rich.cells import cell_len, chop_cells
+from rich.console import (
+    Console,
+    ConsoleOptions,
+    JustifyMethod,
+    OverflowMethod,
+    RenderableType,
+    RenderResult,
+)
+from rich.containers import Lines
+from rich.markdown import CodeBlock, Heading, Markdown, MarkdownContext, MarkdownElement, Paragraph
 from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
-from rich.text import Text
+from rich.text import Text, TextType
 from textual import events
 from textual.content import Content
 from textual.geometry import Size
@@ -30,17 +39,24 @@ __all__ = [
     "CleanCodeBlock",
     "CleanHeading",
     "CleanMarkdown",
+    "CleanParagraph",
     "DisclosureBody",
     "MaxWidthBlock",
     "OverviewNoteBlock",
+    "ProseText",
     "SelectableBody",
     "clean_goal_display",
+    "clean_inline_latex",
     "display_cell_len",
+    "divide_cjk_line",
+    "format_inline_code_title",
     "format_metric_column_header",
     "format_overview_number",
     "normalize_prose_markdown",
     "read_companion_preview",
     "read_document",
+    "render_latex_math",
+    "render_markdown_math",
     "renderable_to_selectable_text",
     "section_heading",
     "split_balanced_chunks",
@@ -50,7 +66,7 @@ __all__ = [
     "summarize_lead_text",
 ]
 
-PROSE_MAX_WIDTH = 96
+PROSE_MAX_WIDTH = 108
 TABLE_MAX_WIDTH = 116
 
 
@@ -226,21 +242,159 @@ class CleanCodeBlock(CodeBlock):
             yield newline
 
 
+CJK_WORD_UNIT_RE = re.compile(
+    r"\s*(?:"
+    r"[（《【「『“‘]*"
+    r"[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
+    r"[，。、；：！？）》】」』”’…—·]*"
+    r"|"
+    r"[^\s\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+"
+    r"[，。、；：！？）》】」』”’…]*"
+    r")\s*"
+)
+
+
+def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
+    """Compute wrap break offsets across mixed CJK and Latin text without orphan punctuation."""
+    if width <= 1 or not text:
+        return []
+    breaks: list[int] = []
+    cell_offset = 0
+    pos = 0
+    while match := CJK_WORD_UNIT_RE.match(text, pos):
+        start, end = match.span()
+        token = match.group(0)
+        pos = end
+        stripped_len = cell_len(token.rstrip())
+        full_len = cell_len(token)
+        if cell_offset + stripped_len <= width:
+            cell_offset += full_len
+            continue
+        if stripped_len > width:
+            if fold:
+                if cell_offset and start:
+                    breaks.append(start)
+                chunks = chop_cells(token, width=width)
+                offset = start
+                for idx, chunk in enumerate(chunks):
+                    if idx > 0 and offset:
+                        breaks.append(offset)
+                    if idx == len(chunks) - 1:
+                        cell_offset = cell_len(chunk)
+                    else:
+                        offset += len(chunk)
+            else:
+                if start:
+                    breaks.append(start)
+                cell_offset = full_len
+        elif cell_offset and start:
+            breaks.append(start)
+            cell_offset = full_len
+        else:
+            cell_offset += full_len
+    return breaks
+
+
+class ProseText(Text):
+    """`rich.text.Text` subclass wrapping mixed Chinese and English prose smoothly at full width."""
+
+    def wrap(
+        self,
+        console: Console,
+        width: int,
+        *,
+        justify: JustifyMethod | None = None,
+        overflow: OverflowMethod | None = None,
+        tab_size: int = 8,
+        no_wrap: bool | None = None,
+    ) -> Lines:
+        """Wrap lines using CJK-kinsoku break units so mixed technical prose leaves no gaps."""
+        wrap_justify: JustifyMethod = justify or self.justify or "left"
+        wrap_overflow: OverflowMethod = overflow or self.overflow or "fold"
+        effective_no_wrap = (
+            (self.no_wrap if no_wrap is None else no_wrap)
+            or False
+            or overflow == "ignore"
+        )
+        lines = Lines()
+        for line in self.split(allow_blank=True):
+            if "\t" in line.plain:
+                line.expand_tabs(tab_size)
+            if effective_no_wrap:
+                if overflow == "ignore":
+                    lines.append(line)
+                    continue
+                new_lines = Lines([line])
+            else:
+                offsets = divide_cjk_line(line.plain, width, fold=wrap_overflow == "fold")
+                new_lines = line.divide(offsets)
+                for subline in new_lines:
+                    subline.rstrip_end(width)
+            new_lines.justify(
+                console,
+                width,
+                justify=wrap_justify,
+                overflow=wrap_overflow,
+            )
+            lines.extend(new_lines)
+        return lines
+
+
+class CleanParagraph(Paragraph):
+    """Markdown paragraph using `ProseText` for natural CJK + Latin wrapping."""
+
+    def on_enter(self, context: MarkdownContext) -> None:
+        """Bind a left-aligned `ProseText` buffer on paragraph entry."""
+        self.style = context.enter_style(self.style_name)
+        self.text = ProseText(justify="left")
+
+    def on_text(self, context: MarkdownContext, text: TextType) -> None:
+        """Append inline text runs with active Markdown span styling."""
+        self.text.append(text, context.current_style if isinstance(text, str) else None)
+
+
 class CleanHeading(Heading):
     """Left-align all Markdown heading levels (`h1`–`h6`) without centered banners."""
 
     LEVEL_ALIGN: ClassVar[dict[str, JustifyMethod]] = {}
 
+    def on_enter(self, context: MarkdownContext) -> None:
+        """Bind a left-aligned `ProseText` buffer on heading entry."""
+        self.style = context.enter_style(self.style_name)
+        self.text = ProseText(justify="left")
+
 
 class CleanMarkdown(Markdown):
-    """Markdown renderer avoiding centered H1 banners and forced black code backgrounds."""
+    """Markdown renderer with Unicode math, CJK-aware wrapping, left headings, and native code rails."""
 
     elements: ClassVar[dict[str, type[MarkdownElement]]] = {
         **Markdown.elements,
+        "paragraph_open": CleanParagraph,
         "heading_open": CleanHeading,
         "fence": CleanCodeBlock,
         "code_block": CleanCodeBlock,
     }
+
+    def __init__(
+        self,
+        markup: str,
+        code_theme: str = "monokai",
+        justify: JustifyMethod | None = None,
+        style: str | Style = "none",
+        hyperlinks: bool = True,
+        inline_code_lexer: str | None = None,
+        inline_code_theme: str | None = None,
+    ) -> None:
+        """Pre-render display and inline LaTeX math outside code fences before parsing Markdown."""
+        super().__init__(
+            render_markdown_math(markup),
+            code_theme=code_theme,
+            justify=justify,
+            style=style,
+            hyperlinks=hyperlinks,
+            inline_code_lexer=inline_code_lexer,
+            inline_code_theme=inline_code_theme,
+        )
 
 
 def section_heading(title: str, subtitle: str = "") -> Text:
@@ -322,10 +476,604 @@ def normalize_prose_markdown(text: str) -> str:
     return "".join(normalized)
 
 
+LATEX_DISPLAY_DOLLAR_RE = re.compile(r"\$\$([\s\S]+?)\$\$")
+LATEX_DISPLAY_BRACKET_RE = re.compile(r"\\\[([\s\S]+?)\\\]")
+LATEX_INLINE_PAREN_RE = re.compile(r"\\\(([^\n]+?)\\\)")
+LATEX_INLINE_DOLLAR_RE = re.compile(
+    r"(?<!\\)(?<!\$)\$(?!\$)(?!\s)([^\n$]{1,180}?)(?<!\s)(?<!\\)\$(?![0-9$])"
+)
+PURE_CURRENCY_SPAN_RE = re.compile(r"^[0-9][0-9,]*(?:\.[0-9]+)?(?:\s*[A-Za-z]{0,4})?$")
+CURRENCY_LEAD_PROSE_RE = re.compile(r"^[0-9][0-9,]*(?:\.[0-9]+)?[KMBkmb]?(?:\s+USD)?[\s，。、；：）)]")
+COMPOUND_MATH_EXPR_RE = re.compile(r"[+\-=/ ]")
+COMPACT_SCRIPT_TOKEN_RE = re.compile(r"^[^\s+\-=/(),]+$")
+SIMPLE_ALNUM_TOKEN_RE = re.compile(r"^[A-Za-z0-9]+$")
+
+MATHBB_MAP: dict[str, str] = {
+    "C": "ℂ",
+    "E": "𝔼",
+    "F": "𝔽",
+    "N": "ℕ",
+    "P": "ℙ",
+    "Q": "ℚ",
+    "R": "ℝ",
+    "Z": "ℤ",
+}
+SUPERSCRIPT_MAP = str.maketrans(
+    "0123456789+-=()niT",
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱᵀ",
+)
+SUPERSCRIPT_CHARS = frozenset("0123456789+-=()niT")
+SUBSCRIPT_MAP = str.maketrans(
+    "0123456789+-=()aehijklmnoprstuvx",
+    "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ",
+)
+SUBSCRIPT_CHARS = frozenset("0123456789+-=()aehijklmnoprstuvx")
+COMBINING_ACCENTS: dict[str, str] = {
+    "hat": "\u0302",
+    "widehat": "\u0302",
+    "bar": "\u0304",
+    "overline": "\u0304",
+    "tilde": "\u0303",
+    "widetilde": "\u0303",
+    "vec": "\u20d7",
+    "dot": "\u0307",
+}
+TEXT_WRAPPER_COMMANDS = frozenset(
+    {
+        "text",
+        "textbf",
+        "textit",
+        "textrm",
+        "textsf",
+        "texttt",
+        "mathrm",
+        "mathbf",
+        "mathsf",
+        "mathtt",
+        "mathcal",
+        "mathit",
+        "operatorname",
+    }
+)
+IGNORED_MODIFIER_COMMANDS = frozenset(
+    {
+        "left",
+        "right",
+        "middle",
+        "big",
+        "Big",
+        "bigg",
+        "Bigg",
+        "bigl",
+        "bigr",
+        "Bigl",
+        "Bigr",
+        "biggl",
+        "biggr",
+        "limits",
+        "nolimits",
+        "displaystyle",
+        "textstyle",
+        "scriptstyle",
+        "nonumber",
+    }
+)
+NAMED_OPERATOR_COMMANDS = frozenset(
+    {
+        "arg",
+        "cos",
+        "cosh",
+        "deg",
+        "det",
+        "dim",
+        "exp",
+        "gcd",
+        "hom",
+        "inf",
+        "ker",
+        "lg",
+        "lim",
+        "limsup",
+        "liminf",
+        "ln",
+        "log",
+        "max",
+        "min",
+        "Pr",
+        "rank",
+        "sin",
+        "sinh",
+        "sup",
+        "tan",
+        "tanh",
+        "tr",
+    }
+)
+LATEX_COMMAND_SYMBOLS: dict[str, str] = {
+    # Greek lowercase & uppercase
+    "alpha": "α",
+    "beta": "β",
+    "gamma": "γ",
+    "delta": "δ",
+    "epsilon": "ε",
+    "varepsilon": "ε",
+    "zeta": "ζ",
+    "eta": "η",
+    "theta": "θ",
+    "vartheta": "ϑ",
+    "iota": "ι",
+    "kappa": "κ",
+    "lambda": "λ",
+    "mu": "μ",
+    "nu": "ν",
+    "xi": "ξ",
+    "pi": "π",
+    "varpi": "ϖ",
+    "rho": "ρ",
+    "varrho": "ϱ",
+    "sigma": "σ",
+    "varsigma": "ς",
+    "tau": "τ",
+    "upsilon": "υ",
+    "phi": "φ",
+    "varphi": "φ",
+    "chi": "χ",
+    "psi": "ψ",
+    "omega": "ω",
+    "Gamma": "Γ",
+    "Delta": "Δ",
+    "Theta": "Θ",
+    "Lambda": "Λ",
+    "Xi": "Ξ",
+    "Pi": "Π",
+    "Sigma": "Σ",
+    "Upsilon": "Υ",
+    "Phi": "Φ",
+    "Psi": "Ψ",
+    "Omega": "Ω",
+    "ell": "ℓ",
+    "hbar": "ℏ",
+    "partial": "∂",
+    "nabla": "∇",
+    "infty": "∞",
+    "aleph": "ℵ",
+    # Relations & comparisons
+    "le": "≤",
+    "leq": "≤",
+    "leqslant": "≤",
+    "ge": "≥",
+    "geq": "≥",
+    "geqslant": "≥",
+    "ne": "≠",
+    "neq": "≠",
+    "approx": "≈",
+    "sim": "~",
+    "simeq": "≃",
+    "cong": "≅",
+    "equiv": "≡",
+    "propto": "∝",
+    "ll": "≪",
+    "gg": "≫",
+    "prec": "≺",
+    "preceq": "⪯",
+    "succ": "≻",
+    "succeq": "⪰",
+    "perp": "⊥",
+    "parallel": "∥",
+    "mid": "|",
+    # Set & logic operators
+    "in": "∈",
+    "notin": "∉",
+    "ni": "∋",
+    "subset": "⊂",
+    "subseteq": "⊆",
+    "supset": "⊃",
+    "supseteq": "⊇",
+    "cup": "∪",
+    "bigcup": "⋃",
+    "cap": "∩",
+    "bigcap": "⋂",
+    "setminus": "∖",
+    "emptyset": "∅",
+    "varnothing": "∅",
+    "forall": "∀",
+    "exists": "∃",
+    "nexists": "∄",
+    "land": "∧",
+    "wedge": "∧",
+    "lor": "∨",
+    "vee": "∨",
+    "neg": "¬",
+    "lnot": "¬",
+    # Arithmetic & algebraic operators
+    "times": "×",
+    "cdot": "·",
+    "div": "÷",
+    "pm": "±",
+    "mp": "∓",
+    "oplus": "⊕",
+    "bigoplus": "⨁",
+    "otimes": "⊗",
+    "bigotimes": "⨂",
+    "odot": "⊙",
+    "star": "⋆",
+    "ast": "*",
+    "circ": "∘",
+    "bullet": "•",
+    "dagger": "†",
+    "ddagger": "‡",
+    "top": "⊤",
+    "bot": "⊥",
+    "sum": "∑",
+    "prod": "∏",
+    "coprod": "∐",
+    "int": "∫",
+    "oint": "∮",
+    # Delimiters, arrows & punctuation
+    "langle": "⟨",
+    "rangle": "⟩",
+    "lfloor": "⌊",
+    "rfloor": "⌋",
+    "lceil": "⌈",
+    "rceil": "⌉",
+    "Vert": "‖",
+    "vert": "|",
+    "to": "→",
+    "rightarrow": "→",
+    "longrightarrow": "→",
+    "leftarrow": "←",
+    "longleftarrow": "←",
+    "leftrightarrow": "↔",
+    "mapsto": "↦",
+    "longmapsto": "↦",
+    "Rightarrow": "⇒",
+    "implies": "⇒",
+    "Leftarrow": "⇐",
+    "impliedby": "⇐",
+    "Leftrightarrow": "⇔",
+    "iff": "⇔",
+    "uparrow": "↑",
+    "downarrow": "↓",
+    "dots": "…",
+    "ldots": "…",
+    "cdots": "⋯",
+    "vdots": "⋮",
+    "ddots": "⋱",
+    "quad": "  ",
+    "qquad": "   ",
+    "bmod": " mod ",
+}
+
+
+def extract_balanced_group(text: str, pos: int, open_ch: str = "{", close_ch: str = "}") -> tuple[str, int] | None:
+    """Read a balanced `{...}` or `[...]` group at `pos`, returning `(inner_content, next_pos)`."""
+    while pos < len(text) and text[pos] == " ":
+        pos += 1
+    if pos >= len(text) or text[pos] != open_ch:
+        return None
+    depth = 1
+    idx = pos + 1
+    start = idx
+    while idx < len(text) and depth > 0:
+        ch = text[idx]
+        if ch == "\\" and idx + 1 < len(text):
+            idx += 2
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return (text[start:idx], idx + 1)
+        idx += 1
+    return (text[start:], len(text))
+
+
+def extract_script_atom(text: str, pos: int) -> tuple[str, int]:
+    """Extract the argument of `^` or `_` starting at `pos` (`{...}`, `\\cmd`, or single char)."""
+    if grouped := extract_balanced_group(text, pos):
+        return (render_latex_math(grouped[0]), grouped[1])
+    while pos < len(text) and text[pos] == " ":
+        pos += 1
+    if pos >= len(text):
+        return ("", pos)
+    if text[pos] == "\\":
+        end = pos + 1
+        if end < len(text) and text[end].isalpha():
+            while end < len(text) and text[end].isalpha():
+                end += 1
+        elif end < len(text):
+            end += 1
+        return (render_latex_math(text[pos:end]), end)
+    return (text[pos], pos + 1)
+
+
+def format_superscript(rendered: str) -> str:
+    """Format a rendered exponent using Unicode superscripts when complete, else `^token` / `^(expr)`."""
+    val = rendered.strip()
+    if not val:
+        return ""
+    if all(ch in SUPERSCRIPT_CHARS for ch in val):
+        return val.translate(SUPERSCRIPT_MAP)
+    if len(val) == 1 or COMPACT_SCRIPT_TOKEN_RE.match(val):
+        return f"^{val}"
+    return f"^({val})"
+
+
+def format_subscript(rendered: str) -> str:
+    """Format short numeric/index subscripts in Unicode (`c₀`, `B₂₁`, `xᵢ₊₁`), and word tags as `_eff`."""
+    val = rendered.strip()
+    if not val:
+        return ""
+    alpha_count = sum(1 for ch in val if ch.isalpha())
+    if alpha_count <= 1 and all(ch in SUBSCRIPT_CHARS for ch in val):
+        return val.translate(SUBSCRIPT_MAP)
+    if len(val) == 1 or COMPACT_SCRIPT_TOKEN_RE.match(val):
+        return f"_{val}"
+    return f"_({val})"
+
+
+def wrap_fraction_term(term: str) -> str:
+    """Parenthesize compound numerators or denominators so inline `a/b` remains unambiguous."""
+    cleaned = term.strip()
+    if (
+        len(cleaned) > 1
+        and COMPOUND_MATH_EXPR_RE.search(cleaned)
+        and not (cleaned.startswith("(") and cleaned.endswith(")"))
+    ):
+        return f"({cleaned})"
+    return cleaned
+
+
+def render_latex_math(expr: str) -> str:
+    """Convert a LaTeX math expression into clean, monospace-aligned Unicode math text."""
+    text = expr.replace("{,}", ",").strip()
+    if not text:
+        return ""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            if pos + 1 >= n:
+                pos += 1
+                continue
+            nxt = text[pos + 1]
+            if not nxt.isalpha():
+                escaped = {
+                    "{": "{",
+                    "}": "}",
+                    "%": "%",
+                    "&": "&",
+                    "_": "_",
+                    "#": "#",
+                    "$": "$",
+                    "|": "‖",
+                    ",": " ",
+                    ";": " ",
+                    ":": " ",
+                    " ": " ",
+                    "!": "",
+                    "\\": "\n",
+                }.get(nxt, nxt)
+                out.append(escaped)
+                pos += 2
+                continue
+            end = pos + 1
+            while end < n and text[end].isalpha():
+                end += 1
+            cmd = text[pos + 1 : end]
+            pos = end
+
+            if cmd in ("begin", "end"):
+                if env_grp := extract_balanced_group(text, pos):
+                    pos = env_grp[1]
+                continue
+            if cmd in IGNORED_MODIFIER_COMMANDS:
+                while pos < n and text[pos] == " ":
+                    pos += 1
+                continue
+            if cmd in TEXT_WRAPPER_COMMANDS:
+                if grp := extract_balanced_group(text, pos):
+                    out.append(render_latex_math(grp[0]))
+                    pos = grp[1]
+                continue
+            if cmd == "mathbb":
+                if grp := extract_balanced_group(text, pos):
+                    inner = render_latex_math(grp[0]).strip()
+                    out.append(MATHBB_MAP.get(inner, inner))
+                    pos = grp[1]
+                continue
+            if cmd in ("frac", "dfrac", "tfrac"):
+                num_grp = extract_balanced_group(text, pos)
+                if num_grp is not None:
+                    den_grp = extract_balanced_group(text, num_grp[1])
+                    if den_grp is not None:
+                        num_s = wrap_fraction_term(render_latex_math(num_grp[0]))
+                        den_s = wrap_fraction_term(render_latex_math(den_grp[0]))
+                        frac_s = f"{num_s}/{den_s}"
+                        next_idx = den_grp[1]
+                        while next_idx < n and text[next_idx] == " ":
+                            next_idx += 1
+                        if next_idx < n and (text[next_idx].isalnum() or text[next_idx] == "("):
+                            frac_s = f"({frac_s})"
+                        out.append(frac_s)
+                        pos = den_grp[1]
+                        continue
+            if cmd == "binom":
+                top_grp = extract_balanced_group(text, pos)
+                if top_grp is not None:
+                    bot_grp = extract_balanced_group(text, top_grp[1])
+                    if bot_grp is not None:
+                        out.append(
+                            f"C({render_latex_math(top_grp[0])}, {render_latex_math(bot_grp[0])})"
+                        )
+                        pos = bot_grp[1]
+                        continue
+            if cmd == "sqrt":
+                deg_grp = extract_balanced_group(text, pos, "[", "]")
+                arg_pos = deg_grp[1] if deg_grp is not None else pos
+                if rad_grp := extract_balanced_group(text, arg_pos):
+                    rad_s = render_latex_math(rad_grp[0]).strip()
+                    prefix = (
+                        f"{format_superscript(render_latex_math(deg_grp[0]))}√"
+                        if deg_grp is not None
+                        else "√"
+                    )
+                    if len(rad_s) <= 2 and SIMPLE_ALNUM_TOKEN_RE.match(rad_s):
+                        out.append(f"{prefix}{rad_s}")
+                    else:
+                        out.append(f"{prefix}({rad_s})")
+                    pos = rad_grp[1]
+                    continue
+            if cmd == "pmod" and (grp := extract_balanced_group(text, pos)):
+                out.append(f" (mod {render_latex_math(grp[0]).strip()})")
+                pos = grp[1]
+                continue
+            if (accent := COMBINING_ACCENTS.get(cmd)) and (
+                grp := extract_balanced_group(text, pos)
+            ):
+                inner = render_latex_math(grp[0]).strip()
+                if len(inner) == 1:
+                    out.append(f"{inner}{accent}")
+                elif inner:
+                    out.append(f"{inner[0]}{accent}{inner[1:]}")
+                pos = grp[1]
+                continue
+            if cmd in NAMED_OPERATOR_COMMANDS:
+                if out and out[-1] and out[-1][-1].isalnum():
+                    out.append(" ")
+                out.append(cmd)
+                if pos < n and text[pos].isalpha():
+                    out.append(" ")
+                continue
+            if sym := LATEX_COMMAND_SYMBOLS.get(cmd):
+                if sym.isalpha() and out and out[-1] and out[-1][-1].isalnum():
+                    out.append(" ")
+                out.append(sym)
+                if pos < n and text[pos] == " ":
+                    if pos + 1 < n and text[pos + 1] not in ")]},.;:^_ ":
+                        out.append(" ")
+                    pos += 1
+                continue
+            out.append(cmd)
+            continue
+
+        if ch == "^":
+            atom, pos = extract_script_atom(text, pos + 1)
+            out.append(format_superscript(atom))
+            continue
+        if ch == "_":
+            atom, pos = extract_script_atom(text, pos + 1)
+            out.append(format_subscript(atom))
+            continue
+        if ch == "{" and (grp := extract_balanced_group(text, pos)):
+            out.append(render_latex_math(grp[0]))
+            pos = grp[1]
+            continue
+        if ch == "&":
+            out.append(" ")
+            pos += 1
+            continue
+        out.append(ch)
+        pos += 1
+
+    rendered_lines = [" ".join(line.split()) for line in "".join(out).splitlines()]
+    return "\n".join(line for line in rendered_lines if line)
+
+
+def is_likely_math_dollar_span(expr: str) -> bool:
+    """Distinguish `$math$` spans from accidental prose between two USD `$1,000` amounts."""
+    stripped = expr.strip()
+    if not stripped or expr[0].isspace() or expr[-1].isspace():
+        return False
+    if PURE_CURRENCY_SPAN_RE.match(stripped):
+        return False
+    if CURRENCY_LEAD_PROSE_RE.match(stripped) and any(
+        "\u4e00" <= ch <= "\u9fff" for ch in stripped
+    ):
+        return False
+    return not (
+        stripped[0].isdigit()
+        and not any(
+            tok in stripped for tok in ("\\", "^", "_", "=", "<", ">", "+", "-", "*", "/", "%")
+        )
+    )
+
+
+def render_markdown_math(source: str) -> str:
+    """Render display (`$$...$$`, `\\[...\\]`) and inline (`$...$`, `\\(...\\)`) math outside code spans."""
+    if not source or ("$" not in source and "\\" not in source):
+        return source
+
+    def convert_chunk(chunk: str) -> str:
+        def replace_display(match: re.Match[str]) -> str:
+            rendered = render_latex_math(match.group(1))
+            if not rendered:
+                return ""
+            quoted = "\n".join(f"> {line}" for line in rendered.splitlines())
+            return f"\n\n{quoted}\n\n"
+
+        updated = LATEX_DISPLAY_DOLLAR_RE.sub(replace_display, chunk)
+        updated = LATEX_DISPLAY_BRACKET_RE.sub(replace_display, updated)
+        updated = LATEX_INLINE_PAREN_RE.sub(lambda m: render_latex_math(m.group(1)), updated)
+
+        def replace_inline_dollar(match: re.Match[str]) -> str:
+            inner = match.group(1)
+            if inner is None or not is_likely_math_dollar_span(inner):
+                return match.group(0)
+            return render_latex_math(inner)
+
+        return LATEX_INLINE_DOLLAR_RE.sub(replace_inline_dollar, updated)
+
+    parts = CODE_SPAN_OR_FENCE_RE.split(source)
+    return "".join(
+        chunk if idx % 2 == 1 else convert_chunk(chunk)
+        for idx, chunk in enumerate(parts)
+    )
+
+
+MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
+INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
+
+
+def clean_inline_latex(text: str) -> str:
+    """Convert inline and display LaTeX math in titles or single-line summaries into Unicode."""
+    if "$" not in text and "\\" not in text:
+        return text
+    return " ".join(render_markdown_math(text).replace("\n> ", " ").split())
+
+
+def format_inline_code_title(
+    title: str,
+    *,
+    base_style: Style,
+    code_style: Style | None = None,
+) -> Text:
+    """Format an inline title, converting `$...$` math and styling `` `code` `` spans cleanly."""
+    cleaned = clean_inline_latex(MARKDOWN_EMPH_RE.sub(r"\2", MARKDOWN_LINK_RE.sub(r"\1", title)))
+    out = Text()
+    effective_code_style = code_style or base_style
+    pos = 0
+    for match in INLINE_CODE_SPAN_RE.finditer(cleaned):
+        if match.start() > pos:
+            out.append(cleaned[pos : match.start()], style=base_style)
+        out.append(match.group(1), style=effective_code_style)
+        pos = match.end()
+    if pos < len(cleaned):
+        out.append(cleaned[pos:], style=base_style)
+    return out
+
+
 def strip_markdown_inline(text: str) -> str:
-    """Strip noisy leading Markdown list markers and backticks for compact 1-line previews."""
+    """Strip Markdown list/emphasis/link syntax, backticks, and inline LaTeX for clean previews."""
     expanded = normalize_prose_markdown(text)
-    cleaned = re.sub(r"(?:^|\n)\s*(?:[-*+•]|\d+\.)\s+", " ", expanded.strip())
+    cleaned = re.sub(r"(?:^|\n)\s*(?:>+|\#{1,6}|[-*+•]|\d+\.)\s+", " ", expanded.strip())
+    cleaned = MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
+    cleaned = clean_inline_latex(cleaned)
     return " ".join(cleaned.replace("`", "").split())
 
 
