@@ -1,0 +1,16 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Audit `Auditor`'s proposed high-impact intervention for task revision {{ revision }} (`{{ task_file }}`).
+- Target session root: `{{ target_session_dir }}`
+- Draft review report: `{{ draft_report_path }}`
+- Proposed `WatchdogAuditDecision`: `{{ decision | tojson }}`
+{% if staged_kb_dir %}- Staged `knowledge_base/` directory: `{{ staged_kb_dir }}` (target `knowledge_base/`: `{{ target_kb_dir }}`)
+{% endif %}{% if tree_diff %}
+Staged `knowledge_base/` diff:
+{% for line in tree_diff.to_markdown_lines() %}{{ line }}
+{% endfor %}{% endif %}- Target session paths, recent nodes, usage, & transcripts: `{{ target_context | tojson }}`
+
+Re-anchor your blind audit on primary evidence and anti-false-positive discipline: read `{{ task_file }}`, `{{ draft_report_path }}`, any staged `knowledge_base/` diff (`diff -ru` vs `{{ target_kb_dir }}`), and the referenced raw `artifacts/`, `record.md`, and transcripts in `{{ target_session_dir }}` directly. Confirm every knowledge edit scopes negative bounds strictly to the tested regime without single-incident noise, every `invalidate_measurements` target genuinely violated workload parity or truncated, every `cancel_queued_experiments` target is truly redundant or broken, and every quota/resource rebalance matches physical hardware before calling `{{ tool }}(approved=..., summary=...)`.

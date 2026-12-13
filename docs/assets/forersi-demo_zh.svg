@@ -115,14 +115,14 @@
     <text x="198" y="730" class="mono" font-size="10.8" fill="#64748b">«</text>
       <rect x="216" y="0" width="1024" height="740" fill="#ffffff"/>
       <text x="252" y="58" class="mono" font-size="14.5" font-weight="600" fill="#16a34a">❯ <tspan fill="#0f172a">forersi --session sglang-throughput \</tspan></text>
-      <text x="276" y="84" class="mono" font-size="14.5" fill="#334155">--workflow inference \</text>
+      <text x="276" y="84" class="mono" font-size="14.5" fill="#334155">--workflow task-inference \</text>
       <text x="276" y="110" class="mono" font-size="14.5" fill="#334155">--harness pi --model gpt-5.4 \</text>
-      <text x="276" y="136" class="mono" font-size="14.5" fill="#334155">--task tasks/inference/sglang-throughput.md</text>
+      <text x="276" y="136" class="mono" font-size="14.5" fill="#334155">--task tasks/inference/sglang-throughput_zh.md</text>
       <g class="t-out1">
-        <text x="252" y="182" class="sans" font-size="13.5" fill="#475569">会话 sglang-throughput 已启动（工作流：inference，后端：pi，模型：gpt-5.4）</text>
+        <text x="252" y="182" class="sans" font-size="13.5" fill="#475569">会话 sglang-throughput 已启动（工作流：task-inference，后端：pi，模型：gpt-5.4）</text>
       </g>
       <g class="t-out2">
-        <text x="252" y="210" class="sans" font-size="13.5" fill="#475569">团队就绪：1 Coordinator · 4 Explorer · 弹性 Checker 池 · 2 Experimenter · 1 Watchdog</text>
+        <text x="252" y="210" class="sans" font-size="13.5" fill="#475569">团队就绪：1 Coordinator · 4 Explorer · 2 Experimenter · 1 Checker · 1 Watchdog</text>
       </g>
       <g class="t-out3">
         <text x="252" y="238" class="sans" font-size="13.5" font-weight="500" fill="#2563eb">基线 #0 已登记 —— 正在打开工作进展视图（汇总报告：outputs/sglang-throughput/report.md）</text>

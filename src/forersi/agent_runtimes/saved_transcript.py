@@ -224,9 +224,7 @@ def format_dormant_member_transcript(
     is_zh = read_ui_language(ui_language_path()) == "zh"
     if live_headless:
         live_notice = (
-            "\x1b[36m● 后台执行中\x1b[0m"
-            if is_zh
-            else "\x1b[36m● Running in background\x1b[0m"
+            "\x1b[36m● 后台执行中\x1b[0m" if is_zh else "\x1b[36m● Running in background\x1b[0m"
         )
         if body:
             return f"{header}\n\n{body}\n\n{live_notice}\n"
@@ -387,10 +385,7 @@ def render_saved_member_transcript(
                 candidate = Path(raw)
                 if not candidate.is_file():
                     continue
-                if (
-                    candidate.name == "transcript.jsonl"
-                    and ".system_generated" in candidate.parts
-                ):
+                if candidate.name == "transcript.jsonl" and ".system_generated" in candidate.parts:
                     from forersi.agent_runtimes.antigravity.transcript_view import (
                         format_native_transcript,
                     )
@@ -497,11 +492,19 @@ def list_saved_member_transcript_files(
                     add_path(match)
             for meta in (
                 id_path,
-                *(id_path.parent.glob(f"{id_path.stem}.scope-*.id") if id_path.parent.is_dir() else ()),
+                *(
+                    id_path.parent.glob(f"{id_path.stem}.scope-*.id")
+                    if id_path.parent.is_dir()
+                    else ()
+                ),
             ):
                 if meta.is_file():
                     cid = meta.read_text(encoding="utf-8", errors="replace").strip()
-                    if cid and (tp := find_agy_transcript(cid, agy_dir=id_path.parent, member_stem=id_path.stem)):
+                    if cid and (
+                        tp := find_agy_transcript(
+                            cid, agy_dir=id_path.parent, member_stem=id_path.stem
+                        )
+                    ):
                         add_path(tp)
             history_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-ids"
@@ -509,7 +512,11 @@ def list_saved_member_transcript_files(
             if history_path.is_file():
                 for line in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
                     cid = line.strip()
-                    if cid and (tp := find_agy_transcript(cid, agy_dir=id_path.parent, member_stem=id_path.stem)):
+                    if cid and (
+                        tp := find_agy_transcript(
+                            cid, agy_dir=id_path.parent, member_stem=id_path.stem
+                        )
+                    ):
                         add_path(tp)
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
@@ -540,7 +547,11 @@ def list_saved_member_transcript_files(
                     if isinstance(payload, dict):
                         if isinstance(link := payload.get("transcript_link"), str) and link:
                             add_path(Path(link))
-                        if isinstance(cid := payload.get("id"), str) and cid and session_file.parent.is_dir():
+                        if (
+                            isinstance(cid := payload.get("id"), str)
+                            and cid
+                            and session_file.parent.is_dir()
+                        ):
                             for match in session_file.parent.rglob(f"{cid}.jsonl"):
                                 if "subagents" not in match.parts:
                                     add_path(match)
@@ -548,7 +559,9 @@ def list_saved_member_transcript_files(
                 session_directory, workgroup_name, agent_name, ".history-sessions"
             )
             if history_file.is_file():
-                for raw_line in history_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                for raw_line in history_file.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines():
                     try:
                         payload = json.loads(raw_line)
                     except ValueError:
@@ -556,7 +569,11 @@ def list_saved_member_transcript_files(
                     if isinstance(payload, dict):
                         if isinstance(link := payload.get("transcript_link"), str) and link:
                             add_path(Path(link))
-                        if isinstance(cid := payload.get("id"), str) and cid and session_file.parent.is_dir():
+                        if (
+                            isinstance(cid := payload.get("id"), str)
+                            and cid
+                            and session_file.parent.is_dir()
+                        ):
                             for match in session_file.parent.rglob(f"{cid}.jsonl"):
                                 if "subagents" not in match.parts:
                                     add_path(match)
@@ -566,7 +583,9 @@ def list_saved_member_transcript_files(
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            rollouts = [r for r in member_record_files(session_directory, id_path) if r.suffix == ".jsonl"]
+            rollouts = [
+                r for r in member_record_files(session_directory, id_path) if r.suffix == ".jsonl"
+            ]
             for rollout in rollouts:
                 add_path(rollout)
             if not rollouts and id_path.is_file() and (id_path.parent / "sessions").is_dir():
@@ -665,7 +684,9 @@ def format_jsonl_messages(path: Path, *, max_bytes: int | None = DORMANT_JSONL_T
                 elif ptype == "reasoning":
                     summary_txt = extract_content_text(payload.get("summary"))
                     if summary_txt:
-                        summary_lines = [ln.strip() for ln in summary_txt.splitlines() if ln.strip()]
+                        summary_lines = [
+                            ln.strip() for ln in summary_txt.splitlines() if ln.strip()
+                        ]
                         if summary_lines:
                             has_codex_response_items = True
                             chunks.append(f"  \x1b[2;3m· {summary_lines[-1][:120]}\x1b[0m")

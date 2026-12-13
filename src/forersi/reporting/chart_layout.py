@@ -159,7 +159,9 @@ def build_resource_ledger(
         is_settled = item.status in ("mature", "retired", "rejected")
 
         if include_stage_history and item.prior_stage_evaluations:
-            specs: list[tuple[int | None, bool, float | None, int | None, int | None, int, int]] = []
+            specs: list[
+                tuple[int | None, bool, float | None, int | None, int | None, int, int]
+            ] = []
             for stage_rec in item.prior_stage_evaluations:
                 stage_idx = stage_rec.stage - 1
                 raw_u = (
@@ -221,7 +223,11 @@ def build_resource_ledger(
             rem_tokens = node_tokens
             for pos, (stg, plc, mat, estep, ndur, wgt, comp_u) in enumerate(specs):
                 if pos == len(specs) - 1:
-                    c_part, t_part, tok_part = max(0.0, rem_cost), max(0, rem_turns), max(0, rem_tokens)
+                    c_part, t_part, tok_part = (
+                        max(0.0, rem_cost),
+                        max(0, rem_turns),
+                        max(0, rem_tokens),
+                    )
                 else:
                     ratio = wgt / max(1, total_weight)
                     c_part = round(node_cost * ratio, 6)
@@ -259,9 +265,7 @@ def build_resource_ledger(
                 else (item.completed_at_seconds if is_settled else None)
             )
             comp_u = (
-                item.total_experiment_unit_seconds()
-                if item.total_experiment_seconds() > 0
-                else 0
+                item.total_experiment_unit_seconds() if item.total_experiment_seconds() > 0 else 0
             )
             entries.append(
                 NodeResourceEntry(
@@ -300,9 +304,7 @@ def build_chart_session_meta(
         (usage.experiment_unit_seconds or usage.experiment_seconds)
         if usage is not None
         else sum(
-            it.total_experiment_unit_seconds()
-            for it in items
-            if it.total_experiment_seconds() > 0
+            it.total_experiment_unit_seconds() for it in items if it.total_experiment_seconds() > 0
         )
     )
     return ChartSessionMeta(
@@ -500,7 +502,12 @@ def abbreviate_mechanism_label(raw_title: str) -> str:
 def humanize_identifier(raw: str) -> str:
     """Convert pure lowercase `snake_case` tokens to clean publication Title Case."""
     stripped = raw.strip()
-    if not stripped or contains_cjk(stripped) or "_" not in stripped or stripped != stripped.lower():
+    if (
+        not stripped
+        or contains_cjk(stripped)
+        or "_" not in stripped
+        or stripped != stripped.lower()
+    ):
         return stripped
     words = [part for part in stripped.split("_") if part]
     if not words:
@@ -636,7 +643,9 @@ def select_milestone_chain(
                 or not has_adopted_gain
                 or all(
                     not is_better(scale.to_y(later.measurement.value), cand_y)
-                    and not (later.adopted and abs(scale.to_y(later.measurement.value) - cand_y) <= 1e-6)
+                    and not (
+                        later.adopted and abs(scale.to_y(later.measurement.value) - cand_y) <= 1e-6
+                    )
                     for later in valid[pos + 1 :]
                     if later.measurement.value is not None
                 )
@@ -706,9 +715,7 @@ def compute_search_frontier(
             if maximize
             else min(candidates, key=lambda item: item[0])
         )
-        improved = best_y is None or (
-            top_y > best_y + 1e-9 if maximize else top_y < best_y - 1e-9
-        )
+        improved = best_y is None or (top_y > best_y + 1e-9 if maximize else top_y < best_y - 1e-9)
         if improved:
             delta = 0.0 if best_y is None else abs(top_y - best_y)
             best_y = top_y
@@ -1127,10 +1134,14 @@ def place_search_callouts(
         for px, py in (axis.transData.transform((s.x, s.y)) for s in non_baseline)
     ]
     all_ys = [
-        *( [scale.baseline_y] if scale.baseline_y is not None else [] ),
+        *([scale.baseline_y] if scale.baseline_y is not None else []),
         *(s.y for s in non_baseline),
     ]
-    jump_weights = compute_inflection_weights(all_ys)[1:] if len(all_ys) > len(non_baseline) else compute_inflection_weights([s.y for s in non_baseline])
+    jump_weights = (
+        compute_inflection_weights(all_ys)[1:]
+        if len(all_ys) > len(non_baseline)
+        else compute_inflection_weights([s.y for s in non_baseline])
+    )
     chosen_idx = select_spaced_indices(
         step_pixels,
         jump_weights,
@@ -1146,9 +1157,7 @@ def place_search_callouts(
     axes_bbox = axis.get_window_extent(renderer)
     safe_top = axes_bbox.y1 - 4.0
     safe_bottom = (
-        safe_bottom_px
-        if safe_bottom_px is not None
-        else axes_bbox.y0 + axes_bbox.height * 0.06
+        safe_bottom_px if safe_bottom_px is not None else axes_bbox.y0 + axes_bbox.height * 0.06
     )
 
     ring_pixels: list[Point2D] = [
@@ -1879,7 +1888,9 @@ def shorten_item_label(
 
     if best_split is None:
         total_units = visual_text_units(cleaned)
-        split_budget = min(max_units, total_units * 0.54) if total_units <= max_units * 1.85 else max_units
+        split_budget = (
+            min(max_units, total_units * 0.54) if total_units <= max_units * 1.85 else max_units
+        )
         acc = 0.0
         best_split = len(cleaned)
         for idx, ch in enumerate(cleaned):

@@ -127,8 +127,7 @@ class SelectableBody(Static):
         width = self.content_size.width or max(20, self.app.size.width - 4)
         extracted = selection.extract(str(self.ensure_visual(width)))
         cleaned = "\n".join(
-            "" if not line.strip() else line.rstrip()
-            for line in extracted.splitlines()
+            "" if not line.strip() else line.rstrip() for line in extracted.splitlines()
         )
         return cleaned, "\n"
 
@@ -151,16 +150,12 @@ class MaxWidthBlock:
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         """Yield wrapped lines capped at `self.max_width` (or `options.max_width` when `None`)."""
         effective = (
-            options.max_width
-            if self.max_width is None
-            else min(options.max_width, self.max_width)
+            options.max_width if self.max_width is None else min(options.max_width, self.max_width)
         )
         inner_width = max(16, effective - len(self.indent))
         prefix = Segment(self.indent) if self.indent else None
         newline = Segment.line()
-        lines = console.render_lines(
-            self.renderable, options.update_width(inner_width), pad=False
-        )
+        lines = console.render_lines(self.renderable, options.update_width(inner_width), pad=False)
         while lines and not any(segment.text.strip() for segment in lines[0]):
             lines.pop(0)
         while lines and not any(segment.text.strip() for segment in lines[-1]):
@@ -205,9 +200,7 @@ class DisclosureBody:
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         """Yield trimmed lines of `self.renderable` prefixed with `  │ `."""
         inner_width = max(12, options.max_width - 4)
-        lines = console.render_lines(
-            self.renderable, options.update_width(inner_width), pad=False
-        )
+        lines = console.render_lines(self.renderable, options.update_width(inner_width), pad=False)
         while lines and not any(segment.text.strip() for segment in lines[0]):
             lines.pop(0)
         while lines and not any(segment.text.strip() for segment in lines[-1]):
@@ -312,9 +305,7 @@ class ProseText(Text):
         wrap_justify: JustifyMethod = justify or self.justify or "left"
         wrap_overflow: OverflowMethod = overflow or self.overflow or "fold"
         effective_no_wrap = (
-            (self.no_wrap if no_wrap is None else no_wrap)
-            or False
-            or overflow == "ignore"
+            (self.no_wrap if no_wrap is None else no_wrap) or False or overflow == "ignore"
         )
         lines = Lines()
         for line in self.split(allow_blank=True):
@@ -483,7 +474,9 @@ LATEX_INLINE_DOLLAR_RE = re.compile(
     r"(?<!\\)(?<!\$)\$(?!\$)(?!\s)([^\n$]{1,180}?)(?<!\s)(?<!\\)\$(?![0-9$])"
 )
 PURE_CURRENCY_SPAN_RE = re.compile(r"^[0-9][0-9,]*(?:\.[0-9]+)?(?:\s*[A-Za-z]{0,4})?$")
-CURRENCY_LEAD_PROSE_RE = re.compile(r"^[0-9][0-9,]*(?:\.[0-9]+)?[KMBkmb]?(?:\s+USD)?[\s，。、；：）)]")
+CURRENCY_LEAD_PROSE_RE = re.compile(
+    r"^[0-9][0-9,]*(?:\.[0-9]+)?[KMBkmb]?(?:\s+USD)?[\s，。、；：）)]"
+)
 COMPOUND_MATH_EXPR_RE = re.compile(r"[+\-=/ ]")
 COMPACT_SCRIPT_TOKEN_RE = re.compile(r"^[^\s+\-=/(),]+$")
 SIMPLE_ALNUM_TOKEN_RE = re.compile(r"^[A-Za-z0-9]+$")
@@ -745,7 +738,9 @@ LATEX_COMMAND_SYMBOLS: dict[str, str] = {
 }
 
 
-def extract_balanced_group(text: str, pos: int, open_ch: str = "{", close_ch: str = "}") -> tuple[str, int] | None:
+def extract_balanced_group(
+    text: str, pos: int, open_ch: str = "{", close_ch: str = "}"
+) -> tuple[str, int] | None:
     """Read a balanced `{...}` or `[...]` group at `pos`, returning `(inner_content, next_pos)`."""
     while pos < len(text) and text[pos] == " ":
         pos += 1
@@ -1029,8 +1024,7 @@ def render_markdown_math(source: str) -> str:
 
     parts = CODE_SPAN_OR_FENCE_RE.split(source)
     return "".join(
-        chunk if idx % 2 == 1 else convert_chunk(chunk)
-        for idx, chunk in enumerate(parts)
+        chunk if idx % 2 == 1 else convert_chunk(chunk) for idx, chunk in enumerate(parts)
     )
 
 
@@ -1129,7 +1123,11 @@ def renderable_to_selectable_text(
     width: int,
 ) -> Text:
     """Flatten `renderable` at `width` into a `rich.text.Text` preserving styles and `@click` meta."""
-    if isinstance(renderable, Text) and "\n" not in renderable.plain and renderable.cell_len <= width:
+    if (
+        isinstance(renderable, Text)
+        and "\n" not in renderable.plain
+        and renderable.cell_len <= width
+    ):
         return renderable
     lines = console.render_lines(
         renderable, console.options.update_width(max(20, width)), pad=False

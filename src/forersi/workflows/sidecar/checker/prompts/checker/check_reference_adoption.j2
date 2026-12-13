@@ -1,0 +1,15 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Audit the proposed `--reference` frontier adoption plan against task revision {{ revision }} (`{{ task_file }}`).
+- Target session root: `{{ target_session_dir }}`
+- Attached `--reference` sessions:
+{% for ref in reference_sessions %}- `{{ ref.name }}`: `{{ ref.directory }}` (explorations: `{{ ref.explorations_dir }}`, workspaces: `{{ ref.workspaces_dir }}`)
+{% endfor %}
+
+Proposed adoption plan:
+{{ plan_summary }}
+
+Re-anchor your blind audit on primary provenance and benchmark parity: read `{{ task_file }}` and inspect the referenced `--reference` `lineage.sqlite3`, `record.md`, `artifacts/`, and workspaces/patches directly to confirm that adopted nodes exist, match the current task's fixed invariants, hardware/dataset regime, and metric definitions without stale or truncated numbers, and reconstruct cleanly before calling `{{ tool }}(approved=..., reason=...)`.

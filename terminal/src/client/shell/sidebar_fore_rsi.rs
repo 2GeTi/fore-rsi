@@ -252,12 +252,16 @@ pub(in crate::client::shell) fn has_workflow_agent_panes(snapshot: &ClientShellS
 
 /// Return whether any workflow-managed pane owns a live agent in an active execution state.
 pub(in crate::client::shell) fn has_active_workflow_agents(snapshot: &ClientShellSnapshot) -> bool {
+    match workflow_status_token(snapshot) {
+        Some("running") => return true,
+        Some(
+            "paused" | "stopped" | "stopped_budget" | "stopped_deadline" | "stopped_condition"
+            | "completed" | "failed" | "interrupted",
+        ) => return false,
+        _ => {}
+    }
     snapshot.panes.iter().any(|pane| {
-        if !snapshot
-            .agents
-            .iter()
-            .any(|agent| agent.pane_id == pane.pane_id)
-        {
+        if token(&pane.tokens, INNER_SESSION_TOKEN).is_some() {
             return false;
         }
         let is_workflow_member = token(&pane.tokens, GROUP_TOKEN).is_some()
@@ -456,6 +460,55 @@ fn is_confirming_finish(session_dir: &str) -> bool {
             None => false,
         }
     })
+}
+
+/// Return the earliest optimistic sidebar badge deadline (`Confirm`, `Resuming…`, `Pausing…`, view switch).
+pub(in crate::client::shell) fn next_optimistic_deadline() -> Option<std::time::Instant> {
+    let mut earliest: Option<std::time::Instant> = None;
+    let mut consider = |candidate: Option<std::time::Instant>| {
+        if let Some(deadline) = candidate {
+            earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+        }
+    };
+    consider(RESUMING_SESSION.with(|s| s.borrow().as_ref().map(|(_, u)| *u)));
+    consider(STOPPING_SESSION.with(|s| s.borrow().as_ref().map(|(_, _, u)| *u)));
+    consider(CONFIRM_FINISH_SESSION.with(|s| s.borrow().as_ref().map(|(_, u)| *u)));
+    consider(OPTIMISTIC_VIEWED_INNER.with(|s| s.borrow().as_ref().map(|(_, _, u)| *u)));
+    earliest
+}
+
+/// Clear expired optimistic sidebar badge deadlines and return `true` when any expired.
+pub(in crate::client::shell) fn expire_optimistic_deadlines(now: std::time::Instant) -> bool {
+    let mut expired = false;
+    RESUMING_SESSION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(_, u)| now >= *u) {
+            *guard = None;
+            expired = true;
+        }
+    });
+    STOPPING_SESSION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(_, _, u)| now >= *u) {
+            *guard = None;
+            expired = true;
+        }
+    });
+    CONFIRM_FINISH_SESSION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(_, u)| now >= *u) {
+            *guard = None;
+            expired = true;
+        }
+    });
+    OPTIMISTIC_VIEWED_INNER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(_, _, u)| now >= *u) {
+            *guard = None;
+            expired = true;
+        }
+    });
+    expired
 }
 
 #[derive(Clone, Copy)]
@@ -1248,13 +1301,18 @@ fn navigation_rows<'a>(
 
     if workflow_sidebar {
         let mut catalog = parse_inner_catalog(snapshot);
-        for extra in extra_inner_names {
-            if !catalog.iter().any(|entry| entry.name == extra) {
-                catalog.push(InnerCatalogEntry {
-                    name: extra,
-                    node_badge: "",
-                    live: false,
-                });
+        let has_authoritative_catalog = progress_pane(snapshot)
+            .and_then(|pane| token(&pane.tokens, INNER_CATALOG_TOKEN))
+            .is_some();
+        if !has_authoritative_catalog {
+            for extra in extra_inner_names {
+                if !catalog.iter().any(|entry| entry.name == extra) {
+                    catalog.push(InnerCatalogEntry {
+                        name: extra,
+                        node_badge: "",
+                        live: false,
+                    });
+                }
             }
         }
         if !catalog.is_empty() {
@@ -1542,14 +1600,18 @@ fn render_row(
                     ),
                 ) if !is_global_entry => Some("paused"),
                 (
-                    Some("running" | "queued" | "pausing"),
+                    Some("running" | "queued" | "ready" | "pausing"),
                     Some(
                         "paused" | "stopped" | "stopped_budget" | "stopped_deadline"
                         | "interrupted" | "failed" | "completed" | "stopped_condition",
                     ),
                 ) if is_global_entry => {
                     if agent.is_none() || pane.terminal_id.is_empty() {
-                        Some("paused")
+                        if matches!(session_wf_status, Some("completed" | "stopped_condition")) {
+                            Some("retired")
+                        } else {
+                            Some("paused")
+                        }
                     } else {
                         Some("ready")
                     }
@@ -1863,7 +1925,8 @@ pub(crate) fn render_sidebar(
             }
             NavigationRow::Member { member, .. } => reveal_focused && member.pane.focused,
             NavigationRow::InnerProgress { focused, .. } => reveal_focused && *focused,
-            NavigationRow::Group { .. } | NavigationRow::InnerSession { .. } => false,
+            NavigationRow::InnerSession { active, .. } => reveal_focused && *active,
+            NavigationRow::Group { .. } => false,
         });
         if let Some(target) = target {
             *state.workspace_scroll = super::scroll::list_scroll_start_to_reveal(
@@ -2735,8 +2798,8 @@ fn workflow_member_sort_key(member_name: Option<&str>) -> (u8, u64, &str) {
     };
     let role_rank = match prefix {
         "coordinator" => 0,
-        "supervisor" | "watchdog" => 1,
-        "designer" | "explorer" => 2,
+        "supervisor" | "watchdog" | "auditor" => 1,
+        "designer" | "explorer" | "curator" | "verifier" => 2,
         "checker" => 3,
         "experimenter" => 4,
         _ => 5,
@@ -2754,8 +2817,11 @@ fn localized_group_label(label: &str, is_zh: bool) -> Cow<'_, str> {
     match label {
         "global" => Cow::Borrowed("全局"),
         "watchdogs" => Cow::Borrowed("巡检池"),
+        "auditors" => Cow::Borrowed("稽核池"),
         "supervisors" => Cow::Borrowed("监督池"),
         "explorers" => Cow::Borrowed("探索池"),
+        "curators" => Cow::Borrowed("编纂池"),
+        "verifiers" => Cow::Borrowed("核验池"),
         "designers" => Cow::Borrowed("设计池"),
         "checkers" => Cow::Borrowed("审查池"),
         "experimenters" => Cow::Borrowed("实验池"),

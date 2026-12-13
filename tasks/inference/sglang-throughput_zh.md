@@ -1,48 +1,35 @@
-# SGLang 吞吐优化
+# SGLang 吞吐优化（TP2）
 
 [English](sglang-throughput.md) | 简体中文
 
+在单服务最多 2 张 NVIDIA A100（`TP=2`）的部署预算内，优化 SGLang 上 BF16 `Qwen/Qwen3.5-35B-A3B` 在并发 1 与 16 下的输出吞吐与每输出 token 延迟（TPOT）。
+
 ## 任务要求
 
-- 目标模型：`Qwen/Qwen3.5-35B-A3B`，保持 BF16 精度。[固定]
-- 推理引擎：SGLang（使用运行环境自带的 CUDA 工具链）。[固定]
-- 优化目标：在请求并发 1 和 16 下提高输出吞吐量（tokens/s），降低每输出 token 平均耗时（TPOT，ms/token），两个并发档位分别报告。[固定]
-- 初始配置：双卡张量并行（`TP=2`），上下文长度 `262,144`。在满足固定前提与评测负载的条件下，可调整并行方案、上下文长度、缓存组织与执行编排。
-- 单实例部署上限：最多使用单机 2 张 NVIDIA A100 GPU、32 核 CPU 与 250G 主机内存。[固定]
-- 实验资源：全队并行实验最多同时使用 4 张 NVIDIA A100 GPU；算子与正确性检查可只用 1 张 GPU。[固定]
-- 允许修改的范围：在固定约束与授权资源内，可修改任意层级的算法、内核、辅助模型与启动配置。
-- 时间预算：总计 24 小时。[固定]
-- 记录语言：所有面向读者的文本（任务目标、方案说明与结论、实验报告、巡查报告）均使用简洁通顺的简体中文；命令行参数、指标名、代码标识符与路径保留原名。
+- 模型与引擎：`Qwen/Qwen3.5-35B-A3B`（保持 BF16 精度），基于 SGLang 运行，上下文窗口 `262,144`。
+- 优化指标：提高并发 1 与 16 下的输出吞吐（tokens/s），降低每输出 token 平均耗时（TPOT，ms/token），两档并发分别报告。
+- 硬件预算：单服务最多使用 2 张 NVIDIA A100 GPU、32 核 CPU 与 250 GB 内存；全队并行实验最多同时使用 4 张 A100（算子微探针可单卡运行）。
+- 可改范围：双卡 BF16 预算内的算法、算子内核、缓存布局、调度策略、投机机制、并行方式与启动参数。
+- 评测规范：常规吞吐测 `random`，多轮会话验收测 `StudyChat`，可能影响生成质量的改动加测 `GSM8K`；数据集、请求数、随机种子与采样参数保持与 `#0` 一致。
+- 时间预算：24 小时。
 
 ## Agent 团队
 
-配置 4 个 Explorer、弹性 Checker 审查池（`quota = "unlimited"`）、最多 4 个 Experimenter 与 1 个 Watchdog；单成员上下文窗口设为 500K token（`context_window_tokens = 500000`），达到 80% 自动压缩（`auto_compact_percent = 80`）。
+4 个 Explorer、最多 4 个 Experimenter、1 个 Checker 与 1 个 Watchdog。
 
-## 测量规范
+## 启动候选服务
 
-- 常规吞吐评测使用 `random`（并发 1 与 16），多轮对话与最终验收使用 `StudyChat`，可能影响生成质量的改动加跑 `GSM8K`。
-- 候选方案与对照保持相同数据集、请求区间、随机种子、并发数与采样参数，各指标分别报告，不折算成单一加权分。
-
-## 公共环境变量
-
-把每个节点的评测产物写入其专属 `artifacts/` 目录（环境已预置 `WANDB_API_KEY`）：
+在候选 SGLang 代码目录与分配的 GPU 上使用独立端口和 `ITERATION` 启动服务：
 
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
 export ARTIFACTS_DIR="${ARTIFACTS_DIR:?请设为当前探索条目的 artifacts/ 目录}"
-export WANDB_PROJECT="forersi-inference"
-export WANDB_GROUP="qwen35-sglang-a100-bf16"
-mkdir -p "$ARTIFACTS_DIR"
-```
-
-## 启动候选服务
-
-在候选 SGLang 源码目录与分配的 GPU 上启动服务（并行实例使用不同端口与 `ITERATION`）：
-
-```bash
 export ITERATION="tp2-bf16"
 export SGLANG_PORT=30000
 export MODEL_SERVICE_URL="http://127.0.0.1:${SGLANG_PORT}/v1/chat/completions"
+export WANDB_PROJECT="forersi-inference"
+export WANDB_GROUP="qwen35-sglang-a100-bf16"
+mkdir -p "$ARTIFACTS_DIR"
 
 PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
   python -m sglang.launch_server \
@@ -53,7 +40,7 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
 
 ## 运行评测
 
-### 常规吞吐评测：random
+### 常规吞吐（`random`）
 
 ```bash
 for concurrency in 1 16; do
@@ -68,7 +55,7 @@ for concurrency in 1 16; do
 done
 ```
 
-### 多轮对话与最终验收：StudyChat
+### 多轮会话验收（`StudyChat`）
 
 ```bash
 for concurrency in 1 16; do
@@ -82,7 +69,7 @@ for concurrency in 1 16; do
 done
 ```
 
-### 回答质量核验（按需）：GSM8K
+### 生成质量核验（`GSM8K`）
 
 ```bash
 foretoken eval --url "$MODEL_SERVICE_URL" --model "$MODEL_ID" \

@@ -30,14 +30,14 @@ forersi --session sglang-throughput
 
 # Explicitly start a new inference session with backend, model, and task file (requires an unused session name)
 forersi run --session sglang-throughput \
-  --workflow inference \
+  --workflow task-inference \
   --harness pi \
   --model gpt-5.4 \
   --task tasks/inference/sglang-throughput.md
 
 # Start a fresh session with one or more prior sessions visible as read-only references
 forersi --session sglang-round2 \
-  --workflow inference \
+  --workflow task-inference \
   --reference sglang-throughput sglang-baseline-exp \
   --task tasks/inference/sglang-throughput.md
 ```
@@ -143,14 +143,14 @@ forersi delete --session sglang-throughput
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | Built-in workflow (`default`, `inference`, `knowledge`, or `rsi-default`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | Self-declared built-in workflow (`task-default`, `task-inference`, `rsi-default`, `sidecar-checker`, `sidecar-watchdog`, or `sidecar-knowledge`), installed `forersi.workflows` plugin, workflow directory containing `workflow.py` (with optional `agents/`, `subflows/`, sibling `.py` modules, `prompts/`, and `knowledge_base/`), `<path/to/file.py>[:ClassName]` module, or Python `module:ClassName` target |
 | `--task PATH` | None | Markdown task file resolved relative to the current working directory and sent automatically to the entry agent at startup |
 | `--reference SESSION [SESSION ...]` | None | One or more existing prior session names exposed read-only (`report.md`, `explorations/`, `workspaces/`, `knowledge_base/`, `shared/`) so the new team can seed `#0` directly from the strongest compatible node (reconstructing reclaimed checkouts from `workspace.patch` when needed without re-running `#0` benchmarks), adopt complementary `mature` frontier nodes and `knowledge_base/` entries, or inspect code and findings without mutating earlier sessions. Accepts space-separated names (`--reference s1 s2`) or repeated `--reference` flags |
 | `--harness {pi,codex,claude,agy}` | `pi` | Default native agent CLI runtime for the entry agent and roles without an explicit `harness` allocation (`antigravity` is also accepted as an alias) |
-| `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `default`) |
+| `--model STR` | Backend default | Model identifier passed to the entry agent (such as the Coordinator in `task-default`) |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Reasoning effort level passed to the entry agent |
 | `--max-attempts INT` | `3` | Maximum attempts (minimum `1`, including the initial try) per required tool submission, direction proposal round, implementation review, or cumulative workgroup finish review |
-| `--max-rounds-without-progress N` | `3` | Positive integer setting how many consecutive rounds without Checker-verified progress an exploration branch may run before stopping in `default` |
+| `--max-rounds-without-progress N` | `3` | Positive integer setting how many consecutive rounds without Checker-verified progress an exploration branch may run before stopping in `task-default` |
 
 ### Logging options
 
@@ -197,6 +197,9 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 │   └── experiment_runbook.md
 ├── workspaces/
 │   └── <id>-<name>/
+├── subworkflows/
+│   ├── sidecar-checker/
+│   └── sidecar-watchdog/
 ├── watchdog/
 │   ├── published.json
 │   └── <watchdog>-review-<n>.md
@@ -225,12 +228,13 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 
 | Path | Contents |
 | --- | --- |
-| `report.md` | Live task report with exploration table, baseline `#0` comparisons, and chart embeds (`default` workflow) |
-| `report_assets/` | Generated PNG milestone and search charts (`default` workflow) |
-| `explorations/lineage.sqlite3` | SQLite database backing the exploration graph, measurements, and live scheduling status, paired with `explorations/frontier_brief.md` rendering the multi-hop exploration graph, all `mature` nodes with Pareto multi-metric summaries, active and recent branches, and synthesis context (`default` workflow) |
+| `report.md` | Live task report with exploration table, baseline `#0` comparisons, and chart embeds (`task-default` workflow) |
+| `report_assets/` | Generated PNG milestone and search charts (`task-default` workflow) |
+| `explorations/lineage.sqlite3` | SQLite database backing the exploration graph, measurements, and live scheduling status, paired with `explorations/frontier_brief.md` rendering the multi-hop exploration graph, all `mature` nodes with Pareto multi-metric summaries, active and recent branches, and synthesis context (`task-default` workflow) |
 | `explorations/<id>-<name>/` | Per-exploration directory containing `progress.md`, `record.md`, `experiment_report.md`, `experiment_report.json`, per-item `artifacts/`, and `workspace.patch` when a retired workspace is reclaimed |
 | `shared/` | Cross-workgroup message space holding reusable `target_profile.md`, `experiment_runbook.md`, steady-state `profiles/`, and shared `benchmarks/` |
-| `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`default` workflow) |
+| `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`task-default` workflow) |
+| `subworkflows/` | Companion sidecar (`sidecar-checker`, `sidecar-watchdog`) and child subworkflow sessions mounted inside the parent session |
 | `watchdog/` | `published.json` index and Watchdog Markdown review files (`<watchdog>-review-<n>.md`) |
 | `knowledge_base/` | Optional session-distilled `knowledge/` (verified domain mechanisms and falsified hypotheses) and `meta-knowledge/` (Watchdog and team process lessons), sharing the same 5-section Markdown layout as built-in workflow baselines |
 | `runtime/workflow.json` | Session name, workflow target, selected harness, bound `cache_dir`, recorded state, and host process PID and creation timestamp |

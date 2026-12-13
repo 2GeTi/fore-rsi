@@ -87,7 +87,7 @@ class CachedChildStats:
     """Cached SQLite pool counts, session knowledge count, and 1-line outcome for a child directory."""
 
     db_sig: tuple[int, int] | None
-    kb_sig: tuple[int, int] | None
+    kb_sig: tuple[tuple[str, int, int], ...] | None
     total_nodes: int
     mature_nodes: int
     knowledge_count: int
@@ -307,9 +307,9 @@ def summarize_inner_sessions(
         else:
             wf_info = read_observed_workflow_session(sdir)
             raw_wf = read_raw_workflow_record(sdir) or {}
-            raw_state = str(
-                (wf_info or {}).get("state") or raw_wf.get("state") or ""
-            ).strip().lower()
+            raw_state = (
+                str((wf_info or {}).get("state") or raw_wf.get("state") or "").strip().lower()
+            )
             wf_name = str(
                 (wf_info or {}).get("workflow_name")
                 or raw_wf.get("workflow_name")
@@ -491,11 +491,7 @@ def collect_baseline_reference_bindings(
         ref_dir_raw = str(entry.get("directory") or "").strip()
         if not ref_name:
             continue
-        ref_dir = (
-            Path(ref_dir_raw).resolve()
-            if ref_dir_raw
-            else (output_root / ref_name).resolve()
-        )
+        ref_dir = Path(ref_dir_raw).resolve() if ref_dir_raw else (output_root / ref_name).resolve()
         if ref_dir == session_root:
             continue
         ref_raw_wf = read_raw_workflow_record(ref_dir) if ref_dir.is_dir() else None
@@ -633,16 +629,18 @@ def resolve_child_metadata(
     raw_wf = read_raw_workflow_record(sdir) or {}
     wf_info = read_observed_workflow_session(sdir)
     wf_name = str(
-        raw_wf.get("workflow_name")
-        or (bound_sub.workflow_name if bound_sub else "")
-        or ""
+        raw_wf.get("workflow_name") or (bound_sub.workflow_name if bound_sub else "") or ""
     ).strip()
-    state_val = str(
-        (wf_info or {}).get("state")
-        or raw_wf.get("state")
-        or (bound_sub.state if bound_sub else "")
-        or "completed"
-    ).strip().lower()
+    state_val = (
+        str(
+            (wf_info or {}).get("state")
+            or raw_wf.get("state")
+            or (bound_sub.state if bound_sub else "")
+            or "completed"
+        )
+        .strip()
+        .lower()
+    )
     stats = inspect_child_stats(sdir, stats_cache=stats_cache)
     summary_val = (bound_sub.summary if (bound_sub and bound_sub.summary) else "") or (
         stats.outcome_summary if state_val != "running" else ""
@@ -672,19 +670,12 @@ def inspect_child_stats(
         db_sig = (st.st_mtime_ns, st.st_size)
 
     kb_root = session_directory / "knowledge_base"
-    kb_sig: tuple[int, int] | None = None
+    kb_store: KnowledgeBase | None = None
+    kb_sig: tuple[tuple[str, int, int], ...] | None = None
     if kb_root.is_dir():
-        max_mtime = 0
-        idx_count = 0
-        for idx_file in (
-            kb_root / "knowledge" / "index.md",
-            kb_root / "meta-knowledge" / "index.md",
-        ):
-            with suppress(OSError):
-                ist = idx_file.stat()
-                max_mtime = max(max_mtime, ist.st_mtime_ns)
-                idx_count += 1
-        kb_sig = (max_mtime, idx_count)
+        with suppress(Exception):
+            kb_store = KnowledgeBase(session_directory)
+            kb_sig = kb_store.session_signature()
 
     cached = stats_cache.get(session_directory) if stats_cache is not None else None
     if cached is not None and cached.db_sig == db_sig and cached.kb_sig == kb_sig:
@@ -706,9 +697,8 @@ def inspect_child_stats(
                 latest_mature_summary = first_line[:160]
 
     knowledge_count = 0
-    if kb_sig is not None:
+    if kb_store is not None:
         with suppress(Exception):
-            kb_store = KnowledgeBase(session_directory)
             knowledge_count = len(kb_store.list_session(KNOWLEDGE_KIND)) + len(
                 kb_store.list_session(META_KNOWLEDGE_KIND)
             )

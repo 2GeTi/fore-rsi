@@ -587,20 +587,41 @@ fn parse_dormant_ansi_lines(raw: &str) -> Vec<Line<'static>> {
         let mut plain = String::new();
         let mut chars = clean_line.chars().peekable();
         while let Some(ch) = chars.next() {
-            if ch == '\x1b' && chars.peek() == Some(&'[') {
-                let _ = chars.next();
-                if !plain.is_empty() {
-                    spans.push(Span::styled(std::mem::take(&mut plain), style));
-                }
-                let mut seq = String::new();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        if c == 'm' {
-                            style = apply_ansi_sgr(style, &seq);
+            if ch == '\x1b' {
+                match chars.peek().copied() {
+                    Some('[') => {
+                        let _ = chars.next();
+                        if !plain.is_empty() {
+                            spans.push(Span::styled(std::mem::take(&mut plain), style));
                         }
-                        break;
+                        let mut seq = String::new();
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                if c == 'm' {
+                                    style = apply_ansi_sgr(style, &seq);
+                                }
+                                break;
+                            }
+                            seq.push(c);
+                        }
                     }
-                    seq.push(c);
+                    Some(']') => {
+                        let _ = chars.next();
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                                let _ = chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some('(' | ')' | '*' | '+') => {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                    }
+                    _ => {}
                 }
             } else {
                 plain.push(ch);

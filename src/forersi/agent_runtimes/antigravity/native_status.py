@@ -201,9 +201,7 @@ def stage_windows_runner(directory: Path) -> Path:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
-        with NamedTemporaryFile(
-            dir=directory, mode="wb", delete_on_close=False
-        ) as temporary:
+        with NamedTemporaryFile(dir=directory, mode="wb", delete_on_close=False) as temporary:
             temporary_path = Path(temporary.name)
             temporary.write(content)
             temporary.close()

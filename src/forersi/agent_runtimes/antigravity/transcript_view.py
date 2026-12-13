@@ -129,9 +129,7 @@ def format_native_transcript(
 def extract_thinking_headline(raw_thinking: str) -> str:
     """Return a concise single-line progress thought from an `agy` `thinking` block."""
     candidates = [
-        line.strip(" -*#\t>")
-        for line in raw_thinking.splitlines()
-        if line.strip(" -*#\t>")
+        line.strip(" -*#\t>") for line in raw_thinking.splitlines() if line.strip(" -*#\t>")
     ]
     if not candidates:
         return ""
@@ -185,9 +183,8 @@ def format_transcript_tool_call(call: dict[str, object], *, server_name: str = "
         cmd_hint = f" \x1b[2m$ {cmd}\x1b[0m" if cmd else ""
         return f"  \x1b[34m• {title}\x1b[0m{cmd_hint}"
     if raw_name in ("grep_search", "find_by_name", "list_dir"):
-        query = (
-            decode_transcript_arg(str(args.get("Query") or ""))
-            or decode_transcript_arg(str(args.get("Pattern") or ""))
+        query = decode_transcript_arg(str(args.get("Query") or "")) or decode_transcript_arg(
+            str(args.get("Pattern") or "")
         )
         scope = compact_transcript_path(
             decode_transcript_arg(

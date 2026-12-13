@@ -1,0 +1,8 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "task-default/explorer/prepare_baseline.j2" %}
+{% block baseline_domain_guidance %}
+Define `target_metrics` across every required concurrency and metric (throughput, TTFT, ITL/TPOT, tail interactivity, and accuracy where applicable), and specify warm evaluation across target concurrencies (resetting runtime caches between runs where applicable) plus zero-error, full non-truncated request/output-token workload completion parity vs `#0`, and task quality/accuracy invariants in `experiment_spec`.
+{% endblock %}

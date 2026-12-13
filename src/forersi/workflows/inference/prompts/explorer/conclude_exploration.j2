@@ -1,7 +1,0 @@
-{#
-SPDX-License-Identifier: Apache-2.0
-SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
-#}
-{% extends "default/explorer/conclude_exploration.j2" %}
-{% block conclusion_integrity_checks %}Confirm full non-truncated request and output-token completion vs `#0` (zero request errors, zero grace-period cancellations), numerical/accuracy invariants, and active fast-path execution without silent fallbacks or graph breaks across tested concurrencies (updating `{{ target_profile_path }}` if a `mature` win shifts stage hotspot shares).
-{% endblock %}

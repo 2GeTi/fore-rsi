@@ -82,9 +82,7 @@ class WorkflowRunner:
         )
         self.working_directory = Path.cwd().resolve()
         resolved_cache = (
-            cache_dir.resolve()
-            if cache_dir is not None
-            else resolve_project_path(Path("./cache"))
+            cache_dir.resolve() if cache_dir is not None else resolve_project_path(Path("./cache"))
         )
         saved_reason: object = None
         if not resume:
@@ -121,7 +119,9 @@ class WorkflowRunner:
                 raise ValueError(f"Session {self.session_name!r} has no known execution state.")
             self.prior_state = observed
             saved_reason = record.get("stop_reason")
-            saved_spec = str(record.get("workflow_spec") or record.get("workflow_name") or "").strip()
+            saved_spec = str(
+                record.get("workflow_spec") or record.get("workflow_name") or ""
+            ).strip()
             if not standby and saved_spec:
                 with suppress(OSError, ValueError):
                     if canonicalize_workflow_spec(self.workflow_spec) != canonicalize_workflow_spec(
@@ -193,7 +193,9 @@ class WorkflowRunner:
                 async with self.workflow.tool_mcp_host.serve():
                     if on_started is not None:
                         on_started()
-                    outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
+                    outcome = await self.run_supervised_workflow(
+                        workspace_id, process, stop_request
+                    )
             else:
                 if on_started is not None:
                     on_started()
@@ -270,9 +272,10 @@ class WorkflowRunner:
                 logger.warning("Skipping unreadable workflow record {}: {}", record_path, error)
                 continue
             if session is not None:
-                if (
-                    session.get("state") != WorkflowState.RUNNING.value
-                    and not WorkflowRunner.is_saved_session_compatible(session_directory)
+                if session.get(
+                    "state"
+                ) != WorkflowState.RUNNING.value and not WorkflowRunner.is_saved_session_compatible(
+                    session_directory
                 ):
                     session["state"] = "incompatible"
                 sessions.append(session)
@@ -313,22 +316,20 @@ class WorkflowRunner:
     @staticmethod
     def validate_saved_session_directory(session_directory: Path) -> None:
         """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
-        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-        from forersi.workflow_runtimes.loader import load_workflow_class
+        from forersi.workflow_runtimes.loader import validate_saved_workflow_session
 
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
-        spec = str(record.get("workflow_spec") or record.get("workflow_name") or "")
-        try:
-            workflow_cls = load_workflow_class(spec) if spec else BaseWorkflow
-        except (ImportError, AttributeError, ValueError):
-            workflow_cls = BaseWorkflow
-        if workflow_cls is not BaseWorkflow:
-            workflow_cls.validate_saved_session(session_directory)
+        spec = str(record.get("workflow_spec") or record.get("workflow_name") or "").strip()
+        if spec:
+            with suppress(ImportError, AttributeError):
+                validate_saved_workflow_session(spec, session_directory)
 
     @staticmethod
     def read_workflow_session(session_directory: Path) -> dict[str, object] | None:
         """Read `runtime/workflow.json` in `session_directory` and reconcile `running` against the host PID."""
-        record_file = WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        record_file = (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        )
         try:
             content = record_file.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -387,7 +388,9 @@ class WorkflowRunner:
             if requested.workflow_name not in saved_specs:
                 conflicts.append("--workflow")
         if "--harness" in supplied_options:
-            saved_harness = canonical_harness_name(str(record.get("harness") or AgentConfig.harness))
+            saved_harness = canonical_harness_name(
+                str(record.get("harness") or AgentConfig.harness)
+            )
             if canonical_harness_name(requested.harness_or_default) != saved_harness:
                 conflicts.append("--harness")
         if "--task" in supplied_options:
@@ -685,9 +688,7 @@ class WorkflowRunner:
             final_record.get("pid"),
             final_record.get("process_created_at"),
         )
-        stale_standby = (
-            "standby_pid" in final_record or "standby_created_at" in final_record
-        )
+        stale_standby = "standby_pid" in final_record or "standby_created_at" in final_record
         if final_state == WorkflowState.INTERRUPTED or stale_standby:
             if final_state == WorkflowState.INTERRUPTED:
                 final_record["state"] = WorkflowState.STOPPED
@@ -731,11 +732,22 @@ class WorkflowRunner:
         if isinstance(recorded_harness, str) and recorded_harness:
             with suppress(ValueError):
                 runtime_classes.add(get_agent_runtime_class(recorded_harness))
-        cleanup_targets = [session_dir]
-        sub_root = session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
-        if sub_root.is_dir():
-            with suppress(OSError):
-                cleanup_targets.extend(p for p in sorted(sub_root.iterdir()) if p.is_dir())
+        cleanup_targets: list[Path] = []
+        pending_dirs = [session_dir]
+        seen_dirs: set[Path] = set()
+        while pending_dirs:
+            current_dir = pending_dirs.pop(0)
+            resolved_cur = current_dir.resolve() if current_dir.exists() else current_dir
+            if resolved_cur in seen_dirs:
+                continue
+            seen_dirs.add(resolved_cur)
+            cleanup_targets.append(current_dir)
+            sub_root = current_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            if sub_root.is_dir():
+                with suppress(OSError):
+                    pending_dirs.extend(
+                        p for p in sorted(sub_root.iterdir()) if p.is_dir() and not p.is_symlink()
+                    )
         for target_dir in cleanup_targets:
             harnesses_root = WorkflowRunner.harnesses_directory(target_dir)
             if harnesses_root.is_dir():
@@ -773,8 +785,7 @@ class WorkflowRunner:
     def harnesses_directory(session_directory: Path) -> Path:
         """Return `<session_directory>/runtime/harnesses` holding per-CLI adapter bindings."""
         return (
-            WorkflowRunner.runtime_directory(session_directory)
-            / WorkflowConfig.HARNESSES_DIR_NAME
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HARNESSES_DIR_NAME
         )
 
     @staticmethod
@@ -796,16 +807,14 @@ class WorkflowRunner:
     def resume_request_path(session_directory: Path) -> Path:
         """Return `<session_directory>/runtime/.resume-request` for standby wakeups."""
         return (
-            WorkflowRunner.runtime_directory(session_directory)
-            / WorkflowConfig.RESUME_REQUEST_NAME
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.RESUME_REQUEST_NAME
         )
 
     @staticmethod
     def stop_request_path(session_directory: Path) -> Path:
         """Return `<session_directory>/runtime/.stop-request` for UI pause/terminate requests."""
         return (
-            WorkflowRunner.runtime_directory(session_directory)
-            / WorkflowConfig.STOP_REQUEST_NAME
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.STOP_REQUEST_NAME
         )
 
     async def run_supervised_workflow(

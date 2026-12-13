@@ -69,7 +69,9 @@ async def list_sessions(output_dir: Path) -> None:
             terminal_status = "—"
         elif terminal.get("connection_error") is not None:
             terminal_status = "unavailable"
-            logger.warning("{}: terminal server unavailable: {}", name, terminal["connection_error"])
+            logger.warning(
+                "{}: terminal server unavailable: {}", name, terminal["connection_error"]
+            )
         else:
             terminal_status = "running" if terminal["running"] else "stopped"
 
@@ -159,9 +161,7 @@ async def delete_session(name: str, output_dir: Path) -> None:
     if bound_output_dir is not None:
         output_dir = bound_output_dir
     session_dir = WorkflowRunner.session_directory(output_dir, name)
-    workflow_state = await stop_workflow_and_terminal(
-        name, output_dir, session, best_effort=True
-    )
+    workflow_state = await stop_workflow_and_terminal(name, output_dir, session, best_effort=True)
     if (
         session is None
         and workflow_state is None
@@ -278,23 +278,33 @@ def read_session_bindings() -> dict[str, Path]:
         }
 
 
+INITIALIZED_SESSION_INDEXES: set[Path] = set()
+
+
 @contextmanager
 def open_session_index() -> Generator[sqlite3.Connection]:
-    """Open a SQLite transaction on `session_index_path()` (shared with Codex thread tracking)."""
+    """Open a WAL-backed SQLite transaction on `session_index_path()` (shared with Codex threads)."""
     index_path = session_index_path()
     index_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(sqlite3.connect(index_path)) as index, index:
-        index.execute(
-            "CREATE TABLE IF NOT EXISTS sessions ("
-            "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
-        )
-        columns = {row[1] for row in index.execute("PRAGMA table_info(sessions)")}
-        if columns != EXPECTED_SESSIONS_COLUMNS:
-            raise RuntimeError(
-                f"Session index at {index_path} uses an incompatible schema; "
-                f"remove {index_path} and retry."
-            )
-        yield index
+    resolved_index = index_path.resolve()
+    needs_init = resolved_index not in INITIALIZED_SESSION_INDEXES or not resolved_index.is_file()
+    with closing(sqlite3.connect(resolved_index, timeout=30.0)) as index:
+        index.execute("PRAGMA journal_mode=WAL")
+        index.execute("PRAGMA synchronous=NORMAL")
+        with index:
+            if needs_init:
+                index.execute(
+                    "CREATE TABLE IF NOT EXISTS sessions ("
+                    "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
+                )
+                columns = {row[1] for row in index.execute("PRAGMA table_info(sessions)")}
+                if columns != EXPECTED_SESSIONS_COLUMNS:
+                    raise RuntimeError(
+                        f"Session index at {index_path} uses an incompatible schema; "
+                        f"remove {index_path} and retry."
+                    )
+                INITIALIZED_SESSION_INDEXES.add(resolved_index)
+            yield index
 
 
 async def find_terminal_session(name: str) -> dict[str, object] | None:
@@ -318,9 +328,7 @@ async def stop_workflow_and_terminal(
         name, output_dir, best_effort=best_effort
     )
     current = await find_terminal_session(name) if session is not None else None
-    if current is not None and (
-        current["running"] or current.get("connection_error") is not None
-    ):
+    if current is not None and (current["running"] or current.get("connection_error") is not None):
         try:
             await run_terminal(["session", "stop", "--", name], capture_output=True)
         except subprocess.CalledProcessError:

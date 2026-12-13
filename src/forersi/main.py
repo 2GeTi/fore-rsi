@@ -82,15 +82,16 @@ async def main(args: Sequence[str] | None = None) -> None:
     config.output_dir = resolve_session_storage(name, config.output_dir)
     record = WorkflowRunner.session_record_path(config.output_dir, name)
     saved = record.is_file()
-    if saved and (config.session_action == "run" or (config.detach and config.session_action is None)):
+    if saved and (
+        config.session_action == "run" or (config.detach and config.session_action is None)
+    ):
         resume_hint = (
             f"forersi resume --detach --session {name}"
             if config.detach
             else f"forersi resume --session {name}"
         )
         usage_error(
-            f"Session {name!r} already exists; use '{resume_hint}' "
-            "or choose a new session name."
+            f"Session {name!r} already exists; use '{resume_hint}' or choose a new session name."
         )
     if saved and config.session_action is None:
         try:

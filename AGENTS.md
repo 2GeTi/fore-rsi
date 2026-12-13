@@ -26,22 +26,28 @@ symptoms, adding prompt slogans, or piling up rigid rules:
    runtime code end to end to see why breakthroughs stay conservative and where wall-clock minutes, turns, and tokens
    leak (such as gratuitous conversation resets forcing repeated codebase re-reads, short-interval polling loops, or
    routing every idea straight into slow cold-boot full evaluations).
-2. Define a wide-horizon, high-velocity, low-cost ideal working state from minute 0 to delivery: treat external
-   papers, upstream frontier branches/PRs, and competing open-source systems strictly as the **starting floor** (to map
-   known human baselines and avoid low-level wheel-reinvention), **never the ceiling**—the only true ceiling is the
-   irreducible physical and mathematical floor of the problem, without hard-coding fixed multiplier slogans. After
-   surveying what the community has achieved, challenge the compromises and legacy assumptions that even papers and
-   community SOTA accept, and within fixed task invariants and authorized resources design original algorithms,
-   data/state representations, execution architectures, or faster experimentation setups (isolating one clear thesis per
-   branch—including dedicated `adopted_conditions=[]` branches that speed up slow training/search/evaluation bases or
-   clean up rigid code structure before layering new method ideas on top); require the lead `Experimenter` at minute 0
-   (`study_framework`) to execute and debug host locks, warm-reuse/probe tools, and progressive light-to-heavy
-   evaluation flows live end to end before Wave 1 begins so high-upside ideas fail cheap in seconds while competitive
-   breakthroughs and syntheses enter full canonical benchmarks seamlessly; coordinate across `global`, `workgroup`, and
-   `member` message scopes without polluting independent `Checker` blind audits; preserve one continuous warm
-   conversation across the lifetime of every stateful working role (`Explorer`, `Experimenter`, `Watchdog`,
-   `Supervisor`); bank verified metric wins and behavior-preserving foundations into `mature` promptly, merge
-   complementary `mature` leaves into one clean trunk, and require `Checker` across Layer 1 and Layer 2 to perform
+2. Define a wide-horizon, high-velocity, low-cost ideal working state from minute 0 to delivery: make full use of the
+   open community ecosystem wherever task rules allow—actively surveying, adopting, and building directly on top of the
+   strongest available open-source code, packages, upstream branches/PRs, published model/data artifacts, and public
+   solutions as your starting floor (never working in isolation on `#0`'s initial setup, and never treating community
+   SOTA as your ceiling, since the only true ceiling is the irreducible physical and mathematical floor of the problem).
+   Once standing on the best usable community advances, challenge the compromises and legacy assumptions that existing
+   papers and community systems still accept, and within fixed task invariants and authorized resources design original
+   algorithms, data/state representations, execution architectures, or faster experimentation setups (isolating one clear
+   thesis per branch, keeping implementation faithful to that thesis rather than silently downgrading in-node to unrelated
+   local tweaks, and routing standardized `"reference"` screens and `"valid"` benchmarks asynchronously to `Experimenter`);
+   require the lead `Experimenter` at minute 0 (`study_framework`) to execute and debug host locks, warm-reuse/probe
+   tools, and progressive light-to-heavy evaluation flows live end to end before Wave 1 begins so high-upside ideas fail
+   cheap in seconds while competitive breakthroughs and syntheses enter full canonical benchmarks seamlessly; coordinate
+   across `global`, `workgroup`, and `member` message scopes without polluting independent `Checker` blind audits;
+   preserve one continuous warm conversation across the lifetime of every stateful working role (`Explorer`,
+   `Experimenter`, `Watchdog`, `Supervisor`—never resetting working-role context on unadopted streaks); unify `mature`
+   (`publish=true`) once across all roles as any verified, clean, inheritable milestone checkout—whether it sets a new
+   `"valid"` metric record (`adopted_conditions=[...]`) or lands a verified component/architectural stepping stone on a
+   higher-ceiling foundation or reusable `shared/` turnaround upgrade (`adopted_conditions=[]`, keeping its checkout
+   alive for multi-parent synthesis without overwriting `best_value`)—paired with strict `Checker` bounce
+   (`approved=false`) on any fixable self-inflicted regression, silent fallback, or scratch clutter; merge complementary
+   `mature` leaves promptly into one clean trunk; and require `Checker` across Layer 1 and Layer 2 to perform
    quantitative causal verification plus forward logical prediction across unseen boundary states, merge interactions,
    and full-timeline workflow dynamics.
 3. Enforce the three-way ownership split—fix deterministic mechanics in workflow code, keep prompts strictly
@@ -53,8 +59,11 @@ symptoms, adding prompt slogans, or piling up rigid rules:
      early-second deadlines, brittle script kill thresholds, or retry-count bans; sweep all symmetric paths and sibling
      states (`run`, `attach`, `standby`, `resume`; running and dormant panes; horizontal and vertical controls) in one
      pass.
-   - Keep prompts focused on timeless, task- and model-independent principles without hard-coding one incident's
-     tactics, magic numbers, or partial-reading shortcuts.
+   - Keep prompts focused on timeless, task- and model-independent working paradigms—stating clear invariant boundaries
+     and driving objectives rather than hard-coding one incident's tactics, disguising a concrete example as a list of
+     generalized synonyms or sub-direction menus, or prescribing magic numbers and partial-reading shortcuts (placing
+     domain ecosystem and companion-tool references in `knowledge_base/`, and verifying every general prompt rule passes
+     an unchanged transfer test into an unrelated task domain).
    - Empower autonomous workflow fault-tolerance and closed-loop self-healing: when runs encounter environment noise,
      sluggish evaluation funnels, repeated faults, idle polling, or conservative stagnation, roles (`Experimenter`,
      `Explorer`, `Watchdog`) must diagnose and upgrade shared `shared/` infrastructure, bottleneck profiles, and team
@@ -66,12 +75,14 @@ symptoms, adding prompt slogans, or piling up rigid rules:
    execution.
 
 Keep runtime boundaries deterministic (isolation, atomic leases, persistence, budgets) while leaving research and
-scheduling judgment to models: `Experimenter`s self-select from the full pending queue (claiming warm-compatible/high-value
-runs or returning duplicate/falsified items) without static Python dispatch formulas; `Explorer`s are not rushed into
-shallow tweaks; `Watchdog` has full authority to run diagnostic commands, search external literature/code, reject bad
-queue items, rebalance role/model quotas, and set its own next wakeup (`next_review_after_seconds` /
-`wake_after_settled_nodes`, refraining only from editing in-flight candidate checkouts); and outer-loop workflow
-evolution assumes full inner runs are scarce (`1–3` runs).
+scheduling judgment to models: `Experimenter`s independently assess pre-run expected frontier gains, prune low-ceiling
+or duplicate items, and self-select from the pending queue without static Python dispatch formulas; `Explorer`s stay
+faithful to one cohesive thesis per node without being rushed into shallow tweaks; `Watchdog` treats `task_file` as the
+sole hard constraint boundary (never inventing extra route bans or declaring open sub-goals closed), runs full-arc
+diagnostics and external primary literature/code searches rather than tail-only message peeks, rejects bad queue items,
+rebalances role/model quotas, curates `<session>/knowledge_base/` directly on disk, and sets its own next wakeup
+(`next_review_after_seconds` / `wake_after_settled_nodes`, refraining only from editing in-flight candidate checkouts);
+and outer-loop workflow evolution assumes full inner runs are scarce (`1–3` runs).
 
 When supervising live `outputs/` runs—or operating as Layer-2 `rsi-default` (`Supervisor` + `Checker`) without a human
 operator—act as a skeptical technical lead rather than a passive status reporter or mechanical checklist checker:
@@ -90,13 +101,15 @@ operator—act as a skeptical technical lead rather than a passive status report
   (`value=None`) and never pollute `best_value` or `best_reference_value`; if an active inner session's
   `ExplorationPool` is already poisoned by a broken `#0` ruler, stop it after landing the workflow fix and relaunch
   cleanly.
-- Atomic component ablation, standardized `shared/` tooling, and monotonic `mature` stepping stones: verify cheap offline
-  checks and standalone single-component A/B benchmarks run before long evaluations (never bundling un-ablated multi-change
-  diffs or falsified `retired` mechanisms, and standardizing diagnostic probes, parity verifiers, fixtures, and
-  server/eval harnesses as capability-named, `--workspace`-parameterized `shared/` modules and `shared_cache` assets
-  rather than duplicating throwaway per-node `verify_item<N>` scripts), bank verified single-mechanism or
-  condition-scoped wins into `mature`
-  immediately before synthesis, balance `Explorer`-to-`Experimenter` quotas/spend against physical hardware
+- Atomic component ablation, standardized `shared/` tooling, scoped negative bounds, and monotonic `mature` stepping
+  stones: verify cheap offline checks and standalone single-component A/B benchmarks run before long evaluations (never
+  bundling un-ablated multi-change diffs or falsified `retired` mechanisms, and standardizing diagnostic probes, parity
+  verifiers, fixtures, and server/eval harnesses as capability-named, `--workspace`-parameterized `shared/` modules and
+  `shared_cache` assets rather than duplicating throwaway per-node scripts), bank verified metric wins
+  (`adopted_conditions=[...]`) and verified higher-ceiling component/architectural or `shared/` stepping stones
+  (`adopted_conditions=[]`) into `mature` immediately before synthesis, scope negative findings strictly to the tested
+  formulation or design assumptions rather than declaring open sub-problems impossible, balance
+  `Explorer`-to-`Experimenter` quotas/spend against physical hardware
   (`experiment_unit_seconds / (elapsed_seconds * total_units)`), and never reduce Layer-2 workflow evolution to piling
   up static workspace AST/regex linters.
 
@@ -110,8 +123,11 @@ Evaluate runtime, workflow, prompt, and verification decisions jointly across th
   screening before full evaluations—while scaling many-agent concurrency into orthogonal exploration and timely synthesis
   without shared-context bloat, duplicate collisions, or queue stalls.
 - Cost: treat LLM tokens and experimental compute as scarce budgets—keep prompts and cross-turn contexts compact, read
-  detailed records and transcripts on demand, preserve prompt-cache locality, and resolve analytically or
-  offline-verifiable questions on saved artifacts and zero-hardware call-chain checks before spending live hardware time.
+  detailed records and transcripts on demand, preserve prompt-cache locality, drive `Watchdog` and outer `Supervisor`
+  oversight via event-driven milestone/anomaly wakeups with coarse half-hour-to-hour fallback ceilings (`3600s` inner
+  default, `1800s` outer default, skipping zero-change ticks with zero LLM calls rather than few-minute polling loops),
+  and resolve analytically or offline-verifiable questions on saved artifacts and zero-hardware call-chain checks before
+  spending live hardware time.
 
 ## Architecture and Ownership Boundaries
 
@@ -121,16 +137,25 @@ Trace the complete execution and cleanup path across owning modules before editi
   parsing separate from runtime execution.
 - `src/forersi/sessions/`: Detached workflow host startup and resume/standby orchestration (`host.py`), per-session
   file locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`).
-- `src/forersi/workflow_runtimes/`: Workflow-neutral discovery and loading (`loader.py`: `forersi.workflows` entry
-  points, workflow directories containing `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets),
-  scheduling, workgroups, step tool tracking, subworkflow bindings, shared reusable cache, and session stores
-  (`BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, `BaseCoordinatorAgent`, `SharedCache`,
-  `SubworkflowBinding`, `SubworkflowResult`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`,
-  `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`). Do not place workflow-specific prompts or
-  role policies here.
-- `src/forersi/workflows/`: Built-in workflows on the unified runtime (`DefaultWorkflow` in `workflows/default/`,
-  `InferenceWorkflow` in `workflows/inference/`, `KnowledgeWorkflow`, `--workflow knowledge`, in `workflows/knowledge/`,
-  and `RsiDefaultWorkflow`, `--workflow rsi-default`, in `workflows/rsi_default/`).
+- `src/forersi/workflow_runtimes/`: Workflow-neutral discovery and loading (`loader.py`: AST-based discovery of
+  self-declared `workflow_name` classes under `src/forersi/workflows/`, `forersi.workflows` entry points, workflow
+  directories containing `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets), scheduling,
+  workgroups, step tool tracking, subworkflow bindings, zero-idle-token session monitoring, knowledge-tree diffs, shared
+  reusable cache, and session stores (`BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`,
+  `BaseCoordinatorAgent`, `SharedCache`, `SubworkflowBinding`, `SubworkflowResult`, `SessionMonitor`, `SessionSnapshot`,
+  `KnowledgeTreeDiff`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`,
+  `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`). Do not place workflow-specific prompts or role policies here.
+- `src/forersi/workflows/`: Built-in workflows partitioned from a blank slate into three orthogonal categories, each
+  self-declaring its `workflow_name`:
+  - `workflows/task/`: concrete problem-solving task workflows (`TaskDefaultWorkflow`, `--workflow task-default`, in
+    `workflows/task/default/`; `TaskInferenceWorkflow`, `--workflow task-inference`, in `workflows/task/inference/`).
+  - `workflows/rsi/`: outer-loop workflow evolution (`RsiDefaultWorkflow`, `--workflow rsi-default`, in
+    `workflows/rsi/default/`).
+  - `workflows/sidecar/`: reusable companion subworkflows runnable both attached under `<session>/subworkflows/<name>/`
+    and standalone via `--workflow <name> --reference <session>` (`SidecarCheckerWorkflow`, `--workflow sidecar-checker`,
+    in `workflows/sidecar/checker/`; `SidecarWatchdogWorkflow`, `--workflow sidecar-watchdog`, in
+    `workflows/sidecar/watchdog/`; `SidecarKnowledgeWorkflow`, `--workflow sidecar-knowledge`, in
+    `workflows/sidecar/knowledge/`).
 - `src/forersi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
   authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `usage_store.py`,
   `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`).
@@ -139,6 +164,8 @@ Trace the complete execution and cleanup path across owning modules before editi
   and progress charts.
 - `src/forersi/ui/tui/`: Terminal workspace orchestration (`TuiRunner`) and the Textual `Work progress` viewer.
   Viewers read session stores without mutating workflow state.
+- `src/forersi/utils/`: Cross-cutting runtime utilities including layered Jinja2 prompt mounting across built-in
+  workflow namespaces (`prompt_renderer.py`) and cross-platform process lifecycle helpers (`process.py`).
 - `terminal/`: Built-in Rust terminal multiplexer and workspace server. `terminal/vendor/` holds vendored upstream
   crates and patches; do not place ForeRSI-specific logic in vendored trees.
 
@@ -173,53 +200,63 @@ Trace the complete execution and cleanup path across owning modules before editi
   lazily through `src/forersi/__init__.py`, delete superseded code, fields, or helpers with no consumer, and do not add
   legacy module, config, or protocol compatibility shims (bind CLI aliases `forersi`, `fore-rsi`, and `frsi` solely in
   `pyproject.toml`).
-- Keep task workflows and RSI workflows unified under `src/forersi/workflows/` on the same runtime stores, and keep
-  inner runtime supervision orthogonal to outer workflow iteration: `RsiDefaultWorkflow` (`--workflow rsi-default` in
-  `workflows/rsi_default/`) is an ordinary 3-role workflow (`Coordinator`, `Supervisor`, `Checker`) operating on a
-  read-only workflow source directory as its `#0` codebase and producing `mature` candidate workflow directories
-  (`workspaces/<id>-<name>/` containing `workflow.py`, optional sibling `.py` modules, `prompts/`, and
-  `knowledge_base/`). Organize multi-role workflow packages cleanly into `agents/<role>/{agent.py,tools.py}`,
-  `subflows/` (separating worker-pool scheduling/failover such as `explorer_pool.py` / `experimenter_pool.py` from
-  domain business flows), `prompts/`, and `knowledge_base/` rather than scattering flat files across the workflow root,
-  and use unified `workflows/{default,inference,knowledge,rsi_default}` naming instead of mixing `meta` and `evolve` labels. Any
+- Design directory topology, workflow categories, and reusable capabilities from a blank slate rather than anchoring on
+  legacy central packages: when decomposing or adding a reusable capability (such as companion `Checker` verification,
+  `Watchdog` supervision, or `Knowledge` curation), step back to zero, partition top-level orthogonal categories cleanly
+  (`src/forersi/workflows/{task,rsi,sidecar}/`), let each workflow class self-declare its own `workflow_name` discovered
+  automatically by `loader.py` (never maintaining hardcoded name-to-module tables), and give each responsibility a single
+  authoritative owner—deleting superseded embedded role loops instead of leaving bridge glue or dual parallel state
+  machines behind. `RsiDefaultWorkflow` (`--workflow rsi-default` in `workflows/rsi/default/`) is an ordinary 3-role
+  workflow (`Coordinator`, `Supervisor`, `Checker`) operating on a read-only workflow source directory as its `#0`
+  codebase and producing `mature` candidate workflow directories (`workspaces/<id>-<name>/` containing `workflow.py`,
+  optional `agents/` / `subflows/` / sibling `.py` modules, `prompts/`, and `knowledge_base/`). Organize multi-role
+  workflow packages cleanly into `agents/<role>/{agent.py,tools.py}`, `subflows/` (separating worker-pool
+  scheduling/failover such as `explorer_pool.py` / `experimenter_pool.py` from domain business flows), `prompts/`, and
+  `knowledge_base/` rather than scattering flat files across the workflow root. Any
   candidate workflow directory must run identically standalone via `--workflow <dir>` and when hot-switched onto a live
   session (archiving the prior inner workflow under `runtime/workflow_archive/`, preserving in-flight nodes on their
   starting snapshot, and rolling back in `<1ms` on unhandled hook or template faults). When starting or continuing a
   task from prior sessions (`--reference`), seed `#0` directly from the strongest verified node (reconstructing
   reclaimed checkouts from `workspace.patch` when needed and skipping redundant `#0` re-benchmarking) rather than
-  restarting from scratch. `Watchdog` supervises faithful execution within the active inner session (branch nudges,
-  synthesis/direction requests, and empirical `knowledge_base/` curation), whereas iterating a workflow directory
+  restarting from scratch. Companion `sidecar-watchdog` supervises faithful execution within the active inner session
+  (1-turn `observe` reports/nudges or blind-`Checker`-verified `intervene` knowledge/measurement/quota actions), whereas iterating a workflow directory
   upgrades working architecture (`effective_team_roles`, `explorer_quota_cap`), mechanisms
   (`validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`,
   `validate_conclusion_submission`, `extra_role_tools`, `effective_watchdog_interval_seconds`, sibling `.py` modules,
   `.j2` overlays, and `knowledge_base/`), and harness/turn mechanics (`harness`, `model`, `effort`, `max_subagents`)
   without maintaining a parallel state machine or manifest wrapper.
 - Keep MCP tools minimal: agents already have native Bash execution, file read/write/edit, and Python invocation.
-  Register MCP tools only for transactional workflow state transitions, cross-workgroup wakeups, and shared session
-  store writes—never add MCP wrappers around CLI commands (`forersi run --detach`, `forersi stop`, `forersi resume`),
-  control files (`runtime/.workflow-switch`), workspace file copies, local preflight scripts, or log/source inspection
-  that agents can run directly in Bash or Python.
-- Design role prompts from a blank slate with clean `system` vs `<step>` division, decision-point principle anchoring, and zero backend/incident coupling:
-  when writing or revising prompts, code, or docs, do not get anchored on compressing old paragraphs line by line or
-  preserving string-matching scars from past postmortems—after checking historical rationale, step back to zero and ask
-  what a strong model actually needs across a 50-turn auto-compacted trajectory. Place durable role identity, session
-  file layout, and hard state contracts once in the prompt-cached `system.j2` charter (short plain sentences, zero magic
-  timing thresholds or `DO NOT` walls), and right at the decision/submission boundary of each `<step>.j2` prompt,
-  re-anchor the few timeless, task-independent working principles governing that exact decision (targeting real
-  physical-limit room beyond community baselines without hardcoded multiplier slogans, welcoming dedicated
-  foundation/turnaround branches when execution or code structure slows iteration, rapid layered falsification & warm
-  reuse before heavy runs, complete primary-evidence inspection & forward logical prediction, and autonomous workflow
-  self-repair)—never prescribing concrete domain tricks, task-specific thresholds, or partial-inspection shortcuts (such
-  as "only read the tail") that constrain model judgment.
+  Register MCP tools only for transactional workflow state transitions, cross-workgroup wakeups, and shared SQLite/JSON
+  session store writes—never add MCP wrappers around CLI commands (`forersi run --detach`, `forersi stop`,
+  `forersi resume`), control files (`runtime/.workflow-switch`), Markdown `knowledge_base/` file and `index.md` edits,
+  workspace file copies, local preflight scripts, or log/source inspection that agents can run directly with native
+  file tools, Bash, or Python.
+- Design role prompts from a blank slate with single-concept coherence, clean `system` vs `<step>` division,
+  decision-point principle anchoring, and zero backend/incident coupling:
+  when writing or revising prompts, code, or docs, never patch a behavior by appending an exception clause to the back
+  of a prompt while leaving contradictory absolute phrasing in the front or in sibling roles (`Explorer` vs `Checker` vs
+  `Watchdog`)—after checking historical rationale, step back to zero, rewrite the owning concept once as a single
+  self-consistent contract across all collaborating roles, and delete superseded phrasing. Place durable role identity,
+  session file layout, and hard state contracts once in the prompt-cached `system.j2` charter (short plain sentences,
+  zero magic timing thresholds or `DO NOT` walls), and right at the decision/submission boundary of each `<step>.j2`
+  prompt, re-anchor the few timeless, task-independent working principles governing that exact decision in 2–3 plain
+  sentences (making full use of the community ecosystem as a launchpad and pushing beyond it toward physical or
+  mathematical limits, banking both metric breakthroughs and `adopted_conditions=[]` architectural/component/turnaround
+  stepping stones cleanly into `mature`, rapid layered falsification & warm reuse before heavy runs, scoped negative
+  attribution separating conditional formulation limits from true physical floors, complete primary-evidence inspection &
+  forward logical prediction, and autonomous workflow self-repair)—defining boundaries and motivation rather than
+  enumerating sub-direction menus or disguised synonym lists of a single case, keeping domain ecosystem and companion
+  script details inside `knowledge_base/`, and checking that every general rule transfers unchanged to an unrelated task
+  domain.
   Pass primary file paths directly in prompts (backed by a scope-filtered 1-line `<session>/shared/` file index across
   `global`, `workgroup`, and `member` channels) rather than inlining
   truncated file or diff excerpts or forking raw transcripts, and preserve one continuous auto-compacted conversation
   across the full lifetime of every stateful working role (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`—recovering
-  `AgentTransientTurnError` in place without destroying the member, never emptying active context on scope snapshots,
-  reconnecting in place on `pending_tool_refresh`, and reserving `reset_conversation()` strictly for independent blind
-  `Checker` audits). Never hard-code one harness's file name (such as `agy`'s `transcript.jsonl` vs `pi`/`codex`/`claude`
-  JSONL layouts), one target engine's endpoint/flag (such as SGLang's `/flush_cache`), or named optimization recipes into
-  general prompts, cross-harness runtime helpers, or shared docs.
+  `AgentTransientTurnError` in place without destroying the member, never emptying active context on scope snapshots or
+  unadopted node streaks, reconnecting in place on `pending_tool_refresh`, and reserving `reset_conversation()` strictly
+  for independent blind `Checker` audits). Never hard-code one harness's file name (such as `agy`'s `transcript.jsonl`
+  vs `pi`/`codex`/`claude` JSONL layouts), one target engine's endpoint/flag (such as SGLang's `/flush_cache`), or named
+  optimization recipes into general prompts, cross-harness runtime helpers, or shared docs.
 - Respect workflow SDK contracts: register every role in `BaseWorkflow.agent_roles`, accept
   `(self, agent_name, workgroup, agent_config, *, workflow)` in `BaseAgent` subclasses, and set `self.system_prompt`
   in `__init__` before the scheduler starts the native pane. Pre-declare single-submission step schemas in
@@ -238,7 +275,7 @@ Trace the complete execution and cleanup path across owning modules before editi
   `docs/assets/*.png`).
 - Keep only genuine top-level entry points and shared configuration (`main.py`, `__main__.py`, `config.py`,
   `logging.py`, `__init__.py`) at `src/forersi/`; group subsystem modules into cohesive subpackages (`cli/`,
-  `sessions/`, `workflow_runtimes/`, `workflows/`, `agent_runtimes/`, `reporting/`, `ui/tui/`).
+  `sessions/`, `workflow_runtimes/`, `workflows/`, `agent_runtimes/`, `reporting/`, `ui/tui/`, `utils/`).
 - Order every module and class from the primary flow downward: place state-owning classes and main entry/orchestration
   methods first so low-level helpers, SQL mappers, rollback routines, coordinate math, and auxiliary UI widgets never
   bury the core logic. Name functions and methods directly without leading underscores (`rollback_failed_launch`, not
@@ -280,7 +317,8 @@ Give each document a single responsibility instead of piling caveats onto refere
 - `README.md` / `README_zh.md`: Project overview and one clean default Quick Start path.
 - `docs/guide.md` / `docs/guide_zh.md`: Task authoring, workflow concepts, team tuning, and interpreting results.
 - `docs/cli.md` / `docs/cli_zh.md`: Concise command, flag, and session lifecycle reference.
-- `docs/workflows.md` / `docs/workflows_zh.md`: Workflow runtime architecture, `DefaultWorkflow`, and custom SDK guide.
+- `docs/workflows.md` / `docs/workflows_zh.md`: Workflow runtime architecture, `TaskDefaultWorkflow`, companion sidecar subworkflows, and custom SDK guide.
+- `tasks/*.md` / `tasks/*_zh.md`: Crisp, human-readable task templates stating only task-specific goals, evaluation rules, resource/time budgets, team sizes, and launch/evaluation commands—free of built-in default echoes, internal JSON schema keys, MCP tool/stage names, language boilerplate, or short-interval polling overrides.
 - `CONTRIBUTING.md` / `CONTRIBUTING_zh.md`: Editable setup, package map, verification, distribution builds, and PRs.
 - `docs/code-style.md` / `docs/code-style_zh.md`: Module layout, core-logic-first ordering, docstrings, ASCII flow
   diagrams, error handling, and documentation standards.
@@ -349,6 +387,6 @@ Run the checks covering your changes locally before pushing or opening/updating 
 
 When reviewing pull requests, treat violations of the following repository invariants as actionable review findings (skip vendored crates under `terminal/vendor/`):
 
-- Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy or workflow field names placed in `workflow_runtimes/` or `agent_runtimes/`, redundant MCP wrapper tools around operations agents can run directly via native Bash/Python/file tools, over-specialized high-maintenance preflight/digest/archival scaffolding with low runtime payoff, truncated inline file/diff excerpts pasted into prompts instead of primary file paths, forced mid-work token-threshold conversation wipes instead of native CLI auto-compaction and conversation-preserving tool reconnects, worker-pool scheduling coupled into domain subflows, edits or deletions that break historical platform/harness/storage/TUI invariants without preserving them at a clean boundary, flat scattered files inside multi-role workflow packages, mixed `meta`/`evolve` naming instead of `workflows/{default,inference,knowledge,rsi_default}`, low-necessity hooks or patchwork flags, workflow-loading changes that break standalone-directory / live-switch symmetry or introduce parallel state machines, legacy compatibility shims, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
+- Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy or workflow field names placed in `workflow_runtimes/` or `agent_runtimes/`, redundant MCP wrapper tools around operations agents can run directly via native Bash/Python/file tools, over-specialized high-maintenance preflight/digest/archival scaffolding with low runtime payoff, truncated inline file/diff excerpts pasted into prompts instead of primary file paths, forced mid-work token-threshold conversation wipes instead of native CLI auto-compaction and conversation-preserving tool reconnects, worker-pool scheduling coupled into domain subflows, edits or deletions that break historical platform/harness/storage/TUI invariants without preserving them at a clean boundary, flat scattered files inside multi-role workflow packages, hardcoded workflow discovery tables or mixed `meta`/`evolve` naming instead of self-declared `workflow_name` classes under `workflows/{task,rsi,sidecar}/`, low-necessity hooks or patchwork flags, workflow-loading changes that break standalone-directory / live-switch symmetry or introduce parallel state machines, legacy compatibility shims, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
 - Ordering, naming, and headers: Flag helpers or auxiliary widgets placed above a module's primary class or entry point, leading-underscore names (`_foo`) on functions/methods/classes/globals, missing Apache-2.0 SPDX headers on new first-party files, and PR/chat history left in comments or docstrings.
 - Prompts, docs, and tests: Flag coined buzzwords, numbered slogans, insider shorthand, or opaque metaphors where plain everyday language states the exact meaning; stiff literal English-to-Chinese translationese ("翻译腔", front-loaded modifier chains, or gratuitous English parenthetical glosses) in `*_zh.md` instead of natural native Chinese; internal implementation details stuffed into `README` overviews; duplicated explanations or nested parenthetical walls stuffed into existing sentences; repetitive or multi-thousand-character run-on prompt blocks; prompt/context changes that unnecessarily inflate token spend or route analytically/offline-resolvable checks onto expensive live experiments; bold emphasis (`**...**`) in Markdown docs; user-visible doc edits missing their paired `*_zh.md` / English update; and micro-unit tests, mocks, or paid external API calls in automated tests/CI.

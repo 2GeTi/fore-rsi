@@ -237,9 +237,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         unattended turns), attaches the `turn_events` plugin, and passes role instructions via
         `FORERSI_ROLE_FILE`.
         """
-        profile = Path(
-            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
-        ).expanduser().resolve()
+        profile = (
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
+        )
         self.profile_environment = {}
         session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
@@ -274,7 +276,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--name",
             self.session_display_name,
             "--plugin-dir",
-            str(stage_runtime_asset(Path(__file__).resolve().with_name("turn_events"), "claude_code")),
+            str(
+                stage_runtime_asset(
+                    Path(__file__).resolve().with_name("turn_events"), "claude_code"
+                )
+            ),
         ]
         if selected_model is not None:
             options.extend(["--model", selected_model])
@@ -291,13 +297,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Allocate `.session` UUID and `.instructions.md` so `native_session_id` resolves while dormant."""
-        profile = Path(
-            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
-        ).expanduser().resolve()
-        self.profile_environment = {}
-        _, self.conversation_id = prepare_claude_session(
-            self.get_agent_file_path(""), profile
+        profile = (
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
         )
+        self.profile_environment = {}
+        _, self.conversation_id = prepare_claude_session(self.get_agent_file_path(""), profile)
         if system_prompt is not None:
             write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
 
@@ -314,9 +320,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def build_headless_command(self, executable: Path) -> tuple[list[str], Path]:
         """Build a replayable `claude -p --output-format stream-json` command and return `(argv, profile)`."""
-        profile = Path(
-            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
-        ).expanduser().resolve()
+        profile = (
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
+        )
         self.profile_environment = {}
         session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
@@ -726,9 +734,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 (self.steers if mode == "steer" else self.queue).append(message)
                 if self.headless_runner_task is None or self.headless_runner_task.done():
                     self.awaiting_start = True
-                    self.awaiting_start_deadline = (
-                        time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
-                    )
+                    self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                     self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
                 self.changed.notify_all()
                 return
@@ -827,11 +833,17 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     @classmethod
     def has_saved_member(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
     ) -> bool:
         """Return whether this Claude member owns an active, stashed, or historical session binding."""
         base = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
-        if base.with_suffix(".session").is_file() or base.with_suffix(".history-sessions").is_file():
+        if (
+            base.with_suffix(".session").is_file()
+            or base.with_suffix(".history-sessions").is_file()
+        ):
             return True
         parent = base.parent
         return parent.is_dir() and any(parent.glob(f"{base.name}.scope-*.session"))
@@ -891,7 +903,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         for record in claude_directory.glob("member-*.session"):
             parsed_member = decode_member_entry(record.name)
             anchor = (
-                claude_directory / f"{encode_member_stem(parsed_member[0], parsed_member[1])}.session"
+                claude_directory
+                / f"{encode_member_stem(parsed_member[0], parsed_member[1])}.session"
                 if parsed_member is not None
                 else record
             )

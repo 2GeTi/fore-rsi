@@ -1,34 +1,31 @@
-# SGLang 单卡 A100 推理优化
+# SGLang 单卡 A100 推理优化（AgentX）
 
 [English](sglang-single-a100.md) | 简体中文
 
-在单张 NVIDIA A100 80GB GPU（`TP=1`）上优化 BF16 `Qwen/Qwen3.5-35B-A3B` 在 AgentX 多轮编码会话负载下的流式推理性能。
+在单张 NVIDIA A100 80GB GPU（`TP=1`）上优化 BF16 `Qwen/Qwen3.5-35B-A3B` 在 256K 上下文 AgentX 多轮编码负载下的流式推理性能。
 
 ## 任务要求
 
-- 目标模型：`Qwen/Qwen3.5-35B-A3B`，保持原始权重与 BF16 精度。[固定]
-- 推理引擎：SGLang `v0.5.23`（`297e54fd105e974cdf401e5b4d20253a22c16f90`），单实例 `TP=1`。[固定]
-- 评测负载：使用 `agentx-harness==1.0.12` 回放官方 256K 数据集 `semianalysis_cc_traces_weka_062126_256k`（对应模型原生 `262,144` 上下文窗口），分别测试并发 `1` 和 `16`，每档正式计时最多 `300` 秒。[固定]
-- 优化指标：提高输出吞吐（`output_token_throughput`，tokens/s）和 P95 交互速度（tok/s，由 `full_response_inter_token_latency` 换算），降低平均与 P95 首 token 延迟（TTFT，ms）及 token 间延迟（ITL，ms/token）；并发 `1` 与 `16` 分别报告。[固定]
-- 允许修改的范围：在单卡 80GB 与上述固定前提内，可修改 SGLang 任意层级的执行架构、调度策略、显存与状态管理、算子实现及启动参数。
-- 交付规格：最终交付一套针对单张 NVIDIA A100 80GB GPU（`TP=1`）定制的推理代码与启动配置；单个候选服务实例只能使用 1 张 A100 80GB。[固定]
-- 实验资源：运行在多人共享集群上，全队最多同时选用 4 张空闲 NVIDIA A100 80GB GPU 并行评测，不绑定固定物理卡号，每次运行前动态挑选无外部任务的空闲卡。[固定]
-- 时间预算：总计 8 小时。[固定]
-- 记录语言：所有面向读者的文本（任务目标、方案说明与结论、实验报告、巡查报告）均使用简洁通顺的简体中文；命令行参数、指标名、代码标识符与路径保留原名。
+- 模型与引擎：`Qwen/Qwen3.5-35B-A3B`（保持原始 BF16 权重），基于 SGLang `v0.5.23`（`297e54fd105e974cdf401e5b4d20253a22c16f90`），单实例 `TP=1`，上下文窗口 `262,144`。
+- 负载与有效口径：使用 `agentx-harness==1.0.12` 回放 `semianalysis_cc_traces_weka_062126_256k`，测试并发 `1` 与 `16`（每档正式计时 `300` 秒，零错误请求且无宽限期截断）。
+- 优化指标：提高输出吞吐（`output_token_throughput`，tokens/s）与 P95 交互速度（tok/s，由 `full_response_inter_token_latency` 换算），降低平均及 P95 首 token 延迟（TTFT，ms）与 token 间延迟（ITL，ms/token），两档并发分别报告。
+- 硬件预算：单服务使用 1 张 NVIDIA A100 80GB GPU；在共享集群上最多并行动态借用 4 张空闲 A100 80GB，不绑定固定卡号，不干扰外部任务。
+- 可改范围：单卡 80GB 容量内的执行图架构、调度策略、分层缓存与循环状态管理、CUDA/Triton/CUTLASS 算子、投机机制及启动参数。
+- 时间预算：8 小时。
 
 ## Agent 团队
 
-全队使用 `agy` 后端、`gemini-4-neon` 模型与 `high` 推理强度：配置 4 个 Explorer、弹性 Checker 审查池（`quota = "unlimited"`）、最多 4 个 Experimenter（对应 4 个并发 GPU 槽位）与 1 个 Watchdog；单成员上下文窗口设为 500K token（`context_window_tokens = 500000`），达到 80% 自动压缩（`auto_compact_percent = 80`）。
+4 个 Explorer、最多 4 个 Experimenter、1 个 Checker 与 1 个 Watchdog（`agy` · `gemini-4-neon` `high`）。
 
 ## 启动候选服务
 
-直接在宿主机共享 Python 虚拟环境中运行（不使用 Docker），持久化复用宿主机上的 Hugging Face、Triton、TorchInductor 与 FlashInfer 缓存；通过 `PYTHONPATH` 挂载候选 SGLang 源码并在选定的空闲单卡上启动服务（并行实例区分端口与 `ITERATION`）：
+直接在宿主机共享 Python 环境中运行（跨节点复用 Hugging Face、Triton、TorchInductor 与 FlashInfer 缓存），在动态锁定的空闲单卡上启动服务：
 
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
 export ARTIFACTS_DIR="${ARTIFACTS_DIR:?请设为当前探索条目的 artifacts/ 目录}"
 export ITERATION="tp1-bf16-baseline"
-export CUDA_VISIBLE_DEVICES=0  # 运行前替换为实测空闲的 GPU 卡号
+export CUDA_VISIBLE_DEVICES=0  # 运行前替换为动态锁定的空闲 GPU 卡号
 export SGLANG_PORT=30000
 export SERVER_ORIGIN="http://127.0.0.1:${SGLANG_PORT}"
 mkdir -p "$ARTIFACTS_DIR"
@@ -43,12 +40,12 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
 
 ## 运行评测
 
-从导出的 `profile_export_aiperf.json` 读取正式计时窗口的吞吐、TTFT 与 ITL 指标，并确认无错误请求。算子改动可先用免起服务的独立脚本快速核对精度与耗时，服务层改动可先做短窗快筛（如 `--concurrency 16 --benchmark-duration 60 --warmup-requests-per-lane 1`）；基线 `#0` 与完整验收可在同一热服务实例上依次跑完并发 `1` 与 `16`，两档之间调用 `POST /flush_cache` 清空缓存：
+从 `profile_export_aiperf.json` 读取指标；在同一热实例上依次评测并发 `16` 与 `1`，两档之间清空缓存：
 
 ```bash
 command -v agentx >/dev/null || uv tool install --python 3.13 agentx-harness==1.0.12
 
-for concurrency in 1 16; do
+for concurrency in 16 1; do
   curl -fsS -X POST "${SERVER_ORIGIN}/flush_cache" >/dev/null
   agentx profile \
     --url "$SERVER_ORIGIN" --endpoint /v1/chat/completions \
@@ -56,7 +53,7 @@ for concurrency in 1 16; do
     --public-dataset semianalysis_cc_traces_weka_062126_256k \
     --concurrency "$concurrency" \
     --benchmark-duration 300 --warmup-requests-per-lane 1 \
-    --agentic-warmup-grace-period 300 --benchmark-grace-period 300 \
+    --agentic-warmup-grace-period 300 --benchmark-grace-period 30 \
     --random-seed 42 --record-processors 1 --unsafe-override \
     --export-level records --ui none --no-auto-plot --use-legacy-max-tokens \
     --output-artifact-dir "${ARTIFACTS_DIR}/${ITERATION}-agentx-c${concurrency}"

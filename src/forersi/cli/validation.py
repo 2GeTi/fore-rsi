@@ -9,20 +9,24 @@ from pathlib import Path
 
 from forersi.config import Config
 
-NEW_SESSION_ONLY_OPTIONS = frozenset({
-    "--task",
-    "--harness",
-    "--reference",
-})
+NEW_SESSION_ONLY_OPTIONS = frozenset(
+    {
+        "--task",
+        "--harness",
+        "--reference",
+    }
+)
 
-RESUME_OVERRIDE_OPTIONS = frozenset({
-    "--workflow",
-    "--cache-dir",
-    "--model",
-    "--effort",
-    "--max-attempts",
-    "--max-rounds-without-progress",
-})
+RESUME_OVERRIDE_OPTIONS = frozenset(
+    {
+        "--workflow",
+        "--cache-dir",
+        "--model",
+        "--effort",
+        "--max-attempts",
+        "--max-rounds-without-progress",
+    }
+)
 
 RUN_ONLY_OPTIONS = NEW_SESSION_ONLY_OPTIONS | RESUME_OVERRIDE_OPTIONS
 

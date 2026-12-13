@@ -298,18 +298,20 @@ class ProgressChartsView(Static):
         if not stem:
             return (None, None)
         assets_dir = app.session_directory / REPORT_ASSETS_DIRECTORY
-        cache_dir = (
-            app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
-        )
+        cache_dir = app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
         db_mtime = 0
         with suppress(OSError):
-            db_mtime = (app.session_directory / "explorations" / "lineage.sqlite3").stat().st_mtime_ns
+            db_mtime = (
+                (app.session_directory / "explorations" / "lineage.sqlite3").stat().st_mtime_ns
+            )
         usage_mtime = 0
         if axis in ("cost", "calls", "tokens", "compute"):
             with suppress(OSError):
                 usage_mtime = (
-                    app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json"
-                ).stat().st_mtime_ns
+                    (app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json")
+                    .stat()
+                    .st_mtime_ns
+                )
         min_mtime = max(db_mtime, usage_mtime)
 
         def pick_fresh(candidates: Sequence[Path], *, allow_older_report: bool) -> Path | None:
@@ -320,7 +322,9 @@ class ProgressChartsView(Static):
                     continue
                 if st.st_size <= 0:
                     continue
-                if (allow_older_report and candidate.parent == assets_dir) or st.st_mtime_ns >= min_mtime:
+                if (
+                    allow_older_report and candidate.parent == assets_dir
+                ) or st.st_mtime_ns >= min_mtime:
                     return candidate
             return None
 
@@ -374,9 +378,7 @@ class ProgressChartsView(Static):
             return (None, None)
         stems = comparison_asset_stems(list(app.comparable_groups))
         stem = stems.get(key, "metric")
-        cache_dir = (
-            app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
-        )
+        cache_dir = app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         condition, metric, unit, direction = key
         objective = "Higher is better" if direction == "higher" else "Lower is better"
@@ -494,7 +496,9 @@ class ProgressChartsView(Static):
         if active_png is None:
             self.schedule_background_png_render(key, active_axis)
 
-        kitty_ready = self.display and self.region.width > 0 and active_png is not None and avail_h >= 6
+        kitty_ready = (
+            self.display and self.region.width > 0 and active_png is not None and avail_h >= 6
+        )
         right_rail = self.build_right_rail(key, observations, baseline, meta=meta)
         inner_w = max(1, width - 2)
         inner_h = max(1, avail_h - 2)
@@ -656,7 +660,9 @@ class ProgressChartsView(Static):
         if start > 0:
             left.append(
                 "‹ ",
-                style=Style(color=COLOR_BLUE, bold=True, meta={"@click": "app.cycle_chart_metric(-1)"}),
+                style=Style(
+                    color=COLOR_BLUE, bold=True, meta={"@click": "app.cycle_chart_metric(-1)"}
+                ),
             )
         for idx in range(start, end):
             if idx > start:
@@ -675,7 +681,9 @@ class ProgressChartsView(Static):
         if end < len(pill_labels):
             left.append(
                 " ›",
-                style=Style(color=COLOR_BLUE, bold=True, meta={"@click": "app.cycle_chart_metric(1)"}),
+                style=Style(
+                    color=COLOR_BLUE, bold=True, meta={"@click": "app.cycle_chart_metric(1)"}
+                ),
             )
 
         if left.cell_len > left_budget:

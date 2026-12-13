@@ -4,7 +4,7 @@
 """Shared 3-role (`Coordinator` + `Lead` + blind `Checker`) workflow runtime and checkpointing.
 
 Workflows built around one continuous warm lead role paired with an independent blind `Checker`
-(such as `RsiDefaultWorkflow` with `Supervisor` + `Checker` and `KnowledgeWorkflow` with `Curator`
+(such as `RsiDefaultWorkflow` with `Supervisor` + `Checker` and `SidecarKnowledgeWorkflow` with `Curator`
 + `Checker`) share the same standby/resume lifecycle, cross-vendor model diversification, quota
 failover, steering inbox buffering, and crash-safe `checkpoint.json` persistence on top of
 `TaskPoolWorkflow`. `LeadCheckerPoolWorkflow` owns those mechanics in one workflow-neutral base
@@ -26,7 +26,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
-from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
@@ -170,10 +169,9 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         pool = ExplorationPool(session_directory)
         for item in pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
                 pool.update(
                     item.exploration_id,
-                    status=status,
+                    status="retired",
                     branch_stop_reason=stop.reason,
                 )
         ckpt = load_pool_checkpoint(session_directory, cls.checkpoint_cls)
@@ -304,10 +302,20 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         )
         self.can_clear_task_stop = bool(self.resume or self.standby)
 
-        coordinator = await self.start_coordinator_or_standby(
-            self.coordinator_role_cls,
-            workspace_id,
-            saved_coordinator_name=self.checkpoint.coordinator_name,
+        skip_headless_coordinator = (
+            not workspace_id
+            and not self.standby
+            and not needs_operator_update
+            and self.task.current_task is not None
+        )
+        coordinator = (
+            None
+            if skip_headless_coordinator
+            else await self.start_coordinator_or_standby(
+                self.coordinator_role_cls,
+                workspace_id,
+                saved_coordinator_name=self.checkpoint.coordinator_name,
+            )
         )
 
         if not self.standby and not needs_operator_update:
@@ -322,7 +330,8 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         self.subflow_tasks.create_task(self.watch_stop_requests())
         self.subflow_tasks.create_task(self.watch_resume_requests())
         self.subflow_tasks.create_task(self.publish_task_reports())
-        self.subflow_tasks.create_task(coordinator.receive_task())
+        if coordinator is not None:
+            self.subflow_tasks.create_task(coordinator.receive_task())
         if not self.standby and needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
@@ -349,19 +358,19 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         lead_task = asyncio.create_task(self.run_lead_subflow(workspace_id))
         stop_task = asyncio.create_task(self.wait_for_terminal_stop())
         try:
-            done, pending = await asyncio.wait(
+            done, _ = await asyncio.wait(
                 {lead_task, stop_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-
             if lead_task in done and not lead_task.cancelled():
                 exc = lead_task.exception()
                 if exc is not None:
                     raise exc
         finally:
+            for bg_task in (lead_task, stop_task):
+                if not bg_task.done():
+                    bg_task.cancel()
+            await asyncio.gather(lead_task, stop_task, return_exceptions=True)
             await self.after_lead_subflow()
 
         if self.task.recorded_stop is not None or self.operator_pause_reason is not None:
@@ -370,10 +379,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
                 if self.task.recorded_stop is not None
                 else self.operator_pause_reason
             )
-            if (
-                self.task.recorded_stop is not None
-                and not self.task.recorded_stop.is_budget_limit
-            ):
+            if self.task.recorded_stop is not None and not self.task.recorded_stop.is_budget_limit:
                 self.retire_active_candidates(self.task.recorded_stop.reason)
             self.save_checkpoint()
             return WorkflowState.STOPPED
@@ -384,7 +390,9 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         return None
 
     async def close_workflow(self) -> None:
-        """Freeze the active task clock and wake waiting tasks or monitors on shutdown."""
+        """Persist checkpoint, freeze the active task clock, and wake waiting monitors on shutdown."""
+        if self.was_activated and not self.standby and not self.storage_abandoned:
+            self.save_checkpoint()
         self.task.close_submissions()
         self.stop_requested.set()
         self.active_event.set()
@@ -622,10 +630,9 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         """Archive, retire, and reclaim unfinished candidate checkouts when the session concludes."""
         for item in self.exploration_pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                status = "mature" if item.exploration_id == BASELINE_ID else "retired"
                 self.exploration_pool.update(
                     item.exploration_id,
-                    status=status,
+                    status="retired",
                     branch_stop_reason=reason,
                 )
         self.extra_retire_cleanup()
@@ -682,9 +689,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             for name, paths in group.retired_records.items():
                 if paths:
                     prev = retired_records.get(name, [])
-                    retired_records[name] = list(
-                        dict.fromkeys((*prev, *(str(p) for p in paths)))
-                    )
+                    retired_records[name] = list(dict.fromkeys((*prev, *(str(p) for p in paths))))
         coord_role = self.coordinator_role_cls.role_name
         self.checkpoint = self.checkpoint.model_copy(
             update={

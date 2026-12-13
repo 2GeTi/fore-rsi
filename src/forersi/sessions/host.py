@@ -133,7 +133,11 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         finally:
             if not started:
                 await rollback_failed_launch(
-                    name, config.output_dir, record=record, snapshot=snapshot, bound=bound,
+                    name,
+                    config.output_dir,
+                    record=record,
+                    snapshot=snapshot,
+                    bound=bound,
                 )
 
 
@@ -212,7 +216,10 @@ async def resume_existing_workflow(
         )
         config.workflow = merged_workflow
         config.cache_dir = resolved_cache
-        if isinstance(saved_wd := session.get("working_directory"), str) and Path(saved_wd).is_dir():
+        if (
+            isinstance(saved_wd := session.get("working_directory"), str)
+            and Path(saved_wd).is_dir()
+        ):
             os.chdir(saved_wd)
         validate_workflow_spec(workflow_spec)
         validate_saved_workflow_session(workflow_spec, session_dir)
@@ -260,9 +267,18 @@ async def resume_existing_workflow(
             needs_runtime = workflow_requires_agent_runtime(workflow_spec)
             default_harness = canonical_harness_name(merged_workflow.harness_or_default)
             first_model = merged_workflow.entry_model if default_harness == "pi" else None
-            targets: list[tuple[str, str | None]] = [(default_harness, first_model)] if needs_runtime else []
-            if needs_runtime and (saved_revision := Task(session_dir, auto_start_clock=False).current_task) is not None:
-                for role_name, allocations in saved_revision.task_submission.agent_team.roles.items():
+            targets: list[tuple[str, str | None]] = (
+                [(default_harness, first_model)] if needs_runtime else []
+            )
+            if (
+                needs_runtime
+                and (saved_revision := Task(session_dir, auto_start_clock=False).current_task)
+                is not None
+            ):
+                for (
+                    role_name,
+                    allocations,
+                ) in saved_revision.task_submission.agent_team.roles.items():
                     if role_name == "Coordinator":
                         continue
                     for allocation in allocations:
@@ -448,7 +464,8 @@ async def start_interactive_host(
             await wait_for_record()
             if record_published():
                 await WorkflowRunner.stop_workflow_session(
-                    cast(str, config.session), config.output_dir,
+                    cast(str, config.session),
+                    config.output_dir,
                 )
         elif host.poll() is None:
             host.terminate()
@@ -479,7 +496,8 @@ async def run_interactive_host(
     if config.session is None:
         config.session = Config.DEFAULT_SESSION_NAME
     config.output_dir = resolve_session_storage(
-        config.session, resolve_project_path(config.output_dir),
+        config.session,
+        resolve_project_path(config.output_dir),
     )
     config.cache_dir = resolve_project_path(config.cache_dir)
     session_dir = WorkflowRunner.session_directory(config.output_dir, config.session)
@@ -622,7 +640,9 @@ def serialize_host_config(config: Config) -> str:
     raw = asdict(config)
     raw["output_dir"] = str(config.output_dir)
     raw["cache_dir"] = str(config.cache_dir)
-    raw["workflow"]["task"] = str(config.workflow.task) if config.workflow.task is not None else None
+    raw["workflow"]["task"] = (
+        str(config.workflow.task) if config.workflow.task is not None else None
+    )
     raw["workflow"]["references"] = list(config.workflow.references)
     raw["logging"]["file"] = str(config.logging.file) if config.logging.file is not None else None
     return json.dumps(raw)

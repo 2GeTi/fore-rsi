@@ -229,9 +229,7 @@ class Workgroup:
 
     async def discard_failed_members(self) -> list[BaseAgent]:
         """Close and remove any `FAILED` members, clearing their `saved_agent_names` for fresh replacement."""
-        failed = [
-            agent for agent in self.agents.values() if agent.state == AgentState.FAILED
-        ]
+        failed = [agent for agent in self.agents.values() if agent.state == AgentState.FAILED]
         if not failed:
             return []
         for agent in failed:
@@ -285,7 +283,10 @@ class Workgroups(Mapping[str, Workgroup]):
                 for role_key, name in saved_agent_names.items():
                     existing.saved_agent_names.setdefault(role_key, name)
             for member_name in saved_member_names:
-                if member_name not in existing.saved_member_names and member_name not in existing.agents:
+                if (
+                    member_name not in existing.saved_member_names
+                    and member_name not in existing.agents
+                ):
                     existing.saved_member_names.append(member_name)
             return existing
         created = Workgroup(

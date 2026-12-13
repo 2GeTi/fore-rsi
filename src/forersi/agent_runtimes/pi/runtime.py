@@ -206,9 +206,7 @@ class PiAgentRuntime(AgentRuntime):
             else {}
         )
         try:
-            ready, _ = await cls.check_credentials(
-                executable, model=model, environment=environment
-            )
+            ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
             return ready
         except (OSError, SystemExit):
             return False
@@ -499,7 +497,10 @@ class PiAgentRuntime(AgentRuntime):
 
     @classmethod
     def has_saved_member(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
     ) -> bool:
         """Return whether this Pi member owns an active, stashed, or archived `.jsonl` conversation."""
         directory = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
@@ -706,7 +707,9 @@ class PiAgentRuntime(AgentRuntime):
             ):
                 provider = status.get("provider")
                 return False, provider if isinstance(provider, str) else None
-            detail = (stderr or stdout).strip() or f"Pi credentials for model {model!r} are invalid."
+            detail = (
+                stderr or stdout
+            ).strip() or f"Pi credentials for model {model!r} are invalid."
             raise SystemExit(f"forersi: {detail}")
 
         if has_local_pi_credentials(environment):
@@ -861,7 +864,9 @@ def has_local_pi_credentials(environment: dict[str, str]) -> bool:
     if any(merged_env.get(name, "").strip() for name in PI_AMBIENT_KEY_ENV_VARS):
         return True
     override = merged_env.get("PI_CODING_AGENT_DIR")
-    profile_dir = Path(override).expanduser().absolute() if override else Path.home() / ".pi" / "agent"
+    profile_dir = (
+        Path(override).expanduser().absolute() if override else Path.home() / ".pi" / "agent"
+    )
     auth_file = profile_dir / "auth.json"
     if not auth_file.is_file():
         return False

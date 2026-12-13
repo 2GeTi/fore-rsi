@@ -236,8 +236,7 @@ class AgentTeamGraph(CanvasPanScrollView):
             )
             if (
                 not shared_model_header
-                or ctrl_title.cell_len + Text(shared_model_header).cell_len + 3
-                > ctrl_header_budget
+                or ctrl_title.cell_len + Text(shared_model_header).cell_len + 3 > ctrl_header_budget
             ):
                 shared_model = ""
                 shared_model_header = ""
@@ -396,9 +395,7 @@ class AgentTeamGraph(CanvasPanScrollView):
                     width=col_w,
                     explorer_slots=snapshot.explorer_slots if col_wg == "explorers" else None,
                     ready_conclusion_ids=(
-                        snapshot.pending_conclusion_ids
-                        if (live and col_wg == "explorers")
-                        else ()
+                        snapshot.pending_conclusion_ids if (live and col_wg == "explorers") else ()
                     ),
                     queued_tokens=pool_queues_map.get(col_wg, ()) if live else (),
                 )
@@ -576,11 +573,7 @@ class AgentTeamGraph(CanvasPanScrollView):
             else (
                 COLOR_AMBER
                 if auth_needed
-                else (
-                    COLOR_LAVENDER
-                    if is_entry
-                    else (COLOR_SKY if working else "default")
-                )
+                else (COLOR_LAVENDER if is_entry else (COLOR_SKY if working else "default"))
             )
         )
         muted = eff_state in ("paused", "sleeping", "retired") and not working
@@ -774,7 +767,9 @@ class AgentTeamGraph(CanvasPanScrollView):
             right=Text(item_badge, style=badge_style, no_wrap=True),
             width=width,
         )
-        base_ex_glyph = "✕" if ex_state == "failed" else ("!" if ex_state == "auth_required" else "○")
+        base_ex_glyph = (
+            "✕" if ex_state == "failed" else ("!" if ex_state == "auth_required" else "○")
+        )
         ex_status_style = (
             f"bold {COLOR_AMBER}"
             if ex_state == "auth_required"
@@ -870,7 +865,9 @@ class AgentTeamGraph(CanvasPanScrollView):
             width=width,
         )
         status_text = self.describe_member_activity(member, eff_state)
-        base_glyph = "✕" if eff_state == "failed" else ("!" if eff_state == "auth_required" else "○")
+        base_glyph = (
+            "✕" if eff_state == "failed" else ("!" if eff_state == "auth_required" else "○")
+        )
         status_style = (
             "dim"
             if muted
@@ -942,9 +939,7 @@ class AgentTeamGraph(CanvasPanScrollView):
     def localize_group_badge(self, workgroup: str, role: str | None = None) -> str:
         """Return a localized or humanized card border badge for any built-in or custom workgroup."""
         clean_wg = (
-            f"{role.lower()}s"
-            if (AUTO_WORKGROUP_RE.match(workgroup) and role)
-            else workgroup
+            f"{role.lower()}s" if (AUTO_WORKGROUP_RE.match(workgroup) and role) else workgroup
         )
         if self.app.language != "zh":
             return clean_wg
@@ -1052,7 +1047,9 @@ class AgentTeamGraph(CanvasPanScrollView):
                 if member.item_id in queued_ids:
                     return self.app.tr("Queued {item} for experiment").format(item=item_tag)
                 return self.app.tr("Waiting on {item} experiment").format(item=item_tag)
-            if (member.leased_units or member.monitoring_gpu or member.workgroup == "experimenters") and item_tag:
+            if (
+                member.leased_units or member.monitoring_gpu or member.workgroup == "experimenters"
+            ) and item_tag:
                 if member.monitoring_gpu:
                     return self.app.tr("Running {item}…").format(item=item_tag)
                 return self.app.tr("Monitoring {item}").format(item=item_tag)
@@ -1358,7 +1355,11 @@ def build_agent_team_snapshot(
     if isinstance(raw_states, Mapping):
         if isinstance(raw_ctrl := raw_states.get("control_pools"), list):
             for wg_item in raw_ctrl:
-                if isinstance(wg_item, str) and wg_item.strip() and wg_item.strip() not in control_pools:
+                if (
+                    isinstance(wg_item, str)
+                    and wg_item.strip()
+                    and wg_item.strip() not in control_pools
+                ):
                     control_pools.append(wg_item.strip())
         if isinstance(raw_pq := raw_states.get("pool_queues"), Mapping):
             for wg_key, q_list in raw_pq.items():
@@ -1510,7 +1511,9 @@ def build_agent_team_snapshot(
     members: list[AgentMemberSnapshot] = []
     seen: set[tuple[str, str]] = set()
     auth_harnesses: set[str] = set()
-    if isinstance(raw_states, Mapping) and isinstance(raw_states.get("auth_required_harnesses"), list):
+    if isinstance(raw_states, Mapping) and isinstance(
+        raw_states.get("auth_required_harnesses"), list
+    ):
         for raw_h in raw_states["auth_required_harnesses"]:
             if isinstance(raw_h, str) and raw_h.strip():
                 auth_harnesses.add(raw_h.strip())
@@ -1526,7 +1529,11 @@ def build_agent_team_snapshot(
         ag = str(raw.get("agent") or "")
         role = str(raw.get("role") or "")
         state = str(raw.get("state") or "ready")
-        if state == "auth_required" and isinstance(raw.get("harness"), str) and raw["harness"].strip():
+        if (
+            state == "auth_required"
+            and isinstance(raw.get("harness"), str)
+            and raw["harness"].strip()
+        ):
             auth_harnesses.add(raw["harness"].strip())
         if not wg or not ag or not role:
             continue
@@ -1579,9 +1586,7 @@ def build_agent_team_snapshot(
                     else 0
                 ),
                 max_subagents=(
-                    int(raw["max_subagents"])
-                    if isinstance(raw.get("max_subagents"), int)
-                    else None
+                    int(raw["max_subagents"]) if isinstance(raw.get("max_subagents"), int) else None
                 ),
             )
         )
@@ -1624,9 +1629,7 @@ def build_agent_team_snapshot(
 
     if explorer_slots is not None and isinstance(explorer_slots[1], int):
         active_explorers = {
-            m.agent
-            for m in members
-            if m.workgroup == "explorers" and m.state != "retired"
+            m.agent for m in members if m.workgroup == "explorers" and m.state != "retired"
         }
         pending_slots = max(0, explorer_slots[1] - len(active_explorers))
 

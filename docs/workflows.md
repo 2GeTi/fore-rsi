@@ -2,18 +2,19 @@
 
 English | [简体中文](workflows_zh.md)
 
-ForeRSI separates team orchestration from native agent CLIs and session storage. All workflows run on the same scheduling, exploration-graph, and knowledge-base engine, and fall into two clear categories based on what they optimize: task workflows that solve concrete problems, and RSI workflows that build and evolve task workflows themselves.
+ForeRSI separates team orchestration from native agent CLIs and session storage. All workflows run on the same scheduling, exploration-graph, and knowledge-base engine, and partition cleanly into three orthogonal categories under `src/forersi/workflows/`, each self-declaring its `workflow_name`:
 
 For task writing and day-to-day session operation, see the [User Guide](guide.md). For command-line flags and session management commands, see the [CLI Reference](cli.md).
 
-## Two Workflow Categories: Task Workflows and RSI Workflows
+## Three Workflow Categories: Task, RSI, and Companion Sidecars
 
-| Category | Optimization target (`#0`) | Built-in & custom targets | Role team | Deliverable |
+| Category | Optimization or audit target | Built-in & custom targets | Role team | Deliverable |
 | --- | --- | --- | --- | --- |
-| Task workflows | Concrete codebase, algorithm, or research objective | `--workflow default`, `--workflow inference`, `--workflow <dir>` | `Coordinator`, `Explorer`, `Checker`, `Experimenter`, `Watchdog` | Verified code solution, `report.md`, and domain `knowledge_base/` |
-| RSI workflows | A task workflow itself (`workflow.py`, role prompts, validation hooks, and knowledge base) | `--workflow rsi-default` (and domain subclasses `rsi-<domain>`) | `Coordinator`, `Supervisor`, `Checker` | Verified reusable workflow directory loadable via `--workflow <dir>` or live hot-switch |
+| Task workflows (`workflows/task/`) | Concrete codebase, algorithm, or research objective | `--workflow task-default`, `--workflow task-inference`, `--workflow <dir>` | `Coordinator`, `Explorer`, `Experimenter` (with companion `Checker` and `Watchdog` sidecars) | Verified code solution, `report.md`, and domain `knowledge_base/` |
+| RSI workflows (`workflows/rsi/`) | A task workflow itself (`workflow.py`, role prompts, validation hooks, and knowledge base) | `--workflow rsi-default` (and domain subclasses `rsi-<domain>`) | `Coordinator`, `Supervisor`, `Checker` | Verified reusable workflow directory loadable via `--workflow <dir>` or live hot-switch |
+| Companion sidecar workflows (`workflows/sidecar/`) | Independent verification, trajectory supervision, or knowledge curation for a session | `--workflow sidecar-checker`, `--workflow sidecar-watchdog`, `--workflow sidecar-knowledge` | `Coordinator` + lead (`Verifier` / `Auditor` / `Curator`) + blind `Checker` | Verified node verdicts, Watchdog reviews/interventions, or validated `knowledge_base/` trees |
 
-The two categories form a closed loop: run a task workflow to solve concrete problems, and when recurring bottlenecks appear across runs, launch an RSI workflow with that task workflow as baseline `#0` to diagnose trajectories and produce a faster, reusable task workflow directory.
+The three categories compose cleanly: task workflows execute concrete engineering work while delegating verification and oversight to single-owner companion sidecars (`<session>/subworkflows/sidecar-checker/` and `<session>/subworkflows/sidecar-watchdog/`, which can also run standalone via `--workflow sidecar-* --reference <session>`); when recurring workflow bottlenecks appear across runs, an RSI workflow takes that task workflow as baseline `#0` and produces a faster reusable workflow directory.
 
 ## Runtime Architecture Overview
 
@@ -36,21 +37,21 @@ Every ForeRSI session coordinates three decoupled layers so workflow authors foc
 
 Within a workflow, `AgentScheduler` tracks role quotas (`AgentAllocation`, including per-role `max_subagents` concurrency caps defaulting to `5`), balances active dispatch proportionally across multi-model allocations, assigns sequential member names (`explorer-1`, `checker-1`), and automatically fails over exhausted `(harness, model)` allocations onto remaining healthy active or `quota: 0` fallback models configured on the same role so team concurrency stays steady. Each `BaseAgent` binds its role-specific MCP tools alongside shared `list_team_members`, `send_team_message` (`scope="global" | "workgroup" | "member"`), and `delegate_subagent` tools and drives turns natively through its CLI adapter (`AgentRuntime`, executing unviewed background turns headlessly across `pi`, `codex`, `claude`, and `agy`), while `collect_session_usage` attributes parent turns, native subagents, and headless `delegate_subagent` runs (`agy`, `codex`, `claude`, `pi`) to the owning member, role, and exploration node.
 
-## Task Workflows: Built-in Default and Inference
+## Task Workflows: Built-in `task-default` and `task-inference`
 
-### Default General Task Workflow
+### General Task Workflow (`task-default`)
 
-`DefaultWorkflow` (`--workflow default`) coordinates five specialized roles for software engineering, algorithms, and empirical tasks.
+`TaskDefaultWorkflow` (`--workflow task-default`, located under `forersi/workflows/task/default/`) coordinates `Coordinator`, `Explorer`, and `Experimenter` directly while mounting `sidecar-checker` and `sidecar-watchdog` as single-owner companion subworkflows.
 
 #### Roles and Pool Layout
 
-| Role | Pool placement | Responsibilities | Role MCP tools |
+| Role | Placement | Responsibilities | Role MCP tools |
 | --- | --- | --- | --- |
 | `Coordinator` | `global` entry workgroup | Converts `--task` or live user instructions into typed `TaskRevision` updates, manages quotas and budgets, and controls pause, stop, or resume. | `submit_task`, `resume_workflow`, `stop_workflow`, `request_exploration_direction`, `relay_experiment_result`, `confirm_experiment_cleanup` |
-| `Explorer` | `explorers` pool | Establishes baseline `#0` (or imports compatible `--reference` frontier nodes), maintains one continuous auto-compacted conversation across nodes, implements one cohesive hypothesis per isolated worktree, analyzes async results in warm context, and submits wins for `mature` review. | `announce_exploration_focus`, `submit_exploration_item`, `submit_reference_adoption`, `report_no_viable_direction`, `submit_exploration_update`, `submit_next_action`, `record_knowledge_entry` |
-| `Checker` | Elastic `checkers` pool | Wakes on demand for `--reference` imports, `mature` promotions, and `finish` claims; audits full modified files, evaluation commands, and raw `artifacts/` in a fresh conversation per batch. | `submit_publication_check`, `submit_reference_check` |
-| `Experimenter` | `experimenters` pool | Live-verifies shared locks, warm environments, progressive fast-screening, and `experiment_runbook.md` upfront, independently assesses pre-run expected frontier gains and prunes low-ceiling/duplicate queue entries (including while hardware is busy), claims top-ranked runs in a continuous conversation, fast-bounces pre-measurement startup faults, aborts clear early regressions, verifies cleanup, and submits structured metrics. | `assess_queued_experiment`, `claim_experiment`, `return_queued_experiment`, `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`, `list_experiments`, `confirm_experiment_cleanup`, `submit_experiment_report`, `record_knowledge_entry` |
-| `Watchdog` | `watchdogs` pool | Wakes on meaningful progress or anomalies in a continuous conversation, runs live diagnostics and literature checks, invalidates truncated measurements, cancels duplicate queued runs, requests branch syntheses, rebalances quotas, and curates `knowledge_base/`. | `submit_watchdog_report`, `record_knowledge_entry`, `remove_knowledge_entry` |
+| `Explorer` | `explorers` pool | Establishes baseline `#0` (or imports compatible `--reference` frontier nodes), maintains one continuous auto-compacted conversation across nodes, implements one cohesive hypothesis per isolated worktree, analyzes async results in warm context, and submits metric or foundation milestones for `mature` review. | `announce_exploration_focus`, `submit_exploration_item`, `submit_reference_adoption`, `report_no_viable_direction`, `submit_exploration_update`, `submit_next_action` |
+| `Experimenter` | `experimenters` pool | Live-verifies shared locks, warm environments, progressive fast-screening, and `experiment_runbook.md` upfront, independently assesses pre-run expected frontier gains and prunes low-ceiling/duplicate queue entries (including while hardware is busy), claims top-ranked runs in a continuous conversation, fast-bounces pre-measurement startup faults, aborts clear early regressions, verifies cleanup, and submits structured metrics. | `assess_queued_experiment`, `claim_experiment`, `return_queued_experiment`, `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`, `list_experiments`, `confirm_experiment_cleanup`, `submit_experiment_report` |
+| `Checker` (`sidecar-checker`) | `<session>/subworkflows/sidecar-checker/` | Runs fast 1-step blind `Checker` audits for `--reference` imports and `#0` baseline, and 2-step verification for candidate `#1+` (`Verifier` in an isolated workspace bouncing clear defects in 1 turn, escalating clean candidates to coalesced cross-family blind `Checker` batches). | `submit_verification_probe`, `submit_publication_check`, `submit_reference_check` |
+| `Watchdog` (`sidecar-watchdog`) | `<session>/subworkflows/sidecar-watchdog/` | Wakes reactively on progress deltas or stagnation anomalies in a continuous `Auditor` conversation; publishes 1-turn `observe` reviews and peer nudges directly, and routes `intervene` mutations (staged knowledge-base edits, measurement invalidations, queue cancellations, quota rebalancing, and synthesis requests) through blind `Checker` verification before committing. | `stage_knowledge_intervention`, `submit_watchdog_audit`, `submit_intervention_check` |
 
 #### Execution Flow
 
@@ -80,7 +81,7 @@ flowchart TD
     PubCheck -->|"Rework"| Conclude
     PubCheck -->|"Approved"| Publish["Promote mature checkout or reclaim retired workspace"]
     Publish --> NextTask
-    Start --> Watchdog["Watchdogs pool audits deltas, requests syntheses, and compacts knowledge_base/"]
+    Start --> Watchdog["sidecar-watchdog audits deltas, requests syntheses, and compacts knowledge_base/"]
 ```
 
 The default task workflow executes in four coordinated stages:
@@ -90,43 +91,46 @@ The default task workflow executes in four coordinated stages:
 3. Live harness bring-up, menu-based selection, and early abort: The lead `Experimenter` live-verifies atomic locks, warm reuse, and progressive fast-screening upfront before Wave 1, then claims high-value runs from the pending menu in a continuous conversation. Duplicate ideas retire immediately, pre-measurement startup errors bounce back to the author `Explorer`, and clear early regressions abort early to free hardware.
 4. Live reporting and anomaly-driven oversight: Store updates refresh `report.md`, `frontier_brief.md`, and progress charts automatically. `Watchdog` wakes on milestones and anomalies to audit full source files and raw transcripts, invalidate truncated measurements (`invalidate_measurements`), trigger cross-branch syntheses, rebalance quotas, and compact `knowledge_base/`.
 
-### Inference Optimization Task Workflow
+### Inference Optimization Task Workflow (`task-inference`)
 
-`InferenceWorkflow` (`--workflow inference`) subclasses `DefaultWorkflow` to customize inference engines for a specific model, accelerator topology, and concurrency workload:
+`TaskInferenceWorkflow` (`--workflow task-inference`, located under `forersi/workflows/task/inference/`) subclasses `TaskDefaultWorkflow` to customize inference engines for a specific model, accelerator topology, and concurrency workload:
 
 ```bash
 forersi --session sglang-throughput \
-  --workflow inference \
+  --workflow task-inference \
   --model gpt-5.4 \
   --task tasks/inference/sglang-throughput.md
 ```
 
-It extends the five-role loop with three domain capabilities:
+It extends `TaskDefaultWorkflow` with three domain capabilities:
 
 - Model, silicon, and workload profiling: Distills layer shapes, memory budgets, and roofline bounds into `shared/target_profile.md`, and live-verifies GPU topology, NUMA affinity, locks, and warm weight/server startup timings in `shared/experiment_runbook.md`.
-- 18-category inference knowledge base: Ships structured guidance covering attention, MoE, speculative decoding, quantization, kernel fusion, CUDA Graphs, collectives, disaggregated serving, and KV scheduling under `forersi/workflows/inference/knowledge_base/`.
-- Tiered warm screening and parity gates: Persists compiler and weight caches across runs, screens local kernel/graph edits in seconds (`status: "reference"`), verifies numerical fidelity and full output-token completion parity against `#0` (`status: "valid"`), and merges orthogonal wins into one clean trunk.
+- 18-category inference knowledge base: Ships structured guidance covering attention, MoE, speculative decoding, quantization, kernel fusion, CUDA Graphs, collectives, disaggregated serving, and KV scheduling under `forersi/workflows/task/inference/knowledge_base/`.
+- Tiered warm screening and parity gates: Persists compiler and weight caches across runs, explores better quantized weights/mixed-precision recipes and speculative drafters alongside kernel/graph architectures within the task's quality floor, screens local edits in seconds (`status: "reference"`), verifies completed request/token workload parity against `#0` (`status: "valid"`), and merges orthogonal wins into one clean trunk.
 
-### Knowledge Curation Task Workflow
+## Companion Sidecar Workflows (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`)
 
-`KnowledgeWorkflow` (`--workflow knowledge`, located under `forersi/workflows/knowledge/`) coordinates `Coordinator`, `Curator`, and `Checker` on the standard node runtime to curate offline community research and consolidate empirical findings from prior sessions or evolved workflows into formal `knowledge_base/` trees:
+Sidecar workflows under `forersi/workflows/sidecar/` encapsulate verification, oversight, and knowledge curation as modular subworkflows:
+
+- `SidecarCheckerWorkflow` (`--workflow sidecar-checker` in `forersi/workflows/sidecar/checker/`): Lazily attached by `TaskDefaultWorkflow` under `<session>/subworkflows/sidecar-checker/`, or runnable standalone against saved `--reference` sessions to audit nodes without mutating target checkouts.
+- `SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog` in `forersi/workflows/sidecar/watchdog/`): Lazily attached under `<session>/subworkflows/sidecar-watchdog/` (or standalone via `--reference`), combining 1-turn `observe` diagnostics with blind-`Checker`-verified `intervene` actions.
+- `SidecarKnowledgeWorkflow` (`--workflow sidecar-knowledge` in `forersi/workflows/sidecar/knowledge/`): Coordinates `Coordinator`, `Curator`, and `Checker` on `LeadCheckerPoolWorkflow` to curate offline community research and consolidate empirical findings from prior sessions or evolved workflows into formal `knowledge_base/` trees:
 
 ```bash
 forersi --session inference-kb \
-  --workflow knowledge \
-  --reference sglang-round1 \
-  --task tasks/knowledge/curate-inference.md
+  --workflow sidecar-knowledge \
+  --reference sglang-round1
 ```
 
-- Baseline inventory and isolated batch workspaces: `#0` snapshots an existing formal workflow `knowledge_base/` (such as `inference` or `default`) or initializes clean empty indices under `workspaces/0-<slug>/knowledge_base/`, while derived nodes `#1..#K` curate cohesive thematic batches (`add`, `upgrade & merge`, and `prune`).
-- Primary-source horizon and blind verification: `Curator` verifies upstream source code, papers, and `--reference` trajectories while framing community baselines alongside their underlying assumptions and physical-limit gaps; `Checker` audits every entry diff in a fresh conversation and runs `validate_knowledge_tree` before mirroring approved trees to `<session>/knowledge_base/` (and any authorized `sync_target_dir`).
+  - Baseline inventory and isolated batch workspaces: `#0` snapshots an existing formal workflow `knowledge_base/` (such as `task-inference` or `task-default`) or initializes clean empty indices under `workspaces/0-<slug>/knowledge_base/`, while derived nodes `#1..#K` curate cohesive thematic batches (`add`, `upgrade & merge`, and `prune`).
+  - Primary-source horizon and blind verification: `Curator` verifies upstream source code, papers, and `--reference` trajectories while framing community baselines alongside their underlying assumptions and physical-limit gaps; `Checker` audits every entry diff across single- or multi-parent baselines in a fresh conversation before mirroring approved trees to `<session>/knowledge_base/` (and any authorized `sync_target_dir`).
 
 ## RSI Workflows: Built-in `rsi-default` and Directory Evolution
 
-`RsiDefaultWorkflow` (`--workflow rsi-default`, located under `forersi/workflows/rsi_default/`) belongs to the second workflow category. It treats a task workflow directory as its `#0` codebase and coordinates three roles (`Coordinator`, `Supervisor`, `Checker`) to diagnose, author, and validate upgraded workflows:
+`RsiDefaultWorkflow` (`--workflow rsi-default`, located under `forersi/workflows/rsi/default/`) treats a task workflow directory as its `#0` codebase and coordinates three roles (`Coordinator`, `Supervisor`, `Checker`) to diagnose, author, and validate upgraded workflows:
 
 ```bash
-# Diagnose prior task trajectories and evolve the inference workflow
+# Diagnose prior task trajectories and evolve the task-inference workflow
 forersi --session rsi-inference \
   --workflow rsi-default \
   --reference sglang-round1 \
@@ -139,13 +143,13 @@ forersi --session sglang-next \
   --task tasks/inference/sglang-throughput.md
 ```
 
-- Zero-idle-token monitoring and primary-record diagnosis: On turn 1, `Supervisor` snapshots an existing workflow (or creates a new `workspaces/0-<slug>/` directory from scratch) as `#0`. Between turns, `InnerSessionMonitor` watches inner task progress locally at zero token cost and wakes `Supervisor` on milestones or faults with direct paths to raw transcripts, artifacts, and workflow code.
+- Zero-idle-token monitoring and primary-record diagnosis: On turn 1, `Supervisor` snapshots an existing workflow (or creates a new `workspaces/0-<slug>/` directory from scratch) as `#0`. Between turns, `SessionMonitor` watches inner task progress locally at zero token cost and wakes `Supervisor` on milestones or faults with direct paths to raw transcripts, companion subworkflow logs, artifacts, and workflow code.
 - Continuous evolution with independent `Checker` audit: `Supervisor` refines candidate directories `workspaces/<id>-<name>/` (`workflow.py` hooks, role quotas, sibling modules, prompt overlays, and `knowledge_base/`) in one continuous conversation. `Checker` wakes in a fresh conversation to audit complete candidate files and real inner-session gains before `mature` promotion or `finish`.
 - Clean hot-switching and standalone reuse: `Supervisor` controls inner runs strictly through session boundaries, supporting live hot-switches via `<inner>/runtime/.workflow-switch` (with automatic backup under `runtime/workflow_archive/` and instant fault rollback) so every `mature` workflow directory runs identically via `forersi --workflow <dir>`.
 
 ## Build a Custom Workflow
 
-Custom workflows use the same scheduling, terminal pane management, and MCP tool infrastructure as `DefaultWorkflow`. Import the public SDK symbols directly from `forersi`.
+Custom workflows use the same scheduling, terminal pane management, and MCP tool infrastructure as `TaskDefaultWorkflow`. Import the public SDK symbols directly from `forersi`.
 
 ### Complete Example: Iterative Code-Review Workflow
 
@@ -298,10 +302,10 @@ Install the package into the same environment as `forersi` (for example, `uv too
 forersi --session review-1 --workflow code-review
 ```
 
-## Reuse Session Stores and DefaultWorkflow
+## Reuse Session Stores and TaskDefaultWorkflow
 
 Custom workflows can reuse ForeRSI's built-in persistence, reporting, and default role implementations:
 
-- Extend `DefaultWorkflow`: Import `DefaultWorkflow` from `forersi` and subclass it when you want the five-role RSI loop with custom `agent_roles`, `effective_team_roles`, `extra_role_tools`, `effective_watchdog_interval_seconds`, layered `prompts_dirs` (using `{% extends "default/<role>/<step>.j2" %}` to override only domain `{% block %}`s), `knowledge_base_dirs`, `extra_prompt_context()` overrides, deterministic submission policy hooks (`validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `validate_conclusion_submission`), or additional lifecycle hooks in `run_workflow` and `close_workflow`.
-- Invoke subordinate workflows via `BaseWorkflow.run_subworkflow`: Any workflow can call `await self.run_subworkflow(workflow, task=..., node_id=...)` (passing a built-in workflow name such as `"knowledge"`, a workflow directory path, or a `BaseWorkflow` subclass) to run a headless child workflow under `<session>/subworkflows/<name>/`. Subworkflows share the parent session's loopback `ToolMcpHost` and `SharedCache`, fold token and USD spend into the parent session and owning `node_id`, and appear directly in the `Subworkflows` section of the owning node's `Proposal` page for 1-click drill-down.
-- Populate `Work progress` and `report.md` from a custom `BaseWorkflow`: Import `ExplorationPool`, `ExplorationItem`, `Task`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`, `record_knowledge_entry`, and `remove_knowledge_entry` from `forersi.workflow_runtimes`, and `write_task_report` from `forersi.reporting.task_report`. Because the built-in `Work progress` TUI reads `explorations/lineage.sqlite3`, `runtime/agent_states.json`, `runtime/task/stop.json`, `watchdog/published.json`, and `knowledge_base/` directly from `self.session_directory`—and lays out `Agent team` columns dynamically from active workgroups plus optional `BaseWorkflow.team_graph_metadata()` (`pool_queues`, `active_links`, and `control_pools`)—any custom workflow or meta-workflow automatically gains interactive lineage and team topology graphs, measurement comparisons, report browsing, and inline knowledge inspection without UI changes.
+- Extend `TaskDefaultWorkflow`: Import `TaskDefaultWorkflow` from `forersi` and subclass it when you want the task exploration loop (with attached `sidecar-checker` and `sidecar-watchdog`) plus custom `agent_roles`, `effective_team_roles`, `extra_role_tools`, `effective_watchdog_interval_seconds`, layered `prompts_dirs` (using `{% extends "task-default/<role>/<step>.j2" %}` to override only domain `{% block %}`s), `knowledge_base_dirs`, `extra_prompt_context()` overrides, deterministic submission policy hooks (`validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `validate_conclusion_submission`), or additional lifecycle hooks in `run_workflow` and `close_workflow`.
+- Invoke subordinate workflows via `BaseWorkflow.run_subworkflow`: Any workflow can call `await self.run_subworkflow(workflow, task=..., node_id=...)` (passing a built-in workflow name such as `"sidecar-knowledge"`, a workflow directory path, or a `BaseWorkflow` subclass) to run a headless child workflow under `<session>/subworkflows/<name>/`. Subworkflows share the parent session's loopback `ToolMcpHost` and `SharedCache`, fold token and USD spend into the parent session and owning `node_id`, and appear directly in the `Subworkflows` section of the owning node's `Proposal` page for 1-click drill-down.
+- Populate `Work progress` and `report.md` from a custom `BaseWorkflow`: Import `ExplorationPool`, `ExplorationItem`, `Task`, `ExperimentReport`, `WatchdogReports`, and `KnowledgeBase` from `forersi.workflow_runtimes`, and `write_task_report` from `forersi.reporting.task_report`. Because the built-in `Work progress` TUI reads `explorations/lineage.sqlite3`, `runtime/agent_states.json`, `runtime/task/stop.json`, `watchdog/published.json`, and `knowledge_base/` directly from `self.session_directory`—and lays out `Agent team` columns dynamically from active workgroups plus optional `BaseWorkflow.team_graph_metadata()` (`pool_queues`, `active_links`, and `control_pools`)—any custom workflow or meta-workflow automatically gains interactive lineage and team topology graphs, measurement comparisons, report browsing, and inline knowledge inspection without UI changes.

@@ -262,7 +262,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                     ("Sign in with gcloud auth application-default login",),
                 )
                 if (
-                    await run_interactive_login([str(gcloud), "auth", "application-default", "login"])
+                    await run_interactive_login(
+                        [str(gcloud), "auth", "application-default", "login"]
+                    )
                     != 0
                 ):
                     raise SystemExit(CANCELLED_SIGN_IN)
@@ -311,9 +313,7 @@ class AntigravityAgentRuntime(AgentRuntime):
     ) -> dict[str, str]:
         """Return clean `os.environ` with ForeRSI's model-clamped token-budget auto-compaction default."""
         environment = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith("ANTIGRAVITY_")
+            key: value for key, value in os.environ.items() if not key.startswith("ANTIGRAVITY_")
         }
         effective_window = (
             resolve_model_context_window(model, target=context_window_tokens)
@@ -385,9 +385,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             "--settings",
             str(self.settings_file.resolve()),
         ]
-        command.extend(
-            resolve_agy_model_args(self.agent_config.model, self.agent_config.effort)
-        )
+        command.extend(resolve_agy_model_args(self.agent_config.model, self.agent_config.effort))
         return command
 
     def launch_environment(self) -> dict[str, str]:
@@ -427,9 +425,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     +-- No  --> submit `/mcp` (`--require-idle`) --> wait `tools/list` --> `esc` --> `mcp_ready`
         """
         status_deadline = (
-            None
-            if self.is_entry_pane
-            else time.monotonic() + self.DISPATCH_READY_TIMEOUT_SECONDS
+            None if self.is_entry_pane else time.monotonic() + self.DISPATCH_READY_TIMEOUT_SECONDS
         )
         while True:
             self.sync_status_from_disk()
@@ -618,11 +614,15 @@ class AntigravityAgentRuntime(AgentRuntime):
         if self.dormant or self.headless_active:
             return
         async with self.changed:
-            while not self.closed and not self.workflow_turn_active and (
-                self.active_turn
-                or self.awaiting_background_tasks
-                or self.agent_state in {"working", "tool_use", "reviewing"}
-                or self.pending_input_count > 0
+            while (
+                not self.closed
+                and not self.workflow_turn_active
+                and (
+                    self.active_turn
+                    or self.awaiting_background_tasks
+                    or self.agent_state in {"working", "tool_use", "reviewing"}
+                    or self.pending_input_count > 0
+                )
             ):
                 await self.changed.wait()
 
@@ -635,7 +635,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         if mode not in ("queue", "steer") or not message.strip():
             raise ValueError("Expected a nonempty queue or steer message.")
         if mode == "steer" and (self.dormant or self.step_completed):
-            raise RuntimeError("Antigravity member has no active unfinished workflow turn to steer.")
+            raise RuntimeError(
+                "Antigravity member has no active unfinished workflow turn to steer."
+            )
         if mode == "queue":
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
@@ -668,9 +670,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     preempt_job = self.headless_job
                 elif self.headless_runner_task is None or self.headless_runner_task.done():
                     self.awaiting_turn_start = True
-                    self.awaiting_start_deadline = (
-                        time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
-                    )
+                    self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                     self.headless_runner_task = asyncio.create_task(
                         run_agy_headless_turn_loop(self)
                     )
@@ -942,7 +942,10 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     @classmethod
     def has_saved_member(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
     ) -> bool:
         """Return whether this Antigravity member owns an active, stashed, or historical conversation."""
         id_path = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
@@ -1009,12 +1012,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.transcript_published = False
             write_private_text(self.id_file, normalized + "\n")
         if changed or not self.transcript_published:
-            self.sync_owned_conversations(
-                in_flight=self.workflow_turn_active or self.active_turn
-            )
+            self.sync_owned_conversations(in_flight=self.workflow_turn_active or self.active_turn)
             has_owned_tp = any(
-                tp.is_relative_to(self.workflow_directory)
-                for tp in self.conversation_files()
+                tp.is_relative_to(self.workflow_directory) for tp in self.conversation_files()
             )
             if has_owned_tp:
                 self.transcript_published = True
@@ -1093,11 +1093,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 mcp_name = name_file.read_text(encoding="utf-8").strip()
             except OSError:
                 mcp_name = ""
-            if (
-                mcp_name.startswith("frsi_")
-                and "/" not in mcp_name
-                and "\\" not in mcp_name
-            ):
+            if mcp_name.startswith("frsi_") and "/" not in mcp_name and "\\" not in mcp_name:
                 for store in ("antigravity-cli", "antigravity"):
                     shutil.rmtree(native_root / store / "mcp" / mcp_name, ignore_errors=True)
 
@@ -1330,9 +1326,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             # Prefer `Stop` hook when `PreInvocation` fired so `terminationReason` errors and
             # `fullyIdle: false` background-task waits are never swallowed; fall back to `idle`
             # settling only for slash commands or after a 2s grace.
-            grace_elapsed = (
-                not self.pre_invocation_seen
-                or (self.idle_since is not None and (now - self.idle_since) >= 2.0)
+            grace_elapsed = not self.pre_invocation_seen or (
+                self.idle_since is not None and (now - self.idle_since) >= 2.0
             )
             if (
                 not self.awaiting_turn_start
@@ -1357,7 +1352,9 @@ class AntigravityAgentRuntime(AgentRuntime):
             # details (e.g. `NOT_FOUND (code 404)` or quota limits) are not replaced by a generic string.
             if not self.pre_invocation_seen or (now - self.error_since) >= 1.5:
                 if self.failure is None:
-                    self.failure = "Antigravity reported an execution error during the workflow turn."
+                    self.failure = (
+                        "Antigravity reported an execution error during the workflow turn."
+                    )
                 self.awaiting_turn_start = False
                 self.awaiting_start_deadline = None
                 self.awaiting_background_tasks = False
@@ -1419,9 +1416,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                         while self.steers:
                             steered_text = self.steers.popleft().strip()
                             if steered_text:
-                                injected.append(
-                                    {"systemMessage": {"systemMessage": steered_text}}
-                                )
+                                injected.append({"systemMessage": {"systemMessage": steered_text}})
                         self.changed.notify_all()
                     if self.on_model_selection_changed is not None:
                         self.on_model_selection_changed()
@@ -1445,9 +1440,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
             if event_name == "PreToolUse":
                 tool_call = payload.get("toolCall")
-                tool_name = (
-                    str(tool_call.get("name") or "") if isinstance(tool_call, dict) else ""
-                )
+                tool_name = str(tool_call.get("name") or "") if isinstance(tool_call, dict) else ""
                 self.record_stream_activity(assistant_output=False)
                 if self.server_name and tool_name.startswith(
                     (
@@ -1458,9 +1451,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     )
                 ):
                     return JSONResponse({"decision": "allow"})
-                if tool_name in {"invoke_subagent", "browser_subagent"} and (
-                    max_sub := self.agent_config.max_subagents
-                ) is not None:
+                if (
+                    tool_name in {"invoke_subagent", "browser_subagent"}
+                    and (max_sub := self.agent_config.max_subagents) is not None
+                ):
                     if max_sub <= 0:
                         return JSONResponse(
                             {
@@ -1721,7 +1715,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.subagent_cursor_ino = st.st_ino
         self.subagent_cursor_offset = st.st_size
 
-    def inspect_subagent_state(self, *, include_child_mtime: bool = False) -> tuple[int, int, float]:
+    def inspect_subagent_state(
+        self, *, include_child_mtime: bool = False
+    ) -> tuple[int, int, float]:
         """Incrementally scan newly appended `transcript.jsonl` bytes for active subagent state."""
         files = self.conversation_files()
         if files:

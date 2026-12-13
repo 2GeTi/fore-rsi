@@ -178,11 +178,7 @@ def slim_pi_record(parsed: dict[str, object]) -> dict[str, object] | None:
         slim["id"] = parsed["id"]
     msg = parsed.get("message")
     if isinstance(msg, dict):
-        slim_msg = {
-            key: msg[key]
-            for key in ("role", "model", "provider", "usage")
-            if key in msg
-        }
+        slim_msg = {key: msg[key] for key in ("role", "model", "provider", "usage") if key in msg}
         if slim_msg:
             slim["message"] = slim_msg
     return slim if slim else None

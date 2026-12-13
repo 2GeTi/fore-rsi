@@ -80,20 +80,31 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
 
         target = user_state_dir() / "runtime-assets" / namespace / source.name
         if source.is_dir():
+            expected_files: set[Path] = set()
             for child in source.rglob("*"):
                 if "__pycache__" in child.parts or not child.is_file():
                     continue
                 dest = target / child.relative_to(source)
+                expected_files.add(dest.resolve())
                 content = child.read_text(encoding="utf-8")
-                if not dest.is_file() or dest.read_text(encoding="utf-8") != content:
+                encoded = content.encode("utf-8")
+                if not dest.is_file() or dest.read_bytes() != encoded:
                     write_private_text(dest, content)
+            if target.is_dir():
+                for existing in sorted(target.rglob("*"), reverse=True):
+                    if existing.is_file() and existing.resolve() not in expected_files:
+                        existing.unlink(missing_ok=True)
+                    elif existing.is_dir():
+                        with suppress(OSError):
+                            existing.rmdir()
             return target.resolve()
 
         content = source.read_text(encoding="utf-8")
-        if not target.is_file() or target.read_text(encoding="utf-8") != content:
+        encoded = content.encode("utf-8")
+        if not target.is_file() or target.read_bytes() != encoded:
             write_private_text(target, content)
         return target.resolve()
-    except (ImportError, OSError):
+    except (ImportError, OSError, UnicodeError):
         if target is not None and target.exists():
             return target.resolve()
         try:
@@ -128,11 +139,7 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
                 with suppress(OSError):
                     os.chmod(parent, stat.S_IRWXU)
             with suppress(OSError):
-                mode = (
-                    stat.S_IRWXU
-                    if os.path.isdir(failed_path)
-                    else stat.S_IWRITE | stat.S_IREAD
-                )
+                mode = stat.S_IRWXU if os.path.isdir(failed_path) else stat.S_IWRITE | stat.S_IREAD
                 os.chmod(failed_path, mode)
             try:
                 func(failed_path)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-neutral knowledge base store, entry templates, validation, and MCP recording tool.
+"""Workflow-neutral knowledge base store, entry templates, and Markdown validation.
 
 `KnowledgeBase` pairs read-only built-in workflow roots (`builtin_roots`, such as
 `default/knowledge_base/` plus any domain workflow overlay) with a writable per-session
@@ -15,9 +15,9 @@
         ├── index.md
         └── <category>/<slug>.md
 
-Keeping session and built-in trees in the same layout lets agents share verified domain findings and
-Watchdog-distilled process lessons across parallel branches within a run while allowing humans
-or outer-loop RSI workflows to promote high-value entries directly into built-in baselines.
+Agents create, edit, merge, and delete `<session>/knowledge_base/<kind>/<category>/<slug>.md` and
+`<kind>/index.md` directly on disk with native file tools, while humans or outer-loop RSI workflows
+can promote high-value entries straight into built-in baselines.
 """
 
 import re
@@ -31,7 +31,6 @@ from loguru import logger
 
 from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.text import contains_cjk
-from forersi.workflow_runtimes.types import RequiredText
 
 __all__ = [
     "INDEX_FILENAME",
@@ -51,8 +50,6 @@ __all__ = [
     "KnowledgeKind",
     "import_reference_knowledge",
     "knowledge_template_path",
-    "record_knowledge_entry",
-    "remove_knowledge_entry",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
 ]
@@ -103,6 +100,10 @@ INDEX_TOP_HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
 INDEX_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 INDEX_BULLET_RE = re.compile(
     r"^-\s+\[(.+)\]\(([a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)\)\s*[:：]\s*(.+?)\s*$"
+)
+SESSION_INDEX_BULLET_RE = re.compile(
+    r"^[-*]\s+\[(.+?)\]\((?:\./)?([a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*\.md)\)"
+    r"(?:\s*(?:[:：—–]|\s-\s)\s*(.+?))?\s*$"
 )
 FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -166,7 +167,7 @@ class KnowledgeEntry:
 class KnowledgeBase:
     """Own session-writable `<session>/knowledge_base/` and read-only `builtin_roots` views.
 
-    Instantiated by workflows (`DefaultWorkflow` and domain subclasses) for reading and MCP
+    Instantiated by workflows (`TaskDefaultWorkflow` and domain subclasses) for reading and MCP
     publication, and by `write_task_report` / `WorkProgressApp` for read-only rendering. Does
     not create directories on construction so inspecting a saved session never mutates disk.
 
@@ -189,9 +190,7 @@ class KnowledgeBase:
         """Bind `<session_directory>/knowledge_base` and optional read-only `builtin_roots`."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / KNOWLEDGE_BASE_DIR_NAME
-        self.builtin_roots = tuple(
-            dict.fromkeys(Path(root).resolve() for root in builtin_roots)
-        )
+        self.builtin_roots = tuple(dict.fromkeys(Path(root).resolve() for root in builtin_roots))
         self.on_update = on_update
 
     def kind_directory(self, kind: KnowledgeKind) -> Path:
@@ -228,6 +227,15 @@ class KnowledgeBase:
             return self.session_index_path(kind)
         return None
 
+    def session_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """Return a deterministic `(rel_path, mtime_ns, size)` signature of session knowledge files."""
+        return (
+            *session_kind_signature(self.kind_directory(KNOWLEDGE_KIND), prefix=KNOWLEDGE_KIND),
+            *session_kind_signature(
+                self.kind_directory(META_KNOWLEDGE_KIND), prefix=META_KNOWLEDGE_KIND
+            ),
+        )
+
     def record(
         self,
         kind: KnowledgeKind,
@@ -236,11 +244,7 @@ class KnowledgeBase:
         *,
         category_title: str | None = None,
     ) -> KnowledgeEntry:
-        """Validate a Markdown entry under `<session>/knowledge_base/<kind>/` and update `index.md`.
-
-        Called by the `record_knowledge_entry` MCP tool in the workflow host process so parallel
-        agents never race on `index.md` edits or publish incomplete entries.
-        """
+        """Validate a Markdown entry under `<session>/knowledge_base/<kind>/` and update `index.md`."""
         validate_kind(kind)
         kind_dir = self.kind_directory(kind)
         category, slug, resolved_path = resolve_session_entry_path(kind_dir, entry_path)
@@ -312,7 +316,11 @@ class KnowledgeBase:
         remaining = [item for item in existing if item.relative_path != rel_path]
         target_md = kind_dir / category / f"{slug}.md"
         target_assets = kind_dir / category / slug
-        if len(remaining) == len(existing) and not target_md.exists() and not target_assets.exists():
+        if (
+            len(remaining) == len(existing)
+            and not target_md.exists()
+            and not target_assets.exists()
+        ):
             raise ValueError(f"Session {kind} entry {rel_path!r} does not exist.")
         if target_md.is_symlink() or target_assets.is_symlink():
             raise ValueError(f"Refusing to remove symlinked path under {kind_dir}.")
@@ -347,72 +355,6 @@ class KnowledgeBase:
                     seen.add(entry.relative_path)
                     entries.append(entry)
         return entries
-
-
-async def record_knowledge_entry(
-    kind: Literal["knowledge", "meta-knowledge"],
-    entry_path: RequiredText,
-    summary: RequiredText,
-    category_title: str | None = None,
-    *,
-    knowledge_base: KnowledgeBase,
-) -> dict[str, object]:
-    """Validate and index a Markdown entry (plus any `<category>/<slug>/` companion files) under `<session>/knowledge_base/<kind>/`.
-
-    Write or update `<session>/knowledge_base/<kind>/<category>/<slug>.md` following the canonical
-    5-section template (and optionally place reusable companion scripts, probes, kernels, patches,
-    configs, or multi-file tools of any language/extension inside `<category>/<slug>/`) before
-    calling this tool. Pass `kind` (`"knowledge"` or `"meta-knowledge"`), `entry_path`
-    (`<category>/<slug>.md` or its absolute path), a plain one-sentence `summary` for `index.md`,
-    and an optional human-readable `category_title` heading.
-    """
-    try:
-        entry = knowledge_base.record(
-            kind,
-            entry_path,
-            summary,
-            category_title=category_title,
-        )
-    except (OSError, UnicodeError, ValueError) as error:
-        from mcp.server.mcpserver.exceptions import ToolError
-
-        raise ToolError(str(error)) from error
-    assets = entry.list_asset_files()
-    result: dict[str, object] = {
-        "kind": entry.kind,
-        "relative_path": entry.relative_path,
-        "entry_path": str(entry.path),
-        "index_path": str(knowledge_base.session_index_path(kind)),
-        "title": entry.title,
-    }
-    if assets:
-        assets_root = entry.assets_directory.resolve()
-        result["assets_directory"] = str(assets_root)
-        result["asset_files"] = [
-            asset.relative_to(assets_root).as_posix() for asset in assets
-        ]
-    return result
-
-
-async def remove_knowledge_entry(
-    kind: Literal["knowledge", "meta-knowledge"],
-    entry_path: RequiredText,
-    *,
-    knowledge_base: KnowledgeBase,
-) -> dict[str, str]:
-    """Delete a duplicate, superseded, or obsolete entry from `<session>/knowledge_base/<kind>/`.
-
-    Use during knowledge curation after merging overlapping entries into a canonical topic file so
-    `index.md` stays compact and non-redundant. Removes `<category>/<slug>.md`, any companion
-    `<category>/<slug>/` directory, and its `index.md` bullet.
-    """
-    try:
-        removed = knowledge_base.remove(kind, entry_path)
-    except (OSError, UnicodeError, ValueError) as error:
-        from mcp.server.mcpserver.exceptions import ToolError
-
-        raise ToolError(str(error)) from error
-    return {"kind": kind, "removed": removed}
 
 
 def knowledge_template_path(
@@ -532,7 +474,7 @@ def resolve_session_entry_path(
         strict_resolved = expected.resolve(strict=True)
     except FileNotFoundError as error:
         raise ValueError(
-            f"Write the Markdown file at {expected} before calling record_knowledge_entry."
+            f"Write the Markdown file at {expected} before indexing {category}/{slug}.md."
         ) from error
     if strict_resolved != expected or not strict_resolved.is_file():
         raise ValueError(f"Entry path {expected} must be a regular Markdown file without symlinks.")
@@ -562,19 +504,13 @@ def validate_knowledge_markdown(markdown_text: str, kind: KnowledgeKind) -> str:
             "first `## ` heading) stating the problem, core finding or practice, and validation basis."
         )
 
-    en_expected = (
-        KNOWLEDGE_SECTIONS_EN if kind == KNOWLEDGE_KIND else META_KNOWLEDGE_SECTIONS_EN
-    )
-    zh_expected = (
-        KNOWLEDGE_SECTIONS_ZH if kind == KNOWLEDGE_KIND else META_KNOWLEDGE_SECTIONS_ZH
-    )
+    en_expected = KNOWLEDGE_SECTIONS_EN if kind == KNOWLEDGE_KIND else META_KNOWLEDGE_SECTIONS_EN
+    zh_expected = KNOWLEDGE_SECTIONS_ZH if kind == KNOWLEDGE_KIND else META_KNOWLEDGE_SECTIONS_ZH
     actual_headings = tuple(heading for heading, _ in sections)
     if actual_headings not in (en_expected, zh_expected):
         en_list = " -> ".join(f"`## {h}`" for h in en_expected)
         zh_list = " -> ".join(f"`## {h}`" for h in zh_expected)
-        got_list = (
-            " -> ".join(f"`## {h}`" for h in actual_headings) if actual_headings else "none"
-        )
+        got_list = " -> ".join(f"`## {h}`" for h in actual_headings) if actual_headings else "none"
         raise ValueError(
             f"Invalid `## ` section structure for {kind} (got {got_list}). "
             f"Use the exact 5 sections in order: {en_list} (or in Chinese: {zh_list})."
@@ -630,12 +566,16 @@ def parse_markdown_sections(markdown_text: str) -> tuple[str, str, list[tuple[st
                         "Use only one top-level `# <Title>` heading; use `## ` and `### ` for sections."
                     )
                 if sections:
-                    raise ValueError("Place `# <Title>` at the top of the file before `## ` sections.")
+                    raise ValueError(
+                        "Place `# <Title>` at the top of the file before `## ` sections."
+                    )
                 title = raw_line[2:].strip()
                 continue
             if raw_line.startswith("## ") and not raw_line.startswith("### "):
                 if title is None:
-                    raise ValueError("Start the file with a `# <Title>` heading before `## ` sections.")
+                    raise ValueError(
+                        "Start the file with a `# <Title>` heading before `## ` sections."
+                    )
                 sections.append((raw_line[3:].strip(), []))
                 continue
 
@@ -744,7 +684,9 @@ def validate_kind_directory(
         if assets_dir.is_dir():
             valid_asset_dirs.add(assets_dir.resolve(strict=True))
 
-    valid_category_dirs = { (resolved_dir / entry.category).resolve(strict=True) for entry in entries }
+    valid_category_dirs = {
+        (resolved_dir / entry.category).resolve(strict=True) for entry in entries
+    }
     for path in sorted(resolved_dir.rglob("*")):
         rel_parts = path.relative_to(resolved_dir).parts
         if is_ignored_knowledge_asset_parts(rel_parts):
@@ -775,24 +717,17 @@ def validate_kind_directory(
 
 def is_ignored_knowledge_asset_parts(parts: Sequence[str]) -> bool:
     """Return True if any path segment is transient OS/interpreter cache noise."""
-    return any(
-        part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc")
-        for part in parts
-    )
+    return any(part in IGNORED_KNOWLEDGE_ASSET_NAMES or part.endswith(".pyc") for part in parts)
 
 
 def validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
     """Validate optional `<category>/<slug>/` companion files without file-extension restrictions."""
     if assets_directory.is_symlink():
-        raise ValueError(
-            f"Companion asset directory {assets_directory} must not be a symlink."
-        )
+        raise ValueError(f"Companion asset directory {assets_directory} must not be a symlink.")
     if not assets_directory.exists():
         return []
     if not assets_directory.is_dir():
-        raise ValueError(
-            f"Companion asset path {assets_directory} must be a directory."
-        )
+        raise ValueError(f"Companion asset path {assets_directory} must be a directory.")
     resolved_assets = assets_directory.resolve(strict=True)
     total_bytes = 0
     files: list[Path] = []
@@ -807,9 +742,7 @@ def validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
         if candidate.is_dir():
             continue
         if not candidate.is_file():
-            raise ValueError(
-                f"Companion asset {candidate} must be a regular file."
-            )
+            raise ValueError(f"Companion asset {candidate} must be a regular file.")
         size = candidate.stat().st_size
         if size > MAX_KNOWLEDGE_ASSET_FILE_BYTES:
             raise ValueError(
@@ -825,8 +758,113 @@ def validate_entry_assets_directory(assets_directory: Path) -> list[Path]:
 
 
 INDEXED_ENTRIES_CACHE: dict[
-    tuple[Path, KnowledgeKind, str], tuple[int, int, tuple[KnowledgeEntry, ...]]
+    tuple[Path, KnowledgeKind, str], tuple[object, tuple[KnowledgeEntry, ...]]
 ] = {}
+
+
+def session_kind_signature(
+    kind_directory: Path,
+    *,
+    prefix: str = "",
+) -> tuple[tuple[str, int, int], ...]:
+    """Return sorted `(rel_path, mtime_ns, size)` tuples for symlink-free `.md` files in `kind_directory`."""
+    try:
+        if kind_directory.is_symlink() or not kind_directory.is_dir():
+            return ()
+        resolved_dir = kind_directory.resolve(strict=True)
+    except OSError:
+        return ()
+    rows: list[tuple[str, int, int]] = []
+    index_path = resolved_dir / INDEX_FILENAME
+    if not index_path.is_symlink() and index_path.is_file():
+        try:
+            st = index_path.stat()
+            label = f"{prefix}/{INDEX_FILENAME}" if prefix else INDEX_FILENAME
+            rows.append((label, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+    try:
+        cat_dirs = sorted(resolved_dir.iterdir())
+    except OSError:
+        return tuple(rows)
+    for cat_dir in cat_dirs:
+        if (
+            cat_dir.name.startswith(".")
+            or cat_dir.is_symlink()
+            or not cat_dir.is_dir()
+            or not SLUG_SEGMENT_RE.match(cat_dir.name)
+        ):
+            continue
+        try:
+            children = sorted(cat_dir.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if (
+                child.suffix != ".md"
+                or child.name == INDEX_FILENAME
+                or child.is_symlink()
+                or not child.is_file()
+            ):
+                continue
+            slug = child.stem
+            if not SLUG_SEGMENT_RE.match(slug) or LOG_STYLE_SLUG_RE.match(slug):
+                continue
+            try:
+                st = child.stat()
+            except OSError:
+                continue
+            rel = f"{cat_dir.name}/{child.name}"
+            rows.append((f"{prefix}/{rel}" if prefix else rel, st.st_mtime_ns, st.st_size))
+    return tuple(rows)
+
+
+def extract_markdown_title_and_summary(entry_path: Path, fallback_slug: str) -> tuple[str, str]:
+    """Extract `(# Title, one-sentence summary)` from a session Markdown file edited directly on disk."""
+    fallback_title = humanize_category_slug(fallback_slug)
+    try:
+        raw = entry_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return fallback_title, fallback_title
+    cleaned = HTML_COMMENT_RE.sub("", raw.lstrip("\ufeff")).strip()
+    title = fallback_title
+    lead_lines: list[str] = []
+    seen_title = False
+    active_fence: str | None = None
+    for raw_line in cleaned.splitlines():
+        stripped = raw_line.strip()
+        if fence_match := FENCE_RE.match(stripped):
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0] * len(marker)
+            elif stripped.startswith(active_fence[0]) and len(marker) >= len(active_fence):
+                active_fence = None
+            continue
+        if active_fence is not None:
+            continue
+        if (
+            not seen_title
+            and (top_match := INDEX_TOP_HEADING_RE.match(raw_line))
+            and not raw_line.startswith("## ")
+        ):
+            extracted = " ".join(top_match.group(1).split())
+            if extracted and not is_unfilled_placeholder(extracted):
+                title = extracted
+            seen_title = True
+            continue
+        if seen_title:
+            if raw_line.startswith("## "):
+                break
+            if stripped and not is_unfilled_placeholder(stripped):
+                lead_lines.append(stripped)
+                if sum(len(part) for part in lead_lines) >= MAX_SUMMARY_CHARS:
+                    break
+    lead = " ".join(" ".join(lead_lines).split())
+    if not lead:
+        return title, title
+    if len(lead) > MAX_SUMMARY_CHARS:
+        lead = lead[: MAX_SUMMARY_CHARS - 1].rstrip() + "…"
+    return title, lead
 
 
 def read_indexed_entries(
@@ -835,69 +873,133 @@ def read_indexed_entries(
     *,
     source: Literal["session", "builtin"],
 ) -> list[KnowledgeEntry]:
-    """Parse `<kind_directory>/index.md` and return existing symlink-free `KnowledgeEntry` items."""
-    index_path = kind_directory / INDEX_FILENAME
+    """Read `KnowledgeEntry` items from `<kind_directory>/index.md` (plus direct session `.md` files)."""
     try:
+        if kind_directory.is_symlink() or not kind_directory.is_dir():
+            return []
         resolved_dir = kind_directory.resolve(strict=True)
-        resolved_index = index_path.resolve(strict=True)
-        stat = resolved_index.stat()
     except OSError:
         return []
-    if resolved_index != resolved_dir / INDEX_FILENAME or not resolved_index.is_file():
-        return []
-    cache_key = (resolved_index, kind, source)
-    signature = (stat.st_mtime_ns, stat.st_size)
+
+    index_path = resolved_dir / INDEX_FILENAME
+    if source == "builtin":
+        try:
+            resolved_index = index_path.resolve(strict=True)
+            stat = resolved_index.stat()
+        except OSError:
+            return []
+        if resolved_index != index_path or not resolved_index.is_file():
+            return []
+        signature: object = (stat.st_mtime_ns, stat.st_size)
+    else:
+        sig_rows = session_kind_signature(resolved_dir)
+        if not sig_rows:
+            return []
+        signature = sig_rows
+
+    cache_key = (resolved_dir, kind, source)
     cached = INDEXED_ENTRIES_CACHE.get(cache_key)
-    if cached is not None and cached[:2] == signature:
-        return list(cached[2])
-    try:
-        raw_index = resolved_index.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return []
+    if cached is not None and cached[0] == signature:
+        return list(cached[1])
 
     entries: list[KnowledgeEntry] = []
     seen_relpaths: set[str] = set()
-    current_heading = ""
-    for line in HTML_COMMENT_RE.sub("", raw_index).splitlines():
-        if heading_match := INDEX_HEADING_RE.match(line):
-            current_heading = heading_match.group(1).strip()
-            continue
-        bullet_match = INDEX_BULLET_RE.match(line)
-        if bullet_match is None:
-            continue
-        title, rel_posix, summary = bullet_match.groups()
-        if rel_posix in seen_relpaths:
-            continue
-        category, filename = rel_posix.split("/", 1)
-        slug = filename.removesuffix(".md")
-        expected = resolved_dir / category / filename
+    category_headings: dict[str, str] = {}
+    if not index_path.is_symlink() and index_path.is_file():
         try:
-            strict_target = expected.resolve(strict=True)
-        except OSError:
-            continue
-        if strict_target != expected or not strict_target.is_file():
-            continue
-        seen_relpaths.add(rel_posix)
-        entries.append(
-            KnowledgeEntry(
-                kind=kind,
-                category=category,
-                category_title=current_heading or humanize_category_slug(category),
-                slug=slug,
-                title=title.strip(),
-                summary=summary.strip(),
-                path=strict_target,
-                source=source,
+            raw_index = index_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            if source == "builtin":
+                return []
+            raw_index = ""
+        current_heading = ""
+        bullet_re = INDEX_BULLET_RE if source == "builtin" else SESSION_INDEX_BULLET_RE
+        for line in HTML_COMMENT_RE.sub("", raw_index).splitlines():
+            if heading_match := INDEX_HEADING_RE.match(line):
+                current_heading = heading_match.group(1).strip()
+                continue
+            bullet_match = bullet_re.match(line)
+            if bullet_match is None:
+                continue
+            title, rel_posix, raw_summary = bullet_match.groups()
+            if rel_posix in seen_relpaths:
+                continue
+            category, filename = rel_posix.split("/", 1)
+            slug = filename.removesuffix(".md")
+            if source == "session" and LOG_STYLE_SLUG_RE.match(slug):
+                continue
+            expected = resolved_dir / category / filename
+            try:
+                strict_target = expected.resolve(strict=True)
+            except OSError:
+                continue
+            if strict_target != expected or not strict_target.is_file():
+                continue
+            cat_title = (
+                current_heading
+                or category_headings.get(category)
+                or humanize_category_slug(category)
             )
-        )
-    INDEXED_ENTRIES_CACHE[cache_key] = (signature[0], signature[1], tuple(entries))
+            category_headings.setdefault(category, cat_title)
+            clean_title = title.strip()
+            clean_summary = (raw_summary or "").strip()
+            if not clean_summary:
+                file_title, file_summary = extract_markdown_title_and_summary(strict_target, slug)
+                clean_title = clean_title or file_title
+                clean_summary = file_summary
+            seen_relpaths.add(rel_posix)
+            entries.append(
+                KnowledgeEntry(
+                    kind=kind,
+                    category=category,
+                    category_title=cat_title,
+                    slug=slug,
+                    title=clean_title,
+                    summary=clean_summary,
+                    path=strict_target,
+                    source=source,
+                )
+            )
+
+    if source == "session":
+        for rel_posix, _, _ in session_kind_signature(resolved_dir):
+            if rel_posix == INDEX_FILENAME or rel_posix in seen_relpaths:
+                continue
+            category, filename = rel_posix.split("/", 1)
+            slug = filename.removesuffix(".md")
+            expected = resolved_dir / category / filename
+            try:
+                strict_target = expected.resolve(strict=True)
+            except OSError:
+                continue
+            if strict_target != expected or not strict_target.is_file():
+                continue
+            file_title, file_summary = extract_markdown_title_and_summary(strict_target, slug)
+            cat_title = category_headings.get(category) or humanize_category_slug(category)
+            seen_relpaths.add(rel_posix)
+            entries.append(
+                KnowledgeEntry(
+                    kind=kind,
+                    category=category,
+                    category_title=cat_title,
+                    slug=slug,
+                    title=file_title,
+                    summary=file_summary,
+                    path=strict_target,
+                    source="session",
+                )
+            )
+
+    INDEXED_ENTRIES_CACHE[cache_key] = (signature, tuple(entries))
     return entries
 
 
 def render_index_markdown(kind: KnowledgeKind, entries: Sequence[KnowledgeEntry]) -> str:
     """Render deterministic `<kind>/index.md` grouped by category order of first appearance."""
     is_zh = any(
-        contains_cjk(entry.title) or contains_cjk(entry.summary) or contains_cjk(entry.category_title)
+        contains_cjk(entry.title)
+        or contains_cjk(entry.summary)
+        or contains_cjk(entry.category_title)
         for entry in entries
     )
     if kind == KNOWLEDGE_KIND:

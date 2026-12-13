@@ -155,7 +155,14 @@ class CodexAgentRuntime(AgentRuntime):
             return False
         try:
             return await cls.is_authenticated(executable)
-        except (OSError, ValueError, TimeoutError, WebSocketException, CodexAppServerError, SystemExit):
+        except (
+            OSError,
+            ValueError,
+            TimeoutError,
+            WebSocketException,
+            CodexAppServerError,
+            SystemExit,
+        ):
             return False
 
     @classmethod
@@ -402,7 +409,10 @@ class CodexAgentRuntime(AgentRuntime):
 
     @classmethod
     def has_saved_member(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
     ) -> bool:
         """Return whether this Codex member owns an active, stashed, or archived native thread."""
         record = cls.member_file_path(workflow_directory, workgroup_name, agent_name, ".id")
@@ -559,9 +569,7 @@ class CodexAgentRuntime(AgentRuntime):
                         if str(error) != f"thread not found: {thread_id}":
                             raise
                     with open_thread_index() as index:
-                        index.execute(
-                            "DELETE FROM codex_threads WHERE thread_id = ?", (thread_id,)
-                        )
+                        index.execute("DELETE FROM codex_threads WHERE thread_id = ?", (thread_id,))
                         index.execute(
                             "DELETE FROM codex_thread_history WHERE thread_id = ?", (thread_id,)
                         )
@@ -698,9 +706,7 @@ class CodexAgentRuntime(AgentRuntime):
                 if last_msg_file.is_file()
                 else ""
             )
-        parsed = parse_codex_ephemeral_jsonl(
-            stdout, fallback_model=model, fallback_text=last_msg
-        )
+        parsed = parse_codex_ephemeral_jsonl(stdout, fallback_model=model, fallback_text=last_msg)
         if timed_out:
             return replace(parsed, timed_out=True)
         if code != 0 and not parsed.output:

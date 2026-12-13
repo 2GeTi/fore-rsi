@@ -355,13 +355,9 @@ class ExplorationGraph(CanvasPanScrollView):
         min_box_width = self.box_width
         max_box_width = self.max_box_width
         # Leave room for edge lanes, merge collectors, and arrowheads at compact zooms.
-        gutter_width = (
-            7 if is_mini else (9 if is_compact else max(7, round(GUTTER_WIDTH * scale)))
-        )
+        gutter_width = 7 if is_mini else (9 if is_compact else max(7, round(GUTTER_WIDTH * scale)))
         column_step = min_box_width + gutter_width
-        card_height = (
-            3 if is_mini else (4 if is_compact else max(4, round(CARD_HEIGHT * scale)))
-        )
+        card_height = 3 if is_mini else (4 if is_compact else max(4, round(CARD_HEIGHT * scale)))
         watchdog_box_width = max(18, round(WATCHDOG_BOX_WIDTH * scale))
         watchdog_gutter = 4 if is_mini else max(5, round(WATCHDOG_GUTTER_WIDTH * scale))
         watchdog_height = WATCHDOG_CARD_HEIGHT
@@ -460,9 +456,7 @@ class ExplorationGraph(CanvasPanScrollView):
                 col_w = column_widths[depth]
                 column_x[depth] = cursor_x
                 cursor_x += col_w + gutter_width
-            positions = {
-                key: (column_x[depths[key]], y) for key, (_, y) in base_positions.items()
-            }
+            positions = {key: (column_x[depths[key]], y) for key, (_, y) in base_positions.items()}
         else:
             positions = base_positions
 
@@ -776,11 +770,7 @@ class ExplorationGraph(CanvasPanScrollView):
             num_rows = (len(watchdog_reports) + wd_cols - 1) // wd_cols
             wrap_pad = 2 if num_rows > 1 else 0
             watchdog_width = (
-                wd_x0
-                + (used_cols - 1) * wd_step
-                + watchdog_box_width
-                + wrap_pad
-                + CANVAS_PAD_X
+                wd_x0 + (used_cols - 1) * wd_step + watchdog_box_width + wrap_pad + CANVAS_PAD_X
             )
             total_height = chain_y + (num_rows - 1) * wd_row_step + watchdog_height + CANVAS_PAD_Y
 
@@ -792,7 +782,9 @@ class ExplorationGraph(CanvasPanScrollView):
 
     def update_selection(self, selected: GraphNode | None) -> None:
         """Update deselected/selected card borders and connected lineage wires without re-layout."""
-        old_id = self.selected.exploration_id if isinstance(self.selected, ExplorationItem) else None
+        old_id = (
+            self.selected.exploration_id if isinstance(self.selected, ExplorationItem) else None
+        )
         new_id = selected.exploration_id if isinstance(selected, ExplorationItem) else None
         self.selected = selected
         dirty_rows: set[int] = set()
@@ -862,7 +854,9 @@ class ExplorationGraph(CanvasPanScrollView):
                     and card.y < doc_bottom
                 ):
                     self.paint_card(card)
-                    for row_y in range(max(0, card.y), min(len(self.canvas_rows), card.y + card.height)):
+                    for row_y in range(
+                        max(0, card.y), min(len(self.canvas_rows), card.y + card.height)
+                    ):
                         self.canvas_rows[row_y] = self.build_canvas_row(row_y)
                         if row_y < len(self.row_strips):
                             self.row_strips[row_y] = None
@@ -881,7 +875,9 @@ class ExplorationGraph(CanvasPanScrollView):
                 card.working = False
                 card.baked = None
                 self.paint_card(card)
-                for row_y in range(max(0, card.y), min(len(self.canvas_rows), card.y + card.height)):
+                for row_y in range(
+                    max(0, card.y), min(len(self.canvas_rows), card.y + card.height)
+                ):
                     self.canvas_rows[row_y] = self.build_canvas_row(row_y)
                     if row_y < len(self.row_strips):
                         self.row_strips[row_y] = None
@@ -1259,9 +1255,7 @@ class ExplorationGraph(CanvasPanScrollView):
         resolved_width = box_width if box_width is not None else self.box_width
         inner_width = max(12, resolved_width - 4)
         node_sessions = (
-            self.app.node_inner_sessions.get(item.exploration_id, ())
-            if item.exploration_id
-            else ()
+            self.app.node_inner_sessions.get(item.exploration_id, ()) if item.exploration_id else ()
         )
         prefix_rows: tuple[tuple[str, str], ...] = (
             (
@@ -1393,11 +1387,7 @@ class ExplorationGraph(CanvasPanScrollView):
                 return ((self.app.tr("Revising for retry"), COLOR_BLUE),)
             if is_baseline and status == "mature":
                 return ((self.app.tr("Default config OOM (see child control)"), COLOR_AMBER),)
-            template = (
-                "Baseline failed ({count})"
-                if is_baseline
-                else "Evaluation failed ({count})"
-            )
+            template = "Baseline failed ({count})" if is_baseline else "Evaluation failed ({count})"
             return ((self.app.tr(template).format(count=failed_count), COLOR_ROSE),)
 
         if self.app.inactive_exploration_label(status, item):
@@ -1448,9 +1438,7 @@ class ExplorationGraph(CanvasPanScrollView):
             compact_condition_label(key[0]) for key in self.app.baselines if key[0].strip()
         }
         conditions.update(
-            compact_condition_label(m.condition)
-            for m in item.measurements
-            if m.condition.strip()
+            compact_condition_label(m.condition) for m in item.measurements if m.condition.strip()
         )
         conditions.discard("")
         return len(conditions) > 1
@@ -1711,7 +1699,10 @@ def select_lead_measurement(
         baseline_rank = {key: idx for idx, key in enumerate(baselines)}
         return min(
             enumerate(measurements),
-            key=lambda pair: (baseline_rank.get(comparison_key(pair[1]), len(baseline_rank)), pair[0]),
+            key=lambda pair: (
+                baseline_rank.get(comparison_key(pair[1]), len(baseline_rank)),
+                pair[0],
+            ),
         )[1]
     return measurements[0]
 
@@ -2265,7 +2256,11 @@ def format_status_row(card: RenderedCard, spinner: str | None) -> Text:
         status_style = "dim"
     elif card.color == "default":
         status_style = "bold" if (card.selected or spinner is not None) else ""
-    elif card.selected or spinner is not None or card.color in (COLOR_GREEN, COLOR_LIME, COLOR_LAVENDER):
+    elif (
+        card.selected
+        or spinner is not None
+        or card.color in (COLOR_GREEN, COLOR_LIME, COLOR_LAVENDER)
+    ):
         status_style = f"bold {card.color}"
     else:
         status_style = card.color
@@ -2398,7 +2393,11 @@ def bake_comet_box(
             lbl = f" {header_left} "
             lbl_t = Text(lbl, no_wrap=True)
             lbl_t.truncate(max(0, left_text.cell_len - 1), overflow="ellipsis")
-            lbl_style = "dim" if muted and not selected else ("bold" if color == "default" else f"bold {color}")
+            lbl_style = (
+                "dim"
+                if muted and not selected
+                else ("bold" if color == "default" else f"bold {color}")
+            )
             row.append(lbl_t.plain, style=lbl_style)
             col += lbl_t.cell_len
         if rail_cells is None:
@@ -2406,7 +2405,9 @@ def bake_comet_box(
                 row.append(horiz * fill_len, style=border_style)
                 col += fill_len
         else:
-            fill_slice = [rail_cells[min(len(rail_cells) - 1, col + idx)] for idx in range(fill_len)]
+            fill_slice = [
+                rail_cells[min(len(rail_cells) - 1, col + idx)] for idx in range(fill_len)
+            ]
             if fill_slice:
                 row.append_text(coalesce_styled_cells(fill_slice))
             col += fill_len
@@ -2415,7 +2416,12 @@ def bake_comet_box(
             r_style = header_right_style or (f"bold {color}" if color != "default" else "bold")
             row.append(r_lbl, style="dim" if muted and not selected else r_style)
             col += Text(r_lbl).cell_len
-            row.append(horiz, style=(rail_cells[min(len(rail_cells) - 1, col)][1] if rail_cells else border_style))
+            row.append(
+                horiz,
+                style=(
+                    rail_cells[min(len(rail_cells) - 1, col)][1] if rail_cells else border_style
+                ),
+            )
             col += 1
         c_last = rail_cells[-1] if rail_cells is not None else (tr, border_style)
         row.append(c_last[0], style=c_last[1])
@@ -2457,7 +2463,11 @@ def bake_comet_box(
             )
             for col in range(width)
         ]
-        top_frames.append(render_top_row(t_cells) if (header_left or header_right) else coalesce_styled_cells(t_cells))
+        top_frames.append(
+            render_top_row(t_cells)
+            if (header_left or header_right)
+            else coalesce_styled_cells(t_cells)
+        )
 
         b_cells = [
             comet_border_cell(
@@ -2480,12 +2490,26 @@ def bake_comet_box(
             offset = row_idx + 1
             l_rows.append(
                 comet_border_cell(
-                    perimeter - offset, half, head, vert, heavy_v, head_style, tail_style, border_style
+                    perimeter - offset,
+                    half,
+                    head,
+                    vert,
+                    heavy_v,
+                    head_style,
+                    tail_style,
+                    border_style,
                 )
             )
             r_rows.append(
                 comet_border_cell(
-                    width - 1 + offset, half, head, vert, heavy_v, head_style, tail_style, border_style
+                    width - 1 + offset,
+                    half,
+                    head,
+                    vert,
+                    heavy_v,
+                    head_style,
+                    tail_style,
+                    border_style,
                 )
             )
         left_sides.append(tuple(l_rows))
@@ -2671,7 +2695,9 @@ def layout(
                     dict.fromkeys(
                         ancestor
                         for parent in parents[key]
-                        for ancestor in (parents.get(parent, [parent]) if parent in hidden else [parent])
+                        for ancestor in (
+                            parents.get(parent, [parent]) if parent in hidden else [parent]
+                        )
                     )
                 )
         parents = {key: sources for key, sources in parents.items() if key not in hidden}
@@ -2732,9 +2758,7 @@ def layout(
             base_chrome_rows = 2 if card_height <= 3 else 4
             min_card_h = max(card_height, base_chrome_rows + (row_count or 0))
             in_deg_h = (
-                (3 if in_deg <= 3 else in_deg + 1)
-                if card_height <= 3
-                else 2 * (in_deg // 2) + 3
+                (3 if in_deg <= 3 else in_deg + 1) if card_height <= 3 else 2 * (in_deg // 2) + 3
             )
             heights[key] = max(min_card_h, in_deg_h)
 
@@ -2859,7 +2883,6 @@ def layout(
     min_y = min(y_coords.values(), default=0)
     shift_y = CANVAS_PAD_Y - min_y
     positions = {
-        key: (CANVAS_PAD_X + depths[key] * column_step, y + shift_y)
-        for key, y in y_coords.items()
+        key: (CANVAS_PAD_X + depths[key] * column_step, y + shift_y) for key, y in y_coords.items()
     }
     return positions, edges, heights, parents, depths, edge_lineages

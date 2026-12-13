@@ -117,7 +117,7 @@ window.FORERSI_SITE_COPY = {
     howDesc:
       "ForeRSI advances concrete task solutions, team workflows, and core runtime foundations on the same engine, measured by verified gains, turnaround efficiency, and compute cost.",
     dL1Head: "Layer 1 · Task solving",
-    dL1Tag: "default / inference / <dir>",
+    dL1Tag: "task-default / task-inference / <dir>",
     dStep1: "Parallel branches",
     dStep2: "Isolated worktree edits",
     dStep3: "Canonical benchmark",
@@ -166,7 +166,7 @@ window.FORERSI_SITE_COPY = {
     wTagExt: "Extensible",
     wDefault: "General 5-role workflow for systems optimization, algorithms, and machine learning tasks.",
     wInf: "Domain workflow for LLM serving: co-optimizes throughput and tail latency across hardware and load.",
-    wCustom: "Load custom or RSI-evolved Python workflow directories, or distill references via --workflow knowledge.",
+    wCustom: "Load custom or RSI-evolved Python workflow directories, or run companion sidecars (sidecar-checker, sidecar-watchdog, sidecar-knowledge).",
     catRsiBadge: "Category 2 · RSI Workflows",
     catRsiTitle: "Diagnose and evolve task workflows",
     catRsiDesc:
@@ -241,7 +241,7 @@ kaggle competitions download \\
 unzip -o data/house-prices/*.zip -d data/house-prices
 
 forersi --session kaggle-house-prices \\
-  --workflow default \\
+  --workflow task-default \\
   --task tasks/kaggle/house-prices-cpu.md`,
       },
       inference: {
@@ -249,7 +249,7 @@ forersi --session kaggle-house-prices \\
         code:
 `# Co-optimize BF16 throughput & P95 interactivity across c1 and c16
 forersi --session sglang-throughput \\
-  --workflow inference \\
+  --workflow task-inference \\
   --model gpt-5.4 \\
   --task tasks/inference/sglang-throughput.md`,
       },
@@ -387,7 +387,7 @@ forersi resume --session sglang-throughput`,
     howDesc:
       "在同一套运行时上协同推进具体任务求解、工作流演进与核心底座升级，统一以实测效果、演进效率与资源成本衡量进展。",
     dL1Head: "第一层 · 任务求解",
-    dL1Tag: "default / inference / <dir>",
+    dL1Tag: "task-default / task-inference / <dir>",
     dStep1: "多分支并行探索",
     dStep2: "隔离工作区编码",
     dStep3: "标准环境实测",
@@ -436,7 +436,7 @@ forersi resume --session sglang-throughput`,
     wTagExt: "可扩展",
     wDefault: "通用五角色工作流，适用于软件系统优化、算法改进与机器学习建模。",
     wInf: "面向大模型推理的领域工作流，结合模型结构、GPU 硬件与负载特征深挖吞吐与尾延迟。",
-    wCustom: "直接加载自定义或 RSI 演进产出的 Python 工作流目录，或通过 --workflow knowledge 提炼领域资料。",
+    wCustom: "直接加载自定义或 RSI 演进产出的 Python 工作流目录，或运行伴随子工作流（sidecar-checker / sidecar-watchdog / sidecar-knowledge）。",
     catRsiBadge: "第二类 · RSI 工作流",
     catRsiTitle: "诊断并演进任务工作流",
     catRsiDesc:
@@ -511,7 +511,7 @@ kaggle competitions download \\
 unzip -o data/house-prices/*.zip -d data/house-prices
 
 forersi --session kaggle-house-prices \\
-  --workflow default \\
+  --workflow task-default \\
   --task tasks/kaggle/house-prices-cpu_zh.md`,
       },
       inference: {
@@ -519,7 +519,7 @@ forersi --session kaggle-house-prices \\
         code:
 `# 协同优化并发 1 与并发 16 下的 BF16 吞吐量与 P95 交互速度
 forersi --session sglang-throughput \\
-  --workflow inference \\
+  --workflow task-inference \\
   --model gpt-5.4 \\
   --task tasks/inference/sglang-throughput_zh.md`,
       },
@@ -555,7 +555,7 @@ window.FORERSI_WALKTHROUGH = {
     run1: "● Starting · 00:00:04",
     run2: "● Running · 02:18:10",
     run3: "● Running · 03:05:12",
-    cmd: "forersi --session sglang-throughput \\\n  --workflow inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput.md",
+    cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput.md",
     logs: [
       "✓ Verified local agent credentials & workspace isolation",
       "✓ Spawned team: 1 Coordinator · 4 Explorers · Checker · 2 Experimenters · 1 Watchdog",
@@ -565,9 +565,9 @@ window.FORERSI_WALKTHROUGH = {
     tabCurve: "Progress curve",
     tabTeam: "Agent team",
     dTabs: ["Overview", "Node #5 details", "Task knowledge (3)", "Cost & usage"],
-    mhA: ["✓ 1 Mature", "● 3 Experimenting", "○ 0 Not adopted", "workflow: inference · Est. cost $38.40 · 96.2M tok"],
-    mhB: ["✓ 3 Mature", "● 1 Experimenting", "○ 1 Not adopted", "workflow: inference · Est. cost $86.10 · 221.5M tok"],
-    mhC: ["✓ 4 Mature", "● 1 Experimenting", "○ 1 Not adopted", "workflow: inference · Est. cost $112.60 · 294.0M tok"],
+    mhA: ["✓ 1 Mature", "● 3 Experimenting", "○ 0 Not adopted", "workflow: task-inference · Est. cost $38.40 · 96.2M tok"],
+    mhB: ["✓ 3 Mature", "● 1 Experimenting", "○ 1 Not adopted", "workflow: task-inference · Est. cost $86.10 · 221.5M tok"],
+    mhC: ["✓ 4 Mature", "● 1 Experimenting", "○ 1 Not adopted", "workflow: task-inference · Est. cost $112.60 · 294.0M tok"],
     wd1: "◈ Watchdog #1 · Progress review",
     wd2: "◈ Watchdog #2 · Trunk synthesis note",
     nodes: [
@@ -610,7 +610,7 @@ window.FORERSI_WALKTHROUGH = {
     run1: "● 正在启动 · 00:00:04",
     run2: "● 运行中 · 02:18:10",
     run3: "● 运行中 · 03:05:12",
-    cmd: "forersi --session sglang-throughput \\\n  --workflow inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput_zh.md",
+    cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput_zh.md",
     logs: [
       "✓ 已校验本地 Agent 凭据与隔离工作区环境",
       "✓ 多角色团队已就绪：1 Coordinator · 4 Explorer · Checker · 2 Experimenter · 1 Watchdog",
@@ -620,9 +620,9 @@ window.FORERSI_WALKTHROUGH = {
     tabCurve: "进展曲线",
     tabTeam: "Agent 团队",
     dTabs: ["概览", "节点 #5 详情", "任务知识库 (3)", "成本与用量"],
-    mhA: ["✓ 1 已成熟", "● 3 实验中", "○ 0 未采纳", "workflow: inference · 估算成本 $38.40 · 96.2M tok"],
-    mhB: ["✓ 3 已成熟", "● 1 实验中", "○ 1 未采纳", "workflow: inference · 估算成本 $86.10 · 221.5M tok"],
-    mhC: ["✓ 4 已成熟", "● 1 实验中", "○ 1 未采纳", "workflow: inference · 估算成本 $112.60 · 294.0M tok"],
+    mhA: ["✓ 1 已成熟", "● 3 实验中", "○ 0 未采纳", "workflow: task-inference · 估算成本 $38.40 · 96.2M tok"],
+    mhB: ["✓ 3 已成熟", "● 1 实验中", "○ 1 未采纳", "workflow: task-inference · 估算成本 $86.10 · 221.5M tok"],
+    mhC: ["✓ 4 已成熟", "● 1 实验中", "○ 1 未采纳", "workflow: task-inference · 估算成本 $112.60 · 294.0M tok"],
     wd1: "◈ 巡查报告 #1 · 阶段进展审视",
     wd2: "◈ 巡查报告 #2 · 分支合流建议",
     nodes: [
@@ -673,7 +673,7 @@ window.FORERSI_SCENARIOS = [
       en: ["✓ 4 Mature", "● 1 Experimenting", "○ 1 Not adopted"],
       zh: ["✓ 4 已成熟", "● 1 实验中", "○ 1 未采纳"],
     },
-    summary: "workflow: inference · Est. cost $112.60 · 294.0M tok",
+    summary: "workflow: task-inference · Est. cost $112.60 · 294.0M tok",
     defaultNode: "5",
     goal: {
       en: "Goal: Improve Qwen/Qwen3.5-35B-A3B BF16 output throughput (tok/s) and P95 streaming interactivity across concurrency 1 and 16 on SGLang while preserving GSM8K accuracy.",
@@ -908,7 +908,7 @@ window.FORERSI_SCENARIOS = [
       en: ["✓ 4 Mature", "✕ 1 Rejected", "◈ 2 Watchdog reviews"],
       zh: ["✓ 4 已成熟", "✕ 1 已驳回", "◈ 2 份巡查报告"],
     },
-    summary: "workflow: default · CPU-only (4 threads) · Est. cost $3.40",
+    summary: "workflow: task-default · CPU-only (4 threads) · Est. cost $3.40",
     defaultNode: "4",
     goal: {
       en: "Goal: Minimize 5-fold stratified out-of-fold cv_log_rmse and locked holdout_log_rmse on Kaggle House Prices (local CPU, 10-minute budget) and output a verified submission.csv.",
@@ -1138,8 +1138,8 @@ window.FORERSI_SCENARIOS = [
       {
         id: "0", kind: "mature", x: 28, y: 124, w: 224, h: 74, parents: [],
         card: {
-          en: ["#0 workflows/inference", "read-only starting workflow", "✓ registered baseline"],
-          zh: ["#0 内置 inference 工作流", "只读起始工作流快照", "✓ 已登记起始基线"],
+          en: ["#0 workflows/task/inference", "read-only starting workflow", "✓ registered baseline"],
+          zh: ["#0 内置 task-inference 工作流", "只读起始工作流快照", "✓ 已登记起始基线"],
         },
         title: { en: "#0: Snapshot of Built-in Inference Workflow", zh: "#0：内置 Inference 工作流起始快照" },
         notes: {
@@ -1195,7 +1195,7 @@ window.FORERSI_SCENARIOS = [
         },
         file: "workspaces/2-warm-harness-hooks/workflow.py",
         diff: [
-          ["h", "@@ class RefinedInferenceWorkflow(InferenceWorkflow): @@"],
+          ["h", "@@ class RefinedInferenceWorkflow(TaskInferenceWorkflow): @@"],
           ["a", "+ def validate_experiment_report(self, item, report):"],
           ["a", "+     verify_sample_parity(self.pool.baseline(), report)"],
           ["a", "+     return super().validate_experiment_report(item, report)"],
@@ -1233,13 +1233,13 @@ window.FORERSI_SCENARIOS = [
     },
     overviewRows: {
       en: [
-        ["#0 workflows/inference", "Mature", "100% (baseline)", "Default", "Reference baseline", false],
+        ["#0 workflows/task/inference", "Mature", "100% (baseline)", "Default", "Reference baseline", false],
         ["#1 Verbose prompt checklist", "Not adopted", "+58%", "None", "Skipped (superseded by #2)", false],
         ["#2 Shared warm harness & hooks", "Mature", "-15%", "validate_experiment_report", "Local & smoke verified", false],
         ["#3 Validated reusable workflow", "Mature", "-18%", "Parity + synthesis flow", "Faster convergence on live run", true],
       ],
       zh: [
-        ["#0 内置 inference 工作流", "已成熟", "100% (起始基线)", "默认", "起始参考基线", false],
+        ["#0 内置 task-inference 工作流", "已成熟", "100% (起始基线)", "默认", "起始参考基线", false],
         ["#1 冗长提示词规则清单", "未采纳", "+58%", "无", "已由 #2 机制替代", false],
         ["#2 共享热底座与校验钩子", "已成熟", "-15%", "validate_experiment_report", "本地加载与快筛通过", false],
         ["#3 实测定稿可复用工作流目录", "已成熟", "-18%", "数据完整性 + 合流机制", "真实会话验证收敛更快", true],

@@ -1,0 +1,11 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+{% extends "sidecar-checker/checker/system.j2" %}
+{% block domain_checker_guidance %}
+
+Inference verification (`{{ target_profile_path }}`, `{{ runbook_path }}`, `{{ frontier_brief_path }}`):
+- Check byte-level memory bounds, graph/stream safety, active kernel/fast-path execution (zero silent fallbacks or cold-JIT timing distortion), full non-truncated request and output-token workload completion vs `#0` (zero request errors or dropped tail work), and every declared task invariant (including checkpoint/dtype locks when specified, and benchmark quality parity whenever numerical behavior or generation paths change).
+- Reject blanket multi-condition `mature` promotions when one concurrency regime gains slightly while another regresses sharply against the strongest node, and verify orthogonal `mature` wins are synthesized cleanly before whole-task closure.
+{% endblock %}

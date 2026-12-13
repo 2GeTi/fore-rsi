@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -126,7 +127,9 @@ class SessionUsageSummary:
             "experiment_unit_seconds": self.experiment_unit_seconds,
         }
         if self.by_node:
-            payload["by_node"] = {node_id: usage.to_dict() for node_id, usage in self.by_node.items()}
+            payload["by_node"] = {
+                node_id: usage.to_dict() for node_id, usage in self.by_node.items()
+            }
         if self.member_watermarks:
             payload["member_watermarks"] = {
                 key: usage.to_dict() for key, usage in self.member_watermarks.items()
@@ -140,7 +143,9 @@ class SessionUsageSummary:
         total = TokenUsage.from_dict(raw_total) if isinstance(raw_total, Mapping) else TokenUsage()
         raw_members = raw.get("members")
         members = (
-            tuple(MemberUsage.from_dict(entry) for entry in raw_members if isinstance(entry, Mapping))
+            tuple(
+                MemberUsage.from_dict(entry) for entry in raw_members if isinstance(entry, Mapping)
+            )
             if isinstance(raw_members, list)
             else ()
         )
@@ -152,9 +157,7 @@ class SessionUsageSummary:
         )
         raw_active = raw.get("active_seconds")
         active_seconds = (
-            float(raw_active)
-            if isinstance(raw_active, (int, float)) and raw_active >= 0
-            else None
+            float(raw_active) if isinstance(raw_active, (int, float)) and raw_active >= 0 else None
         )
         return cls(
             total=total,
@@ -182,7 +185,7 @@ def collect_session_usage(
 ) -> SessionUsageSummary:
     """Scan all harness member transcripts under `session_directory` and aggregate usage and cost.
 
-    Called by `BaseWorkflow.collect_usage`, `DefaultWorkflow.publish_task_report`, `WatchdogAgent`,
+    Called by `BaseWorkflow.collect_usage`, `TaskDefaultWorkflow.publish_task_report`, `SidecarWatchdogWorkflow`,
     and `WorkProgressApp` (read-only).
 
     Collection & deduplication flow:
@@ -198,9 +201,7 @@ def collect_session_usage(
     session_dir = session_directory.resolve()
     saved = read_saved_session_usage(session_dir)
     saved_members = (
-        {(m.workgroup, m.agent, m.harness): m for m in saved.members}
-        if saved is not None
-        else {}
+        {(m.workgroup, m.agent, m.harness): m for m in saved.members} if saved is not None else {}
     )
     role_lookup = {name.lower(): name for name in (role_names or ())}
     pricing_overrides = load_pricing_overrides() if custom_pricing is None else dict(custom_pricing)
@@ -244,31 +245,53 @@ def collect_session_usage(
         live, prior = live_members.get(key), saved_members.get(key)
         chosen = (
             live
-            if live is not None and (prior is None or live.usage.total_tokens >= prior.usage.total_tokens)
+            if live is not None
+            and (prior is None or live.usage.total_tokens >= prior.usage.total_tokens)
             else prior
         )
         if chosen is None or (chosen.usage.total_tokens <= 0 and chosen.usage.cost_usd <= 0.0):
             continue
-        if role_lookup and (resolved_role := infer_role_name(chosen.agent, role_lookup)) != chosen.role:
+        if (
+            role_lookup
+            and "/" not in chosen.workgroup
+            and (resolved_role := infer_role_name(chosen.agent, role_lookup)) != chosen.role
+        ):
             chosen = replace(chosen, role=resolved_role)
         merged_members.append(chosen)
 
     # Stage 3: Fold nested subworkflow transcripts (`<session>/subworkflows/<name>/`) and node spend.
     resolved_active = read_active_elapsed_seconds(session_dir, active_seconds, saved)
-    exp_seconds, exp_unit_seconds = sum_experiment_compute(items, saved)
+    own_items = items
+    if own_items is None:
+        from forersi.workflow_runtimes.exploration_pool import (
+            EXPLORATION_DB_FILENAME,
+            EXPLORATIONS_DIR_NAME,
+            ExplorationPool,
+        )
+
+        if (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
+            with suppress(Exception):
+                own_items = ExplorationPool(session_dir, read_only=True).list()
+    exp_seconds, exp_unit_seconds = sum_experiment_compute(own_items, None)
     resolved_by_node = (
-        dict(by_node)
-        if by_node is not None
-        else (dict(saved.by_node) if saved is not None else {})
+        dict(by_node) if by_node is not None else (dict(saved.by_node) if saved is not None else {})
     )
     resolved_watermarks = (
         dict(member_watermarks)
         if member_watermarks is not None
         else (dict(saved.member_watermarks) if saved is not None else {})
     )
-    if (session_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).is_dir():
-        from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+    from forersi.workflow_runtimes.subworkflows import (
+        discover_session_subworkflows,
+        subworkflows_directory,
+        subworkflows_record_path,
+    )
 
+    has_subworkflows = (
+        subworkflows_directory(session_dir).is_dir()
+        or subworkflows_record_path(session_dir).is_file()
+    )
+    if has_subworkflows:
         existing_member_keys = {(m.workgroup, m.agent, m.harness) for m in merged_members}
         for binding in discover_session_subworkflows(session_dir):
             if binding.directory == session_dir or not binding.directory.is_dir():
@@ -303,6 +326,9 @@ def collect_session_usage(
                         binding.node_id, TokenUsage()
                     ).add(delta)
                     resolved_watermarks[wm_key] = sub_summary.total
+    if saved is not None and not has_subworkflows:
+        exp_seconds = max(exp_seconds, saved.experiment_seconds)
+        exp_unit_seconds = max(exp_unit_seconds, saved.experiment_unit_seconds)
 
     # Stage 4: Aggregate totals by role and model, and resolve runtime/experiment durations.
     return build_session_usage_summary(
@@ -395,7 +421,32 @@ def build_session_usage_summary(
     experiment_unit_seconds: int = 0,
 ) -> SessionUsageSummary:
     """Aggregate `members` into an immutable `SessionUsageSummary` without touching disk."""
-    ordered_members = sorted(members, key=lambda m: (m.workgroup, m.agent, m.harness))
+    deduped_by_key: dict[tuple[str, str, str], MemberUsage] = {}
+    for candidate in members:
+        norm_harness = (
+            candidate.harness
+            if candidate.harness.startswith("ephemeral:")
+            else normalize_short_harness(candidate.harness)
+        )
+        normalized_candidate = (
+            candidate
+            if norm_harness == candidate.harness
+            else replace(candidate, harness=norm_harness)
+        )
+        key = (
+            normalized_candidate.workgroup,
+            normalized_candidate.agent,
+            normalized_candidate.harness,
+        )
+        prior = deduped_by_key.get(key)
+        if prior is None or (
+            normalized_candidate.usage.total_tokens,
+            normalized_candidate.usage.cost_usd,
+        ) >= (prior.usage.total_tokens, prior.usage.cost_usd):
+            deduped_by_key[key] = normalized_candidate
+    ordered_members = sorted(
+        deduped_by_key.values(), key=lambda m: (m.workgroup, m.agent, m.harness)
+    )
     total = TokenUsage()
     by_role: dict[str, TokenUsage] = defaultdict(TokenUsage)
     by_model: dict[str, TokenUsage] = defaultdict(TokenUsage)
@@ -437,9 +488,7 @@ def latest_member_prompt_tokens(
 ) -> int:
     """Return the active native conversation's latest single-call prompt size in tokens, or `0`.
 
-    Called by `BaseAgent.latest_prompt_tokens` at clean round/wave boundaries to decide whether
-    to archive a bloated conversation via `AgentRuntime.reset_conversation()`. Inspects only the
-    active conversation binding so a freshly reset member immediately reports `0`.
+    Inspects only the active conversation binding so a freshly reset member immediately reports `0`.
     """
     short = normalize_short_harness(harness)
     session_dir = session_directory.resolve()
@@ -530,7 +579,11 @@ def format_usd(amount: float, *, partial: bool = False) -> str:
 def normalize_short_harness(harness: str) -> str:
     """Map canonical/alias harness names onto storage keys (`pi`, `claude`, `codex`, `agy`)."""
     cleaned = harness.strip().lower()
-    return "agy" if cleaned == "antigravity" else cleaned
+    if cleaned == "antigravity":
+        return "agy"
+    if cleaned == "claude_code":
+        return "claude"
+    return cleaned
 
 
 def read_active_elapsed_seconds(
@@ -544,7 +597,9 @@ def read_active_elapsed_seconds(
     elapsed_file = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task" / "elapsed.json"
     if elapsed_file.is_file():
         try:
-            raw_elapsed = json.loads(elapsed_file.read_text(encoding="utf-8")).get("elapsed_seconds")
+            raw_elapsed = json.loads(elapsed_file.read_text(encoding="utf-8")).get(
+                "elapsed_seconds"
+            )
             if isinstance(raw_elapsed, (int, float)) and raw_elapsed > 0:
                 return float(raw_elapsed)
         except (OSError, ValueError):

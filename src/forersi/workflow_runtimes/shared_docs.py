@@ -14,9 +14,12 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
+    "CODE_EXTENSIONS",
+    "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
     "PER_ITEM_WRAPPER_RE",
     "SHARED_DIR_NAME",
+    "TEXT_EXTENSIONS",
     "WORKGROUPS_SHARED_DIR_NAME",
     "SharedDocEntry",
     "SharedDocs",
@@ -29,10 +32,32 @@ SHARED_DIR_NAME = "shared"
 MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
 MAX_SHARED_PREVIEW_BYTES = 512 * 1024
-TEXT_EXTENSIONS = frozenset(
-    {".md", ".markdown", ".json", ".py", ".sh", ".toml", ".yaml", ".yml", ".txt", ".csv"}
+EPHEMERAL_SHARED_DIRS = frozenset(
+    {"state", "locks", "runs", "tmp", "temp", "logs", "cache", "artifacts"}
 )
-SHELL_WRAPPER_EXTENSIONS = frozenset({".sh", ".bash", ".ps1", ".cmd", ".bat"})
+CODE_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".cu",
+        ".cuh",
+        ".h",
+        ".hpp",
+        ".rs",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".sql",
+        ".lua",
+    }
+)
+TEXT_EXTENSIONS = CODE_EXTENSIONS | frozenset(
+    {".md", ".markdown", ".json", ".toml", ".yaml", ".yml", ".txt", ".csv"}
+)
+SHELL_WRAPPER_EXTENSIONS = frozenset({".sh", ".bash", ".zsh", ".ps1", ".cmd", ".bat"})
 PER_ITEM_WRAPPER_RE = re.compile(r"(?:^|[_.-])item[_-]?\d+(?:[_.-]|$)", re.IGNORECASE)
 SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -43,14 +68,6 @@ MESSAGE_HEADER_RE = re.compile(
 )
 INLINE_MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
 INLINE_MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
-
-
-def clean_shared_preview_line(line: str) -> str:
-    """Strip Markdown list/quote prefixes, bold markers, links, and backticks from a preview line."""
-    cleaned = re.sub(r"^\s*(?:>+|\#{1,6}|[-*+•]|\d+\.)\s+", "", line.strip())
-    cleaned = INLINE_MARKDOWN_LINK_RE.sub(r"\1", cleaned)
-    cleaned = INLINE_MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
-    return " ".join(cleaned.replace("`", "").split())
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +184,12 @@ class SharedDocs:
             if not resolved.is_relative_to(self.directory):
                 continue
             rel = resolved.relative_to(self.directory)
-            if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+            if any(
+                part.startswith(".")
+                or part == "__pycache__"
+                or part.lower() in EPHEMERAL_SHARED_DIRS
+                for part in rel.parts[:-1]
+            ) or resolved.name.startswith("."):
                 continue
             suffix = resolved.suffix.lower()
             if suffix not in TEXT_EXTENSIONS:
@@ -178,10 +200,17 @@ class SharedDocs:
                 size = resolved.stat().st_size
             except OSError:
                 continue
-            if size == 0 or size > MAX_SHARED_PREVIEW_BYTES:
+            if size == 0:
                 continue
 
             scope, audience, is_msg, group = classify_shared_path(rel)
+            if (
+                not is_msg
+                and suffix not in (".md", ".markdown")
+                and suffix not in CODE_EXTENSIONS
+                and size > MAX_SHARED_PREVIEW_BYTES
+            ):
+                continue
             if is_msg and not include_messages:
                 continue
             if not oversight_view:
@@ -315,12 +344,26 @@ def build_shared_entry(
     is_markdown = suffix in (".md", ".markdown")
     title = path.name
     summary = ""
+    head = ""
+    tail = ""
+    raw_text = ""
     try:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        file_size = path.stat().st_size
+        if file_size <= MAX_SHARED_PREVIEW_BYTES:
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            head = raw_text[:4096]
+            tail = raw_text[-16384:] if len(raw_text) > 16384 else raw_text
+        else:
+            with path.open("rb") as handle:
+                head = handle.read(4096).decode("utf-8", errors="replace")
+                if is_message_channel:
+                    handle.seek(max(0, file_size - 32768))
+                    tail = handle.read(32768).decode("utf-8", errors="replace")
     except OSError:
+        head = ""
+        tail = ""
         raw_text = ""
 
-    head = raw_text[:4096]
     message_count = 0
     latest_timestamp = ""
     if is_markdown and head:
@@ -331,14 +374,15 @@ def build_shared_entry(
                 if heading:
                     title = heading
                     break
-        if is_message_channel and raw_text:
-            header_matches = list(MESSAGE_HEADER_RE.finditer(raw_text))
+        if is_message_channel and (raw_text or tail):
+            scan_text = raw_text or tail
+            header_matches = list(MESSAGE_HEADER_RE.finditer(scan_text))
             message_count = len(header_matches)
             if header_matches:
                 latest_timestamp = header_matches[-1].group(2)
-                last_body = raw_text[header_matches[-1].end() :].strip()
+                last_body = scan_text[header_matches[-1].end() :].strip()
             else:
-                last_body = raw_text[-4096:]
+                last_body = scan_text[-4096:]
             body_candidates = [
                 clean_shared_preview_line(ln)
                 for ln in last_body.splitlines()
@@ -361,14 +405,36 @@ def build_shared_entry(
                     break
             summary = " ".join(body_lines)
     elif head:
+        in_block_comment = False
         for line in head.splitlines():
             stripped = line.strip()
-            if not stripped or stripped.startswith("#!") or stripped in ("{", "}", "[", "]", "{}", "[]"):
+            if (
+                not stripped
+                or stripped.startswith("#!")
+                or stripped in ("{", "}", "[", "]", "{}", "[]")
+            ):
+                continue
+            if stripped.startswith("/*"):
+                in_block_comment = "*/" not in stripped[2:]
+                cleaned = stripped[2:].split("*/", 1)[0].lstrip("*! ").strip()
+                if cleaned and "SPDX-" not in cleaned:
+                    summary = cleaned[:140]
+                    break
+                continue
+            if in_block_comment:
+                if "*/" in stripped:
+                    in_block_comment = False
+                    cleaned = stripped.split("*/", 1)[0].lstrip("* ").strip()
+                else:
+                    cleaned = stripped.lstrip("* ").strip()
+                if cleaned and "SPDX-" not in cleaned:
+                    summary = cleaned[:140]
+                    break
                 continue
             if stripped.startswith(("#", "//", '"""', "'''")):
-                cleaned = stripped.lstrip("#/\"' ").rstrip("\"' ")
+                cleaned = stripped.lstrip("#/\"'! ").rstrip("\"' ")
                 if cleaned and "SPDX-" not in cleaned:
-                    summary = cleaned
+                    summary = cleaned[:140]
                     break
             else:
                 summary = stripped[:140]
@@ -389,6 +455,14 @@ def build_shared_entry(
         message_count=message_count,
         latest_timestamp=latest_timestamp,
     )
+
+
+def clean_shared_preview_line(line: str) -> str:
+    """Strip Markdown list/quote prefixes, bold markers, links, and backticks from a preview line."""
+    cleaned = re.sub(r"^\s*(?:>+|\#{1,6}|[-*+•]|\d+\.)\s+", "", line.strip())
+    cleaned = INLINE_MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = INLINE_MARKDOWN_EMPH_RE.sub(r"\2", cleaned)
+    return " ".join(cleaned.replace("`", "").split())
 
 
 def format_byte_size(num_bytes: int) -> str:

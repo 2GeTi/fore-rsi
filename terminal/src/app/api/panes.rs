@@ -93,6 +93,15 @@ impl App {
                         let prev_len = terminal.dormant_text.as_ref().map_or(0, String::len);
                         if next_text.len() < prev_len {
                             terminal.dormant_scroll_offset = 0;
+                        } else if terminal.dormant_scroll_offset > 0 && next_text.len() > prev_len {
+                            let prev_lines = terminal
+                                .dormant_text
+                                .as_deref()
+                                .map_or(0, |s| s.bytes().filter(|&b| b == b'\n').count());
+                            let next_lines = next_text.bytes().filter(|&b| b == b'\n').count();
+                            terminal.dormant_scroll_offset = terminal
+                                .dormant_scroll_offset
+                                .saturating_add(next_lines.saturating_sub(prev_lines));
                         }
                         terminal.dormant_text = Some(next_text);
                         terminal.revision = terminal.revision.saturating_add(1);
@@ -337,12 +346,33 @@ pub(crate) fn strip_ansi_codes(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
                 }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                }
+                _ => {}
             }
         } else {
             out.push(ch);

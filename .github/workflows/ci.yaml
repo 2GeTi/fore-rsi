@@ -51,7 +51,7 @@ jobs:
             exit 0
           fi
           CHANGED=$(git diff --name-only "$DIFF_BASE...HEAD")
-          if echo "$CHANGED" | grep -qvE '^(docs/.*\.md$|tasks/.*\.md$|site/|scripts/build_site\.py$|\.github/workflows/pages\.yaml$|\.github/PULL_REQUEST_TEMPLATE.*\.md$|[^/]+\.md$|$)'; then
+          if echo "$CHANGED" | grep -qvE '^(docs/.*\.md$|tasks/.*\.md$|site/|scripts/build_site\.py$|\.github/workflows/pages\.yaml$|\.github/PULL_REQUEST_TEMPLATE.*\.md$|(AGENTS|CLAUDE|CONTRIBUTING|CONTRIBUTING_zh|README_zh)\.md$|$)'; then
             echo "e2e=true" >> "$GITHUB_OUTPUT"
           else
             echo "e2e=false" >> "$GITHUB_OUTPUT"
@@ -109,8 +109,8 @@ jobs:
         if: steps.changes.outputs.e2e == 'true'
         run: |
           set -euo pipefail
-          uv build --wheel --out-dir dist
-          uvx twine check --strict dist/*.whl
+          uv build --out-dir dist
+          uvx twine check --strict dist/*
           WHEEL=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
           cd "$RUNNER_TEMP"
           uv run --isolated --no-project --python 3.13 --with "$WHEEL" \

@@ -96,7 +96,9 @@ def get_agent_runtime_class(harness_name: str) -> type[AgentRuntime]:
 
 
 def find_saved_member_harnesses(
-    workflow_directory: Path, workgroup_name: str, agent_name: str,
+    workflow_directory: Path,
+    workgroup_name: str,
+    agent_name: str,
 ) -> tuple[CanonicalHarness, ...]:
     """Return canonical harness names holding a saved conversation for `(workgroup_name, agent_name)`, newest first."""
     harnesses_root = (

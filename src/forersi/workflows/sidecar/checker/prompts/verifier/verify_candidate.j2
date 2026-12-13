@@ -1,0 +1,27 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Run Step-1 isolated verification on candidate `#{{ candidate.exploration_id }}` (`{{ candidate.name }}`) for task revision {{ revision }} (`{{ task_file }}`).
+- Claimed action: `publish={{ publish | tojson }}`, `is_finish={{ is_finish | tojson }}`
+- Target session root: `{{ target_session_dir }}` (ExplorationPool DB: `{{ exploration_database }}`)
+- Candidate checkout (read-only): `{{ candidate.code_workspace_path or "(none)" }}`
+{% if parent_workspaces %}- Parent checkouts/patches (diff against every parent): {% for pid, ppath in parent_workspaces %}`#{{ pid }}`=`{{ ppath }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% if verification_workspace %}- Isolated verification workspace (run probes here): `{{ verification_workspace }}`
+{% endif %}- Candidate record: `{{ record_path }}`
+{% if artifacts_dir %}- Raw experiment artifacts: `{{ artifacts_dir }}`
+{% endif %}{% if target_profile_path %}- Target profile: `{{ target_profile_path }}`
+{% endif %}{% if runbook_path %}- Experiment runbook: `{{ runbook_path }}`
+{% endif %}{% if stop_conditions and is_finish %}- Declared `stop_conditions`: `{{ stop_conditions | list | tojson }}`
+{% endif %}{% if conversation_records %}- Primary member transcripts: {% for member, info in conversation_records.items() %}`{{ member }}` ({% for p in info[1] %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}){% if not loop.last %}; {% endif %}{% endfor %}
+{% endif %}- Author conclusion: {{ conclusion }}
+{% if candidate.measurements %}
+Recorded measurements on `#{{ candidate.exploration_id }}`:
+{% for m in candidate.measurements %}- `{{ m.condition }}` / `{{ m.metric }}`: `{{ m.value }}` {{ m.unit }} (`status={{ m.status }}`, `direction={{ m.direction }}`)
+{% endfor %}{% endif %}
+
+Re-anchor this probe on primary evidence, workload parity, and adversarial boundary testing:
+1. Read `{{ task_file }}`, `{{ record_path }}`, raw files under `{{ artifacts_dir or record_path }}`, and `diff -ru` across every parent in `parent_workspaces` to verify what actually changed and whether the code is clean, cohesive, and free of hardcoded test leakage, wrapper shims, or silent fallbacks.
+2. Verify measurement integrity against `#0` and `comparison_catalog`: check full sample/request/token completion parity without timeout truncation or survivorship bias, and run fast local boundary, invariant, or parity checks inside `{{ verification_workspace or "a temporary scratch path" }}` when executable without contending for locked experiment resource slots.
+3. Call `{{ tool }}(passed=..., invalidate_measurements=..., probe_summary=...)`: set `passed=false` with actionable repair instructions (and `invalidate_measurements=true` if recorded numbers are truncated, leaked, or invalid) when any invariant, parity, or structural defect exists; set `passed=true` with concise quantitative verification notes when clean.

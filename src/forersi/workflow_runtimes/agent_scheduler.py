@@ -5,7 +5,7 @@
 
 import asyncio
 from collections import Counter, deque
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
@@ -97,9 +97,14 @@ class AgentScheduler:
         role_classes: Mapping[str, type[BaseAgent]] | None = None,
         *,
         default_harness: str = AgentConfig.harness,
+        companion_role_names: Collection[str] = (),
     ) -> None:
         """Initialize each registered role with a default quota of 1 native-model slot."""
         self.role_classes = dict(role_classes or {})
+        self.companion_role_names: frozenset[str] = frozenset(companion_role_names)
+        self.companion_allocations: dict[str, tuple[AgentAllocation, ...]] = {
+            name: () for name in self.companion_role_names
+        }
         self.default_harness: CanonicalHarness = canonical_harness_name(default_harness)
         self.entry_roles: set[type[BaseAgent]] = set()
         self.agent_name_counters: Counter[str] = Counter()
@@ -222,10 +227,9 @@ class AgentScheduler:
 
             self.waiting_requests.append(request)
             try:
-                while (
-                    (selected := self.select_next_agent_to_start()) is None
-                    or selected[0] is not request
-                ):
+                while (selected := self.select_next_agent_to_start()) is None or selected[
+                    0
+                ] is not request:
                     await self.scheduler_condition.wait()
                 _, settings = selected
                 slot_harness, model, effort = settings
@@ -404,15 +408,24 @@ class AgentScheduler:
         their existing reservations; idle over-quota groups are retired at turn boundaries.
         """
         for role_name in role_allocations:
-            if role_name not in self.role_classes:
-                available = ", ".join(sorted(self.role_classes))
-                raise ValueError(
-                    f"Unknown agent role {role_name!r}. Available roles: {available}."
-                )
+            if role_name not in self.role_classes and role_name not in self.companion_role_names:
+                available = ", ".join(sorted({*self.role_classes, *self.companion_role_names}))
+                raise ValueError(f"Unknown agent role {role_name!r}. Available roles: {available}.")
 
         updated: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {}
+        updated_companions: dict[str, tuple[AgentAllocation, ...]] = {}
         updated_subagents: dict[Slot, int | None] = {}
         refreshed_models: set[tuple[CanonicalHarness, str | None]] = set()
+        for comp_name in self.companion_role_names:
+            comp_allocs = tuple(role_allocations.get(comp_name, ()))
+            for allocation in comp_allocs:
+                norm_harness = (
+                    canonical_harness_name(allocation.harness)
+                    if allocation.harness is not None
+                    else self.default_harness
+                )
+                refreshed_models.add((norm_harness, allocation.model))
+            updated_companions[comp_name] = comp_allocs
         for name, role in self.role_classes.items():
             if name not in role_allocations and role in self.entry_roles:
                 updated[role] = dict(self.quotas[role])
@@ -482,8 +495,11 @@ class AgentScheduler:
                         if cap_changed:
                             async with member.subagent_condition:
                                 member.subagent_condition.notify_all()
+            companions_changed = self.companion_allocations != updated_companions
+            self.companion_allocations = updated_companions
             if (
                 self.quotas != updated
+                or companions_changed
                 or self.exhausted_models != prior_exhausted
                 or subagents_changed
                 or context_changed
@@ -494,6 +510,22 @@ class AgentScheduler:
             self.quotas = updated
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
+
+    def companion_role_quota(self, role_name: str) -> Quota:
+        """Return healthy total quota configured for companion sidecar role `role_name`."""
+        total = 0
+        for alloc in self.companion_allocations.get(role_name, ()):
+            norm_harness = (
+                canonical_harness_name(alloc.harness)
+                if alloc.harness is not None
+                else self.default_harness
+            )
+            if (norm_harness, alloc.model) in self.exhausted_models:
+                continue
+            if alloc.quota == "unlimited":
+                return "unlimited"
+            total += max(0, int(alloc.quota))
+        return total
 
     async def report_quota_exhausted(self, agent: BaseAgent) -> bool:
         """Mark `agent`'s `(harness, model)` depleted and shift its role quotas to healthy models.
@@ -537,10 +569,10 @@ class AgentScheduler:
                             role_quotas[fallback] = "unlimited"
                         else:
                             role_quotas[fallback] = prior + limit
-                        if (
-                            (role, fallback) not in self.subagent_limits
-                            and (role, settings) in self.subagent_limits
-                        ):
+                        if (role, fallback) not in self.subagent_limits and (
+                            role,
+                            settings,
+                        ) in self.subagent_limits:
                             self.subagent_limits[role, fallback] = self.subagent_limits[
                                 role, settings
                             ]
@@ -603,10 +635,7 @@ class AgentScheduler:
         has_free_alternative = any(
             other_settings != settings
             and (other_settings[0], other_settings[1]) not in self.exhausted_models
-            and (
-                other_limit == "unlimited"
-                or occupied[role, other_settings] < other_limit
-            )
+            and (other_limit == "unlimited" or occupied[role, other_settings] < other_limit)
             for other_settings, other_limit in role_quotas.items()
         )
         return not has_free_alternative
@@ -702,6 +731,7 @@ class AgentScheduler:
             if slot is None or slot in over_quota:
                 return member
         if capacity is not None and len(idle_agents) > capacity:
+
             def retire_score(candidate: AgentT) -> tuple[float, int]:
                 slot = self.active_agents.get(candidate)
                 if slot is None:

@@ -45,8 +45,10 @@ def collect_claude_members(
         if not entry.is_file():
             continue
         parsed = decode_member_entry(entry.name)
-        if parsed is not None and parsed[2] is not None and (
-            parsed[2] in ("session", "history-sessions") or parsed[2].endswith(".session")
+        if (
+            parsed is not None
+            and parsed[2] is not None
+            and (parsed[2] in ("session", "history-sessions") or parsed[2].endswith(".session"))
         ):
             ext = parsed[2]
             stem = entry.name[: -(len(ext) + 1)]
@@ -206,7 +208,11 @@ def latest_claude_prompt_tokens(claude_dir: Path, stem: str) -> int:
         binding = json.loads(session_entry.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
-    if not isinstance(binding, dict) or not isinstance(conv_id := binding.get("id"), str) or not conv_id:
+    if (
+        not isinstance(binding, dict)
+        or not isinstance(conv_id := binding.get("id"), str)
+        or not conv_id
+    ):
         return 0
     owned = claude_dir / "projects" / "agents" / stem / f"{conv_id}.jsonl"
     link = binding.get("transcript_link")

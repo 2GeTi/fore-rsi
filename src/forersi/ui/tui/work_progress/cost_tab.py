@@ -58,11 +58,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
 
     # Section 1: Clean, non-splitting KPI pills arranged into adaptive rows.
     kpi_pills: list[Text] = []
-    if (
-        tot.total_tokens > 0
-        or budgets.cost_budget is not None
-        or budgets.token_budget is not None
-    ):
+    if tot.total_tokens > 0 or budgets.cost_budget is not None or budgets.token_budget is not None:
         cost_pill = Text(no_wrap=True)
         cost_pill.append(f"{app.tr('Estimated cost')}  ", style="dim")
         if tot.has_cost or budgets.cost_budget is not None:
@@ -91,16 +87,16 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         if tot.cache_hit_rate is not None:
             pct = tot.cache_hit_rate * 100.0
             hit_style = (
-                f"bold {COLOR_GREEN}"
-                if pct >= 50.0
-                else (COLOR_AMBER if pct >= 20.0 else "dim")
+                f"bold {COLOR_GREEN}" if pct >= 50.0 else (COLOR_AMBER if pct >= 20.0 else "dim")
             )
             cache_pill = Text(no_wrap=True)
             cache_pill.append(f"{app.tr('Cache hit')}  ", style="dim")
             cache_pill.append(f"{pct:.0f}%", style=hit_style)
             kpi_pills.append(cache_pill)
 
-    if (summary.active_seconds and summary.active_seconds >= 1.0) or budgets.time_budget is not None:
+    if (
+        summary.active_seconds and summary.active_seconds >= 1.0
+    ) or budgets.time_budget is not None:
         runtime_pill = Text(no_wrap=True)
         runtime_pill.append(f"{app.tr('Active runtime')}  ", style="dim")
         runtime_pill.append(format_seconds(round(summary.active_seconds or 0.0)))
@@ -195,9 +191,7 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             parts.append(Text(""))
         live_elapsed = summary.active_seconds if app.show_live_progress else None
         items_by_id = {
-            item.exploration_id: item
-            for item in app.items
-            if item.exploration_id is not None
+            item.exploration_id: item for item in app.items if item.exploration_id is not None
         }
         node_durations: dict[str, str] = {}
         node_rows: list[tuple[str, TokenUsage]] = []

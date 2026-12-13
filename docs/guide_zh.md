@@ -8,8 +8,9 @@
 
 启动会话前，通过 `--workflow` 选择匹配目标的工作流类别（完整机制见[工作流架构与自定义扩展](workflows_zh.md)）：
 
-- 任务工作流（求解具体业务或研究课题）：由 `Coordinator`、`Explorer`、`Checker`、`Experimenter`、`Watchdog` 协同在目标代码库上并行探索与实测。通用课题使用默认的 `--workflow default`，大模型推理定制使用 `--workflow inference`，也可传入 `--workflow <dir>` 加载自定义或演进产出的任务工作流目录。
+- 任务工作流（求解具体业务或研究课题）：由 `Coordinator`、`Explorer`、`Experimenter` 及伴随 `Checker`、`Watchdog` 子工作流协同在目标代码库上并行探索与实测。通用课题使用默认的 `--workflow task-default`，大模型推理定制使用 `--workflow task-inference`，也可传入 `--workflow <dir>` 加载自定义或演进产出的任务工作流目录。
 - RSI 工作流（构建与演进任务工作流本身）：使用 `--workflow rsi-default`，由 `Coordinator`、`Supervisor`、`Checker` 将某个任务工作流目录作为起始 `#0` 代码库，复盘真实运行轨迹、消除流程瓶颈，并在真实任务会话上验收产出可复用的新工作流目录。
+- 伴随子工作流（独立审查、巡检与知识沉淀）：`sidecar-checker` 与 `sidecar-watchdog` 在任务工作流内自动挂载，也可配合 `--reference <session>` 独立运行；`--workflow sidecar-knowledge` 用于离线编纂或合流正式 `knowledge_base/`。
 
 ## 编写任务说明
 
@@ -39,7 +40,7 @@
 
 ## Agent 团队
 
-2 个 Explorer、1 个 Checker、1 个 Experimenter，并配置 1 个 Watchdog 每 20 分钟巡检一次进展。
+2 个 Explorer、1 个 Checker、1 个 Experimenter 与 1 个 Watchdog。
 
 ## 实验资源
 
@@ -103,7 +104,7 @@ ForeRSI 默认按 500K token 为各成员配置上下文窗口（可通过 `agen
 
 你可以随时让 Coordinator 增减各角色并发数、为不同角色或不同槽位指定后端、模型、推理强度和子代理上限（`max_subagents`，默认 `5`，设为 `0` 即禁用），或修改 Watchdog 巡检周期。例如：
 
-> 配置 3 个 Explorer 用 claude 的 opus（每个最多 3 个子代理）、3 个 Explorer 用 codex 的 gpt-5.4（均为 high），2 个 Checker（1 个 claude opus、1 个 codex gpt-5.4），2 个 Experimenter 用 pi 共用 4 张 GPU，让 Watchdog 每 20 分钟巡检一次。
+> 配置 3 个 Explorer 用 claude 的 opus（每个最多 3 个子代理）、3 个 Explorer 用 codex 的 gpt-5.4（均为 high），2 个 Checker（1 个 claude opus、1 个 codex gpt-5.4），2 个 Experimenter 用 pi 共用 4 张 GPU，并启用 1 个 Watchdog 每小时巡检一次。
 
 Coordinator 会根据任务复杂度、本机可用后端与跨厂商交叉审查需要排定各角色配置（排在首位的 `Explorer` 模型负责建立 `#0` 与 `target_profile.md`）。运行过程中，Watchdog 也会结合各模型的实际产出效率动态建议或调整配额。四个后端的后台回合均以无头模式运行，点击侧栏窗格时再原地切为交互界面。在 `max_subagents` 限额内，每个成员既可按子任务轻重使用自带子代理，也可调用带 `timeout_seconds` 超时保护的 `delegate_subagent` 跨后端委派独立子任务。
 
@@ -148,7 +149,7 @@ Coordinator 会把这条方向排进待探索队列，由下一名空闲的 Expl
 
 ```bash
 forersi --session sglang-round2 \
-  --workflow inference \
+  --workflow task-inference \
   --reference sglang-round1 sglang-exp-alt \
   --task tasks/inference/sglang-throughput_zh.md
 ```
@@ -220,7 +221,7 @@ forersi --session sglang-next \
 
 点击侧栏顶部的 `工作进展`，或在 Shell 中执行 `forersi --session NAME` 即可打开会话界面；执行 `forersi resume --session NAME` 则直接从断点恢复运行。
 
-侧栏把会话中的所有窗格按角色池分组管理（任务工作流分为 `全局`、`巡检池`、`探索池`、`审查池`、`实验池`，RSI 工作流分为 `全局`、`监督池`、`审查池`，并在下方挂载可展开切换的下辖 `任务会话` 树）。后台和待命窗格直接只读呈现保存的会话记录（支持鼠标拖选复制），仅在按需进入交互时唤醒 CLI。左侧栏底部上方显示当前状态（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成`、`✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行`、`■ 终止` 按钮；底栏可一键切换 `EN/中文`，或点击 `后台运行`（快捷键 `Ctrl+B` 后按 `q`）退回 Shell。
+侧栏把会话中的所有窗格按角色池分组管理（任务工作流分为 `全局`、`探索池`、`实验池`，并在 `子工作流` 下挂载 `sidecar-checker` 与 `sidecar-watchdog` 伴随子工作流；RSI 工作流分为 `全局`、`监督池`、`审查池`，并在下方挂载可展开切换的下辖 `任务会话` 树）。后台和待命窗格直接只读呈现保存的会话记录（支持鼠标拖选复制），仅在按需进入交互时唤醒 CLI。左侧栏底部上方显示当前状态（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成`、`✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行`、`■ 终止` 按钮；底栏可一键切换 `EN/中文`，或点击 `后台运行`（快捷键 `Ctrl+B` 后按 `q`）退回 Shell。
 
 `工作进展` 页面分为上下两栏：
 

@@ -76,9 +76,7 @@ async def prepare_progress_runtime(
     if editable:
         package = Path(forersi.__file__).resolve().parent
         editable_roots = tuple(
-            entry
-            for entry in sys.path
-            if entry and Path(entry).resolve() == package.parent
+            entry for entry in sys.path if entry and Path(entry).resolve() == package.parent
         )
         for source in package.rglob("*.py"):
             mtime_ns = source.stat().st_mtime_ns

@@ -1,0 +1,24 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Watchdog review #{{ review_number }} for task revision {{ revision }} (`{{ task_file }}`).
+- Target session root: `{{ target_session_dir }}` (`attached_companion={{ is_attached | tojson }}`)
+- Wake reasons: `{{ wake_reasons | list | tojson }}`
+- Draft report path (write full Markdown review here before submitting): `{{ draft_report_path }}`
+{% if target_snapshot %}- Target session snapshot: `{{ target_snapshot | tojson }}`
+{% endif %}{% if live_queues %}- Live queue & streak telemetry: `{{ live_queues | tojson }}`
+{% endif %}- Target session paths, recent nodes, usage, resets, & transcripts: `{{ target_context | tojson }}`
+{% if active_staged_candidate_id %}- Active staged knowledge batch: `#{{ active_staged_candidate_id }}`
+{% endif %}{% if staged_items %}Staged knowledge batches:
+{% for item in staged_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, dir=`{{ item.code_workspace_path }}`)
+{% endfor %}{% endif %}{% if feedback %}
+`Checker` or operator feedback:
+{{ feedback }}
+{% endif %}
+
+Re-anchor this review on primary evidence, physical-limit ambition, evaluation parity, and high-velocity turnaround:
+1. Inspect primary `agent_conversations`, `nodes_summary`, `lineage.sqlite3`, `shared/`, and raw `artifacts/`: verify `#0` and candidate runs complete the full workload without timeout truncation or preset target caps, verify `target_profile.md` grounds the team on real external papers and runnable community baselines as a starting floor toward original architectural and algorithmic mechanisms approaching physical limits, and verify `experiment_runbook.md` + `shared/` harnesses enforce host locks, warm reuse, and fast screening funnels.
+2. Break local-optimum plateaus, balance resources, and maintain knowledge hygiene: when consecutive settled nodes stall or cluster around flag sweeps and micro-tweaks on a locally saturated representation, diagnose the structural ceiling holding the current leader back and issue `requested_directions` that shift lanes onto higher-ceiling editable foundations, deeper algorithmic/system redesigns, and coordinated `adopted_conditions=[]` stepping-stone synthesis rather than passive observation. Compare `experiment_unit_seconds` and live hardware capacity against `experiment_resources.units` and `Explorer`/`Experimenter` quotas; prune or scope overstated `knowledge_base/` impossibility claims that block valid alternative designs (staging any `knowledge_base/` additions, merges, or removals via `{{ stage_tool }}`); and prompt multi-parent synthesis whenever complementary `mature` leaves accumulate unmerged.
+3. Write your concise evidence-backed review to `{{ draft_report_path }}`, choose `next_review_after_seconds` and `wake_after_settled_nodes` matched to the active evaluation cadence, and call `{{ tool }}(action='observe' | 'intervene', ...)`.

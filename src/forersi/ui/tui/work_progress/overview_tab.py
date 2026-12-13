@@ -92,7 +92,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     app = details.app
     items: list[ExplorationItem] = app.items
     goal = clean_goal_display(app.task_goal)
-    if not goal and not items:
+    if not goal and not items and not app.root_inner_sessions:
         return Text(app.empty_message(), style="dim")
 
     parts: list[RenderableType] = []
@@ -109,9 +109,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         )
         node_list = ", ".join(f"#{eid}" for eid in pending_cleanup)
         warn.append(
-            app.tr("Verify jobs stopped before reusing resources: {nodes}").format(
-                nodes=node_list
-            ),
+            app.tr("Verify jobs stopped before reusing resources: {nodes}").format(nodes=node_list),
             style=COLOR_ROSE,
         )
         parts.append(MaxWidthBlock(warn, max_width=PROSE_MAX_WIDTH))
@@ -157,9 +155,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
 
     # Section 2b: Subordinate subworkflows and task sessions.
     inner_sessions = (
-        getattr(app, "root_inner_sessions", ())
-        if getattr(app, "is_root_view", True)
-        else ()
+        getattr(app, "root_inner_sessions", ()) if getattr(app, "is_root_view", True) else ()
     )
     if inner_sessions:
         if parts:
@@ -226,7 +222,9 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     progress_parts.append(
                         app.tr("{count} articles").format(count=sess.knowledge_count)
                     )
-                prog_cell = Text(" · ".join(progress_parts), style=COLOR_SKY if sess.live else "dim")
+                prog_cell = Text(
+                    " · ".join(progress_parts), style=COLOR_SKY if sess.live else "dim"
+                )
                 open_cell = Text(
                     app.tr("Open →"),
                     style=Style(color=COLOR_BLUE, meta=click_meta),
@@ -349,9 +347,7 @@ def render_overview_measurements(
             if not cond_expanded:
                 continue
 
-        measured_ids = {
-            obs.exploration_id for _, observations in series for obs in observations
-        }
+        measured_ids = {obs.exploration_id for _, observations in series for obs in observations}
         row_items = [
             item
             for item in items
@@ -397,8 +393,7 @@ def render_overview_measurements(
                 short_unit = compact_metric_unit(unit)
                 col_title = format_metric_column_header(metric, short_unit, arrow)
                 click_action = (
-                    f"app.open_metric_chart_png("
-                    f"{cond!r}, {metric!r}, {unit!r}, {direction!r})"
+                    f"app.open_metric_chart_png({cond!r}, {metric!r}, {unit!r}, {direction!r})"
                 )
                 col_header = Text()
                 for line_idx, part in enumerate(col_title.splitlines()):
@@ -422,9 +417,7 @@ def render_overview_measurements(
             for _ in range(pad_cols):
                 table.add_column("", justify="right", ratio=1)
 
-            items_by_id = {
-                it.exploration_id: it for it in items if it.exploration_id is not None
-            }
+            items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
             for item in row_items:
                 eid = item.exploration_id or ""
                 status = app.display_status(item)
@@ -433,9 +426,7 @@ def render_overview_measurements(
                     item, status, baselines=app.baselines, items_by_id=items_by_id
                 )
                 id_color: str | None = (
-                    None
-                    if muted_row
-                    else (node_color if node_color != "default" else COLOR_BLUE)
+                    None if muted_row else (node_color if node_color != "default" else COLOR_BLUE)
                 )
                 click = {"@click": f"app.jump_to_node({eid!r}, 'experiment')"}
                 node_cell = Text(no_wrap=True)
@@ -449,9 +440,7 @@ def render_overview_measurements(
                     ),
                 )
                 short_name = (
-                    app.tr("Baseline")
-                    if eid == BASELINE_ID
-                    else " ".join(item.name.split())
+                    app.tr("Baseline") if eid == BASELINE_ID else " ".join(item.name.split())
                 )
                 if short_name:
                     node_cell.append(
@@ -534,9 +523,7 @@ def format_overview_metric_cell(
     if gain is None:
         return Text(val_str, style=COLOR_SKY, no_wrap=True)
 
-    items_by_id = {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
-    }
+    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
     item_obj = items_by_id.get(exploration_id)
     tier = (
         classify_measurement_gain(
@@ -560,11 +547,7 @@ def format_overview_metric_cell(
                     tier = "baseline_only"
                     break
 
-    is_winner = (
-        best_col_gain is not None
-        and tier == "parent"
-        and abs(gain - best_col_gain) < 1e-6
-    )
+    is_winner = best_col_gain is not None and tier == "parent" and abs(gain - best_col_gain) < 1e-6
     gain_label = format_improvement_percent(gain)
     if tier == "parent":
         return Text.assemble(
@@ -683,9 +666,7 @@ def append_overview_branch_rows(
 ) -> None:
     """Append formatted exploration rows onto `blocks` with smart vertical rhythm."""
     app = details.app
-    items_by_id = {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
-    }
+    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
     prev_had_body = False
     for idx, item in enumerate(branch_items):
         eid = item.exploration_id or ""
@@ -702,9 +683,7 @@ def append_overview_branch_rows(
         )
         click = {"@click": f"app.jump_to_node({eid!r}, {target_tab!r})"}
 
-        summary_line = format_overview_item_summary(
-            details, item, status, target_tab=target_tab
-        )
+        summary_line = format_overview_item_summary(details, item, status, target_tab=target_tab)
         has_body = summary_line is not None
         if idx > 0 and (prev_had_body or has_body):
             blocks.append(Text(""))

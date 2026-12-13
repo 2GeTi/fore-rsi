@@ -125,9 +125,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             rc = process.returncode or 0
             async with runtime.changed:
                 runtime.active_turn = False
-                was_cancelled = (
-                    runtime.completed_step_cancelled or runtime.headless_steer_preempted
-                )
+                was_cancelled = runtime.completed_step_cancelled or runtime.headless_steer_preempted
                 stop_error = runtime.pop_headless_stop_error()
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False

@@ -202,6 +202,7 @@ class ExplorationSubmission(BaseModel):
                 "natural words."
             )
         return value
+
     description: RequiredText = Field(
         description=(
             "Concise Markdown executive lead displayed at the top of `Work progress -> Proposal` "
@@ -438,7 +439,7 @@ class ExplorationPool:
     ) -> None:
         """Bind `<workspace>/explorations`, initializing SQLite tables unless `read_only` is True.
 
-        Called in read-write mode by `DefaultWorkflow.__init__` and in read-only mode
+        Called in read-write mode by `TaskDefaultWorkflow.__init__` and in read-only mode
         by `WorkProgressApp` so inspecting a session never creates or alters files on disk.
         """
         self.workspace = workspace.resolve()
@@ -530,23 +531,31 @@ class ExplorationPool:
                 raise FileExistsError(f"Exploration {exploration_id!r} already exists.")
 
             # Stage 2: Enforce DAG acyclicity, optionally allocate matching workspace, and insert row.
-            validate_parent_links(
-                database, exploration_id, exploration.parent_exploration_ids
-            )
+            validate_parent_links(database, exploration_id, exploration.parent_exploration_ids)
             directory = self.item_directory(exploration_id, exploration.name)
             updates: dict[str, object] = {"exploration_id": exploration_id}
             if exploration.code_workspace_path is None and workspace_root is not None:
                 allocated_ws = allocate_item_workspace(workspace_root, directory.name, undo)
                 updates["code_workspace_path"] = str(allocated_ws)
             now = self.sample_elapsed_seconds()
-            if exploration.started_at_seconds is None and not exploration.reused_from and now is not None:
+            if (
+                exploration.started_at_seconds is None
+                and not exploration.reused_from
+                and now is not None
+            ):
                 updates["started_at_seconds"] = round(now, 3)
-            if (exploration.measurements or exploration.experiment_result is not None) and not exploration.reused_from:
+            if (
+                exploration.measurements or exploration.experiment_result is not None
+            ) and not exploration.reused_from:
                 raw_start = updates.get("started_at_seconds", exploration.started_at_seconds)
                 start_ref = float(raw_start) if isinstance(raw_start, int | float) else 0.0
                 if exploration.measured_at_seconds is None and now is not None:
                     updates["measured_at_seconds"] = round(max(now, start_ref), 3)
-                if exploration.evaluation_step is None and exploration.measurements and exploration_id != "0":
+                if (
+                    exploration.evaluation_step is None
+                    and exploration.measurements
+                    and exploration_id != "0"
+                ):
                     updates["evaluation_step"] = self.next_evaluation_step(database)
             if (
                 exploration.status in ("mature", "retired", "rejected")
@@ -683,13 +692,9 @@ class ExplorationPool:
                 timing_patches["completed_at_seconds"] = round(
                     max(now, meas_ref, candidate.started_at_seconds or 0.0), 3
                 )
-            updated = (
-                candidate.model_copy(update=timing_patches) if timing_patches else candidate
-            )
+            updated = candidate.model_copy(update=timing_patches) if timing_patches else candidate
             if updated.parent_exploration_ids != item.parent_exploration_ids:
-                validate_parent_links(
-                    database, exploration_id, updated.parent_exploration_ids
-                )
+                validate_parent_links(database, exploration_id, updated.parent_exploration_ids)
             parents = {}
             if parent_entries:
                 ancestors = ancestor_ids_for_parents(database, updated.parent_exploration_ids)
@@ -721,9 +726,11 @@ class ExplorationPool:
             for parent_id, (parent, entry) in parents.items():
                 parent_directory = self.item_directory(parent_id, parent.name)
                 link = f"../{quote(directory.name)}/{EXPLORATION_RECORD_FILENAME}"
-                self.append_record_file(parent_directory / EXPLORATION_RECORD_FILENAME, (
-                    f"\n**Follow-up from [exploration #{exploration_id}]({link}):**\n\n{entry}\n"
-                ), undo)
+                self.append_record_file(
+                    parent_directory / EXPLORATION_RECORD_FILENAME,
+                    (f"\n**Follow-up from [exploration #{exploration_id}]({link}):**\n\n{entry}\n"),
+                    undo,
+                )
         return updated
 
     def append_record(self, exploration_id: str, record_entry: str) -> None:
@@ -773,7 +780,7 @@ class ExplorationPool:
     def list(self, task_revision_number: int | None = None) -> list[ExplorationItem]:
         """Return all exploration items in numeric-then-lexical ID order, or `[]` if no DB exists yet.
 
-        Consumed by `DefaultWorkflow.finalize_progress`, `write_task_report`, and
+        Consumed by `TaskDefaultWorkflow.finalize_progress`, `write_task_report`, and
         `submit_exploration_item` workspace-claim checks.
         """
         with self.cache_lock:
@@ -866,10 +873,9 @@ class ExplorationPool:
             report_md = directory / EXPERIMENT_REPORT_MARKDOWN_FILENAME
             if report_file.exists() or report_md.exists():
                 attempt = 1
-                while (
-                    (directory / f"experiment_report.attempt-{attempt}.json").exists()
-                    or (directory / f"experiment_report.attempt-{attempt}.md").exists()
-                ):
+                while (directory / f"experiment_report.attempt-{attempt}.json").exists() or (
+                    directory / f"experiment_report.attempt-{attempt}.md"
+                ).exists():
                     attempt += 1
                 if report_file.exists():
                     archived = directory / f"experiment_report.attempt-{attempt}.json"
@@ -886,9 +892,7 @@ class ExplorationPool:
                 write_private_text(progress, after)
                 undo.callback(write_private_text, progress, before)
             if record_entry:
-                self.append_record_file(
-                    directory / EXPLORATION_RECORD_FILENAME, record_entry, undo
-                )
+                self.append_record_file(directory / EXPLORATION_RECORD_FILENAME, record_entry, undo)
         return updated
 
     def advance_experiment_stage(self, exploration_id: str) -> ExplorationItem:
@@ -990,10 +994,9 @@ class ExplorationPool:
                 stem = f"experiment_report.stage-{stage_number}-{tag}"
                 archived_stem = stem
                 suffix = 2
-                while (
-                    (directory / f"{archived_stem}.json").exists()
-                    or (directory / f"{archived_stem}.md").exists()
-                ):
+                while (directory / f"{archived_stem}.json").exists() or (
+                    directory / f"{archived_stem}.md"
+                ).exists():
                     archived_stem = f"{stem}-{suffix}"
                     suffix += 1
                 if report_file.exists():
@@ -1010,7 +1013,9 @@ class ExplorationPool:
 
             if had_experiment:
                 archive_summary = (
-                    item.experiment_summary or item.analysis_summary or "Completed exploratory stage"
+                    item.experiment_summary
+                    or item.analysis_summary
+                    or "Completed exploratory stage"
                 )
                 duration_note = f" ({format_seconds(stage_seconds)})" if stage_seconds > 0 else ""
             else:
@@ -1065,9 +1070,7 @@ class ExplorationPool:
         if not clean_reason:
             raise ValueError("Measurement invalidation requires a non-empty reason.")
         target_conds = (
-            {c.strip() for c in conditions if c and c.strip()}
-            if conditions is not None
-            else None
+            {c.strip() for c in conditions if c and c.strip()} if conditions is not None else None
         )
 
         with self.write_transaction() as (database, undo):
@@ -1124,9 +1127,7 @@ class ExplorationPool:
                 return []
 
             affected_set = set(affected_conditions)
-            remaining_adopted = [
-                c for c in item.adopted_conditions if c not in affected_set
-            ]
+            remaining_adopted = [c for c in item.adopted_conditions if c not in affected_set]
             new_status = item.status
             new_stop_reason = item.branch_stop_reason
             if (
@@ -1138,7 +1139,9 @@ class ExplorationPool:
             ):
                 new_status = "retired"
                 if not new_stop_reason:
-                    new_stop_reason = f"Demoted after all valid measurements were invalidated: {clean_reason}"
+                    new_stop_reason = (
+                        f"Demoted after all valid measurements were invalidated: {clean_reason}"
+                    )
             updated = ExplorationItem.model_validate(
                 {
                     **item.model_dump(),
@@ -1163,7 +1166,9 @@ class ExplorationPool:
                             parsed_json["measurements"] = [
                                 m.model_dump(mode="json") for m in new_measurements
                             ]
-                            after_json = json.dumps(parsed_json, indent=2, ensure_ascii=False) + "\n"
+                            after_json = (
+                                json.dumps(parsed_json, indent=2, ensure_ascii=False) + "\n"
+                            )
                             if after_json != before_json:
                                 write_private_text(report_json, after_json)
                                 undo.callback(write_private_text, report_json, before_json)
@@ -1199,7 +1204,9 @@ class ExplorationPool:
                 undo.callback(write_private_text, progress, before)
         return affected_conditions
 
-    def active_items_summary(self, *, exclude_id: str | None = None) -> builtins.list[dict[str, object]]:
+    def active_items_summary(
+        self, *, exclude_id: str | None = None
+    ) -> builtins.list[dict[str, object]]:
         """Return compact read-only descriptors for in-flight pool items (`pending_confirmation`..`experimenting`).
 
         Called by workflow agents when rendering direction-selection and review prompts so
@@ -1308,9 +1315,7 @@ class ExplorationPool:
                 best_ref_oriented: float | None = None
                 valid_floor: float | None = None
                 if resolved is not None:
-                    base_oriented = (
-                        resolved.value if direction == "higher" else -resolved.value
-                    )
+                    base_oriented = resolved.value if direction == "higher" else -resolved.value
                     valid_floor = (
                         max(base_oriented, best_oriented)
                         if best_oriented is not None
@@ -1338,11 +1343,7 @@ class ExplorationPool:
                         best_ref_obs = obs
                         best_ref_oriented = oriented
 
-                best_value = (
-                    best_obs.measurement.value
-                    if best_obs is not None
-                    else None
-                )
+                best_value = best_obs.measurement.value if best_obs is not None else None
                 best_source = f"#{best_obs.exploration_id}" if best_obs is not None else None
                 best_gain = (
                     improvement_percent(best_obs.measurement, resolved)
@@ -1359,11 +1360,7 @@ class ExplorationPool:
                     f"#{best_ref_obs.exploration_id}" if best_ref_obs is not None else None
                 )
                 best_ref_vs_baseline: str | None = None
-                if (
-                    best_ref_value is not None
-                    and resolved is not None
-                    and resolved.value != 0
-                ):
+                if best_ref_value is not None and resolved is not None and resolved.value != 0:
                     ref_change = (
                         best_ref_value - resolved.value
                         if direction == "higher"
@@ -1430,8 +1427,16 @@ class ExplorationPool:
                 validate_exploration_schema(database)
                 items = self.read_items(database)
                 row = database.execute("SELECT * FROM session_progress").fetchone()
-                slots = None if row["explorer_quota"] is None else (row["active_explorers"], row["explorer_quota"])
-                return items, SessionProgress(slots, row["experiment_blocker"], frozenset(json.loads(row["blocked_experiments"])))
+                slots = (
+                    None
+                    if row["explorer_quota"] is None
+                    else (row["active_explorers"], row["explorer_quota"])
+                )
+                return items, SessionProgress(
+                    slots,
+                    row["experiment_blocker"],
+                    frozenset(json.loads(row["blocked_experiments"])),
+                )
         except FileNotFoundError:
             return [], SessionProgress()
 
@@ -1514,9 +1519,7 @@ class ExplorationPool:
             name = self.get(exploration_id).name
         return (self.item_directory(exploration_id, name) / filename).absolute()
 
-    def exploration_record_path(
-        self, exploration_id: str, *, name: str | None = None
-    ) -> Path:
+    def exploration_record_path(self, exploration_id: str, *, name: str | None = None) -> Path:
         """Return the absolute path to `exploration_id`'s `record.md` file."""
         return self.item_file(exploration_id, EXPLORATION_RECORD_FILENAME, name=name)
 
@@ -1542,7 +1545,9 @@ class ExplorationPool:
 
     @contextmanager
     def write_transaction(
-        self, *, notify: bool = True,
+        self,
+        *,
+        notify: bool = True,
     ) -> Generator[tuple[sqlite3.Connection, ExitStack]]:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error.
 
@@ -1596,17 +1601,13 @@ class ExplorationPool:
         self.cached_token = post_token if post_token == token else None
         return self.cached_all_items
 
-    def fetch_item(
-        self, database: sqlite3.Connection, exploration_id: str
-    ) -> ExplorationItem:
+    def fetch_item(self, database: sqlite3.Connection, exploration_id: str) -> ExplorationItem:
         """Decode one `ExplorationItem` inside `database`'s active transaction."""
         row = database.execute(
             "SELECT * FROM explorations WHERE exploration_id = ?", (exploration_id,)
         ).fetchone()
         if row is None:
-            raise FileNotFoundError(
-                f"Exploration {exploration_id!r} not found in {self.directory}"
-            )
+            raise FileNotFoundError(f"Exploration {exploration_id!r} not found in {self.directory}")
         return item_from_row(row)
 
     @staticmethod
@@ -1763,8 +1764,7 @@ def validate_parent_links(
 def validate_exploration_schema(database: sqlite3.Connection) -> None:
     """Verify that the `explorations` SQLite table matches `EXPECTED_EXPLORATION_COLUMNS`."""
     columns = {
-        row["name"]
-        for row in database.execute("PRAGMA table_info(explorations)").fetchall()
+        row["name"] for row in database.execute("PRAGMA table_info(explorations)").fetchall()
     }
     required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_EXPLORATION_COLUMNS)
     if not required_columns.issubset(columns) or not columns.issubset(EXPECTED_EXPLORATION_COLUMNS):
@@ -1815,11 +1815,13 @@ def progress_markdown(item: ExplorationItem) -> str:
         timing_details.append(f"actual: {format_seconds(item.experiment_duration_seconds)}")
     if item.prior_stage_durations:
         prior_labels = [format_seconds(s) for s in item.prior_stage_durations if s > 0]
-        prior_text = " -> ".join(prior_labels) if prior_labels else f"{len(item.prior_stage_durations)} stage(s)"
+        prior_text = (
+            " -> ".join(prior_labels)
+            if prior_labels
+            else f"{len(item.prior_stage_durations)} stage(s)"
+        )
         timing_details.append(f"prior stages: {prior_text}")
-    timing_line = (
-        f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
-    )
+    timing_line = f"- Experiment duration: {', '.join(timing_details)}\n" if timing_details else ""
     summary = f"- Experiment: {item.experiment_summary}\n" if item.experiment_summary else ""
     reused = f"- Reused from: `{item.reused_from}`\n" if item.reused_from else ""
     wf_line = f"- Workflow: `{item.workflow_source}`\n" if item.workflow_source else ""
@@ -1847,7 +1849,9 @@ def progress_markdown(item: ExplorationItem) -> str:
     if item.branch_stop_reason:
         sections.append(f"\n## Branch stop reason\n\n{item.branch_stop_reason}\n")
     if item.cleanup_pending:
-        sections.append("\n## Resource cleanup\n\nThe experiment's resource cleanup has not been confirmed.\n")
+        sections.append(
+            "\n## Resource cleanup\n\nThe experiment's resource cleanup has not been confirmed.\n"
+        )
     if item.experiment_spec:
         sections.append(f"\n## Experiment request\n\n{item.experiment_spec}\n")
     if item.experiment_commands:
@@ -1899,9 +1903,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             [stage.model_dump(mode="json") for stage in item.prior_stage_evaluations],
             ensure_ascii=False,
         ),
-        "parent_exploration_ids": json.dumps(
-            item.parent_exploration_ids, ensure_ascii=False
-        ),
+        "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
         "code_workspace_path": item.code_workspace_path,
         "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
@@ -1919,7 +1921,10 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
         ),
         "experiment_result": item.experiment_result,
         "experiment_summary": item.experiment_summary,
-        "measurements": json.dumps([measurement.model_dump(mode="json") for measurement in item.measurements], ensure_ascii=False),
+        "measurements": json.dumps(
+            [measurement.model_dump(mode="json") for measurement in item.measurements],
+            ensure_ascii=False,
+        ),
         "analysis_summary": item.analysis_summary,
         "adopted_conditions": json.dumps(item.adopted_conditions, ensure_ascii=False),
         "workgroup_name": item.workgroup_name,
@@ -1959,7 +1964,9 @@ def require_record_file(path: Path) -> None:
     """Ensure `path` is an existing regular file with no symlink hops along its path."""
     path = path.absolute()
     if path.resolve(strict=True) != path or not S_ISREG(path.stat().st_mode):
-        raise OSError(f"Expected a regular file at the assigned path, not a link or directory: {path}")
+        raise OSError(
+            f"Expected a regular file at the assigned path, not a link or directory: {path}"
+        )
 
 
 def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: ExitStack) -> Path:

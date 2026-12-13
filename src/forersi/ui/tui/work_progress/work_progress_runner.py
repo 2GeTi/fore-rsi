@@ -43,9 +43,12 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
     has_task_stop = task_stop is not None
     can_resume = state in RESUMABLE_STATES
     can_pause = state == "running" and not has_task_stop
-    can_finish = (
-        task_stop is None or task_stop.is_budget_limit
-    ) and state in {"running", "stopped", "failed", "interrupted"}
+    can_finish = (task_stop is None or task_stop.is_budget_limit) and state in {
+        "running",
+        "stopped",
+        "failed",
+        "interrupted",
+    }
     pane = await ensure_terminal_pane(
         session_name,
         key=Config.WORK_PROGRESS_PANE_KEY,

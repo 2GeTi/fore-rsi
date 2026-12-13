@@ -80,13 +80,16 @@ class ExperimentResources(BaseModel):
     """Total measurement budget and independently assignable resource units shared by Experimenters."""
 
     model_config = ConfigDict(extra="allow", strict=True)
-    units: dict[RequiredText, RequiredText] = Field(default_factory=dict, description=(
-        "Map each independently assignable resource to its scope, using one stable ID per unit across the team. "
-        "Derive units from the authorized capacity, not from team size. For fixed devices use device slots; "
-        "for a shared pool with an explicit concurrency limit use permits for that many concurrent allocations. "
-        "A permit is not a physical lease. Keep availability checks and shared limits in the budget. "
-        "If no independent units are known, the team shares one exclusive allocation."
-    ))
+    units: dict[RequiredText, RequiredText] = Field(
+        default_factory=dict,
+        description=(
+            "Map each independently assignable resource to its scope, using one stable ID per unit across the team. "
+            "Derive units from the authorized capacity, not from team size. For fixed devices use device slots; "
+            "for a shared pool with an explicit concurrency limit use permits for that many concurrent allocations. "
+            "A permit is not a physical lease. Keep availability checks and shared limits in the budget. "
+            "If no independent units are known, the team shares one exclusive allocation."
+        ),
+    )
 
 
 class Resource(BaseModel):
@@ -101,10 +104,12 @@ class TaskConstraints(BaseModel):
 
     common_constraints: dict[str, object]
     resources: Resource
-    stop_conditions: list[RequiredText] = Field(description=(
-        "User-declared conditions that end the whole task once confirmed with evidence. "
-        "Do not include branch-local finish criteria or time, token, or cost budgets."
-    ))
+    stop_conditions: list[RequiredText] = Field(
+        description=(
+            "User-declared conditions that end the whole task once confirmed with evidence. "
+            "Do not include branch-local finish criteria or time, token, or cost budgets."
+        )
+    )
     time_budget: Annotated[FiniteFloat, Field(strict=True, gt=0)] | None = Field(
         default=None,
         description=(
@@ -156,8 +161,9 @@ class AgentTeam(BaseModel):
     max_rounds_without_progress: PositiveInt | None = Field(
         default=None,
         description=(
-            "Consecutive unadopted (retired) exploration nodes on an Explorer before resetting "
-            "that Explorer's conversation context with a concise failure-reflection brief "
+            "Consecutive unadopted (retired) single-parent continuation rounds or Explorer nodes "
+            "before ending a stalled continuation chain and surfacing an explicit cross-node pivot "
+            "reflection inside the Explorer's continuous conversation "
             "(defaults to workflow config `--max-rounds-without-progress`, 3 when omitted or null)."
         ),
     )
@@ -247,9 +253,7 @@ class Task:
     def __init__(self, session_directory: Path, *, auto_start_clock: bool = True) -> None:
         """Load any saved task revisions, stop latch, cumulative usage, and elapsed runtime."""
         self.session_directory = session_directory
-        self.directory = (
-            session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
-        )
+        self.directory = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
         self.task_revisions: list[TaskRevision] = []
         self.changed = asyncio.Event()
         self.submissions_closed = False
@@ -326,8 +330,8 @@ class Task:
     async def wait_for_revision(self, after: TaskRevision | None = None) -> TaskRevision | None:
         """Wait for a revision newer than `after`, returning `None` once intake closes or stop latches.
 
-        Called by `DefaultWorkflow.run_workflow` for initial task acceptance and by
-        `DefaultWorkflow.relay_task_revisions` for subsequent live edits.
+        Called by `TaskDefaultWorkflow.run_workflow` for initial task acceptance and by
+        `TaskDefaultWorkflow.relay_task_revisions` for subsequent live edits.
         """
         while not self.submissions_closed and not self.should_stop:
             revision = self.current_task
@@ -339,7 +343,7 @@ class Task:
     async def wait_for_stop(self) -> TaskStop | None:
         """Block until a stop condition is confirmed, `time_budget` elapses, or intake closes.
 
-        Supervised by `DefaultWorkflow.run_workflow` alongside exploration execution:
+        Supervised by `TaskDefaultWorkflow.run_workflow` alongside exploration execution:
             [loop while intake is open and `stop_decision` is None]
                 +-- `time_budget` set  --> wait on `self.changed` up to remaining deadline
                 +-- `time_budget` null --> wait indefinitely on `self.changed`
@@ -351,7 +355,9 @@ class Task:
             changed = self.changed
             deadline = self.deadline
             try:
-                async with asyncio.timeout(None if deadline is None else max(0, deadline - monotonic())):
+                async with asyncio.timeout(
+                    None if deadline is None else max(0, deadline - monotonic())
+                ):
                     await changed.wait()
             except TimeoutError:
                 pass  # Re-evaluate `stop_decision` against the latest revision's deadline.
@@ -363,10 +369,21 @@ class Task:
         Called by `CheckerAgent.apply_task_stop` after the reviewing branch writes its
         item outcome to `ExplorationPool`. Returns True iff this call latched the stop.
         """
-        if (self.should_stop or revision is not self.current_task
-                or condition not in revision.task_submission.constraints.stop_conditions or not reason.strip()):
+        if (
+            self.should_stop
+            or revision is not self.current_task
+            or condition not in revision.task_submission.constraints.stop_conditions
+            or not reason.strip()
+        ):
             return False
-        self.record_stop(TaskStop("condition", f"Confirmed task stop condition: {condition}", revision.revision_number, reason))
+        self.record_stop(
+            TaskStop(
+                "condition",
+                f"Confirmed task stop condition: {condition}",
+                revision.revision_number,
+                reason,
+            )
+        )
         return True
 
     def record_operator_stop(self, reason: str) -> TaskStop:
@@ -389,7 +406,7 @@ class Task:
     def record_usage(self, *, total_tokens: int, cost_usd: float) -> TaskStop | None:
         """Update cumulative session token/USD usage and latch a `budget` stop if exceeded.
 
-        Called on the event loop thread by `DefaultWorkflow.on_usage_updated` after each settled
+        Called on the event loop thread by `TaskDefaultWorkflow.on_usage_updated` after each settled
         turn or live report refresh so `wait_for_stop()` wakes immediately when a cap is reached.
         """
         self.sync_usage(total_tokens=total_tokens, cost_usd=cost_usd)
@@ -405,7 +422,11 @@ class Task:
     def start_clock(self) -> None:
         """Start or resume accumulating active runtime seconds once a task revision is active."""
         self.auto_start_clock = True
-        if self.current_task is not None and self.recorded_stop is None and self.active_since is None:
+        if (
+            self.current_task is not None
+            and self.recorded_stop is None
+            and self.active_since is None
+        ):
             self.active_since = monotonic()
 
     def pause_clock(self) -> None:
@@ -503,32 +524,50 @@ class Task:
     @property
     def stop_decision(self) -> TaskStop | None:
         """Return the latched `TaskStop`, recording a `deadline` or `budget` stop first if reached."""
-        if self.recorded_stop is None and self.active_since is not None and (revision := self.current_task) is not None:
+        if (
+            self.recorded_stop is None
+            and self.active_since is not None
+            and (revision := self.current_task) is not None
+        ):
             constraints = revision.task_submission.constraints
             if (deadline := self.deadline) is not None and monotonic() >= deadline:
                 budget = constraints.time_budget
                 assert budget is not None
-                self.record_stop(TaskStop(
-                    "deadline", f"Task time budget exhausted ({budget:g} seconds).", revision.revision_number,
-                ))
-            elif constraints.cost_budget is not None and self.used_cost_usd >= constraints.cost_budget:
-                self.record_stop(TaskStop(
-                    "budget",
-                    (
-                        "Task cost budget exhausted "
-                        f"({format_usd(self.used_cost_usd)} / {format_usd(constraints.cost_budget)})."
-                    ),
-                    revision.revision_number,
-                ))
-            elif constraints.token_budget is not None and self.used_tokens >= constraints.token_budget:
-                self.record_stop(TaskStop(
-                    "budget",
-                    (
-                        "Task token budget exhausted "
-                        f"({format_token_count(self.used_tokens)} / {format_token_count(constraints.token_budget)} tokens)."
-                    ),
-                    revision.revision_number,
-                ))
+                self.record_stop(
+                    TaskStop(
+                        "deadline",
+                        f"Task time budget exhausted ({budget:g} seconds).",
+                        revision.revision_number,
+                    )
+                )
+            elif (
+                constraints.cost_budget is not None
+                and self.used_cost_usd >= constraints.cost_budget
+            ):
+                self.record_stop(
+                    TaskStop(
+                        "budget",
+                        (
+                            "Task cost budget exhausted "
+                            f"({format_usd(self.used_cost_usd)} / {format_usd(constraints.cost_budget)})."
+                        ),
+                        revision.revision_number,
+                    )
+                )
+            elif (
+                constraints.token_budget is not None
+                and self.used_tokens >= constraints.token_budget
+            ):
+                self.record_stop(
+                    TaskStop(
+                        "budget",
+                        (
+                            "Task token budget exhausted "
+                            f"({format_token_count(self.used_tokens)} / {format_token_count(constraints.token_budget)} tokens)."
+                        ),
+                        revision.revision_number,
+                    )
+                )
         return self.recorded_stop
 
     @property
@@ -642,10 +681,12 @@ async def check_team_backends_ready(
                 return f"could not install or locate {target_harness!r} CLI: {error}"
             installed_harnesses.add(target_harness)
         if not await runtime_class.can_open_standby(model=model):
+            workflow.set_harness_auth_required(runtime_class.harness_name, True)
             return (
                 f"{target_harness!r} credentials (or workspace trust) are missing for model {model!r}. "
                 f"Authenticate {target_harness!r} in a shell or select an authenticated backend/model."
             )
+        workflow.set_harness_auth_required(runtime_class.harness_name, False)
     return None
 
 

@@ -3,7 +3,7 @@
 
 """Shared `Task` + `ExplorationPool` workflow base class and `Coordinator` lifecycle primitives.
 
-Both Layer-1 task workflows (`DefaultWorkflow`, `InferenceWorkflow`) and Layer-2 RSI workflows
+Both Layer-1 task workflows (`TaskDefaultWorkflow`, `TaskInferenceWorkflow`) and Layer-2 RSI workflows
 (`RsiDefaultWorkflow`) operate over the same session stores (`Task`, `ExplorationPool`,
 `SharedDocs`, `KnowledgeBase`), standby/resume/stop control files, singleflight `report.md` /
 `frontier_brief.md` publishing, and entry `Coordinator` task intake. `TaskPoolWorkflow` and
@@ -27,9 +27,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from forersi.agent_runtimes.base_runtime import member_pane_key
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage import (
+    MemberUsage,
     SessionUsageSummary,
+    TokenUsage,
+    build_session_usage_summary,
+    collect_session_usage,
     format_token_count,
     format_usd,
+    save_session_usage,
 )
 from forersi.config import AgentConfig, Config, WorkflowConfig, user_pricing_path
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
@@ -122,6 +127,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_lock = asyncio.Lock()
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
+        self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.report_outcome: str | None = None
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
@@ -557,10 +563,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         if self.task.current_task is not None and (
             self.report_requested.is_set()
             or self.report_flushed_seq < self.report_dirty_seq
+            or self.knowledge_base.session_signature() != self.last_published_kb_sig
             or not self.overview_report_path.is_file()
             or not self.frontier_brief_path.is_file()
         ):
-            needed_seq = max(1, self.report_dirty_seq)
+            needed_seq = max(1, self.report_dirty_seq + 1)
+            self.report_dirty_seq = needed_seq
             self.report_requested.clear()
             await self.publish_task_report(min_seq=needed_seq)
         return self.overview_report_path
@@ -617,23 +625,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             return True
         effective_outcome = outcome if outcome is not None else self.report_outcome
 
-        def render_snapshot() -> SessionUsageSummary:
-            items = self.exploration_pool.list()
-            focuses = self.live_selecting_focuses()
-            usage = self.flush_usage(
-                active_seconds=self.task.elapsed_seconds,
-                items=items,
-            )
-            write_task_report(
-                self.exploration_pool,
-                revision.task_submission.goal,
-                outcome=effective_outcome,
-                usage=usage,
-                knowledge_base=self.knowledge_base,
-                selecting_focuses=focuses,
-            )
-            return usage
-
         async with self.report_lock:
             if (
                 outcome is None
@@ -643,6 +634,50 @@ class TaskPoolWorkflow(BaseWorkflow):
                 and self.frontier_brief_path.is_file()
             ):
                 return True
+            if self.pending_usage_handle is not None:
+                self.pending_usage_handle.cancel()
+                self.pending_usage_handle = None
+            self.pending_usage_summary = None
+            self.ensure_node_usage_loaded()
+
+            active_secs = self.task.elapsed_seconds
+            focuses = self.live_selecting_focuses()
+            snap_by_node = dict(self.by_node_usage)
+            snap_watermarks = dict(self.member_usage_watermarks)
+            snap_ephemeral = tuple(
+                m for key, m in self.cached_member_usages.items() if key[2].startswith("ephemeral:")
+            )
+            role_names = tuple(self.agent_roles.keys())
+
+            def render_snapshot() -> SessionUsageSummary:
+                items = self.exploration_pool.list()
+                usage = collect_session_usage(
+                    self.session_directory,
+                    role_names=role_names,
+                    active_seconds=active_secs,
+                    items=items,
+                    by_node=snap_by_node,
+                    member_watermarks=snap_watermarks,
+                )
+                if snap_ephemeral:
+                    usage = build_session_usage_summary(
+                        (*usage.members, *snap_ephemeral),
+                        by_node=usage.by_node,
+                        member_watermarks=usage.member_watermarks,
+                        active_seconds=usage.active_seconds,
+                        experiment_seconds=usage.experiment_seconds,
+                        experiment_unit_seconds=usage.experiment_unit_seconds,
+                    )
+                write_task_report(
+                    self.exploration_pool,
+                    revision.task_submission.goal,
+                    outcome=effective_outcome,
+                    usage=usage,
+                    knowledge_base=self.knowledge_base,
+                    selecting_focuses=focuses,
+                )
+                return usage
+
             captured_seq = max(1, self.report_dirty_seq)
             publication = asyncio.create_task(asyncio.to_thread(render_snapshot))
             # Invariant: Wait for any in-flight staged file replacement to finish before propagating cancellation.
@@ -655,8 +690,65 @@ class TaskPoolWorkflow(BaseWorkflow):
                 logger.exception("Could not refresh {}", self.overview_report_path)
                 return False
             else:
+                merged_members: dict[tuple[str, str, str], MemberUsage] = dict(
+                    self.cached_member_usages
+                )
+                for member in usage_snapshot.members:
+                    mkey = (member.workgroup, member.agent, member.harness)
+                    existing_m = merged_members.get(mkey)
+                    if existing_m is None or (
+                        member.usage.total_tokens,
+                        member.usage.turns,
+                        member.usage.cost_usd,
+                    ) >= (
+                        existing_m.usage.total_tokens,
+                        existing_m.usage.turns,
+                        existing_m.usage.cost_usd,
+                    ):
+                        merged_members[mkey] = member
+                self.cached_member_usages = merged_members
+
+                def monotonic_max_usage(left: TokenUsage, right: TokenUsage) -> TokenUsage:
+                    return TokenUsage(
+                        turns=max(left.turns, right.turns),
+                        input_tokens=max(left.input_tokens, right.input_tokens),
+                        cache_read_tokens=max(left.cache_read_tokens, right.cache_read_tokens),
+                        cache_write_tokens=max(left.cache_write_tokens, right.cache_write_tokens),
+                        output_tokens=max(left.output_tokens, right.output_tokens),
+                        cost_usd=round(max(left.cost_usd, right.cost_usd), 6),
+                        priced_tokens=max(left.priced_tokens, right.priced_tokens),
+                        unpriced_tokens=max(left.unpriced_tokens, right.unpriced_tokens),
+                    )
+
+                for nid, nusage in usage_snapshot.by_node.items():
+                    prev_n = self.by_node_usage.get(nid)
+                    self.by_node_usage[nid] = (
+                        nusage if prev_n is None else monotonic_max_usage(prev_n, nusage)
+                    )
+                for wkey, wusage in usage_snapshot.member_watermarks.items():
+                    prev_w = self.member_usage_watermarks.get(wkey)
+                    self.member_usage_watermarks[wkey] = (
+                        wusage if prev_w is None else monotonic_max_usage(prev_w, wusage)
+                    )
+                merged_summary = build_session_usage_summary(
+                    tuple(self.cached_member_usages.values()),
+                    by_node=self.by_node_usage,
+                    member_watermarks=self.member_usage_watermarks,
+                    active_seconds=max(
+                        int(self.task.elapsed_seconds),
+                        usage_snapshot.active_seconds or 0,
+                    )
+                    or usage_snapshot.active_seconds,
+                    experiment_seconds=usage_snapshot.experiment_seconds,
+                    experiment_unit_seconds=usage_snapshot.experiment_unit_seconds,
+                )
+                self.cached_usage_summary = merged_summary
+                if not self.storage_abandoned and not merged_summary.is_empty:
+                    with suppress(OSError):
+                        save_session_usage(self.session_directory, merged_summary)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
-                self.on_usage_updated(usage_snapshot)
+                self.last_published_kb_sig = self.knowledge_base.session_signature()
+                self.notify_usage_listeners(merged_summary)
                 return True
 
     @classmethod

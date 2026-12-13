@@ -90,13 +90,14 @@ async def delegate_subagent(
             clean_model = caller_cfg.model.strip()
         if effective_effort is None:
             effective_effort = caller_cfg.effort
+    short_harness = runtime_class.harness_name
     if not await runtime_class.can_open_standby(model=clean_model):
         if any(
-            member.agent_runtime.harness_name == canonical
+            member.agent_runtime.harness_name == short_harness
             for wg in caller.base_workflow.workgroups.values()
             for member in wg.agents.values()
         ):
-            caller.base_workflow.set_harness_auth_required(canonical, True)
+            caller.base_workflow.set_harness_auth_required(short_harness, True)
         raise ToolError(
             f"Target subagent harness {canonical!r} is not installed or signed in on this host"
             + (f" for model {clean_model!r}." if clean_model else ".")
@@ -121,10 +122,10 @@ async def delegate_subagent(
 
         detail = str(error)
         if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
-            caller.base_workflow.set_harness_auth_required(canonical, True)
+            caller.base_workflow.set_harness_auth_required(short_harness, True)
         raise
     if not result.timed_out:
-        caller.base_workflow.set_harness_auth_required(canonical, False)
+        caller.base_workflow.set_harness_auth_required(short_harness, False)
 
     transcript_path = write_ephemeral_audit_log(
         caller,

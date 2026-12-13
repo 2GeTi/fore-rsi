@@ -40,6 +40,7 @@ class AgentTool(Protocol):
         """Invoke the bound async MCP tool handler."""
         ...
 
+
 __all__ = [
     "AgentTool",
     "ToolMcpHost",
@@ -126,7 +127,8 @@ class ToolMcpHost:
                 endpoint = self.tool_endpoints.get(server)
                 if endpoint is not None:
                     endpoint.stop_event.set()
-                    await endpoint.closed_event.wait()
+            if endpoint is not None:
+                await endpoint.closed_event.wait()
 
     def has_listed_tools(self, server: MCPServer) -> bool:
         """Return whether a native MCP client has completed `tools/list` on `server`."""
@@ -171,23 +173,25 @@ class ToolMcpHost:
             ),
         )
         try:
-            async with server.session_manager.run():
-                self.mcp_router.routes.append(route)
-                self.tool_endpoints[server] = endpoint
-                try:
-                    if address_file is not None:
-                        write_private_text(address_file, endpoint.url)
-                    task_status.started(endpoint.url)
-                    await endpoint.stop_event.wait()
-                finally:
-                    self.mcp_router.routes.remove(route)
-                    del self.tool_endpoints[server]
-                    if address_file is not None:
-                        try:
-                            if address_file.read_text(encoding="utf-8") == endpoint.url:
-                                address_file.unlink()
-                        except FileNotFoundError:
-                            pass
+            with anyio.CancelScope() as session_scope:
+                async with server.session_manager.run():
+                    self.mcp_router.routes.append(route)
+                    self.tool_endpoints[server] = endpoint
+                    try:
+                        if address_file is not None:
+                            write_private_text(address_file, endpoint.url)
+                        task_status.started(endpoint.url)
+                        await endpoint.stop_event.wait()
+                    finally:
+                        self.mcp_router.routes.remove(route)
+                        del self.tool_endpoints[server]
+                        if address_file is not None:
+                            try:
+                                if address_file.read_text(encoding="utf-8") == endpoint.url:
+                                    address_file.unlink()
+                            except FileNotFoundError:
+                                pass
+                        session_scope.cancel()
         finally:
             endpoint.closed_event.set()
 
@@ -329,7 +333,9 @@ def is_tools_list_payload(raw_body: bytes) -> bool:
     if isinstance(parsed, dict):
         return parsed.get("method") == "tools/list"
     if isinstance(parsed, list):
-        return any(isinstance(entry, dict) and entry.get("method") == "tools/list" for entry in parsed)
+        return any(
+            isinstance(entry, dict) and entry.get("method") == "tools/list" for entry in parsed
+        )
     return False
 
 

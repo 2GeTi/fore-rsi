@@ -1,47 +1,35 @@
-# SGLang throughput optimization
+# SGLang Throughput Optimization (TP2)
 
 English | [简体中文](sglang-throughput_zh.md)
 
+Optimize BF16 serving throughput and per-token latency for `Qwen/Qwen3.5-35B-A3B` on SGLang across request concurrency 1 and 16 within a two-GPU (`TP=2`) deployment budget.
+
 ## Task requirements
 
-- Target model: `Qwen/Qwen3.5-35B-A3B` in BF16 precision. [Fixed]
-- Inference engine: SGLang, using the CUDA environment supplied for the task. [Fixed]
-- Optimization objectives: increase output throughput (tokens/s) and reduce mean time per output token (TPOT, ms/token) at request concurrency 1 and 16, reported separately. [Fixed]
-- Starting configuration: two-way tensor parallelism (`TP=2`) with a `262,144`-token context. Parallelism, context length, cache settings, and execution layout may change while preserving fixed requirements and workloads.
-- Single-instance deployment budget: at most 2 NVIDIA A100 GPUs, 32 CPU cores, and 250G host memory on one host. [Fixed]
-- Available experiment resources: at most 4 NVIDIA A100 GPUs concurrently across the team; kernel and correctness checks may use a single GPU. [Fixed]
-- Allowed changes: algorithms, kernels, auxiliary models, and runtime configuration at any layer within fixed constraints and authorized resources.
-- Time budget: 24 hours total. [Fixed]
+- Model and engine: `Qwen/Qwen3.5-35B-A3B` in BF16 precision on SGLang (`262,144`-token context window).
+- Objectives: increase output throughput (tokens/s) and reduce mean time per output token (TPOT, ms/token) at concurrency 1 and 16, reported separately.
+- Hardware budget: at most 2 NVIDIA A100 GPUs, 32 CPU cores, and 250 GB host memory per service instance; up to 4 A100 GPUs concurrently across parallel experiments (standalone kernel probes may use 1 GPU).
+- Scope: algorithms, kernels, cache layout, scheduling, speculative mechanisms, parallelism, and launch flags within the 2-GPU BF16 budget.
+- Evaluation rules: use `random` for routine checks, `StudyChat` for multi-turn acceptance, and `GSM8K` whenever a change can affect generation quality; keep datasets, request counts, seeds, and sampling flags identical to `#0`.
+- Time budget: 24 hours.
 
 ## Agent team
 
-4 Explorers, an elastic Checker pool (`quota = "unlimited"`), up to 4 Experimenters, and 1 Watchdog; 500K-token context window per member (`context_window_tokens = 500000`) with 80% auto-compaction (`auto_compact_percent = 80`).
+4 Explorers, up to 4 Experimenters, 1 Checker, and 1 Watchdog.
 
-## Measurement rules
+## Candidate server
 
-- Use `random` for routine throughput checks across concurrency 1 and 16, `StudyChat` for multi-turn hypotheses and final review, and `GSM8K` whenever a change may affect answer quality.
-- Match datasets, request ranges, random seeds, concurrency, and sampling settings between candidates and controls, reporting metrics separately without combining them into a weighted score.
-
-## Shared environment
-
-Write each exploration item's evaluation outputs into its dedicated `artifacts/` directory (`WANDB_API_KEY` is provided by the environment):
+Launch SGLang from the candidate checkout on its assigned GPUs with an isolated port and `ITERATION` name:
 
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
 export ARTIFACTS_DIR="${ARTIFACTS_DIR:?set to the exploration item's artifacts/ directory}"
-export WANDB_PROJECT="forersi-inference"
-export WANDB_GROUP="qwen35-sglang-a100-bf16"
-mkdir -p "$ARTIFACTS_DIR"
-```
-
-## Launch a candidate
-
-Start the server from the candidate's SGLang root in its assigned GPU environment (use distinct ports and `ITERATION` names for parallel runs):
-
-```bash
 export ITERATION="tp2-bf16"
 export SGLANG_PORT=30000
 export MODEL_SERVICE_URL="http://127.0.0.1:${SGLANG_PORT}/v1/chat/completions"
+export WANDB_PROJECT="forersi-inference"
+export WANDB_GROUP="qwen35-sglang-a100-bf16"
+mkdir -p "$ARTIFACTS_DIR"
 
 PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
   python -m sglang.launch_server \
@@ -50,9 +38,9 @@ PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" \
   --host 127.0.0.1 --port "$SGLANG_PORT"
 ```
 
-## Evaluate
+## Evaluation
 
-### Routine throughput: random
+### Routine throughput (`random`)
 
 ```bash
 for concurrency in 1 16; do
@@ -67,7 +55,7 @@ for concurrency in 1 16; do
 done
 ```
 
-### Multi-turn and final review: StudyChat
+### Multi-turn acceptance (`StudyChat`)
 
 ```bash
 for concurrency in 1 16; do
@@ -81,7 +69,7 @@ for concurrency in 1 16; do
 done
 ```
 
-### Answer quality when needed: GSM8K
+### Generation quality (`GSM8K`)
 
 ```bash
 foretoken eval --url "$MODEL_SERVICE_URL" --model "$MODEL_ID" \

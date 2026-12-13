@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import ClassVar, Literal, cast
 
@@ -262,10 +263,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_inner_sessions: tuple[InnerSessionSummary, ...] = ()
         self.inner_stats_cache: ChildSessionStatsCache = {}
         self.mounted_inner_pane_sigs: dict[str, object] = {}
+        self.mounted_inner_pane_terminals: dict[str, dict[str, str]] = {}
         self.task_report_path = self.session_directory / "report.md"
         self.task_dir = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
         self.checkpoint_path = (
-            self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+            self.session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / "workflow"
+            / "checkpoint.json"
         )
         self.agent_states_path = (
             self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
@@ -280,9 +285,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.user_selected_graph_tab = False
         self.graph_tabs_ready = False
         self.entry_archive_path = (
-            Path(sys.argv[0]).resolve()
-            if sys.argv and sys.argv[0].endswith(".pyz")
-            else None
+            Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0].endswith(".pyz") else None
         )
         self.entry_archive_sig = file_stat_signature(self.entry_archive_path)
         self.ui_package_mtime_ns = installed_ui_package_mtime_ns()
@@ -301,6 +304,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
         self.standby_live = False
+        self.root_task_stop: TaskStop | None = None
+        self.root_workflow_state: WorkflowState | None = None
+        self.root_standby_live = False
         self.resuming_session = False
         self.stopping_mode: Literal["pause", "finish"] | None = None
         self.published_controls: tuple[bool, bool, bool, str, str, str] | None = None
@@ -418,7 +424,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.task_report_path = self.session_directory / "report.md"
         self.task_dir = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
         self.checkpoint_path = (
-            self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+            self.session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / "workflow"
+            / "checkpoint.json"
         )
         self.agent_states_path = (
             self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
@@ -444,8 +453,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.workflow_state = None
         self.stop_reason = None
         self.standby_live = False
-        self.resuming_session = False
-        self.stopping_mode = None
         self.published_controls = None
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
@@ -503,7 +510,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         return_node = (
             from_node_id.strip()
-            or (self.selected.exploration_id if isinstance(self.selected, ExplorationItem) else None)
+            or (
+                self.selected.exploration_id if isinstance(self.selected, ExplorationItem) else None
+            )
             or fallback_node_id
         )
         async with self.refresh_lock:
@@ -755,13 +764,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 team_snapshot,
                 node_inner_sessions,
                 inner_summaries,
+                root_workflow,
+                root_task_stop,
             ) = await asyncio.shield(snapshot_task)
         except asyncio.CancelledError:
             await asyncio.gather(snapshot_task, return_exceptions=True)
             raise
-        workflow_name = (
-            str(workflow.get("workflow_name") or "") if workflow is not None else ""
-        )
+        workflow_name = str(workflow.get("workflow_name") or "") if workflow is not None else ""
         state = (
             None
             if workflow is None
@@ -850,30 +859,39 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         else:
             self.usage_summary = usage
 
+        root_state = (
+            None
+            if root_workflow is None
+            else WorkflowState(str(root_workflow.get("state", WorkflowState.UNKNOWN)))
+        )
+        root_standby_live = (
+            bool(root_workflow.get("standby_live")) if root_workflow is not None else False
+        )
+        self.root_workflow_state = root_state
+        self.root_standby_live = root_standby_live
+        self.root_task_stop = root_task_stop
+
         if (
-            (self.stopping_mode == "pause" and self.workflow_state != WorkflowState.RUNNING)
-            or (
-                self.stopping_mode == "finish"
-                and (
-                    (self.task_stop is not None and not self.task_stop.is_budget_limit)
-                    or self.workflow_state == WorkflowState.COMPLETED
-                )
+            self.stopping_mode == "pause" and self.root_workflow_state != WorkflowState.RUNNING
+        ) or (
+            self.stopping_mode == "finish"
+            and (
+                (self.root_task_stop is not None and not self.root_task_stop.is_budget_limit)
+                or self.root_workflow_state == WorkflowState.COMPLETED
             )
         ):
             self.stopping_mode = None
             changed = True
 
-        if self.is_root_view and inner_summaries != self.root_inner_sessions:
+        if inner_summaries != self.root_inner_sessions:
             self.root_inner_sessions = inner_summaries
-            changed = True
+            if self.is_root_view:
+                changed = True
 
         if self.charts_view.inline_charts_available() != self.charts_tab.display:
             changed = True
 
-        if changed or (
-            self.selected is None
-            and (self.items or self.report_paths)
-        ):
+        if changed or (self.selected is None and (self.items or self.report_paths)):
             self.redraw()
         elif clock_changed:
             self.update_cost_badge()
@@ -882,7 +900,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self.details_visible and self.details.tab == "cost-tab":
                 self.details.show_selection()
         await self.sync_sidebar_resume_metadata()
-        if self.root_inner_sessions:
+        if self.root_inner_sessions or self.mounted_inner_pane_terminals:
             await self.sync_inner_session_sidebar_panes()
         if self.details_visible:
             await self.details.refresh_file()
@@ -904,6 +922,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         AgentTeamSnapshot,
         dict[str, tuple[NodeInnerSession, ...]],
         tuple[InnerSessionSummary, ...],
+        dict[str, object] | None,
+        TaskStop | None,
     ]:
         """Execute all synchronous session disk reads inside a single background thread."""
         workflow = WorkflowRunner.read_workflow_session(self.session_directory)
@@ -912,9 +932,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             None if self.workflow_state is None else self.workflow_state.value
         )
         with self.pool_changes_lock:
-            changed = (
-                False if self.pool_changes_closed else bool(next(self.pool_changes, False))
-            )
+            changed = False if self.pool_changes_closed else bool(next(self.pool_changes, False))
         if changed or state_changed:
             self.items, self.session_progress = self.pool.read_progress()
             baseline_index, groups = group_measurements(self.items)
@@ -944,8 +962,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             stats_cache=self.inner_stats_cache,
             discovered_subworkflows=discovered_subs,
         )
-        inner_summaries = (
-            summarize_inner_sessions(
+        if self.is_root_view:
+            root_workflow = workflow
+            root_task_stop = task_stop
+            inner_summaries = summarize_inner_sessions(
                 self.session_directory,
                 self.items,
                 raw_ckpt,
@@ -953,9 +973,45 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 stats_cache=self.inner_stats_cache,
                 discovered_subworkflows=discovered_subs,
             )
-            if self.is_root_view
-            else self.root_inner_sessions
-        )
+        else:
+            root_workflow = WorkflowRunner.read_workflow_session(self.root_session_directory)
+            root_task_stop = read_task_stop(self.root_session_directory)
+            root_ckpt_file = (
+                self.root_session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / "workflow"
+                / "checkpoint.json"
+            )
+            root_ckpt: dict[str, object] | None = None
+            if root_ckpt_file.is_file():
+                try:
+                    parsed_rc = json.loads(root_ckpt_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed_rc, dict):
+                        root_ckpt = parsed_rc
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    root_ckpt = None
+            root_items: list[ExplorationItem] = []
+            if (self.root_session_directory / "explorations" / "lineage.sqlite3").is_file():
+                try:
+                    root_items = ExplorationPool(self.root_session_directory, read_only=True).list()
+                except Exception:
+                    root_items = []
+            root_subs = discover_session_subworkflows(self.root_session_directory)
+            root_node_sessions = resolve_node_inner_sessions(
+                self.root_session_directory,
+                root_items,
+                root_ckpt,
+                stats_cache=self.inner_stats_cache,
+                discovered_subworkflows=root_subs,
+            )
+            inner_summaries = summarize_inner_sessions(
+                self.root_session_directory,
+                root_items,
+                root_ckpt,
+                root_node_sessions,
+                stats_cache=self.inner_stats_cache,
+                discovered_subworkflows=root_subs,
+            )
 
         tick = self.usage_poll_tick
         self.usage_poll_tick += 1
@@ -990,6 +1046,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             team_snapshot,
             node_inner_sessions,
             inner_summaries,
+            root_workflow,
+            root_task_stop,
         )
 
     def read_raw_checkpoint(self) -> dict[str, object] | None:
@@ -1061,8 +1119,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 return (self.task_goal, self.task_budgets)
             try:
                 payload = json.loads(latest_revision.read_text(encoding="utf-8"))
-                goal = str(payload.get("goal") or "").strip() if isinstance(payload, Mapping) else ""
-                budgets = parse_task_budgets(payload) if isinstance(payload, Mapping) else TaskBudgets()
+                goal = (
+                    str(payload.get("goal") or "").strip() if isinstance(payload, Mapping) else ""
+                )
+                budgets = (
+                    parse_task_budgets(payload) if isinstance(payload, Mapping) else TaskBudgets()
+                )
                 if sig is not None:
                     self.task_goal_sig = (latest_revision, *sig)
                 return (goal, budgets)
@@ -1144,7 +1206,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
-        if not self.graph.initial_viewport_centered and self.graph.display and self.graph.node_regions:
+        if (
+            not self.graph.initial_viewport_centered
+            and self.graph.display
+            and self.graph.node_regions
+        ):
             self.call_after_refresh(self.graph.center_initial_viewport)
         self.details.show_selection()
 
@@ -1237,8 +1303,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         else:
             self.graph.show_items(self.items, self.selected, hidden, self.report_paths)
         has_graph_nodes = bool(
-            any(item.exploration_id not in hidden for item in self.items)
-            or self.report_paths
+            any(item.exploration_id not in hidden for item in self.items) or self.report_paths
         )
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
@@ -1417,9 +1482,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         return self.task_stop is None and self.workflow_state in (None, WorkflowState.RUNNING)
 
     @property
+    def effective_root_workflow_state(self) -> WorkflowState | None:
+        """Return active root `WorkflowState`, reading directly from `workflow_state` on root view."""
+        return self.workflow_state if self.is_root_view else self.root_workflow_state
+
+    @property
+    def effective_root_task_stop(self) -> TaskStop | None:
+        """Return active root `TaskStop`, reading directly from `task_stop` on root view."""
+        return self.task_stop if self.is_root_view else self.root_task_stop
+
+    @property
     def can_resume_session(self) -> bool:
-        """Return `True` whenever the session is stopped, completed, failed, or interrupted."""
-        return self.workflow_state in {
+        """Return `True` whenever the root session is stopped, completed, failed, or interrupted."""
+        return self.effective_root_workflow_state in {
             WorkflowState.STOPPED,
             WorkflowState.COMPLETED,
             WorkflowState.FAILED,
@@ -1428,15 +1503,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     @property
     def can_pause_session(self) -> bool:
-        """Return `True` while a live workflow is actively running and can be paused."""
-        return self.workflow_state == WorkflowState.RUNNING and self.task_stop is None
+        """Return `True` while a live root workflow is actively running and can be paused."""
+        return (
+            self.effective_root_workflow_state == WorkflowState.RUNNING
+            and self.effective_root_task_stop is None
+        )
 
     @property
     def can_finish_session(self) -> bool:
-        """Return `True` when the task has not been finalized (`condition`/`operator`/`completed`)."""
-        return (
-            self.task_stop is None or self.task_stop.is_budget_limit
-        ) and self.workflow_state in {
+        """Return `True` when the root task has not been finalized (`condition`/`operator`/`completed`)."""
+        stop = self.effective_root_task_stop
+        return (stop is None or stop.is_budget_limit) and self.effective_root_workflow_state in {
             WorkflowState.RUNNING,
             WorkflowState.STOPPED,
             WorkflowState.FAILED,
@@ -1444,32 +1521,38 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         }
 
     def sidebar_workflow_status(self) -> str:
-        """Return the canonical workflow lifecycle token displayed in the left terminal sidebar."""
-        if self.task_stop is not None:
-            if self.task_stop.cause == "deadline":
+        """Return the canonical root workflow lifecycle token displayed in the left terminal sidebar."""
+        stop = self.effective_root_task_stop
+        state = self.effective_root_workflow_state
+        if stop is not None:
+            if stop.cause == "deadline":
                 return "stopped_deadline"
-            if self.task_stop.cause == "budget":
+            if stop.cause == "budget":
                 return "stopped_budget"
-            if self.task_stop.cause == "condition":
+            if stop.cause == "condition":
                 return "stopped_condition"
             return "stopped"
-        if self.workflow_state == WorkflowState.RUNNING:
+        if state == WorkflowState.RUNNING:
             return "running"
-        if self.workflow_state == WorkflowState.STOPPED:
+        if state == WorkflowState.STOPPED:
             return "paused"
-        if self.workflow_state == WorkflowState.COMPLETED:
+        if state == WorkflowState.COMPLETED:
             return "completed"
-        if self.workflow_state == WorkflowState.FAILED:
+        if state == WorkflowState.FAILED:
             return "failed"
-        if self.workflow_state == WorkflowState.INTERRUPTED:
+        if state == WorkflowState.INTERRUPTED:
             return "interrupted"
         return ""
 
     async def sync_sidebar_resume_metadata(self) -> None:
-        """Publish workflow status, nested RSI session catalog, and `can_resume/pause/finish` tokens."""
-        can_resume = self.can_resume_session and not self.resuming_session and self.stopping_mode is None
+        """Publish root workflow status, nested session catalog, and `can_resume/pause/finish` tokens."""
+        can_resume = (
+            self.can_resume_session and not self.resuming_session and self.stopping_mode is None
+        )
         can_pause = self.can_pause_session and self.stopping_mode is None
-        can_finish = self.can_finish_session and not self.resuming_session and self.stopping_mode is None
+        can_finish = (
+            self.can_finish_session and not self.resuming_session and self.stopping_mode is None
+        )
         workflow_status = self.sidebar_workflow_status()
         viewed_inner = "" if self.is_root_view else self.session_directory.name
         catalog = format_inner_session_catalog_token(self.root_inner_sessions)
@@ -1487,7 +1570,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 herdr_pane,
                 {
                     "forersi_view": "progress",
-                    "forersi_session_dir": str(self.session_directory),
+                    "forersi_session_dir": str(self.root_session_directory),
                     "forersi_root_session_dir": str(self.root_session_directory),
                     "forersi_viewed_inner_session": viewed_inner,
                     "forersi_inner_catalog": catalog,
@@ -1502,7 +1585,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             logger.debug("Skipping sidebar resume metadata sync: {}", error)
 
     async def sync_inner_session_sidebar_panes(self) -> None:
-        """Mount or refresh zero-PTY dormant member panes for subordinate RSI task sessions."""
+        """Mount or refresh zero-PTY dormant member panes for subordinate sessions."""
         if not inside_forersi_pane():
             return
         herdr_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
@@ -1510,6 +1593,28 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if not workspace_id:
             return
         cwd = Path(tempfile.gettempdir())
+        active_inner_names = {
+            sess.name for sess in self.root_inner_sessions if sess.directory.is_dir()
+        }
+        for stale_name in tuple(self.mounted_inner_pane_terminals):
+            if stale_name not in active_inner_names:
+                stale_map = self.mounted_inner_pane_terminals.pop(stale_name, {})
+                self.mounted_inner_pane_sigs.pop(stale_name, None)
+                for pkey, tid in stale_map.items():
+                    with suppress(OSError, subprocess.CalledProcessError):
+                        from forersi.utils.terminal import call_terminal_rpc, run_terminal
+
+                        removed = await call_terminal_rpc(
+                            herdr_session,
+                            "pane.remove",
+                            {"key": pkey, "terminal_id": tid},
+                        )
+                        if removed is None:
+                            await run_terminal(
+                                ["pane", "remove", "--key", pkey, "--terminal-id", tid],
+                                herdr_session,
+                                capture_output=True,
+                            )
         for sess in self.root_inner_sessions:
             sdir = sess.directory
             if not sdir.is_dir():
@@ -1520,11 +1625,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             )
             states_sig = file_stat_signature(states_file)
             harness_sig = file_stat_signature(harnesses_dir)
-            combined_sig = (sess.live, sess.state, states_sig, harness_sig)
-            if self.mounted_inner_pane_sigs.get(sess.name) == combined_sig:
-                continue
-
-            member_meta: dict[tuple[str, str], tuple[str, str]] = {}
+            raw_states = None
+            transcript_sigs: list[tuple[str, tuple[int, int] | None]] = []
             if states_sig is not None:
                 try:
                     raw_states = json.loads(states_file.read_text(encoding="utf-8"))
@@ -1532,19 +1634,36 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     raw_states = None
                 if isinstance(raw_states, Mapping):
                     for entry in raw_states.get("members", ()) or ():
-                        if not isinstance(entry, Mapping):
-                            continue
-                        wg = str(entry.get("workgroup") or "").strip()
-                        ag = str(entry.get("agent") or "").strip()
-                        if not wg or not ag:
-                            continue
-                        st = str(entry.get("state") or "").strip().lower()
-                        if not sess.live and st in ("running", "queued", "ready", "sleeping"):
-                            st = "paused" if sess.state in ("stopped", "paused") else "retired"
-                        mdl = str(entry.get("model") or "").strip()
-                        eff = str(entry.get("effort") or "").strip()
-                        mdl_lbl = format_model_effort_badge(mdl, eff)
-                        member_meta[wg, ag] = (st or ("sleeping" if sess.live else "retired"), mdl_lbl)
+                        if isinstance(entry, Mapping):
+                            tp = str(entry.get("transcript_path") or "").strip()
+                            if tp:
+                                transcript_sigs.append((tp, file_stat_signature(Path(tp))))
+            combined_sig = (
+                sess.live,
+                sess.state,
+                states_sig,
+                harness_sig,
+                tuple(transcript_sigs),
+            )
+            if self.mounted_inner_pane_sigs.get(sess.name) == combined_sig:
+                continue
+
+            member_meta: dict[tuple[str, str], tuple[str, str]] = {}
+            if isinstance(raw_states, Mapping):
+                for entry in raw_states.get("members", ()) or ():
+                    if not isinstance(entry, Mapping):
+                        continue
+                    wg = str(entry.get("workgroup") or "").strip()
+                    ag = str(entry.get("agent") or "").strip()
+                    if not wg or not ag:
+                        continue
+                    st = str(entry.get("state") or "").strip().lower()
+                    if not sess.live and st in ("running", "queued", "ready", "sleeping"):
+                        st = "paused" if sess.state in ("stopped", "paused") else "retired"
+                    mdl = str(entry.get("model") or "").strip()
+                    eff = str(entry.get("effort") or "").strip()
+                    mdl_lbl = format_model_effort_badge(mdl, eff)
+                    member_meta[wg, ag] = (st or ("sleeping" if sess.live else "retired"), mdl_lbl)
 
             saved_pairs = await asyncio.to_thread(discover_saved_members, sdir)
             all_pairs = sorted(
@@ -1566,9 +1685,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     live_headless=live_headless,
                 )
                 try:
-                    await ensure_terminal_pane(
+                    pkey = f"forersi.inner.{sess.name}.{member_pane_key(wg, ag)}"
+                    pane_loc = await ensure_terminal_pane(
                         herdr_session,
-                        key=f"forersi.inner.{sess.name}.{member_pane_key(wg, ag)}",
+                        key=pkey,
                         working_directory=cwd,
                         workspace_id=workspace_id,
                         label=f"{sess.name}:{wg}/{ag}",
@@ -1582,15 +1702,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                         dormant=True,
                         dormant_text=rendered,
                     )
+                    self.mounted_inner_pane_terminals.setdefault(sess.name, {})[pkey] = pane_loc[
+                        "terminal_id"
+                    ]
                 except (OSError, subprocess.CalledProcessError) as error:
-                    logger.debug("Skipping inner pane mount for {}/{}/{}: {}", sess.name, wg, ag, error)
+                    logger.debug(
+                        "Skipping inner pane mount for {}/{}/{}: {}", sess.name, wg, ag, error
+                    )
             self.mounted_inner_pane_sigs[sess.name] = combined_sig
 
     async def watch_sidebar_resume_request(self) -> None:
         """Fulfill sidebar `resume.request` triggers when no standby workflow host is alive."""
-        if not self.can_resume_session or self.standby_live or self.resuming_session:
+        if not self.can_resume_session or self.root_standby_live or self.resuming_session:
             return
-        request = WorkflowRunner.resume_request_path(self.session_directory)
+        request = WorkflowRunner.resume_request_path(self.root_session_directory)
         if not request.is_file():
             return
         request.unlink(missing_ok=True)
@@ -1598,9 +1723,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def watch_sidebar_stop_request(self) -> None:
         """Fulfill sidebar `finish` triggers on paused sessions when no workflow host is alive."""
-        if self.standby_live or self.workflow_state == WorkflowState.RUNNING or self.stopping_mode is not None:
+        if (
+            self.root_standby_live
+            or self.root_workflow_state == WorkflowState.RUNNING
+            or self.stopping_mode is not None
+        ):
             return
-        request = WorkflowRunner.stop_request_path(self.session_directory)
+        request = WorkflowRunner.stop_request_path(self.root_session_directory)
         if not request.is_file():
             return
         try:
@@ -1618,19 +1747,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         await self.sync_sidebar_resume_metadata()
         self.notify(self.tr("Terminating task…"))
         try:
-            if self.workflow_state == WorkflowState.RUNNING or self.standby_live:
+            if self.root_workflow_state == WorkflowState.RUNNING or self.root_standby_live:
                 write_private_text(
-                    WorkflowRunner.stop_request_path(self.session_directory), "finish\n"
+                    WorkflowRunner.stop_request_path(self.root_session_directory), "finish\n"
                 )
             else:
                 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
                 from forersi.workflow_runtimes.loader import load_workflow_class
 
-                saved_record = WorkflowRunner.read_workflow_session(self.session_directory)
+                saved_record = WorkflowRunner.read_workflow_session(self.root_session_directory)
                 wf_spec = str(
                     (saved_record or {}).get("workflow_spec")
                     or (saved_record or {}).get("workflow_name")
-                    or "default"
+                    or WorkflowConfig.DEFAULT_WORKFLOW_NAME
                 )
                 try:
                     wf_cls: type[BaseWorkflow] = load_workflow_class(wf_spec)
@@ -1638,7 +1767,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     wf_cls = BaseWorkflow
                 await asyncio.to_thread(
                     wf_cls.finalize_paused_session_stop,
-                    self.session_directory,
+                    self.root_session_directory,
                     "Stopped from UI",
                 )
             self.set_timer(0.3, self.refresh_items)
@@ -1655,9 +1784,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         await self.sync_sidebar_resume_metadata()
         self.notify(self.tr("Resuming workflow…"))
         try:
-            if self.standby_live:
+            if self.root_standby_live:
                 write_private_text(
-                    WorkflowRunner.resume_request_path(self.session_directory), "resume\n"
+                    WorkflowRunner.resume_request_path(self.root_session_directory), "resume\n"
                 )
                 self.set_timer(0.3, self.refresh_items)
                 return
@@ -1666,21 +1795,21 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             from forersi.sessions.host import start_interactive_host
             from forersi.sessions.manager import session_startup
 
-            session_name = self.session_directory.name
+            session_name = self.root_session_directory.name
             workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or "w1"
-            output_dir = self.session_directory.parent
+            output_dir = self.root_session_directory.parent
             host_args = ["--session", session_name, "--output-dir", str(output_dir)]
             config = parse_args(["resume", *host_args])
             config.output_dir = output_dir
             record = WorkflowRunner.session_record_path(output_dir, session_name)
             with session_startup(session_name):
-                current = WorkflowRunner.read_workflow_session(self.session_directory)
+                current = WorkflowRunner.read_workflow_session(self.root_session_directory)
                 if current is not None and current.get("state") == WorkflowState.RUNNING.value:
                     self.set_timer(0.1, self.refresh_items)
                     return
                 if current is not None and current.get("standby_live"):
                     write_private_text(
-                        WorkflowRunner.resume_request_path(self.session_directory), "resume\n"
+                        WorkflowRunner.resume_request_path(self.root_session_directory), "resume\n"
                     )
                     self.set_timer(0.3, self.refresh_items)
                     return
@@ -1773,9 +1902,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         badge_widget = self.query_one("#session-cost", Static)
         tot = self.usage_summary.total
         budgets = self.task_budgets
-        has_token_or_cost_cap = (
-            budgets.cost_budget is not None or budgets.token_budget is not None
-        )
+        has_token_or_cost_cap = budgets.cost_budget is not None or budgets.token_budget is not None
         if (
             tot.total_tokens <= 0
             and self.usage_summary.experiment_seconds <= 0
@@ -1789,7 +1916,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if tot.total_tokens > 0 or has_token_or_cost_cap:
             show_cost = tot.has_cost or budgets.cost_budget is not None
             if show_cost:
-                cost_str = format_usd(tot.cost_usd, partial=bool(self.usage_summary.unpriced_models))
+                cost_str = format_usd(
+                    tot.cost_usd, partial=bool(self.usage_summary.unpriced_models)
+                )
                 badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
                 if budgets.cost_budget is not None:
                     badge.append(
@@ -1864,7 +1993,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         return "blocked" if self.item_blocker(item) else item.status
 
     def inactive_exploration_label(
-        self, status: DisplayStatus | None, item: ExplorationItem | None = None,
+        self,
+        status: DisplayStatus | None,
+        item: ExplorationItem | None = None,
     ) -> str | None:
         """Return the current lifecycle label for a saved in-flight phase, if it is no longer active."""
         if status not in ACTIVE_STATUSES and status != "queued_for_experiment":
@@ -1878,7 +2009,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         return None if self.show_live_progress else self.tr("Paused")
 
     def exploration_status_label(
-        self, status: DisplayStatus, item: ExplorationItem | None = None,
+        self,
+        status: DisplayStatus,
+        item: ExplorationItem | None = None,
     ) -> str:
         """Label the saved phase and qualify it when an item or session is inactive."""
         phase = self.status_phase_label(status)
@@ -1997,7 +2130,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if (slots := self.session_progress.explorer_slots) is not None:
                 active, quota = slots
                 if quota == 0:
-                    return self.tr("New explorations are paused." if active else "Exploration is paused.")
+                    return self.tr(
+                        "New explorations are paused." if active else "Exploration is paused."
+                    )
                 return self.tr("Waiting for baseline #0 to be registered…")
             if not self.task_goal and not self.has_task_report:
                 return self.tr("Waiting for task submission…")

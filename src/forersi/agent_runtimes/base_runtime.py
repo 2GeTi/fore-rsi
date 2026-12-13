@@ -404,10 +404,10 @@ class AgentRuntime(ABC):
         """Stop any idle background turn runner and render `self.pane_id` as a zero-PTY transcript view."""
         if (
             self.closed
+            or not self.workspace_id
             or self.is_entry_pane
             or self.dormant
             or self.turn_in_progress
-            or self.workspace_id is None
             or self.lifecycle.locked()
             or self.message_lock.locked()
         ):
@@ -415,10 +415,10 @@ class AgentRuntime(ABC):
         async with self.lifecycle, self.message_lock:
             if (
                 self.closed
+                or not self.workspace_id
                 or self.is_entry_pane
                 or self.dormant
                 or self.turn_in_progress
-                or self.workspace_id is None
                 or self.current_pane_state not in {"sleeping", "paused", "retired", "failed"}
             ):
                 return
@@ -612,9 +612,7 @@ class AgentRuntime(ABC):
             latest_any, latest_output = self.latest_stream_activity(
                 started_wall=started_wall, started_mono=started_mono
             )
-            post_reply_quiescent = (
-                latest_output > completed_at + 0.25 and (now - latest_any) >= 4.0
-            )
+            post_reply_quiescent = latest_output > completed_at + 0.25 and (now - latest_any) >= 4.0
             no_reply_wedged = (now - max(completed_at, latest_any)) >= 30.0
             if post_reply_quiescent or no_reply_wedged:
                 logger.info(
@@ -639,14 +637,20 @@ class AgentRuntime(ABC):
 
     @classmethod
     def has_saved_member(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
     ) -> bool:
         """Return whether `cls` owns any active, stashed, or archived conversation for `(workgroup_name, agent_name)`."""
         return False
 
     @classmethod
     def saved_member_mtime(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str,
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
     ) -> float:
         """Return the latest filesystem modification timestamp across this member's harness entries."""
         base = cls.member_file_path(workflow_directory, workgroup_name, agent_name)
@@ -744,7 +748,11 @@ class AgentRuntime(ABC):
                     self.pane_id,
                     error,
                 )
-        if state in {"sleeping", "paused", "retired", "failed"} and not self.is_entry_pane:
+        if (
+            bool(self.workspace_id)
+            and state in {"sleeping", "paused", "retired", "failed"}
+            and not self.is_entry_pane
+        ):
             get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
 
     def native_session_id(self) -> str | None:
@@ -902,7 +910,14 @@ class AgentRuntime(ABC):
                 raise
             with suppress(subprocess.CalledProcessError):
                 await run_terminal(
-                    ["pane", "remove", "--key", self.pane_key, "--terminal-id", agent["terminal_id"]],
+                    [
+                        "pane",
+                        "remove",
+                        "--key",
+                        self.pane_key,
+                        "--terminal-id",
+                        agent["terminal_id"],
+                    ],
                     self.terminal_session_name,
                     capture_output=True,
                 )
@@ -935,7 +950,11 @@ class AgentRuntime(ABC):
 
     @classmethod
     def member_file_path(
-        cls, workflow_directory: Path, workgroup_name: str, agent_name: str, suffix: str = "",
+        cls,
+        workflow_directory: Path,
+        workgroup_name: str,
+        agent_name: str,
+        suffix: str = "",
     ) -> Path:
         """Return `<workflow>/runtime/harnesses/<harness>/member-<group_hex>-<agent_hex><suffix>`."""
         group = workgroup_name.encode().hex()
@@ -974,9 +993,7 @@ class AgentRuntime(ABC):
         model_name, effort_name = self.model_selection()
         model_label = normalize_transcript_model_label(model_name, effort_name)
         live_headless = (
-            self.headless_active
-            and self.turn_in_progress
-            and initial_state == "running"
+            self.headless_active and self.turn_in_progress and initial_state == "running"
         )
         rendered = await asyncio.to_thread(
             format_dormant_member_transcript,
@@ -1180,7 +1197,14 @@ class AgentRuntime(ABC):
             )
             if rpc_removed is None:
                 await run_terminal(
-                    ["pane", "remove", "--key", self.pane_key, "--terminal-id", self.failed_pane_id],
+                    [
+                        "pane",
+                        "remove",
+                        "--key",
+                        self.pane_key,
+                        "--terminal-id",
+                        self.failed_pane_id,
+                    ],
                     self.terminal_session_name,
                     capture_output=True,
                 )

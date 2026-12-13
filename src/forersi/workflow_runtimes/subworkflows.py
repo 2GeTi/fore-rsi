@@ -36,6 +36,7 @@ __all__ = [
     "discover_session_subworkflows",
     "materialize_subworkflow_task",
     "read_subworkflow_bindings",
+    "resolve_resumable_subworkflow_name",
     "resolve_subworkflow_target",
     "subworkflows_directory",
     "subworkflows_record_path",
@@ -102,11 +103,15 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
             observed_info: dict[str, object] | None = None
             with suppress(Exception):
                 observed_info = WorkflowRunner.read_workflow_session(child)
-            live_state = str(
-                (observed_info or {}).get("state")
-                or raw_record.get("state")
-                or WorkflowState.UNKNOWN.value
-            ).strip().lower()
+            live_state = (
+                str(
+                    (observed_info or {}).get("state")
+                    or raw_record.get("state")
+                    or WorkflowState.UNKNOWN.value
+                )
+                .strip()
+                .lower()
+            )
             wf_name = str(raw_record.get("workflow_name") or "").strip()
             raw_parent_nid = raw_record.get("parent_node_id")
             inferred_nid = (
@@ -123,7 +128,8 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
             ).strip()
             by_name[child.name] = SubworkflowBinding(
                 name=child.name,
-                workflow_name=wf_name or (prior.workflow_name if prior else "default"),
+                workflow_name=wf_name
+                or (prior.workflow_name if prior else WorkflowConfig.DEFAULT_WORKFLOW_NAME),
                 directory=child.resolve(),
                 node_id=prior.node_id if (prior and prior.node_id is not None) else inferred_nid,
                 state=live_state,
@@ -161,7 +167,9 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
         )
         if resolved_dir == session_root:
             continue
-        wf_name = str(entry.get("workflow_name") or "").strip() or "default"
+        wf_name = (
+            str(entry.get("workflow_name") or "").strip() or WorkflowConfig.DEFAULT_WORKFLOW_NAME
+        )
         raw_nid = entry.get("node_id")
         node_id = str(raw_nid).strip() if raw_nid is not None and str(raw_nid).strip() else None
         state = str(entry.get("state") or WorkflowState.UNKNOWN.value).strip().lower()
@@ -225,17 +233,20 @@ def resolve_subworkflow_target(
         BaseWorkflow as RuntimeBaseWorkflow,
     )
     from forersi.workflow_runtimes.loader import (
-        BUILTIN_WORKFLOWS,
         canonicalize_workflow_spec,
+        discover_builtin_workflows,
         load_workflow_class,
     )
 
     if isinstance(workflow, type) and issubclass(workflow, RuntimeBaseWorkflow):
         target_qual = f"{workflow.__module__}:{workflow.__qualname__}"
+        builtins = discover_builtin_workflows()
         builtin_match = next(
-            (key for key, target in BUILTIN_WORKFLOWS.items() if target == target_qual),
+            (key for key, decl in builtins.items() if decl.target == target_qual),
             None,
         )
+        if builtin_match is None and workflow.workflow_name in builtins:
+            builtin_match = workflow.workflow_name
         workflow_spec = builtin_match or (
             str(workflow.workflow_package_dir)
             if workflow.workflow_package_dir is not None
@@ -263,12 +274,51 @@ def materialize_subworkflow_task(task: str | Path, *, subworkflow_directory: Pat
     task_text = task.strip()
     if not task_text:
         raise ValueError("Subworkflow `task` must be a non-empty task string or file path.")
-    task_path = (
-        subworkflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / "subworkflow_task.md"
-    )
+    task_path = subworkflow_directory / WorkflowConfig.RUNTIME_DIR_NAME / "subworkflow_task.md"
     task_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(task_path, task_text + "\n")
     return task_path
+
+
+def resolve_resumable_subworkflow_name(
+    session_directory: Path,
+    *,
+    workflow_name: str,
+    requested_name: str | None = None,
+    node_id: str | None = None,
+    resume: bool | None = None,
+) -> tuple[str, bool]:
+    """Resolve `(subworkflow_name, should_resume)` so named companion sidecars resume in place."""
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    if requested_name and requested_name.strip() and resume is not False:
+        slug = (
+            SUBWORKFLOW_SLUG_RE.sub("-", requested_name.strip().lower()).strip("-") or "subworkflow"
+        )
+        candidate_dir = (subworkflows_directory(session_directory) / slug).resolve()
+        wf_json = (
+            candidate_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if wf_json.is_file():
+            observed: dict[str, object] | None = None
+            with suppress(Exception):
+                observed = WorkflowRunner.read_workflow_session(candidate_dir)
+            saved_state = str((observed or {}).get("state") or "").strip().lower()
+            if resume is True or saved_state != WorkflowState.COMPLETED.value:
+                return slug, True
+    if resume is True:
+        raise ValueError(
+            f"Cannot resume subworkflow {requested_name or workflow_name!r}: no saved runtime/workflow.json found."
+        )
+    return (
+        allocate_subworkflow_name(
+            session_directory,
+            workflow_name=workflow_name,
+            requested_name=requested_name,
+            node_id=node_id,
+        ),
+        False,
+    )
 
 
 def allocate_subworkflow_name(

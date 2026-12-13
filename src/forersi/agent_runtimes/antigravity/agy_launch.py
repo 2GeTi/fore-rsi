@@ -44,7 +44,9 @@ def main() -> None:
     conversation_args = read_conversation_args(Path(id_path_arg)) if id_path_arg else []
     argv = [executable, *conversation_args, *options]
     if os.name == "nt":
-        runner_dir = os.environ.get("FORERSI_AGY_RUNNER_DIR") or str(Path(__file__).resolve().parent)
+        runner_dir = os.environ.get("FORERSI_AGY_RUNNER_DIR") or str(
+            Path(__file__).resolve().parent
+        )
         current_path = os.environ.get("PATH", "")
         existing_entries = {
             os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry

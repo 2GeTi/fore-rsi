@@ -115,11 +115,11 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 启动任务
 
-在终端进入目标项目目录，指定会话名、工作流、后端、模型和 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `inference` 工作流运行 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)：
+在终端进入目标项目目录，指定会话名、工作流、后端、模型和 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `task-inference` 工作流运行 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)：
 
 ```bash
 forersi --session sglang-throughput \
-  --workflow inference \
+  --workflow task-inference \
   --harness pi \
   --model gpt-5.4 \
   --task tasks/inference/sglang-throughput_zh.md
@@ -127,7 +127,7 @@ forersi --session sglang-throughput \
 
 以上参数均可按需调整，省略时使用默认值：
 
-- `--workflow`：要运行的工作流，可选 `default`、`inference`、`knowledge`、`rsi-default` 或自定义工作流路径，默认为 `default`。
+- `--workflow`：要运行的工作流，可选 `task-default`、`task-inference`、`rsi-default`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` 或自定义工作流路径，默认为 `task-default`。
 - `--harness`：Agent CLI 后端，默认为 `pi`，可选 `codex`、`claude` 或 `agy`。
 - `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型与推理强度，默认沿用所选后端的配置。
 
@@ -222,10 +222,10 @@ forersi delete --session sglang-throughput
 
 | `--workflow` | 适用场景 |
 | --- | --- |
-| `default` | 通用五角色工作流，适用于软件工程、算法研发与开放式课题探索 |
-| `inference` | 推理优化工作流，围绕目标模型、芯片与真实并发负载协同优化算子、调度、显存管理与通信，交付定制推理代码 |
-| `knowledge` | 三角色知识沉淀工作流（`Coordinator`、`Curator`、`Checker`），用于离线调研沉淀外部社区前沿源码机制，或将历史会话与工作流中的实战认知去重合并至正式 `knowledge_base/` |
-| `rsi-default` | 三角色工作流构建与改进工作流（`Coordinator`、`Supervisor`、`Checker`），监督真实任务运行并迭代产出可复用的工作流目录 |
+| `task-default` | 通用任务工作流（`Coordinator`、`Explorer`、`Experimenter`，自动挂载伴随 `Checker` 与 `Watchdog` 子工作流），适用于软件工程、算法研发与开放式课题探索 |
+| `task-inference` | 推理优化任务工作流，围绕目标模型、芯片与真实并发负载协同优化权重/草稿模型、算子、调度、显存管理与通信，交付定制推理代码 |
+| `rsi-default` | 三角色工作流演进工作流（`Coordinator`、`Supervisor`、`Checker`），监督真实任务运行并迭代产出可复用的工作流目录 |
+| `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 伴随式验证盲审、轨迹巡检与知识沉淀工作流，既可在任务会话内自动挂载运行，也可配合 `--reference` 独立运行 |
 | `<dir>` 或 `<file.py>` | 加载本地工作流目录、Python 文件或 `module:ClassName` 目标，编写方式见[工作流架构与自定义扩展](docs/workflows_zh.md) |
 
 ## 文档导航

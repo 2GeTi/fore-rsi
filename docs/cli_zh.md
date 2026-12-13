@@ -30,14 +30,14 @@ forersi --session sglang-throughput
 
 # 显式指定工作流、后端、模型与任务文件新建会话（要求同名会话尚不存在）
 forersi run --session sglang-throughput \
-  --workflow inference \
+  --workflow task-inference \
   --harness pi \
   --model gpt-5.4 \
   --task tasks/inference/sglang-throughput_zh.md
 
 # 新开一轮会话，并将一个或多个历史会话作为只读参考挂载给团队
 forersi --session sglang-round2 \
-  --workflow inference \
+  --workflow task-inference \
   --reference sglang-throughput sglang-baseline-exp \
   --task tasks/inference/sglang-throughput_zh.md
 ```
@@ -141,7 +141,7 @@ forersi delete --session sglang-throughput
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `default` | 内置工作流名（`default`、`inference`、`knowledge`、`rsi-default`）、`forersi.workflows` 插件名、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 文件路径或 `module:ClassName` 类路径 |
+| `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | 自声明内置工作流名（`task-default`、`task-inference`、`rsi-default`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）、`forersi.workflows` 插件名、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 文件路径或 `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后交由入口 Agent 读取执行 |
 | `--reference SESSION [SESSION ...]` | 无 | 以只读方式挂载一个或多个历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/`。约束兼容时可直接把前序最强节点立为 `mature` `#0`（目录已回收时从 `workspace.patch` 自动还原，免重测 `#0`）并迁入前沿节点与知识条目。支持 `--reference s1 s2` 或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定后端的角色默认使用的 CLI 后端（兼容 `antigravity` 别名） |
@@ -195,6 +195,9 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话共享缓存（`--c
 │   └── experiment_runbook.md
 ├── workspaces/
 │   └── <id>-<name>/
+├── subworkflows/
+│   ├── sidecar-checker/
+│   └── sidecar-watchdog/
 ├── watchdog/
 │   ├── published.json
 │   └── <watchdog>-review-<n>.md
@@ -229,6 +232,7 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话共享缓存（`--c
 | `explorations/<id>-<name>/` | 单节点记录目录，含 `progress.md`、`record.md`、`experiment_report.md`、`experiment_report.json`、`artifacts/`，以及回收退役目录时保存的 `workspace.patch` |
 | `shared/` | 跨工作组共享目录，存放 `target_profile.md`、`experiment_runbook.md`、性能剖析 `profiles/` 与微基准 `benchmarks/` |
 | `workspaces/<id>-<name>/` | 与节点编号一一对应的候选代码工作区或候选工作流目录 |
+| `subworkflows/` | 会话内挂载的伴随子工作流（`sidecar-checker`、`sidecar-watchdog`）与子任务工作流会话目录 |
 | `watchdog/` | `published.json` 顺序索引与历次巡查报告 `<watchdog>-review-<n>.md` |
 | `knowledge_base/` | 会话内沉淀的领域知识 `knowledge/` 与方法经验 `meta-knowledge/` |
 | `runtime/workflow.json` | 会话元数据、工作流路径、后端、参考会话列表、运行状态及宿主 PID |

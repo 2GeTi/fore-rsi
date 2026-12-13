@@ -75,9 +75,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     ]
 
     # Section 0: Associated subworkflows / subordinate sessions bound to this node.
-    if item.exploration_id and (
-        node_sessions := app.node_inner_sessions.get(item.exploration_id)
-    ):
+    if item.exploration_id and (node_sessions := app.node_inner_sessions.get(item.exploration_id)):
         parts.extend(render_node_subworkflows_section(details, item.exploration_id, node_sessions))
         parts.append(Text(""))
 
@@ -97,9 +95,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             label_style="dim",
             value_style=COLOR_GREEN,
         )
-    if item.branch_stop_reason and (
-        cleaned_stop := format_branch_stop_reason(details, item)
-    ):
+    if item.branch_stop_reason and (cleaned_stop := format_branch_stop_reason(details, item)):
         append_meta_line(
             meta_callout,
             app.tr("Branch stop reason"),
@@ -175,9 +171,7 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
                 " ".join(normalize_prose_markdown(item.experiment_summary).split())
             )
             parts.append(
-                DisclosureBody(
-                    MaxWidthBlock(ProseText(cleaned_outcome), max_width=PROSE_MAX_WIDTH)
-                )
+                DisclosureBody(MaxWidthBlock(ProseText(cleaned_outcome), max_width=PROSE_MAX_WIDTH))
             )
     elif status == "experimenting" and not inactive:
         parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
@@ -234,9 +228,7 @@ def render_node_header_block(
     """Build the 2-line node banner: `#ID  Title · Status` + team & metadata subtitle."""
     app = details.app
     status = app.display_status(item)
-    items_by_id = {
-        it.exploration_id: it for it in app.items if it.exploration_id is not None
-    }
+    items_by_id = {it.exploration_id: it for it in app.items if it.exploration_id is not None}
     color = resolve_node_display_color(
         item, status, baselines=app.baselines, items_by_id=items_by_id
     )
@@ -313,9 +305,7 @@ def render_node_header_block(
             app.tr("{tokens} tok").format(tokens=format_token_count(node_usage.total_tokens)),
         ]
         lead = (
-            f"{cost_bits[0]} ({' · '.join(detail_bits)})"
-            if cost_bits
-            else " · ".join(detail_bits)
+            f"{cost_bits[0]} ({' · '.join(detail_bits)})" if cost_bits else " · ".join(detail_bits)
         )
         subtitle_parts.append(f"{app.tr('Cost')} {lead}")
     if item.code_workspace_path:
@@ -339,7 +329,9 @@ def render_node_header_block(
         for idx, sess in enumerate(node_sessions):
             if idx > 0:
                 sessions_line.append("  ·  ", style="dim")
-            click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {item.exploration_id!r})"}
+            click_meta = {
+                "@click": f"app.open_inner_session({sess.name!r}, {item.exploration_id!r})"
+            }
             if sess.live:
                 sessions_line.append(
                     f"● {sess.name}",
@@ -419,9 +411,7 @@ def render_node_subworkflows_section(
             )
             progress_bits.append(counts_text)
         if sess.knowledge_count > 0:
-            progress_bits.append(
-                app.tr("{count} articles").format(count=sess.knowledge_count)
-            )
+            progress_bits.append(app.tr("{count} articles").format(count=sess.knowledge_count))
         prog_cell = Text(
             " · ".join(progress_bits),
             style=COLOR_SKY if sess.live else "dim",

@@ -78,8 +78,13 @@ def build_pypi_readme(readme_path: Path, version: str) -> str:
         rf"\1{REPO_URL}/blob/{ref}/\2",
         text,
     )
+    text = re.sub(
+        r'(!\[[^\]]*\]\()(?!https?://|/|#)([^)\s]+)(\))',
+        rf"\1{RAW_REPO_URL}/{ref}/\2\3",
+        text,
+    )
     return re.sub(
-        r"(\[[^\]]+\]\()(?!https?://|mailto:|#)([^)\s]+)(\))",
+        r"((?<!!)\[[^\]]+\]\()(?!https?://|mailto:|#)([^)\s]+)(\))",
         rf"\1{REPO_URL}/blob/{ref}/\2\3",
         text,
     )

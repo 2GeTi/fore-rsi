@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Collection, Generator
 from contextlib import contextmanager, suppress
@@ -199,9 +200,7 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
             orig_str = tokens[idx].decode("utf-8", errors="surrogateescape")
             idx += 1
             orig_target = safe_checkout_entry(dest, orig_str)
-            if orig_target is not None and (
-                orig_target.is_symlink() or orig_target.is_file()
-            ):
+            if orig_target is not None and (orig_target.is_symlink() or orig_target.is_file()):
                 orig_target.unlink(missing_ok=True)
         rel_parts = Path(rel_str).parts
         if any(part in IGNORED_OVERLAY_PARTS for part in rel_parts):
@@ -425,9 +424,7 @@ def reclaim_retired_workspaces(
     if not items:
         return []
 
-    items_by_id = {
-        item.exploration_id: item for item in items if item.exploration_id is not None
-    }
+    items_by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
     protected_ids = (
         set(protected_parent_ids) | {BASELINE_ID} | frontier_leader_exploration_ids(pool)
     )
@@ -749,14 +746,66 @@ def extract_archived_patch_diff(patch_file: Path) -> str | None:
 
 def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) -> bool:
     """Return True if `patch_file` applies cleanly (`git apply --check`) onto `base_checkout`."""
-    if not base_checkout.is_dir() or not (base_checkout / ".git").exists():
+    if not base_checkout.is_dir():
         return False
     diff_body = extract_archived_patch_diff(patch_file)
     if not diff_body:
         return False
+    resolved = base_checkout.resolve()
+    has_git = (resolved / ".git").exists()
+    env = (
+        None
+        if has_git
+        else {**os.environ, "GIT_CEILING_DIRECTORIES": str(resolved.parent.resolve())}
+    )
     try:
         proc = subprocess.run(
-            ["git", "-C", str(base_checkout.resolve()), "apply", "--check", "--whitespace=nowarn", "-"],
+            ["git", "-C", str(resolved), "apply", "--check", "--whitespace=nowarn", "-"],
+            input=diff_body,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=15,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode == 0:
+        return True
+    if not has_git:
+        return False
+    # `archive_workspace_patch` diffs Git worktrees against `HEAD`; when `base_checkout` (`#0`) has
+    # uncommitted working-tree edits, check whether the patch applies cleanly onto `base_checkout`'s `HEAD`.
+    common_dir = resolve_git_common_dir(resolved)
+    if common_dir is None:
+        return False
+    tmp_wt = Path(tempfile.mkdtemp(prefix="forersi-patch-check-"))
+    try:
+        with acquire_git_worktree_lock(common_dir):
+            wt_add = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(resolved),
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--force",
+                    str(tmp_wt),
+                    "HEAD",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+        if wt_add.returncode != 0:
+            return False
+        retry = subprocess.run(
+            ["git", "-C", str(tmp_wt), "apply", "--check", "--whitespace=nowarn", "-"],
             input=diff_body,
             capture_output=True,
             text=True,
@@ -765,9 +814,11 @@ def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) ->
             check=False,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+        return retry.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
-    return proc.returncode == 0
+    finally:
+        remove_provisioned_workspace(tmp_wt, resolved)
 
 
 def apply_archived_workspace_patch(
@@ -781,16 +832,51 @@ def apply_archived_workspace_patch(
     if not diff_body:
         raise ValueError(f"Archived patch {patch_file} has no untruncated unified diff blocks.")
     resolved = checkout.resolve()
+    has_git = (resolved / ".git").exists()
+    env = (
+        None
+        if has_git
+        else {**os.environ, "GIT_CEILING_DIRECTORIES": str(resolved.parent.resolve())}
+    )
     proc = subprocess.run(
         ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
         input=diff_body,
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env=env,
         timeout=30,
         check=False,
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
+    if proc.returncode != 0 and has_git:
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["git", "-C", str(resolved), "checkout", "--", "."],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            subprocess.run(
+                ["git", "-C", str(resolved), "clean", "-fd"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            proc = subprocess.run(
+                ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
+                input=diff_body,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         raise ValueError(f"Failed to reconstruct checkout from {patch_file}: {detail}")
@@ -1016,7 +1102,9 @@ def format_modified_file_diff(
                 next_is_plus = not is_last and hunks[idx + 1].startswith("+")
                 if is_last or next_is_plus:
                     adjusted.append("\\ No newline at end of file\n")
-            elif not new_has_nl and line.startswith("+") and not line.startswith("+++ ") and is_last:
+            elif (
+                not new_has_nl and line.startswith("+") and not line.startswith("+++ ") and is_last
+            ):
                 adjusted.append("\\ No newline at end of file\n")
         hunks = adjusted
     return header + "".join(hunks)

@@ -406,10 +406,8 @@ class BaseAgent:
         )
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
-        self.agent_runtime.on_auth_required_changed = (
-            lambda required: workflow.set_harness_auth_required(
-                self.agent_runtime.harness_name, required
-            )
+        self.agent_runtime.on_auth_required_changed = lambda required: (
+            workflow.set_harness_auth_required(self.agent_runtime.harness_name, required)
         )
         self.on_entry_activated: Callable[[], None] | None = None
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
@@ -644,8 +642,14 @@ class BaseAgent:
                     )
                     prompt_accepted = True
                 except TURN_RUNTIME_EXCEPTIONS as error:
-                    accepted_this_attempt = sent_this_attempt and self.agent_runtime.last_prompt_accepted
-                    if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
+                    accepted_this_attempt = (
+                        sent_this_attempt and self.agent_runtime.last_prompt_accepted
+                    )
+                    if (
+                        sent_this_attempt
+                        and not accepted_this_attempt
+                        and self.last_dispatched_inbox
+                    ):
                         self.restore_dispatched_inbox()
                     if accepted_this_attempt:
                         prompt_accepted = True
@@ -662,15 +666,25 @@ class BaseAgent:
                     ):
                         calls.outcome = "submitted"
                         self.model_verified = True
-                        if not self.base_workflow.shutting_down and not await self.agent_runtime.is_healthy():
+                        if (
+                            not self.base_workflow.shutting_down
+                            and not await self.agent_runtime.is_healthy()
+                        ):
                             with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                                if await self.agent_runtime.reconnect(initial_state=AgentState.SLEEPING.value):
+                                if await self.agent_runtime.reconnect(
+                                    initial_state=AgentState.SLEEPING.value
+                                ):
                                     self.state = AgentState.SLEEPING
                         if self.state == AgentState.RUNNING:
                             await self.set_state(AgentState.SLEEPING)
                         return True
                     # Disarm the interrupted turn without consuming a tool-validation attempt.
-                    if sent_this_attempt and calls is not None and calls.expected is expected and calls.outcome is None:
+                    if (
+                        sent_this_attempt
+                        and calls is not None
+                        and calls.expected is expected
+                        and calls.outcome is None
+                    ):
                         calls.outcome = "interrupted"
                     transient_failures = await self.recover_after_turn_error(
                         error,
@@ -688,7 +702,10 @@ class BaseAgent:
                 except BaseException:
                     # Disarm expected tools immediately on cancellation so a late native call cannot
                     # mutate workflow state after the caller releases its checkout or assignment.
-                    if self.step_tool_calls is not None and self.step_tool_calls.expected is expected:
+                    if (
+                        self.step_tool_calls is not None
+                        and self.step_tool_calls.expected is expected
+                    ):
                         self.step_tool_calls = None
                     raise
 
@@ -713,9 +730,7 @@ class BaseAgent:
                     active_prompt = next_prompt
             return status == "submitted"
         finally:
-            self.base_workflow.record_member_turn_usage(
-                self, node_ids=self.active_usage_node_ids()
-            )
+            self.base_workflow.record_member_turn_usage(self, node_ids=self.active_usage_node_ids())
             if self.active_step_name == expected.step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
@@ -740,8 +755,14 @@ class BaseAgent:
                     )
                     return
                 except TURN_RUNTIME_EXCEPTIONS as error:
-                    accepted_this_attempt = sent_this_attempt and self.agent_runtime.last_prompt_accepted
-                    if sent_this_attempt and not accepted_this_attempt and self.last_dispatched_inbox:
+                    accepted_this_attempt = (
+                        sent_this_attempt and self.agent_runtime.last_prompt_accepted
+                    )
+                    if (
+                        sent_this_attempt
+                        and not accepted_this_attempt
+                        and self.last_dispatched_inbox
+                    ):
                         self.restore_dispatched_inbox()
                     if accepted_this_attempt:
                         prompt_accepted = True
@@ -758,9 +779,7 @@ class BaseAgent:
                             "then continue from your existing context and finish the current step."
                         )
         finally:
-            self.base_workflow.record_member_turn_usage(
-                self, node_ids=self.active_usage_node_ids()
-            )
+            self.base_workflow.record_member_turn_usage(self, node_ids=self.active_usage_node_ids())
             if self.active_step_name == step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
@@ -799,13 +818,14 @@ class BaseAgent:
             else self.get_full_name()
         )
         while True:
-            if self.base_workflow.shutting_down or self.state in (AgentState.RETIRED, AgentState.FAILED):
+            if self.base_workflow.shutting_down or self.state in (
+                AgentState.RETIRED,
+                AgentState.FAILED,
+            ):
                 raise error
             detail = str(error).strip() or type(error).__name__
             if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
-                self.base_workflow.set_harness_auth_required(
-                    self.agent_runtime.harness_name, True
-                )
+                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             typed_error, base_delay = classify_turn_error(
                 label, error, model_verified=self.model_verified
             )
@@ -834,9 +854,14 @@ class BaseAgent:
                 raise typed_error from error
             if await self.agent_runtime.is_healthy():
                 return attempt
-            logger.info("{} control channel disconnected; reconnecting saved conversation", self.get_full_name())
+            logger.info(
+                "{} control channel disconnected; reconnecting saved conversation",
+                self.get_full_name(),
+            )
             try:
-                reconnected = await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)
+                reconnected = await self.agent_runtime.reconnect(
+                    initial_state=AgentState.READY.value
+                )
             except TURN_RUNTIME_EXCEPTIONS as reconnect_error:
                 if (
                     self.base_workflow.shutting_down
@@ -844,7 +869,9 @@ class BaseAgent:
                     or self.agent_runtime.closed
                 ):
                     raise reconnect_error from error
-                logger.warning("{} reconnect attempt failed: {}", self.get_full_name(), reconnect_error)
+                logger.warning(
+                    "{} reconnect attempt failed: {}", self.get_full_name(), reconnect_error
+                )
                 error = reconnect_error
                 attempt += 1
                 continue
@@ -865,7 +892,7 @@ class BaseAgent:
         """Prepend unread inbox messages, arm `expected_tool_calls`, and dispatch `message`.
 
         Called by `request_submission`, unstructured role steps (`study_framework`), and
-        live task-revision steering (`DefaultWorkflow.update_task_to_agents`).
+        live task-revision steering (`TaskDefaultWorkflow.update_task_to_agents`).
 
         Delivery flow:
             wait_for_operator_turn() --> arm StepToolCalls tracker --> drain inbox
@@ -877,9 +904,13 @@ class BaseAgent:
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
         if self.state in (AgentState.RETIRED, AgentState.FAILED):
-            raise RuntimeError(f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts.")
+            raise RuntimeError(
+                f"{self.agent_name} is {self.state.value} and cannot receive workflow prompts."
+            )
         if mode == "steer" and self.state != AgentState.RUNNING:
-            raise RuntimeError(f"{self.agent_name} is not running a workflow turn (`{self.state.value}`).")
+            raise RuntimeError(
+                f"{self.agent_name} is not running a workflow turn (`{self.state.value}`)."
+            )
 
         previous_step_tool_calls = self.step_tool_calls
         if mode == "queue":
@@ -961,9 +992,7 @@ class BaseAgent:
                 )
 
         watcher = asyncio.create_task(log_pending_turn())
-        linger_settler = asyncio.create_task(
-            self.agent_runtime.settle_lingering_completed_turn()
-        )
+        linger_settler = asyncio.create_task(self.agent_runtime.settle_lingering_completed_turn())
         try:
             await self.agent_runtime.wait_for_settle()
         finally:
@@ -1008,17 +1037,6 @@ class BaseAgent:
             self.base_workflow.publish_agent_states()
             if self.on_entry_activated is not None:
                 self.on_entry_activated()
-
-    def latest_prompt_tokens(self) -> int:
-        """Return the active native conversation's latest single-call prompt size in tokens, or `0`."""
-        from forersi.agent_runtimes.usage import latest_member_prompt_tokens
-
-        return latest_member_prompt_tokens(
-            self.base_workflow.session_directory,
-            self.workgroup.workgroup_name,
-            self.agent_name,
-            self.agent_runtime.harness_name,
-        )
 
     async def reset_conversation(self) -> bool:
         """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
@@ -1159,9 +1177,7 @@ class BaseAgent:
         async def observed(*args: object, **kwargs: object) -> dict[str, object]:
             # Bind to the step active when the call began so late completions never leak across steps.
             step_tool_calls = self.active_step_calls
-            self.base_workflow.set_harness_auth_required(
-                self.agent_runtime.harness_name, False
-            )
+            self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
             try:
                 result = await tool(*args, **kwargs)
             except ToolError as error:
@@ -1273,7 +1289,9 @@ def classify_turn_error(
     )
     if is_quota_phrase:
         return (
-            AgentQuotaExhaustedError(f"Model quota or billing limit reached on {agent_label}: {detail}"),
+            AgentQuotaExhaustedError(
+                f"Model quota or billing limit reached on {agent_label}: {detail}"
+            ),
             0.0,
         )
     if INVALID_API_KEY_RE.search(detail):

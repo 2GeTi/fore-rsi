@@ -280,12 +280,8 @@ def parse_agy_ephemeral_output(
         with suppress(ValueError):
             json_cid = str(UUID(raw_cid.strip()))
 
-    candidate_cids = tuple(
-        dict.fromkeys(cid for cid in (json_cid, *hook_conversation_ids) if cid)
-    )
-    tp_model, tp_text, tp_in, tp_cr, tp_cw, tp_out = read_agy_ephemeral_transcripts(
-        candidate_cids
-    )
+    candidate_cids = tuple(dict.fromkeys(cid for cid in (json_cid, *hook_conversation_ids) if cid))
+    tp_model, tp_text, tp_in, tp_cr, tp_cw, tp_out = read_agy_ephemeral_transcripts(candidate_cids)
 
     if parsed is None:
         fallback_out = tp_text or (raw_text or stderr.strip())

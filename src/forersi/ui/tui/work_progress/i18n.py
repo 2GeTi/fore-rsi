@@ -273,6 +273,8 @@ ROLE_NOUNS_ZH: dict[str, str] = {
     "Experimenter": "实验者",
     "Checker": "审查者",
     "Watchdog": "巡检者",
+    "Auditor": "稽核者",
+    "Verifier": "核验者",
     "Supervisor": "监督者",
     "Curator": "编纂者",
     "Designer": "设计者",
@@ -285,6 +287,8 @@ WORKGROUP_NAMES_ZH: dict[str, str] = {
     "experimenters": "实验组",
     "checkers": "审查组",
     "watchdogs": "巡检组",
+    "auditors": "稽核组",
+    "verifiers": "核验组",
     "supervisors": "监督组",
     "curators": "编纂组",
     "designers": "设计组",
@@ -296,6 +300,9 @@ def localize_workgroup_name(workgroup: str, language: UiLanguage) -> str:
     cleaned = workgroup.strip()
     if not cleaned:
         return ""
+    if "/" in cleaned:
+        prefix, tail = cleaned.rsplit("/", 1)
+        return f"{prefix}/{localize_workgroup_name(tail, language)}"
     lower = cleaned.lower()
     if language == "zh":
         if zh := WORKGROUP_NAMES_ZH.get(lower):
@@ -311,6 +318,8 @@ def localize_workgroup_name(workgroup: str, language: UiLanguage) -> str:
         "experimenters": "Experimenters",
         "checkers": "Checkers",
         "watchdogs": "Watchdogs",
+        "auditors": "Auditors",
+        "verifiers": "Verifiers",
         "supervisors": "Supervisors",
         "curators": "Curators",
         "designers": "Designers",
@@ -573,16 +582,18 @@ def read_saved_agent_model(
     with suppress(OSError, ValueError):
         usage = json.loads((session_dir / "runtime" / "usage.json").read_text("utf-8"))
         for entry in usage.get("members", ()):
-            if isinstance(entry, dict) and entry.get("agent") == agent_name and (
-                not workgroup_name or entry.get("workgroup") == workgroup_name
+            if (
+                isinstance(entry, dict)
+                and entry.get("agent") == agent_name
+                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
             ):
                 by_model = entry.get("by_model")
                 if isinstance(by_model, dict) and by_model:
                     best = max(
                         by_model.items(),
-                        key=lambda kv: int(kv[1].get("total_tokens", 0))
-                        if isinstance(kv[1], dict)
-                        else 0,
+                        key=lambda kv: (
+                            int(kv[1].get("total_tokens", 0)) if isinstance(kv[1], dict) else 0
+                        ),
                     )[0]
                     if best:
                         return clean_model_label(str(best))
@@ -787,6 +798,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Coordinator": "协调",
     "Explorer": "探索",
     "Supervisor": "监督",
+    "Auditor": "稽核",
+    "Verifier": "核验",
     "Curator": "编纂",
     "Designer": "设计",
     "Watchdog": "巡检",

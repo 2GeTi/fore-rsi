@@ -89,7 +89,7 @@ def write_task_report(
 ) -> Path:
     """Render `report.md` and PNG progress charts from one `pool` and usage snapshot.
 
-    Called serialized by `DefaultWorkflow` whenever exploration state, measurements, or task
+    Called serialized by `TaskDefaultWorkflow` whenever exploration state, measurements, or task
     completion changes. Returns the published `report.md` path.
 
     Atomic staging & publication flow:
@@ -362,9 +362,7 @@ def render_comparisons(
                 "measurement": measurement,
                 "improvement": improvement,
                 "improvement_label": (
-                    format_improvement_percent(improvement)
-                    if improvement is not None
-                    else None
+                    format_improvement_percent(improvement) if improvement is not None else None
                 ),
             }
         sections.append(
@@ -494,18 +492,11 @@ def build_condition_tables(
             ),
         )
         measured_ids = {
-            eid
-            for g in ordered
-            if isinstance(res_map := g.get("results"), dict)
-            for eid in res_map
+            eid for g in ordered if isinstance(res_map := g.get("results"), dict) for eid in res_map
         }
         if not measured_ids:
             continue
-        rows = [
-            item
-            for item in explorations
-            if item["is_baseline"] or item["id"] in measured_ids
-        ]
+        rows = [item for item in explorations if item["is_baseline"] or item["id"] in measured_ids]
         chunks = [
             ordered[idx : idx + MAX_REPORT_METRIC_COLUMNS]
             for idx in range(0, len(ordered), MAX_REPORT_METRIC_COLUMNS)
@@ -547,9 +538,7 @@ def build_efficiency_cost_context(
                 else f"Experiment compute: {wall} wall-clock ({unit_dur} device unit-time)"
             )
         else:
-            bullets.append(
-                f"实验评测耗时：{wall}" if is_zh else f"Experiment compute: {wall}"
-            )
+            bullets.append(f"实验评测耗时：{wall}" if is_zh else f"Experiment compute: {wall}")
 
     tot = usage.total
     if tot.total_tokens > 0:
@@ -694,11 +683,7 @@ def format_report_node_duration(
             exp_lbl = format_seconds(exp_secs)
             return f"{total_lbl}（实验 {exp_lbl}）" if is_zh else f"{total_lbl} (exp {exp_lbl})"
         return total_lbl
-    if (
-        node_duration_seconds == 0
-        and item.started_at_seconds is not None
-        and not item.reused_from
-    ):
+    if node_duration_seconds == 0 and item.started_at_seconds is not None and not item.reused_from:
         return "<1s"
     if item.reused_from:
         return "复用" if is_zh else "Reused"

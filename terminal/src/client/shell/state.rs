@@ -1986,6 +1986,9 @@ impl ClientShellState {
             repaint = true;
         }
         if self.config.fore_rsi {
+            if render::sidebar_fore_rsi::expire_optimistic_deadlines(now) {
+                repaint = true;
+            }
             let is_zh = render::sidebar_fore_rsi::ui_language_is_chinese();
             if self.fore_rsi_language_is_zh != is_zh {
                 self.fore_rsi_language_is_zh = is_zh;
@@ -1997,10 +2000,16 @@ impl ClientShellState {
 
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = std::time::Duration::from_millis(100);
+        let sidebar_deadline = if self.config.fore_rsi {
+            render::sidebar_fore_rsi::next_optimistic_deadline()
+        } else {
+            None
+        };
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
             .chain(self.fore_rsi_stop_armed_until)
+            .chain(sidebar_deadline)
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

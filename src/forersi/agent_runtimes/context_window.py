@@ -180,7 +180,15 @@ def normalize_model_slug(model: str | None) -> str:
     if "/" in slug:
         slug = slug.rsplit("/", 1)[-1]
     slug = BEDROCK_REGION_PREFIX_RE.sub("", slug)
-    for vendor in ("anthropic.", "openai.", "google.", "meta.", "deepseek.", "qwen.", "moonshotai."):
+    for vendor in (
+        "anthropic.",
+        "openai.",
+        "google.",
+        "meta.",
+        "deepseek.",
+        "qwen.",
+        "moonshotai.",
+    ):
         if slug.startswith(vendor):
             slug = slug[len(vendor) :]
             break

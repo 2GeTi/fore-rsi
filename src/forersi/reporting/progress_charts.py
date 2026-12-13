@@ -349,9 +349,9 @@ def render_milestones_chart(
     axis.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
     axis.yaxis.set_major_formatter(
         FuncFormatter(
-            lambda val, _: ""
-            if (y_min_data >= 0.0 and val < -1e-9)
-            else format_plain_axis_number(val)
+            lambda val, _: (
+                "" if (y_min_data >= 0.0 and val < -1e-9) else format_plain_axis_number(val)
+            )
         )
     )
     axis.grid(
@@ -460,9 +460,7 @@ def render_milestones_chart(
     legend_handles: list[Line2D] = []
     legend_labels: list[str] = []
     if scale.baseline_y is not None:
-        legend_handles.append(
-            Line2D([0], [0], color=BASELINE_CORAL, lw=1.3, linestyle=(0, (5, 3)))
-        )
+        legend_handles.append(Line2D([0], [0], color=BASELINE_CORAL, lw=1.3, linestyle=(0, (5, 3))))
         legend_labels.append("基线" if meta.is_zh else "Baseline")
     legend_handles.append(
         Line2D(
@@ -513,11 +511,7 @@ def render_milestones_chart(
             FuncFormatter(lambda val, _: "" if val < -1e-9 else format_plain_axis_number(val))
         )
     else:
-        tick_idx = (
-            list(range(len(stops)))
-            if len(stops) <= 8
-            else sorted(annotated_indices)
-        )
+        tick_idx = list(range(len(stops))) if len(stops) <= 8 else sorted(annotated_indices)
         axis.set_xticks(
             [xs[i] for i in tick_idx],
             [format_milestone_step_tick(i) for i in tick_idx],
@@ -649,9 +643,9 @@ def render_search_chart(
     axis.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
     axis.yaxis.set_major_formatter(
         FuncFormatter(
-            lambda val, _: ""
-            if (raw_min_y >= 0.0 and val < -1e-9)
-            else format_plain_axis_number(val)
+            lambda val, _: (
+                "" if (raw_min_y >= 0.0 and val < -1e-9) else format_plain_axis_number(val)
+            )
         )
     )
 
@@ -790,12 +784,8 @@ def render_search_chart(
                 min_px_dist=84.0 if len(all_jumps) <= 5 else 124.0,
                 min_dx_px=56.0 if len(all_jumps) <= 5 else 112.0,
             )
-            minor_jumps = [
-                s for i, s in enumerate(all_jumps) if i not in chosen_jump_idx
-            ]
-            major_jumps = [
-                s for i, s in enumerate(all_jumps) if i in chosen_jump_idx
-            ]
+            minor_jumps = [s for i, s in enumerate(all_jumps) if i not in chosen_jump_idx]
+            major_jumps = [s for i, s in enumerate(all_jumps) if i in chosen_jump_idx]
             if minor_jumps:
                 axis.scatter(
                     [s.x for s in minor_jumps],
@@ -883,9 +873,7 @@ def filter_horizon_references(
         else:
             upper_horizon = max_y + span * 0.50
             lower_horizon = (
-                min(min_y / 2.45, min_y - span * 0.90)
-                if min_y > 0
-                else (min_y - span * 0.90)
+                min(min_y / 2.45, min_y - span * 0.90) if min_y > 0 else (min_y - span * 0.90)
             )
         if lower_horizon <= ref_y <= upper_horizon:
             kept.append((label, raw_val))

@@ -297,9 +297,7 @@ class ProgressDetails(Vertical):
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
-                self.update_pane_if_changed(
-                    pane_id, body_id, sig, render_cost_view(self, usage)
-                )
+                self.update_pane_if_changed(pane_id, body_id, sig, render_cost_view(self, usage))
             return
 
         # Mode 1c: Session-wide `Message space` (`<session>/shared/`).
@@ -381,9 +379,7 @@ class ProgressDetails(Vertical):
                 )
             else:
                 review_body = Text(f"  {self.app.tr('Loading report…')}", style="dim")
-            self.update_pane_if_changed(
-                pane_id, body_id, sig, Group(header, Text(""), review_body)
-            )
+            self.update_pane_if_changed(pane_id, body_id, sig, Group(header, Text(""), review_body))
             return
 
         # Mode 3: Exploration node (`Proposal` or `Experiments` tab).
@@ -536,14 +532,10 @@ class ProgressDetails(Vertical):
             entry_key = f"{entry.kind}/{entry.relative_path}"
             expanded = entry_key in self.expanded_knowledge_keys
             assets = entry.list_asset_files()
-            files_tag = (
-                self.app.tr("+{count} files").format(count=len(assets)) if assets else ""
-            )
+            files_tag = self.app.tr("+{count} files").format(count=len(assets)) if assets else ""
             if show_category_badge:
                 badge = (
-                    f"{entry.category_title} · {files_tag}"
-                    if files_tag
-                    else entry.category_title
+                    f"{entry.category_title} · {files_tag}" if files_tag else entry.category_title
                 )
             else:
                 badge = files_tag
@@ -695,9 +687,7 @@ class ProgressDetails(Vertical):
                     )
         return Group(*parts)
 
-    def render_disclosed_message_channel(
-        self, path: Path, *, fallback: str
-    ) -> RenderableType:
+    def render_disclosed_message_channel(self, path: Path, *, fallback: str) -> RenderableType:
         """Format an expanded message channel with clean `sender · timestamp` headers."""
         cached = self.file_cache.get(path)
         if cached is None or cached[3] is None:

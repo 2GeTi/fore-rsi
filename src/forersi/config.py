@@ -57,6 +57,7 @@ class AgentConfig:
 class WorkflowConfig:
     """Workflow and agent execution options."""
 
+    DEFAULT_WORKFLOW_NAME: ClassVar[str] = "task-default"
     GLOBAL_WORKGROUP_NAME: ClassVar[str] = "global"
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     SUBWORKFLOWS_DIR_NAME: ClassVar[str] = "subworkflows"
@@ -72,8 +73,8 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (default, inference, knowledge, rsi-default), workflow directory, .py file, plugin, or module:ClassName target.
-    workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = "default"
+    # Built-in workflow (task-default, task-inference, rsi-default, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
+    workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
     # Prior session name(s) exposed read-only as references for this new session.
@@ -82,11 +83,17 @@ class WorkflowConfig:
         arg(name="reference", prefix_name=False, help_behavior_hint=""),
     ] = ()
     # Agent CLI backend: pi, codex, claude, or agy.
-    harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = None
+    harness: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: pi)")] = (
+        None
+    )
     # Model name for the entry agent (such as the Coordinator).
-    entry_model: Annotated[str | None, arg(name="model", prefix_name=False, help_behavior_hint="")] = None
+    entry_model: Annotated[
+        str | None, arg(name="model", prefix_name=False, help_behavior_hint="")
+    ] = None
     # Reasoning effort for the entry agent.
-    entry_effort: Annotated[ReasoningEffort | None, arg(name="effort", prefix_name=False, help_behavior_hint="")] = None
+    entry_effort: Annotated[
+        ReasoningEffort | None, arg(name="effort", prefix_name=False, help_behavior_hint="")
+    ] = None
 
     # Maximum attempts per required tool call, direction proposal round, implementation review, or finish review.
     max_attempts: Annotated[int, arg(prefix_name=False)] = 3
@@ -97,7 +104,10 @@ class WorkflowConfig:
         """Validate positive retry/progress thresholds and normalize comma-separated `--reference` names."""
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
-        if type(self.max_rounds_without_progress) is not int or self.max_rounds_without_progress < 1:
+        if (
+            type(self.max_rounds_without_progress) is not int
+            or self.max_rounds_without_progress < 1
+        ):
             raise ValueError("--max-rounds-without-progress must be a positive integer.")
         normalized_refs: list[str] = []
         for entry in self.references:
@@ -123,7 +133,9 @@ class LoggingConfig:
         arg(name="log-level", prefix_name=False),
     ] = "INFO"
     # Optional file path for diagnostic logs.
-    file: Annotated[Path | None, arg(name="log-file", prefix_name=False, help_behavior_hint="")] = None
+    file: Annotated[Path | None, arg(name="log-file", prefix_name=False, help_behavior_hint="")] = (
+        None
+    )
     # Output format for stderr and --log-file.
     format: Annotated[Literal["text", "json"], arg(name="log-format", prefix_name=False)] = "text"
 
@@ -147,7 +159,9 @@ class Config:
         ]
     ] = None
     # Session name shared by the workflow and terminal workspace.
-    session: Annotated[str | None, arg(prefix_name=False, help_behavior_hint="(default: default)")] = None
+    session: Annotated[
+        str | None, arg(prefix_name=False, help_behavior_hint="(default: default)")
+    ] = None
     # Output directory storing per-session deliverables and runtime records (<output-dir>/<session>/).
     output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")
     # Shared reusable cache directory across branches and sessions (repos, builds, environments).

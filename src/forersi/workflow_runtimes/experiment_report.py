@@ -81,42 +81,60 @@ class ParentMetricValue(BaseModel):
 
     exploration_id: RequiredText
     value: FiniteFloat
-    evidence: RequiredText = Field(description="Source file or log reference for this parent value.")
+    evidence: RequiredText = Field(
+        description="Source file or log reference for this parent value."
+    )
 
 
 class ExperimentMetricResult(BaseModel):
     """Single quantitative metric observation (or failed attempt) under one named condition."""
 
     model_config = ConfigDict(
-        extra="forbid", strict=True, frozen=True,
-        json_schema_extra={"examples": [{
-            "condition": "random workload, 32 requests, concurrency 1",
-            "metric": "output token throughput",
-            "unit": "tok/s",
-            "direction": "higher",
-            "status": "valid",
-            "value": 120.5,
-            "evidence": "example/candidate/metrics.json#output_throughput",
-            "parents": [{
-                "exploration_id": "0",
-                "value": 100.2,
-                "evidence": "example/initial/metrics.json#output_throughput",
-            }],
-        }]},
+        extra="forbid",
+        strict=True,
+        frozen=True,
+        json_schema_extra={
+            "examples": [
+                {
+                    "condition": "random workload, 32 requests, concurrency 1",
+                    "metric": "output token throughput",
+                    "unit": "tok/s",
+                    "direction": "higher",
+                    "status": "valid",
+                    "value": 120.5,
+                    "evidence": "example/candidate/metrics.json#output_throughput",
+                    "parents": [
+                        {
+                            "exploration_id": "0",
+                            "value": 100.2,
+                            "evidence": "example/initial/metrics.json#output_throughput",
+                        }
+                    ],
+                }
+            ]
+        },
     )
 
-    condition: SingleLineText = Field(description=(
-        "Name the dataset or workload, sample and execution conditions. Distinguish an exploratory "
-        "slice from the canonical evaluation; reuse the exact name across comparable runs."
-    ))
-    metric: SingleLineText = Field(description="Metric name, including the statistic when relevant.")
+    condition: SingleLineText = Field(
+        description=(
+            "Name the dataset or workload, sample and execution conditions. Distinguish an exploratory "
+            "slice from the canonical evaluation; reuse the exact name across comparable runs."
+        )
+    )
+    metric: SingleLineText = Field(
+        description="Metric name, including the statistic when relevant."
+    )
     unit: SingleLineText
     direction: Literal["higher", "lower"]
     status: Literal["valid", "reference", "failed"] = Field(
         description="Comparable and meets task constraints, reference only, or a failed attempt, respectively.",
     )
-    value: FiniteFloat | None = Field(default=None, description="Measured value; required for valid and absent for failed.")
-    evidence: RequiredText = Field(description="Source file or log reference for the value or failed attempt.")
+    value: FiniteFloat | None = Field(
+        default=None, description="Measured value; required for valid and absent for failed."
+    )
+    evidence: RequiredText = Field(
+        description="Source file or log reference for the value or failed attempt."
+    )
     parents: list[ParentMetricValue] = Field(
         default_factory=list,
         description="Ancestor configurations (such as baseline #0 or direct parents) actually measured under this row's condition, metric and unit.",
@@ -183,14 +201,22 @@ class ExperimentReport:
             # Stage 2: Ensure parent comparisons reference distinct ancestors of this item.
             ids = [parent.exploration_id for parent in measurement.parents]
             if len(ids) != len(set(ids)):
-                raise ValueError(f"Repeated parent comparison for condition {key[0]!r} and metric {key[1]!r}.")
+                raise ValueError(
+                    f"Repeated parent comparison for condition {key[0]!r} and metric {key[1]!r}."
+                )
             if unrelated := set(ids).difference(ancestor_ids):
-                raise ValueError(f"Not ancestors for {key[0]!r} / {key[1]!r}: {', '.join(sorted(unrelated))}.")
+                raise ValueError(
+                    f"Not ancestors for {key[0]!r} / {key[1]!r}: {', '.join(sorted(unrelated))}."
+                )
 
             # Stage 3: Verify any local session or workspace file paths cited as evidence exist on disk.
-            validate_local_evidence(measurement.evidence, local_roots=local_roots, relative_base=relative_base)
+            validate_local_evidence(
+                measurement.evidence, local_roots=local_roots, relative_base=relative_base
+            )
             for parent in measurement.parents:
-                validate_local_evidence(parent.evidence, local_roots=local_roots, relative_base=relative_base)
+                validate_local_evidence(
+                    parent.evidence, local_roots=local_roots, relative_base=relative_base
+                )
 
     def parent_record_entries(self) -> dict[str, str]:
         """Format measured parent observations as attributed Markdown bullets keyed by `parent_id`.
@@ -234,7 +260,9 @@ class ExperimentReportSubmission(BaseModel):
     ) -> ExperimentReport:
         """Convert this JSON submission and companion `experiment_report.md` into an `ExperimentReport`."""
         if self.exploration_id != exploration_id:
-            raise ValueError(f"This file must describe exploration {exploration_id!r}, not {self.exploration_id!r}.")
+            raise ValueError(
+                f"This file must describe exploration {exploration_id!r}, not {self.exploration_id!r}."
+            )
         if report_markdown_path.is_symlink():
             raise ValueError(f"Expected a regular file, not a symlink: {report_markdown_path}")
         if not report_markdown_path.is_file():
@@ -259,7 +287,10 @@ class ExperimentReportSubmission(BaseModel):
 
 
 def validate_local_evidence(
-    evidence: str, *, local_roots: Sequence[Path], relative_base: Path | None = None,
+    evidence: str,
+    *,
+    local_roots: Sequence[Path],
+    relative_base: Path | None = None,
 ) -> None:
     """Verify that explicit local file citations under `local_roots` or `artifacts/` exist on disk.
 

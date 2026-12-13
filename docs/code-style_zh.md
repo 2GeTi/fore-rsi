@@ -14,7 +14,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 目录结构应直观反映职责边界，让维护者无需逐个翻看文件就能找到入口和所属模块：
 
 - 包根只放顶层入口：`src/forersi/` 根下仅保留应用入口、进程配置和按需导出的公开 SDK（`main.py`、`__main__.py`、`config.py`、`logging.py`、`__init__.py`），不把子系统实现散落在包根。
-- 同领域模块归入子包：按领域与生命周期划分子包（`cli/`、`sessions/`、`workflow_runtimes/`、`workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`）。内置工作流统一按 `workflow.py`、`agents/<role>/{agent.py,tools.py}`、`subflows/`、`prompts/` 与 `knowledge_base/` 分层，不将角色文件平铺在根目录。
+- 同领域模块归入子包：按领域与生命周期划分子包（`cli/`、`sessions/`、`workflow_runtimes/`、`workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`、`utils/`）。内置工作流在 `workflows/{task,rsi,sidecar}/` 下按三类职责划分并自声明 `workflow_name`，各包内部统一按 `workflow.py`、`agents/<role>/{agent.py,tools.py}`、`subflows/`、`prompts/` 与 `knowledge_base/` 分层，不将角色文件平铺在根目录。
 - 明确职责边界与最简 MCP 工具：`workflow_runtimes/` 与具体工作流解耦，`agent_runtimes/` 只做原生 CLI 薄适配，`ui/tui/` 只读读取会话存储。MCP 工具仅用于工作流状态推进、跨工作组唤醒与共享存储写入；Agent 自带 Bash、Python 与文件工具即可完成的操作不再额外包装，也不在 `terminal/vendor/` 第三方源码中写入业务逻辑。
 - 顺着执行逻辑审视代码价值：有调用和测试不代表代码值得保留。应顺着真实执行路径检查每个模块、钩子与状态字段是否对迭代质量、推进速度或资源开销有通用收益，删除静态预检套组、假状态渲染或重复的生命周期胶水。
 - 修改前先核查历史成因：重构或删除既有代码前，先查 `git log`（`-L` / `-S`）与历史 PR，确认当初解决的跨平台、后端差异、额度恢复或存储约束，在更干净的职责边界上保留必要保护。
@@ -89,9 +89,9 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
   - `docs/guide.md` / `docs/guide_zh.md`：编写任务、配置各 Agent 后端、运行中调控团队，以及查看工作进展页与 `report.md`。
   - `docs/cli.md` / `docs/cli_zh.md`：命令语法、参数、退出码与会话目录速查。
   - `docs/workflows.md` / `docs/workflows_zh.md`：运行时架构、内置工作流机制与自定义 Python 工作流 SDK 指南。
-  - `tasks/*.md`：只写具体任务的目标、约束、资源与时间预算、团队配额及启动评测命令，不重复内置角色提示词已包含的工作流规则。
+  - `tasks/*.md`：以清爽易读的自然语言写明具体任务的目标、评测标准、资源与时间预算、团队规模及启动评测命令，不复述系统默认值、内部 JSON 字段名、底层 MCP 工具/阶段名、语言样板话或内置提示词已执行的通用规则。
   - `CONTRIBUTING.md` 与 `docs/code-style.md`（及对应 `_zh.md`）：本地开发流程、验证方法与代码文档规范。
 - 表达直白精简：先给最短可执行路径和明确结果，不生造数字口号、内部简称或学术包装词。同一事实只在唯一归属页面写一次，其余位置用链接指向；修改旧段落时先做减法，拆掉长从句与多层括号。
-- 清晰分离常驻职责与单步指令：角色提示词中，`system.j2` 仅保留常驻职责边界、目录结构与核心状态契约；每轮 `<step>.j2` 只交代当轮现场状态与提交格式，不把单次排障细节或单一后端内部文件名写死进通用模板。
+- 清晰分离常驻职责与单步指令：角色提示词中，`system.j2` 仅保留常驻职责边界、目录结构与核心状态契约；每轮 `<step>.j2` 只交代当轮现场状态、提交格式与两三句平实的决策原则。通用范式与硬约束边界归 `prompts/`（只划边界与优化动力，不点名具体案例，也不把单个案例换成泛化同义词菜单跨文件复述，写出后放到完全无关的任务领域仍须一字不改自然成立），领域生态导航与配套工具脚本归对应 `knowledge_base/`，确定性契约归工作流 Python 代码。
 - 排版清爽，不使用加粗：用标题、短段落、列表、代码块与表格组织层次，不在 Markdown 正文或列表中使用粗体。
 - 中英文原生撰写：同步更新 `*.md` 与 `*_zh.md` 并在顶部保留互链，保持命令、参数、公开 API 与路径完全一致，中文直接用简短自然的母语句式表达。

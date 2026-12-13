@@ -115,11 +115,11 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference/sglang-throughput.md) with the built-in `inference` workflow from the ForeRSI root:
+Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference/sglang-throughput.md) with the built-in `task-inference` workflow from the ForeRSI root:
 
 ```bash
 forersi --session sglang-throughput \
-  --workflow inference \
+  --workflow task-inference \
   --harness pi \
   --model gpt-5.4 \
   --task tasks/inference/sglang-throughput.md
@@ -127,7 +127,7 @@ forersi --session sglang-throughput \
 
 Each startup option can be customized or omitted to use its default:
 
-- `--workflow`: Workflow to run (`default`, `inference`, `knowledge`, `rsi-default`, or a custom workflow path; defaults to `default`).
+- `--workflow`: Workflow to run (`task-default`, `task-inference`, `rsi-default`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`, or a custom workflow path; defaults to `task-default`).
 - `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
 
@@ -222,10 +222,10 @@ When workflow iteration uncovers broadly useful capabilities, humans and agents 
 
 | `--workflow` | Use case |
 | --- | --- |
-| `default` | General-purpose five-role workflow for software engineering, algorithm design, and research tasks |
-| `inference` | Inference optimization workflow tailored to a target model, accelerator, and workload across kernels, scheduling, memory management, and communication |
-| `knowledge` | Three-role workflow (`Coordinator`, `Curator`, `Checker`) for offline primary-source community knowledge curation and consolidating prior session or workflow findings into formal `knowledge_base/` trees |
-| `rsi-default` | Three-role workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining task workflows into reusable workflow directories |
+| `task-default` | General-purpose task workflow (`Coordinator`, `Explorer`, `Experimenter`, paired with companion `Checker` and `Watchdog` subworkflows) for software engineering, algorithm design, and research tasks |
+| `task-inference` | Inference optimization task workflow tailored to a target model, accelerator, and workload across weights/drafters, kernels, scheduling, memory management, and communication |
+| `rsi-default` | Three-role RSI workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining task workflows into reusable workflow directories |
+| `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Companion verification, trajectory supervision, and knowledge-curation workflows that run attached inside task sessions or standalone against `--reference` sessions |
 | `<dir>` or `<file.py>` | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Custom Workflows](docs/workflows.md) |
 
 ## Documentation

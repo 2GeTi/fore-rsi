@@ -6,7 +6,7 @@ include scripts/verify_e2e.py
 recursive-include docs *.md
 recursive-include docs/assets *.png *.svg
 recursive-include tasks *.md
-recursive-include src/forersi/workflows *.md *.j2 *.py *.sh *.json *.patch *.cu *.cuh *.cpp
+graft src/forersi/workflows
 recursive-include src/forersi/reporting/templates *.j2
 recursive-include src/forersi/workflow_runtimes/templates *.md
 include terminal/Cargo.toml terminal/Cargo.lock terminal/build.rs
@@ -15,7 +15,7 @@ include terminal/scripts/ensure_zig.py
 include terminal/assets/sounds/*.mp3
 include terminal/docs/next/api/herdr-api.schema.json
 include terminal/skills/herdr/SKILL.md
-include terminal/distribution/install.ps1
+include terminal/distribution/install.ps1 terminal/distribution/latest.json
 
 graft terminal/src
 graft terminal/crates
@@ -26,4 +26,4 @@ graft terminal/vendor
 prune src/forersi/agent_runtimes/pi/node_modules
 prune terminal/vendor/libghostty-vt/.zig-cache
 prune terminal/vendor/libghostty-vt/zig-pkg
-global-exclude *.py[cod] .DS_Store forersi-terminal forersi-terminal.exe
+global-exclude *.py[cod] __pycache__/* .DS_Store forersi-terminal forersi-terminal.exe

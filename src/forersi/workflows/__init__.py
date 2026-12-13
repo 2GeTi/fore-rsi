@@ -1,34 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in ForeRSI workflows (`default`, `inference`, `rsi-default`)."""
+"""Built-in ForeRSI task, RSI, and companion sidecar workflows."""
 
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from forersi.workflows.default.workflow import DefaultWorkflow
-    from forersi.workflows.inference.workflow import InferenceWorkflow
-    from forersi.workflows.rsi_default.workflow import RsiDefaultWorkflow
+    from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+    from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
+    from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
+    from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+    from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
 LAZY_EXPORTS = {
-    "DefaultWorkflow": "forersi.workflows.default.workflow:DefaultWorkflow",
-    "InferenceWorkflow": "forersi.workflows.inference.workflow:InferenceWorkflow",
-    "RsiDefaultWorkflow": "forersi.workflows.rsi_default.workflow:RsiDefaultWorkflow",
+    "RsiDefaultWorkflow": "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow",
+    "SidecarCheckerWorkflow": "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow",
+    "SidecarKnowledgeWorkflow": "forersi.workflows.sidecar.knowledge.workflow:SidecarKnowledgeWorkflow",
+    "SidecarWatchdogWorkflow": "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogWorkflow",
+    "TaskDefaultWorkflow": "forersi.workflows.task.default.workflow:TaskDefaultWorkflow",
+    "TaskInferenceWorkflow": "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow",
 }
 
 __all__ = [
-    "DefaultWorkflow",
-    "InferenceWorkflow",
     "RsiDefaultWorkflow",
+    "SidecarCheckerWorkflow",
+    "SidecarKnowledgeWorkflow",
+    "SidecarWatchdogWorkflow",
+    "TaskDefaultWorkflow",
+    "TaskInferenceWorkflow",
 ]
 
 
 def __getattr__(name: str) -> object:
-    """Lazily import built-in workflow classes on first attribute access."""
+    """Resolve built-in workflow classes lazily on first access."""
     target = LAZY_EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = resolve_name(target)
     globals()[name] = value
     return value
+
+
+def __dir__() -> list[str]:
+    """Return sorted module attributes including lazy workflow classes."""
+    return sorted([*globals(), *LAZY_EXPORTS])

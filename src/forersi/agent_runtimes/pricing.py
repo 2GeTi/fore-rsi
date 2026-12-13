@@ -224,7 +224,9 @@ def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
             data = json.loads(text)
         except (OSError, ValueError):
             continue
-        providers = data.get("providers") if isinstance(data, Mapping) and "providers" in data else data
+        providers = (
+            data.get("providers") if isinstance(data, Mapping) and "providers" in data else data
+        )
         if isinstance(providers, Mapping):
             for prov_entry in providers.values():
                 models = prov_entry.get("models") if isinstance(prov_entry, Mapping) else None
@@ -329,18 +331,45 @@ def float_field(mapping: Mapping[str, object], key: str, default: float = 0.0) -
 # Arguments: `ModelPricing(input, output, cache_read=0.0, cache_write=0.0, tiers=())`.
 MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     # OpenAI
-    ("gpt-6.2-astra", ModelPricing(8.0, 40.0, 0.4, 10.0, (PricingTier(272_000, 16.0, 60.0, 0.8, 20.0),))),
-    ("gpt-6.2-sol", ModelPricing(2.0, 10.0, 0.1, 2.5, (PricingTier(272_000, 4.0, 15.0, 0.2, 5.0),))),
-    ("gpt-6.1-sol", ModelPricing(2.0, 10.0, 0.1, 2.5, (PricingTier(272_000, 4.0, 15.0, 0.2, 5.0),))),
-    ("gpt-6.1-terra", ModelPricing(1.0, 5.0, 0.05, 1.25, (PricingTier(272_000, 2.0, 7.5, 0.1, 2.5),))),
-    ("gpt-6-astra", ModelPricing(10.0, 50.0, 1.0, 12.5, (PricingTier(272_000, 20.0, 75.0, 2.0, 25.0),))),
+    (
+        "gpt-6.2-astra",
+        ModelPricing(8.0, 40.0, 0.4, 10.0, (PricingTier(272_000, 16.0, 60.0, 0.8, 20.0),)),
+    ),
+    (
+        "gpt-6.2-sol",
+        ModelPricing(2.0, 10.0, 0.1, 2.5, (PricingTier(272_000, 4.0, 15.0, 0.2, 5.0),)),
+    ),
+    (
+        "gpt-6.1-sol",
+        ModelPricing(2.0, 10.0, 0.1, 2.5, (PricingTier(272_000, 4.0, 15.0, 0.2, 5.0),)),
+    ),
+    (
+        "gpt-6.1-terra",
+        ModelPricing(1.0, 5.0, 0.05, 1.25, (PricingTier(272_000, 2.0, 7.5, 0.1, 2.5),)),
+    ),
+    (
+        "gpt-6-astra",
+        ModelPricing(10.0, 50.0, 1.0, 12.5, (PricingTier(272_000, 20.0, 75.0, 2.0, 25.0),)),
+    ),
     ("gpt-6-cyber", ModelPricing(20.0, 100.0, 2.0, 25.0)),
-    ("gpt-6-luna", ModelPricing(0.1, 0.5, 0.01, 0.125, (PricingTier(272_000, 0.2, 0.75, 0.02, 0.25),))),
+    (
+        "gpt-6-luna",
+        ModelPricing(0.1, 0.5, 0.01, 0.125, (PricingTier(272_000, 0.2, 0.75, 0.02, 0.25),)),
+    ),
     ("gpt-6-sol", ModelPricing(2.0, 10.0, 0.2, 2.5, (PricingTier(272_000, 4.0, 15.0, 0.4, 5.0),))),
     ("gpt-5.6-cyber", ModelPricing(12.5, 75.0, 1.25, 15.625)),
-    ("gpt-5.6-luna", ModelPricing(0.2, 1.2, 0.02, 0.25, (PricingTier(272_000, 0.4, 1.8, 0.04, 0.5),))),
-    ("gpt-5.6-sol", ModelPricing(4.0, 20.0, 0.4, 5.0, (PricingTier(272_000, 8.0, 30.0, 0.8, 10.0),))),
-    ("gpt-5.6-terra", ModelPricing(2.0, 12.0, 0.2, 2.5, (PricingTier(272_000, 4.0, 18.0, 0.4, 5.0),))),
+    (
+        "gpt-5.6-luna",
+        ModelPricing(0.2, 1.2, 0.02, 0.25, (PricingTier(272_000, 0.4, 1.8, 0.04, 0.5),)),
+    ),
+    (
+        "gpt-5.6-sol",
+        ModelPricing(4.0, 20.0, 0.4, 5.0, (PricingTier(272_000, 8.0, 30.0, 0.8, 10.0),)),
+    ),
+    (
+        "gpt-5.6-terra",
+        ModelPricing(2.0, 12.0, 0.2, 2.5, (PricingTier(272_000, 4.0, 18.0, 0.4, 5.0),)),
+    ),
     ("gpt-5.5-pro", ModelPricing(30.0, 180.0, tiers=(PricingTier(272_000, 60.0, 270.0),))),
     ("gpt-5.5", ModelPricing(5.0, 30.0, 0.5, tiers=(PricingTier(272_000, 10.0, 45.0, 1.0),))),
     ("gpt-5.4-pro", ModelPricing(30.0, 180.0, tiers=(PricingTier(272_000, 60.0, 270.0),))),
@@ -355,7 +384,10 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ("gpt-5-mini", ModelPricing(0.25, 2.0, 0.025)),
     ("gpt-5-nano", ModelPricing(0.05, 0.4, 0.005)),
     ("gpt-5", ModelPricing(1.25, 10.0, 0.125)),
-    ("gpt-daybreak-blue", ModelPricing(4.0, 20.0, 0.4, 5.0, (PricingTier(272_000, 8.0, 30.0, 0.8, 10.0),))),
+    (
+        "gpt-daybreak-blue",
+        ModelPricing(4.0, 20.0, 0.4, 5.0, (PricingTier(272_000, 8.0, 30.0, 0.8, 10.0),)),
+    ),
     ("gpt-daybreak-red", ModelPricing(12.5, 75.0, 1.25, 15.625)),
     ("chat-latest", ModelPricing(5.0, 30.0, 0.5)),
     ("gpt-4.1-mini", ModelPricing(0.4, 1.6, 0.1)),
@@ -391,7 +423,10 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ("claude-sonnet-5-5", ModelPricing(2.0, 10.0, 0.1, 2.5)),
     ("claude-sonnet-5", ModelPricing(2.0, 10.0, 0.2, 2.5)),
     ("claude-sonnet-4", ModelPricing(3.0, 15.0, 0.3, 3.75)),
-    ("claude-haiku-5-5", ModelPricing(0.1, 0.5, 0.01, 0.125, (PricingTier(100_000, 0.5, 2.5, 0.05, 0.625),))),
+    (
+        "claude-haiku-5-5",
+        ModelPricing(0.1, 0.5, 0.01, 0.125, (PricingTier(100_000, 0.5, 2.5, 0.05, 0.625),)),
+    ),
     ("claude-haiku-4-5", ModelPricing(1.0, 5.0, 0.1, 1.25)),
     ("claude-haiku-3-5", ModelPricing(0.8, 4.0, 0.08, 1.0)),
     # Google Gemini & Gemma
@@ -410,7 +445,10 @@ MODEL_PRICING: tuple[tuple[str, ModelPricing], ...] = (
     ("gemini-3-pro", ModelPricing(2.0, 12.0, 0.2, tiers=(PricingTier(200_000, 4.0, 18.0, 0.4),))),
     ("gemini-2.5-flash-lite", ModelPricing(0.1, 0.4, 0.01)),
     ("gemini-2.5-flash", ModelPricing(0.3, 2.5, 0.03)),
-    ("gemini-2.5-pro", ModelPricing(1.25, 10.0, 0.125, tiers=(PricingTier(200_000, 2.5, 15.0, 0.25),))),
+    (
+        "gemini-2.5-pro",
+        ModelPricing(1.25, 10.0, 0.125, tiers=(PricingTier(200_000, 2.5, 15.0, 0.25),)),
+    ),
     ("gemini-flash-lite", ModelPricing(0.25, 1.5, 0.025)),
     ("gemini-flash", ModelPricing(1.5, 9.0, 0.15)),
     ("gemini-pro", ModelPricing(2.0, 12.0, 0.2, tiers=(PricingTier(200_000, 4.0, 18.0, 0.4),))),

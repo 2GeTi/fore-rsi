@@ -21,9 +21,7 @@ __all__ = [
 
 USER_REQUEST_OPEN = "<USER_REQUEST>"
 USER_REQUEST_CLOSE = "</USER_REQUEST>"
-MCP_TOOL_PREFIX_PATTERN = re.compile(
-    r"^(?:mcp__.+?__|mcp_(?:frsi_[0-9a-f]+|[^_]+)_)"
-)
+MCP_TOOL_PREFIX_PATTERN = re.compile(r"^(?:mcp__.+?__|mcp_(?:frsi_[0-9a-f]+|[^_]+)_)")
 
 
 async def check_auth_method(
@@ -52,11 +50,7 @@ async def check_auth_method(
 
     clean_env = dict(default_environment())
     clean_env.update(
-        {
-            key: value
-            for key, value in environment.items()
-            if not key.startswith("ANTIGRAVITY_")
-        }
+        {key: value for key, value in environment.items() if not key.startswith("ANTIGRAVITY_")}
     )
     try:
         process = await asyncio.create_subprocess_exec(
@@ -89,9 +83,7 @@ async def check_auth_method(
         async with asyncio.timeout(20):
             await connection.initialize(
                 protocol_version=PROTOCOL_VERSION,
-                client_info=schema.Implementation(
-                    name="forersi", version=version("forersi")
-                ),
+                client_info=schema.Implementation(name="forersi", version=version("forersi")),
             )
             await connection.authenticate(method_id=method_id)
             return True

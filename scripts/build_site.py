@@ -35,10 +35,42 @@ class PageSpec:
 
 
 PAGE_SPECS: tuple[PageSpec, ...] = (
-    PageSpec("", "Getting Started", "入门与总览", "Overview", "文档总览", "docs/README.md", "docs/README_zh.md"),
-    PageSpec("quickstart", "Getting Started", "入门与总览", "Quickstart", "快速开始", "README.md", "README_zh.md"),
-    PageSpec("guide", "Getting Started", "入门与总览", "User Guide", "用户指南", "docs/guide.md", "docs/guide_zh.md"),
-    PageSpec("cli", "Reference & SDK", "参考手册与工作流", "CLI Reference", "CLI 参考", "docs/cli.md", "docs/cli_zh.md"),
+    PageSpec(
+        "",
+        "Getting Started",
+        "入门与总览",
+        "Overview",
+        "文档总览",
+        "docs/README.md",
+        "docs/README_zh.md",
+    ),
+    PageSpec(
+        "quickstart",
+        "Getting Started",
+        "入门与总览",
+        "Quickstart",
+        "快速开始",
+        "README.md",
+        "README_zh.md",
+    ),
+    PageSpec(
+        "guide",
+        "Getting Started",
+        "入门与总览",
+        "User Guide",
+        "用户指南",
+        "docs/guide.md",
+        "docs/guide_zh.md",
+    ),
+    PageSpec(
+        "cli",
+        "Reference & SDK",
+        "参考手册与工作流",
+        "CLI Reference",
+        "CLI 参考",
+        "docs/cli.md",
+        "docs/cli_zh.md",
+    ),
     PageSpec(
         "workflows",
         "Reference & SDK",
@@ -48,7 +80,15 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "docs/workflows.md",
         "docs/workflows_zh.md",
     ),
-    PageSpec("tasks", "Example Tasks", "示例任务模板", "Tasks Overview", "示例任务总览", "tasks/README.md", "tasks/README_zh.md"),
+    PageSpec(
+        "tasks",
+        "Example Tasks",
+        "示例任务模板",
+        "Tasks Overview",
+        "示例任务总览",
+        "tasks/README.md",
+        "tasks/README_zh.md",
+    ),
     PageSpec(
         "tasks/kaggle-house-prices",
         "Example Tasks",
@@ -168,7 +208,9 @@ UI_STRINGS: dict[str, dict[str, str]] = {
 
 def main() -> None:
     """Parse CLI arguments and build the complete static website and documentation portal."""
-    parser = argparse.ArgumentParser(description="Build the ForeRSI homepage and documentation site.")
+    parser = argparse.ArgumentParser(
+        description="Build the ForeRSI homepage and documentation site."
+    )
     parser.add_argument("--out", default="_site", help="Output directory path (default: _site).")
     args = parser.parse_args()
 
@@ -322,7 +364,11 @@ def render_doc_page(
 
     mermaid_script = ""
     if has_mermaid:
-        script_url = f"{root_prefix}docs-assets/mermaid.min.js" if mermaid_src == "local" else MERMAID_CDN_URL
+        script_url = (
+            f"{root_prefix}docs-assets/mermaid.min.js"
+            if mermaid_src == "local"
+            else MERMAID_CDN_URL
+        )
         mermaid_script = f"""
   <script src="{script_url}"></script>
   <script>
@@ -463,7 +509,11 @@ def preprocess_markdown(raw_md: str, src_rel: str, lang: str, root_prefix: str) 
             f'<video src="{root_prefix}assets/{vid_file}" autoplay loop muted playsinline preload="metadata"></video>'
             f"</div>"
         )
-        text = re.sub(r"<p align=\"center\">\s*<img src=\"docs/assets/forersi-demo[^\"]*\"[^>]*>\s*</p>", video_block, text)
+        text = re.sub(
+            r"<p align=\"center\">\s*<img src=\"docs/assets/forersi-demo[^\"]*\"[^>]*>\s*</p>",
+            video_block,
+            text,
+        )
         img_name = "improvement-loop_zh.png" if lang == "zh" else "improvement-loop.png"
         text = re.sub(
             r"<p align=\"center\">\s*<picture>[\s\S]*?improvement-loop[\s\S]*?</picture>\s*</p>",
@@ -471,7 +521,11 @@ def preprocess_markdown(raw_md: str, src_rel: str, lang: str, root_prefix: str) 
             text,
         )
 
-    text = re.sub(r"(?m)^(English\s*\|\s*\[简体中文\]\([^\)]+\)|\[English\]\([^\)]+\)\s*\|\s*简体中文)\s*$", "", text)
+    text = re.sub(
+        r"(?m)^(English\s*\|\s*\[简体中文\]\([^\)]+\)|\[English\]\([^\)]+\)\s*\|\s*简体中文)\s*$",
+        "",
+        text,
+    )
     text = text.replace("<details>", '<details markdown="1">')
     return text
 
@@ -532,8 +586,12 @@ def upgrade_code_and_tables(rendered_html: str, copy_label: str) -> tuple[str, b
             f"<pre><code>{colored}</code></pre></div>"
         )
 
-    out = re.sub(r"<pre><code(?:\s+class=\"([^\"]*)\")?>([\s\S]*?)</code></pre>", replace_pre, rendered_html)
-    out = re.sub(r"<table>([\s\S]*?)</table>", r'<div class="docs-table-wrap"><table>\1</table></div>', out)
+    out = re.sub(
+        r"<pre><code(?:\s+class=\"([^\"]*)\")?>([\s\S]*?)</code></pre>", replace_pre, rendered_html
+    )
+    out = re.sub(
+        r"<table>([\s\S]*?)</table>", r'<div class="docs-table-wrap"><table>\1</table></div>', out
+    )
     return out, has_mermaid
 
 
@@ -643,7 +701,9 @@ def inject_heading_anchors(
     return out, toc_items, chunks
 
 
-def inject_overview_hero(rendered_html: str, lang: str, root_prefix: str, ui: dict[str, str]) -> str:
+def inject_overview_hero(
+    rendered_html: str, lang: str, root_prefix: str, ui: dict[str, str]
+) -> str:
     """Insert the live walkthrough video and 2x2 quick-navigation cards below the Overview H1."""
     vid_file = "walkthrough_zh.mp4" if lang == "zh" else "walkthrough.mp4"
     hero_block = f"""

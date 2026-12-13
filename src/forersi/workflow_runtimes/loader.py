@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Discover, validate, and instantiate built-in task/RSI, plugin, directory, and file workflows.
+"""Discover, validate, and instantiate built-in, plugin, directory, and file workflows.
 
 `cli/validation.py` and `sessions/host.py` resolve `--workflow` values through
-`load_workflow_class()` before allocating terminal or session resources, then call
-`create_workflow_runner()` inside the detached workflow host process. Any workflow directory
-containing `workflow.py` (with optional sibling `.py` modules, `prompts/`, and `knowledge_base/`)
-loads directly without wrapper manifests.
+`discover_builtin_workflows()` and `load_workflow_class()` before allocating terminal or session
+resources, then call `create_workflow_runner()` inside the detached workflow host process. Every
+built-in workflow declares its own `workflow_name` on its `BaseWorkflow` subclass in
+`src/forersi/workflows/**/workflow.py` and is discovered via lightweight AST scanning (`<1ms`)
+without hard-coded name tables or heavy runtime imports.
 """
 
 from __future__ import annotations
 
+import ast
+import functools
 import importlib.util
 import inspect
 import itertools
@@ -21,7 +24,9 @@ import re
 import shutil
 import sys
 import types
+from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.machinery import ModuleSpec
 from importlib.metadata import entry_points
@@ -38,27 +43,31 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
-    "BUILTIN_STANDBY_SUPPORT",
-    "BUILTIN_WORKFLOWS",
+    "BUILTIN_WORKFLOWS_ROOT",
     "DYNAMIC_MODULE_SEQ",
     "SKIPPED_WORKFLOW_COPY_NAMES",
     "SLUG_CLEAN_RE",
     "WORKFLOW_ENTRY_POINT_GROUP",
+    "BuiltinWorkflowDeclaration",
     "archive_prior_session_workflow",
     "available_workflow_names",
     "bind_directory_workflow_assets",
     "canonicalize_workflow_spec",
+    "clear_builtin_workflow_cache",
     "collect_workflow_files",
     "copy_workflow_tree",
     "create_workflow_runner",
     "detect_active_session_workflow_spec",
+    "discover_builtin_workflows",
     "ensure_project_import_paths",
+    "is_builtin_workflow_name",
     "load_workflow_class",
     "load_workflow_class_from_directory",
     "load_workflow_class_from_file",
     "resolve_local_workflow_directory",
     "resolve_workflow_source_file",
     "sanitize_archive_slug",
+    "scan_workflow_file_name",
     "validate_saved_workflow_session",
     "validate_workflow_spec",
     "workflow_requires_agent_runtime",
@@ -69,19 +78,8 @@ __all__ = [
 WORKFLOW_ENTRY_POINT_GROUP = "forersi.workflows"
 DYNAMIC_MODULE_SEQ = itertools.count(1)
 SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
+BUILTIN_WORKFLOWS_ROOT = (Path(__file__).resolve().parents[1] / "workflows").resolve()
 
-BUILTIN_WORKFLOWS = {
-    "default": "forersi.workflows.default.workflow:DefaultWorkflow",
-    "inference": "forersi.workflows.inference.workflow:InferenceWorkflow",
-    "knowledge": "forersi.workflows.knowledge.workflow:KnowledgeWorkflow",
-    "rsi-default": "forersi.workflows.rsi_default.workflow:RsiDefaultWorkflow",
-}
-BUILTIN_STANDBY_SUPPORT = {
-    "default": True,
-    "inference": True,
-    "knowledge": True,
-    "rsi-default": True,
-}
 SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
     {
         ".git",
@@ -96,6 +94,151 @@ SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
         "dist",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltinWorkflowDeclaration:
+    """Self-declared workflow identity scanned from a built-in `workflows/**/workflow.py` module."""
+
+    workflow_name: str
+    class_name: str
+    target: str
+    package_dir: Path
+    checkpoint_module: str | None
+    supports_standby: bool = True
+    requires_agent_runtime: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedWorkflowClassNode:
+    """Intermediate AST class record used while resolving cross-file built-in inheritance."""
+
+    class_name: str
+    module_qual: str
+    package_dir: Path
+    base_names: tuple[str, ...]
+    workflow_name: str | None
+    supports_standby: bool | None
+    has_agent_roles: bool | None
+
+
+@functools.cache
+def discover_builtin_workflows() -> Mapping[str, BuiltinWorkflowDeclaration]:
+    """Discover all built-in workflows by AST-scanning self-declared `workflow_name` attributes.
+
+    Scans `src/forersi/workflows/**/workflow.py` without importing runtime packages so CLI/TUI
+    startup stays under a millisecond while keeping each workflow class as the single owner of its
+    name, standby capability, and package directory.
+    """
+    if not BUILTIN_WORKFLOWS_ROOT.is_dir():
+        return {}
+
+    parsed_by_class: dict[str, ParsedWorkflowClassNode] = {}
+    ordered_nodes: list[ParsedWorkflowClassNode] = []
+    src_root = BUILTIN_WORKFLOWS_ROOT.parents[1]
+
+    for wf_file in sorted(BUILTIN_WORKFLOWS_ROOT.rglob("workflow.py")):
+        if wf_file.is_symlink() or any(
+            part in SKIPPED_WORKFLOW_COPY_NAMES
+            for part in wf_file.relative_to(BUILTIN_WORKFLOWS_ROOT).parts
+        ):
+            continue
+        rel_parts = wf_file.relative_to(src_root).with_suffix("").parts
+        module_qual = ".".join(rel_parts)
+        for node in parse_workflow_file_classes(
+            wf_file,
+            module_qual=module_qual,
+            package_dir=wf_file.parent.resolve(),
+        ):
+            ordered_nodes.append(node)
+            parsed_by_class[node.class_name] = node
+
+    def resolve_standby(
+        cls_node: ParsedWorkflowClassNode, seen: frozenset[str] = frozenset()
+    ) -> bool:
+        if cls_node.supports_standby is not None:
+            return cls_node.supports_standby
+        for base in cls_node.base_names:
+            if base in ("TaskPoolWorkflow", "LeadCheckerPoolWorkflow"):
+                return True
+            if base == "BaseWorkflow":
+                return False
+            if base not in seen and (parent := parsed_by_class.get(base)) is not None:
+                return resolve_standby(parent, seen | {cls_node.class_name})
+        return False
+
+    def resolve_requires_runtime(
+        cls_node: ParsedWorkflowClassNode,
+        seen: frozenset[str] = frozenset(),
+    ) -> bool:
+        if cls_node.has_agent_roles is not None:
+            return cls_node.has_agent_roles
+        for base in cls_node.base_names:
+            if base not in seen and (parent := parsed_by_class.get(base)) is not None:
+                return resolve_requires_runtime(parent, seen | {cls_node.class_name})
+        return True
+
+    def resolve_checkpoint_module(
+        cls_node: ParsedWorkflowClassNode,
+        seen: frozenset[str] = frozenset(),
+    ) -> str | None:
+        ckpt_py = cls_node.package_dir / "checkpoint.py"
+        if ckpt_py.is_file() and file_defines_function(ckpt_py, "load_checkpoint"):
+            pkg_qual = cls_node.module_qual.rpartition(".")[0]
+            return f"{pkg_qual}.checkpoint:load_checkpoint"
+        for base in cls_node.base_names:
+            if base not in seen and (parent := parsed_by_class.get(base)) is not None:
+                found = resolve_checkpoint_module(parent, seen | {cls_node.class_name})
+                if found is not None:
+                    return found
+        return None
+
+    discovered: dict[str, BuiltinWorkflowDeclaration] = {}
+    for cls_node in ordered_nodes:
+        if not cls_node.workflow_name:
+            continue
+        wf_name = cls_node.workflow_name
+        target = f"{cls_node.module_qual}:{cls_node.class_name}"
+        prior = discovered.get(wf_name)
+        if prior is not None and prior.target != target:
+            raise RuntimeError(
+                f"Duplicate built-in workflow_name {wf_name!r} declared by {prior.target} and {target}."
+            )
+        discovered[wf_name] = BuiltinWorkflowDeclaration(
+            workflow_name=wf_name,
+            class_name=cls_node.class_name,
+            target=target,
+            package_dir=cls_node.package_dir,
+            checkpoint_module=resolve_checkpoint_module(cls_node),
+            supports_standby=resolve_standby(cls_node),
+            requires_agent_runtime=resolve_requires_runtime(cls_node),
+        )
+    return discovered
+
+
+def clear_builtin_workflow_cache() -> None:
+    """Clear the cached `discover_builtin_workflows()` table."""
+    discover_builtin_workflows.cache_clear()
+
+
+def is_builtin_workflow_name(workflow_spec: str) -> bool:
+    """Return True when `workflow_spec` matches a self-declared built-in `workflow_name`."""
+    return workflow_spec.strip() in discover_builtin_workflows()
+
+
+def scan_workflow_file_name(workflow_file: Path) -> str | None:
+    """Extract the self-declared `workflow_name` string literal from `workflow_file`, if present."""
+    if not workflow_file.is_file():
+        return None
+    classes = parse_workflow_file_classes(
+        workflow_file,
+        module_qual=workflow_file.stem,
+        package_dir=workflow_file.parent,
+    )
+    for cls_node in reversed(classes):
+        if cls_node.workflow_name:
+            return cls_node.workflow_name
+    return None
 
 
 def create_workflow_runner(
@@ -128,7 +271,7 @@ def create_workflow_runner(
 def canonicalize_workflow_spec(workflow_spec: str) -> str:
     """Normalize built-in names, workflow directories, `.py` files, and `module:ClassName` specs."""
     spec = workflow_spec.strip()
-    if spec in BUILTIN_WORKFLOWS:
+    if spec in discover_builtin_workflows():
         return spec
 
     module_or_path, sep, class_name = spec.rpartition(":")
@@ -162,7 +305,7 @@ def validate_workflow_spec(workflow_spec: str) -> None:
     workflows succeed without importing full workflow and MCP runtime dependencies twice.
     """
     spec = canonicalize_workflow_spec(workflow_spec)
-    if spec in BUILTIN_WORKFLOWS:
+    if spec in discover_builtin_workflows():
         return
     load_workflow_class(spec)
 
@@ -170,29 +313,32 @@ def validate_workflow_spec(workflow_spec: str) -> None:
 def workflow_supports_standby(workflow_spec: str) -> bool:
     """Return `supports_standby` for `workflow_spec` without importing built-in workflow modules."""
     spec = canonicalize_workflow_spec(workflow_spec)
-    if spec in BUILTIN_STANDBY_SUPPORT:
-        return BUILTIN_STANDBY_SUPPORT[spec]
+    builtins = discover_builtin_workflows()
+    if (decl := builtins.get(spec)) is not None:
+        return decl.supports_standby
     return load_workflow_class(spec).supports_standby
 
 
 def workflow_requires_agent_runtime(workflow_spec: str) -> bool:
     """Return True when `workflow_spec` registers at least one native CLI agent role."""
     spec = canonicalize_workflow_spec(workflow_spec)
-    if spec in BUILTIN_WORKFLOWS:
-        return True
+    builtins = discover_builtin_workflows()
+    if (decl := builtins.get(spec)) is not None:
+        return decl.requires_agent_runtime
     return bool(load_workflow_class(spec).agent_roles)
 
 
 def validate_saved_workflow_session(workflow_spec: str, session_directory: Path) -> None:
-    """Validate persisted stores for `session_directory` without heavy built-in workflow imports."""
+    """Validate persisted stores for `session_directory` without unnecessary runtime imports."""
     spec = canonicalize_workflow_spec(workflow_spec)
-    if spec in ("default", "inference"):
+    decl = discover_builtin_workflows().get(spec)
+    if decl is not None and decl.checkpoint_module is not None:
         from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-        from forersi.workflows.default.checkpoint import load_checkpoint
 
         BaseWorkflow.validate_saved_session(session_directory)
+        load_ckpt = resolve_name(decl.checkpoint_module)
         try:
-            load_checkpoint(session_directory)
+            load_ckpt(session_directory)
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise ValueError(
                 f"Session {session_directory.name!r} uses an incompatible or corrupted saved format "
@@ -210,13 +356,14 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
         workflow dir / `.py`    --> `canonicalize_workflow_spec` -> `load_workflow_class_from_file`
         `<file.py>:ClassName`   --> `load_workflow_class_from_file`
         `module:ClassName`      --> add cwd & project root to `sys.path` --> `pkgutil.resolve_name`
-        built-in name           --> `BUILTIN_WORKFLOWS[spec]`            --> `pkgutil.resolve_name`
+        built-in name           --> `discover_builtin_workflows()[spec]` --> `pkgutil.resolve_name`
         plugin name             --> `entry_points(group="forersi.workflows")` --> `plugin.load()`
             --> verify concrete `BaseWorkflow` subclass with non-empty `workflow_name`
     """
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
     spec = canonicalize_workflow_spec(workflow_spec)
+    builtins = discover_builtin_workflows()
     target: object
     module_or_path, sep, class_name = spec.rpartition(":")
     has_class_suffix = bool(
@@ -235,8 +382,8 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
             target = resolve_name(spec)
         except (ImportError, AttributeError, ValueError) as error:
             raise ValueError(f"Cannot load workflow {workflow_spec!r}: {error}") from error
-    elif spec in BUILTIN_WORKFLOWS:
-        target = resolve_name(BUILTIN_WORKFLOWS[spec])
+    elif (decl := builtins.get(spec)) is not None:
+        target = resolve_name(decl.target)
     else:
         plugins = {item.name: item for item in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
         plugin = plugins.get(spec)
@@ -342,9 +489,7 @@ def load_workflow_class_from_file(
     if class_name:
         target = getattr(module, class_name, None)
         if target is None:
-            raise ValueError(
-                f"Workflow file {resolved_file} does not define class {class_name!r}."
-            )
+            raise ValueError(f"Workflow file {resolved_file} does not define class {class_name!r}.")
     else:
         candidates = [
             obj
@@ -429,7 +574,7 @@ def resolve_workflow_source_file(candidate: Path, *, original_spec: str) -> Path
 def available_workflow_names() -> list[str]:
     """Return sorted built-in and entry-point workflow names for CLI error messages."""
     plugins = {item.name for item in entry_points(group=WORKFLOW_ENTRY_POINT_GROUP)}
-    return sorted({*BUILTIN_WORKFLOWS, *plugins})
+    return sorted({*discover_builtin_workflows(), *plugins})
 
 
 def ensure_project_import_paths() -> None:
@@ -539,7 +684,7 @@ def resolve_local_workflow_directory(
             return expanded.resolve().parent
         return None
     cleaned = spec.strip()
-    if not cleaned or cleaned in BUILTIN_WORKFLOWS:
+    if not cleaned or cleaned in discover_builtin_workflows():
         return None
     module_or_path, sep, class_name = cleaned.rpartition(":")
     has_class_suffix = bool(
@@ -623,3 +768,88 @@ def sanitize_archive_slug(raw_name: str) -> str:
     chars = [ch if ch.isalnum() or ch in ("-", "_") else "-" for ch in raw_name.strip()]
     collapsed = "".join(chars).strip("-")
     return collapsed[:40] or "workflow"
+
+
+def parse_workflow_file_classes(
+    workflow_file: Path,
+    *,
+    module_qual: str,
+    package_dir: Path,
+) -> list[ParsedWorkflowClassNode]:
+    """Parse top-level class declarations from `workflow_file` via Python `ast` without importing."""
+    try:
+        tree = ast.parse(workflow_file.read_text(encoding="utf-8"), filename=str(workflow_file))
+    except (OSError, UnicodeError, SyntaxError):
+        return []
+
+    results: list[ParsedWorkflowClassNode] = []
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.ClassDef):
+            continue
+        base_names: list[str] = []
+        for base in stmt.bases:
+            unwrapped = base.value if isinstance(base, ast.Subscript) else base
+            if isinstance(unwrapped, ast.Name):
+                base_names.append(unwrapped.id)
+            elif isinstance(unwrapped, ast.Attribute):
+                base_names.append(unwrapped.attr)
+        if not base_names:
+            continue
+
+        declared_name: str | None = None
+        declared_standby: bool | None = None
+        has_roles: bool | None = None
+        for member in stmt.body:
+            attr_name: str | None = None
+            value_node: ast.expr | None = None
+            if (
+                isinstance(member, ast.Assign)
+                and len(member.targets) == 1
+                and isinstance(member.targets[0], ast.Name)
+            ):
+                attr_name = member.targets[0].id
+                value_node = member.value
+            elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                attr_name = member.target.id
+                value_node = member.value
+            if attr_name is None or value_node is None:
+                continue
+            if (
+                attr_name == "workflow_name"
+                and isinstance(value_node, ast.Constant)
+                and isinstance(value_node.value, str)
+                and value_node.value.strip()
+            ):
+                declared_name = value_node.value.strip()
+            elif (
+                attr_name == "supports_standby"
+                and isinstance(value_node, ast.Constant)
+                and isinstance(value_node.value, bool)
+            ):
+                declared_standby = value_node.value
+            elif attr_name == "agent_roles" and isinstance(value_node, ast.Dict):
+                has_roles = len(value_node.keys) > 0
+
+        results.append(
+            ParsedWorkflowClassNode(
+                class_name=stmt.name,
+                module_qual=module_qual,
+                package_dir=package_dir,
+                base_names=tuple(base_names),
+                workflow_name=declared_name,
+                supports_standby=declared_standby,
+                has_agent_roles=has_roles,
+            )
+        )
+    return results
+
+
+def file_defines_function(python_file: Path, function_name: str) -> bool:
+    """Return True when `python_file` defines a top-level `def <function_name>(...)`."""
+    try:
+        tree = ast.parse(python_file.read_text(encoding="utf-8"), filename=str(python_file))
+    except (OSError, UnicodeError, SyntaxError):
+        return False
+    return any(
+        isinstance(stmt, ast.FunctionDef) and stmt.name == function_name for stmt in tree.body
+    )

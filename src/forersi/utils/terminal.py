@@ -17,6 +17,7 @@ from importlib.metadata import distribution
 from itertools import count
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
+from weakref import WeakKeyDictionary
 
 from forersi.config import Config, user_state_dir
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -95,7 +96,14 @@ class TerminalRpcConnection:
             pass
 
 
-RPC_POOLS: dict[tuple[int, str], deque[TerminalRpcConnection]] = {}
+RPC_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, deque[TerminalRpcConnection]]] = (
+    WeakKeyDictionary()
+)
+
+
+def socket_path_fits_unix_limit(socket_path: Path) -> bool:
+    """Return True when `socket_path`'s UTF-8 byte length fits POSIX `sun_path` limits."""
+    return len(os.fsencode(socket_path)) < 100
 
 
 async def call_terminal_rpc(
@@ -117,18 +125,19 @@ async def call_terminal_rpc(
     if os.name == "nt":
         return None
     socket_path = terminal_socket_path(session)
-    if len(str(socket_path)) >= 100 or not socket_path.exists():
+    if not socket_path_fits_unix_limit(socket_path) or not socket_path.exists():
         return None
 
-    pool_key = (id(asyncio.get_running_loop()), session)
-    pool = RPC_POOLS.setdefault(pool_key, deque())
+    loop = asyncio.get_running_loop()
+    loop_pools = RPC_POOLS.setdefault(loop, {})
+    pool = loop_pools.setdefault(session, deque())
     for _ in range(2):
         conn = pool.popleft() if pool else None
         reused = conn is not None
         if conn is None:
             try:
                 conn = await open_keepalive_rpc_connection(socket_path)
-            except (OSError, ValueError, subprocess.CalledProcessError):
+            except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
                 return None
         try:
             result = await conn.request(method, params)
@@ -138,11 +147,14 @@ async def call_terminal_rpc(
             else:
                 await conn.close()
             raise
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             await conn.close()
             if reused:
                 continue
             return None
+        except BaseException:
+            await conn.close()
+            raise
         if len(pool) < MAX_IDLE_RPC_CONNECTIONS and not conn.reader.at_eof():
             pool.append(conn)
         else:
@@ -156,7 +168,7 @@ def can_subscribe_terminal_events(session: str) -> bool:
     if os.name == "nt":
         return False
     socket_path = terminal_socket_path(session)
-    return len(str(socket_path)) < 100 and socket_path.exists()
+    return socket_path_fits_unix_limit(socket_path) and socket_path.exists()
 
 
 async def subscribe_terminal_events(
@@ -187,8 +199,9 @@ async def subscribe_terminal_events(
 
 async def close_terminal_rpc_session(session: str) -> None:
     """Close and evict any pooled persistent RPC sockets cached for `session`."""
-    loop_id = id(asyncio.get_running_loop())
-    pool = RPC_POOLS.pop((loop_id, session), None)
+    loop = asyncio.get_running_loop()
+    loop_pools = RPC_POOLS.get(loop)
+    pool = loop_pools.pop(session, None) if loop_pools is not None else None
     if pool:
         await asyncio.gather(*(conn.close() for conn in pool), return_exceptions=True)
 
@@ -238,9 +251,14 @@ async def run_terminal(
         ["session", "delete", "--"],
     ):
         await close_terminal_rpc_session(arguments[3])
-    elif session is None and len(arguments) >= 3 and arguments[:2] in (
-        ["session", "stop"],
-        ["session", "delete"],
+    elif (
+        session is None
+        and len(arguments) >= 3
+        and arguments[:2]
+        in (
+            ["session", "stop"],
+            ["session", "delete"],
+        )
     ):
         await close_terminal_rpc_session(arguments[-1])
 

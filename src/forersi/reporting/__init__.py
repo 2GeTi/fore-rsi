@@ -73,9 +73,7 @@ def compute_ancestors_map(items: Sequence[ExplorationItem]) -> dict[str, frozens
     }
     ancestors_by_id: dict[str, frozenset[str]] = {}
 
-    def resolve_ancestors(
-        node_id: str, visiting: frozenset[str] = frozenset()
-    ) -> frozenset[str]:
+    def resolve_ancestors(node_id: str, visiting: frozenset[str] = frozenset()) -> frozenset[str]:
         if node_id in ancestors_by_id:
             return ancestors_by_id[node_id]
         direct = parents_by_id.get(node_id, ())
@@ -226,7 +224,12 @@ def relative_improvement_percent(
     Shared by `#0` baseline comparisons and direct-parent delta columns in `WorkProgressApp`.
     Returns `None` for failed/reference runs or when `reference_value` is missing or zero.
     """
-    if result.status != "valid" or result.value is None or reference_value is None or reference_value == 0:
+    if (
+        result.status != "valid"
+        or result.value is None
+        or reference_value is None
+        or reference_value == 0
+    ):
         return None
     change = (
         result.value - reference_value
@@ -253,12 +256,7 @@ def speedup_multiplier(
     baseline: MeasuredBaseline | None,
 ) -> float | None:
     """Return positive performance multiplier vs `baseline` (`> 1.0` = better), or `None`."""
-    if (
-        result.value is None
-        or result.value <= 0
-        or baseline is None
-        or baseline.value <= 0
-    ):
+    if result.value is None or result.value <= 0 or baseline is None or baseline.value <= 0:
         return None
     if result.direction == "higher":
         return result.value / baseline.value
