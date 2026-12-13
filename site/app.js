@@ -99,19 +99,14 @@
     renderArchBlueprintSvg();
   }
 
-  function svgDefs() {
+  function svgDefs(ns) {
+    const p = ns || "g";
     return (
       "<defs>" +
-        '<filter id="cardShadow" x="-6%" y="-6%" width="112%" height="120%">' +
-          '<feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#090d16" flood-opacity="0.042"/>' +
-        "</filter>" +
-        '<filter id="tierActiveShadow" x="-8%" y="-8%" width="116%" height="124%">' +
-          '<feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#090d16" flood-opacity="0.075"/>' +
-        "</filter>" +
-        '<pattern id="microGrid" width="16" height="16" patternUnits="userSpaceOnUse">' +
+        '<pattern id="' + p + '-microGrid" width="16" height="16" patternUnits="userSpaceOnUse">' +
           '<path d="M 16 0 L 0 0 0 16" fill="none" stroke="#f2f4f8" stroke-width="1"/>' +
         "</pattern>" +
-        '<linearGradient id="frontierWash" x1="0" y1="0" x2="0" y2="1">' +
+        '<linearGradient id="' + p + '-frontierWash" x1="0" y1="0" x2="0" y2="1">' +
           '<stop offset="0%" stop-color="#1668dc" stop-opacity="0.11"/>' +
           '<stop offset="100%" stop-color="#1668dc" stop-opacity="0.008"/>' +
         "</linearGradient>" +
@@ -129,14 +124,16 @@
       const act = activeTier === id;
       const stroke = act ? "#090d16" : "#dfe3ec";
       const sw = act ? "1.5" : "1.1";
-      const flt = act ? "url(#tierActiveShadow)" : "url(#cardShadow)";
+      const shY = act ? (y + 3) : (y + 1.6);
+      const shOp = act ? "0.06" : "0.028";
       const dotFill = act ? "#1668dc" : "#94a3b8";
       const tagBg = act ? "#f0f6ff" : "#f5f6f9";
       const tagBd = act ? "#cfe0fc" : "#e4e7ee";
       const tagFg = act ? "#1668dc" : "#475569";
       const tagX = 544 - tagW;
       return (
-        '<g class="bp-tier" data-tier="' + id + '" style="cursor:pointer" filter="' + flt + '">' +
+        '<g class="bp-tier" data-tier="' + id + '" style="cursor:pointer">' +
+          '<rect x="18" y="' + shY + '" width="544" height="' + h + '" rx="10" fill="#090d16" fill-opacity="' + shOp + '"/>' +
           '<rect x="18" y="' + y + '" width="544" height="' + h + '" rx="10" fill="#ffffff" stroke="' + stroke + '" stroke-width="' + sw + '"/>' +
           '<circle cx="35" cy="' + (y + 21) + '" r="3.4" fill="' + dotFill + '"/>' +
           '<text x="47" y="' + (y + 25) + '" font-size="12.8" font-weight="700" fill="#090d16">' + esc(headText) + "</text>" +
@@ -174,7 +171,7 @@
       );
     }
 
-    let out = svgDefs();
+    let out = svgDefs("bp");
 
     // Tier 1: Concrete Task Execution + Feedback Loop + Watchdog
     out +=
@@ -228,9 +225,10 @@
   }
 
   /* Precision Vector Step-Frontier & Profiler-Grade Multi-Role Trace */
-  function renderProgressCurveSvg(curveId, prog, selId) {
+  function renderProgressCurveSvg(curveId, prog, selId, ns) {
+    const p = ns || "curve";
     const C = CURVES[curveId] || CURVES.sglang;
-    if (!C) return svgDefs();
+    if (!C) return svgDefs(p);
     const zh = lang === "zh";
     const padL = 136;
     const padR = 44;
@@ -249,7 +247,7 @@
       return Math.round((botY - norm * plotH) * 10) / 10;
     }
 
-    let out = svgDefs();
+    let out = svgDefs(p);
 
     // Header & Minimal Instrument Legend
     out +=
@@ -262,7 +260,7 @@
 
     // Micro-grid Plot Canvas
     out +=
-      '<rect x="' + padL + '" y="' + topY + '" width="' + plotW + '" height="' + plotH + '" rx="4" fill="url(#microGrid)" stroke="#e6e9f0" stroke-width="1"/>';
+      '<rect x="' + padL + '" y="' + topY + '" width="' + plotW + '" height="' + plotH + '" rx="4" fill="url(#' + p + '-microGrid)" stroke="#e6e9f0" stroke-width="1"/>';
 
     for (let g = 1; g < 3; g++) {
       const gy = (topY + (plotH * g) / 3).toFixed(1);
@@ -303,7 +301,7 @@
       const lastY = yOf(valid[valid.length - 1].val);
       lineD += " L " + endX + " " + lastY;
       areaD += " L " + endX + " " + lastY + " L " + endX + " " + botY + " Z";
-      out += '<path d="' + areaD + '" fill="url(#frontierWash)"/>';
+      out += '<path d="' + areaD + '" fill="url(#' + p + '-frontierWash)"/>';
       out += '<path d="' + lineD + '" fill="none" stroke="#1668dc" stroke-width="2"/>';
     }
 
@@ -488,10 +486,10 @@
       }).join("");
 
       const svg = document.getElementById("wt-svg");
-      let out = svgDefs();
+      let out = svgDefs("wt");
 
       if (isCurve) {
-        svg.innerHTML = renderProgressCurveSvg("sglang", 1.0, "5");
+        svg.innerHTML = renderProgressCurveSvg("sglang", 1.0, "5", "wt");
         let rowsHtml = "";
         W.rows.forEach(function (r) {
           const isBest = r[0].indexOf("#5") === 0;
@@ -514,7 +512,8 @@
         const w2p = easeOut((t - 15.6) / 0.45);
         if (w1p > 0.01) {
           out +=
-            '<g opacity="' + w1p.toFixed(3) + '" transform="translate(0,' + ((1 - w1p) * -5).toFixed(1) + ')" filter="url(#cardShadow)">' +
+            '<g opacity="' + w1p.toFixed(3) + '" transform="translate(0,' + ((1 - w1p) * -5).toFixed(1) + ')">' +
+              '<rect x="18" y="9.5" width="214" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
               '<rect x="18" y="8" width="214" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
               '<text x="29" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd1) + "</text>" +
             "</g>";
@@ -522,7 +521,8 @@
         if (w2p > 0.01) {
           out += drawAnimatedEdge(232, 20, 272, 20, "#94a3b8", (t - 15.6) / 0.4, true);
           out +=
-            '<g opacity="' + w2p.toFixed(3) + '" transform="translate(0,' + ((1 - w2p) * -5).toFixed(1) + ')" filter="url(#cardShadow)">' +
+            '<g opacity="' + w2p.toFixed(3) + '" transform="translate(0,' + ((1 - w2p) * -5).toFixed(1) + ')">' +
+              '<rect x="272" y="9.5" width="220" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
               '<rect x="272" y="8" width="220" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
               '<text x="283" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(W.wd2) + "</text>" +
             "</g>";
@@ -557,7 +557,8 @@
           const pulse = n.kind === "active" ? (0.32 + 0.38 * Math.sin(t * 5.2)).toFixed(2) : "0";
           const yOff = ((1 - p) * 8).toFixed(1);
 
-          out += '<g opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')" filter="url(#cardShadow)">';
+          out += '<g opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
+          out += '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>';
           if (isWin) {
             out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#0d9468" stroke-width="1.35" opacity="0.28"/>';
           }
@@ -615,7 +616,8 @@
           if (cp <= 0.01) return;
           const xyw = coords[idx];
           out +=
-            '<g opacity="' + cp.toFixed(3) + '" transform="translate(' + xyw[0] + "," + (xyw[1] + (1 - cp) * 7) + ')" filter="url(#cardShadow)">' +
+            '<g opacity="' + cp.toFixed(3) + '" transform="translate(' + xyw[0] + "," + (xyw[1] + (1 - cp) * 7) + ')">' +
+              '<rect y="1.6" width="' + xyw[2] + '" height="66" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
               '<rect width="' + xyw[2] + '" height="66" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
               '<circle cx="13" cy="18" r="2.6" fill="#1668dc"/>' +
               '<text x="21" y="22" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="650" fill="#090d16">' + esc(item[0]) + "</text>" +
@@ -797,12 +799,14 @@
     let topWatchdogs = "";
     if (sc.id !== "rsi") {
       topWatchdogs =
-        '<g filter="url(#cardShadow)">' +
+        "<g>" +
+          '<rect x="18" y="9.5" width="210" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
           '<rect x="18" y="8" width="210" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
           '<text x="29" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(L.wd1) + "</text>" +
         "</g>" +
         drawEdge(228, 20, 266, 20, "#94a3b8", true) +
-        '<g filter="url(#cardShadow)">' +
+        "<g>" +
+          '<rect x="266" y="9.5" width="212" height="24" rx="5" fill="#090d16" fill-opacity="0.028"/>' +
           '<rect x="266" y="8" width="212" height="24" rx="5" fill="#f7f8fb" stroke="#dfe3ec" stroke-width="1.05"/>' +
           '<text x="277" y="23.5" font-size="10.6" font-weight="600" fill="#334155">' + esc(L.wd2) + "</text>" +
         "</g>";
@@ -861,7 +865,8 @@
       const lines = n.card[lang];
 
       nodes +=
-        '<g class="g-node" data-nid="' + esc(n.id) + '" transform="translate(' + n.x + "," + ny + ')" filter="url(#cardShadow)">' +
+        '<g class="g-node" data-nid="' + esc(n.id) + '" transform="translate(' + n.x + "," + ny + ')">' +
+          '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
           (sel ? '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#1668dc" stroke-width="1.35" stroke-opacity="0.32"/>' : "") +
           '<rect class="n-box" width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (sel || isWin ? "1.6" : "1.15") + '"' + (n.kind === "rejected" ? ' stroke-dasharray="3.5 2.5"' : "") + "/>" +
           '<circle cx="13" cy="17" r="2.6" fill="' + dotColor + '"/>' +
@@ -873,7 +878,7 @@
         "</g>";
     });
 
-    return svgDefs() + topWatchdogs + edges + nodes;
+    return svgDefs("tui") + topWatchdogs + edges + nodes;
   }
 
   function mapLightTeamDot(hex) {
@@ -886,7 +891,7 @@
     const T = sc.team;
     const cols = T.cols[lang];
     let svg =
-      svgDefs() +
+      svgDefs("tui") +
       '<text x="20" y="24" font-size="11.6" font-weight="650" fill="#64748b">' + esc(cols[0]) + "</text>" +
       '<text x="348" y="24" font-size="11.6" font-weight="650" fill="#64748b">' + esc(cols[1]) + "</text>" +
       '<text x="706" y="24" font-size="11.6" font-weight="650" fill="#64748b">' + esc(cols[2]) + "</text>";
@@ -896,7 +901,8 @@
         const y = y0 + idx * step;
         const dot = mapLightTeamDot(item[3]);
         svg +=
-          '<g transform="translate(' + x + "," + y + ')" filter="url(#cardShadow)">' +
+          '<g transform="translate(' + x + "," + y + ')">' +
+            '<rect y="1.6" width="' + w + '" height="64" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
             '<rect width="' + w + '" height="64" rx="7" fill="#ffffff" stroke="#dce0ea" stroke-width="1.15"/>' +
             '<circle cx="13" cy="17.5" r="2.6" fill="' + dot + '"/>' +
             '<text x="21" y="21.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" font-weight="650" fill="#090d16">' + esc(item[0]) + "</text>" +
@@ -1028,7 +1034,7 @@
       upperTab === "dag"
         ? renderDag(sc)
         : upperTab === "curve"
-          ? renderProgressCurveSvg(sc.id, 1.0, selectedNodeId)
+          ? renderProgressCurveSvg(sc.id, 1.0, selectedNodeId, "tui")
           : renderTeam(sc);
     svg.querySelectorAll(".g-node").forEach(function (el) {
       el.addEventListener("click", function () {
