@@ -554,13 +554,8 @@ class ExplorationSubflow(ExplorerPoolBase):
     async def execute_slot_round(self, slot: ExplorerSlot) -> RoundDecision:
         """Execute the highest-priority unit of work (`ready_to_conclude` first, else new round)."""
         if slot.stage == "select_direction" or slot.item_id is None:
-            if self.should_park_surplus(slot):
-                await self.park_slot_dormant(slot)
-                return "task_stopped"
-
-            # Priority 1: Immediately conclude any finished experiment from the async pool!
-            # Defer any held `required_parent_exploration_id` onto `pending_continuation_parents`
-            # so `continue_exploration` never starves settled measurements waiting in `ready_to_conclude`.
+            # Priority 1: Immediately conclude any finished experiment from the async pool before
+            # parking surplus slots, so quota downscales never starve already-measured nodes.
             if (
                 slot.direction_feedback is None
                 and (
@@ -572,6 +567,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                 slot.enter_conclude(ready_id)
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, ready_id)
+
+            if self.should_park_surplus(slot):
+                await self.park_slot_dormant(slot)
+                return "task_stopped"
 
             # Priority 1.2: Fast-bounced pre-measurement repairs resume directly in `implement_item`
             # without waiting on new-direction backpressure or running a redundant conclusion turn.
@@ -616,9 +615,6 @@ class ExplorationSubflow(ExplorerPoolBase):
             async with self.llm_step_gate(slot):
                 if slot.round_started_at is None:
                     slot.round_started_at = self.workflow.task.elapsed_seconds
-                explorer = await self.ensure_slot_explorer(slot)
-                if explorer is None:
-                    return "task_stopped"
                 await self.replace_reconfigured_slot_member(slot)
                 explorer = await self.ensure_slot_explorer(slot)
                 if explorer is None:
@@ -699,8 +695,12 @@ class ExplorationSubflow(ExplorerPoolBase):
             if slot.stage == "implement":
                 async with self.llm_step_gate(slot):
                     if item_id != BASELINE_ID:
-                        await self.replace_reconfigured_slot_member(slot)
-                    explorer = await self.ensure_slot_explorer(slot)
+                        await self.replace_reconfigured_slot_member(
+                            slot, allow_over_quota=True
+                        )
+                    explorer = await self.ensure_slot_explorer(
+                        slot, allow_over_quota=True
+                    )
                     if explorer is None:
                         if item_id == BASELINE_ID:
                             self.mark_baseline_settled()
@@ -727,8 +727,12 @@ class ExplorationSubflow(ExplorerPoolBase):
 
             async with self.llm_step_gate(slot):
                 if item_id != BASELINE_ID:
-                    await self.replace_reconfigured_slot_member(slot)
-                explorer = await self.ensure_slot_explorer(slot)
+                    await self.replace_reconfigured_slot_member(
+                        slot, allow_over_quota=True
+                    )
+                explorer = await self.ensure_slot_explorer(
+                    slot, allow_over_quota=True
+                )
                 if explorer is None:
                     if item_id == BASELINE_ID:
                         self.mark_baseline_settled()

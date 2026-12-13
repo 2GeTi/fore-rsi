@@ -1028,7 +1028,7 @@ class BaseWorkflow(ABC):
 
     def publish_agent_states(self, *, paused_all: bool = False) -> None:
         """Persist `<session>/runtime/agent_states.json` for real-time `Agent team` visualization."""
-        if self.standby or self.storage_abandoned or (self.shutting_down and not paused_all):
+        if self.storage_abandoned or (self.shutting_down and not paused_all):
             return
         states_file = self.runtime_directory / "agent_states.json"
         members: list[dict[str, object]] = []
@@ -1064,6 +1064,20 @@ class BaseWorkflow(ABC):
                         "transcript_path": str(files[-1]) if files else None,
                     }
                 )
+        if self.standby and states_file.is_file():
+            live_keys = {(m["workgroup"], m["agent"]) for m in members}
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                existing = json.loads(states_file.read_text(encoding="utf-8"))
+                raw_members = existing.get("members") if isinstance(existing, dict) else None
+                if isinstance(raw_members, list):
+                    for entry in raw_members:
+                        if (
+                            isinstance(entry, dict)
+                            and (entry.get("workgroup"), entry.get("agent")) not in live_keys
+                        ):
+                            if paused_all and entry.get("state") != "failed":
+                                entry["state"] = "paused"
+                            members.append(entry)
         if paused_all and not members:
             if not states_file.is_file():
                 return

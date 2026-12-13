@@ -148,6 +148,7 @@ class WorkflowRunner:
             self.workflow.stop_reason = saved_reason
         self.workflow.on_resumed = self.activate_running_state
         self.host_process: psutil.Process | None = None
+        self.host_cancelled = False
 
     def activate_running_state(self) -> None:
         """Transition a standby host to active `RUNNING` in `runtime/workflow.json` once resumed."""
@@ -198,6 +199,8 @@ class WorkflowRunner:
                     on_started()
                 outcome = await self.run_supervised_workflow(workspace_id, process, stop_request)
         except BaseException as error:
+            if isinstance(error, asyncio.CancelledError):
+                self.host_cancelled = True
             # Invariant: never recreate `runtime/workflow.json` if the session directory was deleted
             # or superseded by another host while this process was shutting down.
             if not self.workflow.storage_abandoned and self.record_path.is_file():
@@ -859,7 +862,10 @@ class WorkflowRunner:
                 await asyncio.wait((workflow,))
             finally:
                 watcher.cancel()
-        return WorkflowState.STOPPED if workflow.cancelled() else workflow.result()
+        if workflow.cancelled():
+            self.host_cancelled = True
+            return WorkflowState.STOPPED
+        return workflow.result()
 
     def owns_session_record(self, host_pid: int) -> bool:
         """Return False if `self.record_path` was deleted or replaced by a different host PID."""

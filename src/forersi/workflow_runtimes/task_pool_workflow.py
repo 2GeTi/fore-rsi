@@ -24,18 +24,19 @@ from typing import Any, ClassVar, Literal, TypeVar
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
+from forersi.agent_runtimes.base_runtime import member_pane_key
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     format_token_count,
     format_usd,
 )
-from forersi.config import AgentConfig, WorkflowConfig, user_pricing_path
+from forersi.config import AgentConfig, Config, WorkflowConfig, user_pricing_path
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.reporting.task_report import write_task_report
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
-from forersi.utils.terminal import run_terminal
+from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
     TURN_RUNTIME_EXCEPTIONS,
@@ -137,6 +138,10 @@ class TaskPoolWorkflow(BaseWorkflow):
 
         if self.standby:
             expected_coord = saved_coordinator_name or coordinator_class.role_name.lower()
+            coord_key = member_pane_key(
+                self.workgroups.global_workgroup.workgroup_name, expected_coord
+            )
+            await self.focus_work_progress_if_viewing_key(coord_key)
             coordinator, _ = await asyncio.gather(
                 self.start_entry_agent(
                     coordinator_class,
@@ -156,6 +161,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     ),
                 ),
             )
+            coordinator.on_entry_activated = self.on_standby_coordinator_activated
         else:
             coordinator = await self.start_entry_agent(
                 coordinator_class,
@@ -184,6 +190,72 @@ class TaskPoolWorkflow(BaseWorkflow):
         if not self.standby:
             self.save_checkpoint()
         return coordinator
+
+    async def focus_work_progress_if_viewing_key(self, managed_key: str) -> None:
+        """Move attached viewport focus back to `Work progress` before mounting `managed_key` in standby `PAUSED`.
+
+        Ensures a session transitioning directly from active execution into `standby` presents
+        `Work progress` while `coordinator` rests dormant in `PAUSED`, so clicking `coordinator`
+        in the sidebar reliably emits `pane.focused` and wakes its interactive CLI into `READY`.
+        """
+        session_name = self.session_directory.name
+        with suppress(Exception):
+            snapshot = await terminal_session_snapshot(session_name)
+            if snapshot is None:
+                return
+            raw_viewed = snapshot.get("viewed_pane_ids")
+            raw_panes = snapshot.get("panes")
+            if not isinstance(raw_viewed, list) or not isinstance(raw_panes, list):
+                return
+            viewed_ids = {str(v) for v in raw_viewed}
+            coord_pane_id = next(
+                (
+                    str(entry["pane_id"])
+                    for entry in raw_panes
+                    if isinstance(entry, dict)
+                    and entry.get("managed_key") == managed_key
+                    and entry.get("pane_id")
+                ),
+                None,
+            )
+            if coord_pane_id is None or coord_pane_id not in viewed_ids:
+                return
+            progress_pane_id = next(
+                (
+                    str(entry["pane_id"])
+                    for entry in raw_panes
+                    if isinstance(entry, dict)
+                    and entry.get("managed_key") == Config.WORK_PROGRESS_PANE_KEY
+                    and entry.get("pane_id")
+                ),
+                None,
+            )
+            if (
+                progress_pane_id
+                and progress_pane_id != coord_pane_id
+                and await call_terminal_rpc(
+                    session_name, "pane.focus", {"pane_id": progress_pane_id}
+                )
+                is None
+            ):
+                await run_terminal(
+                    ["pane", "focus", progress_pane_id], session_name, capture_output=True
+                )
+
+    def on_standby_coordinator_activated(self) -> None:
+        """Greet and orient the user when clicking the dormant `PAUSED` Coordinator wakes it to `READY`."""
+        if (
+            self.shutting_down
+            or self.active_event.is_set()
+            or self.resume_guidance_sent
+            or (
+                self.task.current_task is None
+                and self.task.recorded_stop is None
+                and not self.stop_reason
+            )
+        ):
+            return
+        self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
@@ -400,32 +472,34 @@ class TaskPoolWorkflow(BaseWorkflow):
                 f"; accumulated usage: {format_token_count(self.task.used_tokens)} tokens"
                 f"{cost_suffix}"
             )
+        recorded_stop = self.task.recorded_stop
+        reason = (
+            recorded_stop.reason
+            if recorded_stop is not None
+            else (self.stop_reason or default_completion_reason)
+        )
+        if recorded_stop is None:
+            next_action = idle_resume_actions
+        elif recorded_stop.cause == "operator":
+            next_action = (
+                "call `resume_workflow` to continue under the current task, or `submit_task` "
+                "to revise requirements."
+            )
+        elif recorded_stop.cause in ("deadline", "budget"):
+            next_action = (
+                "call `submit_task` with an updated `time_budget`, `token_budget`, "
+                "or `cost_budget` to continue."
+            )
+        else:
+            next_action = (
+                "call `submit_task` with updated `stop_conditions` or budgets to continue."
+            )
         if self.standby:
             mode = (
-                "Session opened in standby inspection mode. Team execution is paused until "
-                "the user asks to continue (call `resume_workflow` or `submit_task`)."
+                f"Session is paused in standby ({reason}). Team execution remains paused until "
+                f"the user confirms how to proceed; once confirmed, {next_action}"
             )
         elif needs_operator_update:
-            recorded_stop = self.task.recorded_stop
-            reason = (
-                recorded_stop.reason if recorded_stop is not None else default_completion_reason
-            )
-            if recorded_stop is None:
-                next_action = idle_resume_actions
-            elif recorded_stop.cause == "operator":
-                next_action = (
-                    "call `resume_workflow` to continue under the current task, or `submit_task` "
-                    "to revise requirements."
-                )
-            elif recorded_stop.cause in ("deadline", "budget"):
-                next_action = (
-                    "call `submit_task` with an updated `time_budget`, `token_budget`, "
-                    "or `cost_budget` to continue."
-                )
-            else:
-                next_action = (
-                    "call `submit_task` with updated `stop_conditions` or budgets to continue."
-                )
             mode = (
                 f"Session resumed in interactive mode ({reason}). Wait for the user's "
                 f"instructions, then {next_action}"
@@ -448,6 +522,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         ):
             return
         self.resume_guidance_sent = True
+        coordinator.inbox = [
+            entry
+            for entry in coordinator.inbox
+            if not str(entry.get("message", "")).startswith("[Session recovery]")
+        ]
         notice = self.build_resume_notice(needs_operator_update=True)
         prompt = (
             f"{notice}\n\n"

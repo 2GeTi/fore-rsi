@@ -435,11 +435,14 @@ class ExplorerPoolBase:
         self.has_fast_fix_implementations()
         self.has_pending_implementations()
         has_pending_continuations = self.has_continuation_parents()
+        conclude_authors = self.conclude_author_names()
         waiting_authors = self.waiting_author_names()
         dormant_candidates = sorted(
             (s for s in self.slots.values() if s.dormant),
             key=lambda s: (
-                0 if s.explorer_name in waiting_authors else 1,
+                0
+                if s.explorer_name in conclude_authors
+                else (1 if s.explorer_name in waiting_authors else 2),
                 explorer_sort_key(s.explorer_name),
             ),
         )
@@ -528,16 +531,38 @@ class ExplorerPoolBase:
                 len(active_slots) + unclaimed_conclude_total + priority2_demand,
             )
             if quota == "unlimited"
-            else quota
+            else max(quota, len(active_slots) + unclaimed_conclude_total)
         )
         while len(active_slots) < target_count and not self.workflow.task.should_stop:
-            cand_name = dormant_candidates[0].explorer_name if dormant_candidates else None
+            over_quota = quota != "unlimited" and len(active_slots) >= quota
+            if over_quota:
+                dormant_match_idx = next(
+                    (
+                        idx
+                        for idx, cand in enumerate(dormant_candidates)
+                        if self.next_claimable_conclusion_id(
+                            cand.explorer_name, excluded_ids=claimed_conclude_ids
+                        )
+                        is not None
+                    ),
+                    None,
+                )
+                cand_name = (
+                    dormant_candidates[dormant_match_idx].explorer_name
+                    if dormant_match_idx is not None
+                    else None
+                )
+            else:
+                dormant_match_idx = 0 if dormant_candidates else None
+                cand_name = dormant_candidates[0].explorer_name if dormant_candidates else None
             claim_conclude = self.next_claimable_conclusion_id(
                 cand_name, excluded_ids=claimed_conclude_ids
             )
+            if over_quota and claim_conclude is None:
+                break
             claim_impl = (
                 None
-                if claim_conclude is not None
+                if claim_conclude is not None or over_quota
                 else self.next_claimable_implementation_id(
                     cand_name,
                     excluded_ids=claimed_impl_ids,
@@ -555,13 +580,16 @@ class ExplorerPoolBase:
                 and self.has_idle_search_slots()
             ):
                 break
-            if dormant_candidates:
-                slot = dormant_candidates.pop(0)
+            for_conclude = claim_conclude is not None
+            if dormant_match_idx is not None:
+                slot = dormant_candidates.pop(dormant_match_idx)
                 slot.dormant = False
-                if slot.explorer is not None and not self.can_reuse_slot(slot):
+                if slot.explorer is not None and not self.can_reuse_slot(
+                    slot, allow_over_quota=for_conclude
+                ):
                     await self.discard_slot_member(slot)
             else:
-                slot = await self.allocate_new_slot()
+                slot = await self.allocate_new_slot(allow_over_quota=for_conclude)
                 if slot is None:
                     break
             if claim_conclude is not None:
@@ -595,7 +623,11 @@ class ExplorerPoolBase:
             return slot
         return await self.allocate_new_slot()
 
-    async def allocate_new_slot(self) -> ExplorerSlot | None:
+    async def allocate_new_slot(
+        self,
+        *,
+        allow_over_quota: bool = False,
+    ) -> ExplorerSlot | None:
         """Spawn a new `ExplorerAgent` inside `explorers` and bind its `ExplorerSlot`."""
         if self.workflow.task.should_stop:
             return None
@@ -606,13 +638,19 @@ class ExplorerPoolBase:
             workflow=self.workflow,
             workspace_id=self.workspace_id,
             is_entry_agent=False,
+            allow_over_quota=allow_over_quota,
         )
         slot = self.slot(explorer.agent_name)
         slot.explorer = explorer
         self.workflow.save_checkpoint()
         return slot
 
-    async def ensure_slot_explorer(self, slot: ExplorerSlot) -> ExplorerAgent | None:
+    async def ensure_slot_explorer(
+        self,
+        slot: ExplorerSlot,
+        *,
+        allow_over_quota: bool = False,
+    ) -> ExplorerAgent | None:
         """Reactivate or spawn `slot.explorer_name` inside `explorers`."""
         if self.workflow.task.should_stop:
             return None
@@ -623,7 +661,9 @@ class ExplorerPoolBase:
             if existing.state == AgentState.FAILED:
                 await self.discard_slot_member(slot)
             elif existing.state == AgentState.RETIRED:
-                if not await self.workflow.agent_scheduler.reactivate_agent(existing):
+                if not await self.workflow.agent_scheduler.reactivate_agent(
+                    existing, allow_over_quota=allow_over_quota
+                ):
                     await self.discard_slot_member(slot)
                 else:
                     if self.baseline_initialized and self.workflow.needs_target_profile_study():
@@ -641,6 +681,7 @@ class ExplorerPoolBase:
             workspace_id=self.workspace_id,
             is_entry_agent=False,
             saved_agent_name=slot.explorer_name,
+            allow_over_quota=allow_over_quota,
         )
         slot.explorer = spawned
         slot.explorer_name = spawned.agent_name
@@ -690,19 +731,33 @@ class ExplorerPoolBase:
             self.target_profile_in_progress = False
             self.target_profile_done.set()
 
-    def can_reuse_slot(self, slot: ExplorerSlot) -> bool:
-        """Return whether `slot.explorer` fits within current `Explorer` model quotas."""
+    def can_reuse_slot(
+        self,
+        slot: ExplorerSlot,
+        *,
+        allow_over_quota: bool = False,
+    ) -> bool:
+        """Return whether `slot.explorer` can keep its warm conversation without model replacement."""
         member = slot.explorer
         if member is None:
             return True
-        return self.workflow.agent_scheduler.select_agent_to_retire([member]) is None
+        return self.workflow.agent_scheduler.can_keep_slot_agent(
+            member, allow_over_quota=allow_over_quota
+        )
 
-    async def replace_reconfigured_slot_member(self, slot: ExplorerSlot) -> None:
-        """Discard `slot.explorer` if failed, model-exhausted, or over slot quota before a round."""
+    async def replace_reconfigured_slot_member(
+        self,
+        slot: ExplorerSlot,
+        *,
+        allow_over_quota: bool = False,
+    ) -> None:
+        """Discard `slot.explorer` only if failed, model-exhausted, or superseded by a rebalanced model."""
         member = slot.explorer
         if member is None:
             return
-        if member.state == AgentState.FAILED or not self.can_reuse_slot(slot):
+        if member.state == AgentState.FAILED or not self.can_reuse_slot(
+            slot, allow_over_quota=allow_over_quota
+        ):
             await self.discard_slot_member(slot)
 
     async def discard_slot_member(self, slot: ExplorerSlot) -> None:
@@ -720,7 +775,7 @@ class ExplorerPoolBase:
 
     @asynccontextmanager
     async def llm_step_gate(self, slot: ExplorerSlot) -> AsyncGenerator[None]:
-        """Bound concurrent Explorer LLM turns to `explorer_pool_quota()` across mid-round resizes."""
+        """Bound concurrent Explorer LLM turns to `explorer_pool_quota()`, exempting `conclude` and `#0`."""
         scheduler = self.workflow.agent_scheduler
         while not self.workflow.task.should_stop:
             state_changed = self.state_changed
@@ -728,7 +783,12 @@ class ExplorerPoolBase:
             quota = self.explorer_pool_quota()
             active_llm = sum(1 for s in self.slots.values() if s.active_llm_step)
             if quota == "unlimited" or (
-                quota > 0 and (active_llm < quota or slot.item_id == BASELINE_ID)
+                quota > 0
+                and (
+                    active_llm < quota
+                    or slot.item_id == BASELINE_ID
+                    or slot.stage == "conclude"
+                )
             ):
                 break
             await self.wait_for_signal(state_changed, quota_changed)
@@ -745,12 +805,7 @@ class ExplorerPoolBase:
         if quota == "unlimited" or slot.item_id == BASELINE_ID:
             return False
         active_slots = [s for s in self.slots.values() if not s.dormant]
-        if len(active_slots) <= quota:
-            return False
-        if not self.can_reuse_slot(slot):
-            return True
-        within_model_quota = sum(1 for s in active_slots if self.can_reuse_slot(s))
-        return within_model_quota > quota
+        return len(active_slots) > quota
 
     async def park_slot_dormant(self, slot: ExplorerSlot) -> None:
         """Park `slot` into `dormant` state, keeping its terminal pane open."""
@@ -867,6 +922,17 @@ class ExplorerPoolBase:
         self.wake_idle_search_slots()
         self.workflow.save_checkpoint()
         self.wake_dispatcher()
+
+    def conclude_author_names(self) -> set[str]:
+        """Return `explorer_name`s whose own settled items are waiting in `ready_to_conclude`."""
+        authors: set[str] = set()
+        pool = self.workflow.exploration_pool
+        for cid in self.ready_to_conclude:
+            with suppress(FileNotFoundError, KeyError):
+                owner = pool.get(cid).explorer_name
+                if owner:
+                    authors.add(owner)
+        return authors
 
     def is_item_reserved_for_other_live_author(
         self,
@@ -1000,11 +1066,14 @@ class ExplorerPoolBase:
         self.has_pending_implementations()
         claimed_conclude_ids, claimed_impl_ids = self.preclaim_poised_slot_queues()
         current = self.current_search_state()
+        conclude_authors = self.conclude_author_names()
         waiting_authors = self.waiting_author_names()
         ordered_slots = sorted(
             self.slots.values(),
             key=lambda s: (
-                0 if s.explorer_name in waiting_authors else 1,
+                0
+                if s.explorer_name in conclude_authors
+                else (1 if s.explorer_name in waiting_authors else 2),
                 explorer_sort_key(s.explorer_name),
             ),
         )

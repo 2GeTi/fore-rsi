@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 __all__ = [
     "HOST_CONFIG_ENV_VAR",
     "STANDBY_RESUME_TIMEOUT_SECONDS",
+    "can_enter_standby_after_stop",
     "deserialize_host_config",
     "ensure_unused_terminal_session",
     "request_standby_resume",
@@ -496,14 +497,57 @@ async def run_interactive_host(
         )
     elif (task := config.workflow.task) is not None:
         config.workflow.task = task.resolve()
+    current_resume = resume
+    current_standby = mode == "standby"
     try:
-        await create_workflow_runner(
-            config,
-            resume=resume,
-            standby=(mode == "standby"),
-        ).run(workspace_id)
+        while True:
+            runner = create_workflow_runner(
+                config,
+                resume=current_resume,
+                standby=current_standby,
+            )
+            outcome = await runner.run(workspace_id)
+            if (
+                runner.host_cancelled
+                or runner.workflow.standby
+                or runner.workflow.storage_abandoned
+                or outcome not in (WorkflowState.STOPPED, WorkflowState.COMPLETED)
+                or (await terminal_attached_clients(config.session) or 0) <= 0
+            ):
+                break
+            _, workflow_spec, config.workflow, config.cache_dir = (
+                WorkflowRunner.resolve_saved_config(
+                    record,
+                    config.workflow,
+                    set(),
+                    default_cache_dir=config.cache_dir,
+                )
+            )
+            if not await can_enter_standby_after_stop(workflow_spec, config.workflow):
+                break
+            current_resume = True
+            current_standby = True
     finally:
         await stop_unattached_terminal_on_host_exit(config.session, session_dir)
+
+
+async def can_enter_standby_after_stop(
+    workflow_spec: str,
+    workflow_config: WorkflowConfig,
+) -> bool:
+    """Return whether a stopped/completed interactive run can transition in-process into `standby`."""
+    from forersi.agent_runtimes import get_agent_runtime_class
+    from forersi.workflow_runtimes.loader import (
+        workflow_requires_agent_runtime,
+        workflow_supports_standby,
+    )
+
+    if not workflow_supports_standby(workflow_spec):
+        return False
+    if not workflow_requires_agent_runtime(workflow_spec):
+        return True
+    runtime_class = get_agent_runtime_class(workflow_config.harness_or_default)
+    return await runtime_class.can_open_standby(model=workflow_config.entry_model)
 
 
 # ------------------------------------------------------------------

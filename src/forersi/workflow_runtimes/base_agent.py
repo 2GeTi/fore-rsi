@@ -411,6 +411,7 @@ class BaseAgent:
                 self.agent_runtime.harness_name, required
             )
         )
+        self.on_entry_activated: Callable[[], None] | None = None
         self.agent_runtime.on_entry_pane_activated = self.promote_paused_entry_state
         self.agent_runtime.ephemeral_subagent_count = lambda: self.active_ephemeral_subagents
 
@@ -1005,6 +1006,8 @@ class BaseAgent:
         if self.state == AgentState.PAUSED:
             self.state = AgentState.READY
             self.base_workflow.publish_agent_states()
+            if self.on_entry_activated is not None:
+                self.on_entry_activated()
 
     def latest_prompt_tokens(self) -> int:
         """Return the active native conversation's latest single-call prompt size in tokens, or `0`."""

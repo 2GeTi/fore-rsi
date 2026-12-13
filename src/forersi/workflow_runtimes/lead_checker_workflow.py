@@ -290,6 +290,8 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         """Coordinate startup intake, standby/resume recovery, and `run_lead_subflow`."""
         if self.resume or self.standby:
             self.restore_saved_checkpoint()
+            if self.task.current_task is not None:
+                await self.apply_saved_task_quotas(self.task.current_task)
 
         needs_operator_update = (
             self.resume

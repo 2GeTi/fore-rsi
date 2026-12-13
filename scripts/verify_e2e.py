@@ -6663,6 +6663,274 @@ async def verify_directory_workflow_and_live_switching() -> None:
         ):
             raise AssertionError("Live author failed to claim its own fast-bounced item.")
 
+        # Verify Fix 1: `ready_to_conclude` items never starve when `Explorer` quota shrinks below
+        # active `implement` slots, dormant authors preserve their warm sessions on wakeup, and
+        # surplus over-quota slots park back to `dormant` immediately after concluding.
+        from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+        from forersi.workflow_runtimes.base_agent import AgentState
+        from forersi.workflows.default.agents.explorer import ExplorerAgent
+        from forersi.workflows.default.subflows.explorer_pool import NewExplorationRound
+
+        cq_wf = forersi.DefaultWorkflow(
+            WorkflowConfig(workflow_name="default"),
+            ev_outputs / "conclude-over-quota-check",
+            cache_directory=scratch / "cache",
+        )
+        cq_wf.exploration = ExplorationSubflow(cq_wf, "")
+        cq_sub = cq_wf.exploration
+        cq_sub.baseline_initialized = True
+        cq_sub.baseline_settled = True
+        cq_wf.shared_directory.mkdir(parents=True, exist_ok=True)
+        write_private_text(cq_wf.shared_directory / "target_profile.md", "# Target Profile\n")
+        slot_settings = (cq_wf.agent_scheduler.default_harness, "gpt-5.4", "high")
+        async with cq_wf.agent_scheduler.role_quota_update(
+            {
+                ExplorerAgent.role_name: [
+                    AgentAllocation(model="gpt-5.4", effort="high", quota=3)
+                ]
+            }
+        ):
+            pass
+        cq_group = cq_sub.ensure_workgroup()
+        cq_agents: list[ExplorerAgent] = []
+        for idx in (1, 2, 3):
+            member = ExplorerAgent(
+                f"explorer-{idx}",
+                cq_group,
+                cq_wf.default_agent_config,
+                workflow=cq_wf,
+            )
+            cq_group.agents[member.agent_name] = member
+            cq_wf.agent_scheduler.active_agents[member] = (ExplorerAgent, slot_settings)
+            cq_agents.append(member)
+        exp1, exp2, exp3 = cq_agents
+        await cq_wf.agent_scheduler.park_agent(exp3)
+        exp3.state = AgentState.RETIRED
+
+        # Shrink `Explorer` quota from 3 -> 1 while `explorer-1` and `explorer-2` remain mid-`implement`.
+        async with cq_wf.agent_scheduler.role_quota_update(
+            {
+                ExplorerAgent.role_name: [
+                    AgentAllocation(model="gpt-5.4", effort="high", quota=1)
+                ]
+            }
+        ):
+            pass
+        cq_s1 = ExplorerSlot(explorer_name="explorer-1", explorer=exp1)
+        cq_s1.stage = "implement"
+        cq_s1.item_id = "101"
+        cq_s1.active_llm_step = True
+        cq_s1.driver_task = asyncio.create_task(asyncio.sleep(30))
+        cq_s2 = ExplorerSlot(explorer_name="explorer-2", explorer=exp2)
+        cq_s2.stage = "implement"
+        cq_s2.item_id = "102"
+        cq_s2.active_llm_step = True
+        cq_s2.driver_task = asyncio.create_task(asyncio.sleep(30))
+        cq_s3 = ExplorerSlot(explorer_name="explorer-3", explorer=exp3, dormant=True)
+        cq_sub.slots = {
+            "explorer-1": cq_s1,
+            "explorer-2": cq_s2,
+            "explorer-3": cq_s3,
+        }
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Baseline",
+                description="Baseline #0",
+                parent_exploration_ids=[],
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="#0\n",
+        )
+        dormant_cid = cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Measured dormant branch",
+                description="Completed official evaluation while author was dormant",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                explorer_name="explorer-3",
+                experiment_result="31.51x verified",
+            ),
+            task_revision_number=1,
+            record_entry="#3\n",
+        )
+        live_surplus_cid = cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Measured live surplus branch",
+                description="Completed official evaluation for over-quota live author",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                explorer_name="explorer-2",
+                experiment_result="13.22x verified",
+            ),
+            task_revision_number=1,
+            record_entry="#4\n",
+        )
+        concluded_by_agent: list[tuple[str, ExplorerAgent | None, str]] = []
+
+        async def stub_conclude_item(
+            slot: ExplorerSlot,
+            item_id: str,
+            *,
+            initial_feedback: str | None = None,
+        ) -> NewExplorationRound:
+            _ = initial_feedback
+            concluded_by_agent.append((slot.explorer_name, slot.explorer, item_id))
+            cq_wf.exploration_pool.update(item_id, status="mature")
+            return NewExplorationRound()
+
+        async def stub_park_in_place() -> None:
+            await cq_wf.agent_scheduler.park_agent(exp3)
+            exp3.state = AgentState.RETIRED
+
+        async def stub_park_exp2() -> None:
+            await cq_wf.agent_scheduler.park_agent(exp2)
+            exp2.state = AgentState.RETIRED
+
+        exp3.park_in_place = stub_park_in_place  # type: ignore[method-assign]
+        exp2.park_in_place = stub_park_exp2  # type: ignore[method-assign]
+        cq_sub.conclude_item = stub_conclude_item  # type: ignore[method-assign]
+        cq_sub.ready_to_conclude.append(dormant_cid)
+        try:
+            async with asyncio.TaskGroup() as cq_tg:
+                await cq_sub.reconcile_explorer_pool(1, cq_tg)
+            if (
+                concluded_by_agent != [("explorer-3", exp3, dormant_cid)]
+                or cq_wf.exploration_pool.get(dormant_cid).status != "mature"
+                or not cq_s3.dormant
+                or exp3 not in cq_wf.agent_scheduler.dormant_agents
+            ):
+                raise AssertionError(
+                    f"Dormant author failed over-quota warm conclusion + immediate re-park: {concluded_by_agent}, dormant={cq_s3.dormant}"
+                )
+
+            # Also verify a finishing over-quota live slot (`explorer-2`, 2 > 1) concludes its own
+            # `ready_to_conclude` item BEFORE `should_park_surplus` parks it dormant.
+            cq_s2.driver_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cq_s2.driver_task
+            cq_s2.driver_task = None
+            cq_s2.active_llm_step = False
+            cq_s2.begin_round(NewExplorationRound())
+            cq_sub.ready_to_conclude.append(live_surplus_cid)
+            first_dec = await cq_sub.execute_slot_round(cq_s2)
+            if not isinstance(first_dec, NewExplorationRound):
+                raise AssertionError(f"Expected over-quota live author to conclude first, got {first_dec!r}")
+            cq_s2.begin_round(first_dec)
+            second_dec = await cq_sub.execute_slot_round(cq_s2)
+            if (
+                second_dec != "task_stopped"
+                or not cq_s2.dormant
+                or cq_wf.exploration_pool.get(live_surplus_cid).status != "mature"
+            ):
+                raise AssertionError(
+                    f"Expected over-quota live author to park dormant right after concluding, got {second_dec!r}"
+                )
+        finally:
+            for bg_task in (cq_s1.driver_task, cq_s2.driver_task):
+                if bg_task is not None and not bg_task.done():
+                    bg_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await bg_task
+
+        # Verify Fix 2: Standby `Coordinator` starts in `AgentState.PAUSED` and wakes on focus into
+        # `AgentState.READY` with an accurate `[Session recovery]` greeting while keeping background
+        # team execution paused (`active_event` unset) until operator confirmation.
+        from forersi.workflow_runtimes.task_state import TaskStop
+        from forersi.workflows.default.agents.coordinator import CoordinatorAgent
+
+        sb_wf = forersi.DefaultWorkflow(
+            WorkflowConfig(workflow_name="default"),
+            ev_outputs / "standby-coordinator-wake-check",
+            cache_directory=scratch / "cache",
+        )
+        sb_wf.resume = True
+        sb_wf.standby = True
+        sb_wf.prior_state = WorkflowState.STOPPED
+        sb_wf.task.publish_task(ev_rev.task_submission)
+        sb_wf.task.recorded_stop = TaskStop(
+            cause="budget",
+            reason="Cost budget reached ($1,059.49 / $1,050.00)",
+            revision_number=1,
+        )
+        sb_wf.runtime_directory.mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            sb_wf.runtime_directory / "agent_states.json",
+            json.dumps(
+                {
+                    "members": [
+                        {
+                            "workgroup": "global",
+                            "agent": "coordinator",
+                            "role": "Coordinator",
+                            "harness": "codex",
+                            "state": "paused",
+                        },
+                        {
+                            "workgroup": "explorers",
+                            "agent": "explorer-1",
+                            "role": "Explorer",
+                            "harness": "codex",
+                            "state": "paused",
+                        },
+                    ]
+                }
+            )
+            + "\n",
+        )
+        sb_coord = CoordinatorAgent(
+            "coordinator",
+            sb_wf.workgroups.global_workgroup,
+            sb_wf.default_agent_config,
+            workflow=sb_wf,
+        )
+        sb_coord.state = AgentState.PAUSED
+        sb_wf.workgroups.global_workgroup.agents["coordinator"] = sb_coord
+        sb_wf.coordinator = sb_coord
+        sb_coord.on_entry_activated = sb_wf.on_standby_coordinator_activated
+        sb_coord.add_to_inbox(sb_wf.build_resume_notice(needs_operator_update=True))
+        greeting_prompts: list[str] = []
+
+        async def stub_coord_greeting(prompt: str, *, step: str | None = None) -> str:
+            _ = step
+            unread = sb_coord.take_inbox()
+            greeting_prompts.append(f"inbox={len(unread)}::{prompt}")
+            return "Ready."
+
+        sb_coord.run_unstructured_turn = stub_coord_greeting  # type: ignore[method-assign]
+        async with sb_wf.subflow_tasks:
+            sb_coord.promote_paused_entry_state()
+        saved_states = json.loads(
+            (sb_wf.session_directory / "runtime" / "agent_states.json").read_text(encoding="utf-8")
+        )
+        coord_state_rows = [
+            row
+            for row in saved_states.get("members", ())
+            if row.get("agent") == "coordinator"
+        ]
+        peer_state_rows = [
+            row
+            for row in saved_states.get("members", ())
+            if row.get("agent") == "explorer-1"
+        ]
+        if (
+            sb_coord.state != AgentState.READY
+            or sb_wf.active_event.is_set()
+            or not sb_wf.resume_guidance_sent
+            or len(greeting_prompts) != 1
+            or not greeting_prompts[0].startswith("inbox=0::")
+            or "Cost budget reached ($1,059.49 / $1,050.00)" not in greeting_prompts[0]
+            or "submit_task" not in greeting_prompts[0]
+            or not coord_state_rows
+            or coord_state_rows[0].get("state") != "ready"
+            or not peer_state_rows
+            or peer_state_rows[0].get("state") != "paused"
+        ):
+            raise AssertionError(
+                f"Standby Coordinator click-to-wake contract failed: state={sb_coord.state}, "
+                f"active={sb_wf.active_event.is_set()}, prompts={greeting_prompts}, states={saved_states}"
+            )
+
         sup_timeout, sup_routine = resolve_supervision_wait_bounds(
             outer_wf,
             outer_wf.task.current_task,  # type: ignore[arg-type]

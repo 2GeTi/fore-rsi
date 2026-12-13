@@ -75,6 +75,7 @@ class AgentCreationRequest:
     settings: ModelSettings | None
     preferred_harnesses: tuple[CanonicalHarness, ...] = ()
     preferred_exclude_family: str | None = None
+    allow_over_quota: bool = False
 
 
 class AgentScheduler:
@@ -130,6 +131,7 @@ class AgentScheduler:
         initial_state: AgentState | None = None,
         saved_agent_name: str | None = None,
         preferred_exclude_family: str | None = None,
+        allow_over_quota: bool = False,
     ) -> AgentT:
         """Reserve an eligible role slot, construct the agent, and start its native runtime.
 
@@ -171,6 +173,7 @@ class AgentScheduler:
             requested_settings,
             preferred_harnesses=preferred_harnesses,
             preferred_exclude_family=preferred_exclude_family,
+            allow_over_quota=allow_over_quota,
         )
 
         # Stage 1: wait for an available quota slot and reserve it atomically under the condition lock.
@@ -338,8 +341,13 @@ class AgentScheduler:
                 self.on_capacity_change()
             return True
 
-    async def reactivate_agent(self, agent: BaseAgent) -> bool:
-        """Re-admit a dormant `agent` into `active_agents` when its `(role, settings)` slot has free quota."""
+    async def reactivate_agent(
+        self,
+        agent: BaseAgent,
+        *,
+        allow_over_quota: bool = False,
+    ) -> bool:
+        """Re-admit a dormant `agent` into `active_agents` when healthy and within (or temporarily exempt from) quota."""
         if agent.state == AgentState.FAILED or agent.agent_runtime.closed:
             await self.release(agent)
             return False
@@ -352,10 +360,14 @@ class AgentScheduler:
             role, settings = slot
             if (settings[0], settings[1]) in self.exhausted_models:
                 return False
-            limit = self.quotas.get(role, {}).get(settings, 0)
-            occupied = Counter(self.active_agents.values())
-            if limit != "unlimited" and occupied[role, settings] >= limit:
-                return False
+            if allow_over_quota:
+                if not self.has_healthy_role_quota(role):
+                    return False
+            else:
+                limit = self.quotas.get(role, {}).get(settings, 0)
+                occupied = Counter(self.active_agents.values())
+                if limit != "unlimited" and occupied[role, settings] >= limit:
+                    return False
             self.active_agents[agent] = self.dormant_agents.pop(agent)
             self.scheduler_condition.notify_all()
             if self.on_capacity_change is not None:
@@ -554,6 +566,51 @@ class AgentScheduler:
             for settings, limit in self.quotas.get(role, {}).items()
         )
 
+    def can_keep_slot_agent(
+        self,
+        agent: BaseAgent,
+        *,
+        allow_over_quota: bool = False,
+    ) -> bool:
+        """Return whether `agent` (active or dormant) can keep its warm conversation without replacement.
+
+        Preserves warm conversations across dormant wakeups and quota downscales unless `agent` is
+        `FAILED`/closed, its `(harness, model)` is exhausted, or (when `not allow_over_quota`) its
+        `ModelSettings` exceeds its configured limit while an alternative healthy `ModelSettings`
+        on the same role currently has free quota capacity to replace it.
+        """
+        if agent.state == AgentState.FAILED or agent.agent_runtime.closed:
+            return False
+        slot = self.active_agents.get(agent) or self.dormant_agents.get(agent)
+        if slot is None:
+            return False
+        role, settings = slot
+        if (settings[0], settings[1]) in self.exhausted_models:
+            return False
+        if not self.has_healthy_role_quota(role):
+            return False
+        if allow_over_quota:
+            return True
+        role_quotas = self.quotas.get(role, {})
+        limit = role_quotas.get(settings, 0)
+        if limit == "unlimited":
+            return True
+        occupied = Counter(self.active_agents.values())
+        cur = occupied[slot]
+        fits_own_slot = cur <= limit if agent in self.active_agents else cur < limit
+        if fits_own_slot:
+            return True
+        has_free_alternative = any(
+            other_settings != settings
+            and (other_settings[0], other_settings[1]) not in self.exhausted_models
+            and (
+                other_limit == "unlimited"
+                or occupied[role, other_settings] < other_limit
+            )
+            for other_settings, other_limit in role_quotas.items()
+        )
+        return not has_free_alternative
+
     def has_healthy_quota(self, roles: Sequence[type[BaseAgent]]) -> bool:
         """Return whether every role in `roles` retains non-exhausted nonzero quota."""
         return all(self.has_healthy_role_quota(role) for role in Counter(roles))
@@ -668,18 +725,21 @@ class AgentScheduler:
         """
         occupied = Counter(self.active_agents.values())
         for request in self.waiting_requests:
+            if request.allow_over_quota and not self.has_healthy_role_quota(request.role):
+                continue
             role_quotas = self.quotas.get(request.role, {})
             pref_rank = {h: idx for idx, h in enumerate(request.preferred_harnesses)}
             best_settings: ModelSettings | None = None
-            best_key: tuple[int, int, float, int, int] | None = None
+            best_key: tuple[int, int, int, float, int, int] | None = None
             for slot_idx, (settings, limit) in enumerate(role_quotas.items()):
                 if (settings[0], settings[1]) in self.exhausted_models:
                     continue
                 if request.settings is not None and request.settings != settings:
                     continue
                 cur = occupied[request.role, settings]
-                if limit != "unlimited" and cur >= limit:
+                if not request.allow_over_quota and limit != "unlimited" and cur >= limit:
                     continue
+                zero_limit_penalty = 1 if limit == 0 else 0
                 harness_penalty = pref_rank.get(settings[0], len(pref_rank) + 1)
                 family_penalty = (
                     1
@@ -690,6 +750,7 @@ class AgentScheduler:
                 )
                 occ_ratio = float(cur) if limit == "unlimited" else (cur / max(1, int(limit)))
                 candidate_key = (
+                    zero_limit_penalty,
                     harness_penalty,
                     family_penalty,
                     occ_ratio,
