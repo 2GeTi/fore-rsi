@@ -547,11 +547,9 @@ class ExplorerPoolBase:
                     ),
                     None,
                 )
-                cand_name = (
-                    dormant_candidates[dormant_match_idx].explorer_name
-                    if dormant_match_idx is not None
-                    else None
-                )
+                if dormant_match_idx is None:
+                    break
+                cand_name: str | None = dormant_candidates[dormant_match_idx].explorer_name
             else:
                 dormant_match_idx = 0 if dormant_candidates else None
                 cand_name = dormant_candidates[0].explorer_name if dormant_candidates else None
@@ -632,6 +630,16 @@ class ExplorerPoolBase:
         if self.workflow.task.should_stop:
             return None
         group = self.ensure_workgroup()
+        group.saved_member_names = [
+            name for name in group.saved_member_names if name not in self.slots
+        ]
+        for existing_name in self.slots:
+            suffix = existing_name.removeprefix("explorer-")
+            if suffix.isdecimal():
+                self.workflow.agent_scheduler.agent_name_counters["explorer"] = max(
+                    self.workflow.agent_scheduler.agent_name_counters["explorer"],
+                    int(suffix),
+                )
         explorer = await self.workflow.agent_scheduler.create_agent(
             agent_class=ExplorerAgent,
             workgroup=group,
@@ -950,7 +958,6 @@ class ExplorerPoolBase:
                     author_slot is not None
                     and not author_slot.dormant
                     and author_slot.paused_error is None
-                    and author_slot.explorer is not None
                 ):
                     return True
         return False
@@ -1371,10 +1378,11 @@ class ExplorerPoolBase:
                 )
 
         reconciled_slots.sort(key=lambda entry: explorer_sort_key(entry.explorer_name))
+        reconciled_names = {cp.explorer_name for cp in reconciled_slots}
         group = self.ensure_workgroup()
-        for cp in reconciled_slots:
-            if cp.explorer_name not in group.saved_member_names:
-                group.saved_member_names.append(cp.explorer_name)
+        group.saved_member_names = [
+            name for name in group.saved_member_names if name not in reconciled_names
+        ]
         search_state_now = self.current_search_state()
         for cp in reconciled_slots:
             slot = ExplorerSlot(explorer_name=cp.explorer_name)
