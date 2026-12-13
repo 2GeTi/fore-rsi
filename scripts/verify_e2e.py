@@ -13812,6 +13812,37 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or str(app.query_one("#shared-tab").label) != "消息空间"
         ):
             raise AssertionError(f"Expected Chinese localization (`任务知识库`, `消息空间` & `Cost & usage`), got:\n{zh_cost_text}")
+
+        from forersi.agent_runtimes.usage import TokenUsage
+        from forersi.ui.tui.work_progress.cost_tab import build_usage_table
+
+        many_node_rows = [
+            (
+                f"#{idx} Node",
+                TokenUsage(
+                    turns=10,
+                    input_tokens=1000,
+                    output_tokens=100,
+                    cost_usd=round(8.0 - idx * 0.18, 2),
+                    priced_tokens=1100,
+                ),
+            )
+            for idx in range(1, 40)
+        ]
+        many_total = TokenUsage(
+            turns=390,
+            input_tokens=39000,
+            output_tokens=3900,
+            cost_usd=sum(u.cost_usd for _, u in many_node_rows),
+            priced_tokens=42900,
+        )
+        many_console = Console(file=io.StringIO(), width=120, record=True)
+        many_console.print(build_usage_table(app.details, "节点", many_node_rows, total=many_total))
+        many_text = many_console.export_text()
+        if "██████████" not in many_text or "░░░░░░░░░░" in many_text:
+            raise AssertionError(
+                f"Expected relative non-empty share bars across 39-node breakdown, got:\n{many_text}"
+            )
         app.apply_language("en")
         if (
             str(app.query_one("#knowledge-tab").label) != "Task knowledge"

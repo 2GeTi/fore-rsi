@@ -34,7 +34,7 @@ from .i18n import COLOR_AMBER, COLOR_BLUE, COLOR_GREEN, localize_role_noun
 if TYPE_CHECKING:
     from .details import ProgressDetails
 
-__all__ = ["render_cost_view"]
+__all__ = ["build_usage_table", "render_cost_view"]
 
 
 def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> RenderableType:
@@ -260,7 +260,7 @@ def build_usage_table(
     table.add_column(label_header, ratio=2, no_wrap=True, overflow="ellipsis")
     if show_rates:
         table.add_column(app.tr("Rate ($/1M)"), justify="right")
-    table.add_column(app.tr("Share"), width=15)
+    table.add_column(app.tr("Share"), width=17, no_wrap=True)
     if durations is not None:
         table.add_column(app.tr("Duration"), justify="right")
     if not show_rates:
@@ -269,16 +269,31 @@ def build_usage_table(
     table.add_column(app.tr("Output"), justify="right")
     table.add_column(app.tr("Est. cost"), justify="right")
 
+    bar_width = 10
     denom = total.cost_usd if use_cost_share else float(max(1, total.total_tokens))
+    max_numer = max(
+        (u.cost_usd if use_cost_share else float(u.total_tokens) for _, u in sorted_rows),
+        default=0.0,
+    )
     bar_color = COLOR_GREEN if use_cost_share else COLOR_BLUE
     for name, u in sorted_rows:
         numer = u.cost_usd if use_cost_share else float(u.total_tokens)
         ratio = min(1.0, max(0.0, numer / denom)) if denom > 0 else 0.0
-        filled = round(ratio * 8)
+        rel = min(1.0, max(0.0, numer / max_numer)) if max_numer > 0 else 0.0
+        filled = max(1, round(rel * bar_width)) if numer > 0 and max_numer > 0 else 0
+        pct = ratio * 100.0
+        if pct <= 0.0:
+            pct_label = "   0%"
+        elif pct < 0.1:
+            pct_label = "<0.1%"
+        elif pct < 10.0:
+            pct_label = f"{pct:4.1f}%"
+        else:
+            pct_label = f"{pct:4.0f}%"
         share_cell = Text.assemble(
             ("█" * filled, bar_color),
-            ("░" * (8 - filled), "dim"),
-            (f" {ratio * 100:3.0f}%", "dim"),
+            ("░" * (bar_width - filled), "dim"),
+            (f" {pct_label}", "dim"),
         )
         prompt_tokens = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens
         input_cell = Text(format_token_count(prompt_tokens))
