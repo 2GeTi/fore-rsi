@@ -7,7 +7,7 @@
 3-role team (`Coordinator`, `Curator`, `Checker`) to solve two unified knowledge goals:
 1. External community & primary-source distillation: survey upstream repositories, PRs, papers, and
    hardware Roofline/mathematical bounds—treating community SOTA as the starting floor while
-   identifying legacy compromises and `10x–100x` invention headroom.
+   identifying legacy compromises and the real remaining headroom toward theoretical limits.
 2. Session & workflow knowledge promotion: consolidate empirical findings scattered across prior
    `--reference` sessions or evolved workflows into a clean, deduplicated formal repository or
    workflow `knowledge_base/` directory without single-incident bloat.

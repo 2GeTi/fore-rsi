@@ -26,7 +26,7 @@ Initialize `#0` and open your first curation batch:
 3. Immediately branch `#1` via `{{ create_tool }}(..., parent_exploration_ids=['0'])`, curate the first cohesive thematic batch under `workspaces/1-<slug>/knowledge_base/`, and submit it via `{{ tool }}(action='promote_batch', candidate_id='1', ...)`.
 {% else %}
 Re-anchor this turn on primary-source verification, physical-limit horizon, and high signal-to-noise consolidation:
-1. Verify every mechanism directly against primary upstream source code, papers, or raw `--reference` empirical measurements rather than secondary summaries. State both how community implementations work (the floor) and which assumptions or compromises leave order-of-magnitude headroom toward physical hardware/mathematical limits.
+1. Verify every mechanism directly against primary upstream source code, papers, or raw `--reference` empirical measurements rather than secondary summaries. State both how community implementations work (the floor) and which assumptions or compromises leave room toward physical hardware or mathematical limits.
 2. Consolidate actively rather than only appending: merge overlapping articles, upgrade partial legacy entries, prune redundant or single-incident-coupled notes, and keep every `index.md` aligned with on-disk `.md` titles.
 3. Submit via `{{ tool }}` (setting `sync_target_dir` when the task authorizes writing verified results back to a formal repository or workflow `knowledge_base/` directory):
    - `'promote_batch'`: validate and send `candidate_id` to blind `Checker` review for `'mature'` promotion;

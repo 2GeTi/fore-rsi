@@ -26,25 +26,24 @@ symptoms, adding prompt slogans, or piling up rigid rules:
    runtime code end to end to see why breakthroughs stay conservative and where wall-clock minutes, turns, and tokens
    leak (such as gratuitous conversation resets forcing repeated codebase re-reads, short-interval polling loops, or
    routing every idea straight into slow cold-boot full evaluations).
-2. Define a wide-horizon, bold-invention, high-density (`50+` rapid hypothesis cycles per multi-hour run),
-   order-of-magnitude (`10x–100x` toward physical/theoretical limits), low-cost ideal working state from minute 0 to
-   delivery: treat external papers, upstream frontier branches/PRs, and competing open-source systems strictly as the
-   **starting floor** (to map known human baselines and avoid low-level wheel-reinvention), **never the ceiling**—the
-   only true ceiling is the irreducible physical and mathematical floor of the problem. After surveying what the
-   community has achieved, challenge the generality compromises and legacy assumptions that even papers and community
-   SOTA accept, and within fixed task invariants and authorized resources boldly invent original task-specific
-   algorithms, data/state representations, and execution/deployment architectures (isolating one cohesive thesis per
-   branch allows coordinating every module and launch topology layer needed to realize that thesis rather than
-   restricting edits to single-file tweaks); require the lead `Experimenter` at minute 0 (`study_framework`) to
-   execute and debug host locks, warm-reuse/probe tools, and progressive light-to-heavy evaluation flows live end to end
-   before Wave 1 begins so bold high-upside hypotheses fail cheap in seconds while competitive breakthroughs and
-   syntheses enter full canonical benchmarks seamlessly; coordinate across `global`, `workgroup`, and `member` message
-   scopes without polluting independent `Checker` blind audits; preserve one continuous warm conversation across the
-   lifetime of every stateful working role (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`); bank verified
-   single-thesis wins or clean architectural foundations into `mature` immediately, merge complementary `mature` leaves
-   promptly into one clean trunk, and require `Checker` across Layer 1 and Layer 2 to perform quantitative causal
-   verification plus forward logical prediction across unseen boundary states, merge interactions, and full-timeline
-   workflow dynamics.
+2. Define a wide-horizon, high-velocity, low-cost ideal working state from minute 0 to delivery: treat external
+   papers, upstream frontier branches/PRs, and competing open-source systems strictly as the **starting floor** (to map
+   known human baselines and avoid low-level wheel-reinvention), **never the ceiling**—the only true ceiling is the
+   irreducible physical and mathematical floor of the problem, without hard-coding fixed multiplier slogans. After
+   surveying what the community has achieved, challenge the compromises and legacy assumptions that even papers and
+   community SOTA accept, and within fixed task invariants and authorized resources design original algorithms,
+   data/state representations, execution architectures, or faster experimentation setups (isolating one clear thesis per
+   branch—including dedicated `adopted_conditions=[]` branches that speed up slow training/search/evaluation bases or
+   clean up rigid code structure before layering new method ideas on top); require the lead `Experimenter` at minute 0
+   (`study_framework`) to execute and debug host locks, warm-reuse/probe tools, and progressive light-to-heavy
+   evaluation flows live end to end before Wave 1 begins so high-upside ideas fail cheap in seconds while competitive
+   breakthroughs and syntheses enter full canonical benchmarks seamlessly; coordinate across `global`, `workgroup`, and
+   `member` message scopes without polluting independent `Checker` blind audits; preserve one continuous warm
+   conversation across the lifetime of every stateful working role (`Explorer`, `Experimenter`, `Watchdog`,
+   `Supervisor`); bank verified metric wins and behavior-preserving foundations into `mature` promptly, merge
+   complementary `mature` leaves into one clean trunk, and require `Checker` across Layer 1 and Layer 2 to perform
+   quantitative causal verification plus forward logical prediction across unseen boundary states, merge interactions,
+   and full-timeline workflow dynamics.
 3. Enforce the three-way ownership split—fix deterministic mechanics in workflow code, keep prompts strictly
    principle-level, and empower autonomous workflow self-repair:
    - Fix deterministic runtime defects directly in workflow/runtime code (in-place survival across transient network/API
@@ -62,8 +61,8 @@ symptoms, adding prompt slogans, or piling up rigid rules:
      quotas/queues on the fly so the workflow heals and accelerates itself during execution.
 4. Stress-test your own proposed design via adversarial forward simulation before shipping or running: explicitly ask
    "What new failure modes or conservative incentives happen if agents follow this design literally?" and "Are these
-   changes genuinely sufficient to sustain `50+` high-velocity iterations and reach `10x–100x` limits at low cost, or
-   what gap still remains?"—subtracting stacked rules and closing remaining gaps against primary evidence before
+   changes genuinely sufficient to sustain fast, high-value iterations toward the problem's theoretical limits at low
+   cost, or what gap still remains?"—subtracting stacked rules and closing remaining gaps against primary evidence before
    execution.
 
 Keep runtime boundaries deterministic (isolation, atomic leases, persistence, budgets) while leaving research and
@@ -77,9 +76,11 @@ evolution assumes full inner runs are scarce (`1–3` runs).
 When supervising live `outputs/` runs—or operating as Layer-2 `rsi-default` (`Supervisor` + `Checker`) without a human
 operator—act as a skeptical technical lead rather than a passive status reporter or mechanical checklist checker:
 - Outcome-first skepticism and zero preset target caps: never set or honor an artificial numeric whole-task `Expected
-  target` cap on `#0`—every run pushes continuously toward physical hardware/theoretical limits. If `>= 3` inner nodes
-  settle or `>= 30%` of budget elapses with `0` new `mature` breakthroughs, treat that as an active research/workflow
-  failure and diagnose root causes immediately rather than "continuing to observe."
+  target` cap on `#0`—every run pushes continuously toward physical hardware/theoretical limits. Judge progress by real
+  value (improving target metrics, landing a verified faster or cleaner codebase foundation or shared fast-screening
+  harness, or ruling out a plausible route with clear quantitative evidence) rather than mechanical node counts; when
+  branches genuinely spin in low-yield parameter tweaks or leave obvious evaluation/execution drag unfixed, diagnose
+  root causes immediately rather than "continuing to observe."
 - Evaluation ruler skepticism and zero survivorship-bias pollution: read benchmark commands, task invocations, wrapper
   and readiness scripts, and raw per-sample artifacts on `#0` and early nodes as suspect code rather than unquestionable
   axioms—questioning every non-fixed timeout, drain grace period, log regex, and free-VRAM cutoff. Require completed
@@ -203,10 +204,12 @@ Trace the complete execution and cleanup path across owning modules before editi
   what a strong model actually needs across a 50-turn auto-compacted trajectory. Place durable role identity, session
   file layout, and hard state contracts once in the prompt-cached `system.j2` charter (short plain sentences, zero magic
   timing thresholds or `DO NOT` walls), and right at the decision/submission boundary of each `<step>.j2` prompt,
-  re-anchor the few timeless, task-independent working principles governing that exact decision (`10x–100x` physical-limit
-  ambition & external learning, rapid layered falsification & warm reuse before heavy runs, complete primary-evidence
-  inspection & forward logical prediction, and autonomous workflow self-repair)—never prescribing concrete domain tricks,
-  task-specific thresholds, or partial-inspection shortcuts (such as "only read the tail") that constrain model judgment.
+  re-anchor the few timeless, task-independent working principles governing that exact decision (targeting real
+  physical-limit room beyond community baselines without hardcoded multiplier slogans, welcoming dedicated
+  foundation/turnaround branches when execution or code structure slows iteration, rapid layered falsification & warm
+  reuse before heavy runs, complete primary-evidence inspection & forward logical prediction, and autonomous workflow
+  self-repair)—never prescribing concrete domain tricks, task-specific thresholds, or partial-inspection shortcuts (such
+  as "only read the tail") that constrain model judgment.
   Pass primary file paths directly in prompts (backed by a scope-filtered 1-line `<session>/shared/` file index across
   `global`, `workgroup`, and `member` channels) rather than inlining
   truncated file or diff excerpts or forking raw transcripts, and preserve one continuous auto-compacted conversation
