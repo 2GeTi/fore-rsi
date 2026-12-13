@@ -478,9 +478,31 @@ async def verify_end_to_end(
         # Verify detach/inactive teardown keeps `RUNNING` sessions alive while stopping unattached
         # stopped/standby terminal servers automatically.
         from forersi.sessions.manager import stop_inactive_session
+        from forersi.utils.process import process_create_time
         from forersi.utils.terminal import terminal_attached_clients
 
         self_proc = psutil.Process()
+        self_ctime = process_create_time(self_proc)
+        if sys.platform == "darwin":
+            import importlib
+
+            psosx: Any = importlib.import_module("psutil._psosx")
+            orig_boot = float(psosx.INIT_BOOT_TIME)
+            psosx.INIT_BOOT_TIME = orig_boot - 3600.0
+            try:
+                if (
+                    process_create_time(psutil.Process(self_proc.pid)) != self_ctime
+                    or WorkflowRunner.observe_workflow_state(
+                        WorkflowState.RUNNING, self_proc.pid, self_ctime
+                    )
+                    != WorkflowState.RUNNING
+                ):
+                    raise AssertionError(
+                        "Expected `process_create_time` and `observe_workflow_state` to remain "
+                        "invariant across macOS `kern.boottime` NTP/sleep adjustments."
+                    )
+            finally:
+                psosx.INIT_BOOT_TIME = orig_boot
         write_private_text(
             record_file,
             json.dumps(
@@ -488,7 +510,7 @@ async def verify_end_to_end(
                     **saved_record,
                     "state": "running",
                     "pid": self_proc.pid,
-                    "process_created_at": self_proc.create_time(),
+                    "process_created_at": self_ctime,
                 }
             )
             + "\n",
