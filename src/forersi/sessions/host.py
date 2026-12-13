@@ -33,12 +33,30 @@ from forersi.sessions.manager import (
     unbind_session_storage,
 )
 from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.utils.process import process_create_time
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 if TYPE_CHECKING:
     from forersi.ui.tui.tui_runner import TuiRunner
+
+__all__ = [
+    "HOST_CONFIG_ENV_VAR",
+    "STANDBY_RESUME_TIMEOUT_SECONDS",
+    "deserialize_host_config",
+    "ensure_unused_terminal_session",
+    "request_standby_resume",
+    "reset_stopped_terminal_session",
+    "resume_existing_workflow",
+    "rollback_failed_launch",
+    "run_interactive_host",
+    "run_new_workflow",
+    "serialize_host_config",
+    "start_interactive_host",
+    "start_terminal_server_shielded",
+    "stop_unattached_terminal_on_host_exit",
+]
 
 HOST_CONFIG_ENV_VAR = "FORERSI_HOST_CONFIG"
 STANDBY_RESUME_TIMEOUT_SECONDS = 10.0
@@ -280,7 +298,9 @@ async def resume_existing_workflow(
                         *(rt.can_open_standby(model=tm) for rt, _, tm in resolved_targets)
                     )
                 )
-            for (target_runtime, executable, target_model), ok in zip(resolved_targets, auth_ok):
+            for (target_runtime, executable, target_model), ok in zip(
+                resolved_targets, auth_ok, strict=True
+            ):
                 if not ok:
                     if config.detach:
                         raise RuntimeError(
@@ -362,7 +382,7 @@ async def start_interactive_host(
         strip_forersi_pane=True,
     )
     with log_path.open("ab") as diagnostics:
-        host = subprocess.Popen(  # noqa: ASYNC220
+        host = subprocess.Popen(
             [sys.executable, "-P", "-m", __name__, mode, workspace_id, *arguments],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -373,7 +393,7 @@ async def start_interactive_host(
         )
 
     try:
-        expected_created_at: float | None = psutil.Process(host.pid).create_time()
+        expected_created_at: float | None = process_create_time(psutil.Process(host.pid))
     except psutil.Error:
         expected_created_at = None
 
@@ -395,9 +415,12 @@ async def start_interactive_host(
             # Windows venv python.exe redirects to a child interpreter that publishes its own PID.
             try:
                 published = psutil.Process(published_pid)
-                if published.create_time() != data.get(created_at_key) or not any(
+                if process_create_time(published) != data.get(created_at_key) or not any(
                     parent.pid == host.pid
-                    and (expected_created_at is None or parent.create_time() == expected_created_at)
+                    and (
+                        expected_created_at is None
+                        or process_create_time(parent) == expected_created_at
+                    )
                     for parent in published.parents()
                 ):
                     return False

@@ -11,6 +11,13 @@ from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+__all__ = [
+    "remove_directory_tree",
+    "resolve_project_path",
+    "stage_runtime_asset",
+    "write_private_text",
+]
+
 
 def resolve_project_path(path: Path) -> Path:
     """Resolve relative `path` against the enclosing `.git` root, or `Path.cwd()` outside Git.

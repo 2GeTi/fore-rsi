@@ -5,7 +5,7 @@
 
 import asyncio
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
@@ -27,6 +27,16 @@ from forersi.workflow_runtimes.types import RequiredText
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.workgroup import Workgroup
+
+__all__ = [
+    "AgentAllocation",
+    "AgentCreationRequest",
+    "AgentScheduler",
+    "ModelSettings",
+    "Quota",
+    "Slot",
+    "infer_model_family",
+]
 
 
 type Quota = int | Literal["unlimited"]
@@ -373,7 +383,7 @@ class AgentScheduler:
         *,
         context_window_tokens: int | None = None,
         auto_compact_percent: int | None = None,
-    ) -> AsyncIterator[None]:
+    ) -> AsyncGenerator[None]:
         """Validate `role_allocations` before the caller commits, then publish new quotas.
 
         Used as an async context manager around `Task.publish_task` in `submit_task` so

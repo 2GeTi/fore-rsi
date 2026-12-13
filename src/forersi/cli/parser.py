@@ -13,6 +13,14 @@ from typing import Annotated, Literal, cast
 from forersi.cli.validation import validate_config
 from forersi.config import Config
 
+__all__ = [
+    "SESSION_ACTIONS",
+    "SessionActionLiteral",
+    "coalesce_repeated_option",
+    "parse_args",
+    "try_fast_parse_args",
+]
+
 SessionActionLiteral = Literal["run", "resume", "list", "stop", "delete"]
 SESSION_ACTIONS: frozenset[str] = frozenset({"run", "resume", "list", "stop", "delete"})
 

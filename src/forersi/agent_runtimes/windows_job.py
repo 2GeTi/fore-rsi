@@ -4,9 +4,11 @@
 """Win32 process containment for headless CLI runs."""
 
 import ctypes
-from collections.abc import Iterator
+import sys
+from collections.abc import Generator
 from contextlib import contextmanager
 from ctypes import wintypes
+from typing import Any
 
 import psutil
 
@@ -25,13 +27,19 @@ class WindowsProcessJob:
     """Own a kill-on-close job for one headless invocation and its descendants."""
 
     def __init__(self) -> None:
+        """Create and configure a Win32 kill-on-close Job Object for a headless CLI tree."""
+        if sys.platform != "win32":
+            raise OSError("WindowsProcessJob is only supported on Windows.")
         limits = JobExtendedLimits()
         limits.basic_limits.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         self.handle = kernel32.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
         if not kernel32.SetInformationJobObject(
-            self.handle, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+            self.handle,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(limits),
+            ctypes.sizeof(limits),
         ):
             error = ctypes.WinError(ctypes.get_last_error())
             self.close()
@@ -39,18 +47,28 @@ class WindowsProcessJob:
 
     def assign_and_resume(self, pid: int) -> None:
         """Release the suspended CLI only after its process tree is contained in the job."""
-        with owned_handle(kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)) as process:
+        if sys.platform != "win32":
+            raise OSError("WindowsProcessJob is only supported on Windows.")
+        with owned_handle(
+            kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
+        ) as process:
             if not kernel32.AssignProcessToJobObject(self.handle, process):
                 raise ctypes.WinError(ctypes.get_last_error())
             threads = psutil.Process(pid).threads()
             if len(threads) != 1:
-                raise OSError(f"Expected one primary thread in suspended headless CLI process {pid}.")
-            with owned_handle(kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, threads[0].id)) as thread:
+                raise OSError(
+                    f"Expected one primary thread in suspended headless CLI process {pid}."
+                )
+            with owned_handle(
+                kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, threads[0].id)
+            ) as thread:
                 if kernel32.ResumeThread(thread) == RESUME_THREAD_FAILED:
                     raise ctypes.WinError(ctypes.get_last_error())
 
     def close(self) -> None:
         """Release the job handle and terminate any members still running."""
+        if sys.platform != "win32":
+            return
         if self.handle:
             if not kernel32.CloseHandle(self.handle):
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -58,8 +76,10 @@ class WindowsProcessJob:
 
 
 @contextmanager
-def owned_handle(handle: int | None) -> Iterator[int]:
+def owned_handle(handle: int | None) -> Generator[int]:
     """Check a Win32 handle returned by a process or thread open and release it on exit."""
+    if sys.platform != "win32":
+        raise OSError("WindowsProcessJob is only supported on Windows.")
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -97,18 +117,25 @@ class JobExtendedLimits(ctypes.Structure):
     ]
 
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
-kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
-kernel32.SetInformationJobObject.restype = wintypes.BOOL
-kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-kernel32.OpenProcess.restype = wintypes.HANDLE
-kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-kernel32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-kernel32.OpenThread.restype = wintypes.HANDLE
-kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
-kernel32.ResumeThread.restype = wintypes.DWORD
-kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32: Any = None
+if sys.platform == "win32":
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    )
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL

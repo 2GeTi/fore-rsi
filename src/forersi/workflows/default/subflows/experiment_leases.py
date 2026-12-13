@@ -578,18 +578,24 @@ def queued_experiment_summaries(
             continue
         entry = subflow.entries[item_id]
         item = items_by_id.get(item_id) or subflow.exploration_pool.get(item_id)
-        warm_matches = [
-            {
-                "unit": unit,
-                "warm_level": lvl,
-                "last_exploration_id": (
-                    st.last_item_id if (st := subflow.unit_warm_states.get(unit)) is not None else None
-                ),
-            }
+        warm_matches: list[tuple[int, str, str | None]] = [
+            (
+                lvl,
+                unit,
+                st.last_item_id if (st := subflow.unit_warm_states.get(unit)) is not None else None,
+            )
             for unit in free_set
             if (lvl := unit_warm_level(subflow, item, unit, free_set, now)) >= 1
         ]
-        warm_matches.sort(key=lambda w: (-int(w["warm_level"]), str(w["unit"])))  # type: ignore[arg-type]
+        warm_matches.sort(key=lambda w: (-w[0], w[1]))
+        warm_match_rows = [
+            {
+                "unit": unit,
+                "warm_level": lvl,
+                "last_exploration_id": last_eid,
+            }
+            for lvl, unit, last_eid in warm_matches
+        ]
         row: dict[str, object] = {
             "exploration_id": item_id,
             "name": item.name,
@@ -622,8 +628,8 @@ def queued_experiment_summaries(
             row["evaluation_mode"] = entry.hint.evaluation_mode
         if item.estimated_seconds is not None:
             row["estimated_seconds"] = item.estimated_seconds
-        if warm_matches:
-            row["warm_free_units"] = warm_matches
+        if warm_match_rows:
+            row["warm_free_units"] = warm_match_rows
         if item.experiment_spec:
             row["spec_preview"] = " ".join(item.experiment_spec.split())[:180]
         if entry.deferred_by:

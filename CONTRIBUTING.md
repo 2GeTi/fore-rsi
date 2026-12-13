@@ -49,7 +49,7 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-The configured hooks check whitespace and structured files (YAML, JSON, TOML), detect private keys and merge conflicts, lint GitHub Actions workflows with `actionlint`, compile and lint Python sources (`python -I -m compileall -q src scripts terminal/scripts` and `ruff check`), and run `cargo fmt --check` plus cross-target `cargo clippy --tests` (`-D warnings`) across Linux (`x86_64-unknown-linux-gnu`), macOS (`aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-gnu`) targets against `terminal/Cargo.toml` on any host OS.
+The configured hooks check whitespace and structured files (YAML, JSON, TOML), detect private keys and merge conflicts, lint GitHub Actions workflows with `actionlint`, compile, lint, and type-check Python sources (`python -I -m compileall -q src scripts terminal/scripts`, `ruff check`, and cross-platform `ty check` across macOS, Linux, and Windows targets), and run `cargo fmt --check` plus cross-target `cargo clippy --tests` (`-D warnings`) across Linux (`x86_64-unknown-linux-gnu`), macOS (`aarch64-apple-darwin`), and Windows (`x86_64-pc-windows-gnu`) targets against `terminal/Cargo.toml` on any host OS.
 
 Verify the packaged wheel in an isolated clean-room environment (matching CI) and exercise any additional commands or workflows affected by your change:
 

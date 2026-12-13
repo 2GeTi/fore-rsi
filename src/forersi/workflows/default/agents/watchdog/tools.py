@@ -18,6 +18,12 @@ from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_wor
 if TYPE_CHECKING:
     from .agent import WatchdogAgent
 
+__all__ = [
+    "WatchdogReportSubmission",
+    "commit_watchdog_report",
+    "submit_watchdog_report",
+]
+
 
 class WatchdogReportSubmission(BaseModel):
     """Publish an existing Markdown review by absolute path and steer, heal metrics, or rebalance.

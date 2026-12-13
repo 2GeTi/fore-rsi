@@ -260,12 +260,15 @@ class Workgroups(Mapping[str, Workgroup]):
         self.workgroups_by_name = {self.global_workgroup.workgroup_name: self.global_workgroup}
 
     def __getitem__(self, workgroup_name: str) -> Workgroup:
+        """Return the registered `Workgroup` named `workgroup_name`."""
         return self.workgroups_by_name[workgroup_name]
 
     def __iter__(self) -> Iterator[str]:
+        """Iterate over registered workgroup names in creation order."""
         return iter(self.workgroups_by_name)
 
     def __len__(self) -> int:
+        """Return the number of registered workgroups."""
         return len(self.workgroups_by_name)
 
     def ensure(

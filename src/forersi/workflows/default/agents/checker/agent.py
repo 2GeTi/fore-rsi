@@ -38,6 +38,11 @@ if TYPE_CHECKING:
 
     from ...workflow import DefaultWorkflow
 
+__all__ = [
+    "CheckerAgent",
+    "PublicationCandidateSpec",
+]
+
 
 @dataclass(frozen=True)
 class PublicationCandidateSpec:

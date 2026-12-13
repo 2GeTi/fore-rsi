@@ -24,6 +24,15 @@ from ..watchdog.agent import WatchdogAgent
 if TYPE_CHECKING:
     from forersi.workflows.default.workflow import DefaultWorkflow
 
+__all__ = [
+    "confirm_experiment_cleanup",
+    "relay_experiment_result",
+    "request_exploration_direction",
+    "resume_workflow",
+    "stop_workflow",
+    "submit_task",
+]
+
 
 async def submit_task(
     task_submission: TaskSubmission,

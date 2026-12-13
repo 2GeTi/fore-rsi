@@ -31,6 +31,16 @@ if TYPE_CHECKING:
 
     from ..workflow import DefaultWorkflow
 
+__all__ = [
+    "WATCHDOG_SHARD_FOCUSES",
+    "desired_watchdog_count",
+    "pool_audit_signature",
+    "reconcile_watchdog_pool_members",
+    "run_watchdog_subflow",
+    "task_for_review",
+    "wait_for_any_event",
+]
+
 WATCHDOG_SHARD_FOCUSES: tuple[str, ...] = (
     "Shard 1 (Progress vs #0, strongest node, & expected ceiling; cross-branch evaluation parity; multi-parent synthesis)",
     "Shard 2 (Live physical hardware vs units vs Experimenter quota alignment, queue opportunity cost, warm reuse, & token/compute efficiency)",

@@ -143,7 +143,7 @@ class HotRebindTransaction:
         mod_short = mod_name.rsplit(".", 1)[-1]
         old_dict = dict(mod.__dict__)
         exec_ns = dict(mod.__dict__)
-        exec(code_obj, exec_ns)  # noqa: S102
+        exec(code_obj, exec_ns)
 
         for name, new_val in exec_ns.items():
             if name.startswith("__") and name.endswith("__"):

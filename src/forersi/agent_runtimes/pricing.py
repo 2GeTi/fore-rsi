@@ -279,9 +279,12 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
                         ),
                     )
                 )
+    inp_val = entry.get("input")
+    out_val = entry.get("output")
+    assert isinstance(inp_val, int | float) and isinstance(out_val, int | float)
     return ModelPricing(
-        input=float(entry["input"]),
-        output=float(entry["output"]),
+        input=float(inp_val),
+        output=float(out_val),
         cache_read=cache_read,
         cache_write=cache_write,
         tiers=tuple(tiers),

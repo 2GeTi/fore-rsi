@@ -904,14 +904,12 @@ class AgentRuntime(ABC):
         except subprocess.CalledProcessError:
             if not fast:
                 raise
-            try:
+            with suppress(subprocess.CalledProcessError):
                 await run_terminal(
                     ["pane", "remove", "--key", self.pane_key, "--terminal-id", agent["terminal_id"]],
                     self.terminal_session_name,
                     capture_output=True,
                 )
-            except subprocess.CalledProcessError:
-                pass
 
     # -------------------------------------------------------------------------
     # Shared MCP stdio bridge, member file paths, pane management, and rollback
@@ -1120,7 +1118,8 @@ class AgentRuntime(ABC):
             wait_params,
         )
         if rpc_res is not None:
-            agent = rpc_res["agent"]  # type: ignore[assignment]
+            raw_agent = rpc_res.get("agent")
+            agent: dict[str, object] = raw_agent if isinstance(raw_agent, dict) else {}
         else:
             timeout = [] if is_entry else ["--timeout", str(self.TERMINAL_READY_TIMEOUT_MS)]
             result = await run_terminal(
@@ -1128,8 +1127,9 @@ class AgentRuntime(ABC):
                 self.terminal_session_name,
                 capture_output=True,
             )
-            agent = json.loads(result.stdout)["result"]["agent"]
-        if (agent["terminal_id"], agent.get("name"), agent.get("agent")) != (
+            parsed_agent = json.loads(result.stdout)["result"]["agent"]
+            agent = parsed_agent if isinstance(parsed_agent, dict) else {}
+        if (agent.get("terminal_id"), agent.get("name"), agent.get("agent")) != (
             target,
             target,
             self.harness_name,
@@ -1231,7 +1231,7 @@ class AgentRuntime(ABC):
                 rollback.push_async_callback(self.remove_failed_pane)
                 # A backend protocol connection can already exist even when pane creation fails.
                 await self.stop_agent_runtime()
-        except Exception as cleanup_error:  # noqa: BLE001 -- preserve the original startup error.
+        except Exception as cleanup_error:
             logger.opt(exception=cleanup_error).warning(
                 "Could not fully roll back {} after a failed start: {}",
                 self.agent_name,

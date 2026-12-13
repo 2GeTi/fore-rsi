@@ -123,13 +123,14 @@ Trace the complete execution and cleanup path across owning modules before editi
   file locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`).
 - `src/forersi/workflow_runtimes/`: Workflow-neutral discovery and loading (`loader.py`: `forersi.workflows` entry
   points, workflow directories containing `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets),
-  scheduling, workgroups, step tool tracking, shared reusable cache, and session stores (`BaseWorkflow`,
-  `TaskPoolWorkflow`, `BaseCoordinatorAgent`, `SharedCache`, `WorkflowRunner`, `BaseAgent`, `Workgroups`,
-  `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`). Do not place
-  workflow-specific prompts or role policies here.
+  scheduling, workgroups, step tool tracking, subworkflow bindings, shared reusable cache, and session stores
+  (`BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, `BaseCoordinatorAgent`, `SharedCache`,
+  `SubworkflowBinding`, `SubworkflowResult`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`,
+  `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`). Do not place workflow-specific prompts or
+  role policies here.
 - `src/forersi/workflows/`: Built-in workflows on the unified runtime (`DefaultWorkflow` in `workflows/default/`,
-  `InferenceWorkflow` in `workflows/inference/`, and `RsiDefaultWorkflow`, `--workflow rsi-default`, in
-  `workflows/rsi_default/`).
+  `InferenceWorkflow` in `workflows/inference/`, `KnowledgeWorkflow`, `--workflow knowledge`, in `workflows/knowledge/`,
+  and `RsiDefaultWorkflow`, `--workflow rsi-default`, in `workflows/rsi_default/`).
 - `src/forersi/agent_runtimes/`: Thin adapters over native agent CLIs (`pi`, `codex`, `claude_code`, `antigravity`),
   authentication and installation checks, cross-harness token usage and model pricing (`usage.py`, `usage_store.py`,
   `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host (`tool_mcp.py`, `tool_stdio.py`).
@@ -180,7 +181,7 @@ Trace the complete execution and cleanup path across owning modules before editi
   `knowledge_base/`). Organize multi-role workflow packages cleanly into `agents/<role>/{agent.py,tools.py}`,
   `subflows/` (separating worker-pool scheduling/failover such as `explorer_pool.py` / `experimenter_pool.py` from
   domain business flows), `prompts/`, and `knowledge_base/` rather than scattering flat files across the workflow root,
-  and use unified `workflows/{default,inference,rsi_default}` naming instead of mixing `meta` and `evolve` labels. Any
+  and use unified `workflows/{default,inference,knowledge,rsi_default}` naming instead of mixing `meta` and `evolve` labels. Any
   candidate workflow directory must run identically standalone via `--workflow <dir>` and when hot-switched onto a live
   session (archiving the prior inner workflow under `runtime/workflow_archive/`, preserving in-flight nodes on their
   starting snapshot, and rolling back in `<1ms` on unhandled hook or template faults). When starting or continuing a
@@ -328,7 +329,7 @@ directory-filtered searches, or 1-node happy-path checks—and perform two full 
    from the repo root without omitting top-level files). Explicitly trace cold threshold guards (`if settled >= 2`),
    `except`/`finally` rollback paths, dict `.keys()` vs `.values()` iterations, concurrent file rotations, OS-invariant
    process/descriptor teardown order, clean-room tool fallbacks, and UTF-8 / Windows `.cmd` / Job Object boundaries,
-   backing code reading with static type/attribute checking (`uv run --with ty ty check src/forersi`).
+   backing code reading with cross-platform static type checking (`uvx ty check` across `darwin`, `linux`, and `win32`).
 2. Outcome, structural deletion, and maintainability pass: Walk through the end-to-end execution logic top-down (never
    equating "is called/tested" or "zero unused symbols" with meaningful code) to confirm every module and branch solves
    a real bottleneck rather than adding over-specialized preflight, digest, or wrapper ceremony; verify `git log` and PR
@@ -340,7 +341,7 @@ directory-filtered searches, or 1-node happy-path checks—and perform two full 
 
 Run the checks covering your changes locally before pushing or opening/updating a PR and report the actual results:
 
-- `pre-commit run --all-files` (enforces 3-OS `Linux` + `macOS` + `Windows` `cargo clippy --tests` parity whenever `terminal/` changes)
+- `pre-commit run --all-files` (enforces Ruff lint, 3-OS `darwin` + `linux` + `win32` `ty check`, and 3-OS `Linux` + `macOS` + `Windows` `cargo clippy --tests` parity)
 - Clean-room packaged wheel verification matching CI (`uv build --wheel --out-dir dist && uvx twine check --strict dist/*.whl` followed by `cd /tmp && uv run --isolated --no-project --python 3.13 --with <repo>/dist/*.whl python -P <repo>/scripts/verify_e2e.py`, which strips ambient developer `PATH` entries inside the sandbox)
 - `forersi --help` and `forersi --version`, plus end-to-end execution of any additional CLI commands, workflow loading paths, or session actions affected by the change
 
@@ -348,6 +349,6 @@ Run the checks covering your changes locally before pushing or opening/updating 
 
 When reviewing pull requests, treat violations of the following repository invariants as actionable review findings (skip vendored crates under `terminal/vendor/`):
 
-- Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy or workflow field names placed in `workflow_runtimes/` or `agent_runtimes/`, redundant MCP wrapper tools around operations agents can run directly via native Bash/Python/file tools, over-specialized high-maintenance preflight/digest/archival scaffolding with low runtime payoff, truncated inline file/diff excerpts pasted into prompts instead of primary file paths, forced mid-work token-threshold conversation wipes instead of native CLI auto-compaction and conversation-preserving tool reconnects, worker-pool scheduling coupled into domain subflows, edits or deletions that break historical platform/harness/storage/TUI invariants without preserving them at a clean boundary, flat scattered files inside multi-role workflow packages, mixed `meta`/`evolve` naming instead of `workflows/{default,inference,rsi_default}`, low-necessity hooks or patchwork flags, workflow-loading changes that break standalone-directory / live-switch symmetry or introduce parallel state machines, legacy compatibility shims, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
+- Architecture and dead code: Flag ForeRSI logic placed in `terminal/vendor/`, domain-specific policy or workflow field names placed in `workflow_runtimes/` or `agent_runtimes/`, redundant MCP wrapper tools around operations agents can run directly via native Bash/Python/file tools, over-specialized high-maintenance preflight/digest/archival scaffolding with low runtime payoff, truncated inline file/diff excerpts pasted into prompts instead of primary file paths, forced mid-work token-threshold conversation wipes instead of native CLI auto-compaction and conversation-preserving tool reconnects, worker-pool scheduling coupled into domain subflows, edits or deletions that break historical platform/harness/storage/TUI invariants without preserving them at a clean boundary, flat scattered files inside multi-role workflow packages, mixed `meta`/`evolve` naming instead of `workflows/{default,inference,knowledge,rsi_default}`, low-necessity hooks or patchwork flags, workflow-loading changes that break standalone-directory / live-switch symmetry or introduce parallel state machines, legacy compatibility shims, duplicated parsers/helpers, unused symbols or translation strings, and superseded code paths not deleted with their consumer.
 - Ordering, naming, and headers: Flag helpers or auxiliary widgets placed above a module's primary class or entry point, leading-underscore names (`_foo`) on functions/methods/classes/globals, missing Apache-2.0 SPDX headers on new first-party files, and PR/chat history left in comments or docstrings.
 - Prompts, docs, and tests: Flag coined buzzwords, numbered slogans, insider shorthand, or opaque metaphors where plain everyday language states the exact meaning; stiff literal English-to-Chinese translationese ("翻译腔", front-loaded modifier chains, or gratuitous English parenthetical glosses) in `*_zh.md` instead of natural native Chinese; internal implementation details stuffed into `README` overviews; duplicated explanations or nested parenthetical walls stuffed into existing sentences; repetitive or multi-thousand-character run-on prompt blocks; prompt/context changes that unnecessarily inflate token spend or route analytically/offline-resolvable checks onto expensive live experiments; bold emphasis (`**...**`) in Markdown docs; user-visible doc edits missing their paired `*_zh.md` / English update; and micro-unit tests, mocks, or paid external API calls in automated tests/CI.

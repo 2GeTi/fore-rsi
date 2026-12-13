@@ -179,11 +179,8 @@ def collect_single_claude_member(
     for record, msg in responses.values():
         usage = msg["usage"]
         assert isinstance(usage, dict)
-        raw_cost = (
-            float(record["costUSD"])
-            if isinstance(record.get("costUSD"), (int, float))
-            else None
-        )
+        cost_val = record.get("costUSD")
+        raw_cost = float(cost_val) if isinstance(cost_val, int | float) else None
         model_str = str(msg["model"]) if isinstance(msg.get("model"), str) else None
         acc.add_call(
             model_str,

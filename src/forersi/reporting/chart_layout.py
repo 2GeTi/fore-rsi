@@ -916,7 +916,7 @@ def place_milestone_callouts(
 
     node_pixels: list[Point2D] = [
         (float(px), float(py))
-        for px, py in (axis.transData.transform((x, y)) for x, y in zip(xs, ys))
+        for px, py in (axis.transData.transform((x, y)) for x, y in zip(xs, ys, strict=True))
     ]
     if annotated_indices is None:
         weights = compute_inflection_weights(
@@ -1516,10 +1516,7 @@ def segment_intersects_bbox(p0: Point2D, p1: Point2D, bbox: Bbox, *, pad: float 
     if (x0 <= p0[0] <= x1 and y0 <= p0[1] <= y1) or (x0 <= p1[0] <= x1 and y0 <= p1[1] <= y1):
         return True
     corners = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
-    for idx in range(4):
-        if segments_intersect(p0, p1, corners[idx], corners[(idx + 1) % 4]):
-            return True
-    return False
+    return any(segments_intersect(p0, p1, corners[idx], corners[(idx + 1) % 4]) for idx in range(4))
 
 
 # ---------------------------------------------------------------------------

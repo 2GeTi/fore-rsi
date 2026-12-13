@@ -21,6 +21,8 @@ from .tools import (
 if TYPE_CHECKING:
     from ...workflow import DefaultWorkflow
 
+__all__ = ["CoordinatorAgent"]
+
 
 class CoordinatorAgent(BaseCoordinatorAgent):
     """Primary user-facing agent that publishes task revisions and relays operator actions.

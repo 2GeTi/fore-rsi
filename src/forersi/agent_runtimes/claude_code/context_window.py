@@ -14,6 +14,18 @@ from forersi.agent_runtimes.context_window import (
 )
 from forersi.config import AgentConfig
 
+__all__ = [
+    "CLAUDE_ALIASES",
+    "SUBSCRIPTION_OPUS_1M_ORGS",
+    "TRUTHY_VALUES",
+    "has_configured_autocompact_window",
+    "is_recognized_claude_model",
+    "load_claude_context_settings",
+    "resolve_claude_context_capacity",
+    "resolve_claude_launch_context",
+    "upgrade_claude_1m_variant",
+]
+
 CLAUDE_ALIASES = frozenset({"default", "best", "fable", "sonnet", "opus", "haiku", "opusplan"})
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 SUBSCRIPTION_OPUS_1M_ORGS = frozenset(

@@ -6,7 +6,7 @@
 import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from importlib.metadata import version
@@ -24,6 +24,13 @@ from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.config import AgentConfig
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+
+__all__ = [
+    "CodexAppServer",
+    "CodexAppServerError",
+    "catalog_context_window",
+    "terminate_process_tree",
+]
 
 
 class CodexAppServerError(RuntimeError):
@@ -273,7 +280,7 @@ class CodexAppServer:
                 )
 
     @asynccontextmanager
-    async def register_input(self) -> AsyncIterator[str]:
+    async def register_input(self) -> AsyncGenerator[str]:
         """Reserve a `clientUserMessageId` in `pending_inputs`, rolling it back if dispatch fails.
 
         Entered by `CodexAgentRuntime.send_message()` before acquiring `message_lock` so
@@ -416,7 +423,7 @@ class CodexAppServer:
                             )
                         else:
                             response.set_result(message["result"])
-        except Exception as error:  # noqa: BLE001 -- propagate reader failure to RPC and turn waiters.
+        except Exception as error:
             failure = CodexAppServerError(str(error))
             failure.__cause__ = error
         finally:

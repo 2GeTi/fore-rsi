@@ -13,6 +13,11 @@ from forersi.cli.validation import supplied_option_names
 from forersi.config import Config
 from forersi.utils.paths import resolve_project_path
 
+__all__ = [
+    "main",
+    "usage_error",
+]
+
 
 async def main(args: Sequence[str] | None = None) -> None:
     """Parse CLI arguments and dispatch session management or interactive workspace startup.

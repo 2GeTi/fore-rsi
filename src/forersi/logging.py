@@ -9,10 +9,16 @@ import inspect
 import logging as stdlib_logging
 import sys
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
 from forersi.config import LoggingConfig
+
+__all__ = [
+    "InterceptHandler",
+    "setup_logging",
+]
 
 
 def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None) -> None:
@@ -34,7 +40,7 @@ def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None)
         "diagnose": False,
         "enqueue": False,
     }
-    handlers = [{**settings, "sink": sys.stderr}] if interactive_log is None else []
+    handlers: list[Any] = [{**settings, "sink": sys.stderr}] if interactive_log is None else []
     log_file = config.file or interactive_log
     if log_file is not None:
         # Escape braces so literal directory names are not parsed as Loguru format tokens.

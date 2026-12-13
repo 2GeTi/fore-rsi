@@ -113,7 +113,7 @@ def write_task_report(
     groups = comparable_groups(items, groups)
     is_zh = contains_cjk(goal)
     paused = bool(outcome)
-    explorations = []
+    explorations: list[dict[str, object]] = []
     for item in items:
         exploration_id = item.exploration_id
         assert exploration_id is not None  # Pool snapshots only expose registered items.
@@ -426,7 +426,12 @@ def build_metric_progress_rows(
         best_val = entry.get("best_value")
         best_src = entry.get("best_source")
         best_vs_base = entry.get("best_vs_baseline")
-        settled_since = int(entry.get("settled_since_best") or 0)
+        raw_settled = entry.get("settled_since_best")
+        settled_since = (
+            int(raw_settled)
+            if isinstance(raw_settled, int | float | str) and raw_settled != ""
+            else 0
+        )
         ref_val = entry.get("best_reference_value")
         ref_src = entry.get("best_reference_source")
         ref_vs_base = entry.get("best_reference_vs_baseline")
@@ -491,7 +496,8 @@ def build_condition_tables(
         measured_ids = {
             eid
             for g in ordered
-            for eid in g["results"]  # type: ignore[union-attr]
+            if isinstance(res_map := g.get("results"), dict)
+            for eid in res_map
         }
         if not measured_ids:
             continue

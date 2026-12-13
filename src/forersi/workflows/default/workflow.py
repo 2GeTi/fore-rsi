@@ -84,6 +84,17 @@ from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 from .subflows.watchdog_subflow import run_watchdog_subflow
 
+__all__ = [
+    "ACTIVE_WORKFLOW_STATE_NAME",
+    "OVERLAY_HOOK_RUNTIME_ERRORS",
+    "SCHEDULING_TASK_FIELDS",
+    "WORKFLOW_SWITCH_REQUEST_NAME",
+    "DefaultWorkflow",
+    "WorkflowOverlay",
+    "normalize_team_role_allocations",
+    "scale_allocation_quotas",
+]
+
 WORKFLOW_SWITCH_REQUEST_NAME = ".workflow-switch"
 ACTIVE_WORKFLOW_STATE_NAME = "active_workflow.json"
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
@@ -1168,7 +1179,7 @@ class DefaultWorkflow(TaskPoolWorkflow):
                 if raw_target:
                     try:
                         await self.activate_workflow_directory(Path(raw_target))
-                    except Exception as error:  # noqa: BLE001
+                    except Exception as error:
                         tb = traceback.format_exc()
                         logger.warning("Rejected live workflow switch to {}: {}", raw_target, error)
                         self.write_workflow_switch_state(

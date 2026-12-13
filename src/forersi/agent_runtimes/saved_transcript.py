@@ -57,7 +57,7 @@ async def mount_saved_member_panes(
     *,
     paused_members: AbstractSet[tuple[str, str]] | None = None,
     default_state: str = "retired",
-    role_configs: Mapping[str, AgentConfig] = (),
+    role_configs: Mapping[str, AgentConfig] | None = None,
     skip_members: Collection[tuple[str, str]] = (),
 ) -> None:
     """Mount zero-PTY transcript panes on canonical `member_pane_key`s for saved workflow members.

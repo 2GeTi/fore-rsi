@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal
 
 import psutil
 
+from forersi.utils.process import process_create_time
 from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
 
 from ..checkpoint import ExperimentQueueHint, InterruptedRunCheckpoint
@@ -405,11 +406,11 @@ def derive_resource_units(submission: TaskSubmission) -> dict[str, str]:
 
 
 def tracked_pid_create_time(pid: int) -> float | None:
-    """Return `psutil.Process(pid).create_time()` when readable, or `None` if exited or restricted."""
+    """Return `process_create_time(psutil.Process(pid))` when readable, or `None` if exited or restricted."""
     if pid <= 0:
         return None
     try:
-        return psutil.Process(pid).create_time()
+        return process_create_time(psutil.Process(pid))
     except (psutil.Error, OSError):
         return None
 
@@ -420,7 +421,7 @@ def is_tracked_pid_running(pid: int, created_at: float | None) -> bool:
         return False
     try:
         proc = psutil.Process(pid)
-        if created_at is not None and abs(proc.create_time() - created_at) > 1.0:
+        if created_at is not None and abs(process_create_time(proc) - created_at) > 1.0:
             return False
         return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
@@ -440,7 +441,7 @@ def sample_process_tree_activity(
         return None
     try:
         root = psutil.Process(pid)
-        if created_at is not None and abs(root.create_time() - created_at) > 1.0:
+        if created_at is not None and abs(process_create_time(root) - created_at) > 1.0:
             return None
         processes = [root, *root.children(recursive=True)]
     except (psutil.Error, OSError):
@@ -456,7 +457,7 @@ def sample_process_tree_activity(
                 getattr(times, "children_user", 0.0) + getattr(times, "children_system", 0.0)
             )
             if index > 0:
-                child_identities.append((proc.pid, round(proc.create_time(), 1)))
+                child_identities.append((proc.pid, round(process_create_time(proc), 1)))
         except (psutil.Error, OSError):
             continue
     child_identities.sort()

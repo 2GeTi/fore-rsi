@@ -44,6 +44,18 @@ repos:
         language: system
         files: ^(src|scripts)/.*\.(py|pyi)$
 
+      - id: forersi-ty
+        name: ForeRSI ty static type check (macOS, Linux, Windows)
+        entry: >-
+          uv run --no-sync python -c 'import subprocess, sys;
+          subprocess.call([sys.executable, "-c", "import loguru, textual"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0
+          and subprocess.check_call(["uv", "sync", "--frozen", "--no-install-project", "--quiet"]);
+          [(_ for _ in ()).throw(SystemExit(rc)) for plat in ("darwin", "linux", "win32")
+          if (rc := subprocess.call(["uvx", "ty", "check", "--platform", plat, "--python", ".venv"]))]'
+        language: system
+        files: ^(src/forersi/.*\.(py|pyi)|pyproject\.toml|\.pre-commit-config\.yaml)$
+        pass_filenames: false
+
       - id: forersi-terminal-format
         name: ForeRSI terminal rustfmt
         entry: uv run --no-sync python -c 'import subprocess; raise SystemExit(subprocess.call(["cargo", "fmt", "--check"], cwd="terminal"))'

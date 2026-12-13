@@ -37,7 +37,7 @@ Before importing `forersi`, the script re-executes inside a short-path disposabl
 ```text
 pull_request / push (main)
   |
-  --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff; + Linux, macOS, & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
+  --> pre-commit (YAML/JSON/TOML, actionlint, Python syntax, ruff, 3-OS ty check; + Linux, macOS, & Windows-target rustfmt/clippy when terminal/ or docs/assets/ changes)
   --> [skipped when only Markdown docs, tasks/*.md, or site/ changed]
         uv build --wheel --> twine check --strict
           --> clean-room `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`

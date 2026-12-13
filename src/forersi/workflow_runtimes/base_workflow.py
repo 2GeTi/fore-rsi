@@ -44,6 +44,13 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
 
+__all__ = [
+    "AgentT",
+    "BaseWorkflow",
+    "ReferenceSession",
+    "SharedCache",
+]
+
 AgentT = TypeVar("AgentT", bound="BaseAgent")
 
 
@@ -497,7 +504,8 @@ class BaseWorkflow(ABC):
             wm_key = f"{matched.workgroup}/{matched.agent}/{matched.harness}"
             previous = self.member_usage_watermarks.get(wm_key, TokenUsage())
             delta = matched.usage.subtract(previous)
-            live_active = self.task.elapsed_seconds
+            task_store = getattr(self, "task", None)
+            live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
             resolved_active = (
                 live_active
                 if live_active > 0
@@ -533,7 +541,7 @@ class BaseWorkflow(ABC):
             self.member_usage_watermarks[wm_key] = matched.usage
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
             if clean_ids:
-                for node_id, share in zip(clean_ids, delta.split(len(clean_ids))):
+                for node_id, share in zip(clean_ids, delta.split(len(clean_ids)), strict=True):
                     self.by_node_usage[node_id] = self.by_node_usage.get(node_id, TokenUsage()).add(share)
             updated = build_session_usage_summary(
                 tuple(self.cached_member_usages.values()),
@@ -574,7 +582,7 @@ class BaseWorkflow(ABC):
                 self.collect_usage()
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
             if clean_ids:
-                for node_id, share in zip(clean_ids, call_usage.split(len(clean_ids))):
+                for node_id, share in zip(clean_ids, call_usage.split(len(clean_ids)), strict=True):
                     self.by_node_usage[node_id] = self.by_node_usage.get(
                         node_id, TokenUsage()
                     ).add(share)
@@ -612,7 +620,8 @@ class BaseWorkflow(ABC):
                     by_model=merged_by_model,
                 )
 
-            live_active = self.task.elapsed_seconds
+            task_store = getattr(self, "task", None)
+            live_active = int(task_store.elapsed_seconds) if task_store is not None else 0
             updated = build_session_usage_summary(
                 tuple(self.cached_member_usages.values()),
                 by_node=self.by_node_usage,
@@ -1400,7 +1409,7 @@ class BaseWorkflow(ABC):
                 paused_members=paused_set,
                 role_configs=self.saved_standby_role_configs(),
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
 
     async def start_entry_agent(

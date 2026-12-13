@@ -49,6 +49,8 @@ from .tools import (
 if TYPE_CHECKING:
     from ...workflow import DefaultWorkflow
 
+__all__ = ["ExperimenterAgent"]
+
 
 class ExperimenterAgent(BaseAgent):
     """Execute assigned measurements under dynamic per-experiment leases and report outcomes.

@@ -46,6 +46,15 @@ from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
 
+__all__ = [
+    "PI_AMBIENT_KEY_ENV_VARS",
+    "IpcEndpoint",
+    "PiAgentRuntime",
+    "has_local_pi_credentials",
+    "parse_pi_ephemeral_jsonl",
+    "pi_agent_directory",
+]
+
 
 class PiAgentRuntime(AgentRuntime):
     """Run one workflow member inside a native Pi TUI pane with private IPC turn control.

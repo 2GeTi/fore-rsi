@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -301,18 +302,14 @@ class ProgressChartsView(Static):
             app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
         )
         db_mtime = 0
-        try:
+        with suppress(OSError):
             db_mtime = (app.session_directory / "explorations" / "lineage.sqlite3").stat().st_mtime_ns
-        except OSError:
-            pass
         usage_mtime = 0
         if axis in ("cost", "calls", "tokens", "compute"):
-            try:
+            with suppress(OSError):
                 usage_mtime = (
                     app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json"
                 ).stat().st_mtime_ns
-            except OSError:
-                pass
         min_mtime = max(db_mtime, usage_mtime)
 
         def pick_fresh(candidates: Sequence[Path], *, allow_older_report: bool) -> Path | None:
@@ -750,10 +747,8 @@ def hide_charts_overlay(root_session_directory: Path, *, previous: str = "") -> 
     if previous == payload:
         return payload
     if previous or overlay_path.is_file():
-        try:
+        with suppress(OSError):
             write_private_text(overlay_path, payload + "\n")
-        except OSError:
-            pass
     return payload
 
 

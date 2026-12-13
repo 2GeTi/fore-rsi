@@ -6,9 +6,17 @@
 import json
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
+
+__all__ = [
+    "ADDRESS_FILE_ENV",
+    "EPHEMERAL_ID_FILE_ENV",
+    "main",
+    "post_turn_event",
+]
 
 ADDRESS_FILE_ENV = "FORERSI_MCP_ADDRESS_FILE"
 EPHEMERAL_ID_FILE_ENV = "FORERSI_AGY_EPHEMERAL_ID_FILE"
@@ -36,10 +44,8 @@ def main() -> None:
     if ephemeral_id_path:
         raw_cid = payload.get("conversationId")
         if isinstance(raw_cid, str) and raw_cid.strip():
-            try:
+            with suppress(OSError):
                 Path(ephemeral_id_path).write_text(raw_cid.strip() + "\n", encoding="utf-8")
-            except OSError:
-                pass
         reply = (
             {
                 "decision": "deny",

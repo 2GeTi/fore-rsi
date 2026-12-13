@@ -3,6 +3,8 @@
 
 """Native Antigravity CLI (`agy`) runtime adapter for headless turns and visible TUI panes."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -15,6 +17,7 @@ from collections import deque
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from starlette.requests import ClientDisconnect, Request
@@ -43,6 +46,9 @@ from forersi.agent_runtimes.installation import (
     get_or_install_cli,
     resolve_cli_executable,
 )
+
+if TYPE_CHECKING:
+    from forersi.agent_runtimes.windows_job import WindowsProcessJob
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
 from forersi.utils.paths import write_private_text
@@ -64,6 +70,19 @@ from .usage import (
     discover_agy_descendant_ids,
     find_agy_transcript,
 )
+
+__all__ = [
+    "AGY_EFFORT_SUFFIXES",
+    "AGY_MESSAGE_SENT_RE",
+    "AGY_SUFFIXED_EFFORT_FAMILIES",
+    "AGY_SYSTEM_SENDER_RE",
+    "ANSI_DIM_COMPOSER_RE",
+    "PLACEHOLDER_PREFIXES",
+    "SETTLED_COMPOSER_STATES",
+    "AntigravityAgentRuntime",
+    "resolve_agy_model_args",
+    "sanitize_composer_prompt",
+]
 
 PLACEHOLDER_PREFIXES = (
     "Auto mode:",
@@ -176,7 +195,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_executable: Path | None = None
         self.headless_runner_task: asyncio.Task[None] | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
-        self.headless_job: object | None = None
+        self.headless_job: WindowsProcessJob | None = None
         self.headless_in_flight_steps: set[str] = set()
         self.headless_stop_error: str | None = None
         self.headless_awaiting_background = False
@@ -429,10 +448,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     wait_slice = min(0.25, remaining)
                 else:
                     wait_slice = 0.25
-                try:
+                with suppress(TimeoutError):
                     await asyncio.wait_for(self.changed.wait(), timeout=wait_slice)
-                except TimeoutError:
-                    pass
             if self.is_entry_pane and await self.get_agent() is None:
                 raise RuntimeError("Antigravity entry pane exited before becoming ready.")
 
@@ -466,12 +483,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     )
                 if await self.get_agent() is None:
                     raise RuntimeError("Antigravity exited before loading ForeRSI MCP tools.")
-                try:
+                with suppress(TimeoutError):
                     await self.tool_mcp_host.wait_for_tools_listed(
                         self.tool_mcp, timeout=min(0.25, remaining)
                     )
-                except TimeoutError:
-                    pass
             await asyncio.sleep(0.2)
         finally:
             if opened_overlay:
@@ -625,7 +640,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         preempt_proc: asyncio.subprocess.Process | None = None
-        preempt_job: object | None = None
+        preempt_job: WindowsProcessJob | None = None
         async with self.changed:
             if mode == "steer" and self.step_completed:
                 raise RuntimeError("Antigravity member already completed its workflow step.")
@@ -675,7 +690,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                 (self.steers if mode == "steer" else self.queue).append(message)
                 self.changed.notify_all()
         if preempt_proc is not None:
-            await terminate_ephemeral_tree(preempt_proc, preempt_job)  # type: ignore[arg-type]
+            await terminate_ephemeral_tree(preempt_proc, preempt_job)
+
+    def pop_headless_stop_error(self) -> str | None:
+        """Return and clear any headless `Stop` hook error recorded for the active turn."""
+        error, self.headless_stop_error = self.headless_stop_error, None
+        return error
 
     def drain_unconsumed_steers(self) -> list[str]:
         """Return and clear any steers deferred when a headless turn finished its step first."""
@@ -724,10 +744,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 "Antigravity did not start the headless workflow turn within "
                                 f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
                             )
-                        try:
+                        with suppress(TimeoutError):
                             await asyncio.wait_for(self.changed.wait(), timeout=remaining)
-                        except TimeoutError:
-                            pass
                     else:
                         await self.changed.wait()
                     continue
@@ -805,10 +823,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     timeout = 0.25
                 else:
                     timeout = 1.0
-                try:
+                with suppress(TimeoutError):
                     await asyncio.wait_for(self.changed.wait(), timeout=timeout)
-                except TimeoutError:
-                    pass
 
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""
@@ -825,7 +841,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Settle a completed `agy` turn once native execution is idle without cancelling active work."""
         if self.headless_active:
             process: asyncio.subprocess.Process | None = None
-            job: object | None = None
+            job: WindowsProcessJob | None = None
             async with self.changed:
                 if (
                     self.workflow_turn_active
@@ -916,14 +932,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         except subprocess.CalledProcessError:
             if not fast:
                 raise
-            try:
+            with suppress(subprocess.CalledProcessError):
                 await run_terminal(
                     ["pane", "remove", "--key", self.pane_key, "--terminal-id", target],
                     self.terminal_session_name,
                     capture_output=True,
                 )
-            except subprocess.CalledProcessError:
-                pass
         self.sync_owned_conversations()
 
     @classmethod
@@ -957,10 +971,8 @@ class AntigravityAgentRuntime(AgentRuntime):
     def native_session_id(self) -> str | None:
         """Return this member's Antigravity `conversation_id` UUID (live or persisted in `.id`)."""
         if self.conversation_id is None and self.id_file.is_file():
-            try:
+            with suppress(OSError, ValueError):
                 self.conversation_id = str(UUID(self.id_file.read_text(encoding="utf-8").strip()))
-            except (OSError, ValueError):
-                pass
         return self.conversation_id
 
     def native_active_subagents(self) -> int:
@@ -1280,7 +1292,12 @@ class AntigravityAgentRuntime(AgentRuntime):
             return
         prior_state = self.agent_state
         self.agent_state = new_state
-        self.pending_input_count = int(snapshot.get("pending_input_count", 0) or 0)
+        raw_pending = snapshot.get("pending_input_count", 0)
+        self.pending_input_count = (
+            int(raw_pending)
+            if isinstance(raw_pending, int | float | str) and raw_pending != ""
+            else 0
+        )
         self.tool_confirmation_pending = bool(snapshot.get("tool_confirmation_pending", False))
         self.record_model_selection(snapshot.get("model"), snapshot.get("effort"))
 
@@ -1510,8 +1527,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                 self.pending_step_spawns = 0
                 self.record_stream_activity(assistant_output=True)
                 if self.headless_active:
-                    # Stage: `run_agy_headless_turn_loop` owns `active_turn` and `workflow_turn_active`
+                    # Stage: `Stop` marks the end of the foreground model invocation (any remaining
+                    # `ACTIVE` tool steps are backgrounded `run_command`/`schedule` tasks), while
+                    # `run_agy_headless_turn_loop` owns `active_turn` and `workflow_turn_active`
                     # until the `agy --print` subprocess exits and unlocks `<conversation_id>.db`.
+                    self.headless_in_flight_steps.clear()
                     if (
                         accepted
                         and reason in {"", "NO_TOOL_CALL", "INJECTED_RESPONSE"}

@@ -5,7 +5,7 @@
 
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -228,7 +228,7 @@ def member_subagent_files(workflow: Path, record: Path) -> tuple[Path, ...]:
 
 
 @contextmanager
-def open_thread_index() -> Iterator[sqlite3.Connection]:
+def open_thread_index() -> Generator[sqlite3.Connection]:
     """Open a SQLite transaction on `codex_threads` inside the user's ForeRSI session index.
 
     Keeping thread ownership in `Config.SESSION_INDEX_PATH` rather than inside the project's

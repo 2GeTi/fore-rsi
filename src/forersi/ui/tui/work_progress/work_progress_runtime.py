@@ -5,6 +5,7 @@
 
 import json
 import sys
+from contextlib import suppress
 from importlib.metadata import distribution
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -12,6 +13,12 @@ from zipfile import BadZipFile, ZipFile
 
 import forersi
 from forersi.utils.terminal import run_terminal
+
+__all__ = [
+    "archive_matches_sources",
+    "prepare_progress_runtime",
+    "write_archive_stamp",
+]
 
 
 async def prepare_progress_runtime(
@@ -157,7 +164,7 @@ def write_archive_stamp(
     max_source_mtime_ns: int,
 ) -> None:
     """Record `(archive_mtime_ns, source_count, max_source_mtime_ns)` so repeat opens skip `ZipFile` scans."""
-    try:
+    with suppress(OSError):
         stamp_path.write_text(
             json.dumps(
                 {
@@ -169,5 +176,3 @@ def write_archive_stamp(
             ),
             encoding="utf-8",
         )
-    except OSError:
-        pass

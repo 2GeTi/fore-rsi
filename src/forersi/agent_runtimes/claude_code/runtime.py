@@ -62,6 +62,11 @@ from forersi.agent_runtimes.usage_store import decode_member_entry, encode_membe
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import stage_runtime_asset, write_private_text
 
+__all__ = [
+    "ClaudeCodeAgentRuntime",
+    "parse_claude_ephemeral_json",
+]
+
 
 class ClaudeCodeAgentRuntime(AgentRuntime):
     """Drive one visible Claude Code TUI session over private `/inputs` and `/turn` HTTP routes.
@@ -462,7 +467,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                                 else f"Claude Code headless turn exited with status {rc}"
                             )
                     self.changed.notify_all()
-        except Exception as error:  # noqa: BLE001 -- surface startup/IO errors to `wait_for_settle`.
+        except Exception as error:
             async with self.changed:
                 if not self.closed and self.failure is None:
                     self.failure = str(error) or type(error).__name__
@@ -910,7 +915,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             if "transcript_link" in binding:
                 from uuid import UUID
 
-                link_path = Path(binding["transcript_link"])
+                link_path = Path(str(binding["transcript_link"]))
                 remove_project_link(
                     link_path,
                     project_directory / f"{conversation}.jsonl",

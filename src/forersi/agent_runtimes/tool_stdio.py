@@ -5,16 +5,20 @@
 
 import json
 import sys
+from contextlib import suppress
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from time import monotonic, sleep
 from urllib.parse import urlsplit
+
+__all__ = ["LoopbackHttpKeepAlive", "relay_mcp_messages"]
 
 
 class LoopbackHttpKeepAlive:
     """Reusable HTTP/1.1 keep-alive connection to the active loopback `ToolMcpHost` port."""
 
     def __init__(self) -> None:
+        """Initialize an unbound loopback HTTP keep-alive connection slot."""
         self.port: int | None = None
         self.connection: HTTPConnection | None = None
 
@@ -63,10 +67,8 @@ class LoopbackHttpKeepAlive:
     def close(self) -> None:
         """Close the active socket if open."""
         if self.connection is not None:
-            try:
+            with suppress(OSError):
                 self.connection.close()
-            except OSError:
-                pass
             self.connection = None
             self.port = None
 

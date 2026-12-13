@@ -43,6 +43,8 @@ if TYPE_CHECKING:
     from ...reference_adoption import ReferenceAdoptionPlan
     from ...workflow import DefaultWorkflow
 
+__all__ = ["ExplorerAgent"]
+
 
 class ExplorerAgent(BaseAgent):
     """Own one Explorer conversation in `explorers`; `ExplorationPool` and `ExplorationSubflow` own items.

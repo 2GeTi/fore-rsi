@@ -8,11 +8,10 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import (
-    AbstractContextManager,
     asynccontextmanager,
-    nullcontext,
+    contextmanager,
     suppress,
 )
 from dataclasses import dataclass, field
@@ -37,7 +36,9 @@ class AgentTool(Protocol):
 
     __name__: str
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Awaitable[Any]: ...
+    def __call__(self, *args: Any, **kwargs: Any) -> Awaitable[Any]:
+        """Invoke the bound async MCP tool handler."""
+        ...
 
 __all__ = [
     "AgentTool",
@@ -76,7 +77,7 @@ class ToolMcpHost:
         self.host_lock = asyncio.Lock()
 
     @asynccontextmanager
-    async def serve(self) -> AsyncIterator[None]:
+    async def serve(self) -> AsyncGenerator[None]:
         """Run the background `anyio.TaskGroup` owning the loopback Uvicorn server and routes.
 
         Entered by `WorkflowRunner.run()` around `workflow.run()`. Cancels all active routes and
@@ -369,14 +370,23 @@ def local_mcp_server_class() -> type:
                 raise RuntimeError("The MCP loopback server was not initialized before startup.")
             self.ready_status.started(self.server_origin)
 
-        def capture_signals(self) -> AbstractContextManager[None]:
+        @contextmanager
+        def capture_signals(self) -> Generator[None]:
             """Disable Uvicorn's signal handlers so `SIGINT`/`SIGTERM` stay with the workflow host."""
-            return nullcontext()
+            yield
 
     return LocalMcpServer
 
 
-def create_local_mcp_server(router: Router) -> object:
+class LoopbackListener(Protocol):
+    """Protocol implemented by `LocalMcpServer` for `anyio.TaskGroup.start(...)`."""
+
+    async def listen(self, *, task_status: TaskStatus[str]) -> None:
+        """Bind an ephemeral loopback socket and report its origin URL via `task_status`."""
+        ...
+
+
+def create_local_mcp_server(router: Router) -> LoopbackListener:
     """Create a loopback `LocalMcpServer` bound to `router`, importing `uvicorn` lazily."""
     import uvicorn
 

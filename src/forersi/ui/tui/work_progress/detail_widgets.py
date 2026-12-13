@@ -10,8 +10,8 @@ import unicodedata
 from pathlib import Path
 from typing import ClassVar
 
-from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
-from rich.markdown import CodeBlock, Heading, Markdown
+from rich.console import Console, ConsoleOptions, JustifyMethod, RenderableType, RenderResult
+from rich.markdown import CodeBlock, Heading, Markdown, MarkdownElement
 from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
@@ -229,13 +229,13 @@ class CleanCodeBlock(CodeBlock):
 class CleanHeading(Heading):
     """Left-align all Markdown heading levels (`h1`–`h6`) without centered banners."""
 
-    LEVEL_ALIGN: ClassVar[dict[str, str]] = {}
+    LEVEL_ALIGN: ClassVar[dict[str, JustifyMethod]] = {}
 
 
 class CleanMarkdown(Markdown):
     """Markdown renderer avoiding centered H1 banners and forced black code backgrounds."""
 
-    elements: ClassVar[dict[str, type]] = {
+    elements: ClassVar[dict[str, type[MarkdownElement]]] = {
         **Markdown.elements,
         "heading_open": CleanHeading,
         "fence": CleanCodeBlock,

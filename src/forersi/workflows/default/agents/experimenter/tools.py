@@ -21,6 +21,17 @@ from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 if TYPE_CHECKING:
     from .agent import ExperimenterAgent
 
+__all__ = [
+    "claim_experiment",
+    "confirm_experiment_cleanup",
+    "list_experiments",
+    "return_queued_experiment",
+    "set_experiment_capacity",
+    "set_experiment_resources",
+    "submit_experiment_report",
+    "track_experiment",
+]
+
 
 async def claim_experiment(
     exploration_id: RequiredText,

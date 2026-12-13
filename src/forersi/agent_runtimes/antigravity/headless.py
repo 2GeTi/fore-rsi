@@ -128,10 +128,9 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 was_cancelled = (
                     runtime.completed_step_cancelled or runtime.headless_steer_preempted
                 )
-                stop_error = runtime.headless_stop_error
+                stop_error = runtime.pop_headless_stop_error()
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
-                runtime.headless_stop_error = None
                 if not was_cancelled and not runtime.closed:
                     if result_error:
                         runtime.failure = result_error
@@ -155,7 +154,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.changed.notify_all()
             if runtime.on_model_selection_changed is not None:
                 runtime.on_model_selection_changed()
-    except Exception as error:  # noqa: BLE001 -- surface startup/IO errors to `wait_for_settle`.
+    except Exception as error:
         runtime.sync_owned_conversations()
         async with runtime.changed:
             if not runtime.closed and runtime.failure is None:
@@ -192,9 +191,10 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
         runtime.headless_stop_error = None
         runtime.pending_step_spawns = 0
         if runtime.headless_active:
+            if runtime.steers:
+                runtime.deferred_steers.extend(runtime.steers)
+                runtime.steers.clear()
             runtime.queue.clear()
-            runtime.steers.clear()
-            runtime.deferred_steers.clear()
             runtime.awaiting_turn_start = False
             runtime.awaiting_start_deadline = None
             runtime.active_turn = False

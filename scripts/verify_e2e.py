@@ -1244,6 +1244,13 @@ async def verify_dormant_pane_and_persistent_ipc(
                 "    raise SystemExit(3)\n"
                 "injected_steps = pre0.get('injectSteps')\n"
                 "stop_reply = None\n"
+                "if 'BG_WAIT_HOLD' in prompt:\n"
+                "    import time as _t\n"
+                "    print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-hydrogen-low'}}), flush=True)\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 7, 'state': 'ACTIVE', 'step_type': 'tool', 'tool_name': 'run_command'}}), flush=True)\n"
+                "    subprocess.run(shell_argv, input=json.dumps({'hookEventName': 'Stop', 'conversationId': cid, 'terminationReason': 'NO_TOOL_CALL', 'fullyIdle': False}), text=True, encoding='utf-8', capture_output=True, check=True)\n"
+                "    _t.sleep(30.0)\n"
+                "    raise SystemExit(0)\n"
                 "if 'STEER_HOLD' in prompt:\n"
                 "    print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'model': 'gemini-4-hydrogen-low'}}), flush=True)\n"
                 "    import time as _t\n"
@@ -1369,6 +1376,31 @@ async def verify_dormant_pane_and_persistent_ipc(
                         f"Expected 2-turn headless `agy` session continuity + in-turn `PreInvocation` steer injection, "
                         f"got calls={agy_calls}, steer_obs={steer_obs}"
                     )
+                # Verify `Stop(fullyIdle=False)` with an `ACTIVE` backgrounded `run_command` step is
+                # preempted immediately on `mode="steer"` rather than deadlocking behind `headless_in_flight_steps`.
+                await hl_agy_rt.send_message("Turn 3 headless Agy BG_WAIT_HOLD", mode="queue")
+                bg_deadline = time.monotonic() + 5.0
+                while not hl_agy_rt.headless_awaiting_background and time.monotonic() < bg_deadline:
+                    await asyncio.sleep(0.02)
+                if not hl_agy_rt.headless_awaiting_background or hl_agy_rt.headless_in_flight_steps:
+                    raise AssertionError(
+                        "Expected `Stop(fullyIdle=False)` to arm `headless_awaiting_background` and clear foreground `headless_in_flight_steps`."
+                    )
+                await hl_agy_rt.send_message("Preempt wedged background command now", mode="steer")
+                await asyncio.wait_for(hl_agy_rt.wait_for_settle(), timeout=5.0)
+                post_bg_calls = [
+                    json.loads(line)
+                    for line in agy_hl_log.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and "conv_arg" in json.loads(line)
+                ]
+                if (
+                    len(post_bg_calls) != 4
+                    or post_bg_calls[3]["conv_arg"] != agy_hl_cid
+                    or post_bg_calls[3]["prompt"] != "Preempt wedged background command now"
+                ):
+                    raise AssertionError(
+                        f"Expected `Stop(fullyIdle=False)` steer preemption to launch follow-up turn immediately, got {post_bg_calls}"
+                    )
                 await hl_agy_rt.publish_agent_state_to_pane("sleeping")
                 hl_agy_deadline = time.monotonic() + 5.0
                 while not hl_agy_rt.dormant and time.monotonic() < hl_agy_deadline:
@@ -1391,7 +1423,7 @@ async def verify_dormant_pane_and_persistent_ipc(
                     agy_signed_out_flag.write_text("signed-out\n", encoding="utf-8")
                     agy_auth_gate.invalidate_agy_headless_auth(agy_hl_exe)
                     agy_models_log.unlink(missing_ok=True)
-                    calls_before_switch = len(agy_calls)
+                    calls_before_switch = len(post_bg_calls)
 
                     for peer_idx in range(5):
                         peer_rt = AntigravityAgentRuntime(
@@ -1676,11 +1708,15 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
         raise AssertionError("Expected exit status 2 when passing `--detach` to `delete`.")
 
     from forersi.cli.parser import parse_args
-    from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+    from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
 
     expected_bg_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    if BACKGROUND_PROCESS_FLAGS != expected_bg_flags:
+    if expected_bg_flags != BACKGROUND_PROCESS_FLAGS:
         raise AssertionError(f"Unexpected BACKGROUND_PROCESS_FLAGS: {BACKGROUND_PROCESS_FLAGS!r}")
+    self_proc = psutil.Process(os.getpid())
+    self_created = process_create_time(self_proc)
+    if not isinstance(self_created, float) or self_created <= 0.0 or self_created != process_create_time(self_proc):
+        raise AssertionError(f"Unexpected process_create_time result: {self_created!r}")
 
     parsed_multi = parse_args(["--session", "exp-v2", "--reference", "s1", "s2"])
     parsed_repeat = parse_args(["--session", "exp-v2", "--reference", "s1", "--reference", "s2"])
@@ -1994,7 +2030,7 @@ async def verify_agy_post_error_retry_state_machine() -> None:
             if runtime.status_ready or runtime.mcp_ready or runtime.workflow_turn_active:
                 raise AssertionError(
                     "Expired background wait must clear readiness so `reconnect()` restarts the pane."
-                )
+                ) from exc
         else:
             raise AssertionError("Expected expired background wait to raise `RuntimeError`.")
 
@@ -13305,7 +13341,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "c32 p99_lat 150 ms" not in canvas_text
             or "(ref)" in canvas_text
             or "← #" in canvas_text
-            or "┼►" not in canvas_text and "├►" not in canvas_text
+            or ("┼►" not in canvas_text and "├►" not in canvas_text)
             or "Watchdog #1" not in canvas_text
             or "►" not in canvas_text
             or app.query("#resume-session")
@@ -13472,7 +13508,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or "← #1 #2" not in overview_text
             or "#1+#2" in overview_text
             or "Explorations" not in overview_text
-            or "Show " in overview_text and "branches" in overview_text
+            or ("Show " in overview_text and "branches" in overview_text)
             or "Knowledge base" in overview_text
             or "Efficiency and cost" in overview_text
         ):

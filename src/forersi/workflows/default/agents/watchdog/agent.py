@@ -29,6 +29,8 @@ from .tools import WatchdogReportSubmission, commit_watchdog_report
 if TYPE_CHECKING:
     from ...workflow import DefaultWorkflow
 
+__all__ = ["WatchdogAgent"]
+
 
 class WatchdogAgent(BaseAgent):
     """Audit session progress against task constraints and publish timestamped Markdown reviews."""

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from time import monotonic
@@ -99,7 +99,7 @@ class CheckerPool:
         explorer: ExplorerAgent,
         *,
         item_id: str | None = None,
-    ) -> AsyncIterator[CheckerAgent]:
+    ) -> AsyncGenerator[CheckerAgent]:
         """Lease one cross-family-preferred `CheckerAgent` (used for `--reference` adoption at `t=0`)."""
         cfg = explorer.agent_runtime.agent_config
         explorer_family = infer_model_family(canonical_harness_name(cfg.harness), cfg.model)
@@ -530,10 +530,10 @@ class CheckerPool:
         pool = self.workflow.exploration_pool
         with suppress(FileNotFoundError, PermissionError, ValueError):
             item = pool.get(item_id)
-            updates: dict[str, str | None] = {}
+            updates: dict[str, object] = {}
             if item.checker_name != checker_name:
                 updates["checker_name"] = checker_name
             if checker_model and item.checker_model != checker_model:
                 updates["checker_model"] = checker_model
             if updates:
-                pool.update(item_id, **updates)
+                pool.update(item_id, updates)

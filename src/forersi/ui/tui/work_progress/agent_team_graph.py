@@ -168,6 +168,7 @@ class AgentTeamGraph(CanvasPanScrollView):
         self.row_strips: list[Strip | None] = []
         self.anim_tick = 0
         self.anim_timer: Timer | None = None
+        self.snapshot: AgentTeamSnapshot = AgentTeamSnapshot()
 
     def on_mount(self) -> None:
         """Create the paused animation timer resumed only while active cards are visible."""
@@ -1456,7 +1457,7 @@ def build_agent_team_snapshot(
     queued_ids: list[str] = []
     experiment_authors: dict[str, str] = {}
     authored_workgroups: list[str] = []
-    checker_active_items: dict[str, tuple[tuple[int, int | str], str]] = {}
+    checker_active_items: dict[str, tuple[int, str]] = {}
     for item in items:
         eid = item.exploration_id
         if eid is None:
@@ -1485,10 +1486,10 @@ def build_agent_team_snapshot(
             ):
                 slot_meta[item.explorer_name] = ("await_experiment", eid)
         elif item.checker_name and item.status in ("exploring", "mature"):
-            recency_key: tuple[int, int | str] = (1, int(eid)) if eid.isdecimal() else (0, eid)
+            cand = (int(eid) if eid.isdecimal() else -1, eid)
             prior = checker_active_items.get(item.checker_name)
-            if prior is None or recency_key > prior[0]:
-                checker_active_items[item.checker_name] = (recency_key, eid)
+            if prior is None or cand > prior:
+                checker_active_items[item.checker_name] = cand
 
     reports_by_agent: dict[str, int] = {}
     for fname in report_names:

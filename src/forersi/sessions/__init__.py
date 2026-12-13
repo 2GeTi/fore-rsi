@@ -66,4 +66,5 @@ def __getattr__(name: str) -> object:
 
 
 def __dir__() -> list[str]:
+    """Return sorted session package attributes including lazy lifecycle helpers."""
     return sorted([*globals(), *LAZY_EXPORTS])

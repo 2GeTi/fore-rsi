@@ -6,6 +6,13 @@
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+__all__ = [
+    "build_prompt_environment",
+    "merge_prompts",
+    "render_prompt",
+    "render_prompt_from_dirs",
+]
+
 
 def render_prompt(
     template_path: str | Path,

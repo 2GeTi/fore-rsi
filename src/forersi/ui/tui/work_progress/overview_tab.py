@@ -796,7 +796,7 @@ def append_overview_branch_rows(
 def format_overview_item_summary(
     details: ProgressDetails,
     item: ExplorationItem,
-    status: str,
+    status: DisplayStatus,
     *,
     target_tab: str,
 ) -> Text | None:

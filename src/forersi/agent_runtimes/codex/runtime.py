@@ -50,6 +50,14 @@ from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import write_private_text
 
+__all__ = [
+    "SHIM_CODEX_PACKAGE_RE",
+    "CodexAgentRuntime",
+    "check_local_codex_auth",
+    "parse_codex_ephemeral_jsonl",
+    "unwrap_windows_codex_shim",
+]
+
 
 class CodexAgentRuntime(AgentRuntime):
     """Run one workflow member against a private `codex app-server` with an attached TUI pane.

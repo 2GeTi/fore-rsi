@@ -11,6 +11,11 @@ from pathlib import Path
 
 from forersi.utils.paths import write_private_text
 
+__all__ = [
+    "WATCHDOG_DIR_NAME",
+    "WatchdogReports",
+]
+
 WATCHDOG_DIR_NAME = "watchdog"
 
 
@@ -81,7 +86,7 @@ class WatchdogReports:
         write_private_text(self.index, json.dumps(names, ensure_ascii=False, indent=2) + "\n")
         return path
 
-    def list(self) -> list[Path]:
+    def list(self) -> builtins.list[Path]:
         """Return resolved paths of published `.md` reports in submission order, skipping missing/linked files.
 
         Consumed by `WatchdogAgent.review_progress` (prior review context) and `WorkProgressApp`.

@@ -15,7 +15,7 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
 from os import SEEK_END
@@ -542,7 +542,8 @@ class ExplorationPool:
             if exploration.started_at_seconds is None and not exploration.reused_from and now is not None:
                 updates["started_at_seconds"] = round(now, 3)
             if (exploration.measurements or exploration.experiment_result is not None) and not exploration.reused_from:
-                start_ref = float(updates.get("started_at_seconds", exploration.started_at_seconds) or 0.0)
+                raw_start = updates.get("started_at_seconds", exploration.started_at_seconds)
+                start_ref = float(raw_start) if isinstance(raw_start, int | float) else 0.0
                 if exploration.measured_at_seconds is None and now is not None:
                     updates["measured_at_seconds"] = round(max(now, start_ref), 3)
                 if exploration.evaluation_step is None and exploration.measurements and exploration_id != "0":
@@ -553,8 +554,10 @@ class ExplorationPool:
                 and not exploration.reused_from
                 and now is not None
             ):
-                start_ref = float(updates.get("started_at_seconds", exploration.started_at_seconds) or 0.0)
-                meas_ref = float(updates.get("measured_at_seconds", exploration.measured_at_seconds) or 0.0)
+                raw_start = updates.get("started_at_seconds", exploration.started_at_seconds)
+                raw_meas = updates.get("measured_at_seconds", exploration.measured_at_seconds)
+                start_ref = float(raw_start) if isinstance(raw_start, int | float) else 0.0
+                meas_ref = float(raw_meas) if isinstance(raw_meas, int | float) else 0.0
                 updates["completed_at_seconds"] = round(max(now, meas_ref, start_ref), 3)
 
             item = exploration.model_copy(update=updates)
@@ -675,9 +678,8 @@ class ExplorationPool:
                 and not is_reused
                 and now is not None
             ):
-                meas_ref = float(
-                    timing_patches.get("measured_at_seconds", candidate.measured_at_seconds) or 0.0
-                )
+                raw_meas = timing_patches.get("measured_at_seconds", candidate.measured_at_seconds)
+                meas_ref = float(raw_meas) if isinstance(raw_meas, int | float) else 0.0
                 timing_patches["completed_at_seconds"] = round(
                     max(now, meas_ref, candidate.started_at_seconds or 0.0), 3
                 )
@@ -1519,7 +1521,7 @@ class ExplorationPool:
         return self.item_file(exploration_id, EXPLORATION_RECORD_FILENAME, name=name)
 
     @contextmanager
-    def connection(self, *, check_same_thread: bool = True) -> Iterator[sqlite3.Connection]:
+    def connection(self, *, check_same_thread: bool = True) -> Generator[sqlite3.Connection]:
         """Open a SQLite connection (`ro` for viewers, `rwc` for workflow writers) and close on exit."""
         mode = "ro" if self.read_only else "rwc"
         uri = f"{self.database_path.resolve().as_uri()}?mode={mode}"
@@ -1541,7 +1543,7 @@ class ExplorationPool:
     @contextmanager
     def write_transaction(
         self, *, notify: bool = True,
-    ) -> Iterator[tuple[sqlite3.Connection, ExitStack]]:
+    ) -> Generator[tuple[sqlite3.Connection, ExitStack]]:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error.
 
         Fires `self.on_update()` after both the SQLite commit and filesystem changes succeed

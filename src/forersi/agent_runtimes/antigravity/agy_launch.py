@@ -12,8 +12,16 @@ from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
+__all__ = [
+    "SHUTDOWN_GRACE_SECONDS",
+    "main",
+    "read_conversation_args",
+    "run_without_controlling_tty",
+    "spawn_parent_death_reaper",
+    "terminate_child_process_group",
+]
+
 SHUTDOWN_GRACE_SECONDS = 1.5
-TERMINATION_SIGNALS = frozenset({signal.SIGHUP, signal.SIGTERM, signal.SIGQUIT})
 
 
 def main() -> None:
@@ -68,8 +76,11 @@ def run_without_controlling_tty(argv: list[str]) -> int:
             +-- launcher `SIGKILL`ed         --> kernel closes `write_fd` --> reaper terminates pgid
             +-- normal exit                  --> terminate pgid --> close `write_fd` --> reap reaper
     """
+    if sys.platform == "win32":
+        raise OSError("Detached POSIX PTY launch is not used on Windows.")
     import termios
 
+    termination_signals = frozenset({signal.SIGHUP, signal.SIGTERM, signal.SIGQUIT})
     with suppress(OSError, termios.error):
         attrs = termios.tcgetattr(0)
         if not (attrs[2] & termios.CLOCAL):
@@ -87,7 +98,7 @@ def run_without_controlling_tty(argv: list[str]) -> int:
         assert proc is not None
         with suppress(ProcessLookupError):
             os.killpg(proc.pid, signum)
-        if signum in TERMINATION_SIGNALS:
+        if signum in termination_signals:
             # Detached children have no controlling TTY and may ignore `SIGHUP`; pair it with `SIGTERM`.
             if signum == signal.SIGHUP:
                 with suppress(ProcessLookupError):
@@ -179,6 +190,8 @@ def spawn_parent_death_reaper(target_pgid: int, pipe_read_fd: int) -> subprocess
 
 def terminate_child_process_group(proc: subprocess.Popen[bytes]) -> None:
     """Terminate `-proc.pid` with `SIGTERM` and escalate to `SIGKILL` if any member survives grace."""
+    if sys.platform == "win32":
+        return
     group_id = proc.pid
     has_group_member = proc.poll() is None
     if not has_group_member:

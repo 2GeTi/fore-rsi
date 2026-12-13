@@ -49,6 +49,22 @@ from ...workspaces import (
 if TYPE_CHECKING:
     from .agent import ExplorerAgent
 
+__all__ = [
+    "MAX_MARKDOWN_DRAFT_BYTES",
+    "ConclusionDecision",
+    "NextAction",
+    "ParentNote",
+    "announce_exploration_focus",
+    "is_screen_verified_lookahead",
+    "read_markdown_draft",
+    "report_no_viable_direction",
+    "submit_exploration_item",
+    "submit_exploration_update",
+    "submit_next_action",
+    "submit_reference_adoption",
+    "validate_required_units",
+]
+
 
 type NextAction = Literal[
     "continue_exploration",
@@ -229,21 +245,19 @@ async def submit_exploration_item(
     subflow = getattr(explorer.workflow, "exploration", None)
     slot = subflow.slot_for_explorer(explorer) if subflow is not None else None
     round_started_at = slot.round_started_at if slot is not None else None
-    exploration_item = ExplorationItem(
-        **(
-            item.model_dump()
-            | {
-                "code_workspace_path": str(checkout) if checkout is not None else None,
-                "workgroup_name": explorer.workgroup.workgroup_name,
-                "explorer_name": explorer.agent_name,
-                "explorer_model": explorer.agent_runtime.agent_config.model,
-                "workflow_source": explorer.workflow.active_workflow_source(),
-                "started_at_seconds": round(round_started_at, 3)
-                if round_started_at is not None
-                else None,
-            }
-        ),
-        status=status,
+    exploration_item = ExplorationItem.model_validate(
+        item.model_dump()
+        | {
+            "code_workspace_path": str(checkout) if checkout is not None else None,
+            "workgroup_name": explorer.workgroup.workgroup_name,
+            "explorer_name": explorer.agent_name,
+            "explorer_model": explorer.agent_runtime.agent_config.model,
+            "workflow_source": explorer.workflow.active_workflow_source(),
+            "started_at_seconds": round(round_started_at, 3)
+            if round_started_at is not None
+            else None,
+            "status": status,
+        }
     )
     try:
         with ExitStack() as rollback:
@@ -473,17 +487,19 @@ async def submit_exploration_update(
                     parent_entries=parent_entries,
                 )
         else:
-            extra: dict[str, object] = {"required_units": effective_units}
+            extra: dict[str, object] = {
+                "experiment_spec": experiment_spec,
+                "required_units": effective_units,
+            }
             if not has_experiment:
                 extra["estimated_seconds"] = None
             if target_metrics is not None:
                 extra["target_metrics"] = target_metrics
             exploration_pool.update(
                 exploration_item_id,
+                extra,
                 record_entry=record,
                 parent_entries=parent_entries or None,
-                experiment_spec=experiment_spec,
-                **extra,
             )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error

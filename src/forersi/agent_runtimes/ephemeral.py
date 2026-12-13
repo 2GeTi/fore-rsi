@@ -6,6 +6,7 @@
 import asyncio
 import os
 import signal
+import sys
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
@@ -191,8 +192,9 @@ async def terminate_ephemeral_tree(
     if process.returncode is None:
         with suppress(ProcessLookupError, OSError):
             process.kill()
-    with suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(process.pid, signal.SIGKILL)
+    if sys.platform != "win32":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(process.pid, signal.SIGKILL)
     for child in children:
         with suppress(psutil.Error, OSError):
             child.kill()

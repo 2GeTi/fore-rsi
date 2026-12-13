@@ -9,7 +9,7 @@ import asyncio
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
@@ -47,6 +47,8 @@ from .overview_tab import OVERVIEW_NOTE_CELLS, render_overview_view
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.knowledge_base import KnowledgeEntry
     from forersi.workflow_runtimes.shared_docs import SharedDocEntry
+
+    from .app import WorkProgressApp
 
 __all__ = [
     "SESSION_TABS",
@@ -93,6 +95,11 @@ class ProgressDetails(Vertical):
         self.markdown_cache: dict[str, Markdown] = {}
         self.pane_signatures: dict[str, object] = {}
         self.read_error = ""
+
+    @property
+    def app(self) -> WorkProgressApp:
+        """Return the owning `WorkProgressApp` instance."""
+        return cast("WorkProgressApp", super().app)
 
     def compose(self) -> ComposeResult:
         """Mount the static left-aligned tab strip above pre-mounted `ContentSwitcher` panes."""
@@ -945,6 +952,11 @@ class ProgressDetails(Vertical):
 
 class DetailScroll(VerticalScroll):
     """Vertical detail scroller routing modifier-held wheel ticks to upper-graph horizontal pan."""
+
+    @property
+    def app(self) -> WorkProgressApp:
+        """Return the owning `WorkProgressApp` instance."""
+        return cast("WorkProgressApp", super().app)
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         """Forward `Shift`/`Ctrl`/`Option` + wheel-up to horizontal panning on the active graph."""

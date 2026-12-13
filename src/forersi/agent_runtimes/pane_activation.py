@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Coroutine
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
@@ -54,6 +55,7 @@ class PaneActivationManager:
     """
 
     def __init__(self, terminal_session_name: str) -> None:
+        """Initialize pane registries and concurrency semaphores for `terminal_session_name`."""
         self.terminal_session_name = terminal_session_name
         self.runtimes_by_pane: dict[str, AgentRuntime] = {}
         self.viewed_pane_ids: set[str] = set()
@@ -169,7 +171,12 @@ class PaneActivationManager:
             snapshot = await terminal_session_snapshot(self.terminal_session_name)
             if snapshot is None:
                 return
-            self.attached_clients = int(snapshot.get("attached_clients") or 0)
+            raw_attached = snapshot.get("attached_clients")
+            self.attached_clients = (
+                int(raw_attached)
+                if isinstance(raw_attached, int | float | str) and raw_attached != ""
+                else 0
+            )
             raw_viewed = snapshot.get("viewed_pane_ids")
             if isinstance(raw_viewed, list):
                 self.viewed_pane_ids = {str(item) for item in raw_viewed if item}
@@ -205,7 +212,7 @@ class PaneActivationManager:
                                 self.schedule_task(runtime.activate_for_viewer())
             except asyncio.CancelledError:
                 raise
-            except Exception as error:  # noqa: BLE001 -- transient IPC drop before terminal shutdown.
+            except Exception as error:
                 logger.debug(
                     "Pane focus listener for {} disconnected: {}",
                     self.terminal_session_name,
@@ -214,9 +221,9 @@ class PaneActivationManager:
             if not self.closed and self.runtimes_by_pane:
                 await asyncio.sleep(1.0)
 
-    def schedule_task(self, coro: object) -> None:
+    def schedule_task(self, coro: Coroutine[Any, Any, None]) -> None:
         """Schedule a background hibernation/activation coroutine with strong task retention."""
-        task = asyncio.create_task(coro)  # type: ignore[arg-type]
+        task = asyncio.create_task(coro)
         self.background_tasks.add(task)
         task.add_done_callback(self.consume_task_result)
 

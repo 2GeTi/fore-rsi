@@ -110,6 +110,7 @@ class ExperimenterPoolBase:
         wave_size: int = 1,
         wave_peers: tuple[str, ...] = (),
     ) -> None:
+        """Let `member` self-select and evaluate items from `menu_item_ids`."""
         raise NotImplementedError
 
     async def measure_exploration_items(
@@ -117,6 +118,7 @@ class ExperimenterPoolBase:
         member: ExperimenterAgent,
         exploration_item_ids: tuple[str, ...],
     ) -> None:
+        """Run evaluation and report collection for `exploration_item_ids` on `member`."""
         raise NotImplementedError
 
     async def check_member_experiments(
@@ -124,6 +126,7 @@ class ExperimenterPoolBase:
         member: ExperimenterAgent,
         due_ids: tuple[str, ...],
     ) -> None:
+        """Check live or settled background experiments `due_ids` owned by `member`."""
         raise NotImplementedError
 
     async def reclaim_member_cleanup_holds(
@@ -131,9 +134,11 @@ class ExperimenterPoolBase:
         member: ExperimenterAgent,
         cleanup_ids: tuple[str, ...],
     ) -> None:
+        """Reclaim cleanup holds `cleanup_ids` on `member` before new measurements launch."""
         raise NotImplementedError
 
     def pool_cleanup_pending_ids(self) -> tuple[str, ...]:
+        """Return candidate IDs awaiting remote or local resource cleanup."""
         raise NotImplementedError
 
     async def prepare_experiment_team(self, revision: TaskRevision) -> None:

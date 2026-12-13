@@ -12,21 +12,17 @@ import tempfile
 import threading
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal, cast
 
 from loguru import logger
-from rich.color import Color
-from rich.segment import Segment, Segments
 from rich.style import Style
 from rich.text import Text
 from rich.theme import Theme
 from textual import events, on
 from textual.app import App, ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.dom import DOMNode
-from textual.scrollbar import ScrollBar, ScrollBarRender, ScrollTo
-from textual.widget import Widget
 from textual.widgets import Button, Static, Tab, Tabs
 
 from forersi.agent_runtimes.base_runtime import (
@@ -112,6 +108,7 @@ from .i18n import (
     format_model_effort_badge,
     translate,
 )
+from .scrollbar import install_thin_scrollbar
 from .subworkflow_sessions import (
     ChildSessionStatsCache,
     InnerSessionSummary,
@@ -120,6 +117,15 @@ from .subworkflow_sessions import (
     resolve_node_inner_sessions,
     summarize_inner_sessions,
 )
+
+__all__ = [
+    "ProgressDivider",
+    "ProgressPanels",
+    "WorkProgressApp",
+    "extract_goal_from_report_markdown",
+    "file_stat_signature",
+]
+
 
 MARKDOWN_CONSOLE_THEME = Theme(
     {
@@ -141,11 +147,7 @@ MARKDOWN_CONSOLE_THEME = Theme(
 )
 
 
-DEFAULT_SCROLLBAR_BACK = Color.parse("#555555")
-DEFAULT_SCROLLBAR_BAR = Color.parse("bright_magenta")
-
-
-class WorkProgressApp(App[None], inherit_bindings=False):
+class WorkProgressApp(App[str | None], inherit_bindings=False):
     """Render the upper exploration/team graph and lower session/node detail tabs.
 
     Launched inside the `Work progress` terminal pane by `work_progress_runner.run_embedded_page()`.
@@ -156,14 +158,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     """
 
     ENABLE_COMMAND_PALETTE = False
-    BINDINGS = (
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "return_parent_session", show=False),
         Binding("backspace", "return_parent_session", show=False),
         Binding("h,left_square_bracket", "pan_graph_horizontal(-16)", show=False),
         Binding("l,right_square_bracket", "pan_graph_horizontal(16)", show=False),
         Binding("H", "pan_graph_horizontal(-40)", show=False),
         Binding("L", "pan_graph_horizontal(40)", show=False),
-    )
+    ]
 
     CSS = """
     Screen { background: $background; color: $text; }
@@ -243,6 +245,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
 
     def __init__(self, session_directory: Path) -> None:
         """Bind read-only pool, Watchdog, report, and language readers for `session_directory`."""
+        install_thin_scrollbar()
         super().__init__(ansi_color=True if not os.environ.get("TEXTUAL_THEME") else None)
         if not os.environ.get("TEXTUAL_THEME"):
             self.theme = "ansi-dark"
@@ -1570,7 +1573,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 )
                 try:
                     wf_cls: type[BaseWorkflow] = load_workflow_class(wf_spec)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     wf_cls = BaseWorkflow
                 await asyncio.to_thread(
                     wf_cls.finalize_paused_session_stop,
@@ -1578,7 +1581,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                     "Stopped from UI",
                 )
             self.set_timer(0.3, self.refresh_items)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.stopping_mode = None
             await self.sync_sidebar_resume_metadata()
             self.notify(str(exc), severity="error")
@@ -1628,7 +1631,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                     mode="resume",
                 )
             self.set_timer(0.3, self.refresh_items)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.notify(str(exc), severity="error")
         finally:
             self.resuming_session = False
@@ -1994,7 +1997,7 @@ class ProgressPanels(Vertical):
 
     def on_resize(self) -> None:
         """Recompute upper-graph and lower-detail heights whenever the pane dimensions change."""
-        self.app.apply_split()
+        cast("WorkProgressApp", self.app).apply_split()
 
 
 class ProgressDivider(Static):
@@ -2007,6 +2010,11 @@ class ProgressDivider(Static):
         super().__init__(id="resize-handle")
         self.dragging = False
         self.hovered = False
+
+    @property
+    def progress_app(self) -> WorkProgressApp:
+        """Return the owning `WorkProgressApp` instance."""
+        return cast("WorkProgressApp", self.app)
 
     def render(self) -> Text:
         """Fill the divider width with horizontal box-drawing characters (`━` when hovered/dragging)."""
@@ -2037,7 +2045,7 @@ class ProgressDivider(Static):
     def on_mouse_move(self, event: events.MouseMove) -> None:
         """Update panel heights continuously while dragging."""
         if self.dragging:
-            self.app.resize_panels(event.screen_offset.y)
+            self.progress_app.resize_panels(event.screen_offset.y)
             event.stop()
 
     def on_mouse_up(self, event: events.MouseUp) -> None:
@@ -2045,7 +2053,7 @@ class ProgressDivider(Static):
         if self.dragging:
             self.dragging = False
             self.remove_class("-dragging")
-            self.app.resize_panels(event.screen_offset.y)
+            self.progress_app.resize_panels(event.screen_offset.y)
             self.release_mouse()
             self.refresh()
             event.stop()
@@ -2056,170 +2064,6 @@ class ProgressDivider(Static):
             self.dragging = False
             self.remove_class("-dragging")
             self.refresh()
-
-
-def scrollbar_thumb_metrics(
-    track_size: int,
-    virtual_size: float,
-    window_size: float,
-    position: float,
-) -> tuple[int, int, float]:
-    """Compute `(start_index, thumb_len, scroll_per_cell)` shared by rendering and mouse dragging."""
-    if track_size <= 0 or window_size <= 0 or virtual_size <= window_size:
-        return (0, 0, 0.0)
-    max_scroll = float(virtual_size - window_size)
-    thumb_len = max(1, min(track_size, round(window_size * track_size / virtual_size)))
-    travel = max(0, track_size - thumb_len)
-    ratio = max(0.0, min(1.0, position / max_scroll)) if max_scroll > 0 else 0.0
-    start_index = max(0, min(travel, round(travel * ratio)))
-    scale_per_cell = (max_scroll / travel) if travel > 0 else 0.0
-    return (start_index, thumb_len, scale_per_cell)
-
-
-class ThinScrollBarRender(ScrollBarRender):
-    """Render outer-edge half-cell scrollbars (`▐` vertical, `▄` horizontal) locked 1:1 to mouse drag."""
-
-    @classmethod
-    def render_bar(
-        cls,
-        size: int = 25,
-        virtual_size: float = 50,
-        window_size: float = 20,
-        position: float = 0,
-        thickness: int = 1,
-        vertical: bool = True,
-        back_color: Color = DEFAULT_SCROLLBAR_BACK,
-        bar_color: Color = DEFAULT_SCROLLBAR_BAR,
-    ) -> Segments:
-        """Draw constant-length rounded thumb cells aligned directly with mouse hit coordinates."""
-        width_thickness = thickness if vertical else 1
-        blank = " " * width_thickness
-        thumb_glyph = ("▐" if vertical else "▄") * width_thickness
-        int_size = int(size)
-        start_index, thumb_len, _ = scrollbar_thumb_metrics(
-            int_size, virtual_size, window_size, position
-        )
-        if thumb_len > 0:
-            track_seg = Segment(blank, Style(bgcolor=back_color))
-            thumb_seg = Segment(
-                thumb_glyph,
-                Style(color=bar_color, bgcolor=back_color, meta={"@mouse.down": "grab"}),
-            )
-            end_index = start_index + thumb_len
-            segments = [track_seg] * int_size
-            segments[start_index:end_index] = [thumb_seg] * thumb_len
-        else:
-            segments = [Segment(blank, Style(bgcolor=back_color))] * max(0, int_size)
-        if vertical:
-            return Segments(segments, new_lines=True)
-        if thickness <= 1:
-            return Segments(segments, new_lines=False)
-        rows: list[Segment] = []
-        for row_idx in range(thickness):
-            rows.extend(segments)
-            if row_idx + 1 < thickness:
-                rows.append(Segment.line())
-        return Segments(rows, new_lines=False)
-
-
-async def scrollbar_mouse_down(self: ScrollBar, event: events.MouseDown) -> None:
-    """Jump thumb center directly to track clicks and enter immediate 1:1 mouse drag."""
-    if event.button == 1 and self.window_size:
-        local_cell = event.y if self.vertical else event.x
-        track_size = self.size.height if self.vertical else self.size.width
-        start_index, thumb_len, scale_per_cell = scrollbar_thumb_metrics(
-            track_size, self.window_virtual_size, self.window_size, self.position
-        )
-        if thumb_len > 0 and not (start_index <= local_cell < start_index + thumb_len):
-            travel = max(0, track_size - thumb_len)
-            desired_start = max(0.0, min(float(travel), (local_cell + 0.5) - thumb_len / 2.0))
-            max_scroll = max(0.0, float(self.window_virtual_size - self.window_size))
-            target = max(0.0, min(max_scroll, desired_start * scale_per_cell))
-            self.pending_grab_position = target  # type: ignore[attr-defined]
-            self.position = target
-            self.post_message(
-                ScrollTo(y=target, animate=False)
-                if self.vertical
-                else ScrollTo(x=target, animate=False)
-            )
-            self.capture_mouse()
-    event.stop()
-
-
-def scrollbar_mouse_capture(self: ScrollBar, event: events.MouseCapture) -> None:
-    """Anchor 1:1 scrollbar drag to either the grabbed thumb offset or the track-jump target."""
-    self.app._realtime_animation_begin()
-    self.styles.pointer = "grabbing"
-    if isinstance(self._parent, Widget):
-        self._parent.release_anchor()
-    self.grabbed = event.mouse_position
-    pending = getattr(self, "pending_grab_position", None)
-    self.grabbed_position = float(pending) if pending is not None else self.position
-    self.pending_grab_position = None  # type: ignore[attr-defined]
-
-
-async def scrollbar_mouse_move(self: ScrollBar, event: events.MouseMove) -> None:
-    """Track mouse drag 1:1 across `(track_size - thumb_len)` without animation lag or drift."""
-    if self.grabbed and self.window_size:
-        track_size = self.size.height if self.vertical else self.size.width
-        _, thumb_len, scale_per_cell = scrollbar_thumb_metrics(
-            track_size, self.window_virtual_size, self.window_size, self.grabbed_position
-        )
-        if thumb_len > 0:
-            max_scroll = max(0.0, float(self.window_virtual_size - self.window_size))
-            delta = (
-                (event.screen_y - self.grabbed.y)
-                if self.vertical
-                else (event.screen_x - self.grabbed.x)
-            )
-            target = max(0.0, min(max_scroll, self.grabbed_position + delta * scale_per_cell))
-            self.post_message(
-                ScrollTo(y=target, animate=False)
-                if self.vertical
-                else ScrollTo(x=target, animate=False)
-            )
-    event.stop()
-
-
-def scrollbar_pan_horizontal(self: ScrollBar, delta_x: float, event: events.Event) -> None:
-    """Pan horizontal scrollbars immediately by `delta_x` cells without animation lag."""
-    if not self.vertical and self.window_size and self.window_virtual_size > self.window_size:
-        max_scroll = max(0.0, float(self.window_virtual_size - self.window_size))
-        target = max(0.0, min(max_scroll, self.position + delta_x))
-        self.position = target
-        self.post_message(ScrollTo(x=target, animate=False))
-        event.prevent_default()
-        event.stop()
-
-
-def scrollbar_mouse_scroll_up(self: ScrollBar, event: events.MouseScrollUp) -> None:
-    """Pan horizontal scrollbars left on vertical wheel ticks over the horizontal scrollbar track."""
-    scrollbar_pan_horizontal(self, -float(HORIZONTAL_WHEEL_CELLS), event)
-
-
-def scrollbar_mouse_scroll_down(self: ScrollBar, event: events.MouseScrollDown) -> None:
-    """Pan horizontal scrollbars right on vertical wheel ticks over the horizontal scrollbar track."""
-    scrollbar_pan_horizontal(self, float(HORIZONTAL_WHEEL_CELLS), event)
-
-
-def scrollbar_mouse_scroll_left(self: ScrollBar, event: events.MouseScrollLeft) -> None:
-    """Pan horizontal scrollbars left on two-finger horizontal trackpad swipes over the track."""
-    scrollbar_pan_horizontal(self, -float(HORIZONTAL_WHEEL_CELLS), event)
-
-
-def scrollbar_mouse_scroll_right(self: ScrollBar, event: events.MouseScrollRight) -> None:
-    """Pan horizontal scrollbars right on two-finger horizontal trackpad swipes over the track."""
-    scrollbar_pan_horizontal(self, float(HORIZONTAL_WHEEL_CELLS), event)
-
-
-ScrollBar.renderer = ThinScrollBarRender
-ScrollBar._on_mouse_down = scrollbar_mouse_down  # type: ignore[method-assign]
-ScrollBar._on_mouse_capture = scrollbar_mouse_capture  # type: ignore[method-assign]
-ScrollBar._on_mouse_move = scrollbar_mouse_move  # type: ignore[method-assign]
-ScrollBar._on_mouse_scroll_up = scrollbar_mouse_scroll_up  # type: ignore[method-assign]
-ScrollBar._on_mouse_scroll_down = scrollbar_mouse_scroll_down  # type: ignore[method-assign]
-ScrollBar._on_mouse_scroll_left = scrollbar_mouse_scroll_left  # type: ignore[method-assign]
-ScrollBar._on_mouse_scroll_right = scrollbar_mouse_scroll_right  # type: ignore[method-assign]
 
 
 def file_stat_signature(path: Path | None) -> tuple[int, int] | None:

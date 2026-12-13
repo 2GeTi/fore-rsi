@@ -228,4 +228,5 @@ def __getattr__(name: str) -> object:
 
 
 def __dir__() -> list[str]:
+    """Return sorted workflow runtime attributes including lazy SDK symbols."""
     return sorted([*globals(), *LAZY_EXPORTS])

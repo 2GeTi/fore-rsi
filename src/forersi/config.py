@@ -94,6 +94,7 @@ class WorkflowConfig:
     max_rounds_without_progress: Annotated[int, arg(prefix_name=False, metavar="N")] = 3
 
     def __post_init__(self) -> None:
+        """Validate positive retry/progress thresholds and normalize comma-separated `--reference` names."""
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
         if type(self.max_rounds_without_progress) is not int or self.max_rounds_without_progress < 1:

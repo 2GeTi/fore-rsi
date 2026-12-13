@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 
 from rich.text import Text
 from textual import events
@@ -56,6 +56,9 @@ from .i18n import (
     resolve_node_display_color,
 )
 from .subworkflow_sessions import NodeInnerSession
+
+if TYPE_CHECKING:
+    from .app import WorkProgressApp
 
 __all__ = [
     "ANIMATION_INTERVAL_SECONDS",
@@ -163,6 +166,11 @@ class CanvasPanScrollView(ScrollView):
         self.pan_scroll_start: tuple[float, float] = (0.0, 0.0)
         self.pan_active = False
         self.pan_suppress_click = False
+
+    @property
+    def app(self) -> WorkProgressApp:
+        """Return the owning `WorkProgressApp` instance."""
+        return cast("WorkProgressApp", super().app)
 
     def pan_horizontal_by(self, delta_x: int) -> bool:
         """Scroll horizontally by `delta_x` cells immediately when horizontal overflow exists."""
@@ -559,7 +567,7 @@ class ExplorationGraph(CanvasPanScrollView):
             merge_x = target_x - 3
             branch_rows = merge_branch_rows(target_y, target_h, len(sources))
             merged_pairs: set[tuple[str, str]] = set()
-            for attach_y, source in zip(branch_rows, sources):
+            for attach_y, source in zip(branch_rows, sources, strict=True):
                 source_x, source_y = positions[source]
                 start_x = source_x + column_widths[depths[source]]
                 start_y = node_midpoint(source_y, heights[source])
@@ -2592,7 +2600,7 @@ def place_column_toward_targets(
 
     ys: dict[object, int] = {}
     prev_bottom: int | None = None
-    for members, start in zip(blocks, block_starts):
+    for members, start in zip(blocks, block_starts, strict=True):
         cursor = round(start)
         if prev_bottom is not None:
             cursor = max(cursor, prev_bottom + row_gap)
@@ -2626,6 +2634,7 @@ def layout(
     parents: dict[str, list[str]] = {
         item.exploration_id: list(dict.fromkeys(item.parent_exploration_ids))
         for item in items
+        if item.exploration_id is not None
     }
     if hidden:
         for key in TopologicalSorter(parents).static_order():

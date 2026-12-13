@@ -163,7 +163,8 @@ def write_frontier_brief(
             best_val = entry.get("best_value")
             best_src = entry.get("best_source")
             best_vs_base = entry.get("best_vs_baseline")
-            settled_since = int(entry.get("settled_since_best") or 0)
+            raw_settled = entry.get("settled_since_best")
+            settled_since = int(raw_settled) if isinstance(raw_settled, int | float | str) and raw_settled != "" else 0
             ref_val = entry.get("best_reference_value")
             ref_src = entry.get("best_reference_source")
             ref_vs_base = entry.get("best_reference_vs_baseline")

@@ -49,7 +49,7 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-钩子会检查 YAML/JSON/TOML 格式、私钥残留、合并冲突、GitHub Actions 工作流（`actionlint`）、Python 语法与 `ruff check`，并对 `terminal/Cargo.toml` 执行 `cargo fmt --check` 以及 Linux、macOS、Windows 三平台目标的 `cargo clippy --tests -D warnings`，在单台开发机上即可拦住跨平台条件编译问题。
+钩子会检查 YAML/JSON/TOML 格式、私钥残留、合并冲突、GitHub Actions 工作流（`actionlint`）、Python 语法、`ruff check` 与覆盖 macOS、Linux、Windows 三平台的 `ty check` 静态类型检查，并对 `terminal/Cargo.toml` 执行 `cargo fmt --check` 以及三平台目标的 `cargo clippy --tests -D warnings`，在单台开发机上即可拦住跨平台类型与条件编译问题。
 
 随后构建 wheel 包，在与 CI 一致的仓库外隔离环境中跑通端到端验证，并实测本次改动涉及的命令或工作流路径：
 

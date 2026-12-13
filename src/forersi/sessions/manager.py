@@ -9,7 +9,7 @@ import json
 import os
 import sqlite3
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from time import monotonic
@@ -21,6 +21,23 @@ from forersi.utils.paths import resolve_project_path
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+__all__ = [
+    "EXPECTED_SESSIONS_COLUMNS",
+    "bind_session_storage",
+    "delete_session",
+    "find_terminal_session",
+    "get_workflow_session_directory",
+    "list_sessions",
+    "open_session_index",
+    "read_session_bindings",
+    "resolve_session_storage",
+    "session_startup",
+    "stop_inactive_session",
+    "stop_session",
+    "stop_workflow_and_terminal",
+    "unbind_session_storage",
+]
 
 EXPECTED_SESSIONS_COLUMNS = frozenset({"session_name", "output_dir"})
 
@@ -64,9 +81,11 @@ async def list_sessions(output_dir: Path) -> None:
             workflow_state = str(workflow.get("state", "—"))
         rows.append((name, workflow_name, workflow_state, terminal_status))
 
-    widths = [max(len(value) for value in column) for column in zip(*rows)]
+    widths = [max(len(value) for value in column) for column in zip(*rows, strict=True)]
     for row in rows:
-        print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+        print(
+            "  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)).rstrip()
+        )
 
 
 async def stop_session(name: str, output_dir: Path) -> None:
@@ -160,7 +179,7 @@ async def delete_session(name: str, output_dir: Path) -> None:
 
 
 @contextmanager
-def session_startup(name: str) -> Iterator[None]:
+def session_startup(name: str) -> Generator[None]:
     """Serialize startup, stop, and deletion operations for `name` across processes.
 
     Called by `main` and `sessions.host` before inspecting or mutating a session's
@@ -260,7 +279,7 @@ def read_session_bindings() -> dict[str, Path]:
 
 
 @contextmanager
-def open_session_index() -> Iterator[sqlite3.Connection]:
+def open_session_index() -> Generator[sqlite3.Connection]:
     """Open a SQLite transaction on `session_index_path()` (shared with Codex thread tracking)."""
     index_path = session_index_path()
     index_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -17,6 +17,14 @@ from forersi.workflow_runtimes.types import RequiredText
 if TYPE_CHECKING:
     from .agent import CheckerAgent
 
+__all__ = [
+    "PublicationCheck",
+    "ReferenceCheckDecision",
+    "TaskStopConfirmation",
+    "submit_publication_check",
+    "validate_reference_check",
+]
+
 
 class PublicationCheck(TypedDict):
     """Structured publication or branch-finish verdict returned by `CheckerAgent.review_publications`."""

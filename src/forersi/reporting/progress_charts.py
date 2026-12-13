@@ -417,7 +417,7 @@ def render_milestones_chart(
     renderer = canvas.get_renderer()
     node_pixels = [
         (float(px), float(py))
-        for px, py in (axis.transData.transform((x, y)) for x, y in zip(xs, ys))
+        for px, py in (axis.transData.transform((x, y)) for x, y in zip(xs, ys, strict=True))
     ]
     weights = compute_inflection_weights(
         ys,
@@ -1039,7 +1039,7 @@ def draw_gradient_area(
             verts.append((float(xs[idx + 1]), float(ys[idx])))
         verts.append((float(xs[-1]), float(ys[-1])))
     else:
-        for x, y in zip(xs, ys):
+        for x, y in zip(xs, ys, strict=True):
             verts.append((float(x), float(y)))
     verts.append((float(xs[-1]), float(fill_floor)))
 

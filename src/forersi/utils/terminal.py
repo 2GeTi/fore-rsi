@@ -9,13 +9,14 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from functools import cache
 from importlib.metadata import distribution
 from itertools import count
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, cast
 
 from forersi.config import Config, user_state_dir
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -52,6 +53,7 @@ class TerminalRpcConnection:
     """One persistent newline-delimited JSON-RPC connection to a session's `herdr.sock`."""
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Bind `reader` and `writer` streams for newline-delimited JSON-RPC framing."""
         self.reader = reader
         self.writer = writer
 
@@ -162,7 +164,7 @@ async def subscribe_terminal_events(
     subscriptions: Sequence[Mapping[str, object]],
 ) -> AsyncIterator[dict[str, object]]:
     """Stream real-time `SubscriptionEventEnvelope` dicts from `herdr.sock` `events.subscribe`."""
-    if not can_subscribe_terminal_events(session):
+    if sys.platform == "win32" or not can_subscribe_terminal_events(session):
         return
     socket_path = terminal_socket_path(session)
     reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
@@ -310,7 +312,7 @@ async def ensure_terminal_pane(
 
     rpc_result = await call_terminal_rpc(terminal_session_name, "pane.ensure", rpc_params)
     if rpc_result is not None:
-        pane: PaneLocation = rpc_result["pane"]  # type: ignore[assignment]
+        pane = cast(PaneLocation, rpc_result["pane"])
     else:
         arguments = [
             "pane",
@@ -374,6 +376,8 @@ def terminal_socket_path(session: str) -> Path:
 
 async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnection:
     """Open `socket_path` and negotiate persistent multi-request keepalive framing via `ping`."""
+    if sys.platform == "win32":
+        raise OSError("Unix domain socket RPC is not available on Windows.")
     reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
     conn = TerminalRpcConnection(reader, writer)
     try:
@@ -408,7 +412,7 @@ def terminal_executable() -> Path:
     package = distribution("forersi")
     for record in package.files or ():
         if record.parts[-3:] == ("libexec", "forersi", Config.TERMINAL_EXECUTABLE_NAME):
-            installed = Path(package.locate_file(record))
+            installed = Path(str(package.locate_file(record)))
             return installed.parent.resolve() / installed.name
     raise FileNotFoundError(
         "The ForeRSI installation does not include its terminal executable. Reinstall ForeRSI."

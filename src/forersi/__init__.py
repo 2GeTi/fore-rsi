@@ -183,4 +183,5 @@ def __getattr__(name: str) -> object:
 
 
 def __dir__() -> list[str]:
+    """Return sorted module attributes including all lazy SDK exports."""
     return sorted([*globals(), *LAZY_EXPORTS])

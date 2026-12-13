@@ -275,46 +275,59 @@ class ExplorerPoolBase:
 
     # Methods implemented by `ExplorationSubflow` business flow:
     async def run_slot(self, slot: ExplorerSlot) -> None:
+        """Drive `slot`'s `Explorer` member across direction selection, implementation, and conclusion."""
         raise NotImplementedError
 
     def register_in_flight_experiment(
         self, item_id: str, completion: asyncio.Future[str]
     ) -> None:
+        """Track `completion` for `item_id` while `ExperimentSubflow` evaluates it."""
         raise NotImplementedError
 
     def enqueue_ready_conclusion(self, item_id: str) -> None:
+        """Queue `item_id` for post-experiment `conclude_exploration` handling."""
         raise NotImplementedError
 
     def can_implement_deferred_item(self, item_id: str) -> bool:
+        """Return whether deferred `item_id` is currently eligible for implementation."""
         raise NotImplementedError
 
     def has_pending_implementations(self) -> bool:
+        """Return whether any approved or deferred exploration item awaits implementation."""
         raise NotImplementedError
 
     def has_fast_fix_implementations(self) -> bool:
+        """Return whether any fast-fix continuation awaits immediate implementation."""
         raise NotImplementedError
 
     def is_viable_continuation_parent(self, parent_id: str) -> bool:
+        """Return whether `parent_id` remains eligible for multi-stage continuation."""
         raise NotImplementedError
 
     def has_continuation_parents(self) -> bool:
+        """Return whether stashed continuation parents are queued for assignment."""
         raise NotImplementedError
 
     def stash_continuation_parent(self, parent_id: str) -> None:
+        """Return `parent_id` to the continuation queue when its slot releases early."""
         raise NotImplementedError
 
     def has_claimable_round_assignment(self) -> bool:
+        """Return whether an idle `Explorer` can claim a fresh or continuation round."""
         raise NotImplementedError
 
     def stash_round_assignment(self, slot: ExplorerSlot) -> None:
+        """Return `slot`'s unclaimed round assignment back to the subflow queues."""
         raise NotImplementedError
 
     def claim_next_round_assignment(
         self, *, ignore_pending_implementations: bool = False
     ) -> NewExplorationRound:
+        """Claim the next continuation, requested-direction, or open exploration round."""
         raise NotImplementedError
 
     def waiting_author_names(self) -> set[str]:
+        """Return `Explorer` member names whose authored items are still awaiting experiment results."""
         raise NotImplementedError
 
     def ensure_workgroup(self) -> Workgroup:
@@ -1192,8 +1205,8 @@ class ExplorerPoolBase:
                 cp.item_id = None
             elif cp.item_id is not None and item is not None:
                 if (
-                    item.status in ("mature", "retired")
-                    and cp.stage != "review_publication"
+                    (item.status in ("mature", "retired")
+                    and cp.stage != "review_publication")
                     or item.status in ("queued_for_experiment", "experimenting")
                 ):
                     cp.stage = "select_direction"

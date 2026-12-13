@@ -153,7 +153,7 @@ def execute_worker_command(scheduler: Any, recv_req: Any, cmd_file: Path) -> Any
             result = {"ok": False, "error": f"Unknown hot action {action!r}"}
     except ColdRestartRequiredError as exc:
         result = {"ok": False, "cold_restart_required": True, "error": str(exc)}
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         result = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
 
     if status_path and getattr(scheduler, "tp_rank", 0) == 0:

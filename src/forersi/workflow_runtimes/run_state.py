@@ -11,6 +11,8 @@
 
 from enum import StrEnum
 
+__all__ = ["WorkflowState"]
+
 
 class WorkflowState(StrEnum):
     """Persisted outcomes and observed liveness states for a workflow session.

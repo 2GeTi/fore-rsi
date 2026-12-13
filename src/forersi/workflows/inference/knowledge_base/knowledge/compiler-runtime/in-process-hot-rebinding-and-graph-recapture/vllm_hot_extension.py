@@ -69,7 +69,7 @@ class ForeRSIHotWorkerExtension:
             return {"ok": False, "rank": rank, "error": f"Unsupported action {action!r}"}
         except ColdRestartRequiredError as exc:
             return {"ok": False, "rank": rank, "cold_restart_required": True, "error": str(exc)}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return {
                 "ok": False,
                 "rank": rank,

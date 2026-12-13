@@ -8,6 +8,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
+__all__ = ["stream_member_inputs"]
+
 
 def stream_member_inputs(address_file: Path) -> None:
     """Connect to the member's loopback `/inputs` route and forward NDJSON lines to stdout."""

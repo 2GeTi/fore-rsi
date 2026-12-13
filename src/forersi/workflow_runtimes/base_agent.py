@@ -37,6 +37,40 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.workgroup import Workgroup
 
+__all__ = [
+    "BURST_RATE_LIMIT_RE",
+    "GENERIC_QUOTA_EXCEEDED_RE",
+    "INVALID_API_KEY_RE",
+    "INVALID_MODEL_RE",
+    "NON_RETRYABLE_TURN_RE",
+    "QUOTA_EXHAUSTED_RE",
+    "SESSION_AUTH_EXPIRED_RE",
+    "TRANSIENT_CONTINUATION_PROMPT",
+    "TURN_RUNTIME_EXCEPTIONS",
+    "UPSTREAM_TRANSIENT_RE",
+    "AgentNonRetryableTurnError",
+    "AgentQuotaExhaustedError",
+    "AgentState",
+    "AgentTransientTurnError",
+    "AgentTurnError",
+    "BaseAgent",
+    "ExpectedToolCalls",
+    "InboxMessage",
+    "StepCallOutcome",
+    "StepModelT",
+    "StepModelValidator",
+    "StepToolCalls",
+    "ToolSubmissionStatus",
+    "build_step_retry_prompt",
+    "build_step_submission_tool",
+    "classify_turn_error",
+    "extract_quota_errors",
+    "first_recoverable_fault",
+    "list_team_members",
+    "send_team_message",
+    "step_model_tool_name",
+]
+
 
 class AgentState(StrEnum):
     """Execution states published by workflow agents to `AgentScheduler` and terminal panes."""
@@ -67,6 +101,7 @@ class ExpectedToolCalls:
     require_all: bool = True
 
     def __post_init__(self) -> None:
+        """Reject empty `tools` sets so every workflow step tracks at least one MCP tool."""
         if not self.tools:
             raise ValueError(f"Step {self.step!r} must name at least one expected tool.")
 
@@ -221,7 +256,7 @@ class StepToolCalls:
 
 
 StepModelT = TypeVar("StepModelT", bound=BaseModel)
-type StepModelValidator[T: BaseModel] = Callable[[T], T | None | Awaitable[T | None]]
+type StepModelValidator[T: BaseModel] = Callable[[T], T | Awaitable[T | None] | None]
 
 
 def step_model_tool_name(model_cls: type[BaseModel]) -> str:
@@ -489,7 +524,8 @@ class BaseAgent:
         max_attempts: int | None = None,
         retry_prompt: str | None = None,
         allow_incomplete: Literal[False] = False,
-    ) -> StepModelT: ...
+    ) -> StepModelT:
+        """Overload returning a non-optional `StepModelT` when `allow_incomplete` is `False`."""
 
     @overload
     async def ask(
@@ -502,7 +538,8 @@ class BaseAgent:
         max_attempts: int | None = None,
         retry_prompt: str | None = None,
         allow_incomplete: Literal[True],
-    ) -> StepModelT | None: ...
+    ) -> StepModelT | None:
+        """Overload returning `StepModelT | None` when `allow_incomplete` is `True`."""
 
     async def ask(
         self,

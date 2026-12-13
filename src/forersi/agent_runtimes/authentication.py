@@ -17,6 +17,20 @@ from forersi.config import user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
+__all__ = [
+    "AUTH_PROBE_CACHE_FILENAME",
+    "AUTH_PROBE_CACHE_TTL_SECONDS",
+    "CANCELLED_SIGN_IN",
+    "cached_account_auth_probe",
+    "prompt_login_choice",
+    "prompt_secret",
+    "read_auth_probe_cache",
+    "run_auth_probe",
+    "run_interactive_login",
+    "stat_mtime_ns",
+    "write_auth_probe_cache",
+]
+
 CANCELLED_SIGN_IN = "forersi: Sign-in was not completed; session was not started."
 AUTH_PROBE_CACHE_FILENAME = "auth_probe_cache.json"
 AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0

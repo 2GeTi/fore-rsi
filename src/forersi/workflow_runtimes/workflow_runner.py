@@ -28,6 +28,7 @@ from forersi.utils.paths import (
     resolve_project_path,
     write_private_text,
 )
+from forersi.utils.process import process_create_time
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
 from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
@@ -38,6 +39,11 @@ from forersi.workflow_runtimes.run_state import WorkflowState
 if TYPE_CHECKING:
     from forersi.agent_runtimes.tool_mcp import ToolMcpHost
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+__all__ = [
+    "WorkflowRunner",
+    "parse_saved_reference_sessions",
+]
 
 
 class WorkflowRunner:
@@ -872,12 +878,10 @@ class WorkflowRunner:
     @staticmethod
     def has_valid_process_identity(pid: object, process_created_at: object) -> bool:
         """Return whether `(pid, process_created_at)` holds a positive integer PID and finite timestamp."""
-        return (
-            type(pid) is int
-            and pid > 0
-            and type(process_created_at) in (int, float)
-            and math.isfinite(process_created_at)
-        )
+        if type(pid) is not int or pid <= 0 or type(process_created_at) not in (int, float):
+            return False
+        assert isinstance(process_created_at, int | float)
+        return math.isfinite(process_created_at)
 
     @staticmethod
     def observe_workflow_state(
@@ -904,7 +908,7 @@ class WorkflowRunner:
         try:
             process = psutil.Process(pid)
             if (
-                process.create_time() == process_created_at
+                process_create_time(process) == process_created_at
                 and process.is_running()
                 and process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
             ):
@@ -947,10 +951,10 @@ class WorkflowRunner:
             record["stop_reason"] = self.workflow.stop_reason
         if standby and process is not None:
             record["standby_pid"] = process.pid
-            record["standby_created_at"] = process.create_time()
+            record["standby_created_at"] = process_create_time(process)
         elif process is not None:
             record["pid"] = process.pid
-            record["process_created_at"] = process.create_time()
+            record["process_created_at"] = process_create_time(process)
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
 
 

@@ -11,6 +11,13 @@ from uuid import UUID, uuid4
 
 from forersi.utils.paths import write_private_text
 
+__all__ = [
+    "bind_session_transcript",
+    "prepare_claude_session",
+    "remove_project_link",
+    "session_directory",
+]
+
 
 def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]:
     """Prepare storage links and CLI session flags for a fresh or resumed Claude member.
