@@ -851,14 +851,14 @@ class AgentRuntime(ABC):
             )
         else:
             policy = (
-                f"Subagent policy: Keep architectural design and core code changes coherent in this "
-                f"main session; delegate high-volume read/analysis work—such as large error logs, "
-                f"broad codebase or literature searches, and isolated traceback triage—to native CLI "
-                f"subagents or `delegate_subagent` (`max_subagents={limit}` concurrent; use "
-                f"`delegate_subagent` for cross-backend calls or when your CLI lacks a native "
-                f"subagent tool or exact model/effort selector) so only concise conclusions return "
-                f"to your main context. Keep native CLI subagents on your assigned role model "
-                f"(default/`inherit`) unless the task explicitly authorizes another subagent model."
+                f"Subagent policy: Read core papers, external codebases, and owning source modules "
+                f"first-hand in this main session rather than outsourcing core understanding to "
+                f"second-hand subagent summaries; subagents are optional (`max_subagents={limit}` "
+                f"concurrent via native CLI subagents or `delegate_subagent` for cross-backend "
+                f"calls or parallel mechanical fan-out and noisy log triage when genuinely helpful). "
+                f"Keep native CLI subagents on your assigned role model (default/`inherit`) unless "
+                f"the task explicitly authorizes another subagent model, and wait reactively rather "
+                f"than polling."
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
