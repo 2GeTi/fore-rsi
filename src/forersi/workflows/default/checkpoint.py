@@ -54,12 +54,24 @@ type EvaluationMode = Literal["screen", "full"]
 
 
 class ExperimentQueueHint(BaseModel):
-    """Transient workflow-internal scheduling hints calibrated on experiment queue entry."""
+    """Workflow-internal scheduling hints and Experimenter pre-run expectation assessment."""
 
     model_config = ConfigDict(extra="forbid")
 
     priority: QueuePriority = "normal"
     evaluation_mode: EvaluationMode | None = None
+    assessed_gain_pct: float | None = None
+    assessed_rationale: str | None = None
+    assessed_by: str | None = None
+
+    @property
+    def is_non_default(self) -> bool:
+        """Return True when any scheduling hint or pre-run assessment differs from defaults."""
+        return (
+            self.priority != "normal"
+            or self.evaluation_mode is not None
+            or self.assessed_gain_pct is not None
+        )
 
 
 class ExplorerSlotCheckpoint(BaseModel):

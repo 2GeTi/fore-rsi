@@ -36,6 +36,7 @@ from forersi.workflow_runtimes.knowledge_base import record_knowledge_entry
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
+    assess_queued_experiment,
     claim_experiment,
     confirm_experiment_cleanup,
     list_experiments,
@@ -47,6 +48,7 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
+    from ...checkpoint import ExperimentQueueHint
     from ...workflow import DefaultWorkflow
 
 __all__ = ["ExperimenterAgent"]
@@ -73,6 +75,11 @@ class ExperimenterAgent(BaseAgent):
         tools=settlement_tool_names,
         require_all=False,
     )
+    triage_tools = ExpectedToolCalls(
+        step="triage_queue",
+        tools=settlement_tool_names | {assess_queued_experiment.__name__},
+        require_all=False,
+    )
     check_tools = ExpectedToolCalls(
         step="check_experiments",
         tools=settlement_tool_names,
@@ -96,11 +103,14 @@ class ExperimenterAgent(BaseAgent):
         self.workflow = workflow
         self.turn_settled_ids: set[str] = set()
         self.turn_claimed_ids: set[str] = set()
+        self.turn_assessed_ids: set[str] = set()
+        self.triage_only_turn: bool = False
         self.current_usage_node_ids: tuple[str, ...] = ()
         tools = [
             *(
                 register_agent_tool(tool, experimenter=self)
                 for tool in (
+                    assess_queued_experiment,
                     claim_experiment,
                     return_queued_experiment,
                     set_experiment_resources,
@@ -219,6 +229,7 @@ class ExperimenterAgent(BaseAgent):
         team = self.workflow.experiments
         self.turn_settled_ids = set()
         self.turn_claimed_ids = set()
+        self.turn_assessed_ids = set()
         # Stage: Wait for any in-flight reactive background-task wakeup on this member before
         # snapshotting free leases, active runs, pending menu, and comparison catalog.
         await self.agent_runtime.wait_for_operator_turn()
@@ -226,6 +237,7 @@ class ExperimenterAgent(BaseAgent):
         track_tool = track_experiment.__name__
         claim_tool = claim_experiment.__name__
         return_tool = return_queued_experiment.__name__
+        assess_tool = assess_queued_experiment.__name__
         exploration_pool = self.workflow.exploration_pool
         assigned_id_set = {eid for eid, _ in assignments}
 
@@ -313,11 +325,9 @@ class ExperimenterAgent(BaseAgent):
                 if (lvl := unit_warm_level(team, cand_item, unit, free_set, now)) >= 1
             )
             is_requested = entry.hint.priority == "high"
-            expected_comparisons, bucket, neg_gain = evaluate_candidate_expectations(
-                cand_item,
-                frontier_best,
-            )
-            sort_key = (0 if is_requested else 1, bucket, neg_gain, arrival_idx)
+            author_claims = format_author_target_claims(cand_item, frontier_best)
+            assess_bucket, neg_assessed_gain = experimenter_assessment_sort_key(entry.hint)
+            sort_key = (0 if is_requested else 1, assess_bucket, neg_assessed_gain, arrival_idx)
             ranked_menu.append((
                 sort_key,
                 {
@@ -337,7 +347,10 @@ class ExperimenterAgent(BaseAgent):
                     "evaluation_mode": entry.hint.evaluation_mode,
                     "requested_direction": is_requested,
                     "coalescing_capacity": bool(entry.deferred_by),
-                    "expected_comparisons": expected_comparisons,
+                    "assessed_gain_pct": entry.hint.assessed_gain_pct,
+                    "assessed_rationale": entry.hint.assessed_rationale,
+                    "assessed_by": entry.hint.assessed_by,
+                    "author_claims": author_claims,
                     "warm_free_units": [
                         {"unit": u, "warm_level": -neg_lvl, "last_exploration_id": last_id}
                         for neg_lvl, u, last_id in warm_units
@@ -349,7 +362,19 @@ class ExperimenterAgent(BaseAgent):
         menu_entries: list[dict[str, object]] = [item_dict for _, item_dict in ranked_menu]
 
         menu_mode = not bool(batch_entries)
-        if menu_mode and (not menu_entries or not team.has_actionable_menu_capacity(self)):
+        triage_only = menu_mode and self.triage_only_turn
+        if menu_mode and (
+            not menu_entries or (not triage_only and not team.has_actionable_menu_capacity(self))
+        ):
+            return None
+        triage_target_ids = tuple(
+            str(item.exploration_id)
+            for m in menu_entries
+            if isinstance(item := m["exploration_item"], ExplorationItem)
+            and item.exploration_id is not None
+            and m.get("assessed_gain_pct") is None
+        )
+        if triage_only and not triage_target_ids:
             return None
 
         primary = batch_entries[0] if batch_entries else menu_entries[0]
@@ -374,6 +399,7 @@ class ExperimenterAgent(BaseAgent):
                         "runbook_path": self.workflow.runbook_path,
                         "shared_cache": self.workflow.shared_cache,
                         "menu_mode": menu_mode,
+                        "triage_only": triage_only,
                         "menu_entries": menu_entries,
                         "wave_index": wave_index,
                         "wave_size": wave_size,
@@ -411,6 +437,7 @@ class ExperimenterAgent(BaseAgent):
                         "track_tool": track_tool,
                         "claim_tool": claim_tool,
                         "return_tool": return_tool,
+                        "assess_tool": assess_tool,
                     },
                 ),
             ]
@@ -427,19 +454,41 @@ class ExperimenterAgent(BaseAgent):
                 and eid not in self.turn_settled_ids
             ]
 
+        def pending_triage_ids() -> list[str]:
+            return [
+                cid
+                for cid in triage_target_ids
+                if (entry := team.entries.get(cid)) is not None
+                and entry.is_team_waiting
+                and entry.hint.assessed_gain_pct is None
+            ]
+
         def is_turn_complete() -> bool:
             if unsettled_ids():
                 return False
             if not menu_mode:
                 return True
+            if triage_only:
+                return not pending_triage_ids()
             return bool(self.turn_settled_ids) or not team.has_actionable_menu_capacity(self)
 
         def build_settle_prompt(remaining_ids: list[str]) -> str:
+            if not remaining_ids and triage_only:
+                unassessed = pending_triage_ids()
+                return (
+                    f"Finish pre-experiment queue triage for remaining unassessed candidate(s) {unassessed}: "
+                    f"inspect each candidate's workspace diff, `record.md` probe evidence, and bottleneck ceiling "
+                    f"(never trusting Explorer `author_claim` blindly), then retire duplicates/low-ceiling ideas via "
+                    f"`{return_tool}(exploration_id=..., reason=..., retire=True)`, fast-bounce fixable pre-measurement "
+                    f"defects via `{return_tool}(exploration_id=..., reason=..., retire=False)`, or record your "
+                    f"independent expected frontier gain via `{assess_tool}(exploration_id=..., expected_gain_pct=..., rationale=...)`."
+                )
             if not remaining_ids and menu_mode:
                 return (
                     f"Act on the pending experiment menu now: call `{claim_tool}(exploration_id=..., resource_ids=[...], reason=...)` "
                     f"on your chosen high-value candidate(s) and settle each claimed item via `{track_tool}` or `{report_tool}`, "
-                    f"return duplicate or already-falsified queued items via `{return_tool}(exploration_id=..., reason=..., retire=...)`, "
+                    f"return duplicate or already-falsified queued items via `{return_tool}(exploration_id=..., reason=..., retire=...)` "
+                    f"(recording pre-run expectations on unlaunched survivors via `{assess_tool}` when helpful), "
                     f"or defer on occupied/multi-unit capacity via `{track_tool}(exploration_id=..., state='waiting_for_capacity', required_units=..., note=...)`."
                 )
             return (
@@ -463,12 +512,14 @@ class ExperimenterAgent(BaseAgent):
                     return None
                 remaining = unsettled_ids()
                 previous_settled = len(self.turn_settled_ids)
+                previous_assessed = len(self.turn_assessed_ids)
                 previous_remaining = len(remaining)
-                expected = (
-                    self.dispatch_tools
-                    if (first_turn or (menu_mode and not remaining))
-                    else self.settle_tools
-                )
+                if triage_only and not remaining:
+                    expected = self.triage_tools
+                elif first_turn or (menu_mode and not remaining):
+                    expected = self.dispatch_tools
+                else:
+                    expected = self.settle_tools
                 first_turn = False
                 settle_prompt = build_settle_prompt(remaining)
                 submitted = await self.request_submission(
@@ -481,8 +532,10 @@ class ExperimenterAgent(BaseAgent):
                 if is_turn_complete():
                     return None
                 remaining = unsettled_ids()
-                made_progress = len(self.turn_settled_ids) > previous_settled or (
-                    bool(previous_remaining) and len(remaining) < previous_remaining
+                made_progress = (
+                    len(self.turn_settled_ids) > previous_settled
+                    or (triage_only and len(self.turn_assessed_ids) > previous_assessed)
+                    or (bool(previous_remaining) and len(remaining) < previous_remaining)
                 )
                 if made_progress:
                     attempts_used = 0
@@ -704,53 +757,45 @@ def build_frontier_metric_reference(
     return best
 
 
-def evaluate_candidate_expectations(
+def experimenter_assessment_sort_key(hint: "ExperimentQueueHint") -> tuple[int, float]:
+    """Order candidates strictly by Experimenter `assessed_gain_pct` (never Explorer self-claims).
+
+    Returns `(rank_bucket, neg_assessed_gain_pct)`:
+        - bucket `0`: Experimenter-verified positive expected gain (`assessed_gain_pct > 0`, descending)
+        - bucket `1`: unassessed new arrivals (`assessed_gain_pct is None`, arrival FIFO preserved)
+        - bucket `2`: Experimenter-assessed dominated items (`assessed_gain_pct <= 0`, descending)
+    """
+    gain = hint.assessed_gain_pct
+    if gain is None:
+        return 1, 0.0
+    if gain > 0.0:
+        return 0, -gain
+    return 2, -gain
+
+
+def format_author_target_claims(
     item: ExplorationItem,
     frontier_best: FrontierMetricMap,
-) -> tuple[list[str], int, float]:
-    """Compare `item.target_metrics` against `frontier_best` for menu ordering and Experimenter review.
-
-    Returns `(expected_comparisons, rank_bucket, neg_best_relative_gain)`:
-        - bucket `0`: numeric `expected_value` beats current frontier (`neg_gain < 0`, highest gain first)
-        - bucket `1`: numeric `expected_value` declared before a reference measurement exists
-        - bucket `2`: no numeric `expected_value` declared (arrival order preserved)
-        - bucket `3`: numeric `expected_value` is already dominated (`<= 0%` vs current frontier)
-    """
-    comparisons: list[str] = []
-    best_rel_gain: float | None = None
-    has_numeric = False
+) -> list[str]:
+    """Format Explorer `item.target_metrics` vs `frontier_best` strictly as unverified read-only context."""
+    claims: list[str] = []
     for target in item.target_metrics:
         if target.expected_value is None:
-            comparisons.append(
-                f"{target.condition}/{target.metric} ({target.unit}, {target.direction})"
-            )
+            claims.append(f"{target.condition}/{target.metric} ({target.unit}, {target.direction})")
             continue
-        has_numeric = True
         exp_val = float(target.expected_value)
         ref = frontier_best.get((target.condition, target.metric, target.direction))
         if ref is None:
-            comparisons.append(
+            claims.append(
                 f"{target.condition}/{target.metric}={exp_val:g} ({target.unit}, {target.direction})"
             )
             continue
         best_val, best_id = ref
         raw_delta = (exp_val - best_val) if target.direction == "higher" else (best_val - exp_val)
         denom = abs(best_val) if abs(best_val) > 1e-12 else 1.0
-        rel_gain = raw_delta / denom
-        best_rel_gain = rel_gain if best_rel_gain is None else max(best_rel_gain, rel_gain)
-        pct = rel_gain * 100.0
-        if rel_gain > 0:
-            comparisons.append(
-                f"{target.condition}/{target.metric}={exp_val:g} (+{pct:.1f}% vs #{best_id}={best_val:g})"
-            )
-        else:
-            comparisons.append(
-                f"{target.condition}/{target.metric}={exp_val:g} ({pct:.1f}% vs #{best_id}={best_val:g}, dominated)"
-            )
-    if best_rel_gain is not None and best_rel_gain > 0:
-        return comparisons, 0, -best_rel_gain
-    if has_numeric and best_rel_gain is None:
-        return comparisons, 1, 0.0
-    if not has_numeric:
-        return comparisons, 2, 0.0
-    return comparisons, 3, -(best_rel_gain or 0.0)
+        pct = (raw_delta / denom) * 100.0
+        sign = "+" if pct > 0 else ""
+        claims.append(
+            f"{target.condition}/{target.metric}={exp_val:g} ({sign}{pct:.1f}% vs #{best_id}={best_val:g})"
+        )
+    return claims

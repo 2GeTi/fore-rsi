@@ -109,8 +109,9 @@ class ExperimenterPoolBase:
         wave_index: int = 1,
         wave_size: int = 1,
         wave_peers: tuple[str, ...] = (),
+        triage_only: bool = False,
     ) -> None:
-        """Let `member` self-select and evaluate items from `menu_item_ids`."""
+        """Let `member` self-select, assess, or evaluate items from `menu_item_ids`."""
         raise NotImplementedError
 
     async def measure_exploration_items(
@@ -743,6 +744,46 @@ class ExperimenterPoolBase:
                 self.busy_members.add(reclaimer)
                 tasks.create_task(self.reclaim_member_cleanup_holds(reclaimer, cleanup_ids))
 
+        # Stage 3: When all hardware units are busy (`not woke_menu`), wake 1 idle Experimenter to
+        # prune noise, fast-bounce defects, and pre-rank `>= 2` unassessed candidates in background.
+        if (
+            not woke_menu
+            and not self.active_menu_members
+            and can_claim
+            and waiting_candidates
+            and not self.workflow.task.should_stop
+        ):
+            unassessed_waiting = [
+                cid
+                for cid in waiting_candidates
+                if self.entries[cid].hint.assessed_gain_pct is None
+            ]
+            triage_candidates = [
+                m
+                for m in available_members
+                if m not in self.busy_members
+                and self.member_capacity.get(m) != "paused"
+                and type(m).run_experiments is ExperimenterAgent.run_experiments
+            ]
+            if len(unassessed_waiting) >= 2 and triage_candidates:
+                triage_member = min(
+                    triage_candidates,
+                    key=lambda m: (len(self.member_running_ids(m)), member_order[m]),
+                )
+                triage_member.turn_settled_ids.clear()
+                triage_member.turn_claimed_ids.clear()
+                triage_member.turn_assessed_ids.clear()
+                self.busy_members.add(triage_member)
+                self.active_menu_members.add(triage_member)
+                tasks.create_task(
+                    self.select_and_measure_menu(
+                        triage_member,
+                        tuple(waiting_candidates),
+                        triage_only=True,
+                    )
+                )
+                woke_menu = True
+
         if (pinned_batches or woke_menu) and hasattr(self.workflow, "exploration"):
             self.workflow.exploration.wake_dispatcher()
 
@@ -843,7 +884,7 @@ class ExperimenterPoolBase:
             if (
                 entry.mode == "team"
                 and entry.phase != "cleanup_pending"
-                and (entry.hint.priority != "normal" or entry.hint.evaluation_mode is not None)
+                and entry.hint.is_non_default
             ):
                 snapshots[item_id] = entry.hint.model_copy(deep=True)
         return snapshots

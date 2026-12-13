@@ -49,7 +49,7 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 | `Coordinator` | `global` 入口工作组 | 解析 `--task` 或用户对话生成 `TaskRevision`，调控配额、预算与启停状态，下发指定探索方向。 | `submit_task`、`resume_workflow`、`stop_workflow`、`request_exploration_direction`、`relay_experiment_result`、`confirm_experiment_cleanup` |
 | `Explorer` | `explorers` 探索池 | 建立或从 `--reference` 继承 `#0` 基线；全程保持连续自动压缩对话跨节点积累认知，每个分支在独立 worktree 实现单一核心方案，实验异步返回后优先在原作者热会话分析结项，胜出方案提请晋级 `mature`。 | `announce_exploration_focus`、`submit_exploration_item`、`submit_reference_adoption`、`report_no_viable_direction`、`submit_exploration_update`、`submit_next_action`、`record_knowledge_entry` |
 | `Checker` | `checkers` 弹性审查池 | 在 `--reference` 迁入、晋级 `mature` 或申请结项时按需唤醒，独立盲审完整改动源码、评测命令与原始 `artifacts/`，审完即重置对话。 | `submit_publication_check`、`submit_reference_check` |
-| `Experimenter` | `experimenters` 实验池 | 开局实测调通资源锁、共享热环境、渐进快筛与运行手册，在连续对话中结合待测队列与设备状态自主选单认领实验、退回重复或启动报错分支、提前止损落后运行，并提交结构化测量报告。 | `claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report`、`record_knowledge_entry` |
+| `Experimenter` | `experimenters` 实验池 | 开局实测调通资源锁、共享热环境、渐进快筛与运行手册，在连续对话中对排队分支做独立实验前预期评估与排序（含算力满载时的后台预筛），淘汰重复或低上限方案、退回启动报错分支、自主认领高预期实验、提前止损落后运行，并提交结构化测量报告。 | `assess_queued_experiment`、`claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report`、`record_knowledge_entry` |
 | `Watchdog` | `watchdogs` 巡检池 | 在连续对话中按实质进展与异常信号唤醒，执行现场诊断与外部检索，作废截断失真数据、清理冗余排队实验、调度分支合流、调优角色配额并整编 `knowledge_base/`。 | `submit_watchdog_report`、`record_knowledge_entry`、`remove_knowledge_entry` |
 
 #### 执行流程

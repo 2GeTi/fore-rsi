@@ -16,6 +16,7 @@ operator reports relayed via the Coordinator.
 """
 
 import asyncio
+import math
 from collections import deque
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -349,6 +350,69 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "active_leases": resource_assignments(self),
             "peer_active_runs": describe_peer_runs(self, member),
             **self.item_menu_paths(clean_id),
+        }
+
+    def assess_member_queued_experiment(
+        self,
+        member: ExperimenterAgent,
+        exploration_id: str,
+        expected_gain_pct: float,
+        rationale: str,
+    ) -> dict[str, object]:
+        """Record `member`'s independent pre-experiment expected gain (`%`) on a waiting candidate."""
+        if (stop_reason := self.workflow.task.stop_reason) is not None:
+            raise ValueError(stop_reason)
+        if member not in self.members or member.state in (AgentState.RETIRED, AgentState.FAILED):
+            raise ValueError("Only active resident Experimenters may assess queued experiments.")
+        clean_id = exploration_id.strip().lstrip("#")
+        clean_rationale = rationale.strip()
+        if not clean_id or not clean_rationale:
+            raise ValueError("Both exploration_id and a concise technical rationale are required.")
+        if clean_id == BASELINE_ID:
+            raise ValueError("Baseline #0 is mandatory and does not take a pre-run gain assessment.")
+        if not math.isfinite(expected_gain_pct):
+            raise ValueError("expected_gain_pct must be a finite percentage.")
+
+        entry = self.entries.get(clean_id)
+        if entry is None:
+            raise ValueError(f"Exploration item {clean_id!r} is no longer in the experiment queue.")
+        if not entry.is_team_waiting:
+            raise ValueError(
+                f"Item #{clean_id} is already in phase {entry.phase!r}; assess waiting queued items only."
+            )
+
+        rounded_gain = round(float(expected_gain_pct), 2)
+        actor = member.get_full_name()
+        prior_gain = entry.hint.assessed_gain_pct
+        prior_rationale = entry.hint.assessed_rationale
+        entry.hint.assessed_gain_pct = rounded_gain
+        entry.hint.assessed_rationale = clean_rationale
+        entry.hint.assessed_by = member.agent_name
+        member.turn_assessed_ids.add(clean_id)
+        member.record_turn_node_id(clean_id)
+        if prior_gain != rounded_gain or prior_rationale != clean_rationale:
+            sign = "+" if rounded_gain > 0 else ""
+            self.exploration_pool.append_record(
+                clean_id,
+                f"\n**Pre-experiment assessment ({actor}):** {sign}{rounded_gain:g}% expected vs frontier — {clean_rationale}\n",
+            )
+        self.workflow.save_checkpoint()
+        self.workflow.request_report_refresh()
+        unassessed_ids = [
+            cid
+            for cid in self.unassigned_waiting_ids
+            if cid != BASELINE_ID
+            and (w_entry := self.entries.get(cid)) is not None
+            and w_entry.resume_pin is None
+            and w_entry.hint.assessed_gain_pct is None
+        ]
+        return {
+            "exploration_id": clean_id,
+            "assessed_gain_pct": rounded_gain,
+            "assessed_by": member.agent_name,
+            "rationale": clean_rationale,
+            "unassessed_queued_ids": unassessed_ids,
+            "free_resources": list(free_units(self)),
         }
 
     def return_member_queued_experiment(
@@ -696,6 +760,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
             hint=ExperimentQueueHint(
                 priority=resolved_priority,
                 evaluation_mode=resolved_eval_mode,
+                assessed_gain_pct=saved_hint.assessed_gain_pct if saved_hint is not None else None,
+                assessed_rationale=saved_hint.assessed_rationale if saved_hint is not None else None,
+                assessed_by=saved_hint.assessed_by if saved_hint is not None else None,
             ),
         )
         if team_measures and exploration_item_id == BASELINE_ID:
@@ -714,12 +781,15 @@ class ExperimentSubflow(ExperimenterPoolBase):
         wave_index: int = 1,
         wave_size: int = 1,
         wave_peers: tuple[str, ...] = (),
+        triage_only: bool = False,
     ) -> None:
-        """Wake `member` to self-select, claim, launch, or return items from `menu_item_ids`."""
+        """Wake `member` to self-select, claim, launch, assess, or return items from `menu_item_ids`."""
         failure_reason: str | None = None
         transient_interrupted = False
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
+        member.turn_assessed_ids.clear()
+        member.triage_only_turn = triage_only
         try:
             if not self.can_start_measurements:
                 return
@@ -741,6 +811,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 self.workflow.shutting_down = True
             raise
         finally:
+            member.triage_only_turn = False
             self.active_menu_members.discard(member)
             self.busy_members.discard(member)
             if not transient_interrupted:
@@ -758,6 +829,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 (failure_reason is not None or transient_interrupted)
                 and not member.turn_settled_ids
                 and not member.turn_claimed_ids
+                and not member.turn_assessed_ids
                 and not self.workflow.shutting_down
             ):
                 backoff = monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS

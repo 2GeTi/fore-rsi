@@ -626,6 +626,12 @@ def queued_experiment_summaries(
             row["requested_direction"] = True
         if entry.hint.evaluation_mode is not None:
             row["evaluation_mode"] = entry.hint.evaluation_mode
+        if entry.hint.assessed_gain_pct is not None:
+            row["assessed_gain_pct"] = entry.hint.assessed_gain_pct
+            if entry.hint.assessed_rationale:
+                row["assessed_rationale"] = entry.hint.assessed_rationale
+            if entry.hint.assessed_by:
+                row["assessed_by"] = entry.hint.assessed_by
         if item.estimated_seconds is not None:
             row["estimated_seconds"] = item.estimated_seconds
         if warm_match_rows:

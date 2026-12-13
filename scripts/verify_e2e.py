@@ -4260,6 +4260,278 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         ):
             raise AssertionError("Expected cancelled queued item to settle as `retired`.")
 
+        # Verify Experimenter-owned pre-experiment expectation assessment (`assess_queued_experiment`)
+        # and proactive saturated-GPU background queue triage (`triage_only`), ensuring weak Explorer
+        # `target_metrics.expected_value` self-claims never hijack queue ordering.
+        from forersi.workflow_runtimes.experiment_report import (
+            ExperimentMetricResult,
+            MetricTarget,
+        )
+        from forersi.workflows.default.agents.experimenter import ExperimenterAgent
+        from forersi.workflows.default.agents.experimenter.tools import (
+            assess_queued_experiment,
+        )
+        from forersi.workflows.default.checkpoint import DefaultWorkflowCheckpoint
+
+        wf.exploration_pool.update(
+            "0",
+            measurements=[
+                ExperimentMetricResult(
+                    condition="canonical",
+                    metric="score",
+                    unit="pts",
+                    direction="higher",
+                    status="valid",
+                    value=100.0,
+                    evidence="baseline score=100",
+                )
+            ],
+        )
+        triage_prompts: list[tuple[str, str]] = []
+        real_exp = ExperimenterAgent(
+            "experimenter-3",
+            exp_wg,
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=wf,
+        )
+
+        async def noop_wait_operator() -> None:
+            return None
+
+        real_exp.agent_runtime.wait_for_operator_turn = noop_wait_operator  # type: ignore[method-assign]
+        occupied_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Occupied-4GPU",
+                description="Active 4-GPU run saturating pool during background triage",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Occupy 4 GPUs",
+                required_units=4,
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        strong_real_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Strong-Breakthrough",
+                description="High-leverage kernel rewrite without inflated self-claim",
+                explorer_name="explorer-1",
+                explorer_model="gemini-4-neon",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Measure real breakthrough",
+                target_metrics=[
+                    MetricTarget(condition="canonical", metric="score", unit="pts", direction="higher")
+                ],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        weak_boast_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Weak-Boast-99999",
+                description="Cheap model claiming 99999 pts on no-op change",
+                explorer_name="explorer-12",
+                explorer_model="glm-5.3-flash",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Measure boasted tweak",
+                target_metrics=[
+                    MetricTarget(
+                        condition="canonical",
+                        metric="score",
+                        unit="pts",
+                        direction="higher",
+                        expected_value=99999.0,
+                    )
+                ],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        weak_junk_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Weak-Junk-50000",
+                description="Duplicate weak-model candidate pruned before touching GPU",
+                explorer_name="explorer-13",
+                explorer_model="glm-5.3-flash",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws),
+                experiment_spec="Measure duplicate tweak",
+                target_metrics=[
+                    MetricTarget(
+                        condition="canonical",
+                        metric="score",
+                        unit="pts",
+                        direction="higher",
+                        expected_value=50000.0,
+                    )
+                ],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+
+        async def fake_triage_request_submission(
+            prompt: str,
+            expected: Any,
+            *,
+            max_attempts: int = 1,
+            retry_prompt: str | None = None,
+            is_step_complete: Any = None,
+        ) -> bool:
+            del max_attempts, retry_prompt
+            triage_prompts.append((expected.step, prompt))
+            real_exp.step_tool_calls = StepToolCalls(
+                expected,
+                attempt_number=1,
+                completion_check=is_step_complete,
+            )
+            try:
+                if expected.step == "triage_queue":
+                    await return_queued_experiment(
+                        exploration_id=weak_junk_id,
+                        reason="Duplicate low-ceiling tweak",
+                        retire=True,
+                        experimenter=real_exp,
+                    )
+                    await assess_queued_experiment(
+                        exploration_id=weak_boast_id,
+                        expected_gain_pct=-2.5,
+                        rationale="Unverified claim; hot path untouched",
+                        experimenter=real_exp,
+                    )
+                    if is_step_complete is not None and is_step_complete():
+                        raise AssertionError(
+                            "Expected `triage_queue` step to stay open until all unassessed menu items are triaged."
+                        )
+                    await assess_queued_experiment(
+                        exploration_id=f"#{strong_real_id}",
+                        expected_gain_pct=18.5,
+                        rationale="Eliminates 22% bottleneck loop verified by offline probe",
+                        experimenter=real_exp,
+                    )
+                    if is_step_complete is None or not is_step_complete():
+                        raise AssertionError("Expected `triage_queue` step to complete once all items are triaged.")
+                elif expected.step == "run_experiment":
+                    await claim_experiment(
+                        exploration_id=strong_real_id,
+                        resource_ids=["gpu0"],
+                        reason="Top Experimenter-assessed candidate (+18.5%)",
+                        experimenter=real_exp,
+                    )
+                    await track_experiment(
+                        exploration_id=strong_real_id,
+                        state="running",
+                        note="host=local gpu0",
+                        experiment_commands=["bash run.sh"],
+                        estimated_seconds=120,
+                        pid=os.getpid(),
+                        experimenter=real_exp,
+                    )
+                return True
+            finally:
+                real_exp.step_tool_calls = None
+
+        real_exp.request_submission = fake_triage_request_submission  # type: ignore[method-assign]
+        prev_members = list(team.members)
+        team.members = [real_exp]
+        try:
+            team.queue_exploration_item_for_experiment(occupied_id)
+            team.entries[occupied_id].assign_launch(
+                real_exp, ("gpu0", "gpu1", "gpu2", "gpu3"), time.monotonic()
+            )
+            team.track_member_experiment(
+                real_exp,
+                occupied_id,
+                "running",
+                "saturating all 4 GPUs",
+                experiment_commands=["bash run_4gpu.sh"],
+                estimated_seconds=600,
+                pid=os.getpid(),
+            )
+            for qid in (strong_real_id, weak_boast_id, weak_junk_id):
+                team.queue_exploration_item_for_experiment(qid)
+
+            # All 4 GPUs are busy (`free_units == ()`) and 3 unassessed items wait: background triage wakes once.
+            async with asyncio.TaskGroup() as tg:
+                team.dispatch_to_idle_experimenters(tg)
+            if len(triage_prompts) != 1 or triage_prompts[0][0] != "triage_queue":
+                raise AssertionError(f"Expected 1 proactive `triage_queue` wakeup, got {[s for s, _ in triage_prompts]}")
+            first_menu_prompt = triage_prompts[0][1]
+            if (
+                "author_claim (unverified)=[" not in first_menu_prompt
+                or first_menu_prompt.index(f"`#{strong_real_id}`") > first_menu_prompt.index(f"`#{weak_boast_id}`")
+            ):
+                raise AssertionError(
+                    "Weak Explorer's inflated `expected_value=99999` reordered `[unassessed]` candidates ahead of earlier arrivals!"
+                )
+            if (
+                weak_junk_id in team.entries
+                or wf.exploration_pool.get(weak_junk_id).status != "retired"
+                or team.entries[strong_real_id].hint.assessed_gain_pct != 18.5
+                or team.entries[weak_boast_id].hint.assessed_gain_pct != -2.5
+            ):
+                raise AssertionError("Background `triage_queue` did not retire junk and persist Experimenter assessments.")
+
+            # Second tick with 0 unassessed items remaining must NOT re-wake `real_exp` while GPUs remain busy.
+            async with asyncio.TaskGroup() as tg:
+                team.dispatch_to_idle_experimenters(tg)
+            if len(triage_prompts) != 1:
+                raise AssertionError("Expected zero redundant `triage_queue` wakeups once queue is assessed.")
+
+            # Verify checkpoint persistence of `assessed_gain_pct` / `assessed_rationale` / `assessed_by`.
+            saved_hints = team.snapshot_queue_hints()
+            ckpt_roundtrip = DefaultWorkflowCheckpoint.model_validate_json(
+                DefaultWorkflowCheckpoint(experiment_queue_hints=saved_hints).model_dump_json()
+            )
+            if (
+                ckpt_roundtrip.experiment_queue_hints[strong_real_id].assessed_gain_pct != 18.5
+                or ckpt_roundtrip.experiment_queue_hints[strong_real_id].assessed_by != "experimenter-3"
+            ):
+                raise AssertionError(f"Checkpoint roundtrip lost Experimenter assessment hints: {ckpt_roundtrip.experiment_queue_hints}")
+
+            # Release the 4-GPU run and wake normal `run_experiment` menu wave: `#strong_real_id` (+18.5%)
+            # must appear ahead of `#weak_boast_id` (-2.5%, author_claim=99999) and launch immediately!
+            team.finish_measurement(
+                occupied_id,
+                ExperimentReport(
+                    text="Done 4-GPU run",
+                    summary="ok",
+                    resources_released=True,
+                    experiment_commands=["bash run_4gpu.sh"],
+                    estimated_seconds=600,
+                ),
+            )
+            async with asyncio.TaskGroup() as tg:
+                team.dispatch_to_idle_experimenters(tg)
+            if len(triage_prompts) != 2 or triage_prompts[1][0] != "run_experiment":
+                raise AssertionError(f"Expected `run_experiment` launch wave after GPUs freed, got {[s for s, _ in triage_prompts]}")
+            launch_menu_prompt = triage_prompts[1][1]
+            if (
+                "[assessed: +18.50% by experimenter-3]" not in launch_menu_prompt
+                or "[assessed: -2.50% by experimenter-3]" not in launch_menu_prompt
+                or launch_menu_prompt.index(f"`#{strong_real_id}`") > launch_menu_prompt.index(f"`#{weak_boast_id}`")
+                or team.entries[strong_real_id].leased_units != ("gpu0",)
+            ):
+                raise AssertionError(
+                    "Launch menu did not rank Experimenter-assessed `+18.5%` candidate ahead of `-2.5%` weak boast!"
+                )
+        finally:
+            for tid in (occupied_id, strong_real_id, weak_boast_id, weak_junk_id):
+                if tid in team.entries:
+                    team.finish_measurement(
+                        tid,
+                        ExperimentReport(
+                            text="Cleanup triage test",
+                            summary="ok",
+                            resources_released=True,
+                            experiment_commands=["bash run.sh"],
+                            estimated_seconds=60,
+                        ),
+                    )
+            team.members = prev_members
+
         # Verify deferred `pending_implementation_items` preemption ordering (`ready_to_conclude` >
         # `pending_implementation_items`) and durable `pending_agent_inboxes` across checkpoint resume
         # and workgroup member replacement.
