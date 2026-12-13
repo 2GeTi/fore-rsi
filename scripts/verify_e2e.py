@@ -14093,6 +14093,51 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 f"Expected 50% mini-cards to preserve full titles, deltas, and links:\n{canvas_50}"
             )
 
+        # Verify initial viewport centers on `#0` and an unclosed cross-pane mouse drag
+        # (`MouseDown` inside `Work progress` + `MouseUp` outside on the terminal sidebar)
+        # auto-clears on hover (`button=0`) or expiry and never freezes `refresh_items()`.
+        if not graph.initial_viewport_centered:
+            raise AssertionError("Expected `ExplorationGraph` to center `#0` in the initial viewport on mount.")
+        saved_states_raw = app.agent_states_path.read_text(encoding="utf-8")
+        try:
+            drag_states = json.loads(saved_states_raw)
+            next(row for row in drag_states["members"] if row["agent"] == "explorer-1")["model"] = "drag-hover-probe"
+            write_private_text(app.agent_states_path, json.dumps(drag_states))
+            app.pointer_button_down = True
+            app.pointer_down_at = time.monotonic()
+            app.screen._selecting = True  # type: ignore[attr-defined]
+            await app.refresh_items()
+            if (
+                any(m.model == "drag-hover-probe" for m in app.team_snapshot.members)
+                or not app.deferred_refresh_after_drag
+            ):
+                raise AssertionError("Expected brief in-flight drag (<10s) to defer `refresh_items()` cleanly.")
+            await pilot.hover("#session-status")
+            await pilot.pause()
+            if (
+                app.pointer_button_down
+                or bool(getattr(app.screen, "_selecting", False))
+                or not any(m.model == "drag-hover-probe" for m in app.team_snapshot.members)
+            ):
+                raise AssertionError(
+                    f"Unclosed cross-pane drag froze `WorkProgressApp.refresh_items()`: down={app.pointer_button_down}"
+                )
+            next(row for row in drag_states["members"] if row["agent"] == "explorer-1")["model"] = "drag-timeout-probe"
+            write_private_text(app.agent_states_path, json.dumps(drag_states))
+            app.pointer_button_down = True
+            app.pointer_down_at = time.monotonic() - 30.0
+            app.screen._selecting = True  # type: ignore[attr-defined]
+            await app.refresh_items()
+            if (
+                app.pointer_button_down
+                or bool(getattr(app.screen, "_selecting", False))
+                or not any(m.model == "drag-timeout-probe" for m in app.team_snapshot.members)
+            ):
+                raise AssertionError("Stale drag timeout (>10s) did not recover `WorkProgressApp.refresh_items()`.")
+        finally:
+            write_private_text(app.agent_states_path, saved_states_raw)
+            await app.refresh_items()
+
         from forersi.agent_runtimes.codex.app_server import CodexAppServer
 
         codex_srv = CodexAppServer()

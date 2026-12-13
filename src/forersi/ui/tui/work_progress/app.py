@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import ClassVar, Literal, cast
@@ -39,6 +40,7 @@ from forersi.agent_runtimes.usage import (
     collect_session_usage,
     format_token_count,
     format_usd,
+    read_fast_initial_session_usage,
 )
 from forersi.config import (
     UiLanguage,
@@ -126,6 +128,8 @@ __all__ = [
     "extract_goal_from_report_markdown",
     "file_stat_signature",
 ]
+
+MAX_SELECTION_REFRESH_DEFER_SECONDS = 10.0
 
 
 MARKDOWN_CONSOLE_THEME = Theme(
@@ -271,6 +275,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.node_inner_sessions: dict[str, tuple[NodeInnerSession, ...]] = {}
         self.reference_model_cache: dict[str, str] = {}
         self.usage_poll_tick = 0
+        self.live_usage_synced = False
         self.active_graph_mode: Literal["exploration", "team", "charts"] = "exploration"
         self.user_selected_graph_tab = False
         self.graph_tabs_ready = False
@@ -323,6 +328,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.initial_redraw_done = False
         self.pointer_down_offset: tuple[int, int] | None = None
         self.pointer_button_down = False
+        self.pointer_down_at = 0.0
         self.pointer_dragged = False
         self.last_mouseup_was_drag = False
         self.deferred_refresh_after_drag = False
@@ -398,6 +404,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.set_interval(0.3, self.watch_sidebar_view_request)
         self.call_after_refresh(self.mark_graph_tabs_ready)
         self.call_after_refresh(self.apply_split)
+        self.call_after_refresh(self.graph.center_initial_viewport)
 
     @property
     def is_root_view(self) -> bool:
@@ -427,6 +434,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.node_inner_sessions = {}
         self.reference_model_cache.clear()
         self.usage_poll_tick = 0
+        self.live_usage_synced = False
         self.session_progress = SessionProgress()
         self.task_goal = ""
         self.task_budgets = TaskBudgets()
@@ -452,6 +460,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.selected = None
         self.user_selected_graph_tab = False
         self.active_graph_mode = "exploration"
+        if hasattr(self, "graph"):
+            self.graph.initial_viewport_centered = False
         if hasattr(self, "charts_view"):
             self.charts_view.reset_for_session()
         self.details.reset_node_state()
@@ -610,23 +620,56 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if language != self.language:
             self.apply_language(language)
 
+    def release_stale_pointer_drag(self) -> None:
+        """Clear unclosed mouse-drag latches when `MouseUp` occurred outside the viewer pane."""
+        self.pointer_button_down = False
+        self.pointer_dragged = False
+        self.pointer_down_offset = None
+        self.pointer_down_at = 0.0
+        if getattr(self.screen, "_selecting", False):
+            self.screen._selecting = False  # type: ignore[attr-defined]
+        if self.deferred_refresh_after_drag:
+            self.deferred_refresh_after_drag = False
+            self.call_later(self.refresh_items)
+
+    def check_runtime_reload(self) -> bool:
+        """Exit with `'reload'` immediately when the `.pyz` archive or UI package upgraded on disk."""
+        if self.entry_archive_path is not None:
+            archive_sig = file_stat_signature(self.entry_archive_path)
+            if archive_sig is not None and archive_sig != self.entry_archive_sig:
+                self.exit("reload")
+                return True
+        current_pkg_mtime = installed_ui_package_mtime_ns()
+        if self.ui_package_mtime_ns and current_pkg_mtime > self.ui_package_mtime_ns:
+            self.exit("reload")
+            return True
+        return False
+
     async def on_event(self, event: events.Event) -> None:
         """Track mouse drag vs stationary click so drag-selecting clickable text never fires `@click`."""
         if isinstance(event, events.MouseDown):
             self.pointer_down_offset = (event.screen_x, event.screen_y)
             self.pointer_button_down = True
+            self.pointer_down_at = time.monotonic()
             self.pointer_dragged = False
             self.last_mouseup_was_drag = False
-        elif isinstance(event, events.MouseMove) and (
-            self.pointer_button_down or event.button != 0
-        ):
-            if (
-                self.pointer_down_offset is not None
-                and (event.screen_x, event.screen_y) != self.pointer_down_offset
-            ):
-                self.pointer_dragged = True
+        elif isinstance(event, events.MouseMove):
+            if event.button != 0:
+                self.pointer_button_down = True
+                self.pointer_down_at = time.monotonic()
+                if (
+                    self.pointer_down_offset is not None
+                    and (event.screen_x, event.screen_y) != self.pointer_down_offset
+                ):
+                    self.pointer_dragged = True
+            elif self.pointer_button_down or bool(getattr(self.screen, "_selecting", False)):
+                self.release_stale_pointer_drag()
+        elif isinstance(event, events.AppBlur):
+            if self.pointer_button_down or bool(getattr(self.screen, "_selecting", False)):
+                self.release_stale_pointer_drag()
         elif isinstance(event, events.MouseUp):
             self.pointer_button_down = False
+            self.pointer_down_at = 0.0
             self.last_mouseup_was_drag = self.pointer_dragged
             self.pointer_dragged = False
             self.pointer_down_offset = None
@@ -663,12 +706,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.copy_to_clipboard(selected)
 
     async def refresh_items(self) -> None:
-        """Serialize and coalesce incremental session polls across the 3-second timer and manual wakes."""
+        """Serialize and coalesce incremental session polls across the 1-second timer and manual wakes."""
+        if self.check_runtime_reload():
+            return
         if self.initial_redraw_done and (
             self.pointer_button_down or bool(getattr(self.screen, "_selecting", False))
         ):
-            self.deferred_refresh_after_drag = True
-            return
+            if (
+                self.pointer_down_at > 0.0
+                and (time.monotonic() - self.pointer_down_at) <= MAX_SELECTION_REFRESH_DEFER_SECONDS
+            ):
+                self.deferred_refresh_after_drag = True
+                return
+            self.release_stale_pointer_drag()
         if self.refresh_lock.locked():
             self.refresh_pending = True
             return
@@ -681,14 +731,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def poll_session_state(self) -> None:
         """Poll language, SQLite pool revisions, task goal, Watchdog reports, and workflow state."""
-        if self.entry_archive_path is not None:
-            archive_sig = file_stat_signature(self.entry_archive_path)
-            if archive_sig is not None and archive_sig != self.entry_archive_sig:
-                self.exit("reload")
-                return
-        current_pkg_mtime = installed_ui_package_mtime_ns()
-        if self.ui_package_mtime_ns and current_pkg_mtime > self.ui_package_mtime_ns:
-            self.exit("reload")
+        if self.check_runtime_reload():
             return
 
         self.sync_language()
@@ -751,7 +794,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             shared_entries,
             team_snapshot,
             node_inner_sessions,
-            inner_summaries,
         ) != (
             self.task_goal,
             self.task_budgets,
@@ -915,13 +957,24 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             else self.root_inner_sessions
         )
 
-        scan_usage = changed or state_changed or (self.usage_poll_tick % 3 == 0)
+        tick = self.usage_poll_tick
         self.usage_poll_tick += 1
-        usage = (
-            collect_session_usage(self.session_directory, items=self.items)
-            if scan_usage
-            else self.usage_summary
-        )
+        usage: SessionUsageSummary | None = None
+        if tick == 0:
+            usage = read_fast_initial_session_usage(self.session_directory, items=self.items)
+        if usage is None:
+            is_running = raw_state == WorkflowState.RUNNING.value
+            scan_usage = (
+                not self.live_usage_synced
+                or changed
+                or state_changed
+                or (is_running and tick % 3 == 0)
+            )
+            if scan_usage:
+                usage = collect_session_usage(self.session_directory, items=self.items)
+                self.live_usage_synced = True
+            else:
+                usage = self.usage_summary
         return (
             changed,
             paths,
@@ -1091,6 +1144,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         self.details.sync_tabs_for_selection(node_clicked=node_clicked)
         self.apply_split()
+        if not self.graph.initial_viewport_centered and self.graph.display and self.graph.node_regions:
+            self.call_after_refresh(self.graph.center_initial_viewport)
         self.details.show_selection()
 
     def sync_upper_graph_visibility(

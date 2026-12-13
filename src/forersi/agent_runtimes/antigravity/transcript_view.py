@@ -15,13 +15,36 @@ from .acp import extract_user_request, format_tool_label
 from .usage import find_agy_transcript
 
 __all__ = [
+    "DORMANT_TRANSCRIPT_TAIL_BYTES",
     "compact_transcript_path",
     "decode_transcript_arg",
     "extract_thinking_headline",
     "format_native_transcript",
     "format_transcript_tool_call",
+    "read_tail_lines",
     "summarize_mcp_arguments",
 ]
+
+
+DORMANT_TRANSCRIPT_TAIL_BYTES = 131_072
+
+
+def read_tail_lines(path: Path, max_bytes: int | None) -> tuple[list[str], bool]:
+    """Read UTF-8 lines from `path`, seeking to the last `max_bytes` when larger."""
+    if max_bytes is None or max_bytes <= 0:
+        return path.read_text(encoding="utf-8", errors="replace").splitlines(), False
+    with path.open("rb") as handle:
+        handle.seek(0, 2)
+        size = handle.tell()
+        if size <= max_bytes:
+            handle.seek(0)
+            return handle.read().decode("utf-8", errors="replace").splitlines(), False
+        handle.seek(size - max_bytes)
+        chunk = handle.read()
+    newline_idx = chunk.find(b"\n")
+    if newline_idx != -1:
+        chunk = chunk[newline_idx + 1 :]
+    return chunk.decode("utf-8", errors="replace").splitlines(), True
 
 
 def format_native_transcript(
@@ -30,6 +53,7 @@ def format_native_transcript(
     server_name: str = "",
     agy_dir: Path | None = None,
     member_stem: str | None = None,
+    max_bytes: int | None = DORMANT_TRANSCRIPT_TAIL_BYTES,
 ) -> str:
     """Reconstruct chronological user prompts, thoughts, detailed tool steps, and responses."""
     tp = find_agy_transcript(conversation_id, agy_dir=agy_dir, member_stem=member_stem)
@@ -38,10 +62,12 @@ def format_native_transcript(
         if transcript_path is None or not transcript_path.is_file():
             continue
         try:
-            raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_lines, truncated = read_tail_lines(transcript_path, max_bytes)
         except OSError:
             continue
         blocks: list[str] = []
+        if truncated:
+            blocks.append("\x1b[2m… (earlier conversation turns omitted)\x1b[0m")
         tool_group: list[str] = []
         for raw_line in raw_lines:
             stripped_line = raw_line.strip()

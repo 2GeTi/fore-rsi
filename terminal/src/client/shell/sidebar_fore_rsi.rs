@@ -1522,7 +1522,40 @@ fn render_row(
                 .or(pane.label.as_deref())
                 .or(tab_label)
                 .unwrap_or(default_terminal_label);
-            let agent_state = member.token(AGENT_STATE_METADATA_KEY);
+            let raw_agent_state = member.token(AGENT_STATE_METADATA_KEY);
+            let session_wf_status = if member.token(INNER_SESSION_TOKEN).is_none() {
+                workflow_status_token(context.snapshot)
+            } else {
+                None
+            };
+            let is_global_entry = member.token(GROUP_TOKEN) == Some("global");
+            let agent_state = match (raw_agent_state, session_wf_status) {
+                (
+                    Some("running" | "queued" | "ready" | "sleeping" | "pausing" | "paused"),
+                    Some("completed" | "stopped_condition"),
+                ) if !is_global_entry => Some("retired"),
+                (
+                    Some("running" | "queued" | "ready" | "sleeping" | "pausing"),
+                    Some(
+                        "paused" | "stopped" | "stopped_budget" | "stopped_deadline"
+                        | "interrupted" | "failed",
+                    ),
+                ) if !is_global_entry => Some("paused"),
+                (
+                    Some("running" | "queued" | "pausing"),
+                    Some(
+                        "paused" | "stopped" | "stopped_budget" | "stopped_deadline"
+                        | "interrupted" | "failed" | "completed" | "stopped_condition",
+                    ),
+                ) if is_global_entry => {
+                    if agent.is_none() || pane.terminal_id.is_empty() {
+                        Some("paused")
+                    } else {
+                        Some("ready")
+                    }
+                }
+                (state, _) => state,
+            };
             let state_color = match agent_state {
                 Some("ready") => palette.blue,
                 Some("running") => palette.green,
@@ -1534,6 +1567,8 @@ fn render_row(
             };
             let status = if agent_state == Some("auth_required") {
                 crate::api::schema::AgentStatus::Blocked
+            } else if matches!(agent_state, Some("paused" | "retired" | "sleeping")) {
+                crate::api::schema::AgentStatus::Unknown
             } else {
                 agent
                     .map(|agent| agent.agent_status)
@@ -1545,9 +1580,14 @@ fn render_row(
                 .width
                 .saturating_sub(status_icon_width.saturating_add(1));
             let label_with_state = agent_state.map(|state| {
-                let full = format!("{label}  {}", localized_agent_state(state, is_zh));
-                if display_width(&full) <= avail_text_w {
-                    return full;
+                let full_state = localized_agent_state(state, is_zh);
+                let double_spaced = format!("{label}  {full_state}");
+                if display_width(&double_spaced) <= avail_text_w {
+                    return double_spaced;
+                }
+                let single_spaced = format!("{label} {full_state}");
+                if display_width(&single_spaced) <= avail_text_w {
+                    return single_spaced;
                 }
                 format!("{label} {}", compact_agent_state(state, is_zh))
             });

@@ -184,8 +184,23 @@ def workflow_requires_agent_runtime(workflow_spec: str) -> bool:
 
 
 def validate_saved_workflow_session(workflow_spec: str, session_directory: Path) -> None:
-    """Validate persisted stores for `session_directory` using `workflow_spec`'s workflow class."""
-    load_workflow_class(workflow_spec).validate_saved_session(session_directory)
+    """Validate persisted stores for `session_directory` without heavy built-in workflow imports."""
+    spec = canonicalize_workflow_spec(workflow_spec)
+    if spec in ("default", "inference"):
+        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+        from forersi.workflows.default.checkpoint import load_checkpoint
+
+        BaseWorkflow.validate_saved_session(session_directory)
+        try:
+            load_checkpoint(session_directory)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ValueError(
+                f"Session {session_directory.name!r} uses an incompatible or corrupted saved format "
+                f"and cannot be opened ({error}); delete it with "
+                f"'forersi delete --session {session_directory.name}' or choose a new session name."
+            ) from error
+        return
+    load_workflow_class(spec).validate_saved_session(session_directory)
 
 
 def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:

@@ -77,6 +77,7 @@ __all__ = [
     "format_token_count",
     "format_usd",
     "latest_member_prompt_tokens",
+    "read_fast_initial_session_usage",
     "read_saved_session_usage",
     "resolve_model_pricing",
     "save_session_usage",
@@ -474,6 +475,26 @@ def read_saved_session_usage(session_directory: Path) -> SessionUsageSummary | N
     except (OSError, ValueError):
         return None
     return SessionUsageSummary.from_dict(raw) if isinstance(raw, dict) else None
+
+
+def read_fast_initial_session_usage(
+    session_directory: Path,
+    *,
+    items: Sequence[ExplorationItem] | None = None,
+) -> SessionUsageSummary | None:
+    """Return a `<1ms` initial `SessionUsageSummary` from `runtime/usage.json` + live elapsed clock."""
+    session_dir = session_directory.resolve()
+    saved = read_saved_session_usage(session_dir)
+    if saved is None or saved.is_empty:
+        return None
+    active_secs = read_active_elapsed_seconds(session_dir, None, saved)
+    exp_secs, exp_unit_secs = sum_experiment_compute(items, saved)
+    return replace(
+        saved,
+        active_seconds=active_secs,
+        experiment_seconds=exp_secs,
+        experiment_unit_seconds=exp_unit_secs,
+    )
 
 
 def usage_record_path(session_directory: Path) -> Path:

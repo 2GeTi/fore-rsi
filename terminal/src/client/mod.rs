@@ -696,6 +696,8 @@ async fn run_client_loop(
     let mut next_surface_serial = 1_u64;
     let mut pending_activation: Option<endpoint::PendingEndpointActivation> = None;
     let mut scheduled_activation = None;
+    #[cfg(unix)]
+    let mut deferred_loop_event: Option<ClientLoopEvent> = None;
     let mut pending_catalog: Option<Result<Vec<endpoint::SavedSshEndpoint>, String>> = None;
     if config.fore_rsi_view.is_none() && state.shell.is_some() && !is_remote_client {
         catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
@@ -859,7 +861,7 @@ async fn run_client_loop(
             }
         };
         #[cfg(unix)]
-        let event = if let Some(event) = immediate_event {
+        let event = if let Some(event) = immediate_event.or_else(|| deferred_loop_event.take()) {
             event
         } else {
             tokio::select! {
@@ -883,7 +885,25 @@ async fn run_client_loop(
             }
             ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
             #[cfg(unix)]
-            ClientLoopEvent::StdinInput(data) => {
+            ClientLoopEvent::StdinInput(mut data) => {
+                // Coalesce back-to-back SGR trackpad scroll/motion bursts already queued in `event_rx`
+                // so high-frequency mouse streams render and forward in one frame without input lag.
+                if deferred_loop_event.is_none() && data.starts_with(b"\x1b[<") {
+                    while data.len() < 16 * 1024 {
+                        match event_rx.try_recv() {
+                            Ok(ClientLoopEvent::StdinInput(more))
+                                if more.starts_with(b"\x1b[<") =>
+                            {
+                                data.extend_from_slice(&more);
+                            }
+                            Ok(other) => {
+                                deferred_loop_event = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 let image_bridge_active = endpoint_accepts_local_images(
                     is_remote_client,
                     write_stream.active_id(),

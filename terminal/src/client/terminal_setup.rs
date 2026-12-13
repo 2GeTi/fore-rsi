@@ -153,7 +153,7 @@ pub(super) struct TerminalGuard {
 }
 
 #[cfg(not(windows))]
-const HOST_CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_millis(250);
+const HOST_CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_millis(80);
 #[cfg(not(windows))]
 const MAX_BUFFERED_HOST_INPUT: usize = 64 * 1024;
 

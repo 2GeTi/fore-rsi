@@ -316,6 +316,7 @@ class ExplorationGraph(CanvasPanScrollView):
         self.active_nodes: list[RenderedCard] = []
         self.canvas_rows: list[Text] = []
         self.row_strips: list[Strip | None] = []
+        self.initial_viewport_centered = False
         self.anim_tick = 0
         self.anim_timer: Timer | None = None
 
@@ -1495,6 +1496,33 @@ class ExplorationGraph(CanvasPanScrollView):
         """Reveal the selected card once the zoomed layout has been rendered."""
         if (region := self.selected_region()) is not None:
             self.scroll_to_region(region, animate=False, immediate=True)
+
+    def center_initial_viewport(self) -> None:
+        """Center `#0` (or the initial selected card) vertically at the left edge on first open."""
+        if self.initial_viewport_centered or not self.node_regions:
+            return
+        view_h = self.scrollable_content_region.height or self.size.height
+        if view_h <= 0:
+            return
+        target_region = next(
+            (
+                region
+                for region, node in self.node_regions.items()
+                if isinstance(node, ExplorationItem) and node.exploration_id == BASELINE_ID
+            ),
+            self.selected_region(),
+        )
+        if target_region is None:
+            return
+        self.initial_viewport_centered = True
+        center_y = target_region.y + target_region.height // 2
+        target_y = max(0.0, min(float(self.max_scroll_y), float(center_y - view_h // 2)))
+        target_x = (
+            0.0
+            if target_region.x <= CANVAS_PAD_X + 2
+            else max(0.0, min(float(self.max_scroll_x), float(target_region.x - CANVAS_PAD_X)))
+        )
+        self.scroll_to(x=target_x, y=target_y, animate=False, immediate=True)
 
     def action_move_node(self, direction: str) -> None:
         """Select and scroll to the nearest exploration or Watchdog card in `direction`."""
@@ -2711,54 +2739,105 @@ def layout(
             heights[key] = max(min_card_h, in_deg_h)
 
     max_depth = max(columns)
+    descendant_sets: dict[object, set[object]] = {}
+    for depth in range(max_depth, -1, -1):
+        for key in columns[depth]:
+            reachable: set[object] = {key} if isinstance(key, str) else set()
+            for child in outgoing_adj.get(key, ()):
+                reachable |= descendant_sets.get(child, set())
+            descendant_sets[key] = reachable
+    subtree_weights = {key: len(nodes) for key, nodes in descendant_sets.items()}
+
+    def order_barycenter_tie_group(group: list[object], *, flip_parity: bool) -> list[object]:
+        weights = [subtree_weights.get(k, 0) for k in group]
+        if len(group) <= 1 or max(weights, default=0) <= min(weights, default=0):
+            return sorted(group, key=node_sort_key)
+        trunks = sorted(
+            (k for k in group if subtree_weights.get(k, 0) > 1),
+            key=lambda k: (-subtree_weights.get(k, 0), node_sort_key(k)),
+        )
+        leaves = sorted(
+            (k for k in group if subtree_weights.get(k, 0) <= 1),
+            key=node_sort_key,
+        )
+        centered_trunks: list[object] = []
+        for idx, trunk in enumerate(trunks):
+            if (idx % 2 == 0) != flip_parity:
+                centered_trunks.append(trunk)
+            else:
+                centered_trunks.insert(0, trunk)
+        split = (len(leaves) + (1 if flip_parity else 0)) // 2
+        return [*leaves[:split], *centered_trunks, *leaves[split:]]
+
     columns[0].sort(key=node_sort_key)
     order_rank: dict[object, float] = {key: float(idx) for idx, key in enumerate(columns[0])}
     for depth in range(1, max_depth + 1):
         col = columns[depth]
-        col.sort(
-            key=lambda key: (
-                (
-                    sum(order_rank[src] for src in incoming_adj[key]) / len(incoming_adj[key])
-                    if incoming_adj.get(key)
-                    else float("inf")
-                ),
-                node_sort_key(key),
+        barycenters = {
+            key: (
+                round(sum(order_rank[src] for src in incoming_adj[key]) / len(incoming_adj[key]), 6)
+                if incoming_adj.get(key)
+                else float("inf")
             )
-        )
-        for idx, key in enumerate(col):
+            for key in col
+        }
+        tie_groups: dict[float, list[object]] = defaultdict(list)
+        for key in col:
+            tie_groups[barycenters[key]].append(key)
+        ordered_col: list[object] = []
+        for bary in sorted(tie_groups):
+            ordered_col.extend(
+                order_barycenter_tie_group(tie_groups[bary], flip_parity=(depth % 2 == 1))
+            )
+        columns[depth] = ordered_col
+        for idx, key in enumerate(ordered_col):
             order_rank[key] = float(idx)
 
-    # Pass 1 (left-to-right): align children across from the average midpoint of their parents.
+    # Multi-pass symmetric V-cycles: keep branching trunks centered along a horizontal spine so
+    # deep trees expand symmetrically above and below `#0` instead of staircasing upward.
     y_coords: dict[object, int] = {}
     cursor = 0
     for key in columns[0]:
         y_coords[key] = cursor
         cursor += heights[key] + row_gap
 
-    for depth in range(1, max_depth + 1):
-        desired = {
-            key: sum(node_midpoint(y_coords[src], heights[src]) for src in incoming_adj[key])
-            / len(incoming_adj[key])
-            for key in columns[depth]
-            if incoming_adj.get(key)
-        }
-        y_coords.update(place_column_toward_targets(columns[depth], heights, desired, row_gap=row_gap))
+    for _cycle in range(3):
+        for depth in range(1, max_depth + 1):
+            desired = {
+                key: sum(node_midpoint(y_coords[src], heights[src]) for src in incoming_adj[key])
+                / len(incoming_adj[key])
+                for key in columns[depth]
+                if incoming_adj.get(key)
+            }
+            y_coords.update(
+                place_column_toward_targets(columns[depth], heights, desired, row_gap=row_gap)
+            )
+        for depth in range(max_depth - 1, -1, -1):
+            desired_parents: dict[object, float] = {}
+            for key in columns[depth]:
+                children = outgoing_adj.get(key, ())
+                if children:
+                    child_mids = [node_midpoint(y_coords[ch], heights[ch]) for ch in children]
+                    bbox_mid = (min(child_mids) + max(child_mids)) / 2.0
+                    total_w = sum(max(1, subtree_weights.get(ch, 1)) for ch in children)
+                    weighted_mid = (
+                        sum(
+                            node_midpoint(y_coords[ch], heights[ch])
+                            * max(1, subtree_weights.get(ch, 1))
+                            for ch in children
+                        )
+                        / total_w
+                    )
+                    desired_parents[key] = 0.5 * bbox_mid + 0.5 * weighted_mid
+                else:
+                    desired_parents[key] = float(node_midpoint(y_coords[key], heights[key]))
+            y_coords.update(
+                place_column_toward_targets(
+                    columns[depth], heights, desired_parents, row_gap=row_gap
+                )
+            )
 
-    # Pass 2 (right-to-left): center parents over the vertical span of their outgoing children.
-    for depth in range(max_depth - 1, -1, -1):
-        desired_parents: dict[object, float] = {}
-        for key in columns[depth]:
-            children = outgoing_adj.get(key, ())
-            if children:
-                child_mids = [node_midpoint(y_coords[ch], heights[ch]) for ch in children]
-                desired_parents[key] = (min(child_mids) + max(child_mids)) / 2.0
-            else:
-                desired_parents[key] = float(node_midpoint(y_coords[key], heights[key]))
-        y_coords.update(
-            place_column_toward_targets(columns[depth], heights, desired_parents, row_gap=row_gap)
-        )
-
-    # Pass 3 (left-to-right): keep skip-level bridges straight and snap leaf columns to parents.
+    # Final polish pass (left-to-right): keep skip-level bridges straight and snap leaves to parents.
     for depth in range(1, max_depth + 1):
         desired_final: dict[object, float] = {}
         for key in columns[depth]:

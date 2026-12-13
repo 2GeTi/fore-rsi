@@ -195,6 +195,10 @@ def normalize_transcript_model_label(
     return f"{model} · {effort}" if effort else model
 
 
+DORMANT_RENDER_CHAR_CAP = 32_768
+DORMANT_JSONL_TAIL_BYTES = 131_072
+
+
 def format_dormant_member_transcript(
     session_directory: Path,
     workgroup_name: str,
@@ -210,6 +214,12 @@ def format_dormant_member_transcript(
     badge = f" \x1b[2m· {clean_model}\x1b[0m" if clean_model else ""
     header = f"\x1b[1;36m{workgroup_name}/{agent_name}\x1b[0m{badge}"
     raw_body = render_saved_member_transcript(session_directory, workgroup_name, agent_name).strip()
+    if len(raw_body) > DORMANT_RENDER_CHAR_CAP:
+        tail = raw_body[-DORMANT_RENDER_CHAR_CAP:]
+        split_at = tail.find("\n\n")
+        if split_at != -1:
+            tail = tail[split_at + 2 :]
+        raw_body = "\x1b[2m… (earlier conversation turns omitted)\x1b[0m\n\n" + tail
     body = render_markdown_math(raw_body) if raw_body else ""
     is_zh = read_ui_language(ui_language_path()) == "zh"
     if live_headless:
@@ -601,86 +611,90 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
     return (role_rank.get(agent_name, 9), agent_name, 0)
 
 
-def format_jsonl_messages(path: Path) -> str:
+def format_jsonl_messages(path: Path, *, max_bytes: int | None = DORMANT_JSONL_TAIL_BYTES) -> str:
     """Extract readable user prompts, assistant turns, reasoning hints, and tool calls from JSONL."""
+    from forersi.agent_runtimes.antigravity.transcript_view import read_tail_lines
+
     chunks: list[str] = []
     codex_event_fallback: list[str] = []
     has_codex_response_items = False
     try:
-        with path.open(encoding="utf-8", errors="replace") as handle:
-            for raw in handle:
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    entry = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                rec_type = entry.get("type")
-                payload = entry.get("payload")
-                if rec_type == "response_item" and isinstance(payload, dict):
-                    ptype = payload.get("type")
-                    if ptype == "message":
-                        role = payload.get("role")
-                        text = extract_content_text(payload.get("content"))
-                        if not text:
-                            continue
-                        if role == "user":
-                            has_codex_response_items = True
-                            chunks.append(
-                                "\n".join(f"\x1b[1;36m> {ln}\x1b[0m" for ln in text.splitlines())
-                            )
-                        elif role in ("assistant", "agent"):
-                            has_codex_response_items = True
-                            chunks.append(text)
-                    elif ptype in ("function_call", "custom_tool_call") and isinstance(
-                        tname := payload.get("name"), str
-                    ):
+        lines, truncated = read_tail_lines(path, max_bytes)
+        if truncated:
+            chunks.append("\x1b[2m… (earlier conversation turns omitted)\x1b[0m")
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            rec_type = entry.get("type")
+            payload = entry.get("payload")
+            if rec_type == "response_item" and isinstance(payload, dict):
+                ptype = payload.get("type")
+                if ptype == "message":
+                    role = payload.get("role")
+                    text = extract_content_text(payload.get("content"))
+                    if not text:
+                        continue
+                    if role == "user":
                         has_codex_response_items = True
-                        raw_args = payload.get("arguments") or payload.get("input")
-                        parsed_args: object = raw_args
-                        if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
-                            try:
-                                parsed_args = json.loads(raw_args)
-                            except ValueError:
-                                parsed_args = None
-                        hint = format_tool_input_hint(parsed_args)
-                        chunks.append(f"  \x1b[32m• {tname}\x1b[0m{hint}")
-                    elif ptype == "reasoning":
-                        summary_txt = extract_content_text(payload.get("summary"))
-                        if summary_txt:
-                            lines = [ln.strip() for ln in summary_txt.splitlines() if ln.strip()]
-                            if lines:
-                                has_codex_response_items = True
-                                chunks.append(f"  \x1b[2;3m· {lines[-1][:120]}\x1b[0m")
-                    continue
-                if rec_type == "event_msg" and isinstance(payload, dict):
-                    ev_type = payload.get("type")
-                    ev_msg = payload.get("message")
-                    if isinstance(ev_msg, str) and ev_msg.strip():
-                        if ev_type == "user_message":
-                            codex_event_fallback.append(
-                                "\n".join(
-                                    f"\x1b[1;36m> {ln}\x1b[0m" for ln in ev_msg.strip().splitlines()
-                                )
+                        chunks.append(
+                            "\n".join(f"\x1b[1;36m> {ln}\x1b[0m" for ln in text.splitlines())
+                        )
+                    elif role in ("assistant", "agent"):
+                        has_codex_response_items = True
+                        chunks.append(text)
+                elif ptype in ("function_call", "custom_tool_call") and isinstance(
+                    tname := payload.get("name"), str
+                ):
+                    has_codex_response_items = True
+                    raw_args = payload.get("arguments") or payload.get("input")
+                    parsed_args: object = raw_args
+                    if isinstance(raw_args, str) and raw_args.lstrip().startswith("{"):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except ValueError:
+                            parsed_args = None
+                    hint = format_tool_input_hint(parsed_args)
+                    chunks.append(f"  \x1b[32m• {tname}\x1b[0m{hint}")
+                elif ptype == "reasoning":
+                    summary_txt = extract_content_text(payload.get("summary"))
+                    if summary_txt:
+                        summary_lines = [ln.strip() for ln in summary_txt.splitlines() if ln.strip()]
+                        if summary_lines:
+                            has_codex_response_items = True
+                            chunks.append(f"  \x1b[2;3m· {summary_lines[-1][:120]}\x1b[0m")
+                continue
+            if rec_type == "event_msg" and isinstance(payload, dict):
+                ev_type = payload.get("type")
+                ev_msg = payload.get("message")
+                if isinstance(ev_msg, str) and ev_msg.strip():
+                    if ev_type == "user_message":
+                        codex_event_fallback.append(
+                            "\n".join(
+                                f"\x1b[1;36m> {ln}\x1b[0m" for ln in ev_msg.strip().splitlines()
                             )
-                        elif ev_type == "agent_message":
-                            codex_event_fallback.append(ev_msg.strip())
-                    continue
+                        )
+                    elif ev_type == "agent_message":
+                        codex_event_fallback.append(ev_msg.strip())
+                continue
 
-                msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
-                role = msg.get("role") or entry.get("type")
-                raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
-                text = extract_content_text(raw_content)
-                if not text:
-                    continue
-                if role == "user":
-                    quoted = "\n".join(f"\x1b[1;36m> {line}\x1b[0m" for line in text.splitlines())
-                    chunks.append(quoted)
-                elif role in ("assistant", "agent"):
-                    chunks.append(text)
+            msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
+            role = msg.get("role") or entry.get("type")
+            raw_content = msg.get("content") if msg.get("content") is not None else msg.get("text")
+            text = extract_content_text(raw_content)
+            if not text:
+                continue
+            if role == "user":
+                quoted = "\n".join(f"\x1b[1;36m> {line}\x1b[0m" for line in text.splitlines())
+                chunks.append(quoted)
+            elif role in ("assistant", "agent"):
+                chunks.append(text)
     except OSError:
         return ""
     if not has_codex_response_items and codex_event_fallback:

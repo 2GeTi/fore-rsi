@@ -1242,7 +1242,7 @@ impl ClientShellState {
                     let now = std::time::Instant::now();
                     let should_send = *last_sent_offset != Some(offset)
                         && last_sent_at.is_none_or(|last| {
-                            now.duration_since(last) >= std::time::Duration::from_millis(33)
+                            now.duration_since(last) >= std::time::Duration::from_millis(12)
                         });
                     if should_send {
                         if let Some(ClientChromeDrag::PaneScrollbar {
@@ -1279,7 +1279,7 @@ impl ClientShellState {
                     let ratio = Self::pane_split_ratio(&hit, grab_offset, point);
                     let now = std::time::Instant::now();
                     let should_send = last_sent_at.is_none_or(|last| {
-                        now.duration_since(last) >= std::time::Duration::from_millis(33)
+                        now.duration_since(last) >= std::time::Duration::from_millis(12)
                     });
                     if let Some(ClientChromeDrag::PaneSplit {
                         last_sent_ratio,
