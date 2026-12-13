@@ -170,6 +170,8 @@ class DefaultWorkflow(TaskPoolWorkflow):
         self.watchdog_wake_reasons: list[str] = []
         self.watchdog_next_interval_seconds: float | None = None
         self.watchdog_wake_settled_target: int | None = None
+        self.watchdog_last_review_elapsed_seconds: float | None = None
+        self.watchdog_foundation_audited = False
         self.watchdog_audit_in_progress = False
         self.base_knowledge_roots = tuple(Path(p).resolve() for p in self.knowledge_base_dirs)
         self.explorer_quota_cap: int | None = type(self).explorer_quota_cap
@@ -546,6 +548,10 @@ class DefaultWorkflow(TaskPoolWorkflow):
         self.reference_runbook_needs_refresh = self.checkpoint.reference_runbook_needs_refresh
         self.watchdog_next_interval_seconds = self.checkpoint.watchdog_next_interval_seconds
         self.watchdog_wake_settled_target = self.checkpoint.watchdog_wake_settled_target
+        self.watchdog_last_review_elapsed_seconds = (
+            self.checkpoint.watchdog_last_review_elapsed_seconds
+        )
+        self.watchdog_foundation_audited = self.checkpoint.watchdog_foundation_audited
         self.watchdog_audit_in_progress = self.checkpoint.watchdog_audit_in_progress
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name is not None:
@@ -637,6 +643,10 @@ class DefaultWorkflow(TaskPoolWorkflow):
                     "reference_runbook_needs_refresh": self.reference_runbook_needs_refresh,
                     "watchdog_next_interval_seconds": self.watchdog_next_interval_seconds,
                     "watchdog_wake_settled_target": self.watchdog_wake_settled_target,
+                    "watchdog_last_review_elapsed_seconds": (
+                        self.watchdog_last_review_elapsed_seconds
+                    ),
+                    "watchdog_foundation_audited": self.watchdog_foundation_audited,
                     "watchdog_audit_in_progress": self.watchdog_audit_in_progress,
                     "watchdog_pool_agents": watchdog_agents,
                     "pending_agent_inboxes": pending_inboxes,
@@ -657,6 +667,8 @@ class DefaultWorkflow(TaskPoolWorkflow):
             reference_runbook_needs_refresh=self.reference_runbook_needs_refresh,
             watchdog_next_interval_seconds=self.watchdog_next_interval_seconds,
             watchdog_wake_settled_target=self.watchdog_wake_settled_target,
+            watchdog_last_review_elapsed_seconds=self.watchdog_last_review_elapsed_seconds,
+            watchdog_foundation_audited=self.watchdog_foundation_audited,
             watchdog_audit_in_progress=self.watchdog_audit_in_progress,
             settled_since_watchdog=self.exploration.settled_since_watchdog,
             watchdog_pool_agents=watchdog_agents,
@@ -693,6 +705,50 @@ class DefaultWorkflow(TaskPoolWorkflow):
         if cleaned and cleaned not in self.watchdog_wake_reasons:
             self.watchdog_wake_reasons.append(cleaned)
         self.watchdog_wake.set()
+
+    def maybe_request_foundation_watchdog_review(self) -> None:
+        """Wake Watchdog once initial `target_profile.md`, runbook, and Wave-1 candidates exist."""
+        if self.watchdog_foundation_audited or self.task.should_stop:
+            return
+        if not self.has_target_profile():
+            return
+        experimenter_enabled = (
+            self.agent_scheduler.max_concurrent_role(ExperimenterAgent) != 0
+        )
+        if experimenter_enabled and not self.has_experiment_runbook():
+            return
+        if not any(
+            item.exploration_id != BASELINE_ID for item in self.exploration_pool.list()
+        ):
+            return
+        self.watchdog_foundation_audited = True
+        self.save_checkpoint()
+        self.request_watchdog_review(
+            "Foundation & Wave-1 launch check: verify target_profile.md is backed by fetched "
+            "primary papers and runnable external source baselines (not merely search snippets or "
+            "binary artifacts), verify experiment_runbook.md and shared/ tools enforce locks, "
+            "bounded timeouts, and process-group cleanup, audit Wave-1 directions, and schedule "
+            "your next wakeup."
+        )
+
+    def conversation_records(self) -> dict[str, tuple[str, tuple[Path, ...]]]:
+        """Index `{full_member_name: (state_label, transcript_file_paths)}` across all workgroups."""
+        records: dict[str, tuple[str, tuple[Path, ...]]] = {}
+        for group in self.workgroups.values():
+            for name, paths in group.retired_records.items():
+                prior_state, prior_paths = records.get(name, ("retired", ()))
+                merged = tuple(
+                    dict.fromkeys((*prior_paths, *(path for path in paths if path.is_file())))
+                )
+                records[name] = (prior_state, merged)
+            for member in group.agents.values():
+                name = member.get_full_name()
+                _, prior_paths = records.get(name, ("retired", ()))
+                merged = tuple(
+                    dict.fromkeys((*prior_paths, *member.agent_runtime.conversation_files()))
+                )
+                records[name] = (member.state.value, merged)
+        return records
 
     def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
         """Drain and return pending anomaly wake reasons while clearing `self.watchdog_wake`."""

@@ -15,7 +15,8 @@ Session resource telemetry: {{ pace_telemetry | tojson }}
 - Target profile: `{{ target_profile_path }}`
 - Experiment runbook: `{{ runbook_path }}`
 - Domain knowledge index: `{{ knowledge_base.directory }}/knowledge/index.md`
-{% for entry in batch_items %}
+{% if experimenter_transcripts is defined and experimenter_transcripts %}- Experimenter transcripts: {% for member, paths in experimenter_transcripts.items() %}{{ member }} ({% for p in paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}){% if not loop.last %}; {% endif %}{% endfor %}
+{% endif %}{% for entry in batch_items %}
 
 ---
 ### Candidate `#{{ entry.exploration_id }}` — {{ entry.name }} (`publish={{ entry.publish | tojson }}`, `finish={{ entry.is_finish | tojson }}`, rounds={{ entry.in_node_rounds }})
@@ -29,6 +30,7 @@ Primary files to inspect directly:
 {% if entry.experiment_report_markdown_path is defined and entry.experiment_report_markdown_path %}- Experiment report: `{{ entry.experiment_report_markdown_path }}`{% if entry.experiment_report_path %} (structured JSON: `{{ entry.experiment_report_path }}`){% endif %}
 {% elif entry.experiment_report_path %}- Experiment report JSON: `{{ entry.experiment_report_path }}`
 {% endif %}{% if entry.artifacts_directory is defined and entry.artifacts_directory %}- Artifacts directory: `{{ entry.artifacts_directory }}`
+{% endif %}{% if entry.author_transcripts is defined and entry.author_transcripts %}- Author transcript{% if entry.author_member %} ({{ entry.author_member }}){% endif %}: {% for p in entry.author_transcripts %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% endfor %}
 
 Anchor your audit on complete primary evidence, architectural elegance, and forward causal prediction before deciding: open complete modified/new source files, untouched callers, full `record.md` and `experiment_report.md` files, executed scripts, and raw `artifacts/` directly on disk; confirm genuine empirical gain against `#0`, parents, and the strongest node (active path execution with zero silent `try/except` fallback, host contention, or truncation distortion); verify quantitative causal consistency against `{{ target_profile_path }}` physical/bottleneck bounds and forward logical safety across unseen boundary conditions and sibling `mature` merges; welcome cohesive cross-module or deployment-topology breakthroughs and clean foundational stepping stones while rejecting un-ablated grab-bags of unrelated tweaks, accumulated patch shims, or temporary probe/scratch clutter left inside `code_workspace_path` (reusable probes belong parameterized in `{{ shared_directory }}/`, per-run logs in `artifacts/`); and check plain-language human readability in the summary and record. Set `made_progress=true` when `approved=true` and the node delivered a verified `mature` checkout, reusable `shared/` tooling, or rigorously attributed bounds (otherwise `false`), and pass `invalidate_measurements=true` on `approved=false` whenever recorded `"valid"` or `"reference"` metrics are truncated or distorted.

@@ -25,6 +25,7 @@ from forersi.workflow_runtimes.experiment_report import (
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
 
+from ...checkpoint import EXPERIMENTERS_WORKGROUP_NAME, EXPLORERS_WORKGROUP_NAME
 from .tools import (
     PublicationCheck,
     ReferenceCheckDecision,
@@ -160,6 +161,12 @@ class CheckerAgent(BaseAgent):
             "measurements",
             "adopted_conditions",
         }
+        all_records = self.workflow.conversation_records()
+        experimenter_transcripts: dict[str, list[str]] = {
+            name: [str(p) for p in paths]
+            for name, (_, paths) in all_records.items()
+            if name.startswith(f"{EXPERIMENTERS_WORKGROUP_NAME}/") and paths
+        }
         batch_entries: list[dict[str, object]] = []
         for item_id, spec in deduped.items():
             item = exploration_pool.get(item_id)
@@ -174,6 +181,14 @@ class CheckerAgent(BaseAgent):
                         item.parent_exploration_ids[0]
                     ).code_workspace_path
             prior_retries = exploration_pool.archived_attempt_count(item_id, name=item.name)
+            author_key = (
+                f"{item.workgroup_name or EXPLORERS_WORKGROUP_NAME}/{item.explorer_name}"
+                if item.explorer_name
+                else ""
+            )
+            author_transcripts = [
+                str(p) for p in (all_records.get(author_key, ("", ()))[1] if author_key else ())
+            ]
             batch_entries.append(
                 {
                     "exploration_id": item_id,
@@ -192,6 +207,8 @@ class CheckerAgent(BaseAgent):
                     ),
                     "experiment_report_path": report_path if report_path.is_file() else None,
                     "artifacts_directory": (item_dir / "artifacts").resolve(),
+                    "author_member": author_key or None,
+                    "author_transcripts": author_transcripts,
                     "executed_commands": list(item.experiment_commands),
                     "in_node_rounds": len(item.prior_stage_durations) + prior_retries,
                     "node_spend": self.workflow.node_spend_telemetry(item_id),
@@ -216,6 +233,7 @@ class CheckerAgent(BaseAgent):
                     {
                         "batch_items": batch_entries,
                         "batch_item_ids": list(batch_ids),
+                        "experimenter_transcripts": experimenter_transcripts,
                         "runbook_path": self.workflow.runbook_path,
                         "stop_conditions": revision.task_submission.constraints.stop_conditions,
                         "tool": tool_name,

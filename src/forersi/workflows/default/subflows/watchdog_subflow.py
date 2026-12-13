@@ -22,6 +22,7 @@ from forersi.workflow_runtimes.base_agent import (
     extract_quota_errors,
 )
 
+from ..agents.coordinator import CoordinatorAgent
 from ..agents.watchdog.agent import WatchdogAgent
 from ..checkpoint import WATCHDOGS_WORKGROUP_NAME
 
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "WATCHDOG_SHARD_FOCUSES",
+    "current_watchdog_elapsed",
     "desired_watchdog_count",
     "pool_audit_signature",
     "reconcile_watchdog_pool_members",
@@ -60,11 +62,19 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
     """
     scheduler = workflow.agent_scheduler
     loop = asyncio.get_running_loop()
+    fallback_started_at = loop.time()
+    fallback_base_elapsed = max(
+        workflow.task.elapsed_seconds,
+        workflow.watchdog_last_review_elapsed_seconds or 0.0,
+    )
     resumed_interrupted_audit = workflow.watchdog_audit_in_progress
     if resumed_interrupted_audit:
         workflow.request_watchdog_review("resuming interrupted watchdog review")
-    last_review_at = loop.time() - 86400.0 if resumed_interrupted_audit else loop.time()
-    last_actual_review_at = loop.time()
+    if workflow.watchdog_last_review_elapsed_seconds is None:
+        workflow.watchdog_last_review_elapsed_seconds = fallback_base_elapsed
+        workflow.save_checkpoint()
+    last_tick_elapsed = workflow.watchdog_last_review_elapsed_seconds
+    transient_retry_at: float | None = None
     last_audited_sig = pool_audit_signature(workflow)
     group: Workgroup | None = None
 
@@ -82,7 +92,12 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
 
         if revision is None:
             await wait_for_any_event(task_changed, quota_changed)
-            last_review_at = loop.time()
+            last_tick_elapsed = current_watchdog_elapsed(
+                workflow,
+                fallback_started_at=fallback_started_at,
+                fallback_base_elapsed=fallback_base_elapsed,
+                now_monotonic=loop.time(),
+            )
             continue
 
         if group is None:
@@ -142,7 +157,12 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                                 quota_errors[0],
                             )
                             await wait_for_any_event(task_changed, quota_changed)
-                            last_review_at = loop.time()
+                            last_tick_elapsed = current_watchdog_elapsed(
+                                workflow,
+                                fallback_started_at=fallback_started_at,
+                                fallback_base_elapsed=fallback_base_elapsed,
+                                now_monotonic=loop.time(),
+                            )
                             break
                         workflow.shutting_down = True
                     raise
@@ -169,16 +189,49 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             if has_completed_audit
             else min(120.0, effective_interval / 3.0)
         )
-        next_review_at = last_review_at + effective_interval
         now = loop.time()
-
-        early_wake_due = workflow.watchdog_wake.is_set() and now >= last_review_at + min_cooldown
-        if now < next_review_at and not early_wake_due:
-            deadline = (
-                min(next_review_at, last_review_at + min_cooldown)
-                if workflow.watchdog_wake.is_set()
-                else next_review_at
+        elapsed_now = current_watchdog_elapsed(
+            workflow,
+            fallback_started_at=fallback_started_at,
+            fallback_base_elapsed=fallback_base_elapsed,
+            now_monotonic=now,
+        )
+        anchor_elapsed = (
+            -86400.0
+            if resumed_interrupted_audit
+            else max(
+                last_tick_elapsed,
+                workflow.watchdog_last_review_elapsed_seconds
+                if workflow.watchdog_last_review_elapsed_seconds is not None
+                else elapsed_now,
             )
+        )
+        elapsed_since_tick = max(0.0, elapsed_now - anchor_elapsed)
+        last_actual_elapsed = (
+            workflow.watchdog_last_review_elapsed_seconds
+            if workflow.watchdog_last_review_elapsed_seconds is not None
+            else elapsed_now
+        )
+        elapsed_since_actual_review = max(0.0, elapsed_now - last_actual_elapsed)
+        remaining_interval = (
+            max(0.0, transient_retry_at - now)
+            if transient_retry_at is not None
+            else max(0.0, effective_interval - elapsed_since_tick)
+        )
+        remaining_cooldown = (
+            max(0.0, transient_retry_at - now)
+            if transient_retry_at is not None
+            else max(0.0, min_cooldown - elapsed_since_actual_review)
+        )
+
+        early_wake_due = workflow.watchdog_wake.is_set() and remaining_cooldown <= 0.0
+        if remaining_interval > 0.0 and not early_wake_due:
+            wait_seconds = (
+                min(remaining_interval, remaining_cooldown)
+                if workflow.watchdog_wake.is_set()
+                else remaining_interval
+            )
+            deadline = now + wait_seconds
             task_waiter = asyncio.create_task(task_changed.wait())
             quota_waiter = asyncio.create_task(quota_changed.wait())
             wake_waiter = (
@@ -199,18 +252,35 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                 await asyncio.gather(*waiters, return_exceptions=True)
             continue
 
+        resumed_interrupted_audit = False
+        transient_retry_at = None
         wake_reasons = workflow.consume_watchdog_wake_reasons()
         current_sig = pool_audit_signature(workflow)
         if not wake_reasons and current_sig == last_audited_sig:
-            # Skip timer sweeps when no exploration node changed status or measurements,
-            # unless leased experiments have run completely unchanged past a long stall horizon.
+            # Skip short timer sweeps when no exploration node changed status or measurements so
+            # Watchdog never burns polling turns while normal work runs; only force a stall audit
+            # once active leased experiments OR active `RUNNING` workers have gone completely
+            # unchanged past `stall_horizon` (tracked across host restarts via persisted elapsed).
             has_leased_units = hasattr(workflow, "experiments") and any(
                 entry.leased_units for entry in workflow.experiments.entries.values()
             )
+            has_running_workers = any(
+                member.state == AgentState.RUNNING
+                for member in tuple(scheduler.active_agents)
+                if not isinstance(member, (WatchdogAgent, CoordinatorAgent))
+            )
             stall_horizon = max(3600.0, effective_interval * 2.0)
-            if not has_leased_units or (loop.time() - last_actual_review_at) < stall_horizon:
-                last_review_at = loop.time()
+            if (
+                not (has_leased_units or has_running_workers)
+                or elapsed_since_actual_review < stall_horizon
+            ):
+                last_tick_elapsed = elapsed_now
                 continue
+            wake_reasons = (
+                "Long stall horizon elapsed while workers or leased experiments remained active "
+                "with zero exploration-pool state changes — inspect live worker transcripts and "
+                "host processes for silent script hangs or stalls.",
+            )
 
         workflow.watchdog_next_interval_seconds = None
         workflow.watchdog_wake_settled_target = None
@@ -265,7 +335,7 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
             await group.discard_failed_members()
             for reason in wake_reasons:
                 workflow.request_watchdog_review(reason)
-            last_review_at = loop.time() - effective_interval + 60.0
+            transient_retry_at = loop.time() + 60.0
             continue
         except BaseException as error:
             if not isinstance(error, asyncio.CancelledError) and (
@@ -288,12 +358,26 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                         quota_errors[0],
                     )
                     await wait_for_any_event(task_changed, quota_changed)
-                    last_review_at = loop.time()
+                    last_tick_elapsed = current_watchdog_elapsed(
+                        workflow,
+                        fallback_started_at=fallback_started_at,
+                        fallback_base_elapsed=fallback_base_elapsed,
+                        now_monotonic=loop.time(),
+                    )
                     continue
                 workflow.shutting_down = True
             raise
 
         workflow.watchdog_audit_in_progress = False
+        workflow.watchdog_foundation_audited = True
+        completed_elapsed = current_watchdog_elapsed(
+            workflow,
+            fallback_started_at=fallback_started_at,
+            fallback_base_elapsed=fallback_base_elapsed,
+            now_monotonic=loop.time(),
+        )
+        workflow.watchdog_last_review_elapsed_seconds = completed_elapsed
+        last_tick_elapsed = completed_elapsed
         last_audited_sig = pool_audit_signature(workflow)
         workflow.save_checkpoint()
         for wd, ok in zip(selected, outcomes, strict=False):
@@ -303,8 +387,19 @@ async def run_watchdog_subflow(workflow: "DefaultWorkflow", workspace_id: str) -
                     wd.agent_name,
                     revision.revision_number,
                 )
-        last_review_at = loop.time()
-        last_actual_review_at = last_review_at
+
+
+def current_watchdog_elapsed(
+    workflow: "DefaultWorkflow",
+    *,
+    fallback_started_at: float,
+    fallback_base_elapsed: float,
+    now_monotonic: float,
+) -> float:
+    """Return persisted active runtime seconds, advancing smoothly even if the task clock is paused."""
+    if workflow.task.active_since is not None:
+        return workflow.task.elapsed_seconds
+    return fallback_base_elapsed + max(0.0, now_monotonic - fallback_started_at)
 
 
 def pool_audit_signature(workflow: "DefaultWorkflow") -> tuple[tuple[object, ...], ...]:

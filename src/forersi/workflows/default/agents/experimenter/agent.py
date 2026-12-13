@@ -177,6 +177,7 @@ class ExperimenterAgent(BaseAgent):
                 "now so resident Experimenters can consult it on demand.",
                 step="study_framework",
             )
+        self.workflow.maybe_request_foundation_watchdog_review()
 
     async def run_experiments(
         self,

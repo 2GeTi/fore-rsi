@@ -161,6 +161,7 @@ class ExplorerAgent(BaseAgent):
                 "now so all Explorers, Checkers, Experimenters, and Watchdogs can consult it on demand.",
                 step="study_framework",
             )
+        self.workflow.maybe_request_foundation_watchdog_review()
 
     async def prepare_baseline(
         self,

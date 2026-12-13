@@ -12954,6 +12954,137 @@ async def verify_checker_pool_and_subagents() -> None:
             raise AssertionError(
                 f"Expected zero-change Watchdog timer tick to skip LLM audit, got {wd_audit_calls} calls"
             )
+        if sub_wf.watchdog_last_review_elapsed_seconds is None:
+            raise AssertionError("Expected Watchdog elapsed anchor to persist in checkpoint.")
+
+        # Verify:
+        # (1) Event-driven foundation Watchdog audit fires once `target_profile.md`, `runbook_path`,
+        #     and a Wave-1 candidate exist;
+        # (2) Active `RUNNING` Explorer triggers stall Watchdog audit across `effective_interval`
+        #     even when `ExplorationPool` signature is unchanged; and
+        # (3) `Checker` `check_publication.j2` exposes author and experimenter transcript paths.
+        sub_wf.watchdog_foundation_audited = False
+        sub_wf.consume_watchdog_wake_reasons()
+        sub_wf.maybe_request_foundation_watchdog_review()
+        found_reasons = sub_wf.consume_watchdog_wake_reasons()
+        if not sub_wf.watchdog_foundation_audited or not any(
+            "Foundation & Wave-1 launch check" in r for r in found_reasons
+        ):
+            raise AssertionError(f"Expected foundation Watchdog wake, got {found_reasons}")
+
+        running_explorer = next(
+            m for m in sub_wf.agent_scheduler.active_agents if isinstance(m, ExplorerAgent)
+        )
+        prev_ex_state = running_explorer.state
+        prev_rev_for_wd = sub_wf.task.current_task
+        assert prev_rev_for_wd is not None
+        wd_enabled_roles = {
+            **prev_rev_for_wd.task_submission.agent_team.roles,
+            "Watchdog": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+            ],
+        }
+        sub_wf.task.publish_task(
+            prev_rev_for_wd.task_submission.model_copy(
+                update={
+                    "agent_team": prev_rev_for_wd.task_submission.agent_team.model_copy(
+                        update={
+                            "roles": wd_enabled_roles,
+                            "watchdog_interval_seconds": 600,
+                        }
+                    )
+                }
+            )
+        )
+        async with sub_wf.agent_scheduler.role_quota_update(wd_enabled_roles):
+            pass
+        saved_leased = sub_wf.experiments.entries[id_active].leased_units
+        sub_wf.experiments.entries[id_active].leased_units = ()
+        running_explorer.state = AgentState.RUNNING
+        wd_wg.agents[wd1.agent_name] = wd1
+        sub_wf.watchdog_last_review_elapsed_seconds = -4000.0
+        sub_wf.watchdog_next_interval_seconds = 0.01
+        wd_stall_reasons: list[tuple[str, ...]] = []
+
+        async def capture_stall_watchdog_audit(
+            _rev: Any,
+            *,
+            wake_reasons: tuple[str, ...] = (),
+            shard_focus: str | None = None,
+        ) -> bool:
+            del shard_focus
+            wd_stall_reasons.append(wake_reasons)
+            return True
+
+        wd1.review_progress = capture_stall_watchdog_audit  # type: ignore[method-assign]
+        wd_task2 = asyncio.create_task(run_watchdog_subflow(sub_wf, "ws-sub"))
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            wd_task2.cancel()
+            with suppress(asyncio.CancelledError):
+                await wd_task2
+            sub_wf.experiments.entries[id_active].leased_units = saved_leased
+            running_explorer.state = prev_ex_state
+            wd1.review_progress = orig_review_progress  # type: ignore[method-assign]
+            sub_wf.watchdog_next_interval_seconds = None
+            wd_wg.agents.pop(wd1.agent_name, None)
+        if not wd_stall_reasons or not any(
+            "zero exploration-pool state changes" in r for r in wd_stall_reasons[0]
+        ):
+            raise AssertionError(
+                f"Expected active RUNNING worker with unchanged pool past stall horizon to trigger Watchdog audit, got {wd_stall_reasons}"
+            )
+
+        fake_ex_tp = sub_sess / "explorer-1-transcript.jsonl"
+        fake_exp_tp = sub_sess / "experimenter-1-transcript.jsonl"
+        write_private_text(fake_ex_tp, "{}\n")
+        write_private_text(fake_exp_tp, "{}\n")
+        sub_wf.workgroups.ensure("explorers").retired_records["explorers/explorer-1"] = (fake_ex_tp,)
+        sub_wf.workgroups.ensure("experimenters").retired_records["experimenters/experimenter-1"] = (
+            fake_exp_tp,
+        )
+        all_recs = sub_wf.conversation_records()
+        chk_rendered = sub_wf.render_role_prompt(
+            "checker/check_publication.j2",
+            {
+                "batch_items": [
+                    {
+                        "exploration_id": "1",
+                        "name": settled_1.name,
+                        "publish": True,
+                        "is_finish": False,
+                        "conclusion": "Verified.",
+                        "exploration_item": "{}",
+                        "code_workspace_path": settled_1.code_workspace_path,
+                        "parent_workspace_path": None,
+                        "exploration_record_path": item1_rec_path,
+                        "experiment_report_markdown_path": None,
+                        "experiment_report_path": None,
+                        "artifacts_directory": sub_sess,
+                        "author_member": "explorers/explorer-1",
+                        "author_transcripts": [str(p) for p in all_recs["explorers/explorer-1"][1]],
+                        "executed_commands": [],
+                        "in_node_rounds": 1,
+                        "node_spend": {},
+                    }
+                ],
+                "batch_item_ids": ["1"],
+                "experimenter_transcripts": {
+                    "experimenters/experimenter-1": [
+                        str(p) for p in all_recs["experimenters/experimenter-1"][1]
+                    ]
+                },
+                "runbook_path": sub_wf.runbook_path,
+                "stop_conditions": [],
+                "tool": "submit_publication_check",
+            },
+            exploration_id="1",
+        )
+        if str(fake_ex_tp) not in chk_rendered or str(fake_exp_tp) not in chk_rendered:
+            raise AssertionError(
+                f"Expected author and experimenter transcript paths in `check_publication.j2`:\n{chk_rendered}"
+            )
 
         # Verify:
         # (d) Flexible AI-decided `role_allocations` rebalancing via `Watchdog`, parent-relative

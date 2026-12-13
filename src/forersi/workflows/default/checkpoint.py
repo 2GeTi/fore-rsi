@@ -113,6 +113,8 @@ class DefaultWorkflowCheckpoint(BaseModel):
     reference_runbook_needs_refresh: bool = False
     watchdog_next_interval_seconds: float | None = None
     watchdog_wake_settled_target: int | None = None
+    watchdog_last_review_elapsed_seconds: float | None = None
+    watchdog_foundation_audited: bool = False
     watchdog_audit_in_progress: bool = False
     settled_since_watchdog: int = 0
     watchdog_pool_agents: dict[str, int] = Field(default_factory=dict)
@@ -212,6 +214,10 @@ def load_checkpoint(session_directory: Path) -> DefaultWorkflowCheckpoint:
         checkpoint.watchdog_pool_agents[wd_name] = max(
             saved_num, max_watchdog_review_number(session_directory, wd_name)
         )
+    if not checkpoint.watchdog_foundation_audited and any(
+        count > 0 for count in checkpoint.watchdog_pool_agents.values()
+    ):
+        checkpoint.watchdog_foundation_audited = True
     return checkpoint
 
 

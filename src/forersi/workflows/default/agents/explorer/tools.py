@@ -281,6 +281,8 @@ async def submit_exploration_item(
     explorer.workflow.pin_node_workflow(exploration_item_id)
     explorer.current_exploration_item_id = exploration_item_id
     await explorer.workflow.refresh_frontier_brief()
+    if exploration_item_id != BASELINE_ID:
+        explorer.workflow.maybe_request_foundation_watchdog_review()
     exploration_record_path = exploration_pool.exploration_record_path(exploration_item_id, name=item.name)
     return {
         "exploration_id": exploration_item_id,
