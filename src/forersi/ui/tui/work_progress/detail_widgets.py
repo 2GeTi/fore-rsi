@@ -124,17 +124,21 @@ class MaxWidthBlock:
         self,
         renderable: RenderableType,
         *,
-        max_width: int = PROSE_MAX_WIDTH,
+        max_width: int | None = PROSE_MAX_WIDTH,
         indent: str = "",
     ) -> None:
-        """Bind `renderable`, maximum total width, and optional left `indent`."""
+        """Bind `renderable`, optional maximum total width (`None` for full width), and `indent`."""
         self.renderable = renderable
         self.max_width = max_width
         self.indent = indent
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        """Yield wrapped lines capped at `self.max_width`."""
-        effective = min(options.max_width, self.max_width)
+        """Yield wrapped lines capped at `self.max_width` (or `options.max_width` when `None`)."""
+        effective = (
+            options.max_width
+            if self.max_width is None
+            else min(options.max_width, self.max_width)
+        )
         inner_width = max(16, effective - len(self.indent))
         prefix = Segment(self.indent) if self.indent else None
         newline = Segment.line()

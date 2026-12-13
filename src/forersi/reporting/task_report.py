@@ -39,6 +39,7 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeEntry,
 )
 from forersi.workflow_runtimes.task import TaskBudgets, read_task_budgets
+from forersi.workflow_runtimes.task_state import read_reference_landmarks
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from . import (
@@ -197,6 +198,7 @@ def write_task_report(
                 total_explorations=len(items),
                 usage=usage,
                 baseline_name=baseline_name,
+                reference_landmarks=read_reference_landmarks(directory),
             )
             if staging is not None and groups
             else []
@@ -283,6 +285,7 @@ def render_comparisons(
     total_explorations: int = 0,
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
+    reference_landmarks: Sequence[tuple[str, str, str, float]] = (),
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG charts and template context dicts into `staging`.
 
@@ -312,7 +315,18 @@ def render_comparisons(
         baseline = comparison_baseline(observations, baseline_index)
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None
-        chart_meta = replace(base_meta, condition=condition, metric=metric, unit=unit)
+        matched_refs = tuple(
+            (lbl, val)
+            for ref_cond, ref_metric, lbl, val in reference_landmarks
+            if ref_cond == condition and ref_metric == metric
+        )
+        chart_meta = replace(
+            base_meta,
+            condition=condition,
+            metric=metric,
+            unit=unit,
+            reference_lines=matched_refs,
+        )
         milestones, search = render_progress_charts(
             staging,
             stem,

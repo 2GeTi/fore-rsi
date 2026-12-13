@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Upper `Progress charts` view rendering side-by-side milestone and search trajectory charts.
+"""Upper `Progress charts` view for terminals supporting inline Kitty PNG graphics, plus PNG opener.
 
-Supports two synchronized presentation tiers:
-- Native high-DPI Kitty PNG overlay (`<session>/report_assets/*.png` or live `.chart_cache/*.png`)
-  composited directly by `forersi-terminal` when the attached host terminal supports Kitty graphics.
-- High-resolution 2x4 Braille vector curves with clickable `#ID` node callouts, baseline `#0`
-  reference rails, and 1-click `PNG ↗` external preview on terminals without inline PNG protocols
-  (such as macOS `Terminal.app`, SSH sessions, and headless test harnesses).
+Only activates as an inline upper tab when `forersi-terminal` reports an attached Kitty-graphics
+host terminal (`.client-kitty == "1"`), compositing real high-DPI Matplotlib PNGs
+(`<session>/report_assets/*.png` or `.chart_cache/*.png`) directly inside a full-width card with a
+2-way `Milestones` / `Search trajectory` toggle. On character-only terminals without inline PNG
+support (such as macOS `Terminal.app`), the upper tab is omitted completely and users open the real
+PNG files via 1-click hyperlinks in `Overview`.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from rich.cells import cell_len
 from rich.style import Style
@@ -37,17 +37,11 @@ from forersi.reporting import (
     format_improvement_percent,
 )
 from forersi.reporting.chart_layout import (
-    CONTINUOUS_X_AXES,
     ChartSessionMeta,
     ResolvedXAxis,
     build_chart_scale,
     build_chart_session_meta,
-    compute_search_frontier,
-    format_continuous_axis_endpoints,
     has_meaningful_time_axis,
-    observation_completion_key,
-    resolve_milestone_coordinates,
-    resolve_search_coordinates,
     select_milestone_chain,
 )
 from forersi.reporting.progress_charts import render_progress_charts
@@ -56,7 +50,7 @@ from forersi.reporting.task_report import (
     comparison_asset_stems,
 )
 from forersi.utils.paths import write_private_text
-from forersi.workflow_runtimes.exploration_pool import format_compact_duration
+from forersi.workflow_runtimes.task_state import read_reference_landmarks
 
 from .detail_widgets import format_overview_number
 from .exploration_graph import (
@@ -64,11 +58,8 @@ from .exploration_graph import (
     compact_condition_label,
 )
 from .i18n import (
-    COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
-    COLOR_ROSE,
-    COLOR_SKY,
     compact_metric_unit,
 )
 
@@ -78,13 +69,22 @@ if TYPE_CHECKING:
 __all__ = [
     "CHARTS_OVERLAY_FILENAME",
     "CLIENT_KITTY_FILENAME",
+    "ChartKind",
     "ProgressChartsView",
     "hide_charts_overlay",
 ]
 
+ChartKind = Literal["milestones", "search"]
+
 CLIENT_KITTY_FILENAME = ".client-kitty"
 CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
+
+CHART_KIND_OPTIONS: tuple[tuple[ChartKind, str], ...] = (
+    ("milestones", "Milestones"),
+    ("search", "Search trajectory"),
+)
+VALID_CHART_KINDS: frozenset[str] = frozenset(opt[0] for opt in CHART_KIND_OPTIONS)
 
 CHART_AXIS_OPTIONS: tuple[tuple[ResolvedXAxis, str, str], ...] = (
     ("time", "Time", "时间"),
@@ -96,17 +96,9 @@ CHART_AXIS_OPTIONS: tuple[tuple[ResolvedXAxis, str, str], ...] = (
 )
 VALID_CHART_AXES: frozenset[str] = frozenset(opt[0] for opt in CHART_AXIS_OPTIONS)
 
-BRAILLE_BASE = 0x2800
-BRAILLE_DOT_BITS: tuple[tuple[int, int], ...] = (
-    (0x01, 0x08),
-    (0x02, 0x10),
-    (0x04, 0x20),
-    (0x40, 0x80),
-)
-
 
 class ProgressChartsView(Static):
-    """Side-by-side `Milestones` and `Search trajectory` canvas with metric/axis switcher."""
+    """Full-width native Kitty PNG chart viewer (`Milestones` / `Search trajectory` switcher)."""
 
     DEFAULT_CSS = """
     ProgressChartsView {
@@ -116,9 +108,10 @@ class ProgressChartsView(Static):
     """
 
     def __init__(self) -> None:
-        """Initialize selected metric key, X-axis preference, and async PNG render state."""
+        """Initialize active chart kind, selected metric key, X-axis preference, and PNG cache state."""
         super().__init__(id="progress-charts", markup=False)
         self.auto_links = False
+        self.chart_kind: ChartKind = "milestones"
         self.selected_key: ComparisonKey | None = None
         self.x_axis: ResolvedXAxis = "time"
         self.user_selected_axis: bool = False
@@ -141,6 +134,10 @@ class ProgressChartsView(Static):
     def has_chart_data(self) -> bool:
         """Return `True` when at least one comparable series has numeric measurements."""
         return bool(self.sorted_numeric_keys())
+
+    def inline_charts_available(self) -> bool:
+        """Return `True` only when the attached terminal supports inline Kitty PNGs and data exists."""
+        return self.client_kitty_active() and self.has_chart_data()
 
     def sorted_numeric_keys(self) -> list[ComparisonKey]:
         """Return comparable numeric metric keys in canonical `#0` / `comparable_groups` order."""
@@ -178,6 +175,12 @@ class ProgressChartsView(Static):
         self.selected_key = keys[(cur + delta) % len(keys)]
         self.refresh()
 
+    def set_chart_kind(self, kind: str) -> None:
+        """Switch between `'milestones'` and `'search'` views in place."""
+        if kind in VALID_CHART_KINDS and kind != self.chart_kind:
+            self.chart_kind = cast("ChartKind", kind)
+            self.refresh()
+
     def set_axis_mode(self, mode: str) -> None:
         """Switch X-axis across `'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`."""
         if mode in VALID_CHART_AXES:
@@ -188,11 +191,17 @@ class ProgressChartsView(Static):
                 self.refresh()
 
     def build_meta(self, key: ComparisonKey, *, compact_unit: bool = True) -> ChartSessionMeta:
-        """Build session-wide `ChartSessionMeta` for `key` including per-node resource spend."""
+        """Build session-wide `ChartSessionMeta` for `key` including external reference lines."""
         app = self.progress_app
         condition, metric, unit, _ = key
         resolved_unit = (compact_metric_unit(unit) or unit) if compact_unit else unit
         base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
+        landmarks = read_reference_landmarks(app.session_directory)
+        matched_refs = tuple(
+            (lbl, val)
+            for ref_cond, ref_metric, lbl, val in landmarks
+            if ref_cond == condition and ref_metric == metric
+        )
         return build_chart_session_meta(
             condition=condition,
             metric=metric,
@@ -202,6 +211,7 @@ class ProgressChartsView(Static):
             items=app.items,
             usage=app.usage_summary,
             baseline_name=base_item.name if base_item is not None else "",
+            reference_lines=matched_refs,
             include_stage_history=False,
         )
 
@@ -217,7 +227,7 @@ class ProgressChartsView(Static):
         return "time" if has_meaningful_time_axis(observations, baseline, meta) else "step"
 
     def on_resize(self, _event: events.Resize) -> None:
-        """Repaint charts and sync Kitty overlay coordinates when the upper pane resizes."""
+        """Repaint chart frame and sync Kitty overlay coordinates when the upper pane resizes."""
         if self.display:
             self.refresh()
 
@@ -232,32 +242,35 @@ class ProgressChartsView(Static):
             payload = hide_charts_overlay(root_dir, previous=self.last_overlay_payload)
             self.last_overlay_payload = payload
 
-    async def open_chart_png(self, kind: str) -> None:
-        """Ensure the selected `milestones` or `search` PNG exists on disk and open it externally."""
+    async def open_chart_png(self, kind: str, key: ComparisonKey | None = None) -> None:
+        """Ensure the requested `milestones` or `search` PNG exists on disk and open it externally."""
         app = self.progress_app
-        key = self.sync_selection()
-        if key is None:
+        resolved_key = key if key in app.comparable_groups else self.sync_selection()
+        if resolved_key is None:
             return
-        observations = list(app.comparable_groups.get(key, ()))
-        baseline = app.baselines.get(key)
-        meta = self.build_meta(key, compact_unit=False)
+        resolved_kind = kind if kind in VALID_CHART_KINDS else self.chart_kind
+        observations = list(app.comparable_groups.get(resolved_key, ()))
+        baseline = app.baselines.get(resolved_key)
+        meta = self.build_meta(resolved_key, compact_unit=False)
         has_time = has_meaningful_time_axis(observations, baseline, meta)
         axis = self.effective_axis(observations, baseline, meta)
-        milestones_png, search_png = self.find_existing_png_pair(key, axis, has_time=has_time)
-        target = milestones_png if kind == "milestones" else search_png
+        milestones_png, search_png = self.find_existing_png_pair(
+            resolved_key,
+            axis,
+            has_time=has_time,
+        )
+        target = milestones_png if resolved_kind == "milestones" else search_png
         if target is None or not target.is_file():
-            app.notify(app.tr("Rendering chart PNG…"))
             milestones_png, search_png = await asyncio.to_thread(
                 self.render_cached_png_pair,
-                key,
+                resolved_key,
                 axis,
             )
-            target = milestones_png if kind == "milestones" else search_png
+            target = milestones_png if resolved_kind == "milestones" else search_png
         if target is None or not target.is_file():
             return
         try:
             open_file_in_system_viewer(target)
-            app.notify(app.tr("Opened {name}").format(name=target.name))
         except OSError as exc:
             app.notify(str(exc), severity="error")
 
@@ -437,15 +450,35 @@ class ProgressChartsView(Static):
         except OSError:
             pass
 
+    def build_kind_toggle(self) -> Text:
+        """Build clickable `● Milestones   ○ Search trajectory` header toggle for the PNG card."""
+        app = self.progress_app
+        toggle = Text(no_wrap=True)
+        for idx, (kind_val, label_key) in enumerate(CHART_KIND_OPTIONS):
+            if idx > 0:
+                toggle.append("   ")
+            active = self.chart_kind == kind_val
+            dot = "● " if active else "○ "
+            toggle.append(
+                f"{dot}{app.tr(label_key)}",
+                style=Style(
+                    color=COLOR_BLUE if active else None,
+                    bold=active,
+                    dim=not active,
+                    meta={"@click": f"app.set_chart_kind({kind_val!r})"},
+                ),
+            )
+        return toggle
+
     def render(self) -> Text:
-        """Render the 1-row metric/axis selector bar above side-by-side or stacked dual charts."""
+        """Render the metric/axis selector bar above the full-width Kitty PNG overlay frame."""
         app = self.progress_app
         width = max(40, self.content_size.width or (app.size.width - 4))
         height = max(6, self.content_size.height or 14)
         key = self.sync_selection()
-        if key is None:
+        if key is None or not self.client_kitty_active():
             self.hide_overlay()
-            return Text(app.tr("No measured metrics to plot yet"), style="dim")
+            return Text("", style="dim")
 
         observations = list(app.comparable_groups.get(key, ()))
         baseline = app.baselines.get(key)
@@ -455,113 +488,114 @@ class ProgressChartsView(Static):
         toolbar = self.build_toolbar_line(width, active_axis)
         avail_h = max(5, height - 1)
 
-        kitty_want = self.client_kitty_active() and self.display and self.region.width > 0
-        milestones_png: Path | None = None
-        search_png: Path | None = None
-        if kitty_want:
-            milestones_png, search_png = self.find_existing_png_pair(
-                key,
-                active_axis,
-                has_time=has_time,
-            )
-            if milestones_png is None or search_png is None:
-                self.schedule_background_png_render(key, active_axis)
-        kitty_ready = (
-            kitty_want
-            and milestones_png is not None
-            and search_png is not None
-            and avail_h >= 6
+        milestones_png, search_png = self.find_existing_png_pair(
+            key,
+            active_axis,
+            has_time=has_time,
         )
+        active_png = milestones_png if self.chart_kind == "milestones" else search_png
+        if active_png is None:
+            self.schedule_background_png_render(key, active_axis)
 
-        overlays: list[tuple[Path, int, int, int, int]] = []
-        rows: list[Text] = [toolbar]
+        kitty_ready = self.display and self.region.width > 0 and active_png is not None and avail_h >= 6
+        right_rail = self.build_right_rail(key, observations, baseline, meta=meta)
+        inner_w = max(1, width - 2)
+        inner_h = max(1, avail_h - 2)
+        inner_rows = [Text(" " * inner_w, no_wrap=True) for _ in range(inner_h)]
+        if not kitty_ready and inner_h >= 1:
+            loading = app.tr("Rendering chart PNG…")
+            pad_left = max(0, (inner_w - cell_len(loading)) // 2)
+            msg = Text(" " * pad_left + loading, style="dim", no_wrap=True)
+            inner_rows[inner_h // 2] = msg
 
-        if width >= 96:
-            gap = 2
-            left_w = (width - gap) // 2
-            right_w = width - gap - left_w
-            left_lines = self.build_milestones_card(
-                key,
-                observations,
-                baseline,
-                meta=meta,
-                axis=active_axis,
-                width=left_w,
-                height=avail_h,
-                blank_interior=kitty_ready,
-            )
-            right_lines = self.build_search_card(
-                key,
-                observations,
-                baseline,
-                meta=meta,
-                axis=active_axis,
-                width=right_w,
-                height=avail_h,
-                blank_interior=kitty_ready,
-            )
-            for r_idx in range(avail_h):
-                combined = Text(no_wrap=True)
-                combined.append_text(left_lines[r_idx])
-                combined.append(" " * gap)
-                combined.append_text(right_lines[r_idx])
-                rows.append(combined)
-            if kitty_ready and milestones_png is not None and search_png is not None:
-                overlays.append((milestones_png, 1, 2, max(1, left_w - 2), max(1, avail_h - 2)))
-                overlays.append(
-                    (search_png, left_w + gap + 1, 2, max(1, right_w - 2), max(1, avail_h - 2))
-                )
-        elif avail_h >= 12:
-            top_h = avail_h // 2
-            bot_h = avail_h - top_h
-            top_lines = self.build_milestones_card(
-                key,
-                observations,
-                baseline,
-                meta=meta,
-                axis=active_axis,
+        rows: list[Text] = [
+            toolbar,
+            *wrap_chart_card(
+                title=self.build_kind_toggle(),
+                right_rail=right_rail,
+                interior=inner_rows,
                 width=width,
-                height=top_h,
-                blank_interior=kitty_ready,
-            )
-            bot_lines = self.build_search_card(
-                key,
-                observations,
-                baseline,
-                meta=meta,
-                axis=active_axis,
-                width=width,
-                height=bot_h,
-                blank_interior=kitty_ready,
-            )
-            rows.extend(top_lines)
-            rows.extend(bot_lines)
-            if kitty_ready and milestones_png is not None and search_png is not None:
-                overlays.append((milestones_png, 1, 2, max(1, width - 2), max(1, top_h - 2)))
-                overlays.append(
-                    (search_png, 1, 1 + top_h + 1, max(1, width - 2), max(1, bot_h - 2))
-                )
-        else:
-            only_lines = self.build_milestones_card(
-                key,
-                observations,
-                baseline,
-                meta=meta,
-                axis=active_axis,
-                width=width,
-                height=avail_h,
-                blank_interior=kitty_ready,
-            )
-            rows.extend(only_lines)
-            if kitty_ready and milestones_png is not None:
-                overlays.append((milestones_png, 1, 2, max(1, width - 2), max(1, avail_h - 2)))
-
-        if overlays:
-            self.publish_overlay(overlays)
+            ),
+        ]
+        if kitty_ready and active_png is not None:
+            self.publish_overlay([(active_png, 1, 2, inner_w, inner_h)])
         else:
             self.hide_overlay()
-
         return Text("\n", no_wrap=True).join(rows)
+
+    def build_right_rail(
+        self,
+        key: ComparisonKey,
+        observations: list[Observation],
+        baseline: MeasuredBaseline | None,
+        *,
+        meta: ChartSessionMeta,
+    ) -> Text:
+        """Build the top-right KPI summary and `PNG ↗` hyperlink for the active PNG card."""
+        app = self.progress_app
+        _, _, unit, direction = key
+        short_unit = compact_metric_unit(unit)
+        right_rail = Text(no_wrap=True)
+
+        if self.chart_kind == "milestones":
+            base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
+            scale = build_chart_scale(direction, observations, baseline, meta)
+            stops = select_milestone_chain(
+                observations,
+                baseline,
+                0 if base_item is not None else None,
+                scale,
+                meta,
+            )
+            if stops:
+                lead_stop = stops[-1]
+                val_txt = format_overview_number(lead_stop.raw_value)
+                unit_txt = f" {short_unit}" if short_unit else ""
+                gain = (
+                    compute_raw_gain_pct(lead_stop.raw_value, baseline, direction)
+                    if not lead_stop.is_baseline
+                    else None
+                )
+                if gain is not None and gain > 0.05:
+                    right_rail.append(
+                        f"{val_txt}{unit_txt} ({format_improvement_percent(gain)})",
+                        style=f"bold {COLOR_GREEN}",
+                    )
+                else:
+                    right_rail.append(f"{val_txt}{unit_txt}", style="dim")
+                right_rail.append(" · ", style="dim")
+        else:
+            valid_rows = [
+                obs
+                for obs in observations
+                if obs.measurement.status == "valid" and obs.measurement.value is not None
+            ]
+            ref_rows = [
+                obs
+                for obs in observations
+                if obs.measurement.status == "reference" and obs.measurement.value is not None
+            ]
+            failed_rows = [
+                obs
+                for obs in observations
+                if obs.measurement.status == "failed" and obs.stage is None
+            ]
+            stat_bits = [app.tr("{valid} valid").format(valid=len(valid_rows))]
+            if ref_rows:
+                stat_bits.append(app.tr("{screen} screen").format(screen=len(ref_rows)))
+            if failed_rows:
+                stat_bits.append(app.tr("{failed} failed").format(failed=len(failed_rows)))
+            right_rail.append(" · ".join(stat_bits), style="dim")
+            right_rail.append(" · ", style="dim")
+
+        right_rail.append(
+            app.tr("PNG ↗"),
+            style=Style(
+                color=COLOR_BLUE,
+                meta={"@click": f"app.open_chart_png({self.chart_kind!r})"},
+            ),
+        )
+        return right_rail
 
     def build_toolbar_line(self, width: int, active_axis: ResolvedXAxis) -> Text:
         """Build row 0 pairing clickable metric selector pills on the left with 6 X-axis pills on the right."""
@@ -601,7 +635,6 @@ class ProgressChartsView(Static):
             lbl = f"{cond_short} {metric_short} {arrow}".strip()
             pill_labels.append(lbl)
 
-        # Slide window centered around `selected_idx` when many metric series exist.
         start = selected_idx
         end = selected_idx + 1
         used = cell_len(pill_labels[selected_idx]) + 2
@@ -653,349 +686,6 @@ class ProgressChartsView(Static):
         gap = max(1, width - left.cell_len - right.cell_len)
         return Text.assemble(left, " " * gap, right, no_wrap=True)
 
-    def build_milestones_card(
-        self,
-        key: ComparisonKey,
-        observations: list[Observation],
-        baseline: MeasuredBaseline | None,
-        *,
-        meta: ChartSessionMeta,
-        axis: ResolvedXAxis,
-        width: int,
-        height: int,
-        blank_interior: bool,
-    ) -> list[Text]:
-        """Render the left `Milestones` rounded card (blank interior for Kitty PNG, Braille otherwise)."""
-        app = self.progress_app
-        _, _, unit, direction = key
-        short_unit = compact_metric_unit(unit)
-        base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
-        scale = build_chart_scale(direction, observations, baseline, meta)
-        stops = select_milestone_chain(
-            observations,
-            baseline,
-            0 if base_item is not None else None,
-            scale,
-            meta,
-        )
-
-        # Build hero gain badge for the top-right rail alongside clickable `PNG ↗`.
-        right_rail = Text(no_wrap=True)
-        if stops:
-            lead_stop = stops[-1]
-            val_txt = format_overview_number(lead_stop.raw_value)
-            unit_txt = f" {short_unit}" if short_unit else ""
-            if not lead_stop.is_baseline and baseline is not None and baseline.value != 0:
-                raw_delta = (
-                    ((lead_stop.raw_value - baseline.value) / abs(baseline.value)) * 100.0
-                    if direction == "higher"
-                    else ((baseline.value - lead_stop.raw_value) / abs(baseline.value)) * 100.0
-                )
-                if raw_delta > 0.05:
-                    right_rail.append(
-                        f"{val_txt}{unit_txt} ({format_improvement_percent(raw_delta)})",
-                        style=f"bold {COLOR_GREEN}",
-                    )
-                else:
-                    right_rail.append(f"{val_txt}{unit_txt}", style="dim")
-            else:
-                right_rail.append(f"{val_txt}{unit_txt}", style="dim")
-            right_rail.append(" · ", style="dim")
-        right_rail.append(
-            app.tr("PNG ↗"),
-            style=Style(color=COLOR_BLUE, meta={"@click": "app.open_chart_png('milestones')"}),
-        )
-
-        if blank_interior:
-            inner_rows = [Text(" " * max(1, width - 2), no_wrap=True) for _ in range(height - 2)]
-            return wrap_chart_card(
-                title=app.tr("Milestones"),
-                right_rail=right_rail,
-                interior=inner_rows,
-                width=width,
-            )
-
-        is_continuous = axis in CONTINUOUS_X_AXES
-        if not stops:
-            x_by_row, base_x, end_x, _, unit_suffix = resolve_search_coordinates(
-                observations,
-                baseline,
-                meta,
-                x_axis=axis,
-            )
-            valid_obs = [
-                obs
-                for obs in sorted(observations, key=observation_completion_key)
-                if obs.measurement.value is not None and obs.measurement.status != "failed"
-            ]
-            points = [
-                PlotPoint(
-                    x=x_by_row.get(id(obs), base_x) if is_continuous else float(idx),
-                    raw_y=float(obs.measurement.value),
-                    node_id=obs.exploration_id,
-                    kind="baseline" if obs.exploration_id == BASELINE_ID else "valid",
-                )
-                for idx, obs in enumerate(valid_obs)
-                if obs.measurement.value is not None
-            ]
-            curve_pts = [(pt.x, pt.raw_y) for pt in points]
-            if is_continuous:
-                x_left_lbl, x_right_lbl = format_continuous_axis_endpoints(
-                    axis,
-                    end_x,
-                    unit_suffix,
-                    is_zh=meta.is_zh,
-                )
-            else:
-                x_left_lbl = f"#{points[0].node_id}" if points else "0"
-                x_right_lbl = f"#{points[-1].node_id}" if len(points) > 1 else ""
-        else:
-            xs, end_x, _, unit_suffix = resolve_milestone_coordinates(
-                stops,
-                observations,
-                baseline,
-                meta,
-                x_axis=axis,
-            )
-            points = [
-                PlotPoint(
-                    x=x_val,
-                    raw_y=stop.raw_value,
-                    node_id=stop.exploration_id,
-                    kind="baseline" if stop.is_baseline else "frontier",
-                    gain_pct=compute_raw_gain_pct(stop.raw_value, baseline, direction)
-                    if not stop.is_baseline
-                    else None,
-                )
-                for x_val, stop in zip(xs, stops)
-            ]
-            curve_pts = []
-            for idx, pt in enumerate(points):
-                if idx > 0 and is_continuous and pt.x > points[idx - 1].x:
-                    curve_pts.append((pt.x, points[idx - 1].raw_y))
-                curve_pts.append((pt.x, pt.raw_y))
-            if is_continuous and end_x > points[-1].x:
-                curve_pts.append((end_x, points[-1].raw_y))
-            elif len(points) == 1:
-                curve_pts.append((points[0].x + 1.0, points[0].raw_y))
-
-            if is_continuous:
-                x_left_lbl, x_right_lbl = format_continuous_axis_endpoints(
-                    axis,
-                    max(end_x, points[-1].x),
-                    unit_suffix,
-                    is_zh=meta.is_zh,
-                )
-            else:
-                x_left_lbl = f"#{stops[0].exploration_id}"
-                x_right_lbl = (
-                    f"#{stops[-1].exploration_id}"
-                    + (
-                        f" ({format_compact_duration(round(stops[-1].measured_at_seconds))})"
-                        if stops[-1].measured_at_seconds
-                        else ""
-                    )
-                    if len(stops) > 1
-                    else (app.tr("Baseline") if stops[0].is_baseline else "")
-                )
-
-        has_advance = any(pt.kind == "frontier" for pt in points)
-        inner_rows = rasterize_vector_plot(
-            inner_width=max(12, width - 2),
-            inner_height=max(3, height - 2),
-            curve=curve_pts,
-            points=points,
-            baseline_raw=baseline.value if baseline is not None else None,
-            direction=direction,
-            curve_color=COLOR_GREEN if has_advance else COLOR_BLUE,
-            x_left_label=x_left_lbl,
-            x_right_label=x_right_lbl,
-        )
-        return wrap_chart_card(
-            title=app.tr("Milestones"),
-            right_rail=right_rail,
-            interior=inner_rows,
-            width=width,
-        )
-
-    def build_search_card(
-        self,
-        key: ComparisonKey,
-        observations: list[Observation],
-        baseline: MeasuredBaseline | None,
-        *,
-        meta: ChartSessionMeta,
-        axis: ResolvedXAxis,
-        width: int,
-        height: int,
-        blank_interior: bool,
-    ) -> list[Text]:
-        """Render the right `Search trajectory` rounded card (Kitty PNG or Braille scatter + frontier)."""
-        app = self.progress_app
-        _, _, _, direction = key
-
-        valid_rows = [
-            obs
-            for obs in observations
-            if obs.measurement.status == "valid" and obs.measurement.value is not None
-        ]
-        ref_rows = [
-            obs
-            for obs in observations
-            if obs.measurement.status == "reference" and obs.measurement.value is not None
-        ]
-        failed_rows = [
-            obs
-            for obs in observations
-            if obs.measurement.status == "failed" and obs.stage is None
-        ]
-
-        right_rail = Text(no_wrap=True)
-        stat_bits = [app.tr("{valid} valid").format(valid=len(valid_rows))]
-        if ref_rows:
-            stat_bits.append(app.tr("{screen} screen").format(screen=len(ref_rows)))
-        if failed_rows:
-            stat_bits.append(app.tr("{failed} failed").format(failed=len(failed_rows)))
-        right_rail.append(" · ".join(stat_bits), style="dim")
-        right_rail.append(" · ", style="dim")
-        right_rail.append(
-            app.tr("PNG ↗"),
-            style=Style(color=COLOR_BLUE, meta={"@click": "app.open_chart_png('search')"}),
-        )
-
-        if blank_interior:
-            inner_rows = [Text(" " * max(1, width - 2), no_wrap=True) for _ in range(height - 2)]
-            return wrap_chart_card(
-                title=app.tr("Search trajectory"),
-                right_rail=right_rail,
-                interior=inner_rows,
-                width=width,
-            )
-
-        scale = build_chart_scale(direction, observations, baseline, meta)
-        x_by_row, base_x, end_x, _, unit_suffix = resolve_search_coordinates(
-            observations,
-            baseline,
-            meta,
-            x_axis=axis,
-        )
-        jumps, step_xs, step_ys = compute_search_frontier(
-            valid_rows,
-            baseline,
-            scale,
-            direction,
-            x_by_row=x_by_row,
-            baseline_x=base_x,
-            end_x=max(end_x, base_x + 1e-6),
-        )
-
-        # Convert `(step_xs, step_ys)` post-step vertices into explicit orthogonal `(x_{i+1}, y_i)` steps.
-        raw_vertices: list[tuple[float, float]] = []
-        for sx, sy in zip(step_xs, step_ys):
-            if scale.use_multiplier and scale.baseline_raw and scale.baseline_raw > 0:
-                ry = (
-                    sy * scale.baseline_raw
-                    if direction == "higher"
-                    else (scale.baseline_raw / max(sy, 1e-9))
-                )
-            else:
-                ry = sy
-            raw_vertices.append((sx, ry))
-        raw_curve: list[tuple[float, float]] = []
-        for idx, (sx, ry) in enumerate(raw_vertices):
-            if idx > 0 and sx > raw_vertices[idx - 1][0]:
-                raw_curve.append((sx, raw_vertices[idx - 1][1]))
-            raw_curve.append((sx, ry))
-
-        jump_ids = {j.exploration_id for j in jumps if not j.is_baseline}
-        points: list[PlotPoint] = []
-        if baseline is not None:
-            points.append(
-                PlotPoint(
-                    x=base_x,
-                    raw_y=baseline.value,
-                    node_id=baseline.source.exploration_id,
-                    kind="baseline",
-                )
-            )
-        for obs in sorted(ref_rows, key=observation_completion_key):
-            assert obs.measurement.value is not None
-            points.append(
-                PlotPoint(
-                    x=x_by_row.get(id(obs), base_x),
-                    raw_y=obs.measurement.value,
-                    node_id=obs.exploration_id,
-                    kind="screen",
-                )
-            )
-        for obs in sorted(valid_rows, key=observation_completion_key):
-            if obs.exploration_id == BASELINE_ID or obs.measurement.value is None:
-                continue
-            is_jump = obs.exploration_id in jump_ids and obs.stage is None
-            points.append(
-                PlotPoint(
-                    x=x_by_row.get(id(obs), base_x),
-                    raw_y=obs.measurement.value,
-                    node_id=obs.exploration_id,
-                    kind="frontier" if is_jump else "valid",
-                    gain_pct=compute_raw_gain_pct(obs.measurement.value, baseline, direction)
-                    if is_jump
-                    else None,
-                )
-            )
-        failed_xs = [x_by_row.get(id(obs), base_x) for obs in failed_rows]
-
-        if axis in CONTINUOUS_X_AXES:
-            x_left_lbl, x_right_lbl = format_continuous_axis_endpoints(
-                axis,
-                end_x,
-                unit_suffix,
-                is_zh=meta.is_zh,
-            )
-        else:
-            x_left_lbl = f"#{BASELINE_ID}" if baseline is not None else "1"
-            x_right_lbl = f"{max(1, round(end_x))} " + ("步" if app.language == "zh" else "steps")
-
-        inner_rows = rasterize_vector_plot(
-            inner_width=max(12, width - 2),
-            inner_height=max(3, height - 2),
-            curve=raw_curve,
-            points=points,
-            failed_xs=failed_xs,
-            baseline_raw=baseline.value if baseline is not None else None,
-            direction=direction,
-            curve_color=COLOR_GREEN if jump_ids else COLOR_BLUE,
-            x_left_label=x_left_lbl,
-            x_right_label=x_right_lbl,
-        )
-        return wrap_chart_card(
-            title=app.tr("Search trajectory"),
-            right_rail=right_rail,
-            interior=inner_rows,
-            width=width,
-        )
-
-
-class PlotPoint:
-    """Single observation marker on a vector terminal chart."""
-
-    __slots__ = ("gain_pct", "kind", "node_id", "raw_y", "x")
-
-    def __init__(
-        self,
-        *,
-        x: float,
-        raw_y: float,
-        node_id: str,
-        kind: str,
-        gain_pct: float | None = None,
-    ) -> None:
-        self.x = x
-        self.raw_y = raw_y
-        self.node_id = node_id
-        self.kind = kind
-        self.gain_pct = gain_pct
-
 
 def compute_raw_gain_pct(
     value: float,
@@ -1012,15 +702,16 @@ def compute_raw_gain_pct(
 
 def wrap_chart_card(
     *,
-    title: str,
+    title: str | Text,
     right_rail: Text,
     interior: Sequence[Text],
     width: int,
 ) -> list[Text]:
     """Wrap `interior` rows inside a rounded `╭─ title ─── right_rail ─╮` card of `width` cells."""
     inner_w = max(2, width - 2)
-    left_lbl = f"─ {title} "
-    left_w = cell_len(left_lbl)
+    title_text = title.copy() if isinstance(title, Text) else Text(title, style="bold")
+    title_text.no_wrap = True
+    left_w = 2 + title_text.cell_len + 1
 
     right_copy = right_rail.copy()
     max_right = max(0, inner_w - left_w - 3)
@@ -1031,7 +722,7 @@ def wrap_chart_card(
 
     top = Text(no_wrap=True)
     top.append("╭─ ", style="dim")
-    top.append(title, style="bold")
+    top.append_text(title_text)
     top.append(" " + ("─" * fill), style="dim")
     if right_total > 0:
         top.append(" ")
@@ -1048,257 +739,6 @@ def wrap_chart_card(
         lines.append(Text.assemble(("│", "dim"), fitted, ("│", "dim"), no_wrap=True))
     lines.append(Text("╰" + ("─" * inner_w) + "╯", style="dim", no_wrap=True))
     return lines
-
-
-def rasterize_vector_plot(
-    *,
-    inner_width: int,
-    inner_height: int,
-    curve: Sequence[tuple[float, float]],
-    points: Sequence[PlotPoint],
-    baseline_raw: float | None,
-    direction: str,
-    curve_color: str,
-    x_left_label: str,
-    x_right_label: str,
-    failed_xs: Sequence[float] = (),
-) -> list[Text]:
-    """Rasterize a 2x4 Braille curve, baseline `#0` rail, clickable markers, and axes."""
-    if inner_height <= 3:
-        msg = Text(" " * inner_width, no_wrap=True)
-        return [msg for _ in range(max(1, inner_height))]
-
-    all_ys = [pt.raw_y for pt in points] + [cy for _, cy in curve]
-    if baseline_raw is not None:
-        all_ys.append(baseline_raw)
-    if not all_ys:
-        blank = Text(" " * inner_width, no_wrap=True)
-        return [blank.copy() for _ in range(inner_height)]
-
-    raw_min = min(all_ys)
-    raw_max = max(all_ys)
-    span_y = raw_max - raw_min
-    if span_y <= 1e-9:
-        pad_y = max(abs(raw_max) * 0.06, 1.0)
-        y_low, y_high = raw_min - pad_y, raw_max + pad_y
-    else:
-        y_low = raw_min - span_y * 0.12
-        y_high = raw_max + span_y * 0.18
-    if raw_min >= 0.0 and y_low < 0.0:
-        y_low = 0.0
-
-    # Orient Y so "better" always climbs upward visually (matching `*-milestones.png` & `*-search.png`).
-    invert_y = direction == "lower"
-
-    def norm_y(val: float) -> float:
-        t = (val - y_low) / max(y_high - y_low, 1e-9)
-        t_clamped = max(0.0, min(1.0, t))
-        return 1.0 - t_clamped if invert_y else t_clamped
-
-    top_tick_val = y_low if invert_y else y_high
-    bot_tick_val = y_high if invert_y else y_low
-    mid_tick_val = 0.5 * (top_tick_val + bot_tick_val)
-    tick_strings = [
-        format_overview_number(v)
-        for v in (
-            top_tick_val,
-            mid_tick_val,
-            bot_tick_val,
-            *( [baseline_raw] if baseline_raw is not None else [] ),
-        )
-    ]
-    label_w = min(9, max((len(s) for s in tick_strings), default=4) + 1)
-    y_gutter = label_w + 1  # `<label>│`
-    plot_w = max(8, inner_width - y_gutter - 1)
-    plot_h = max(2, inner_height - 1)  # reserve bottom row for X-axis
-
-    all_xs = [pt.x for pt in points] + [cx for cx, _ in curve] + list(failed_xs)
-    x_min = min(all_xs, default=0.0)
-    x_max = max(all_xs, default=1.0)
-    if x_max - x_min <= 1e-9:
-        x_max = x_min + 1.0
-
-    def to_subpixel(x_val: float, y_val: float) -> tuple[int, int]:
-        nx = max(0.0, min(1.0, (x_val - x_min) / max(x_max - x_min, 1e-9)))
-        ny = norm_y(y_val)
-        sx = round(nx * max(1, plot_w * 2 - 3)) + 1
-        sy = round((1.0 - ny) * max(1, plot_h * 4 - 3)) + 1
-        return (
-            max(0, min(plot_w * 2 - 1, sx)),
-            max(0, min(plot_h * 4 - 1, sy)),
-        )
-
-    def to_cell(x_val: float, y_val: float) -> tuple[int, int]:
-        sx, sy = to_subpixel(x_val, y_val)
-        return (min(plot_w - 1, sx // 2), min(plot_h - 1, sy // 4))
-
-    # Subpixel Braille accumulator across `plot_h x plot_w` cells.
-    braille_masks = [[0] * plot_w for _ in range(plot_h)]
-    for idx in range(len(curve) - 1):
-        x0, y0 = to_subpixel(*curve[idx])
-        x1, y1 = to_subpixel(*curve[idx + 1])
-        draw_subpixel_line(braille_masks, x0, y0, x1, y1)
-
-    grid_chars: list[list[str]] = [[" "] * plot_w for _ in range(plot_h)]
-    grid_styles: list[list[str | Style | None]] = [[None] * plot_w for _ in range(plot_h)]
-
-    # Layer 1: Baseline `#0` horizontal dashed reference line.
-    base_row: int | None = None
-    if baseline_raw is not None:
-        _, base_row = to_cell(x_min, baseline_raw)
-        for cx in range(plot_w):
-            grid_chars[base_row][cx] = "┄"
-            grid_styles[base_row][cx] = "dim"
-
-    # Layer 2: Braille curve glyphs.
-    for ry in range(plot_h):
-        for cx in range(plot_w):
-            mask = braille_masks[ry][cx]
-            if mask:
-                grid_chars[ry][cx] = chr(BRAILLE_BASE | mask)
-                grid_styles[ry][cx] = curve_color
-
-    # Layer 3: Bottom failure rail `×` markers (kept off main Y-scale so outliers don't crush curves).
-    if failed_xs:
-        fail_ry = plot_h - 1
-        for fx in failed_xs:
-            fcx, _ = to_cell(fx, y_low)
-            grid_chars[fail_ry][fcx] = "×"
-            grid_styles[fail_ry][fcx] = COLOR_ROSE
-
-    # Layer 4: Foreground node markers (`•` valid, `◦` screen, `◆` #0, `●` frontier) + `#ID` labels.
-    priority = {"screen": 0, "valid": 1, "baseline": 2, "frontier": 3}
-    ordered_pts = sorted(points, key=lambda p: priority.get(p.kind, 0))
-    occupied_labels: list[tuple[int, int, int]] = []  # `(row, x0, x1)`
-
-    for pt in ordered_pts:
-        cx, ry = to_cell(pt.x, pt.raw_y)
-        click_meta = {"@click": f"app.jump_to_node({pt.node_id!r}, 'experiment')"}
-        if pt.kind == "baseline":
-            glyph, st = "◆", Style(color=COLOR_BLUE, bold=True, meta=click_meta)
-        elif pt.kind == "frontier":
-            glyph, st = "●", Style(color=COLOR_GREEN, bold=True, meta=click_meta)
-        elif pt.kind == "screen":
-            glyph, st = "◦", Style(color=COLOR_AMBER, meta=click_meta)
-        else:
-            glyph, st = "•", Style(color=COLOR_SKY, meta=click_meta)
-        grid_chars[ry][cx] = glyph
-        grid_styles[ry][cx] = st
-        occupied_labels.append((ry, cx, cx + 1))
-
-    # Place non-overlapping `#ID` (+gain%) callouts on `#0` and frontier breakthroughs (latest first).
-    callout_pts = [pt for pt in reversed(ordered_pts) if pt.kind in ("frontier", "baseline")]
-    for idx, pt in enumerate(callout_pts):
-        cx, ry = to_cell(pt.x, pt.raw_y)
-        show_gain = (
-            pt.kind == "frontier"
-            and pt.gain_pct is not None
-            and pt.gain_pct > 0.05
-            and (idx == 0 or plot_w >= 46)
-        )
-        tag = (
-            f"#{pt.node_id} {format_improvement_percent(pt.gain_pct)}"
-            if (show_gain and pt.gain_pct is not None)
-            else f"#{pt.node_id}"
-        )
-        tag_len = len(tag)
-        above_x = max(0, min(plot_w - tag_len, cx - tag_len // 2))
-        candidates = (
-            (ry - 1, above_x),
-            (ry, cx + 2),
-            (ry, cx - tag_len - 1),
-            (ry + 1, above_x),
-        )
-        click_meta = {"@click": f"app.jump_to_node({pt.node_id!r}, 'experiment')"}
-        lbl_style = Style(
-            color=COLOR_GREEN if pt.kind == "frontier" else COLOR_BLUE,
-            bold=pt.kind == "frontier" and idx == 0,
-            dim=pt.kind == "baseline",
-            meta=click_meta,
-        )
-        for cand_ry, cand_x0 in candidates:
-            cand_x1 = cand_x0 + tag_len
-            if cand_ry < 0 or cand_ry >= plot_h or cand_x0 < 0 or cand_x1 > plot_w:
-                continue
-            if any(
-                occ_r == cand_ry and not (cand_x1 + 1 <= occ_x0 or cand_x0 >= occ_x1 + 1)
-                for occ_r, occ_x0, occ_x1 in occupied_labels
-            ):
-                continue
-            for offset, ch in enumerate(tag):
-                grid_chars[cand_ry][cand_x0 + offset] = ch
-                grid_styles[cand_ry][cand_x0 + offset] = lbl_style
-            occupied_labels.append((cand_ry, cand_x0, cand_x1))
-            break
-
-    # Resolve Y-axis tick rows (`0`, `base_row` or `plot_h // 2`, `plot_h - 1`).
-    y_labels_by_row: dict[int, str] = {
-        0: format_overview_number(top_tick_val),
-        plot_h - 1: format_overview_number(bot_tick_val),
-    }
-    if base_row is not None and 1 < base_row < plot_h - 2 and baseline_raw is not None:
-        y_labels_by_row[base_row] = format_overview_number(baseline_raw)
-    elif plot_h >= 5:
-        y_labels_by_row[plot_h // 2] = format_overview_number(mid_tick_val)
-
-    out_rows: list[Text] = []
-    for ry in range(plot_h):
-        row = Text(no_wrap=True)
-        lbl = y_labels_by_row.get(ry, "")
-        axis_joint = "┤" if lbl else "│"
-        row.append(lbl.rjust(label_w), style="dim")
-        row.append(axis_joint, style="dim")
-        for cx in range(plot_w):
-            row.append(grid_chars[ry][cx], style=grid_styles[ry][cx])
-        row.append(" ")
-        out_rows.append(row)
-
-    # Bottom X-axis line combining `└─...─┘` with left and right endpoints.
-    x_row = Text(" " * label_w + "└", style="dim", no_wrap=True)
-    l_tag = f" {x_left_label} " if x_left_label else ""
-    r_tag = f" {x_right_label} " if x_right_label else ""
-    l_cells = cell_len(l_tag)
-    r_cells = cell_len(r_tag)
-    if l_cells + r_cells + 2 <= plot_w:
-        mid_bars = plot_w - l_cells - r_cells
-        x_row.append(l_tag, style="dim")
-        x_row.append("─" * mid_bars, style="dim")
-        x_row.append(r_tag, style="dim")
-    else:
-        x_row.append("─" * plot_w, style="dim")
-    x_row.append(" ")
-    out_rows.append(x_row)
-    return out_rows
-
-
-def draw_subpixel_line(
-    masks: list[list[int]],
-    x0: int,
-    y0: int,
-    x1: int,
-    y1: int,
-) -> None:
-    """Rasterize a Bresenham subpixel segment onto `masks` (`2x4` Braille dots per cell)."""
-    max_y = len(masks) * 4
-    max_x = (len(masks[0]) * 2) if masks else 0
-    dx = abs(x1 - x0)
-    sx = 1 if x0 < x1 else -1
-    dy = -abs(y1 - y0)
-    sy = 1 if y0 < y1 else -1
-    err = dx + dy
-    cx, cy = x0, y0
-    while True:
-        if 0 <= cx < max_x and 0 <= cy < max_y:
-            masks[cy // 4][cx // 2] |= BRAILLE_DOT_BITS[cy % 4][cx % 2]
-        if cx == x1 and cy == y1:
-            break
-        e2 = 2 * err
-        if e2 >= dy:
-            err += dy
-            cx += sx
-        if e2 <= dx:
-            err += dx
-            cy += sy
 
 
 def hide_charts_overlay(root_session_directory: Path, *, previous: str = "") -> str:

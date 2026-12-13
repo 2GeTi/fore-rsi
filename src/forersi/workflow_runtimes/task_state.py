@@ -21,7 +21,9 @@ __all__ = [
     "TASK_STOP_FILENAME",
     "TaskBudgets",
     "TaskStop",
+    "parse_reference_landmarks",
     "parse_task_budgets",
+    "read_reference_landmarks",
     "read_task_budgets",
     "read_task_stop",
 ]
@@ -90,8 +92,37 @@ def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
     )
 
 
-def read_task_budgets(session_directory: Path) -> TaskBudgets:
-    """Read `TaskBudgets` from the latest `<session>/runtime/task/revision_<N>.json`, if present."""
+def parse_reference_landmarks(
+    payload: Mapping[str, object],
+) -> tuple[tuple[str, str, str, float], ...]:
+    """Extract `(condition, metric, label, value)` external reference landmarks from `revision_<N>.json`."""
+    raw_list = payload.get("reference_benchmarks")
+    if not isinstance(raw_list, list):
+        return ()
+    out: list[tuple[str, str, str, float]] = []
+    for entry in raw_list:
+        if not isinstance(entry, Mapping):
+            continue
+        cond = entry.get("condition")
+        metric = entry.get("metric")
+        label = entry.get("label")
+        val = entry.get("value")
+        if (
+            isinstance(cond, str)
+            and cond.strip()
+            and isinstance(metric, str)
+            and metric.strip()
+            and isinstance(label, str)
+            and label.strip()
+            and isinstance(val, (int, float))
+            and not isinstance(val, bool)
+        ):
+            out.append((cond.strip(), metric.strip(), label.strip(), float(val)))
+    return tuple(out)
+
+
+def read_latest_task_revision(session_directory: Path) -> Mapping[str, object] | None:
+    """Load the latest `<session>/runtime/task/revision_<N>.json` object, or `None` if absent."""
     task_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
     revision_number = 1
     latest: Path | None = None
@@ -99,12 +130,26 @@ def read_task_budgets(session_directory: Path) -> TaskBudgets:
         latest = candidate
         revision_number += 1
     if latest is None:
-        return TaskBudgets()
+        return None
     try:
         payload = json.loads(latest.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
-        return TaskBudgets()
-    return parse_task_budgets(payload) if isinstance(payload, Mapping) else TaskBudgets()
+        return None
+    return payload if isinstance(payload, Mapping) else None
+
+
+def read_reference_landmarks(
+    session_directory: Path,
+) -> tuple[tuple[str, str, str, float], ...]:
+    """Read `(condition, metric, label, value)` external landmarks from the latest task revision."""
+    payload = read_latest_task_revision(session_directory)
+    return parse_reference_landmarks(payload) if payload is not None else ()
+
+
+def read_task_budgets(session_directory: Path) -> TaskBudgets:
+    """Read `TaskBudgets` from the latest `<session>/runtime/task/revision_<N>.json`, if present."""
+    payload = read_latest_task_revision(session_directory)
+    return parse_task_budgets(payload) if payload is not None else TaskBudgets()
 
 
 def read_task_stop(session_directory: Path) -> TaskStop | None:

@@ -8147,6 +8147,69 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         ):
             raise AssertionError("Expected `x_axis='time'` and `x_axis='step'` to render distinct axis layouts.")
 
+        from dataclasses import replace as dc_replace
+
+        from forersi.reporting.chart_layout import abbreviate_mechanism_label
+        from forersi.workflow_runtimes.task import (
+            AgentTeam,
+            ExperimentResources,
+            ReferenceBenchmark,
+            Resource,
+            TaskConstraints,
+            TaskSubmission,
+        )
+        from forersi.workflow_runtimes.task_state import parse_reference_landmarks
+
+        shorthand_zh = abbreviate_mechanism_label("极窄零冗余振幅转换与原地十二位解码电路")
+        shorthand_en = abbreviate_mechanism_label(
+            "In-place FP8 KV Cache Quantization with Zero-Copy Page Allocator"
+        )
+        if not shorthand_zh or len(shorthand_zh) >= len("极窄零冗余振幅转换与原地十二位解码电路"):
+            raise AssertionError(f"Expected concise CJK mechanism shorthand, got {shorthand_zh!r}")
+        if "FP8" not in shorthand_en:
+            raise AssertionError(f"Expected technical token in English shorthand, got {shorthand_en!r}")
+        ref_sub = TaskSubmission(
+            goal="Push throughput beyond published SOTA",
+            constraints=TaskConstraints(
+                common_constraints={},
+                resources=Resource(
+                    deployment_resources={},
+                    experiment_resources=ExperimentResources(),
+                ),
+                stop_conditions=[],
+            ),
+            agent_team=AgentTeam(roles={}, team_comments=[]),
+            environment_variables={},
+            reference_benchmarks=[
+                ReferenceBenchmark(
+                    condition="c16",
+                    metric="throughput",
+                    label="vLLM v0.8",
+                    value=1850.0,
+                )
+            ],
+            task_comments=[],
+        )
+        parsed_refs = parse_reference_landmarks(ref_sub.model_dump(mode="json"))
+        if parsed_refs != (("c16", "throughput", "vLLM v0.8", 1850.0),):
+            raise AssertionError(f"Unexpected parsed reference landmarks: {parsed_refs}")
+        t_meta_ref = dc_replace(t_meta, reference_lines=(("vLLM v0.8", 1850.0),))
+        tm_ref, ts_ref = render_progress_charts(
+            t_chart_dir,
+            "c16-ref",
+            "c16 · throughput (tok/s)",
+            "higher",
+            t_obs,
+            t_bidx,
+            t_base,
+            meta=t_meta_ref,
+            x_axis="time",
+        )
+        if (t_chart_dir / tm_ref).read_bytes() == (t_chart_dir / tm_time).read_bytes() or (
+            t_chart_dir / ts_ref
+        ).stat().st_size <= 0:
+            raise AssertionError("Expected external `reference_lines` to render distinct chart PNGs.")
+
         # Verify multi-transcript monotonic usage across `reset_conversation()` rotations.
         harnesses = sess / "runtime" / "harnesses"
         pi_member = harnesses / "pi" / encode_member_stem("checkers", "checker-1")
@@ -13202,7 +13265,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(f"Invalid or unexpectedly small chart PNG: {png_path} ({png_path.stat().st_size}B)")
         width = int.from_bytes(header[16:20], "big")
         height = int.from_bytes(header[20:24], "big")
-        expected_dims = (2760, 1240) if png_path.name.endswith("-milestones.png") else (2760, 1380)
+        expected_dims = (2064, 1152)
         if (width, height) != expected_dims:
             raise AssertionError(f"Unexpected PNG dimensions for {png_path.name}: {(width, height)} != {expected_dims}")
 
@@ -13781,6 +13844,31 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 f"tabs={app.query_one('#graph-tabs').region}, cost={app.query_one('#session-cost').region}"
             )
         graphs_h_before = app.query_one("#graphs").region.height
+        kitty_marker = session_dir / "runtime" / ".client-kitty"
+        overlay_file = session_dir / "runtime" / ".charts-overlay.json"
+        kitty_marker.unlink(missing_ok=True)
+        await app.refresh_items()
+        if app.charts_tab.display:
+            raise AssertionError("Expected `#charts-graph-tab` hidden when Kitty graphics are unavailable.")
+        ov_console = Console(file=io.StringIO(), width=130, record=True)
+        ov_console.print(render_overview_view(app.details))
+        ov_text = ov_console.export_text()
+        if "● Milestones chart  ○ Trajectory chart" not in ov_text:
+            raise AssertionError(
+                f"Expected `Overview` chart-kind selector on non-Kitty terminal, got:\n{ov_text}"
+            )
+        app.action_set_chart_kind("search")
+        ov_search_console = Console(file=io.StringIO(), width=130, record=True)
+        ov_search_console.print(render_overview_view(app.details))
+        if "○ Milestones chart  ● Trajectory chart" not in ov_search_console.export_text():
+            raise AssertionError("Expected `Overview` chart-kind selector to reflect `'search'`.")
+        app.action_set_chart_kind("milestones")
+
+        write_private_text(kitty_marker, "1\n")
+        await app.refresh_items()
+        await pilot.pause()
+        if not app.charts_tab.display:
+            raise AssertionError("Expected `#charts-graph-tab` visible when `.client-kitty` is `'1'`.")
         await pilot.click("#charts-graph-tab")
         await pilot.pause()
         graphs_h_charts = app.query_one("#graphs").region.height
@@ -13790,40 +13878,30 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or app.graph.display
             or app.team_graph.display
             or graphs_h_charts != graphs_h_before
-            or "Milestones" not in charts_text
-            or "Search trajectory" not in charts_text
+            or "● Milestones" not in charts_text
+            or "○ Search trajectory" not in charts_text
             or "X-axis Time · Step · Cost · Calls · Tokens · Compute" not in charts_text
             or "X-axis Auto" in charts_text
             or "PNG ↗" not in charts_text
-            or "#1" not in charts_text
         ):
             raise AssertionError(
-                f"Expected side-by-side `Progress charts` tab with 6 X-axes and no `Auto`, got:\n{charts_text}"
+                f"Expected Kitty `Progress charts` tab with 6 X-axes and kind toggle, got:\n{charts_text}"
             )
         app.apply_language("zh")
-        charts_zh_first = str(app.charts_view.render()).splitlines()[0]
+        charts_zh_lines = str(app.charts_view.render()).splitlines()
         app.apply_language("en")
         if (
-            "横轴 时间 · 步次 · 费用 · 轮次 · Token · 算力" not in charts_zh_first
-            or "自动" in charts_zh_first
+            not any("横轴 时间 · 步次 · 费用 · 轮次 · Token · 算力" in ln for ln in charts_zh_lines)
+            or any("自动" in ln for ln in charts_zh_lines)
         ):
             raise AssertionError(
-                f"Expected Chinese 6-axis toolbar without `自动`, got: {charts_zh_first!r}"
+                f"Expected Chinese 6-axis toolbar without `自动`, got: {charts_zh_lines!r}"
             )
-        for axis_mode, expected_token in (
-            ("cost", "$1.52"),
-            ("calls", "calls"),
-            ("tokens", "567K tok"),
-            ("compute", "0"),
-            ("step", "steps"),
-            ("time", "0"),
-        ):
+        for axis_mode in ("cost", "calls", "tokens", "compute", "step", "time"):
             app.action_set_chart_axis(axis_mode)
-            rendered_axis = str(app.charts_view.render())
-            if expected_token not in rendered_axis:
-                raise AssertionError(
-                    f"Expected `{expected_token}` on chart axis `{axis_mode}`, got:\n{rendered_axis}"
-                )
+            _ = app.charts_view.render()
+            if app.charts_view.x_axis != axis_mode:
+                raise AssertionError(f"Expected chart axis `{axis_mode}`, got `{app.charts_view.x_axis}`.")
         sel_chart_key = app.charts_view.sync_selection()
         assert sel_chart_key is not None
         cost_m_png, cost_s_png = app.charts_view.render_cached_png_pair(sel_chart_key, "cost")
@@ -13836,22 +13914,29 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or cost_s_png.stat().st_size <= 0
         ):
             raise AssertionError("Expected `render_cached_png_pair(..., 'cost')` to write non-empty PNGs.")
-        kitty_marker = session_dir / "runtime" / ".client-kitty"
-        overlay_file = session_dir / "runtime" / ".charts-overlay.json"
-        write_private_text(kitty_marker, "1\n")
+        app.charts_view.render_cached_png_pair(sel_chart_key, "time")
         _ = app.charts_view.render()
         overlay_data = json.loads(overlay_file.read_text(encoding="utf-8"))
-        kitty_marker.unlink(missing_ok=True)
         if (
             not overlay_data.get("visible")
-            or len(overlay_data.get("charts", ())) != 2
+            or len(overlay_data.get("charts", ())) != 1
             or not str(overlay_data["charts"][0]["path"]).endswith("-milestones.png")
-            or not str(overlay_data["charts"][1]["path"]).endswith("-search.png")
         ):
-            raise AssertionError(f"Unexpected Kitty `.charts-overlay.json` payload: {overlay_data}")
+            raise AssertionError(f"Unexpected milestone Kitty `.charts-overlay.json` payload: {overlay_data}")
+        app.action_set_chart_kind("search")
+        _ = app.charts_view.render()
+        overlay_search = json.loads(overlay_file.read_text(encoding="utf-8"))
+        if (
+            not overlay_search.get("visible")
+            or len(overlay_search.get("charts", ())) != 1
+            or not str(overlay_search["charts"][0]["path"]).endswith("-search.png")
+        ):
+            raise AssertionError(f"Unexpected search Kitty `.charts-overlay.json` payload: {overlay_search}")
+        app.action_set_chart_kind("milestones")
 
         await pilot.click("#team-graph-tab")
         await pilot.pause()
+        kitty_marker.unlink(missing_ok=True)
         if json.loads(overlay_file.read_text(encoding="utf-8")).get("visible"):
             raise AssertionError("Expected leaving `#charts-graph-tab` to hide `.charts-overlay.json`.")
         overlay_file.unlink(missing_ok=True)

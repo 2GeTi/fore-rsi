@@ -182,11 +182,14 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         link-color-hover: #2f6fed;
         link-style-hover: underline;
     }
-    Tooltip, Tooltip:ansi {
+    Tooltip, Tooltip:ansi, Toast, Toast:ansi {
         background: $background;
         color: $text;
         border: round $text-muted;
         padding: 0 1;
+    }
+    ToastRack, ToastRack:ansi {
+        background: transparent;
     }
     #masthead { height: 2; padding: 0 2; }
     #graph-tabs { height: 2; width: auto; }
@@ -326,10 +329,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
     def compose(self) -> ComposeResult:
         """Assemble the top tab/status masthead, upper graph/chart pane, divider, and lower tabs."""
         with Horizontal(id="masthead"):
+            self.charts_tab = Tab(self.tr("Progress charts"), id="charts-graph-tab")
             graph_tabs = Tabs(
                 Tab(self.tr("Exploration graph"), id="exploration-graph-tab"),
                 Tab(self.tr("Agent team"), id="team-graph-tab"),
-                Tab(self.tr("Progress charts"), id="charts-graph-tab"),
+                self.charts_tab,
                 id="graph-tabs",
             )
             graph_tabs.can_focus = False
@@ -352,6 +356,7 @@ class WorkProgressApp(App[None], inherit_bindings=False):
                 yield team_graph
                 charts_view = ProgressChartsView()
                 charts_view.display = False
+                self.charts_view = charts_view
                 yield charts_view
             with Horizontal(id="panel-divider"):
                 yield ProgressDivider()
@@ -811,6 +816,9 @@ class WorkProgressApp(App[None], inherit_bindings=False):
             self.root_inner_sessions = inner_summaries
             changed = True
 
+        if self.charts_view.inline_charts_available() != self.charts_tab.display:
+            changed = True
+
         if changed or (
             self.selected is None
             and (self.items or self.report_paths)
@@ -1038,8 +1046,11 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
-        has_chart_nodes = self.charts_view.has_chart_data()
-        if not self.user_selected_graph_tab:
+        has_chart_nodes = self.charts_view.inline_charts_available()
+        self.charts_tab.display = has_chart_nodes
+        if not self.user_selected_graph_tab or (
+            self.active_graph_mode == "charts" and not has_chart_nodes
+        ):
             self.active_graph_mode = (
                 "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
             )
@@ -1168,7 +1179,13 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
-        has_chart_nodes = self.charts_view.has_chart_data()
+        has_chart_nodes = self.charts_view.inline_charts_available()
+        self.charts_tab.display = has_chart_nodes
+        if self.active_graph_mode == "charts" and not has_chart_nodes:
+            self.active_graph_mode = (
+                "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
+            )
+            self.graph.show_items(self.items, self.selected, hidden, self.report_paths)
         self.sync_upper_graph_visibility(
             has_graph_nodes=has_graph_nodes,
             has_team_nodes=has_team_nodes,
@@ -1188,9 +1205,30 @@ class WorkProgressApp(App[None], inherit_bindings=False):
         """Switch X-axis mode (`'time'`, `'step'`, `'cost'`, `'calls'`, `'tokens'`, `'compute'`)."""
         self.charts_view.set_axis_mode(axis)
 
+    def action_set_chart_kind(self, kind: str) -> None:
+        """Switch active chart view between `'milestones'` and `'search'`."""
+        self.charts_view.set_chart_kind(kind)
+        if self.details_visible and self.details.tab == "overview-tab":
+            self.details.show_selection()
+
     async def action_open_chart_png(self, kind: str) -> None:
         """Open the active `milestones` or `search` PNG chart in the OS image viewer."""
         await self.charts_view.open_chart_png(kind)
+
+    async def action_open_metric_chart_png(
+        self,
+        condition: str,
+        metric: str,
+        unit: str,
+        direction: str,
+        kind: str = "",
+    ) -> None:
+        """Open a metric's PNG chart (`self.charts_view.chart_kind` by default) in the OS viewer."""
+        resolved_kind = kind or self.charts_view.chart_kind
+        await self.charts_view.open_chart_png(
+            resolved_kind,
+            key=(condition, metric, unit, direction),
+        )
 
     async def select_node(self, selection: GraphNode) -> None:
         """Select a graph node in O(1) without recomputing DAG layout or recomposing footer keys."""

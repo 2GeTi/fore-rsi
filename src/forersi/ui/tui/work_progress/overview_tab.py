@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from rich.console import Group, RenderableType
@@ -257,7 +258,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
 def active_benchmark_conditions(
     details: ProgressDetails,
 ) -> list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]]:
-    """Group numeric benchmark series by condition, sorted with `higher` metrics first."""
+    """Group numeric benchmark series by condition while preserving canonical `#0` metric order."""
     app = details.app
     comparable: dict[ComparisonKey, list[Observation]] = app.comparable_groups
     if not comparable:
@@ -267,19 +268,41 @@ def active_benchmark_conditions(
         by_condition[key[0]].append((key, observations))
 
     active: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]] = []
-    for condition in sorted(by_condition):
-        series = by_condition[condition]
+    for condition, series in by_condition.items():
         has_numeric = any(
             app.baselines.get(key) is not None
             or any(obs.measurement.value is not None for obs in observations)
             for key, observations in series
         )
         if has_numeric:
-            series.sort(
-                key=lambda pair: (0 if pair[0][3] == "higher" else 1, pair[0][1], pair[0][2])
-            )
             active.append((condition, series))
     return active
+
+
+def build_chart_kind_selector(
+    *,
+    active_kind: str,
+    tr: Callable[[str], str],
+) -> Text:
+    """Build clickable `● Milestones chart  ○ Trajectory chart` right-aligned selector."""
+    selector = Text(no_wrap=True)
+    for idx, (kind_val, label_key) in enumerate(
+        (("milestones", "Milestones chart"), ("search", "Trajectory chart"))
+    ):
+        if idx > 0:
+            selector.append("  ")
+        selected = active_kind == kind_val
+        dot = "● " if selected else "○ "
+        selector.append(
+            f"{dot}{tr(label_key)}",
+            style=Style(
+                color=COLOR_BLUE if selected else None,
+                bold=selected,
+                dim=not selected,
+                meta={"@click": f"app.set_chart_kind({kind_val!r})"},
+            ),
+        )
+    return selector
 
 
 def render_overview_measurements(
@@ -291,19 +314,30 @@ def render_overview_measurements(
     app = details.app
     blocks: list[RenderableType] = []
     single_condition = len(active_conditions) == 1
+    avail_width = details.available_content_width()
+    charts_view = getattr(app, "charts_view", None)
+    active_kind = charts_view.chart_kind if charts_view is not None else "milestones"
     bench_heading, bench_expanded = details.collapsible_section_heading(
         app.tr("Benchmark comparison"),
         section_key="overview:benchmark",
-        subtitle=active_conditions[0][0] if single_condition else "",
     )
-    blocks.append(bench_heading)
+    header_bar = Table.grid(expand=True)
+    header_bar.add_column(no_wrap=True)
+    header_bar.add_column(justify="right", no_wrap=True)
+    header_bar.add_row(
+        bench_heading,
+        build_chart_kind_selector(active_kind=active_kind, tr=app.tr),
+    )
+    blocks.append(header_bar)
     if not bench_expanded:
         return blocks
 
     for cond_idx, (condition, series) in enumerate(active_conditions):
-        if not single_condition:
-            if cond_idx > 0:
-                blocks.append(Text(""))
+        if cond_idx > 0:
+            blocks.append(Text(""))
+        if single_condition:
+            blocks.append(Text(f"  ◆ {condition}", style=f"bold {COLOR_BLUE}"))
+        else:
             cond_heading, cond_expanded = details.collapsible_section_heading(
                 f"◆ {condition}",
                 section_key=f"overview:benchmark:{condition}",
@@ -322,17 +356,27 @@ def render_overview_measurements(
             if item.exploration_id == BASELINE_ID or item.exploration_id in measured_ids
         ]
 
-        avail_width = details.available_content_width()
-        max_metric_cols = max(2, (avail_width - 34) // 22)
+        max_node_cells = max(
+            (
+                display_cell_len(
+                    f"#{it.exploration_id or ''} "
+                    f"{app.tr('Baseline') if it.exploration_id == BASELINE_ID else ' '.join(it.name.split())}".strip()
+                )
+                for it in row_items
+            ),
+            default=16,
+        )
+        node_col_width = min(36, max(16, max_node_cells))
+        max_metric_cols = max(2, (avail_width - node_col_width - 4) // 22)
         chunks = split_balanced_chunks(series, max_metric_cols)
+        cols_per_row = len(chunks[0]) if chunks else 1
         for chunk_idx, chunk in enumerate(chunks):
             if chunk_idx > 0:
                 blocks.append(Text(""))
-            wide_table = len(chunk) >= 3
-            node_max_width = max(22, min(36, avail_width - len(chunk) * 20))
+            pad_cols = cols_per_row - len(chunk) if len(chunks) > 1 else 0
             table = Table(
-                expand=wide_table,
-                padding=(0, 1) if len(chunk) >= 5 else (0, 2),
+                expand=True,
+                padding=(0, 2),
                 border_style="dim",
                 header_style="bold dim",
                 pad_edge=False,
@@ -340,18 +384,29 @@ def render_overview_measurements(
             )
             table.add_column(
                 app.tr("Node"),
-                min_width=14,
-                max_width=node_max_width,
+                width=node_col_width,
                 no_wrap=True,
                 overflow="ellipsis",
             )
             obs_by_item: list[tuple[ComparisonKey, dict[str, Observation], float | None]] = []
             for key, observations in chunk:
-                _, metric, unit, direction = key
+                cond, metric, unit, direction = key
                 arrow = "↑" if direction == "higher" else "↓"
                 short_unit = compact_metric_unit(unit)
-                col_header = format_metric_column_header(metric, short_unit, arrow)
-                table.add_column(col_header, justify="right")
+                col_title = format_metric_column_header(metric, short_unit, arrow)
+                click_action = (
+                    f"app.open_metric_chart_png("
+                    f"{cond!r}, {metric!r}, {unit!r}, {direction!r})"
+                )
+                col_header = Text()
+                for line_idx, part in enumerate(col_title.splitlines()):
+                    if line_idx > 0:
+                        col_header.append("\n")
+                    col_header.append(
+                        part,
+                        style=Style(color=COLOR_BLUE, bold=True, meta={"@click": click_action}),
+                    )
+                table.add_column(col_header, justify="right", ratio=1)
                 item_map = {obs.exploration_id: obs for obs in observations}
                 best_col_gain: float | None = None
                 baseline = app.baselines.get(key)
@@ -362,6 +417,8 @@ def render_overview_measurements(
                     if g is not None and g >= 0.5 and (best_col_gain is None or g > best_col_gain):
                         best_col_gain = g
                 obs_by_item.append((key, item_map, best_col_gain))
+            for _ in range(pad_cols):
+                table.add_column("", justify="right", ratio=1)
 
             items_by_id = {
                 it.exploration_id: it for it in items if it.exploration_id is not None
@@ -430,8 +487,10 @@ def render_overview_measurements(
                             best_col_gain=best_col_gain,
                         )
                     )
+                for _ in range(pad_cols):
+                    cells.append(Text(""))
                 table.add_row(*cells)
-            blocks.append(MaxWidthBlock(table, max_width=avail_width, indent="  "))
+            blocks.append(MaxWidthBlock(table, max_width=None, indent="  "))
 
     return blocks
 
@@ -523,11 +582,7 @@ def format_overview_metric_cell(
             (f" ({gain_label})", COLOR_ROSE),
             no_wrap=True,
         )
-    return Text.assemble(
-        (val_str, ""),
-        (" (0%)", "dim"),
-        no_wrap=True,
-    )
+    return Text(val_str, style="dim", no_wrap=True)
 
 
 def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]:
@@ -556,7 +611,7 @@ def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]
 def render_overview_explorations(
     details: ProgressDetails,
     items: list[ExplorationItem],
-    prenode_rows: list[tuple[str, str]] = (),
+    prenode_rows: Sequence[tuple[str, str]] = (),
 ) -> list[RenderableType]:
     """Render all exploration branches ordered by status priority and distinguished by color."""
     app = details.app

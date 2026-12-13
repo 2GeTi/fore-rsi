@@ -72,6 +72,7 @@ if TYPE_CHECKING:
         SubworkflowResult,
     )
     from forersi.workflow_runtimes.task import (
+        ReferenceBenchmark,
         Task,
         TaskBudgets,
         TaskRevision,
@@ -118,6 +119,7 @@ LAZY_EXPORTS = {
     "ModelPricing": "forersi.agent_runtimes.usage:ModelPricing",
     "PricingTier": "forersi.agent_runtimes.usage:PricingTier",
     "Quota": "forersi.workflow_runtimes.agent_scheduler:Quota",
+    "ReferenceBenchmark": "forersi.workflow_runtimes.task:ReferenceBenchmark",
     "ReferenceSession": "forersi.workflow_runtimes.base_workflow:ReferenceSession",
     "SHARED_DIR_NAME": "forersi.workflow_runtimes.shared_docs:SHARED_DIR_NAME",
     "SessionUsageSummary": "forersi.agent_runtimes.usage:SessionUsageSummary",
@@ -181,6 +183,7 @@ __all__ = [
     "ModelPricing",
     "PricingTier",
     "Quota",
+    "ReferenceBenchmark",
     "ReferenceSession",
     "SessionUsageSummary",
     "SharedCache",

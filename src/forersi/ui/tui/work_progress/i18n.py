@@ -640,6 +640,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Tokens": "Token",
     "Compute": "算力",
     "PNG ↗": "高清图 ↗",
+    "Milestones chart": "里程碑图",
+    "Trajectory chart": "轨迹图",
     "Opened {name}": "已打开 {name}",
     "Rendering chart PNG…": "正在生成高清图表…",
     "{valid} valid": "{valid} 有效",

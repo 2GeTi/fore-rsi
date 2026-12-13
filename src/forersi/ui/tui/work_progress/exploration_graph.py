@@ -1418,7 +1418,7 @@ class ExplorationGraph(CanvasPanScrollView):
                     COLOR_BLUE,
                 ),
             )
-        if has_session_row:
+        if has_session_row or status in ("retired", "rejected", "blocked"):
             return ()
         if is_baseline and status == "mature":
             return ((self.app.tr("Verified & adopted"), "dim"),)
@@ -1429,9 +1429,6 @@ class ExplorationGraph(CanvasPanScrollView):
             "queued_for_experiment": "Waiting in experiment queue",
             "experimenting": "Running evaluation…",
             "mature": "Verified & adopted",
-            "retired": "Unadopted branch",
-            "rejected": "Rejected",
-            "blocked": "Blocked",
         }
         default_label = stage_defaults.get(status, "") if status is not None else ""
         return ((self.app.tr(default_label) if default_label else "", "dim"),)

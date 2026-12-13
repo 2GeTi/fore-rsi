@@ -59,6 +59,7 @@ __all__ = [
     "TASK_STOP_FILENAME",
     "AgentTeam",
     "ExperimentResources",
+    "ReferenceBenchmark",
     "Resource",
     "Task",
     "TaskBudgets",
@@ -173,6 +174,25 @@ class AgentTeam(BaseModel):
         )
 
 
+class ReferenceBenchmark(BaseModel):
+    """External reference system, competing baseline, or leaderboard landmark for chart comparison."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    condition: RequiredText = Field(
+        description="Evaluation condition matching `ExperimentMetricResult.condition` (e.g., 'kaggle_full', 'c16')."
+    )
+    metric: RequiredText = Field(
+        description="Metric name matching `ExperimentMetricResult.metric` (e.g., 'overall_score', 'throughput')."
+    )
+    label: RequiredText = Field(
+        description="Concise display label for the external system or landmark (e.g., 'vLLM', 'o1-0912', '1st Place')."
+    )
+    value: FiniteFloat = Field(
+        description="Published or measured external reference value in the same unit as `#0` (never a stop cap)."
+    )
+
+
 class TaskSubmission(BaseModel):
     """Complete structured task declaration submitted by the Coordinator via `submit_task`."""
 
@@ -184,6 +204,13 @@ class TaskSubmission(BaseModel):
     agent_team: AgentTeam
     environment_variables: dict[RequiredText, str] = Field(
         description="Environment variable names and values required by the task."
+    )
+    reference_benchmarks: list[ReferenceBenchmark] = Field(
+        default_factory=list,
+        description=(
+            "Optional external reference systems, competing baselines, or leaderboard landmarks "
+            "plotted on progress charts for comparison context (never treated as a stop cap)."
+        ),
     )
     task_comments: list[str]
 
