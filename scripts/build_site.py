@@ -332,14 +332,14 @@ def render_doc_page(
         theme: "base",
         flowchart: {{ htmlLabels: true, curve: "basis", useMaxWidth: true }},
         themeVariables: {{
-          background: "#FFFFFF",
-          primaryColor: "#EFF5FF",
-          primaryTextColor: "#0A0F1A",
-          primaryBorderColor: "#1668DC",
-          lineColor: "#687387",
-          secondaryColor: "#F8FAFC",
-          tertiaryColor: "#F1F5F9",
-          fontFamily: '"Inter", -apple-system, "PingFang SC", sans-serif',
+          background: "#f8fafc",
+          primaryColor: "#eff6ff",
+          primaryTextColor: "#0f172a",
+          primaryBorderColor: "#1668dc",
+          lineColor: "#64748b",
+          secondaryColor: "#ffffff",
+          tertiaryColor: "#f8fafc",
+          fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',
           fontSize: "13px"
         }}
       }});
