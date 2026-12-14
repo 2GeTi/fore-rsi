@@ -68,6 +68,27 @@ MESSAGE_HEADER_RE = re.compile(
 )
 INLINE_MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
 INLINE_MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
+ARCHIVED_DOC_TITLE_RE = re.compile(r"^\[?\s*(?:已归档|archived|legacy)\b", flags=re.IGNORECASE)
+DOC_AUDIENCE_BOILERPLATE_RE = re.compile(
+    r"^(?:本文档(?:面向|是|汇总)|本手册(?:面向|是|汇总)|注意：本文件继承自|This (?:document|runbook|guide|profile) (?:is|summarizes|covers|targets))\b",
+    flags=re.IGNORECASE,
+)
+CODE_BOILERPLATE_PREFIXES = (
+    "from __future__ import",
+    "import ",
+    "from ",
+    "# -*-",
+    "# coding:",
+    "# vim:",
+    "set -e",
+    "set -u",
+    "set -o",
+    "#pragma once",
+    "#include ",
+    "#ifndef ",
+    "#define ",
+    "use std::",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +261,9 @@ class SharedDocs:
                 if e.group == ""
                 else (1 if e.is_message_channel else (2 if e.scope == "workgroup" else 3)),
                 e.group,
+                0
+                if e.is_message_channel
+                else (2 if ARCHIVED_DOC_TITLE_RE.search(e.title) else (0 if e.is_markdown else 1)),
                 bool(PER_ITEM_WRAPPER_RE.search(e.path.stem)),
                 e.key,
             )
@@ -378,8 +402,11 @@ def build_shared_entry(
             scan_text = raw_text or tail
             header_matches = list(MESSAGE_HEADER_RE.finditer(scan_text))
             message_count = len(header_matches)
+            latest_sender = ""
             if header_matches:
                 latest_timestamp = header_matches[-1].group(2)
+                raw_sender = header_matches[-1].group(3).strip()
+                latest_sender = raw_sender.rsplit("/", 1)[-1]
                 last_body = scan_text[header_matches[-1].end() :].strip()
             else:
                 last_body = scan_text[-4096:]
@@ -390,20 +417,38 @@ def build_shared_entry(
             ]
             body_candidates = [ln for ln in body_candidates if ln]
             if body_candidates:
-                summary = " ".join(body_candidates[:2])[:180]
+                lead = " ".join(body_candidates[:2])
+                summary = (f"{latest_sender}: {lead}" if latest_sender else lead)[:180]
         else:
             body_lines: list[str] = []
+            fallback_lines: list[str] = []
+            h2_titles: list[str] = []
             for line in lines:
+                if line.startswith("## "):
+                    sec = re.sub(r"^#+\s*", "", line).strip()
+                    if sec and len(h2_titles) < 4:
+                        h2_titles.append(clean_shared_preview_line(sec))
+                    continue
                 if not line or line.startswith(("#", "|", "```", "---", "<!--")):
                     if body_lines:
                         break
                     continue
                 cleaned = clean_shared_preview_line(line)
-                if cleaned:
-                    body_lines.append(cleaned)
+                if not cleaned:
+                    continue
+                if not body_lines and DOC_AUDIENCE_BOILERPLATE_RE.search(cleaned):
+                    if len(fallback_lines) < 2:
+                        fallback_lines.append(cleaned)
+                    continue
+                body_lines.append(cleaned)
                 if sum(len(part) for part in body_lines) >= 160:
                     break
-            summary = " ".join(body_lines)
+            if body_lines:
+                summary = " ".join(body_lines)
+            elif h2_titles:
+                summary = " · ".join(h2_titles)
+            else:
+                summary = " ".join(fallback_lines)
     elif head:
         in_block_comment = False
         for line in head.splitlines():
@@ -412,6 +457,7 @@ def build_shared_entry(
                 not stripped
                 or stripped.startswith("#!")
                 or stripped in ("{", "}", "[", "]", "{}", "[]")
+                or stripped.startswith(CODE_BOILERPLATE_PREFIXES)
             ):
                 continue
             if stripped.startswith("/*"):

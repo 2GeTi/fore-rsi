@@ -202,10 +202,10 @@ pub(super) fn normalize_reported_agent_label(agent: &str) -> Option<String> {
 pub(super) const METADATA_TTL_MAX_MS: u64 = 86_400_000;
 pub(super) const METADATA_SOURCE_MAX_CHARS: usize = 80;
 const METADATA_TTL_MIN_MS: u64 = 1;
-const MAX_METADATA_TOKEN_KEYS_PER_REQUEST: usize = 16;
-pub(super) const MAX_METADATA_TOKEN_KEYS_PER_RESOURCE: usize = 32;
-const MAX_METADATA_TOKEN_KEY_LEN: usize = 32;
-const MAX_METADATA_TOKEN_VALUE_LEN: usize = 80;
+const MAX_METADATA_TOKEN_KEYS_PER_REQUEST: usize = 32;
+pub(super) const MAX_METADATA_TOKEN_KEYS_PER_RESOURCE: usize = 64;
+const MAX_METADATA_TOKEN_KEY_LEN: usize = 64;
+const MAX_METADATA_TOKEN_VALUE_LEN: usize = 4096;
 
 pub(super) fn normalize_metadata_source(value: String) -> Result<String, &'static str> {
     let value = value.trim();
@@ -294,6 +294,39 @@ mod metadata_token_tests {
         assert_eq!(tokens["summary"].as_deref(), Some("reviewready"));
         assert_eq!(tokens["empty"], None);
         assert_eq!(tokens["clear"], None);
+    }
+
+    #[test]
+    fn token_normalization_preserves_long_session_paths_and_inner_catalogs() {
+        let long_session_dir =
+            "/Users/operator/Desktop/code/foretoken/fore-rsi/outputs/rsi-inference-pro6000-qwen4";
+        let long_catalog = "sglang-pro6000-qwen4|#1|1;rsi-inference-5h|#0|0;sglang-a100-5h-600|#0|0;sglang-a100-5h-600-r2|#0|0";
+        assert!(long_session_dir.chars().count() > 80);
+        assert!(long_catalog.chars().count() > 80);
+        let oversized = "a".repeat(MAX_METADATA_TOKEN_VALUE_LEN + 32);
+
+        let tokens = normalize_metadata_tokens(std::collections::HashMap::from([
+            (
+                "forersi_root_session_dir".into(),
+                Some(long_session_dir.into()),
+            ),
+            ("forersi_inner_catalog".into(), Some(long_catalog.into())),
+            ("oversized".into(), Some(oversized)),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            tokens["forersi_root_session_dir"].as_deref(),
+            Some(long_session_dir)
+        );
+        assert_eq!(
+            tokens["forersi_inner_catalog"].as_deref(),
+            Some(long_catalog)
+        );
+        assert_eq!(
+            tokens["oversized"].as_deref().map(|s| s.chars().count()),
+            Some(MAX_METADATA_TOKEN_VALUE_LEN)
+        );
     }
 
     #[test]

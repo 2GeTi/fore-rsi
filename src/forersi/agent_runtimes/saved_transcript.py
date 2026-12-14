@@ -197,6 +197,12 @@ def normalize_transcript_model_label(
 
 DORMANT_RENDER_CHAR_CAP = 32_768
 DORMANT_JSONL_TAIL_BYTES = 131_072
+TRANSCRIPT_FILE_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(file://[^()\s]+\)")
+
+
+def clean_transcript_links(text: str) -> str:
+    """Replace verbose `[label](file:///long/abs/path)` links with clean underlined ANSI labels."""
+    return TRANSCRIPT_FILE_LINK_RE.sub(lambda m: f"\x1b[4;36m{m.group(1).strip()}\x1b[0m", text)
 
 
 def format_dormant_member_transcript(
@@ -220,7 +226,7 @@ def format_dormant_member_transcript(
         if split_at != -1:
             tail = tail[split_at + 2 :]
         raw_body = "\x1b[2m… (earlier conversation turns omitted)\x1b[0m\n\n" + tail
-    body = render_markdown_math(raw_body) if raw_body else ""
+    body = clean_transcript_links(render_markdown_math(raw_body)) if raw_body else ""
     is_zh = read_ui_language(ui_language_path()) == "zh"
     if live_headless:
         live_notice = (

@@ -846,7 +846,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
                                     failure_reason or "Measurement interrupted."
                                 ),
                             )
-            if (failure_reason is not None or transient_interrupted) and not self.workflow.shutting_down:
+            if (
+                failure_reason is not None or transient_interrupted
+            ) and not self.workflow.shutting_down:
                 should_backoff_all = (
                     not triage_only
                     and not member.turn_settled_ids

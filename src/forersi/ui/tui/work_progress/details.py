@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -44,7 +45,7 @@ from .detail_widgets import (
     summarize_lead_text,
 )
 from .exploration_graph import HORIZONTAL_WHEEL_CELLS
-from .i18n import COLOR_BLUE, localize_workgroup_name
+from .i18n import COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
 from .node_tabs import render_experiments_view, render_proposal_view
 from .overview_tab import OVERVIEW_NOTE_CELLS, render_overview_view
 
@@ -94,6 +95,7 @@ class ProgressDetails(Vertical):
         self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
+        self.toggled_shared_keys: set[str] = set()
         self.file_cache: dict[Path, tuple[int, int, str, Markdown | None]] = {}
         self.markdown_cache: dict[str, Markdown] = {}
         self.pane_signatures: dict[str, object] = {}
@@ -305,12 +307,13 @@ class ProgressDetails(Vertical):
             expanded_sigs = tuple(
                 (entry.key, self.file_cache.get(entry.path, (0, 0))[0])
                 for entry in self.app.shared_entries
-                if entry.key in self.expanded_shared_keys
+                if self.is_shared_entry_expanded(entry)
             )
             sig = (
                 lang,
                 tuple(self.app.shared_entries),
                 frozenset(self.expanded_shared_keys),
+                frozenset(self.toggled_shared_keys),
                 expanded_sigs,
                 section_sig,
             )
@@ -351,7 +354,6 @@ class ProgressDetails(Vertical):
                 if selected in self.app.report_paths
                 else 1
             )
-            rel_path = selected.relative_to(self.app.session_directory)
             cached = self.file_cache.get(selected)
             sig = (
                 lang,
@@ -363,9 +365,16 @@ class ProgressDetails(Vertical):
             )
             if self.pane_signatures.get(pane_id) == sig:
                 return
+            stamp_subtitle = ""
+            try:
+                stamp_subtitle = datetime.fromtimestamp(selected.stat().st_mtime).strftime(
+                    "%m-%d %H:%M"
+                )
+            except OSError:
+                stamp_subtitle = ""
             header = section_heading(
                 f"{self.app.tr('Watchdog report')} #{number}",
-                rel_path.as_posix(),
+                stamp_subtitle,
             )
             if self.read_error:
                 review_body: RenderableType = Text(
@@ -488,7 +497,8 @@ class ProgressDetails(Vertical):
 
             by_category: dict[str, list[KnowledgeEntry]] = defaultdict(list)
             for entry in entries:
-                by_category[entry.category_title].append(entry)
+                cat_label = localize_knowledge_category(entry.category_title, self.app.language)
+                by_category[cat_label].append(entry)
             use_category_groups = len(by_category) >= 2 and len(entries) >= 4
             if use_category_groups:
                 for cat_idx, (cat_title, cat_entries) in enumerate(by_category.items()):
@@ -534,9 +544,8 @@ class ProgressDetails(Vertical):
             assets = entry.list_asset_files()
             files_tag = self.app.tr("+{count} files").format(count=len(assets)) if assets else ""
             if show_category_badge:
-                badge = (
-                    f"{entry.category_title} · {files_tag}" if files_tag else entry.category_title
-                )
+                cat_label = localize_knowledge_category(entry.category_title, self.app.language)
+                badge = f"{cat_label} · {files_tag}" if files_tag else cat_label
             else:
                 badge = files_tag
             parts.append(
@@ -583,6 +592,14 @@ class ProgressDetails(Vertical):
                         indent=f"{indent}  ",
                     )
                 )
+
+    def is_shared_entry_expanded(self, entry: SharedDocEntry) -> bool:
+        """Return whether `entry` is expanded (`shared/messages/global.md` opens by default)."""
+        if entry.key in self.toggled_shared_keys:
+            return entry.key in self.expanded_shared_keys
+        if entry.key in self.expanded_shared_keys:
+            return True
+        return entry.key == "shared/messages/global.md" and entry.message_count > 0
 
     def render_shared_view(self) -> RenderableType:
         """Render expandable cross-workgroup messages and files from `<session>/shared/`."""
@@ -650,7 +667,7 @@ class ProgressDetails(Vertical):
             for idx, entry in enumerate(group_entries):
                 if idx > 0:
                     parts.append(Text(""))
-                expanded = entry.key in self.expanded_shared_keys
+                expanded = self.is_shared_entry_expanded(entry)
                 display_title = format_shared_entry_title(self, entry)
                 parts.append(
                     self.collapsible_header(
@@ -688,19 +705,42 @@ class ProgressDetails(Vertical):
         return Group(*parts)
 
     def render_disclosed_message_channel(self, path: Path, *, fallback: str) -> RenderableType:
-        """Format an expanded message channel with clean `sender · timestamp` headers."""
+        """Format an expanded message channel newest-first with localized `sender → target · time` headers."""
         cached = self.file_cache.get(path)
-        if cached is None or cached[3] is None:
+        raw_source = cached[2] if (cached is not None and cached[3] is not None) else ""
+        if not raw_source:
+            try:
+                if path.is_file() and path.stat().st_size <= 256 * 1024:
+                    raw_source = read_document(path, path.parent)
+            except (OSError, UnicodeError):
+                raw_source = ""
+        if not raw_source.strip():
             return Text(fallback, style="dim")
-        source = cached[2].lstrip("\ufeff").strip()
+        source = raw_source.lstrip("\ufeff").strip()
         lines = source.splitlines()
         if lines and lines[0].lstrip().startswith("# "):
             source = "\n".join(lines[1:]).strip()
-        cleaned = CHANNEL_MESSAGE_HEADING_RE.sub(
-            lambda m: f"#### `{m.group(2).strip()}` · {m.group(1)}",
-            source,
-        ).strip()
-        return self.cached_markdown(cleaned) if cleaned else Text(fallback, style="dim")
+
+        matches = list(CHANNEL_MESSAGE_HEADING_RE.finditer(source))
+        if not matches:
+            return self.cached_markdown(source) if source else Text(fallback, style="dim")
+
+        lang = self.app.language
+        formatted_messages: list[str] = []
+        total = len(matches)
+        for idx, match in enumerate(matches):
+            stamp = match.group(2).strip()
+            sender = format_message_endpoint(match.group(3).strip(), lang, self.app.tr)
+            target = format_message_endpoint(match.group(4).strip(), lang, self.app.tr)
+            body_start = match.end()
+            body_end = matches[idx + 1].start() if idx + 1 < total else len(source)
+            body = source[body_start:body_end].strip()
+            header = f"#### {sender} → {target}  ·  {stamp}"
+            formatted_messages.append(f"{header}\n\n{body}" if body else header)
+
+        formatted_messages.reverse()
+        combined = "\n\n---\n\n".join(formatted_messages).strip()
+        return self.cached_markdown(combined) if combined else Text(fallback, style="dim")
 
     def render_disclosed_document(
         self, path: Path, *, fallback: str, title: str | None
@@ -957,7 +997,7 @@ class ProgressDetails(Vertical):
         """Load and cache any expanded `Message space` documents or files when changed."""
         updated = False
         for entry in self.app.shared_entries:
-            if entry.key not in self.expanded_shared_keys:
+            if not self.is_shared_entry_expanded(entry):
                 continue
             changed, _ = await self.cache_markdown_file(entry.path, entry.root)
             updated = updated or changed
@@ -1008,9 +1048,52 @@ class DetailScroll(VerticalScroll):
 
 
 CHANNEL_MESSAGE_HEADING_RE = re.compile(
-    r"^###\s+\[([0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?\]\s+`?([^`\n]+?)`?\s*->\s*`?[^`\n]+?`?\s*$",
+    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
     flags=re.MULTILINE,
 )
+
+SHARED_FILE_KIND_LABELS: dict[str, str] = {
+    ".md": "Doc",
+    ".markdown": "Doc",
+    ".py": "Python",
+    ".c": "C",
+    ".cc": "C++",
+    ".cpp": "C++",
+    ".cxx": "C++",
+    ".h": "C/C++",
+    ".hpp": "C++",
+    ".cu": "CUDA",
+    ".cuh": "CUDA",
+    ".rs": "Rust",
+    ".sh": "Shell",
+    ".bash": "Shell",
+    ".zsh": "Shell",
+    ".sql": "SQL",
+    ".lua": "Lua",
+    ".json": "Config",
+    ".toml": "Config",
+    ".yaml": "Config",
+    ".yml": "Config",
+    ".csv": "Data",
+}
+
+
+def format_message_endpoint(raw: str, language: str, tr: object) -> str:
+    """Format `watchdogs/watchdog-1`, `workgroup:explorers`, or `global` into a clean human label."""
+    translate_fn = tr if callable(tr) else (lambda s: s)
+    cleaned = raw.strip()
+    if cleaned == "global":
+        return str(translate_fn("Team broadcast"))
+    if cleaned.startswith("workgroup:"):
+        wg = cleaned.removeprefix("workgroup:").strip()
+        return localize_workgroup_name(wg, "zh" if language == "zh" else "en")
+    if cleaned.startswith("member:"):
+        cleaned = cleaned.removeprefix("member:").strip()
+    if "/" in cleaned:
+        wg, agent = cleaned.split("/", 1)
+        wg_label = localize_workgroup_name(wg, "zh" if language == "zh" else "en")
+        return f"{wg_label} / `{agent}`"
+    return f"`{cleaned}`" if cleaned else "—"
 
 
 def format_shared_entry_title(details: ProgressDetails, entry: SharedDocEntry) -> str:
@@ -1029,7 +1112,7 @@ def format_shared_entry_title(details: ProgressDetails, entry: SharedDocEntry) -
 
 
 def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -> str:
-    """Build a concise `Message space` metadata badge without repeating `global` or `entry.title`."""
+    """Build a concise `Message space` metadata badge with file-type tags and message timestamps."""
     app = details.app
     size_part = entry.badge.rpartition(" · ")[2].strip() or entry.badge
     bits: list[str] = []
@@ -1039,6 +1122,8 @@ def format_shared_entry_badge(details: ProgressDetails, entry: SharedDocEntry) -
         if entry.latest_timestamp:
             bits.append(app.tr("latest {time}").format(time=entry.latest_timestamp))
     else:
+        if kind_key := SHARED_FILE_KIND_LABELS.get(entry.path.suffix.lower()):
+            bits.append(app.tr(kind_key))
         if entry.scope == "member" or (
             entry.scope == "workgroup" and not entry.group.startswith("workgroup:")
         ):

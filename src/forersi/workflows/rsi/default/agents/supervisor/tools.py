@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
+from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.experiment_report import (
@@ -218,12 +219,23 @@ async def create_workflow_candidate(
         valid_conditions = list(
             dict.fromkeys(m.condition for m in (measurements or ()) if m.status == "valid")
         )
+        is_zh = contains_cjk(
+            revision.task_submission.goal if revision is not None else submission.name
+        )
         item = ExplorationItem(
             **submission.model_dump(),
             status="mature",
             experiment_result="succeeded",
-            experiment_summary=f"Baseline workflow snapshot ({clean_source}).",
-            analysis_summary="Registered starting workflow baseline #0.",
+            experiment_summary=(
+                f"基线工作流快照（{clean_source}）。"
+                if is_zh
+                else f"Baseline workflow snapshot ({clean_source})."
+            ),
+            analysis_summary=(
+                "已登记初始工作流基线 #0。"
+                if is_zh
+                else "Registered starting workflow baseline #0."
+            ),
             measurements=list(measurements or ()),
             adopted_conditions=valid_conditions,
             workgroup_name=supervisor.workgroup.workgroup_name,
@@ -370,6 +382,7 @@ def commit_supervision_turn(
                     f"Candidate #{clean_obs} workflow directory failed load verification: {error}"
                 ) from error
 
+    revision = workflow.task.current_task
     clean_stop = (
         raw.confirmed_stop_condition.strip()
         if raw.confirmed_stop_condition and raw.confirmed_stop_condition.strip()
@@ -381,7 +394,6 @@ def commit_supervision_turn(
                 "`confirmed_stop_condition` may only be set with `action='promote_candidate'` "
                 "or `action='finish'`."
             )
-        revision = workflow.task.current_task
         declared = (
             revision.task_submission.constraints.stop_conditions if revision is not None else ()
         )
@@ -467,12 +479,20 @@ def commit_supervision_turn(
         resolved_obs = None if obs_item.status in ("mature", "retired") else clean_obs
         workflow.checkpoint.observing_candidate_id = resolved_obs
         if raw.action == "observe" and obs_item.status == "exploring":
+            is_zh = contains_cjk(
+                revision.task_submission.goal if revision is not None else obs_item.name
+            )
+            target_label = clean_inner or "inner"
             workflow.exploration_pool.update(
                 clean_obs,
                 status="experimenting",
                 experimenter_name=supervisor.agent_name,
                 experimenter_model=sup_cfg.model,
-                experiment_summary=f"Deployed onto inner session `{clean_inner or 'inner'}`.",
+                experiment_summary=(
+                    f"已部署至内层会话 `{target_label}`。"
+                    if is_zh
+                    else f"Deployed onto inner session `{target_label}`."
+                ),
                 record_entry=(
                     f"\n## Supervisor Inner Deployment\n\n"
                     f"Activated on inner session `{clean_inner or 'inner'}`.\n"

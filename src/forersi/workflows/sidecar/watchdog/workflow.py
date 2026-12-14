@@ -181,9 +181,9 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         exploration_id: str | None = None,
     ) -> str:
         """Render `template`, propagating parent/overlay prompt directories and context when attached."""
-        if (
-            self.attached_parent is not None or self.parent_prompts_dirs
-        ) and template.startswith(("common/", "auditor/")):
+        if (self.attached_parent is not None or self.parent_prompts_dirs) and template.startswith(
+            ("common/", "auditor/")
+        ):
             _ = exploration_id
             merged: dict[str, Any] = {
                 "session_directory": self.session_directory,

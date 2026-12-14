@@ -9,7 +9,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -70,6 +70,7 @@ const MENU_LABEL_ZH: &str = "菜单";
 const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 const RESUME_OPTIMISTIC_TTL: std::time::Duration = std::time::Duration::from_secs(6);
 const CONFIRM_FINISH_TTL: std::time::Duration = std::time::Duration::from_secs(4);
+const LEGACY_TRUNCATED_TOKEN_VALUE_LEN: usize = 80;
 
 static NEXT_UI_LANGUAGE_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -84,14 +85,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static OPTIMISTIC_VIEWED_INNER: std::cell::RefCell<Option<(String, String, std::time::Instant)>> =
         const { std::cell::RefCell::new(None) };
+    static RESOLVED_SESSION_DIRS: std::cell::RefCell<HashMap<String, String>> =
+        std::cell::RefCell::new(HashMap::new());
     #[cfg(test)]
     static TEST_UI_LANGUAGE_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::client::shell) struct ForeRsiControlBar<'a> {
-    pub(in crate::client::shell) session_dir: &'a str,
+    pub(in crate::client::shell) session_dir: Cow<'a, str>,
     pub(in crate::client::shell) can_resume: bool,
     pub(in crate::client::shell) can_pause: bool,
     pub(in crate::client::shell) can_finish: bool,
@@ -283,12 +286,95 @@ pub(in crate::client::shell) fn workflow_status_token(
     token(&pane.tokens, WORKFLOW_STATUS_TOKEN).filter(|value| !value.is_empty())
 }
 
+/// Recover a full session directory path when a legacy running terminal server clamped tokens at 80 chars.
+fn resolve_session_dir_token(raw: &str) -> Cow<'_, str> {
+    if raw.chars().count() != LEGACY_TRUNCATED_TOKEN_VALUE_LEN {
+        return Cow::Borrowed(raw);
+    }
+    if let Some(cached) = RESOLVED_SESSION_DIRS.with(|slot| slot.borrow().get(raw).cloned()) {
+        return Cow::Owned(cached);
+    }
+    let raw_path = std::path::Path::new(raw);
+    if raw_path.join("runtime").join("workflow.json").is_file() {
+        RESOLVED_SESSION_DIRS.with(|slot| {
+            slot.borrow_mut().insert(raw.to_owned(), raw.to_owned());
+        });
+        return Cow::Borrowed(raw);
+    }
+    let mut ancestor = raw_path.parent();
+    for _ in 0..8 {
+        if ancestor.is_some_and(std::path::Path::is_dir) {
+            break;
+        }
+        ancestor = ancestor.and_then(std::path::Path::parent);
+    }
+    let mut resolved: Option<String> = None;
+    if let Some(root_anc) = ancestor.filter(|p| p.is_dir()) {
+        let mut matches: Vec<(std::path::PathBuf, bool)> = Vec::new();
+        collect_truncated_session_matches(root_anc, raw, 8, &mut matches);
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        if matches.len() == 1 {
+            resolved = Some(matches[0].0.to_string_lossy().into_owned());
+        } else if matches.len() > 1 {
+            let mut running = matches.iter().filter(|(_, live)| *live);
+            if let (Some((only_live, _)), None) = (running.next(), running.next()) {
+                resolved = Some(only_live.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Some(found) = resolved {
+        RESOLVED_SESSION_DIRS.with(|slot| {
+            slot.borrow_mut().insert(raw.to_owned(), found.clone());
+        });
+        return Cow::Owned(found);
+    }
+    Cow::Borrowed(raw)
+}
+
+fn collect_truncated_session_matches(
+    dir: &std::path::Path,
+    raw_prefix: &str,
+    remaining_depth: usize,
+    out: &mut Vec<(std::path::PathBuf, bool)>,
+) {
+    if remaining_depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if !candidate.is_dir() {
+            continue;
+        }
+        let cand_str = candidate.to_string_lossy();
+        // Prune branches that already diverge from `raw_prefix`.
+        if cand_str.len() <= raw_prefix.len() {
+            if !raw_prefix.starts_with(cand_str.as_ref()) {
+                continue;
+            }
+        } else if !cand_str.starts_with(raw_prefix) {
+            continue;
+        }
+        let wf_file = candidate.join("runtime").join("workflow.json");
+        if cand_str.len() > raw_prefix.len() && wf_file.is_file() {
+            let is_running = std::fs::read_to_string(&wf_file).ok().is_some_and(|body| {
+                body.contains("\"state\": \"running\"") || body.contains("\"state\":\"running\"")
+            });
+            out.push((candidate, is_running));
+        } else {
+            collect_truncated_session_matches(&candidate, raw_prefix, remaining_depth - 1, out);
+        }
+    }
+}
+
 /// Return `<session_dir>` and active control flags advertised by `Work progress`.
 pub(in crate::client::shell) fn session_controls(
     snapshot: &ClientShellSnapshot,
 ) -> Option<ForeRsiControlBar<'_>> {
     let pane = progress_pane(snapshot)?;
-    let session_dir = token(&pane.tokens, SESSION_DIR_TOKEN)?;
+    let session_dir = resolve_session_dir_token(token(&pane.tokens, SESSION_DIR_TOKEN)?);
     let can_resume = progress_flag(pane, CAN_RESUME_TOKEN);
     let can_pause = progress_flag(pane, CAN_PAUSE_TOKEN);
     let can_finish = progress_flag(pane, CAN_FINISH_TOKEN);
@@ -321,7 +407,7 @@ pub(in crate::client::shell) fn session_controls(
 /// Return `<session_dir>` when `Work progress` advertises a resumable stopped/failed session.
 pub(in crate::client::shell) fn resumable_session_dir(
     snapshot: &ClientShellSnapshot,
-) -> Option<&str> {
+) -> Option<Cow<'_, str>> {
     session_controls(snapshot)
         .filter(|ctrl| ctrl.can_resume)
         .map(|ctrl| ctrl.session_dir)
@@ -518,21 +604,24 @@ struct InnerCatalogEntry<'a> {
     live: bool,
 }
 
-fn root_session_dir_for(snapshot: &ClientShellSnapshot) -> Option<&str> {
+fn root_session_dir_for(snapshot: &ClientShellSnapshot) -> Option<Cow<'_, str>> {
     let pane = progress_pane(snapshot)?;
     token(&pane.tokens, ROOT_SESSION_DIR_TOKEN)
         .filter(|s| !s.is_empty())
         .or_else(|| token(&pane.tokens, SESSION_DIR_TOKEN).filter(|s| !s.is_empty()))
+        .map(resolve_session_dir_token)
 }
 
 fn effective_viewed_inner_session(snapshot: &ClientShellSnapshot) -> Option<String> {
     let pane = progress_pane(snapshot)?;
     let reported = token(&pane.tokens, VIEWED_INNER_SESSION_TOKEN).unwrap_or("");
-    let root_dir = root_session_dir_for(snapshot).unwrap_or("");
+    let root_dir = root_session_dir_for(snapshot).unwrap_or(Cow::Borrowed(""));
     let optimistic = OPTIMISTIC_VIEWED_INNER.with(|slot| {
         let mut guard = slot.borrow_mut();
         match guard.as_ref() {
-            Some((dir, target, until)) if dir == root_dir && std::time::Instant::now() < *until => {
+            Some((dir, target, until))
+                if dir == root_dir.as_ref() && std::time::Instant::now() < *until =>
+            {
                 if target == reported {
                     *guard = None;
                     None
@@ -630,12 +719,18 @@ fn parse_inner_catalog(snapshot: &ClientShellSnapshot) -> Vec<InnerCatalogEntry<
             continue;
         }
         let mut fields = chunk.splitn(3, '|');
-        let name = fields.next().unwrap_or("").trim();
-        if name.is_empty() {
+        let (Some(raw_name), Some(raw_badge), Some(raw_live)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let live_flag = raw_live.trim();
+        if name.is_empty() || !matches!(live_flag, "0" | "1") {
             continue;
         }
-        let node_badge = fields.next().unwrap_or("").trim();
-        let live = fields.next().unwrap_or("0").trim() == "1";
+        let node_badge = raw_badge.trim();
+        let live = live_flag == "1";
         entries.push(InnerCatalogEntry {
             name,
             node_badge,
@@ -818,10 +913,10 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     };
     LAST_KITTY_SIGNAL.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let desired = (root_dir.to_owned(), kitty_active);
+        let desired = (root_dir.as_ref().to_owned(), kitty_active);
         if guard.as_ref() != Some(&desired) {
             let payload = if kitty_active { b"1\n" } else { b"0\n" };
-            if write_runtime_request(root_dir, ".client-kitty", payload).is_ok() {
+            if write_runtime_request(root_dir.as_ref(), ".client-kitty", payload).is_ok() {
                 *guard = Some(desired);
             }
         }
@@ -835,7 +930,7 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     if !progress.focused {
         return Vec::new();
     }
-    let overlay_path = std::path::Path::new(root_dir)
+    let overlay_path = std::path::Path::new(root_dir.as_ref())
         .join("runtime")
         .join(".charts-overlay.json");
     let Ok(meta) = std::fs::metadata(&overlay_path) else {
@@ -945,11 +1040,11 @@ pub(super) fn render_progress_shortcuts(
         if config.mouse_capture {
             if let Some(progress) = pane {
                 if viewed_inner.is_some() {
-                    if let Some(rdir) = root_dir {
+                    if let Some(ref rdir) = root_dir {
                         hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                             rect: brand_rect,
                             progress_pane_id: progress.pane_id.clone(),
-                            root_session_dir: rdir.to_owned(),
+                            root_session_dir: rdir.as_ref().to_owned(),
                             inner_session: None,
                             default_open: false,
                         });
@@ -1048,7 +1143,7 @@ pub(super) fn render_progress_shortcuts(
             hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                 rect: row,
                 progress_pane_id: pane.pane_id.clone(),
-                root_session_dir: rdir.to_owned(),
+                root_session_dir: rdir.into_owned(),
                 inner_session: None,
                 default_open: false,
             });
@@ -1301,10 +1396,10 @@ fn navigation_rows<'a>(
 
     if workflow_sidebar {
         let mut catalog = parse_inner_catalog(snapshot);
-        let has_authoritative_catalog = progress_pane(snapshot)
+        let has_complete_catalog = progress_pane(snapshot)
             .and_then(|pane| token(&pane.tokens, INNER_CATALOG_TOKEN))
-            .is_some();
-        if !has_authoritative_catalog {
+            .is_some_and(|raw| raw.chars().count() != LEGACY_TRUNCATED_TOKEN_VALUE_LEN);
+        if !has_complete_catalog {
             for extra in extra_inner_names {
                 if !catalog.iter().any(|entry| entry.name == extra) {
                     catalog.push(InnerCatalogEntry {
@@ -1774,7 +1869,7 @@ fn render_row(
                     hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                         rect: Rect::new(body_x, rect.y, rect.right() - body_x, rect.height),
                         progress_pane_id: progress.pane_id.clone(),
-                        root_session_dir: rdir.to_owned(),
+                        root_session_dir: rdir.into_owned(),
                         inner_session: Some((*name).to_owned()),
                         default_open: *default_open,
                     });
@@ -1825,7 +1920,7 @@ fn render_row(
                 hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
                     rect,
                     progress_pane_id: progress.pane_id.clone(),
-                    root_session_dir: rdir.to_owned(),
+                    root_session_dir: rdir.into_owned(),
                     inner_session: Some((*session_name).to_owned()),
                     default_open: *default_open,
                 });
@@ -2651,7 +2746,7 @@ fn render_fore_rsi_control_bar(
         return;
     }
     let is_zh = ui_language_is_chinese();
-    if is_session_resuming(ctrl.session_dir) {
+    if is_session_resuming(ctrl.session_dir.as_ref()) {
         let label = if is_zh {
             RESUMING_LABEL_ZH
         } else {
@@ -2669,7 +2764,7 @@ fn render_fore_rsi_control_bar(
         );
         return;
     }
-    if let Some(finishing) = session_stopping_mode(ctrl.session_dir) {
+    if let Some(finishing) = session_stopping_mode(ctrl.session_dir.as_ref()) {
         let label = match (finishing, is_zh) {
             (true, true) => FINISHING_LABEL_ZH,
             (true, false) => FINISHING_LABEL,
@@ -2709,7 +2804,7 @@ fn render_fore_rsi_control_bar(
     };
 
     let right_btn = if ctrl.can_finish {
-        let confirming = is_confirming_finish(ctrl.session_dir);
+        let confirming = is_confirming_finish(ctrl.session_dir.as_ref());
         let label = match (confirming, is_zh) {
             (true, true) => CONFIRM_FINISH_LABEL_ZH,
             (true, false) => CONFIRM_FINISH_LABEL,

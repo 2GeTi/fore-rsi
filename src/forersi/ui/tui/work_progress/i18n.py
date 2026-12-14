@@ -51,7 +51,9 @@ __all__ = [
     "compact_model_badge",
     "compact_node_owner_badge",
     "format_model_effort_badge",
+    "localize_knowledge_category",
     "localize_role_noun",
+    "localize_system_summary",
     "localize_workgroup_name",
     "measurement_parent_gains",
     "read_saved_agent_model",
@@ -337,6 +339,48 @@ def localize_role_noun(role: str, language: UiLanguage) -> str:
     if translated != role and not translated.endswith("者"):
         return f"{translated}者"
     return translated
+
+
+KNOWLEDGE_CATEGORIES_ZH: dict[str, str] = {
+    "evaluation": "评测与实验基建",
+    "speculative decoding": "投机解码",
+    "speculative-decoding": "投机解码",
+    "engineering": "工程与代码演进",
+    "architecture": "架构设计",
+    "kernels": "算子与内核",
+    "workflow": "工作流机制",
+    "optimization": "性能优化",
+    "algorithms": "算法与数学结构",
+    "systems": "系统与运行时",
+}
+
+BASELINE_SNAPSHOT_SUMMARY_RE = re.compile(r"^Baseline workflow snapshot \((.+)\)\.?$")
+DEPLOYED_INNER_SUMMARY_RE = re.compile(r"^Deployed onto inner session `?([^`.]+?)`?\.?$")
+AUDITING_NODES_SUMMARY_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
+
+
+def localize_knowledge_category(category_title: str, language: UiLanguage) -> str:
+    """Localize common English `knowledge_base/` category folder titles in Chinese UI."""
+    cleaned = category_title.strip()
+    if language != "zh" or not cleaned:
+        return cleaned
+    return KNOWLEDGE_CATEGORIES_ZH.get(cleaned.lower(), cleaned)
+
+
+def localize_system_summary(text: str, language: UiLanguage) -> str:
+    """Localize built-in runtime node summaries (`Baseline workflow snapshot`, `Deployed onto...`)."""
+    if language != "zh" or not text:
+        return text
+    stripped = text.strip()
+    if stripped == "Registered starting workflow baseline #0.":
+        return "已登记初始工作流基线 #0。"
+    if match := BASELINE_SNAPSHOT_SUMMARY_RE.match(stripped):
+        return f"基线工作流快照（{match.group(1)}）。"
+    if match := DEPLOYED_INNER_SUMMARY_RE.match(stripped):
+        return f"已部署至内层会话 `{match.group(1)}`。"
+    if match := AUDITING_NODES_SUMMARY_RE.match(stripped):
+        return f"正在审查 `{match.group(2)}` 中的 {match.group(1)} 个节点。"
+    return text
 
 
 def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
@@ -835,6 +879,17 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Branch stop reason": "分支停止原因",
     "{count} consecutive rounds without progress": "连续 {count} 轮无实质进展",
     "Paused": "已暂停",
+    "Running": "运行中",
+    "Completed": "已完成",
+    "Interrupted": "已中断",
+    "Best vs #0": "当前最优",
+    "{count} messages": "消息 {count} 条",
+    "{count} shared files": "共享基建 {count} 项",
+    "{count} knowledge articles": "知识沉淀 {count} 篇",
+    "Doc": "文档",
+    "Config": "配置",
+    "Data": "数据",
+    "Registered starting workflow baseline #0.": "已登记初始工作流基线 #0。",
     "New explorations paused": "新探索已暂停",
     "Stopped": "已停止",
     "{phase} ({state})": "{phase}（{state}）",

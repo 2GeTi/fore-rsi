@@ -19,7 +19,7 @@ impl ClientShellState {
                 .snapshot
                 .as_deref()
                 .and_then(super::render::sidebar_fore_rsi::resumable_session_dir)
-                .map(str::to_owned)
+                .map(std::borrow::Cow::into_owned)
             {
                 if super::render::sidebar_fore_rsi::request_workflow_resume(&session_dir).is_err() {
                     self.set_endpoint_error(
@@ -44,7 +44,7 @@ impl ClientShellState {
                 .and_then(super::render::sidebar_fore_rsi::session_controls)
                 .filter(|ctrl| ctrl.can_pause)
             {
-                let session_dir = ctrl.session_dir.to_owned();
+                let session_dir = ctrl.session_dir.into_owned();
                 if super::render::sidebar_fore_rsi::request_workflow_stop(&session_dir, false)
                     .is_err()
                 {
@@ -70,7 +70,7 @@ impl ClientShellState {
                 .and_then(super::render::sidebar_fore_rsi::session_controls)
                 .filter(|ctrl| ctrl.can_finish)
             {
-                let session_dir = ctrl.session_dir.to_owned();
+                let session_dir = ctrl.session_dir.into_owned();
                 if super::render::sidebar_fore_rsi::arm_or_confirm_workflow_finish(&session_dir)
                     && super::render::sidebar_fore_rsi::request_workflow_stop(&session_dir, true)
                         .is_err()

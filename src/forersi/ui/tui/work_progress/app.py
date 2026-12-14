@@ -553,6 +553,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             request.unlink(missing_ok=True)
         if not payload:
             return
+        if payload == "reload":
+            self.exit("reload")
+            return
         if payload == "root":
             if not self.view_stack:
                 return
@@ -1413,8 +1416,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     async def action_toggle_shared_entry(self, entry_key: str) -> None:
         """Expand or collapse one shared profile, runbook, or benchmark script inside `ProgressDetails`."""
-        if entry_key in self.details.expanded_shared_keys:
-            self.details.expanded_shared_keys.remove(entry_key)
+        entry = next((e for e in self.shared_entries if e.key == entry_key), None)
+        currently_open = (
+            self.details.is_shared_entry_expanded(entry)
+            if entry is not None
+            else (entry_key in self.details.expanded_shared_keys)
+        )
+        self.details.toggled_shared_keys.add(entry_key)
+        if currently_open:
+            self.details.expanded_shared_keys.discard(entry_key)
             self.details.show_selection()
             return
         self.details.expanded_shared_keys.add(entry_key)
@@ -1463,14 +1473,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details.node_tab = target_tab
         await self.select_node(target)
 
-    async def action_show_cost(self) -> None:
-        """Open the session-wide `Cost & usage` tab (`C` shortcut or `#session-cost` click)."""
-        self.details.tab = "cost-tab"
+    async def action_open_detail_tab(self, tab_id: str) -> None:
+        """Open a session-wide detail tab (`shared-tab`, `knowledge-tab`, `cost-tab`, `overview-tab`)."""
+        self.details.tab = tab_id
         self.details.pinned_session_tab = True
         self.apply_split()
         self.details.show_selection()
         if not self.details_visible:
             await self.action_toggle_details()
+        else:
+            await self.details.refresh_file()
+
+    async def action_show_cost(self) -> None:
+        """Open the session-wide `Cost & usage` tab (`C` shortcut or `#session-cost` click)."""
+        await self.action_open_detail_tab("cost-tab")
 
     # -------------------------------------------------------------------------
     # Single-row status + filter masthead, blocker diagnostics, and filtering

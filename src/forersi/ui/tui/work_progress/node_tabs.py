@@ -33,7 +33,6 @@ from .detail_widgets import (
     ProseText,
     clean_inline_latex,
     format_overview_number,
-    normalize_prose_markdown,
     split_balanced_chunks,
 )
 from .exploration_graph import STATUS_GLYPHS
@@ -47,6 +46,7 @@ from .i18n import (
     COLOR_SKY,
     classify_measurement_gain,
     compact_metric_unit,
+    localize_system_summary,
     resolve_node_agent_role,
     resolve_node_display_color,
     resolve_node_role_model,
@@ -82,10 +82,8 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     # Section 1: Outcome, adoption, or blocker callouts inside a quiet vertical rail.
     callout_blocks: list[RenderableType] = []
     if item.analysis_summary:
-        cleaned_conclusion = clean_inline_latex(
-            " ".join(normalize_prose_markdown(item.analysis_summary).split())
-        )
-        callout_blocks.append(ProseText(cleaned_conclusion))
+        localized_conclusion = localize_system_summary(item.analysis_summary, app.language)
+        callout_blocks.append(details.cached_markdown(localized_conclusion))
     meta_callout = ProseText()
     if item.adopted_conditions:
         append_meta_line(
@@ -167,11 +165,14 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
         )
         parts.append(outcome_heading)
         if outcome_expanded:
-            cleaned_outcome = clean_inline_latex(
-                " ".join(normalize_prose_markdown(item.experiment_summary).split())
-            )
+            localized_outcome = localize_system_summary(item.experiment_summary, app.language)
             parts.append(
-                DisclosureBody(MaxWidthBlock(ProseText(cleaned_outcome), max_width=PROSE_MAX_WIDTH))
+                DisclosureBody(
+                    MaxWidthBlock(
+                        details.cached_markdown(localized_outcome),
+                        max_width=PROSE_MAX_WIDTH,
+                    )
+                )
             )
     elif status == "experimenting" and not inactive:
         parts.append(Text(app.tr("Experiment running…"), style=f"bold {COLOR_SKY}"))
@@ -379,7 +380,13 @@ def render_node_subworkflows_section(
         "failed": app.tr("Failed"),
         "interrupted": app.tr("Interrupted"),
     }
-    grid = Table.grid(padding=(0, 2))
+    grid = Table(
+        box=None,
+        pad_edge=False,
+        show_header=False,
+        padding=(0, 2),
+        expand=False,
+    )
     grid.add_column(no_wrap=True)
     grid.add_column(no_wrap=True)
     grid.add_column(no_wrap=True)
@@ -396,7 +403,10 @@ def render_node_subworkflows_section(
                 meta=click_meta,
             ),
         )
-        wf_cell = Text(sess.workflow_name or "—", style="dim")
+        wf_label = (
+            sess.workflow_name if sess.workflow_name and sess.workflow_name != sess.name else "—"
+        )
+        wf_cell = Text(wf_label, style="dim")
 
         raw_st = "running" if sess.live else (sess.state or "completed")
         progress_bits: list[str] = [state_labels.get(raw_st, raw_st)]

@@ -88,7 +88,15 @@ def format_native_transcript(
                         tool_group.clear()
                     prompt_lines = [ln.strip() for ln in prompt.splitlines() if ln.strip()]
                     if prompt_lines:
-                        head = prompt_lines[0][:140]
+                        head_line = next(
+                            (
+                                ln.lstrip("# ").strip()
+                                for ln in prompt_lines
+                                if not ln.startswith("Read only the primary files")
+                            ),
+                            prompt_lines[0],
+                        )
+                        head = head_line[:140]
                         extra = (
                             f" \x1b[2m(+{len(prompt_lines) - 1} lines)\x1b[0m"
                             if len(prompt_lines) > 1

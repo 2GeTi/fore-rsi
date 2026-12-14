@@ -1231,11 +1231,22 @@ fn fore_rsi_confirms_live_ctrl_c_and_locks_window_topology() {
         assert!(active_shell.fore_rsi_stop_armed_until.is_some());
     }
 
-    // Once the live agent process exits (even if stale `running` metadata remains) or all
-    // workflow agent panes close, Ctrl+C exits immediately.
-    let mut exited_agent_snap = snap.clone();
-    exited_agent_snap.agents.clear();
-    state.set_snapshot(Box::new(exited_agent_snap));
+    // Zero-PTY headless worker panes have no interactive `agents` entries, so active
+    // `forersi_state = "running"` still arms confirmation until `forersi_workflow_status`
+    // transitions to a terminal/stopped state (or all workflow agent panes close).
+    let mut headless_running_snap = snap.clone();
+    headless_running_snap.agents.clear();
+    let mut headless_shell = ClientShellState::new(make_progress_config());
+    headless_shell.set_snapshot(Box::new(headless_running_snap.clone()));
+    headless_shell.set_pane_surface(surface());
+    assert!(headless_shell.handle_input_bytes(&[0x03]).exit.is_none());
+    assert!(headless_shell.fore_rsi_stop_armed_until.is_some());
+
+    let mut stopped_wf_snap = headless_running_snap;
+    stopped_wf_snap.panes[0]
+        .tokens
+        .push(("forersi_workflow_status".into(), "stopped".into()));
+    state.set_snapshot(Box::new(stopped_wf_snap));
     let exited_agent_ctrl_c = state.handle_input_bytes(&[0x03]);
     assert_eq!(
         exited_agent_ctrl_c.exit,
@@ -1802,6 +1813,92 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
                 .expect("written root view request"),
             "root\n"
         );
+
+        // Legacy 80-char server token truncation recovery: when a running server truncated
+        // `forersi_root_session_dir` (> 80 chars) and `forersi_inner_catalog` at 80 chars,
+        // the client resolves the real sibling session directory containing `runtime/workflow.json`,
+        // omits partial trailing catalog fragments, and recovers mounted `forersi_inner_session` panes.
+        let _ = std::fs::remove_file(resume_session_dir.join("runtime").join(".view-request"));
+        let outputs_parent = resume_session_dir.join("outputs");
+        let min_leaf_pad = 86_usize.saturating_sub(
+            outputs_parent
+                .to_string_lossy()
+                .chars()
+                .count()
+                .saturating_add(1),
+        );
+        let leaf_name = format!(
+            "rsi-inference-pro6000-qwen4{}",
+            "-x".repeat(min_leaf_pad.saturating_sub(27).div_ceil(2))
+        );
+        let full_long_session_dir = outputs_parent.join(leaf_name);
+        std::fs::create_dir_all(full_long_session_dir.join("runtime"))
+            .expect("create long session runtime dir");
+        std::fs::write(
+            full_long_session_dir.join("runtime").join("workflow.json"),
+            "{\"state\": \"running\"}\n",
+        )
+        .expect("write long session workflow.json");
+        let full_long_str = full_long_session_dir.to_string_lossy().into_owned();
+        assert!(full_long_str.chars().count() > 80, "{full_long_str}");
+        let truncated_dir: String = full_long_str.chars().take(80).collect();
+        if std::path::Path::new(&truncated_dir) != resume_session_dir {
+            let _ = std::fs::remove_dir_all(&truncated_dir);
+        }
+        let full_catalog =
+            "inner-live|#1|1;rsi-inference-5h|#0|0;sglang-a100-5h-600|#0|0;inner-old|#0|0-----";
+        let truncated_catalog: String = full_catalog.chars().take(80).collect();
+        assert!(
+            truncated_catalog.ends_with(";inner-") || !truncated_catalog.ends_with("|0"),
+            "{truncated_catalog}"
+        );
+        let mut trunc_snap = state.snapshot.as_deref().expect("snapshot").clone();
+        trunc_snap.revision = 6;
+        trunc_snap.panes[0].tokens.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "forersi_session_dir" | "forersi_root_session_dir" | "forersi_inner_catalog"
+            )
+        });
+        trunc_snap.panes[0]
+            .tokens
+            .push(("forersi_session_dir".into(), truncated_dir.clone()));
+        trunc_snap.panes[0]
+            .tokens
+            .push(("forersi_root_session_dir".into(), truncated_dir.clone()));
+        trunc_snap.panes[0]
+            .tokens
+            .push(("forersi_inner_catalog".into(), truncated_catalog));
+        let mut trunc_surface = surface();
+        trunc_surface.projection_revision = 6;
+        state.set_snapshot(Box::new(trunc_snap));
+        state.set_pane_surface(trunc_surface);
+        let trunc_frame = state.compose(106, 44).expect("compose truncated rsi").frame;
+        let trunc_text = rendered_lines(&trunc_frame).join("\n");
+        // Mounted `inner-old` is recovered via `forersi_inner_session`, without any ghost partial row.
+        assert!(trunc_text.contains("inner-old"), "{trunc_text}");
+        let trunc_inner_switch = state
+            .hits
+            .fore_rsi_view_switches
+            .iter()
+            .find(|h| h.inner_session.as_deref() == Some("inner-live"))
+            .expect("truncated inner-live view switch")
+            .rect;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: trunc_inner_switch.x + 1,
+            row: trunc_inner_switch.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(full_long_session_dir.join("runtime").join(".view-request"))
+                .expect("recovered long session .view-request"),
+            "inner:inner-live\n"
+        );
+        assert!(!std::path::Path::new(&truncated_dir)
+            .join("runtime")
+            .join(".view-request")
+            .exists());
 
         // Right-click context menu and Prefix mode bar also localize in Chinese.
         let pane_rect = state.hits.panes[0].rect;

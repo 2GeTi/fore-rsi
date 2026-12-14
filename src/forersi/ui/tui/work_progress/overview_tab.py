@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
@@ -52,6 +53,7 @@ from .i18n import (
     classify_measurement_gain,
     compact_metric_unit,
     compact_node_owner_badge,
+    localize_system_summary,
     resolve_node_display_color,
 )
 
@@ -70,6 +72,10 @@ __all__ = [
 GOAL_COLLAPSE_CELLS = 168
 GOAL_PREVIEW_CELLS = 176
 OVERVIEW_NOTE_CELLS = 168
+REDUNDANT_NODE_LEAD_RE = re.compile(
+    r"^(?:节点|Node)\s*#\d+(?:\s*[（(](?:父节点|Parents?|源自)\s*#[^）)]+[）)])?\s*[:：，,]?\s*",
+    flags=re.IGNORECASE,
+)
 
 OVERVIEW_STATUS_ORDER: tuple[DisplayStatus, ...] = (
     "mature",
@@ -153,6 +159,13 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     )
                 )
 
+    # Section 2a: Compact clickable workspace digest (`当前最优` + `消息` / `共享基建` / `知识沉淀`).
+    active_conditions = active_benchmark_conditions(details)
+    if digest_row := render_overview_digest(details, active_conditions):
+        if parts:
+            parts.append(Text(""))
+        parts.append(MaxWidthBlock(digest_row, max_width=TABLE_MAX_WIDTH, indent="  "))
+
     # Section 2b: Subordinate subworkflows and task sessions.
     inner_sessions = (
         getattr(app, "root_inner_sessions", ()) if getattr(app, "is_root_view", True) else ()
@@ -167,12 +180,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         )
         parts.append(inner_heading)
         if inner_expanded:
-            sess_grid = Table.grid(padding=(0, 2))
-            sess_grid.add_column(no_wrap=True)
-            sess_grid.add_column(no_wrap=True)
-            sess_grid.add_column(no_wrap=True)
-            sess_grid.add_column(no_wrap=True)
-            sess_grid.add_column(no_wrap=True)
+            avail_w = min(TABLE_MAX_WIDTH, details.available_content_width())
             state_labels = {
                 "running": app.tr("Running"),
                 "stopped": app.tr("Paused"),
@@ -181,31 +189,40 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                 "failed": app.tr("Failed"),
                 "interrupted": app.tr("Interrupted"),
             }
+            prepared_rows: list[tuple[Text, Text, str, str, bool, Text, Text]] = []
+            max_name_w = 0
+            max_wf_w = 0
+            max_prog_w = 0
+            open_label = app.tr("Open →")
+            open_w = display_cell_len(open_label)
             for sess in inner_sessions:
                 ret_node = sess.primary_node_id or ""
                 click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {ret_node!r})"}
+                name_txt = f"  {'● ' if sess.live else '○ '}{sess.name}"
+                max_name_w = max(max_name_w, display_cell_len(name_txt))
                 name_cell = Text("  ")
-                dot = "● " if sess.live else "○ "
                 name_cell.append(
-                    f"{dot}{sess.name}",
+                    name_txt[2:],
                     style=Style(
                         color=COLOR_SKY if sess.live else COLOR_BLUE,
                         bold=True,
                         meta=click_meta,
                     ),
                 )
-                wf_cell = Text(sess.workflow_name or "—", style="dim")
-                node_cell = Text()
-                if sess.node_ids:
-                    chain = " → ".join(f"#{nid}" for nid in sess.node_ids)
-                    node_cell.append(chain, style=f"bold {COLOR_BLUE}" if sess.live else "dim")
-                    if sess.primary_node_name:
-                        clean_nm = " ".join(sess.primary_node_name.split())
-                        if len(clean_nm) > 28:
-                            clean_nm = clean_nm[:27] + "…"
-                        node_cell.append(f" {clean_nm}", style="" if sess.live else "dim")
-                else:
-                    node_cell.append("—", style="dim")
+                wf_label = (
+                    sess.workflow_name
+                    if sess.workflow_name and sess.workflow_name != sess.name
+                    else "—"
+                )
+                max_wf_w = max(max_wf_w, display_cell_len(wf_label))
+                wf_cell = Text(wf_label, style="dim")
+
+                chain = " → ".join(f"#{nid}" for nid in sess.node_ids) if sess.node_ids else ""
+                clean_nm = (
+                    " ".join(sess.primary_node_name.split())
+                    if (sess.node_ids and sess.primary_node_name)
+                    else ""
+                )
 
                 progress_parts = [state_labels.get(sess.state, sess.state or "—")]
                 if sess.inner_node_count > 0:
@@ -222,18 +239,51 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     progress_parts.append(
                         app.tr("{count} articles").format(count=sess.knowledge_count)
                     )
-                prog_cell = Text(
-                    " · ".join(progress_parts), style=COLOR_SKY if sess.live else "dim"
-                )
+                prog_txt = " · ".join(progress_parts)
+                max_prog_w = max(max_prog_w, display_cell_len(prog_txt))
+                prog_cell = Text(prog_txt, style=COLOR_SKY if sess.live else "dim")
                 open_cell = Text(
-                    app.tr("Open →"),
+                    open_label,
                     style=Style(color=COLOR_BLUE, meta=click_meta),
                 )
-                sess_grid.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
-            parts.append(MaxWidthBlock(sess_grid, max_width=TABLE_MAX_WIDTH))
+                prepared_rows.append(
+                    (name_cell, wf_cell, chain, clean_nm, sess.live, prog_cell, open_cell)
+                )
+
+            fixed_w = max_name_w + max_wf_w + max_prog_w + open_w
+            col_gap = 2 if fixed_w + 16 + 22 <= avail_w else 1
+            node_budget = max(10, avail_w - fixed_w - 4 * (col_gap * 2))
+            sess_table = Table(
+                box=None,
+                pad_edge=False,
+                show_header=False,
+                padding=(0, col_gap),
+                expand=False,
+            )
+            for _ in range(5):
+                sess_table.add_column(no_wrap=True)
+            for (
+                name_cell,
+                wf_cell,
+                chain,
+                clean_nm,
+                is_live,
+                prog_cell,
+                open_cell,
+            ) in prepared_rows:
+                node_cell = Text(no_wrap=True)
+                if chain:
+                    node_cell.append(chain, style=f"bold {COLOR_BLUE}" if is_live else "dim")
+                    rem = node_budget - display_cell_len(chain) - 1
+                    if clean_nm and rem >= 4:
+                        nm_snip, _ = summarize_lead_text(clean_nm, rem)
+                        node_cell.append(f" {nm_snip}", style="" if is_live else "dim")
+                else:
+                    node_cell.append("—", style="dim")
+                sess_table.add_row(name_cell, wf_cell, node_cell, prog_cell, open_cell)
+            parts.append(MaxWidthBlock(sess_table, max_width=avail_w))
 
     # Section 3: Condition-grouped benchmark tables (shown when numeric measurements exist).
-    active_conditions = active_benchmark_conditions(details)
     if active_conditions:
         measurement_blocks = render_overview_measurements(details, active_conditions, items)
         if measurement_blocks:
@@ -253,6 +303,90 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         parts.append(Text(app.empty_message(), style="dim"))
 
     return Group(*parts)
+
+
+def render_overview_digest(
+    details: ProgressDetails,
+    active_conditions: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]],
+) -> Text | None:
+    """Build a compact clickable bar surfacing top measured gain and shared/knowledge counts."""
+    app = details.app
+    pills: list[Text] = []
+
+    if active_conditions:
+        _, primary_series = active_conditions[0]
+        if primary_series:
+            key, observations = primary_series[0]
+            _, metric, _, _ = key
+            baseline = app.baselines.get(key)
+            best_obs: Observation | None = None
+            best_gain: float | None = None
+            for obs in observations:
+                if obs.exploration_id == BASELINE_ID or obs.measurement.status != "valid":
+                    continue
+                gain = improvement_percent(obs.measurement, baseline)
+                if gain is not None and gain > 0.05 and (best_gain is None or gain > best_gain):
+                    best_gain = gain
+                    best_obs = obs
+            if best_obs is not None and best_gain is not None:
+                best_pill = Text()
+                best_pill.append(f"{app.tr('Best vs #0')} ", style="dim")
+                val_txt = (
+                    format_overview_number(best_obs.measurement.value)
+                    if best_obs.measurement.value is not None
+                    else ""
+                )
+                gain_txt = format_improvement_percent(best_gain)
+                click_best = {
+                    "@click": f"app.jump_to_node({best_obs.exploration_id!r}, 'experiment')"
+                }
+                best_pill.append(
+                    f"#{best_obs.exploration_id}",
+                    style=Style(color=COLOR_GREEN, bold=True, meta=click_best),
+                )
+                best_pill.append(
+                    f" {metric} {val_txt} ({gain_txt})",
+                    style=Style(color=COLOR_GREEN, meta=click_best),
+                )
+                pills.append(best_pill)
+
+    shared_entries = getattr(app, "shared_entries", ())
+    msg_total = sum(e.message_count for e in shared_entries if e.is_message_channel)
+    shared_files_total = sum(1 for e in shared_entries if not e.is_message_channel)
+    kb_total = len(getattr(app, "knowledge_entries", ())) + len(
+        getattr(app, "meta_knowledge_entries", ())
+    )
+    shared_click = {"@click": "app.open_detail_tab('shared-tab')"}
+    if msg_total > 0:
+        p = Text()
+        p.append(
+            app.tr("{count} messages").format(count=msg_total),
+            style=Style(color=COLOR_BLUE, meta=shared_click),
+        )
+        pills.append(p)
+    if shared_files_total > 0:
+        p = Text()
+        p.append(
+            app.tr("{count} shared files").format(count=shared_files_total),
+            style=Style(color=COLOR_BLUE, meta=shared_click),
+        )
+        pills.append(p)
+    if kb_total > 0:
+        p = Text()
+        p.append(
+            app.tr("{count} knowledge articles").format(count=kb_total),
+            style=Style(color=COLOR_BLUE, meta={"@click": "app.open_detail_tab('knowledge-tab')"}),
+        )
+        pills.append(p)
+
+    if not pills:
+        return None
+    bar = ProseText()
+    for idx, pill in enumerate(pills):
+        if idx > 0:
+            bar.append("   ·   ", style="dim")
+        bar.append_text(pill)
+    return bar
 
 
 def active_benchmark_conditions(
@@ -793,7 +927,11 @@ def format_overview_item_summary(
         )
         summary.append(adopted_label, style=f"bold {COLOR_GREEN}")
 
-    raw_note = strip_markdown_inline(item.experiment_summary or item.analysis_summary or "")
+    localized_note = localize_system_summary(
+        item.experiment_summary or item.analysis_summary or "",
+        app.language,
+    )
+    raw_note = REDUNDANT_NODE_LEAD_RE.sub("", strip_markdown_inline(localized_note)).strip()
     if raw_note:
         snippet, truncated = summarize_lead_text(raw_note, OVERVIEW_NOTE_CELLS)
         if summary:

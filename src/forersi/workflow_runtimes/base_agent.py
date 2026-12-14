@@ -1404,7 +1404,7 @@ async def send_team_message(
       - `scope="global"`: visible across all working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`; persisted to `shared/messages/global.md`).
       - `scope="member"`: visible to one teammate (`target="<workgroup>/<agent>"` or `"<agent>"`; persisted to `shared/messages/direct/<workgroup>--<agent>.md`).
 
-    Keep messages concise and actionable (verified hosts/locks/warm services, falsified hypotheses, or shared `shared/` tool paths); leave `urgent=False` unless running recipients must act mid-turn, and never send conversational acknowledgments.
+    Keep every message effortless for human operators and teammates to scan in seconds: write in the natural language of the user's task, lead with a 1-sentence plain-language takeaway (what changed or was proven and who can use it), follow with at most 3–4 short bullets carrying key numbers or `shared/` paths, put lengthy tables or runbooks in `shared/` files rather than pasting walls of text into message channels, leave `urgent=False` unless running recipients must act mid-turn, and never send conversational acknowledgments.
     """
     from mcp.server.mcpserver.exceptions import ToolError
 
