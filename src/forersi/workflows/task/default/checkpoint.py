@@ -77,6 +77,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     explorer_name: str
     dormant: bool = False
     idle_search: bool = False
+    awaiting_experiment_id: str | None = None
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
     stage: ExplorerSlotStage = "select_direction"

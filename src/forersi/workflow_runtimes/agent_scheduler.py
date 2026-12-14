@@ -458,14 +458,29 @@ class AgentScheduler:
                     )
             updated[role] = merged_role or {(self.default_harness, None, None): 1}
 
+        configured_models: set[tuple[CanonicalHarness, str | None]] = {
+            (settings[0], settings[1])
+            for role, rq in updated.items()
+            if role not in self.entry_roles
+            for settings in rq
+        }
+        configured_harnesses: set[CanonicalHarness] = {h for h, _ in configured_models}
+
         async with self.scheduler_condition:
             yield
             prior_exhausted = set(self.exhausted_models)
             prior_harnesses = dict(self.exhausted_harnesses)
-            self.exhausted_models -= refreshed_models
-            for rh, rm in refreshed_models:
+            stale_models = {
+                pair
+                for pair in self.exhausted_models
+                if pair in refreshed_models or pair not in configured_models
+            }
+            self.exhausted_models -= stale_models
+            for rh, rm in stale_models:
                 self.exhausted_reasons.pop((rh, rm), None)
-                self.exhausted_harnesses.pop(rh, None)
+            for rh in list(self.exhausted_harnesses):
+                if any(h == rh for h, _ in refreshed_models) or rh not in configured_harnesses:
+                    self.exhausted_harnesses.pop(rh, None)
             subagents_changed = self.subagent_limits != updated_subagents
             self.subagent_limits = updated_subagents
             next_window = (

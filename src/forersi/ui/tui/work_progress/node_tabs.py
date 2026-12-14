@@ -491,9 +491,15 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
         section_key="node:measurements",
         subtitle=str(len(item.measurements)),
     )
-    blocks: list[RenderableType] = [meas_heading]
     if not meas_expanded:
-        return blocks
+        return [meas_heading]
+    from .overview_tab import build_measurement_color_legend
+
+    meas_bar = Table.grid(expand=True)
+    meas_bar.add_column(no_wrap=True)
+    meas_bar.add_column(justify="right", no_wrap=True)
+    meas_bar.add_row(meas_heading, build_measurement_color_legend(app.tr))
+    blocks: list[RenderableType] = [MaxWidthBlock(meas_bar, max_width=avail_width)]
     if single_condition_name:
         blocks.append(Text(f"  ◆ {single_condition_name}", style=f"bold {COLOR_BLUE}"))
 
@@ -636,12 +642,7 @@ def format_measured_value_cell(details: ProgressDetails, result: ExperimentMetri
         )
         return Text(val_str, style=COLOR_ROSE, no_wrap=True)
     if result.status == "reference":
-        status_label = app.tr("Screening / partial")
-        val_str = (
-            status_label
-            if result.value is None
-            else f"{format_overview_number(result.value)} ({status_label})"
-        )
+        val_str = "—" if result.value is None else format_overview_number(result.value)
         return Text(val_str, style=COLOR_AMBER, no_wrap=True)
     return Text(
         "—" if result.value is None else format_overview_number(result.value),
@@ -718,7 +719,7 @@ def format_reference_comparison_cell(
     assert ref_value is not None
     ref_str = format_overview_number(ref_value)
     if ref_status == "reference":
-        return Text(f"({ref_str} {app.tr('ref')})", style="dim", no_wrap=True)
+        return Text(f"({ref_str})", style=COLOR_AMBER, no_wrap=True)
     if ref_note:
         ref_str = f"{ref_str}·{ref_note}"
 

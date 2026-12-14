@@ -305,6 +305,9 @@ def plan_reference_adoption(
             and anc.code_workspace_path
             and Path(anc.code_workspace_path).is_dir()
         ]
+        if not item.code_workspace_path and not patch_candidate.is_file() and candidate_bases:
+            resolved_sources[old_id] = (candidate_bases[0], None)
+            continue
         reconstruct_base = next(
             (
                 base

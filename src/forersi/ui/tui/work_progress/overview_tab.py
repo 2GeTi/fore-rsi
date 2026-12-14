@@ -59,7 +59,6 @@ from .i18n import (
 from .resource_status import (
     InnerExperimentPulse,
     read_inner_experiment_pulse,
-    read_resource_telemetry,
 )
 
 if TYPE_CHECKING:
@@ -246,14 +245,9 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     )
                 )
 
-    # Section 2a: Compact clickable workspace digest (`当前最优` + `消息` / `共享基建` / `知识沉淀`).
     active_conditions = active_benchmark_conditions(details)
-    if digest_row := render_overview_digest(details, active_conditions):
-        if parts:
-            parts.append(Text(""))
-        parts.append(MaxWidthBlock(digest_row, max_width=TABLE_MAX_WIDTH, indent="  "))
 
-    # Section 2a2: Live inner experiment dashboard on Layer-2 outer RSI sessions.
+    # Section 2a: Live inner experiment dashboard on Layer-2 outer RSI sessions.
     is_root = getattr(app, "is_root_view", True)
     inner_pulse = read_inner_experiment_pulse(app.session_directory) if is_root else None
     if inner_pulse is not None:
@@ -398,114 +392,21 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     return Group(*parts)
 
 
-def render_overview_digest(
-    details: ProgressDetails,
-    active_conditions: list[tuple[str, list[tuple[ComparisonKey, list[Observation]]]]],
-) -> Text | None:
-    """Build a compact clickable bar surfacing top measured gain and shared/knowledge counts."""
-    app = details.app
-    pills: list[Text] = []
-
-    if active_conditions:
-        _, primary_series = active_conditions[0]
-        if primary_series:
-            key, observations = primary_series[0]
-            _, metric, _, _ = key
-            baseline = app.baselines.get(key)
-            best_obs: Observation | None = None
-            best_gain: float | None = None
-            for obs in observations:
-                if obs.exploration_id == BASELINE_ID or obs.measurement.status != "valid":
-                    continue
-                gain = improvement_percent(obs.measurement, baseline)
-                if gain is not None and gain > 0.05 and (best_gain is None or gain > best_gain):
-                    best_gain = gain
-                    best_obs = obs
-            if best_obs is not None and best_gain is not None:
-                best_pill = Text()
-                best_pill.append(f"{app.tr('Best vs #0')} ", style="dim")
-                val_txt = (
-                    format_overview_number(best_obs.measurement.value)
-                    if best_obs.measurement.value is not None
-                    else ""
-                )
-                gain_txt = format_improvement_percent(best_gain)
-                click_best = {
-                    "@click": f"app.jump_to_node({best_obs.exploration_id!r}, 'experiment')"
-                }
-                best_pill.append(
-                    f"#{best_obs.exploration_id}",
-                    style=Style(color=COLOR_GREEN, bold=True, meta=click_best),
-                )
-                best_pill.append(
-                    f" {metric} {val_txt} ({gain_txt})",
-                    style=Style(color=COLOR_GREEN, meta=click_best),
-                )
-                pills.append(best_pill)
-
-    resources = read_resource_telemetry(app.session_directory, app.items)
-    if resources.configured_count > 0:
-        res_pill = Text()
-        res_pill.append(f"{app.tr('Compute slots')} ", style="dim")
-        res_txt = (
-            app.tr("{online} online · {busy} in use ({total} total)").format(
-                online=resources.online_count,
-                busy=resources.in_use_count,
-                total=resources.configured_count,
-            )
-            if resources.configured_count != resources.online_count
-            else app.tr("{online} online · {busy} in use").format(
-                online=resources.online_count,
-                busy=resources.in_use_count,
-            )
+def build_measurement_color_legend(tr: Callable[[str], str]) -> Text:
+    """Build a quiet 1-line color legend (`有效提升`, `快筛参考`, `回退/失败`) for metric tables."""
+    legend = Text(no_wrap=True)
+    for idx, (color, key) in enumerate(
+        (
+            (COLOR_GREEN, "Improved"),
+            (COLOR_AMBER, "Screen reference"),
+            (COLOR_ROSE, "Regressed / failed"),
         )
-        res_pill.append(
-            res_txt,
-            style=Style(
-                color=COLOR_GREEN if resources.in_use_count > 0 else COLOR_SKY,
-                bold=resources.in_use_count > 0,
-                meta={"@click": "app.open_detail_tab('cost-tab')"},
-            ),
-        )
-        pills.append(res_pill)
-
-    shared_entries = getattr(app, "shared_entries", ())
-    msg_total = sum(e.message_count for e in shared_entries if e.is_message_channel)
-    shared_files_total = sum(1 for e in shared_entries if not e.is_message_channel)
-    kb_total = len(getattr(app, "knowledge_entries", ())) + len(
-        getattr(app, "meta_knowledge_entries", ())
-    )
-    shared_click = {"@click": "app.open_detail_tab('shared-tab')"}
-    if msg_total > 0:
-        p = Text()
-        p.append(
-            app.tr("{count} messages").format(count=msg_total),
-            style=Style(color=COLOR_BLUE, meta=shared_click),
-        )
-        pills.append(p)
-    if shared_files_total > 0:
-        p = Text()
-        p.append(
-            app.tr("{count} shared files").format(count=shared_files_total),
-            style=Style(color=COLOR_BLUE, meta=shared_click),
-        )
-        pills.append(p)
-    if kb_total > 0:
-        p = Text()
-        p.append(
-            app.tr("{count} knowledge articles").format(count=kb_total),
-            style=Style(color=COLOR_BLUE, meta={"@click": "app.open_detail_tab('knowledge-tab')"}),
-        )
-        pills.append(p)
-
-    if not pills:
-        return None
-    bar = ProseText()
-    for idx, pill in enumerate(pills):
+    ):
         if idx > 0:
-            bar.append("   ·   ", style="dim")
-        bar.append_text(pill)
-    return bar
+            legend.append("   ")
+        legend.append("● ", style=color)
+        legend.append(tr(key), style="dim")
+    return legend
 
 
 def render_inner_experiment_pulse(
@@ -514,7 +415,7 @@ def render_inner_experiment_pulse(
 ) -> list[RenderableType]:
     """Render live inner experiment frontier metrics, GPU slots, and active runs on Layer-2 `Overview`."""
     app = details.app
-    subtitle = f"{pulse.session_name} · " + app.tr("{mature} mature / {total} nodes").format(
+    subtitle = f"{pulse.session_name}   " + app.tr("{mature} mature / {total} nodes").format(
         mature=pulse.mature_count,
         total=pulse.total_count,
     )
@@ -535,7 +436,7 @@ def render_inner_experiment_pulse(
         style=Style(color=COLOR_SKY, bold=True, meta=open_meta),
     )
     if pulse.observing_candidate_id:
-        strip.append("  ·  ", style="dim")
+        strip.append("   ", style="dim")
         strip.append(
             app.tr("Active workflow #{cid}").format(cid=pulse.observing_candidate_id),
             style=Style(
@@ -553,8 +454,8 @@ def render_inner_experiment_pulse(
     if pulse.queued_count > 0:
         stat_bits.append(app.tr("{count} queued").format(count=pulse.queued_count))
     if stat_bits:
-        strip.append("  ·  ", style="dim")
-        strip.append(" · ".join(stat_bits))
+        strip.append("   ", style="dim")
+        strip.append("  ".join(stat_bits))
     strip.append("   ")
     strip.append(
         app.tr("Open experiments →"),
@@ -725,12 +626,16 @@ def render_overview_measurements(
         app.tr("Benchmark comparison"),
         section_key="overview:benchmark",
     )
+    header_right = Text(no_wrap=True)
+    header_right.append_text(build_measurement_color_legend(app.tr))
+    header_right.append("    ")
+    header_right.append_text(build_chart_kind_selector(active_kind=active_kind, tr=app.tr))
     header_bar = Table.grid(expand=True)
     header_bar.add_column(no_wrap=True)
     header_bar.add_column(justify="right", no_wrap=True)
     header_bar.add_row(
         bench_heading,
-        build_chart_kind_selector(active_kind=active_kind, tr=app.tr),
+        header_right,
     )
     blocks.append(header_bar)
     if not bench_expanded:
@@ -922,7 +827,7 @@ def format_overview_metric_cell(
         return Text(app.tr("Failed"), style=COLOR_ROSE, no_wrap=True)
     if measurement.status == "reference":
         val = format_overview_number(measurement.value) if measurement.value is not None else "—"
-        return Text(f"{val} ({app.tr('ref')})", style=COLOR_AMBER, no_wrap=True)
+        return Text(val, style=COLOR_AMBER, no_wrap=True)
 
     val_str = format_overview_number(measurement.value) if measurement.value is not None else "—"
     gain = improvement_percent(measurement, baseline)

@@ -1458,8 +1458,21 @@ def build_agent_team_snapshot(
                 if not isinstance(entry, Mapping):
                     continue
                 ex = str(entry.get("explorer_name") or "")
-                stage = str(entry.get("stage") or "") or None
-                item_id = str(entry["item_id"]) if entry.get("item_id") is not None else None
+                awaiting_id = (
+                    str(entry["awaiting_experiment_id"])
+                    if entry.get("awaiting_experiment_id") is not None
+                    else None
+                )
+                stage = (
+                    "await_experiment"
+                    if awaiting_id is not None
+                    else (str(entry.get("stage") or "") or None)
+                )
+                item_id = (
+                    awaiting_id
+                    if awaiting_id is not None
+                    else (str(entry["item_id"]) if entry.get("item_id") is not None else None)
+                )
                 if ex:
                     slot_meta[ex] = (stage, item_id)
                     saved_members["explorers", ex] = ("Explorer", "paused")

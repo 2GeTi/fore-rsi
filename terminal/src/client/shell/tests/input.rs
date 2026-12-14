@@ -1578,6 +1578,38 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let auth_text = rendered_lines(&auth_frame).join("\n");
         assert!(auth_text.contains("coordinator  需登录"), "{auth_text}");
 
+        // When `forersi_session_dir` is present (`⚙ 账号与预算` visible), `auth_required` routes
+        // `(需登录)` exclusively onto `! 账号与预算 (需登录)` rather than member rows.
+        state.overlay = None;
+        let mut budget_auth_snap = snap.clone();
+        budget_auth_snap.panes[0].tokens.push((
+            "forersi_session_dir".into(),
+            temp_dir
+                .join("auth-budget-session")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        budget_auth_snap.panes[1]
+            .tokens
+            .retain(|(k, _)| k != "forersi_state");
+        budget_auth_snap.panes[1]
+            .tokens
+            .push(("forersi_state".into(), "auth_required".into()));
+        let mut budget_auth_surface = surface();
+        budget_auth_surface.projection_revision = budget_auth_snap.revision;
+        state.set_snapshot(Box::new(budget_auth_snap));
+        state.set_pane_surface(budget_auth_surface);
+        let budget_auth_frame = state
+            .compose(106, 30)
+            .expect("compose budget-bar auth-required sidebar")
+            .frame;
+        let budget_auth_text = rendered_lines(&budget_auth_frame).join("\n");
+        assert!(
+            budget_auth_text.contains("! 账号与预算 (需登录)")
+                && !budget_auth_text.contains("coordinator  需登录"),
+            "{budget_auth_text}"
+        );
+
         // Advertising a resumable session pins workflow status + `▶ 恢复运行` above the footer.
         let resume_session_dir = temp_dir.join("resumable-session");
         snap.panes[0].tokens.push((

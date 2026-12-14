@@ -175,6 +175,9 @@ class ExplorationSubflow(ExplorerPoolBase):
                     if (
                         not running_drivers
                         and not self.in_flight_experiments
+                        and not any(
+                            s.awaiting_experiment_id is not None for s in self.slots.values()
+                        )
                         and not self.ready_to_conclude
                         and not self.has_pending_implementations()
                         and not self.has_continuation_parents()
@@ -466,12 +469,7 @@ class ExplorationSubflow(ExplorerPoolBase):
     async def run_slot(self, slot: ExplorerSlot) -> None:
         """Drive one `ExplorerSlot` across async conclusions and exploration rounds until parked."""
         try:
-            while (
-                not self.workflow.task.should_stop
-                and not slot.dormant
-                and slot.idle_search_state is None
-                and not slot.waiting_on_backpressure
-            ):
+            while not self.workflow.task.should_stop and slot.is_working_slot():
                 try:
                     decision = await self.execute_slot_round(slot)
                 except AgentTransientTurnError as error:
@@ -553,6 +551,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                         else:
                             slot.idle_search_state = search_state
                             slot.begin_round(NewExplorationRound())
+                            await self.park_slot_waiting(slot)
                             self.workflow.save_checkpoint()
                             return
                     case "task_stopped":
@@ -577,12 +576,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, ready_id)
 
-            if self.should_park_surplus(slot):
-                await self.park_slot_dormant(slot)
-                return "task_stopped"
-
             # Priority 1.2: Fast-bounced pre-measurement repairs resume directly in `implement_item`
-            # without waiting on new-direction backpressure or running a redundant conclusion turn.
+            # before surplus parking or new-direction backpressure.
             if (
                 slot.direction_feedback is None
                 and (
@@ -598,10 +593,15 @@ class ExplorationSubflow(ExplorerPoolBase):
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, fast_id)
 
+            if self.should_park_surplus(slot):
+                await self.park_slot_dormant(slot)
+                return "task_stopped"
+
             # Natural queue backpressure when unstarted GPU backlog is already deep.
             if not self.can_start_new_direction():
                 self.stash_round_assignment(slot)
                 slot.waiting_on_backpressure = True
+                await self.park_slot_waiting(slot)
                 self.workflow.save_checkpoint()
                 return "task_stopped"
 
@@ -625,7 +625,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 if slot.round_started_at is None:
                     slot.round_started_at = self.workflow.task.elapsed_seconds
                 await self.replace_reconfigured_slot_member(slot)
-                explorer = await self.ensure_slot_explorer(slot)
+                explorer = await self.ensure_slot_explorer(slot, allow_over_quota=True)
                 if explorer is None:
                     return "task_stopped"
                 if (
@@ -676,6 +676,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 slot.begin_round(NewExplorationRound())
                 self.enqueue_pending_implementation(selected, high_priority=seeded_high)
                 slot.waiting_on_backpressure = True
+                await self.park_slot_waiting(slot)
                 self.workflow.save_checkpoint()
                 return "task_stopped"
             slot.enter_implement(selected)
@@ -902,11 +903,19 @@ class ExplorationSubflow(ExplorerPoolBase):
         if completion is None:
             return "task_stopped"
 
-        # Asynchronous pool decoupling: clear slot ownership and detach from GPU queue immediately
-        # while keeping `explorer`'s continuous warm conversation intact for future nodes and conclusions.
-        next_round = self.next_unconstrained_round()
-        slot.begin_round(next_round)
+        # Park candidate authors in `awaiting_experiment_id` (`SLEEPING` in `dormant_agents`,
+        # releasing their active working quota slot while preserving their dedicated per-branch
+        # conversation) so `reconcile_explorer_pool` opens new `explorer-k` workers to keep
+        # concurrent exploration full while queued/running experiments wait on hardware.
         slot.consecutive_aborted_rounds = 0
+        if exploration_item_id != BASELINE_ID:
+            slot.awaiting_experiment_id = exploration_item_id
+            slot.begin_round(NewExplorationRound())
+            await self.park_slot_waiting(slot)
+            next_round = NewExplorationRound()
+        else:
+            next_round = self.next_unconstrained_round()
+            slot.begin_round(next_round)
         workflow.save_checkpoint()
         self.register_in_flight_experiment(exploration_item_id, completion)
         return next_round

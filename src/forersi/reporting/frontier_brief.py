@@ -298,7 +298,7 @@ def write_frontier_brief(
                     else f"adopted: {', '.join(item.adopted_conditions)}"
                 )
             elif is_foundation_milestone(item):
-                badges.append("基座里程碑" if is_zh else "foundation")
+                badges.append("里程碑" if is_zh else "milestone")
             badge_str = f" [{' | '.join(badges)}]" if badges else ""
             metrics_text = format_mature_brief_metrics(
                 eid,
@@ -471,7 +471,7 @@ def write_frontier_brief(
 
 
 def is_foundation_milestone(item: ExplorationItem) -> bool:
-    """Return True when a non-baseline `mature` node is a foundation/turnaround stepping stone without `valid` measurements."""
+    """Return True when a non-baseline `mature` node banks a non-metric milestone (`基建` / `理念` / screen foundation without `valid` measurements)."""
     return (
         item.status == "mature"
         and item.exploration_id is not None
@@ -795,7 +795,7 @@ def render_frontier_lineage_graph(
                     else f"adopted: {', '.join(node.adopted_conditions)}"
                 )
             elif is_foundation_milestone(node):
-                tags.append("基座里程碑" if is_zh else "foundation")
+                tags.append("里程碑" if is_zh else "milestone")
         elif node.status in ACTIVE_EXPLORATION_STATUSES:
             tags.append(node.status)
             if owner_tag := (node.explorer_name or node.workgroup_name):
@@ -965,7 +965,7 @@ def render_synthesis_reference_lines(
     if len(unmerged_leaves) >= 2:
         leaf_tags = ", ".join(
             f"`#{it.exploration_id}` ({it.name}"
-            f"{', 基座里程碑' if is_zh and is_foundation_milestone(it) else (', foundation' if not is_zh and is_foundation_milestone(it) else '')})"
+            f"{', 里程碑' if is_zh and is_foundation_milestone(it) else (', milestone' if not is_zh and is_foundation_milestone(it) else '')})"
             for it in unmerged_leaves
         )
         if is_zh:

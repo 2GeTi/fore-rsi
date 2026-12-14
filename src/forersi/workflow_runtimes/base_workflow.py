@@ -991,11 +991,8 @@ class BaseWorkflow(ABC):
         raw = agent.state.value
         if self.shutting_down or raw in ("retired", "failed"):
             return raw
-        runtime_harness = normalize_short_harness(agent.agent_runtime.harness_name)
         if self.auth_required_harnesses and (
-            runtime_harness in self.auth_required_harnesses
-            or agent.agent_runtime.is_entry_pane
-            or agent.role_name == "Coordinator"
+            agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
         ):
             return "auth_required"
         if raw == "paused":

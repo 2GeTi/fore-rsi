@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, cast
@@ -127,14 +129,89 @@ class BudgetModalOutcome:
         self.message = message
 
 
+EMAIL_TOKEN_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
 def mask_email_short(email: str) -> str:
-    """Shorten `shiweijie0311@gmail.com` into `shi…@gmail.com` for compact UI display."""
+    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
     cleaned = email.strip()
+    if len(cleaned) <= 34:
+        return cleaned
     if "@" not in cleaned:
-        return cleaned[:16]
+        return cleaned[:31] + "…"
     local, domain = cleaned.split("@", 1)
-    prefix = local[:3] + "…" if len(local) > 4 else local
+    keep = max(8, 33 - len(domain) - 2)
+    prefix = local[:keep] + "…" if len(local) > keep else local
     return f"{prefix}@{domain}"
+
+
+def read_agy_account_email(home: Path) -> str:
+    """Extract the active Google Antigravity (`agy`) signed-in email in <1ms without subprocesses."""
+    jetski = read_json_dict(home / ".gemini" / "jetski-standalone-oauth-token-unified")
+    for key in ("id_token_email", "email", "user_email"):
+        val = str(jetski.get(key) or "").strip()
+        if "@" in val:
+            return val
+    for pbtxt in (
+        home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt",
+        home / ".gemini" / "antigravity" / "antigravity_state.pbtxt",
+    ):
+        if not pbtxt.is_file():
+            continue
+        try:
+            raw = pbtxt.read_text(encoding="utf-8", errors="ignore")[:16384]
+        except OSError:
+            continue
+        if (m := EMAIL_TOKEN_RE.search(raw)) is not None:
+            return m.group(0)
+    return ""
+
+
+def read_codex_account_email(auth_data: Mapping[str, object]) -> str:
+    """Decode optional `email` claim from `~/.codex/auth.json` OAuth `id_token` JWT payload."""
+    tokens = auth_data.get("tokens")
+    if not isinstance(tokens, Mapping):
+        return ""
+    id_tok = str(tokens.get("id_token") or "").strip()
+    parts = id_tok.split(".")
+    if len(parts) < 2:
+        return ""
+    payload_b64 = parts[1] + ("=" * (-len(parts[1]) % 4))
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return ""
+    if isinstance(payload, Mapping):
+        email = str(payload.get("email") or "").strip()
+        if "@" in email:
+            return email
+    return ""
+
+
+def format_signed_in_badge(
+    *,
+    is_zh: bool,
+    base_label: str,
+    email: str,
+    quota_notice: QuotaNoticeSnapshot | None,
+    paused_on_quota: bool,
+) -> tuple[str, str]:
+    """Build a clear status badge preserving both login identity and partial/full quota state."""
+    email_sfx = f" ({mask_email_short(email)})" if email else ""
+    if quota_notice is None and not paused_on_quota:
+        return (f"{base_label}{email_sfx}", COLOR_GREEN)
+    has_healthy_fallback = (
+        quota_notice is not None
+        and not quota_notice.whole_harness
+        and bool(quota_notice.active_fallbacks)
+        and not paused_on_quota
+    )
+    if has_healthy_fallback:
+        tag = "部分模型限流" if is_zh else "partial quota"
+        detail = f" ({mask_email_short(email)} · {tag})" if email else f" ({tag})"
+        return (f"{base_label}{detail}", COLOR_GREEN)
+    tag = "额度受限" if is_zh else "Quota hit"
+    return (f"{base_label} · ! {tag}{email_sfx}", COLOR_AMBER)
 
 
 def read_json_dict(path: Path) -> dict[str, object]:
@@ -177,31 +254,42 @@ def probe_harness_account_status(
             for v in agy_stamp.values()
         )
         has_cache_ok = any(str(k).startswith("agy:") for k in probe_cache)
-        has_cli_state = (home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt").is_file()
+        has_cli_state = (
+            (home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt").is_file()
+            or (home / ".gemini" / "antigravity" / "antigravity_state.pbtxt").is_file()
+            or (home / ".gemini" / "jetski-standalone-oauth-token-unified").is_file()
+        )
         has_env = bool(
             os.environ.get("AGY_ADC_AUTH", "").lower() == "true" or os.environ.get("GEMINI_API_KEY")
         )
         signed_in = has_env or ((has_stamp_ok or has_cache_ok or has_cli_state) and not has_unauth)
-        quota_hit = quota_notice is not None or (
+        paused_on_agy_quota = (
             pause_diag is not None
             and pause_diag.kind == "quota"
             and any(
                 tok in (pause_diag.title + " " + pause_diag.detail).lower()
-                for tok in ("agy", "antigravity", "gemini")
+                for tok in ("agy", "antigravity", "gemini", "claude-sonnet-5", "claude-opus-5")
             )
         )
         if exe is None:
             return HarnessAccountStatus(
                 hk, title, "○ 未安装" if is_zh else "○ Not installed", COLOR_SLATE, False, False
             )
-        if quota_hit and signed_in:
-            return HarnessAccountStatus(
-                hk, title, "! 额度受限" if is_zh else "! Quota hit", COLOR_AMBER, True, True
-            )
         if signed_in:
-            return HarnessAccountStatus(
-                hk, title, "✓ 已登录" if is_zh else "✓ Signed in", COLOR_GREEN, True, True
+            email = read_agy_account_email(home)
+            base_lbl = (
+                ("✓ API Key" if (has_env and not has_cli_state) else "✓ 已登录")
+                if is_zh
+                else ("✓ API key" if (has_env and not has_cli_state) else "✓ Signed in")
             )
+            badge, col = format_signed_in_badge(
+                is_zh=is_zh,
+                base_label=base_lbl,
+                email=email,
+                quota_notice=quota_notice,
+                paused_on_quota=paused_on_agy_quota,
+            )
+            return HarnessAccountStatus(hk, title, badge, col, True, True)
         return HarnessAccountStatus(
             hk, title, "○ 未登录" if is_zh else "○ Not signed in", COLOR_AMBER, True, False
         )
@@ -222,22 +310,21 @@ def probe_harness_account_status(
             return HarnessAccountStatus(
                 hk, title, "○ 未安装" if is_zh else "○ Not installed", COLOR_SLATE, False, False
             )
-        if quota_notice is not None and signed_in:
-            return HarnessAccountStatus(
-                hk,
-                title,
-                "! 额度受限" if is_zh else "! Quota hit",
-                COLOR_AMBER,
-                exe is not None,
-                True,
-            )
         if signed_in:
-            badge = (
+            email = read_codex_account_email(auth_data) if has_oauth else ""
+            base_lbl = (
                 ("✓ 已登录" if has_oauth else "✓ API Key")
                 if is_zh
                 else ("✓ Signed in" if has_oauth else "✓ API key")
             )
-            return HarnessAccountStatus(hk, title, badge, COLOR_GREEN, exe is not None, True)
+            badge, col = format_signed_in_badge(
+                is_zh=is_zh,
+                base_label=base_lbl,
+                email=email,
+                quota_notice=quota_notice,
+                paused_on_quota=False,
+            )
+            return HarnessAccountStatus(hk, title, badge, col, exe is not None, True)
         return HarnessAccountStatus(
             hk,
             title,
@@ -272,25 +359,20 @@ def probe_harness_account_status(
             if (has_oauth and isinstance(oauth, Mapping))
             else ""
         )
-        email_sfx = f" ({mask_email_short(email)})" if email else ""
-        if quota_notice is not None and signed_in:
-            return HarnessAccountStatus(
-                hk,
-                title,
-                f"! 额度受限{email_sfx}" if is_zh else f"! Quota hit{email_sfx}",
-                COLOR_AMBER,
-                exe is not None,
-                True,
-            )
         if signed_in:
             base_lbl = (
                 ("✓ 已登录" if has_oauth else "✓ API Key")
                 if is_zh
                 else ("✓ Signed in" if has_oauth else "✓ API key")
             )
-            return HarnessAccountStatus(
-                hk, title, f"{base_lbl}{email_sfx}", COLOR_GREEN, exe is not None, True
+            badge, col = format_signed_in_badge(
+                is_zh=is_zh,
+                base_label=base_lbl,
+                email=email,
+                quota_notice=quota_notice,
+                paused_on_quota=False,
             )
+            return HarnessAccountStatus(hk, title, badge, col, exe is not None, True)
         return HarnessAccountStatus(
             hk,
             title,
@@ -311,26 +393,41 @@ def probe_harness_account_status(
             hk, title, "○ 未安装" if is_zh else "○ Not installed", COLOR_SLATE, False, False
         )
     pi_signed_in = has_local_pi_credentials({})
-    if quota_notice is not None and pi_signed_in:
-        return HarnessAccountStatus(
-            hk, title, "! 额度受限" if is_zh else "! Quota hit", COLOR_AMBER, True, True
-        )
     if pi_signed_in:
-        return HarnessAccountStatus(
-            hk, title, "✓ 已登录" if is_zh else "✓ Signed in", COLOR_GREEN, True, True
+        badge, col = format_signed_in_badge(
+            is_zh=is_zh,
+            base_label="✓ 已登录" if is_zh else "✓ Signed in",
+            email="",
+            quota_notice=quota_notice,
+            paused_on_quota=False,
         )
+        return HarnessAccountStatus(hk, title, badge, col, True, True)
     return HarnessAccountStatus(
         hk, title, "○ 未登录" if is_zh else "○ Not signed in", COLOR_AMBER, True, False
     )
 
 
-def build_interactive_login_script(harness_key: str, *, is_zh: bool) -> list[str]:
-    """Build a self-contained Python interactive login command that installs/signs in & clears auth cache."""
+def build_interactive_login_script(
+    harness_key: str,
+    *,
+    is_zh: bool,
+    term_session: str | None = None,
+    pane_key: str | None = None,
+) -> list[str]:
+    """Build a self-contained interactive login command that auto-returns to `Work progress` on finish or Ctrl+C."""
     hk = normalize_budget_harness_key(harness_key)
-    done_msg = (
-        "\\n✓ 账号登录流程已结束。点击左侧边栏「工作进展」即可返回，在「⚙ 账号与预算」中切换或恢复运行。\\n按回车键关闭提示…"
+    badge = display_harness_badge(hk)
+    banner_msg = (
+        f"── 账号登录 / 切换 ({badge}) ──\\n"
+        "提示：如果选错或想取消，直接按 Ctrl+C 即可自动关闭本页并返回「工作进展」。\\n"
         if is_zh
-        else "\\n✓ Sign-in flow finished. Click 'Work progress' in the left sidebar to switch models or resume.\\nPress Enter…"
+        else f"── Account Sign-In / Switch ({badge}) ──\\n"
+        "Tip: Press Ctrl+C anytime to cancel and return automatically to Work progress.\\n"
+    )
+    done_msg = (
+        "\\n✓ 登录流程已结束，按回车键立即返回「工作进展」…"
+        if is_zh
+        else "\\n✓ Sign-in flow finished. Press Enter to return to Work progress…"
     )
     code = f"""
 import asyncio, json, subprocess, sys
@@ -340,46 +437,90 @@ from forersi.config import user_state_dir
 from forersi.agent_runtimes import get_agent_runtime_class
 from forersi.agent_runtimes.authentication import AUTH_PROBE_CACHE_FILENAME
 from forersi.utils.paths import stage_runtime_asset
+from forersi.utils.terminal import call_terminal_rpc
 
 hk = {hk!r}
-async def main() -> None:
-    rt_cls = get_agent_runtime_class(hk)
-    exe = await rt_cls.ensure_installed()
-    if hk == "antigravity":
-        subprocess.call([str(exe), "acp", "--login"])
-    elif hk == "codex":
-        subprocess.call([str(exe), "login"])
-    elif hk == "claude":
-        subprocess.call([str(exe), "auth", "login"])
-    else:
-        from forersi.agent_runtimes.pi import runtime as pi_mod
-        with TemporaryDirectory(prefix="forersi-pi-login-") as d:
-            cf = Path(d) / "choice.json"
-            sel = [
-                str(exe), "--offline", "--no-session", "--no-approve", "--no-tools",
-                "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files",
-                "--no-extensions", "--extension",
-                str(stage_runtime_asset(Path(pi_mod.__file__).resolve().with_name("login.ts"), "pi")),
-                "--forersi-login-output", str(cf),
-            ]
-            if subprocess.call(sel) == 0 and cf.is_file():
-                ch = json.loads(cf.read_bytes())
-                cmd = [str(exe), "auth", "login", str(ch["provider"])]
-                if ch.get("api_key"):
-                    cmd.append("--api-key")
-                subprocess.call(cmd)
-    sd = user_state_dir()
-    for fname in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
-        try:
-            (sd / fname).unlink(missing_ok=True)
-        except OSError:
-            pass
+term_session = {term_session!r}
+pane_key = {pane_key!r}
+
+async def return_to_progress() -> None:
+    if not term_session:
+        return
     try:
-        input("{done_msg}")
-    except EOFError:
+        listing = await call_terminal_rpc(term_session, "pane.list", {{}})
+        panes = (listing or {{}}).get("panes", []) if isinstance(listing, dict) else []
+        wp_id = None
+        self_id = None
+        for p in panes:
+            if not isinstance(p, dict):
+                continue
+            pid = p.get("pane_id")
+            mkey = str(p.get("managed_key") or p.get("key") or "")
+            if mkey == "forersi.work-progress":
+                wp_id = pid
+            elif pane_key and mkey == pane_key:
+                self_id = pid
+        if wp_id:
+            await call_terminal_rpc(term_session, "pane.focus", {{"pane_id": wp_id}})
+        if self_id:
+            await call_terminal_rpc(term_session, "pane.close", {{"pane_id": self_id}})
+    except Exception:
         pass
 
-asyncio.run(main())
+async def main() -> None:
+    print({banner_msg!r}, flush=True)
+    cancelled = False
+    try:
+        rt_cls = get_agent_runtime_class(hk)
+        exe = await rt_cls.ensure_installed()
+        if hk == "antigravity":
+            rc = subprocess.call([str(exe), "acp", "--login"])
+        elif hk == "codex":
+            rc = subprocess.call([str(exe), "login"])
+        elif hk == "claude":
+            rc = subprocess.call([str(exe), "auth", "login"])
+        else:
+            from forersi.agent_runtimes.pi import runtime as pi_mod
+            rc = 0
+            with TemporaryDirectory(prefix="forersi-pi-login-") as d:
+                cf = Path(d) / "choice.json"
+                sel = [
+                    str(exe), "--offline", "--no-session", "--no-approve", "--no-tools",
+                    "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files",
+                    "--no-extensions", "--extension",
+                    str(stage_runtime_asset(Path(pi_mod.__file__).resolve().with_name("login.ts"), "pi")),
+                    "--forersi-login-output", str(cf),
+                ]
+                if subprocess.call(sel) == 0 and cf.is_file():
+                    ch = json.loads(cf.read_bytes())
+                    cmd = [str(exe), "auth", "login", str(ch["provider"])]
+                    if ch.get("api_key"):
+                        cmd.append("--api-key")
+                    rc = subprocess.call(cmd)
+                else:
+                    cancelled = True
+        if rc in (-2, 130):
+            cancelled = True
+        sd = user_state_dir()
+        for fname in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
+            try:
+                (sd / fname).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not cancelled and not term_session:
+            try:
+                input({done_msg!r})
+            except (EOFError, KeyboardInterrupt):
+                pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        await return_to_progress()
+
+try:
+    asyncio.run(main())
+except KeyboardInterrupt:
+    pass
 """
     return [sys.executable, "-c", code.strip()]
 
@@ -545,8 +686,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         background: transparent;
     }
     #budget-dialog {
-        width: 108;
-        max-width: 96%;
+        width: 118;
+        max-width: 98%;
         height: auto;
         max-height: 92%;
         background: $background;
@@ -598,51 +739,69 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         content-align: left middle;
         height: 1;
     }
-    BudgetHarnessModal Input {
+    BudgetHarnessModal Input,
+    BudgetHarnessModal Input:hover,
+    BudgetHarnessModal Input:focus,
+    BudgetHarnessModal Input.-invalid,
+    BudgetHarnessModal Input.-invalid:focus {
         height: 1;
-        border: none;
+        min-height: 1;
+        border: none !important;
         padding: 0 1;
-        background: $background;
+        background: $surface;
         color: $text;
         text-style: underline;
     }
     BudgetHarnessModal Input:focus {
-        background: $background;
         color: #2f6fed;
         text-style: bold underline;
+    }
+    BudgetHarnessModal Button,
+    BudgetHarnessModal Button:hover,
+    BudgetHarnessModal Button:focus,
+    BudgetHarnessModal Button.-active,
+    BudgetHarnessModal Button.-default,
+    BudgetHarnessModal Button:disabled {
+        height: 1;
+        min-height: 1;
+        border: none !important;
+        tint: transparent;
     }
     .compact-input {
         width: 22;
     }
     .harness-input {
-        width: 14;
+        width: 12;
         margin-left: 1;
     }
     .role-input {
         width: 1fr;
     }
     .quick-btn {
-        min-width: 7;
-        height: 1;
+        min-width: 6;
         padding: 0 1;
         margin-left: 1;
-        background: $background;
+        background: $surface;
         color: $text-muted;
-        border: none;
+        text-style: none;
     }
-    .quick-btn:hover {
+    .quick-btn:hover,
+    .quick-btn:focus {
         color: #2f6fed;
         text-style: bold;
     }
     .login-btn {
-        min-width: 12;
-        height: 1;
+        min-width: 6;
         padding: 0 1;
         margin-left: 1;
-        background: $background;
+        background: $surface;
         color: #2f6fed;
         text-style: bold;
-        border: none;
+    }
+    .login-btn:hover,
+    .login-btn:focus {
+        background: #2f6fed;
+        color: #ffffff;
     }
     #budget-error {
         color: #e11d48;
@@ -739,9 +898,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def compose(self) -> ComposeResult:
         is_zh = self.is_zh
         title = (
-            f"账号授权、模型与预算设置  ·  {self.session_directory.name}"
+            f"账号授权、模型与预算设置 ({self.session_directory.name})"
             if is_zh
-            else f"Accounts, Models & Budgets  ·  {self.session_directory.name}"
+            else f"Accounts, Models & Budgets ({self.session_directory.name})"
         )
         with Vertical(id="budget-dialog"):
             with Horizontal(id="budget-title-row"):
@@ -793,10 +952,16 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     acct = self.account_statuses[hk]
                     hb = norm_h_budgets.get(hk)
                     login_lbl = (
-                        ("登录 / 换号" if acct.signed_in else "立即登录")
+                        ("换号" if acct.signed_in else "登录")
                         if is_zh
-                        else ("Sign in / Switch" if acct.signed_in else "Sign in")
+                        else ("Switch" if acct.signed_in else "Sign in")
                     )
+                    logout_btn = Button(
+                        "退出" if is_zh else "Sign out",
+                        id=f"btn-logout-{hk}",
+                        classes="quick-btn",
+                    )
+                    logout_btn.display = acct.signed_in
                     with Horizontal(classes="account-row"):
                         yield Static(
                             self.render_account_head(hk),
@@ -823,6 +988,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             id=f"btn-login-{hk}",
                             classes="login-btn",
                         )
+                        yield logout_btn
 
                 if sub is None:
                     msg = (
@@ -980,6 +1146,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             hk = bid.removeprefix("btn-login-")
             await self.launch_harness_login(hk)
             return
+        if bid.startswith("btn-logout-"):
+            hk = bid.removeprefix("btn-logout-")
+            await self.logout_harness(hk)
+            return
         if bid == "bump-time-2h":
             self.bump_time_hours(2.0)
             return
@@ -1006,10 +1176,18 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.append_standby_harness(target_h)
             return
         if bid == "preset-switch-agy":
+            depleted_agy = {
+                m for q in self.quota_notices if q.harness == "antigravity" for m in q.models
+            }
             self.apply_backend_preset(
                 "antigravity",
-                lead_model="gemini-4-carbon",
-                pool_model="gemini-4-neon",
+                lead_model=(
+                    "claude-opus-5-5" if "gemini-4-carbon" in depleted_agy else "gemini-4-carbon"
+                ),
+                pool_model=(
+                    "claude-sonnet-5-5" if "gemini-4-neon" in depleted_agy else "gemini-4-neon"
+                ),
+                lead_effort="medium",
             )
             return
         if bid == "preset-switch-codex":
@@ -1041,20 +1219,99 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.account_statuses[hk] = acct
             self.query_one(f"#acct-head-{hk}", Static).update(self.render_account_head(hk))
             self.query_one(f"#btn-login-{hk}", Button).label = (
-                ("登录 / 换号" if acct.signed_in else "立即登录")
+                ("换号" if acct.signed_in else "登录")
                 if is_zh
-                else ("Sign in / Switch" if acct.signed_in else "Sign in")
+                else ("Switch" if acct.signed_in else "Sign in")
             )
+            self.query_one(f"#btn-logout-{hk}", Button).display = acct.signed_in
+
+    async def logout_harness(self, harness_key: str) -> None:
+        """Sign out local OAuth/session credentials for `harness_key` and refresh the modal row."""
+        hk = normalize_budget_harness_key(harness_key)
+        home = Path.home()
+        state_dir = user_state_dir()
+
+        def run_logout_io() -> None:
+            if hk == "antigravity":
+                for p in (
+                    home / ".gemini" / "jetski-standalone-oauth-token-unified",
+                    home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt",
+                    home / ".gemini" / "antigravity" / "antigravity_state.pbtxt",
+                    state_dir / "agy_headless_auth.json",
+                ):
+                    with suppress(OSError):
+                        p.unlink(missing_ok=True)
+            elif hk == "codex":
+                exe = find_installed_cli(
+                    "codex",
+                    home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
+                )
+                if exe is not None:
+                    with suppress(OSError, subprocess.SubprocessError):
+                        subprocess.run(
+                            [str(exe), "logout"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            check=False,
+                        )
+                codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
+                with suppress(OSError):
+                    (codex_home / "auth.json").unlink(missing_ok=True)
+            elif hk == "claude":
+                exe = find_installed_cli(
+                    "claude",
+                    home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
+                )
+                if exe is not None:
+                    with suppress(OSError, subprocess.SubprocessError):
+                        subprocess.run(
+                            [str(exe), "auth", "logout"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            check=False,
+                        )
+                cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+                claude_cfg = (
+                    Path(cfg_dir).expanduser() / ".claude.json"
+                    if cfg_dir
+                    else (home / ".claude.json")
+                )
+                cdata = read_json_dict(claude_cfg)
+                if "oauthAccount" in cdata:
+                    cdata.pop("oauthAccount", None)
+                    with suppress(OSError):
+                        write_private_text(
+                            claude_cfg,
+                            json.dumps(cdata, indent=2, ensure_ascii=False) + "\n",
+                        )
+            else:
+                pi_dir = Path(
+                    os.environ.get("PI_CODING_AGENT_DIR") or (home / ".pi" / "agent")
+                ).expanduser()
+                with suppress(OSError):
+                    (pi_dir / "auth.json").unlink(missing_ok=True)
+            with suppress(OSError):
+                (state_dir / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
+
+        await asyncio.to_thread(run_logout_io)
+        self.refresh_account_statuses()
 
     async def launch_harness_login(self, harness_key: str) -> None:
         """Open and focus an interactive sign-in / account-switch terminal pane for `harness_key`."""
         hk = normalize_budget_harness_key(harness_key)
         badge = display_harness_badge(hk)
-        login_argv = build_interactive_login_script(hk, is_zh=self.is_zh)
         term_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
         workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or None
         pane_label = f"登录 {badge}" if self.is_zh else f"login-{badge}"
         pane_key = f"forersi.login.{badge}.{int(time.time())}"
+        login_argv = build_interactive_login_script(
+            hk,
+            is_zh=self.is_zh,
+            term_session=term_session,
+            pane_key=pane_key,
+        )
 
         try:
             pane = await ensure_terminal_pane(
@@ -1152,6 +1409,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         *,
         lead_model: str,
         pool_model: str,
+        lead_effort: str | None = None,
     ) -> None:
         if self.latest_revision is None:
             return
@@ -1176,10 +1434,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     break
                 total_q = int(total_q) + int(item.quota)
             q_str = "∞" if total_q == "unlimited" else str(max(1, int(total_q)))
-            chosen_model = (
-                lead_model if role_name.strip().lower() in LEAD_REVIEW_ROLES else pool_model
-            )
-            inp.value = f"{badge}/{chosen_model}@{effort} x {q_str}"
+            is_lead = role_name.strip().lower() in LEAD_REVIEW_ROLES
+            chosen_model = lead_model if is_lead else pool_model
+            chosen_effort = lead_effort if (is_lead and lead_effort) else effort
+            inp.value = f"{badge}/{chosen_model}@{chosen_effort} x {q_str}"
 
     def commit_changes(self, *, resume_after: bool) -> None:
         err_widget = self.query_one("#budget-error", Static)

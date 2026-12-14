@@ -67,8 +67,12 @@ const BRAND_HEX_SUBPIXELS: [&str; 6] = [
 const DETACH_COMPACT_LABEL_ZH: &str = "后台";
 const BUDGET_LABEL: &str = "⚙ Accounts & Budgets";
 const BUDGET_COMPACT_LABEL: &str = "⚙ Quota & Auth";
+const BUDGET_AUTH_LABEL: &str = "! Accounts & Budgets (sign in)";
+const BUDGET_AUTH_COMPACT_LABEL: &str = "! Accounts (sign in)";
 const BUDGET_LABEL_ZH: &str = "⚙ 账号与预算";
 const BUDGET_COMPACT_LABEL_ZH: &str = "⚙ 账号与预算";
+const BUDGET_AUTH_LABEL_ZH: &str = "! 账号与预算 (需登录)";
+const BUDGET_AUTH_COMPACT_LABEL_ZH: &str = "! 账号 (需登录)";
 const MENU_LABEL: &str = "menu";
 const MENU_LABEL_ZH: &str = "菜单";
 const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1750,7 +1754,9 @@ fn render_row(
                 None
             };
             let is_global_entry = member.token(GROUP_TOKEN) == Some("global");
+            let has_budget_entry = budget_button_target(context.snapshot).is_some();
             let agent_state = match (raw_agent_state, session_wf_status) {
+                (Some("auth_required"), _) if has_budget_entry => Some("sleeping"),
                 (
                     Some("running" | "queued" | "ready" | "sleeping" | "pausing" | "paused"),
                     Some("completed" | "stopped_condition"),
@@ -2229,12 +2235,18 @@ pub(crate) fn render_sidebar(
             hits,
         );
     }
+    let auth_needed = matches!(workflow_status, Some("paused_auth"))
+        || snapshot
+            .panes
+            .iter()
+            .any(|p| token(&p.tokens, AGENT_STATE_METADATA_KEY) == Some("auth_required"));
     if budget_target.is_some() {
         next_chrome_y = next_chrome_y.saturating_sub(1);
         render_fore_rsi_budget_bar(
             buffer,
             Rect::new(area.x, next_chrome_y, body.width, 1),
             workflow_status,
+            auth_needed,
             config,
             hits,
         );
@@ -2529,12 +2541,19 @@ pub(crate) fn render_endpoint_sidebar(
             hits,
         );
     }
+    let auth_needed = matches!(workflow_status, Some("paused_auth"))
+        || active_snapshot.is_some_and(|snap| {
+            snap.panes
+                .iter()
+                .any(|p| token(&p.tokens, AGENT_STATE_METADATA_KEY) == Some("auth_required"))
+        });
     if budget_target.is_some() {
         next_chrome_y = next_chrome_y.saturating_sub(1);
         render_fore_rsi_budget_bar(
             buffer,
             Rect::new(area.x, next_chrome_y, body.width, 1),
             workflow_status,
+            auth_needed,
             config,
             hits,
         );
@@ -2899,11 +2918,12 @@ fn render_fore_rsi_workflow_status(
     );
 }
 
-/// Render the pinned `⚙ 订阅账号与预算` / `⚙ Accounts & Budgets` button row in the left sidebar.
+/// Render the pinned `⚙ 账号与预算` / `! 账号与预算（需登录）` button row in the left sidebar.
 fn render_fore_rsi_budget_bar(
     buffer: &mut Buffer,
     area: Rect,
     workflow_status: Option<&str>,
+    auth_needed: bool,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
@@ -2911,7 +2931,19 @@ fn render_fore_rsi_budget_bar(
         return;
     }
     let is_zh = ui_language_is_chinese();
-    let label = if is_zh {
+    let label = if auth_needed {
+        if is_zh {
+            if area.width >= display_width(BUDGET_AUTH_LABEL_ZH).saturating_add(1) {
+                BUDGET_AUTH_LABEL_ZH
+            } else {
+                BUDGET_AUTH_COMPACT_LABEL_ZH
+            }
+        } else if area.width >= display_width(BUDGET_AUTH_LABEL).saturating_add(1) {
+            BUDGET_AUTH_LABEL
+        } else {
+            BUDGET_AUTH_COMPACT_LABEL
+        }
+    } else if is_zh {
         if area.width >= display_width(BUDGET_LABEL_ZH).saturating_add(1) {
             BUDGET_LABEL_ZH
         } else {
@@ -2922,11 +2954,16 @@ fn render_fore_rsi_budget_bar(
     } else {
         BUDGET_COMPACT_LABEL
     };
-    let urgent = matches!(
-        workflow_status,
-        Some("paused_quota" | "paused_auth" | "stopped_budget" | "stopped_deadline")
-    );
-    let style = if urgent {
+    let urgent = auth_needed
+        || matches!(
+            workflow_status,
+            Some("paused_quota" | "paused_auth" | "stopped_budget" | "stopped_deadline")
+        );
+    let style = if auth_needed {
+        Style::default()
+            .fg(config.palette.yellow)
+            .add_modifier(Modifier::BOLD)
+    } else if urgent {
         Style::default()
             .fg(config.palette.accent)
             .add_modifier(Modifier::BOLD)

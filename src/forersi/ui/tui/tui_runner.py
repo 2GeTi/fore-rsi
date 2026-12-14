@@ -13,7 +13,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from forersi.config import read_ui_language, ui_language_path, user_config_dir, user_state_dir
+from forersi.config import user_config_dir, user_state_dir
 from forersi.ui.tui.work_progress.work_progress_runner import ensure_work_progress_pane
 from forersi.ui.tui.work_progress.work_progress_runtime import prepare_progress_runtime
 from forersi.utils.terminal import (
@@ -583,11 +583,7 @@ def maybe_handoff_to_gpu_terminal(
 
 
 def format_workspace_handoff_notice(display_app: str, session_name: str) -> str:
-    """Format a concise localized CLI confirmation after opening a macOS workspace window."""
-    if read_ui_language(ui_language_path()) == "zh":
-        if display_app == "ForeRSI":
-            return f"已打开 ForeRSI 工作区 · {session_name}"
-        return f"已在 {display_app} 中打开 ForeRSI 工作区 · {session_name}"
+    """Format a concise English CLI confirmation after opening a macOS workspace window."""
     if display_app == "ForeRSI":
-        return f"Opened ForeRSI workspace · {session_name}"
-    return f"Opened ForeRSI workspace in {display_app} · {session_name}"
+        return f"Opened ForeRSI workspace ({session_name})"
+    return f"Opened ForeRSI workspace in {display_app} ({session_name})"

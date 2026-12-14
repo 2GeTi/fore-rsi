@@ -559,9 +559,10 @@ async def submit_next_action(
     Write concise quantitative diagnostics and scoped boundary assumptions directly to your
     assigned `conclusion` `.md` file before calling this tool; pass a 1-2 sentence plain-language
     `analysis_summary`, `adopted_conditions` (`valid`-measured conditions where this node improves
-    target metrics over `#0` and the frontier, or `[]` when banking a verified component/architectural
-    stepping stone or reusable `shared/` turnaround foundation without overwriting `best_value`),
-    `publish` (`true` to promote any verified, clean, inheritable milestone checkout to `mature` via
+    target metrics over `#0` and the frontier, or `[]` when banking any verified non-metric
+    milestone—such as `shared/` evaluation/diagnostic infrastructure, a verified conceptual or
+    theoretical paradigm, or a clean component/architectural foundation—without overwriting
+    `best_value`), `publish` (`true` to promote any verified, durable milestone into `mature` via
     batch Checker review, `false` to self-retire), and `action`.
     """
     explorer.require_tool_submission(submit_next_action.__name__)
@@ -580,6 +581,7 @@ async def submit_next_action(
         conclusion_record = read_markdown_draft(
             explorer.record_draft_path, required=False, label="conclusion record"
         )
+        clear_empty_workspace = False
         if action in ("retry_experiment", "advance_experiment"):
             if item_id == BASELINE_ID and action == "advance_experiment":
                 raise ValueError(
@@ -605,12 +607,19 @@ async def submit_next_action(
                 "(or use action='retry_experiment' to fix broken baseline setup)."
             )
         elif item_id != BASELINE_ID and publish:
-            assert item.code_workspace_path is not None
-            checkout = Path(item.code_workspace_path)
-            if not checkout.is_dir() or not any(path.name != ".git" for path in checkout.iterdir()):
+            checkout = Path(item.code_workspace_path) if item.code_workspace_path else None
+            has_populated_checkout = bool(
+                checkout is not None
+                and checkout.is_dir()
+                and any(path.name != ".git" for path in checkout.iterdir())
+            )
+            if adopted_conditions and not has_populated_checkout:
                 raise ValueError(
-                    f"Workspace {checkout} is empty; set publish=false when concluding an item without a reusable source checkout."
+                    f"Workspace {checkout} is empty; populate the candidate source checkout before adopting conditions ({adopted_conditions})."
                 )
+            if not has_populated_checkout and item.code_workspace_path:
+                release_empty_checkout(item.code_workspace_path, explorer.workspaces_directory)
+                clear_empty_workspace = True
         adoptable_conditions = item.adoptable_conditions if item.experiment_result else []
         if unknown := set(adopted_conditions).difference(adoptable_conditions):
             raise ValueError(
@@ -628,11 +637,16 @@ async def submit_next_action(
         record = f"\n**Next action — {action}:** {analysis_summary}\n"
         if conclusion_record:
             record += f"\n{conclusion_record}\n"
+        update_fields: dict[str, object] = {
+            "analysis_summary": analysis_summary,
+            "adopted_conditions": dedup_adopted,
+        }
+        if clear_empty_workspace:
+            update_fields["code_workspace_path"] = None
         pool.update(
             item_id,
+            update_fields,
             record_entry=record,
-            analysis_summary=analysis_summary,
-            adopted_conditions=dedup_adopted,
         )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
