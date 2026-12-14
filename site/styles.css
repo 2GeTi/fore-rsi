@@ -1335,47 +1335,60 @@ html[lang="zh-CN"] .hero-title {
 .cs-txt.emerald { fill: #0d9468; font-weight: 600; }
 .cs-txt.err { fill: #dc2626; font-weight: 600; }
 
-.cmp-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-rows: repeat(3, minmax(46px, auto));
-  gap: 12px;
+.cmp-schematic.tall {
+  margin: 0 0 14px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #fafafc;
 }
 
-.cmp-list li {
+.cmp-schematic.tall.good-stage {
+  background: #f8fbff;
+  border-color: #d6e4fb;
+}
+
+.cmp-chips {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  font-size: 13.8px;
-  line-height: 1.58;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cmp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 12.4px;
+  font-weight: 560;
+  line-height: 1.25;
+}
+
+.cmp-chip i {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.cmp-chip.bad {
+  background: #f8fafc;
+  border: 1px solid var(--line);
   color: var(--ink-2);
 }
 
-.cmp-mark {
-  width: 21px;
-  height: 21px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 11px;
-  font-weight: 700;
-  flex-shrink: 0;
-  margin-top: 1px;
+.cmp-chip.bad i {
+  color: #94a3b8;
 }
 
-.cmp-mark.bad {
-  background: #f1f5f9;
-  color: #64748b;
-  border: 1px solid #cbd5e1;
+.cmp-chip.good {
+  background: #f2fbf7;
+  border: 1px solid #bbf7d0;
+  color: #065f46;
 }
 
-.cmp-mark.good {
-  background: #dcfce7;
-  color: #15803d;
-  border: 1px solid #86efac;
+.cmp-chip.good i {
+  color: #059669;
 }
 
 .traj-card {
@@ -1622,44 +1635,63 @@ html[lang="zh-CN"] .hero-title {
 
 .rsi-strip-card {
   margin-top: 22px;
-  padding: 20px 26px;
+  padding: 20px 24px;
   border-radius: 14px;
   border: 1px solid var(--line);
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 22px -14px rgba(15, 23, 42, 0.06);
   display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rsc-top {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 18px;
-}
-
-.rsc-left {
-  display: flex;
-  align-items: flex-start;
   gap: 14px;
-  max-width: 760px;
 }
 
-.rsc-left .traj-kicker {
-  margin: 2px 0 0;
+.rsc-head-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.rsc-head-left .traj-kicker {
+  margin: 0;
   flex-shrink: 0;
 }
 
-.rsc-left strong {
+.rsc-head-left strong {
   display: block;
   font-family: var(--display);
   font-size: 15.5px;
-  font-weight: 700;
+  font-weight: 720;
   color: var(--ink);
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 
-.rsc-left p {
+.rsc-head-left p {
   margin: 0;
-  font-size: 13.4px;
+  font-size: 13.2px;
   color: var(--ink-2);
-  line-height: 1.56;
+  line-height: 1.48;
+}
+
+.rsc-pipeline {
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  overflow: hidden;
+  background: #fafafc;
+}
+
+.rsc-pipeline svg {
+  display: block;
+  width: 100%;
+  height: auto;
 }
 
 .rsc-actions {
@@ -1684,10 +1716,10 @@ html[lang="zh-CN"] .hero-title {
 /* Interactive Vector Three-Layer RSI Blueprint & Clean Layer Cards */
 .arch-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
-  gap: 24px;
+  grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.82fr);
+  gap: 22px;
   align-items: stretch;
-  margin-bottom: 24px;
+  margin-bottom: 20px;
 }
 
 .arch-diagram-stage {
@@ -1788,10 +1820,32 @@ html[lang="zh-CN"] .hero-title {
 }
 
 .layer-card p {
-  margin: 0;
-  font-size: 13.8px;
+  margin: 0 0 10px;
+  font-size: 13.4px;
   color: var(--ink-2);
-  line-height: 1.62;
+  line-height: 1.54;
+}
+
+.layer-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.layer-tags span {
+  font-size: 10.6px;
+  font-weight: 550;
+  color: var(--ink-2);
+  background: #f6f7fa;
+  border: 1px solid var(--line);
+  padding: 2px 7.5px;
+  border-radius: 5px;
+}
+
+.layer-card.active .layer-tags span {
+  border-color: #d0e2fd;
+  background: #f5f9ff;
+  color: #1e40af;
 }
 
 /* 3-Column Evaluation Standards Bento */
@@ -1905,45 +1959,37 @@ html[lang="zh-CN"] .hero-title {
 }
 
 .wf-cat-head p {
-  margin: 0 0 14px;
-  font-size: 14px;
-  line-height: 1.6;
+  margin: 0 0 12px;
+  font-size: 13.6px;
+  line-height: 1.52;
   color: var(--ink-2);
-  min-height: 44px;
 }
 
-.wf-role-chain {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  padding: 9px 11px;
-  border-radius: 9px;
-  background: #fafafc;
+.wf-svg-stage {
   border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 4px;
+  background: #fafafc;
 }
 
-.r-chip {
-  font-family: var(--mono);
-  font-size: 11.2px;
-  font-weight: 600;
-  color: var(--ink);
-  background: #ffffff;
-  border: 1px solid #d8dde8;
-  padding: 2px 7.5px;
-  border-radius: 5px;
+.wf-svg-stage svg {
+  display: block;
+  width: 100%;
+  height: auto;
 }
 
-.r-chip.out-chip {
-  color: var(--brand);
-  background: #f0f6ff;
-  border-color: #c5dbfc;
+.wf-svg-node {
+  cursor: pointer;
 }
 
-.r-sep {
-  font-family: var(--mono);
-  font-size: 11.5px;
-  color: var(--ink-3);
+.wf-svg-node .wfn-box {
+  transition: stroke 0.18s ease, stroke-width 0.18s ease, fill 0.18s ease;
+}
+
+.wf-svg-node.role-hi .wfn-box {
+  stroke: #1668dc !important;
+  stroke-width: 2px !important;
+  fill: #eff6ff !important;
 }
 
 .wf-sublist {
@@ -2087,47 +2133,48 @@ html[lang="zh-CN"] .hero-title {
   background: #ffffff;
   border: 1px solid var(--line);
   border-radius: 14px;
-  padding: 22px 24px;
+  padding: 18px 22px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02);
 }
 
 .cli-strip-head {
-  margin-bottom: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
 }
 
 .cli-strip-head h3 {
-  margin: 0 0 4px;
+  margin: 0;
   font-family: var(--display);
-  font-size: 16px;
+  font-size: 15.5px;
   font-weight: 700;
   color: var(--ink);
 }
 
 .cli-strip-head p {
   margin: 0;
-  font-size: 13.4px;
-  color: var(--ink-2);
+  font-size: 12.8px;
+  color: var(--ink-3);
 }
 
 .cli-four-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
 }
 
-.cli-tile {
+.cli-tile.compact {
   background: #fafafc;
   border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 13px 14px;
-}
-
-.cli-brand-line {
+  border-radius: 9px;
+  padding: 10px 13px;
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 7px;
-  margin-bottom: 8px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .cli-brand-row {
@@ -2694,23 +2741,6 @@ html[lang="zh-CN"] .hero-title {
 .traj-card.bars-in .bar-row:nth-child(4) .bar-fill { transition-delay: 340ms; }
 
 /* Role Pipeline Wave & Interactive Cross-Highlight */
-.r-chip {
-  cursor: pointer;
-  transition:
-    border-color 0.2s ease,
-    background-color 0.2s ease,
-    color 0.2s ease,
-    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.2s ease;
-}
-
-.r-chip.role-hi {
-  border-color: #1668dc;
-  background: #f0f6ff;
-  color: #1668dc;
-  transform: translateY(-1px);
-  box-shadow: 0 2px 6px rgba(22, 104, 220, 0.12);
-}
 
 .role-card {
   transition: background-color 0.2s ease, box-shadow 0.2s ease;
@@ -2881,9 +2911,10 @@ html[lang="zh-CN"] .hero-title {
     display: none;
   }
   .md-cols,
-  .rsc-left {
+  .rsc-head-left {
     grid-template-columns: minmax(0, 1fr);
     flex-direction: column;
+    align-items: flex-start;
   }
   .frame-inner {
     padding: 0 20px;
