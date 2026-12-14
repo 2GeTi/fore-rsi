@@ -139,7 +139,7 @@ class WatchdogAuditDecision(BaseModel):
         ge=300,
         description=(
             "Optional fallback timer ceiling in seconds (>= 300); omit (`None`) to inherit the "
-            "session's `watchdog_interval_seconds` (default 3600s). Event-driven milestone and "
+            "session's `watchdog_interval_seconds` (default 1800s). Event-driven milestone and "
             "anomaly wakeups fire automatically."
         ),
     )

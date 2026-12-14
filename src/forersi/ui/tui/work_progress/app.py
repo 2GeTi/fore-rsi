@@ -77,6 +77,10 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeBase,
     KnowledgeEntry,
 )
+from forersi.workflow_runtimes.quota_recovery import (
+    quota_auto_resume_due_signature,
+    spawn_detached_session_resume,
+)
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
 from forersi.workflow_runtimes.task_state import (
@@ -330,6 +334,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.last_root_workflow_sig: tuple[int, int] | None = None
         self.last_pause_masthead: str = ""
         self.auto_resumed_quota_sigs: set[tuple[int, int]] = set()
+        self.auto_resumed_child_quota_sigs: set[tuple[str, tuple[int, int]]] = set()
         self.last_pause_toast_at = 0.0
         self.auto_pinned_pause_overview = False
         self.resuming_session = False
@@ -1036,6 +1041,29 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.root_inner_sessions = inner_summaries
             if self.is_root_view:
                 changed = True
+
+        if (
+            self.stopping_mode is None
+            and inside_forersi_pane()
+            and self.root_inner_sessions
+            and self.root_workflow_state in (WorkflowState.RUNNING, WorkflowState.STOPPED)
+        ):
+            subwf_root = (
+                self.root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+            ).resolve()
+            for child in self.root_inner_sessions:
+                if child.live or child.state != WorkflowState.STOPPED.value:
+                    continue
+                child_dir = child.directory.resolve()
+                if child_dir.parent == subwf_root:
+                    continue
+                due_sig = quota_auto_resume_due_signature(child_dir)
+                if (
+                    due_sig is not None
+                    and (child.name, due_sig) not in self.auto_resumed_child_quota_sigs
+                ):
+                    self.auto_resumed_child_quota_sigs.add((child.name, due_sig))
+                    spawn_detached_session_resume(child.name, child_dir.parent)
 
         if self.charts_view.inline_charts_available() != self.charts_tab.display:
             changed = True

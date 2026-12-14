@@ -122,6 +122,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         self.inner_monitor = SessionMonitor(self.session_directory.parent.resolve())
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
+        self.auto_resumed_inner_quota_sigs: set[tuple[str, tuple[int, int]]] = set()
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the reactive `Supervisor` + blind `Checker` workflow evolution loop."""
@@ -360,6 +361,25 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         self.on_usage_updated(summary)
         if self.task.should_stop:
             self.operator_interrupt.set()
+            return
+        from forersi.workflow_runtimes.quota_recovery import (
+            quota_auto_resume_due_signature,
+            spawn_detached_session_resume,
+        )
+
+        for ref in tuple(self.checkpoint.managed_inner_sessions):
+            with suppress(Exception):
+                snap = self.inner_monitor.snapshot(ref)
+                if snap is None or not snap.exists or snap.state != WorkflowState.STOPPED.value:
+                    continue
+                inner_dir = Path(snap.session_directory).resolve()
+                due_sig = quota_auto_resume_due_signature(inner_dir)
+                if (
+                    due_sig is not None
+                    and (snap.session_name, due_sig) not in self.auto_resumed_inner_quota_sigs
+                ):
+                    self.auto_resumed_inner_quota_sigs.add((snap.session_name, due_sig))
+                    spawn_detached_session_resume(snap.session_name, inner_dir.parent)
 
     async def stop_managed_inner_sessions(self) -> None:
         """Stop still-running detached inner sessions when the outer RSI session stops or concludes."""

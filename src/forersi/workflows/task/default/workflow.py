@@ -1733,7 +1733,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         time_budget: float | None = None,
     ) -> float:
         """Return default Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
-        base_interval = float(interval_seconds if interval_seconds is not None else 3600)
+        base_interval = float(interval_seconds if interval_seconds is not None else 1800)
         if time_budget is not None:
             return min(base_interval, max(300.0, time_budget / 3.0))
         return base_interval
@@ -1890,6 +1890,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             )
             if settled_durs:
                 telemetry["median_experiment_seconds"] = settled_durs[len(settled_durs) // 2]
+        if hasattr(self, "experiments"):
+            total_units = len(self.experiments.resource_units)
+            leased_units = len(
+                {u for entry in self.experiments.entries.values() for u in entry.leased_units}
+            )
+            queued_count = sum(
+                1 for entry in self.experiments.entries.values() if entry.phase == "queued"
+            )
+            if total_units > 0 or queued_count > 0:
+                telemetry["compute_units_total"] = total_units
+                telemetry["compute_units_in_use"] = leased_units
+                telemetry["queued_experiments"] = queued_count
         return telemetry
 
     def node_spend_telemetry(self, exploration_id: str | None) -> dict[str, object] | None:

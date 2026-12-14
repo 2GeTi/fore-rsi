@@ -30,6 +30,12 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItemStatus,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.quota_recovery import (
+    DEFAULT_QUOTA_FALLBACK_RESET_SECONDS,
+    QUOTA_AUTO_RESUME_GRACE_SECONDS,
+    QUOTA_RESET_ETA_RE,
+    parse_reset_eta_seconds,
+)
 
 __all__ = [
     "ACTIVE_STATUSES",
@@ -1011,7 +1017,6 @@ QUOTA_MEMBER_MODEL_RE = re.compile(
     r"(?:Model quota or billing limit reached on\s+([^\s(]+)\s*\(([^)]+)\)|Per-harness budget reached\s*\(([^)]+)\))",
     flags=re.IGNORECASE,
 )
-QUOTA_RESET_ETA_RE = re.compile(r"Resets?\s+in\s+([0-9hms\s]+)", flags=re.IGNORECASE)
 
 
 def display_harness_badge(harness_name: str) -> str:
@@ -1022,26 +1027,6 @@ def display_harness_badge(harness_name: str) -> str:
     if cleaned in ("claude_code", "claude"):
         return "claude"
     return cleaned or "default"
-
-
-QUOTA_AUTO_RESUME_GRACE_SECONDS = 15.0
-
-
-def parse_reset_eta_seconds(raw_eta: str) -> float | None:
-    """Parse a `Resets in 1h47m39s` / `45m` / `30s` duration string into total seconds."""
-    matches = re.findall(r"(\d+)\s*([hms])", raw_eta.lower())
-    if not matches:
-        return None
-    total = 0.0
-    for amount_str, unit in matches:
-        amount = int(amount_str)
-        if unit == "h":
-            total += amount * 3600.0
-        elif unit == "m":
-            total += amount * 60.0
-        elif unit == "s":
-            total += float(amount)
-    return total if total > 0.0 else None
 
 
 def format_remaining_eta(seconds: float) -> str:
@@ -1157,16 +1142,30 @@ def summarize_pause_reason(
         init_eta_secs = parse_reset_eta_seconds(raw_eta_str) if raw_eta_str else None
         reset_due = False
         auto_resume_ready = False
-        if init_eta_secs is not None and paused_at_epoch is not None and paused_at_epoch > 0.0:
+        is_user_harness_cap = "per-harness budget reached" in lower
+        effective_eta_secs = (
+            init_eta_secs
+            if init_eta_secs is not None
+            else (
+                DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
+                if (
+                    paused_at_epoch is not None
+                    and paused_at_epoch > 0.0
+                    and not is_user_harness_cap
+                )
+                else None
+            )
+        )
+        if effective_eta_secs is not None and paused_at_epoch is not None and paused_at_epoch > 0.0:
             now_ts = time.time() if now_epoch is None else now_epoch
             elapsed = max(0.0, now_ts - paused_at_epoch)
-            rem_secs = init_eta_secs - elapsed
+            rem_secs = effective_eta_secs - elapsed
             if rem_secs <= 0.0:
                 reset_due = True
                 auto_resume_ready = (-rem_secs) >= QUOTA_AUTO_RESUME_GRACE_SECONDS
                 eta = None
             else:
-                eta = format_remaining_eta(rem_secs)
+                eta = format_remaining_eta(rem_secs) if init_eta_secs is not None else None
         else:
             eta = compact_reset_eta(raw_eta_str) if raw_eta_str else None
 

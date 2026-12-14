@@ -56,7 +56,7 @@ async def run_attached_watchdog_sidecar(
                 time_budget=revision.task_submission.constraints.time_budget,
             )
             if callable(effective_interval_fn) and revision is not None
-            else 3600
+            else 1800
         )
         if submission is None or interval <= 0:
             quota_event = parent.agent_scheduler.quota_changed

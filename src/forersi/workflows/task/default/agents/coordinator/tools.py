@@ -44,7 +44,7 @@ async def submit_task(
     collections where appropriate. In agent_team.roles, provide at least one allocation (model, effort,
     quota, and optional harness: 'pi', 'codex', 'claude', or 'agy', or null to inherit the session
     default --harness) for both Explorer and Checker, and include a Watchdog allocation (quota 1, with
-    watchdog_interval_seconds defaulting to 3600 when no cadence is stated) unless the user or task
+    watchdog_interval_seconds defaulting to 1800 when no cadence is stated) unless the user or task
     explicitly disables Watchdog monitoring. Set agent_team.context_window_tokens and
     agent_team.auto_compact_percent when stated (defaulting to 500000 and 80 when null). Use quota 0 to
     pause a role. Keep credentials in the host environment.

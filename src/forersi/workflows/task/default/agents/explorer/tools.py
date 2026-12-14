@@ -389,6 +389,7 @@ async def submit_exploration_update(
     evaluation_mode: EvaluationMode | None = None,
     target_metrics: list[MetricTarget] | None = None,
     parent_notes: list[ParentNote] | None = None,
+    supersede_queued_ids: list[SingleLineText] | None = None,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
@@ -398,8 +399,8 @@ async def submit_exploration_update(
     `has_experiment=True`, write the evaluation request directly to your assigned `spec` `.md` file
     (pass `has_experiment=False` when no measurement run is needed). Optionally set
     `evaluation_mode` to `"screen"` for a fast targeted single-unit `reference` probe or `"full"`
-    for full task evaluation; queued experiments run asynchronously on `experimenters` while you
-    proceed to the next task.
+    for full task evaluation, and pass `supersede_queued_ids` to withdraw any of your own
+    still-queued weaker branches when compute slots are scarce.
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
     exploration_item_id = explorer.current_exploration_item_id
@@ -438,11 +439,47 @@ async def submit_exploration_update(
         revision = explorer.workflow.task.current_task
         if has_experiment and revision is not None:
             validate_required_units(revision.task_submission, effective_units)
+        exp_subflow = getattr(explorer.workflow, "experiments", None)
+        superseded_targets: list[str] = []
+        for raw_sid in supersede_queued_ids or ():
+            sid = raw_sid.strip().lstrip("#")
+            if not sid or sid in (BASELINE_ID, exploration_item_id):
+                raise ValueError(f"Invalid `supersede_queued_ids` entry {raw_sid!r}.")
+            try:
+                queued_item = exploration_pool.get(sid)
+            except (FileNotFoundError, KeyError) as exc:
+                raise ValueError(
+                    f"Unknown exploration item {sid!r} in `supersede_queued_ids`."
+                ) from exc
+            if queued_item.explorer_name and queued_item.explorer_name != explorer.agent_name:
+                raise ValueError(
+                    f"Cannot supersede #{sid} owned by peer {queued_item.explorer_name!r}; "
+                    "only your own unstarted queued branches may be superseded."
+                )
+            if sid not in superseded_targets:
+                superseded_targets.append(sid)
+
+        effective_eval_mode = evaluation_mode
+        if (
+            has_experiment
+            and effective_eval_mode is None
+            and exploration_item_id != BASELINE_ID
+            and exp_subflow is not None
+        ):
+            total_units = len(exp_subflow.resource_units)
+            remaining_queued = sum(
+                1
+                for eid, entry in exp_subflow.entries.items()
+                if entry.phase == "queued" and eid not in superseded_targets
+            )
+            if total_units > 0 and remaining_queued >= total_units:
+                effective_eval_mode = "screen"
+
         explorer.workflow.validate_exploration_submission(
             exploration_item,
             record_markdown=record_text,
             experiment_spec=experiment_spec,
-            evaluation_mode=evaluation_mode,
+            evaluation_mode=effective_eval_mode,
         )
         notes_list = list(parent_notes or ())
         ancestors = exploration_pool.ancestor_ids(exploration_item_id) if notes_list else set()
@@ -513,7 +550,14 @@ async def submit_exploration_update(
             )
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
-    explorer.submitted_evaluation_mode = evaluation_mode if has_experiment else None
+    if exp_subflow is not None and superseded_targets:
+        for sid in superseded_targets:
+            exp_subflow.cancel_queued_experiment(
+                sid,
+                f"Superseded by #{exploration_item_id} ({exploration_item.name})",
+                actor=explorer.agent_name,
+            )
+    explorer.submitted_evaluation_mode = effective_eval_mode if has_experiment else None
     return {"exploration_id": exploration_item_id}
 
 

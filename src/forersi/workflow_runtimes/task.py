@@ -53,7 +53,7 @@ from forersi.workflow_runtimes.types import RequiredText
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
-DEFAULT_WATCHDOG_INTERVAL_SECONDS = 3600
+DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
 
 __all__ = [
     "DEFAULT_WATCHDOG_INTERVAL_SECONDS",
@@ -181,7 +181,7 @@ class AgentTeam(BaseModel):
     watchdog_interval_seconds: PositiveInt | None = Field(
         default=DEFAULT_WATCHDOG_INTERVAL_SECONDS,
         description=(
-            "Seconds between Watchdog progress reviews (defaults to 3600 when Watchdog is enabled; "
+            "Seconds between Watchdog progress reviews (defaults to 1800 when Watchdog is enabled; "
             "use null only when Watchdog is disabled or paused with quota 0)."
         ),
     )

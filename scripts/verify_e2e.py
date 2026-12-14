@@ -8491,6 +8491,89 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected `report_harness_exhausted('antigravity')` to fail over cleanly onto standby `codex`."
             )
 
+        # Verify 1800s (30m) default Watchdog cadence and detached rolling-quota auto-resume guards.
+        from forersi.workflow_runtimes.quota_recovery import (
+            DEFAULT_QUOTA_FALLBACK_RESET_SECONDS,
+            QUOTA_AUTO_RESUME_GRACE_SECONDS,
+            quota_auto_resume_due_signature,
+        )
+        from forersi.workflow_runtimes.task import DEFAULT_WATCHDOG_INTERVAL_SECONDS
+
+        if DEFAULT_WATCHDOG_INTERVAL_SECONDS != 1800:
+            raise AssertionError(
+                f"Expected DEFAULT_WATCHDOG_INTERVAL_SECONDS == 1800, got {DEFAULT_WATCHDOG_INTERVAL_SECONDS}"
+            )
+        quota_probe_dir = ev_outputs / "detached-quota-probe"
+        quota_rec_path = quota_probe_dir / "runtime" / "workflow.json"
+        write_private_text(
+            quota_rec_path,
+            json.dumps(
+                {
+                    "state": "stopped",
+                    "standby_live": False,
+                    "stop_reason": "Model quota or billing limit reached on explorers/explorer-1 (gemini-4-neon). Resets in 30s.",
+                }
+            ),
+        )
+        q_paused_at = quota_rec_path.stat().st_mtime_ns / 1_000_000_000.0
+        if (
+            quota_auto_resume_due_signature(quota_probe_dir, now_epoch=q_paused_at + 20.0)
+            is not None
+        ):
+            raise AssertionError(
+                "Expected quota auto-resume to wait until `30s + 15s` grace elapses."
+            )
+        if (
+            quota_auto_resume_due_signature(
+                quota_probe_dir,
+                now_epoch=q_paused_at + 30.0 + QUOTA_AUTO_RESUME_GRACE_SECONDS + 1.0,
+            )
+            is None
+        ):
+            raise AssertionError("Expected quota auto-resume signature once `30s + 15s` elapsed.")
+        write_private_text(
+            quota_rec_path,
+            json.dumps(
+                {
+                    "state": "stopped",
+                    "standby_live": False,
+                    "stop_reason": "Rate limit exceeded on backend.",
+                }
+            ),
+        )
+        q_no_eta_at = quota_rec_path.stat().st_mtime_ns / 1_000_000_000.0
+        if (
+            quota_auto_resume_due_signature(
+                quota_probe_dir,
+                now_epoch=q_no_eta_at
+                + DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
+                + QUOTA_AUTO_RESUME_GRACE_SECONDS
+                + 1.0,
+            )
+            is None
+        ):
+            raise AssertionError(
+                "Expected fallback 30m quota auto-resume when no explicit ETA was parsed."
+            )
+        write_private_text(
+            quota_rec_path,
+            json.dumps(
+                {
+                    "state": "stopped",
+                    "standby_live": False,
+                    "stop_reason": "Per-harness budget reached (antigravity cost limit).",
+                }
+            ),
+        )
+        if (
+            quota_auto_resume_due_signature(
+                quota_probe_dir,
+                now_epoch=q_no_eta_at + 99999.0,
+            )
+            is not None
+        ):
+            raise AssertionError("User-configured per-harness budget cap must never auto-resume.")
+
         # Verify operator-to-Coordinator steering persists durably to `shared/operator_intent.md`
         # and surfaces via `operator_intent_path` for `Supervisor`, `Watchdog`, and blind `Checker`.
         from forersi.workflow_runtimes.session_monitor import build_monitored_session_context

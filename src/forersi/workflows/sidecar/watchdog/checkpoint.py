@@ -36,7 +36,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     review_number: int = 0
     active_candidate_id: str | None = None
     target_session: str | None = None
-    next_review_after_seconds: int = 3600
+    next_review_after_seconds: int = 1800
     wake_after_settled_nodes: int | None = 4
 
 

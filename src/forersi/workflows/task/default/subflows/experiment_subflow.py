@@ -1696,8 +1696,14 @@ class ExperimentSubflow(ExperimenterPoolBase):
             else:
                 self.exploration_pool.update(item_id, branch_stop_reason=reason)
 
-    def cancel_queued_experiment(self, exploration_item_id: str, reason: str) -> bool:
-        """Retire an unstarted `queued_for_experiment` item (`Watchdog` deduplication/pruning).
+    def cancel_queued_experiment(
+        self,
+        exploration_item_id: str,
+        reason: str,
+        *,
+        actor: str = "Watchdog",
+    ) -> bool:
+        """Retire an unstarted `queued_for_experiment` item (`Watchdog` pruning or Explorer self-supersede).
 
         Refuses to cancel baseline `#0`, active/running hardware jobs, or interrupted runs holding a
         `resume_pin`, returning `False` cleanly whenever the item has already launched or settled.
@@ -1706,6 +1712,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         clean_id = exploration_item_id.strip()
         clean_reason = reason.strip()
+        clean_actor = actor.strip() or "Watchdog"
         if not clean_id or clean_id == BASELINE_ID or not clean_reason:
             return False
         entry = self.entries.get(clean_id)
@@ -1720,18 +1727,19 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         self.entries.pop(clean_id, None)
         entry.completion.cancel()
-        stop_note = f"Retired from experiment queue by Watchdog: {clean_reason}"
+        stop_note = f"Retired from experiment queue by {clean_actor}: {clean_reason}"
         self.exploration_pool.update(
             clean_id,
             status="retired",
             experiment_summary=None if item.experiment_result is None else item.experiment_summary,
             branch_stop_reason=stop_note,
-            record_entry=f"\n**Retired from experiment queue (Watchdog):** {clean_reason}\n",
+            record_entry=f"\n**Retired from experiment queue ({clean_actor}):** {clean_reason}\n",
         )
         exploration = getattr(self.workflow, "exploration", None)
         if exploration is not None:
             if (
-                item.explorer_name
+                clean_actor == "Watchdog"
+                and item.explorer_name
                 and (author_slot := exploration.slots.get(item.explorer_name)) is not None
             ):
                 author_slot.rounds_without_progress += 1

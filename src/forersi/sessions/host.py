@@ -547,6 +547,12 @@ async def run_interactive_host(
             current_standby = True
     finally:
         await stop_unattached_terminal_on_host_exit(config.session, session_dir)
+        if await terminal_attached_clients(config.session) in (0, None):
+            from forersi.workflow_runtimes.quota_recovery import (
+                spawn_detached_quota_resume_watcher,
+            )
+
+            spawn_detached_quota_resume_watcher(config.session, session_dir)
 
 
 async def can_enter_standby_after_stop(

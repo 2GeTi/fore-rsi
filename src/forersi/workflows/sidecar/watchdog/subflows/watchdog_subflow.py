@@ -400,7 +400,7 @@ async def wait_for_next_watchdog_trigger(
             for member in tuple(parent.agent_scheduler.active_agents)
             if not isinstance(member, BaseCoordinatorAgent)
         )
-        stall_horizon = max(3600.0, base_interval * 2.0)
+        stall_horizon = max(1800.0, base_interval * 2.0)
         if (
             has_running_workers
             and not has_leased_units
