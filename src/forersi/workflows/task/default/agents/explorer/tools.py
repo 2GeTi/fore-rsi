@@ -459,27 +459,11 @@ async def submit_exploration_update(
             if sid not in superseded_targets:
                 superseded_targets.append(sid)
 
-        effective_eval_mode = evaluation_mode
-        if (
-            has_experiment
-            and effective_eval_mode is None
-            and exploration_item_id != BASELINE_ID
-            and exp_subflow is not None
-        ):
-            total_units = len(exp_subflow.resource_units)
-            remaining_queued = sum(
-                1
-                for eid, entry in exp_subflow.entries.items()
-                if entry.phase == "queued" and eid not in superseded_targets
-            )
-            if total_units > 0 and remaining_queued >= total_units:
-                effective_eval_mode = "screen"
-
         explorer.workflow.validate_exploration_submission(
             exploration_item,
             record_markdown=record_text,
             experiment_spec=experiment_spec,
-            evaluation_mode=effective_eval_mode,
+            evaluation_mode=evaluation_mode,
         )
         notes_list = list(parent_notes or ())
         ancestors = exploration_pool.ancestor_ids(exploration_item_id) if notes_list else set()
@@ -557,7 +541,7 @@ async def submit_exploration_update(
                 f"Superseded by #{exploration_item_id} ({exploration_item.name})",
                 actor=explorer.agent_name,
             )
-    explorer.submitted_evaluation_mode = effective_eval_mode if has_experiment else None
+    explorer.submitted_evaluation_mode = evaluation_mode if has_experiment else None
     return {"exploration_id": exploration_item_id}
 
 

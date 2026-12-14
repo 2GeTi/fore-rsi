@@ -368,7 +368,7 @@ class ExplorerPoolBase:
             return False
         eff_units = max(1, len(exp_subflow.resource_units))
         slot_count = quota if isinstance(quota, int) else max(4, len(self.slots))
-        return waiting < max(12, eff_units * 4, slot_count * 3)
+        return waiting < max(24, eff_units * 6, slot_count * 5)
 
     async def reconcile_explorer_pool(
         self,
