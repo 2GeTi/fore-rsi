@@ -1124,6 +1124,8 @@ class BaseWorkflow(ABC):
         if not paused_all:
             if self.auth_required_harnesses:
                 payload_obj["auth_required_harnesses"] = sorted(self.auth_required_harnesses)
+            if quota_notices := self.agent_scheduler.quota_notices_snapshot():
+                payload_obj["quota_notices"] = quota_notices
             with suppress(Exception):
                 for key, val in self.team_graph_metadata().items():
                     if key != "members" and val:

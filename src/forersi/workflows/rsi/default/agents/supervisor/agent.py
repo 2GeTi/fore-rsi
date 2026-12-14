@@ -100,14 +100,24 @@ class SupervisorAgent(BaseAgent):
 
         await self.workflow.ensure_fresh_report()
         pool_items: list[ExplorationItem] = self.workflow.exploration_pool.list()
+        from ...subflows.supervision_subflow import evaluate_rsi_stage_machine
+
         inner_context = build_monitored_session_context(
             self.workflow.session_directory.parent,
             self.workflow.checkpoint.active_inner_session,
         )
+        rsi_stage = evaluate_rsi_stage_machine(
+            self.workflow,
+            inner_snapshot,
+            inner_context,
+            pre_deadline_woken="approaching_outer_time_budget" in wake_reasons,
+        )
+        self.workflow.checkpoint.current_stage = str(rsi_stage["stage"])
         context = {
             "revision": revision.revision_number,
             "task_file": revision.revision_file_path.resolve(),
             "wake_reasons": wake_reasons,
+            "rsi_stage": rsi_stage,
             "inner_snapshot": inner_snapshot.to_dict() if inner_snapshot is not None else None,
             "inner_context": inner_context,
             "active_inner_session": self.workflow.checkpoint.active_inner_session,

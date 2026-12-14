@@ -388,9 +388,10 @@ class TaskPoolWorkflow(BaseWorkflow):
         return mode
 
     async def watch_stop_requests(self) -> None:
-        """Watch `<session>/runtime/.stop-request` (`pause` or `finish`) from UI controls."""
+        """Watch `<session>/runtime/.stop-request` (`pause` or `finish`) and external task revisions."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
         while not self.shutting_down:
+            self.task.reload_external_revisions()
             if request_file.is_file():
                 try:
                     raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -408,10 +409,20 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
         request_file = WorkflowRunner.resume_request_path(self.session_directory)
         while not self.active_event.is_set() and not self.shutting_down:
+            self.task.reload_external_revisions()
             if request_file.is_file():
                 try:
+                    try:
+                        req_mode = (
+                            request_file.read_text(encoding="utf-8", errors="replace")
+                            .strip()
+                            .lower()
+                        )
+                    except OSError:
+                        req_mode = "resume"
                     can_auto_run = (
-                        (self.task.current_task is not None or self.config.task is not None)
+                        req_mode != "coordinator"
+                        and (self.task.current_task is not None or self.config.task is not None)
                         and self.task.recorded_stop is None
                         and self.prior_state != WorkflowState.COMPLETED
                     )
@@ -546,12 +557,33 @@ class TaskPoolWorkflow(BaseWorkflow):
             logger.warning("Coordinator resume greeting skipped after turn error: {}", error)
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
-        """Enforce cumulative `token_budget` and `cost_budget` caps in real time."""
-        if not self.shutting_down:
-            self.task.record_usage(
-                total_tokens=summary.total.total_tokens,
-                cost_usd=summary.total.cost_usd,
+        """Enforce cumulative whole-task and per-harness `token_budget` / `cost_budget` caps."""
+        if self.shutting_down:
+            return
+        self.task.record_usage(
+            total_tokens=summary.total.total_tokens,
+            cost_usd=summary.total.cost_usd,
+            by_harness=summary.by_harness,
+        )
+        for hk, reason in self.task.exhausted_harness_budgets().items():
+            if hk not in self.agent_scheduler.exhausted_harnesses:
+                self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
+
+    async def handle_harness_budget_exhausted(self, harness_key: str, reason: str) -> None:
+        """Fail over active role quotas off `harness_key`, or pause if no healthy harness remains."""
+        has_fallback = await self.agent_scheduler.report_harness_exhausted(harness_key, reason)
+        if not has_fallback and not self.shutting_down:
+            self.stop_reason = (
+                f"Per-harness budget reached ({reason}) and no fallback harness is configured."
             )
+            self.operator_pause_reason = self.stop_reason
+            self.report_outcome = self.stop_reason
+            self.shutting_down = True
+            self.task.close_submissions()
+            self.stop_requested.set()
+            self.active_event.set()
+            self.report_requested.set()
+            self.after_operator_stop(finish_task=False)
 
     def request_report_refresh(self) -> None:
         """Mark `<session>/report.md` dirty and wake the background report publisher."""
@@ -869,6 +901,7 @@ async def commit_coordinator_task_submission(
     workflow.task.sync_usage(
         total_tokens=usage_summary.total.total_tokens,
         cost_usd=usage_summary.total.cost_usd,
+        by_harness=usage_summary.by_harness,
     )
     if task_submission.constraints.cost_budget is not None and (
         unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)

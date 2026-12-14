@@ -884,7 +884,7 @@ class ExplorerPoolBase:
             return None
         scheduler = self.workflow.agent_scheduler
         recovered = [
-            await scheduler.report_quota_exhausted(item.agent)
+            await scheduler.report_quota_exhausted(item.agent, reason=str(item))
             for item in quota_errors
             if item.agent is not None
         ]

@@ -637,8 +637,7 @@ fn blit_patch_to(
                     &mut active_hyperlink,
                     frame,
                 );
-                next_inline_col = (cell.symbol.is_ascii() && cell_width(cell) == 1)
-                    .then_some(col.saturating_add(1));
+                next_inline_col = inline_next_column(cell, col, frame.width);
             }
             to_skip = cell_width(cell).saturating_sub(1);
             let affected_width = cmp::max(cell_width(cell), cell_width(prev_cell));
@@ -744,6 +743,40 @@ fn repeat_ime_anchor_after_sync() -> bool {
 #[cfg(not(windows))]
 fn repeat_ime_anchor_after_sync() -> bool {
     true
+}
+
+fn is_unambiguous_wide_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{3029}'
+            | '\u{3030}'..='\u{303e}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9ffc}'
+            | '\u{ac00}'..='\u{d7a3}'
+            | '\u{f900}'..='\u{fa6d}'
+            | '\u{fa70}'..='\u{fad9}'
+            | '\u{fe30}'..='\u{fe4f}'
+            | '\u{ff01}'..='\u{ff60}'
+            | '\u{ffe0}'..='\u{ffe6}'
+    )
+}
+
+fn inline_next_column(cell: &CellData, col: u16, frame_width: u16) -> Option<u16> {
+    let width = cell_width(cell);
+    if cell.symbol.is_ascii() && width == 1 {
+        let next = col.saturating_add(1);
+        return (next < frame_width).then_some(next);
+    }
+    if width == 2 {
+        let mut chars = cell.symbol.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if is_unambiguous_wide_cjk_char(ch) {
+                let next = col.saturating_add(2);
+                return (next < frame_width).then_some(next);
+            }
+        }
+    }
+    None
 }
 
 /// Writes all cells in the frame (full redraw).
@@ -890,8 +923,7 @@ fn write_all_cells(writer: &mut impl Write, frame: &FrameData) {
                 frame,
             );
             let width = cell_width(cell);
-            next_inline_col =
-                (cell.symbol.is_ascii() && width == 1).then_some(col.saturating_add(1));
+            next_inline_col = inline_next_column(cell, col, frame.width);
             to_skip = width.saturating_sub(1);
         }
     }
@@ -1042,8 +1074,7 @@ fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameD
                     &mut active_hyperlink,
                     frame,
                 );
-                next_inline_col = (cell.symbol.is_ascii() && cell_width(cell) == 1)
-                    .then_some(col.saturating_add(1));
+                next_inline_col = inline_next_column(cell, col, frame.width);
             }
 
             to_skip = cell_width(cell).saturating_sub(1);
@@ -2451,6 +2482,55 @@ mod tests {
 
         assert!(output_str.contains("\x1b[1;1H"));
         assert!(!output_str.contains("\x1b[1;2H"));
+    }
+
+    #[test]
+    fn unambiguous_wide_cjk_batches_inline_while_ambiguous_symbols_reanchor_with_cup() {
+        // Row: "工作·进展A" across 10 columns:
+        // col 0..2 "工" (W), col 2..4 "作" (W), col 4 "·" (Ambiguous, width 1),
+        // col 5..7 "进" (W), col 7..9 "展" (W), col 9 "A" (ASCII).
+        let cells = vec![
+            make_cell("工", 0, 0, 0),
+            make_skip_cell(" ", 0, 0, 0),
+            make_cell("作", 0, 0, 0),
+            make_skip_cell(" ", 0, 0, 0),
+            make_cell("·", 0, 0, 0),
+            make_cell("进", 0, 0, 0),
+            make_skip_cell(" ", 0, 0, 0),
+            make_cell("展", 0, 0, 0),
+            make_skip_cell(" ", 0, 0, 0),
+            make_cell("A", 0, 0, 0),
+        ];
+        let prev = make_frame(10, 1, vec![make_cell(" ", 0, 0, 0); 10]);
+        let curr = make_frame(10, 1, cells);
+
+        let mut full_out = Vec::new();
+        blit_frame_to(&mut full_out, &curr, None);
+        let full_str = String::from_utf8(full_out.clone()).unwrap();
+        // Contiguous CJK -> CJK and CJK -> Ambiguous advance inline without intermediate CUPs:
+        assert!(full_str.contains("\x1b[1;1H"));
+        assert!(!full_str.contains("\x1b[1;3H"), "{full_str:?}");
+        assert!(!full_str.contains("\x1b[1;5H"), "{full_str:?}");
+        // After Ambiguous "·" at col 4 (1-based 5), col 5 (1-based 6) MUST re-anchor with CUP!
+        assert!(full_str.contains("\x1b[1;6H"), "{full_str:?}");
+        // Then "进" (col 5..7) -> "展" (col 7..9) -> "A" (col 9) advance inline without CUP at 8:
+        assert!(!full_str.contains("\x1b[1;8H"), "{full_str:?}");
+
+        let mut diff_out = Vec::new();
+        blit_frame_to(&mut diff_out, &curr, Some(&prev));
+        let diff_str = String::from_utf8(diff_out.clone()).unwrap();
+        assert!(!diff_str.contains("\x1b[1;3H"), "{diff_str:?}");
+        assert!(diff_str.contains("\x1b[1;6H"), "{diff_str:?}");
+        assert!(!diff_str.contains("\x1b[1;8H"), "{diff_str:?}");
+
+        let mut terminal = crate::ghostty::Terminal::new(10, 1, 0).unwrap();
+        terminal.write(&full_out);
+        assert_eq!(terminal.screen_cell(0, 0).unwrap().1, vec![u32::from('工')]);
+        assert_eq!(terminal.screen_cell(2, 0).unwrap().1, vec![u32::from('作')]);
+        assert_eq!(terminal.screen_cell(4, 0).unwrap().1, vec![u32::from('·')]);
+        assert_eq!(terminal.screen_cell(5, 0).unwrap().1, vec![u32::from('进')]);
+        assert_eq!(terminal.screen_cell(7, 0).unwrap().1, vec![u32::from('展')]);
+        assert_eq!(terminal.screen_cell(9, 0).unwrap().1, vec![u32::from('A')]);
     }
 
     #[test]

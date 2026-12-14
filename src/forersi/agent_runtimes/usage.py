@@ -95,6 +95,7 @@ class SessionUsageSummary:
     total: TokenUsage = field(default_factory=TokenUsage)
     by_role: dict[str, TokenUsage] = field(default_factory=dict)
     by_model: dict[str, TokenUsage] = field(default_factory=dict)
+    by_harness: dict[str, TokenUsage] = field(default_factory=dict)
     by_node: dict[str, TokenUsage] = field(default_factory=dict)
     member_watermarks: dict[str, TokenUsage] = field(default_factory=dict)
     members: tuple[MemberUsage, ...] = ()
@@ -118,6 +119,7 @@ class SessionUsageSummary:
             "total": self.total.to_dict(),
             "by_role": {role: usage.to_dict() for role, usage in self.by_role.items()},
             "by_model": {model: usage.to_dict() for model, usage in self.by_model.items()},
+            "by_harness": {h: usage.to_dict() for h, usage in self.by_harness.items()},
             "members": [member.to_dict() for member in self.members],
             "unpriced_models": list(self.unpriced_models),
             "active_seconds": (
@@ -159,10 +161,19 @@ class SessionUsageSummary:
         active_seconds = (
             float(raw_active) if isinstance(raw_active, (int, float)) and raw_active >= 0 else None
         )
+        parsed_by_harness = parse_usage_map(raw.get("by_harness"))
+        if not parsed_by_harness and members:
+            agg_harness: dict[str, TokenUsage] = defaultdict(TokenUsage)
+            for m in members:
+                if not m.harness.startswith("ephemeral:"):
+                    hk = "antigravity" if m.harness == "agy" else m.harness
+                    agg_harness[hk] = agg_harness[hk].add(m.usage)
+            parsed_by_harness = sort_usage_map(agg_harness)
         return cls(
             total=total,
             by_role=parse_usage_map(raw.get("by_role")),
             by_model=parse_usage_map(raw.get("by_model")),
+            by_harness=parsed_by_harness,
             by_node=parse_usage_map(raw.get("by_node")),
             member_watermarks=parse_usage_map(raw.get("member_watermarks")),
             members=members,
@@ -450,10 +461,14 @@ def build_session_usage_summary(
     total = TokenUsage()
     by_role: dict[str, TokenUsage] = defaultdict(TokenUsage)
     by_model: dict[str, TokenUsage] = defaultdict(TokenUsage)
+    by_harness: dict[str, TokenUsage] = defaultdict(TokenUsage)
     unpriced_models: set[str] = set()
     for member in ordered_members:
         total = total.add(member.usage)
         by_role[member.role] = by_role[member.role].add(member.usage)
+        if not member.harness.startswith("ephemeral:"):
+            hk = "antigravity" if member.harness == "agy" else member.harness
+            by_harness[hk] = by_harness[hk].add(member.usage)
         for model_name, model_usage in member.by_model.items():
             by_model[model_name] = by_model[model_name].add(model_usage)
             if model_usage.unpriced_tokens > 0:
@@ -462,6 +477,7 @@ def build_session_usage_summary(
         total=total,
         by_role=sort_usage_map(by_role),
         by_model=sort_usage_map(by_model),
+        by_harness=sort_usage_map(by_harness),
         by_node=sort_usage_map(dict(by_node or {})),
         member_watermarks=dict(member_watermarks or {}),
         members=tuple(ordered_members),

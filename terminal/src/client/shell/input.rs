@@ -228,7 +228,17 @@ impl ClientShellState {
             self.endpoint_error_deadline = None;
             outcome.repaint = true;
         }
-        for event in events {
+        let mut events_iter = events.into_iter().peekable();
+        while let Some(event) = events_iter.next() {
+            if matches!(
+                &event,
+                RawInputEvent::Mouse(mouse) if mouse.kind == MouseEventKind::Moved
+            ) && matches!(
+                events_iter.peek(),
+                Some(RawInputEvent::Mouse(next)) if next.kind == MouseEventKind::Moved
+            ) {
+                continue;
+            }
             // ForeRSI owns this chord across all views, before copy, overlays, or pane input.
             if self.config.fore_rsi {
                 if let RawInputEvent::Key(key) = &event {
@@ -391,6 +401,7 @@ impl ClientShellState {
                 }
                 RawInputEvent::OuterFocusLost => {
                     outcome.repaint |= self.clear_link_hover();
+                    self.last_pane_hover = None;
                     self.outer_focused = Some(false);
                     self.release_input_leases(&mut outcome);
                     outcome

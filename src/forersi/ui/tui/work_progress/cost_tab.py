@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from rich.console import Group, RenderableType
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
@@ -33,6 +34,7 @@ from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
+    display_harness_badge,
     localize_role_noun,
     localize_workgroup_name,
 )
@@ -119,8 +121,40 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         kpi_pills.append(exp_pill)
 
     if kpi_pills:
+        cfg_pill = Text(no_wrap=True)
+        cfg_pill.append(
+            f"⚙ {app.tr('Models & budgets')} (b)",
+            style=Style(
+                color=COLOR_BLUE,
+                bold=True,
+                meta={"@click": "app.open_budget_settings"},
+            ),
+        )
+        kpi_pills.append(cfg_pill)
         max_kpi_width = min(TABLE_MAX_WIDTH, details.available_content_width())
         parts.extend(layout_kpi_pills(kpi_pills, max_width=max_kpi_width))
+
+    # Section 1b: Per-harness spend, optional cap, and live quota status.
+    harness_keys = list(
+        dict.fromkeys([*summary.by_harness.keys(), *budgets.harness_budgets.keys()])
+    )
+    if harness_keys:
+        if parts:
+            parts.append(Text(""))
+        h_heading, h_expanded = details.collapsible_section_heading(
+            app.tr("By harness & budget"),
+            section_key="cost:by_harness",
+            subtitle=str(len(harness_keys)),
+        )
+        parts.append(h_heading)
+        if h_expanded:
+            parts.append(
+                MaxWidthBlock(
+                    build_harness_budget_table(details, summary, harness_keys),
+                    max_width=TABLE_MAX_WIDTH,
+                    indent="  ",
+                )
+            )
 
     if summary.unpriced_models:
         unpriced_line = Text()
@@ -239,6 +273,76 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         parts.extend(render_collapsible_members(details, summary))
 
     return Group(*parts)
+
+
+def build_harness_budget_table(
+    details: ProgressDetails,
+    summary: SessionUsageSummary,
+    harness_keys: list[str],
+) -> Table:
+    """Render per-harness usage, configured USD/token caps, and quota health."""
+    app = details.app
+    budgets = app.task_budgets
+    pause_diag = app.current_pause_diagnostic()
+    wf_default_h = "antigravity"
+    table = Table(
+        box=None,
+        padding=(0, 2),
+        collapse_padding=True,
+        show_edge=False,
+        header_style="dim",
+    )
+    table.add_column(app.tr("Harness"), no_wrap=True)
+    table.add_column(app.tr("Estimated cost"), justify="right", no_wrap=True)
+    table.add_column(app.tr("Total tokens"), justify="right", no_wrap=True)
+    table.add_column(app.tr("Cap"), justify="right", no_wrap=True)
+    table.add_column("", no_wrap=True)
+    for hk in harness_keys:
+        u = summary.by_harness.get(hk, TokenUsage())
+        hb = budgets.harness_budgets.get(hk)
+        cap_parts: list[str] = []
+        cap_reached = False
+        if hb is not None and hb.cost_budget is not None:
+            cap_parts.append(format_usd(hb.cost_budget))
+            if u.cost_usd >= hb.cost_budget:
+                cap_reached = True
+        if hb is not None and hb.token_budget is not None:
+            cap_parts.append(format_token_count(hb.token_budget))
+            if u.total_tokens >= hb.token_budget:
+                cap_reached = True
+        cap_text = " · ".join(cap_parts) if cap_parts else app.tr("Unlimited")
+        live_qn = next(
+            (q for q in app.team_snapshot.quota_notices if q.harness == hk),
+            None,
+        )
+        if cap_reached:
+            status_cell = Text(f"■ {app.tr('Cap reached')}", style=f"bold {COLOR_AMBER}")
+        elif live_qn is not None:
+            eta_sfx = f" ({live_qn.reset_hint})" if live_qn.reset_hint else ""
+            if live_qn.active_fallbacks:
+                lbl = f"⚡ {app.tr('Partial quota')}{eta_sfx} · {app.tr('Failover active')}"
+            elif live_qn.whole_harness:
+                lbl = f"! {app.tr('Quota out')}{eta_sfx}"
+            else:
+                lbl = f"! {app.tr('Partial quota')}{eta_sfx}"
+            status_cell = Text(lbl, style=f"bold {COLOR_AMBER}")
+        elif (
+            pause_diag is not None
+            and pause_diag.kind == "quota"
+            and (len(harness_keys) == 1 or hk == wf_default_h)
+        ):
+            eta_sfx = f" ({pause_diag.reset_eta})" if pause_diag.reset_eta else ""
+            status_cell = Text(f"! {app.tr('Quota out')}{eta_sfx}", style=f"bold {COLOR_AMBER}")
+        else:
+            status_cell = Text(f"● {app.tr('Healthy')}", style=COLOR_GREEN)
+        table.add_row(
+            Text(display_harness_badge(hk), style="bold"),
+            format_usd(u.cost_usd),
+            format_token_count(u.total_tokens),
+            Text(cap_text, style="dim" if not cap_parts else ""),
+            status_cell,
+        )
+    return table
 
 
 def build_usage_table(

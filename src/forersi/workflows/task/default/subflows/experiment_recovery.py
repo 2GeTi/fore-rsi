@@ -496,7 +496,7 @@ async def failover_exhausted_experimenter(
     error: AgentQuotaExhaustedError,
 ) -> None:
     """Fail over an exhausted Experimenter to remaining healthy model slots while preserving active runs."""
-    if not await subflow.workflow.agent_scheduler.report_quota_exhausted(member):
+    if not await subflow.workflow.agent_scheduler.report_quota_exhausted(member, reason=str(error)):
         subflow.workflow.shutting_down = True
         raise error
 

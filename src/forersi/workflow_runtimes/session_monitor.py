@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -489,9 +490,13 @@ def build_monitored_session_context(
             and not str(row.get("member", "")).startswith(("checkers/", "global/"))
         }
         watchdog_paths = [str(p.resolve()) for p in WatchdogReports(session_dir).list()]
+        disk_free_gib: float | None = None
+        with suppress(OSError):
+            disk_free_gib = round(shutil.disk_usage(session_dir).free / (1024**3), 2)
         return {
             "session_directory": str(session_dir),
             "report_path": str((session_dir / "report.md").resolve()),
+            "report_assets_directory": str((session_dir / "report_assets").resolve()),
             "frontier_brief_path": str(
                 (session_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve()
             ),
@@ -500,6 +505,7 @@ def build_monitored_session_context(
             "knowledge_base_directory": str((session_dir / "knowledge_base").resolve()),
             "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "watchdog_report_paths": watchdog_paths,
+            "disk_free_gib": disk_free_gib,
             "metric_progress": metric_progress,
             "nodes_summary": nodes_summary,
             "usage": {
@@ -523,6 +529,14 @@ def build_monitored_session_context(
                         "cost_usd": round(stats.cost_usd, 4),
                     }
                     for role, stats in usage.by_role.items()
+                },
+                "by_harness": {
+                    harness_key: {
+                        "turns": stats.turns,
+                        "total_tokens": stats.total_tokens,
+                        "cost_usd": round(stats.cost_usd, 4),
+                    }
+                    for harness_key, stats in usage.by_harness.items()
                 },
             },
             "stateful_role_resets": stateful_resets,

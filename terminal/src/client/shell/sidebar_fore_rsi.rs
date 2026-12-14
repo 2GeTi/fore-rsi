@@ -46,8 +46,8 @@ const RESUME_LABEL: &str = "▶ Resume";
 const RESUME_LABEL_ZH: &str = "▶ 恢复运行";
 const RESUMING_LABEL: &str = "↻ Resuming…";
 const RESUMING_LABEL_ZH: &str = "↻ 恢复中…";
-const PAUSE_LABEL: &str = "⏸ Pause";
-const PAUSE_LABEL_ZH: &str = "⏸ 暂停";
+const PAUSE_LABEL: &str = "|| Pause";
+const PAUSE_LABEL_ZH: &str = "|| 暂停";
 const PAUSING_LABEL: &str = "↻ Pausing…";
 const PAUSING_LABEL_ZH: &str = "↻ 暂停中…";
 const FINISH_LABEL: &str = "■ Terminate";
@@ -65,6 +65,10 @@ const BRAND_HEX_SUBPIXELS: [&str; 6] = [
     "..CCC..", ".CS.SC.", "CS.I.CN", ".NCCCN.", "..NNN..", ".......",
 ];
 const DETACH_COMPACT_LABEL_ZH: &str = "后台";
+const BUDGET_LABEL: &str = "⚙ Accounts & Budgets";
+const BUDGET_COMPACT_LABEL: &str = "⚙ Quota & Auth";
+const BUDGET_LABEL_ZH: &str = "⚙ 账号与预算";
+const BUDGET_COMPACT_LABEL_ZH: &str = "⚙ 账号与预算";
 const MENU_LABEL: &str = "menu";
 const MENU_LABEL_ZH: &str = "菜单";
 const UI_LANGUAGE_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -638,6 +642,22 @@ fn effective_viewed_inner_session(snapshot: &ClientShellSnapshot) -> Option<Stri
     });
     let resolved = optimistic.unwrap_or_else(|| reported.to_owned());
     (!resolved.is_empty()).then_some(resolved)
+}
+
+/// Return `(progress_pane_id, root_session_dir)` for the left-sidebar `⚙ 订阅账号与预算` button.
+pub(in crate::client::shell) fn budget_button_target(
+    snapshot: &ClientShellSnapshot,
+) -> Option<(&str, Cow<'_, str>)> {
+    let pane = progress_pane(snapshot)?;
+    let root_dir = root_session_dir_for(snapshot)?;
+    Some((pane.pane_id.as_str(), root_dir))
+}
+
+/// Write `<root_session_dir>/runtime/.view-request` (`open_budget`) to pop open `BudgetHarnessModal`.
+pub(in crate::client::shell) fn request_fore_rsi_open_budget(
+    root_session_dir: &str,
+) -> std::io::Result<()> {
+    write_runtime_request(root_session_dir, ".view-request", b"open_budget\n")
 }
 
 /// Write `<root_session_dir>/runtime/.view-request` (`root` or `inner:<name>`) on sidebar click.
@@ -1949,18 +1969,26 @@ pub(crate) fn render_sidebar(
     } else {
         None
     };
+    let budget_target = if config.fore_rsi && config.mouse_capture && area.height >= 5 {
+        budget_button_target(snapshot)
+    } else {
+        None
+    };
     let workflow_status = if config.fore_rsi && area.height >= 4 {
         workflow_status_token(snapshot)
     } else {
         None
     };
-    let bottom_chrome_rows =
-        1 + u16::from(controls.is_some()) + u16::from(workflow_status.is_some());
+    let bottom_chrome_rows = 1
+        + u16::from(controls.is_some())
+        + u16::from(budget_target.is_some())
+        + u16::from(workflow_status.is_some());
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
     hits.sidebar_resume = Rect::default();
     hits.sidebar_pause = Rect::default();
     hits.sidebar_finish = Rect::default();
+    hits.sidebar_budget = Rect::default();
     let body = Rect::new(
         area.x,
         area.y,
@@ -2100,22 +2128,34 @@ pub(crate) fn render_sidebar(
         );
     }
     let footer_y = area.bottom() - 1;
-    if let Some(status) = workflow_status {
-        let status_y = footer_y.saturating_sub(1 + u16::from(controls.is_some()));
-        render_fore_rsi_workflow_status(
-            buffer,
-            Rect::new(area.x, status_y, body.width, 1),
-            status,
-            config,
-        );
-    }
+    let mut next_chrome_y = footer_y;
     if let Some(ctrl) = controls {
+        next_chrome_y = next_chrome_y.saturating_sub(1);
         render_fore_rsi_control_bar(
             buffer,
-            Rect::new(area.x, footer_y.saturating_sub(1), body.width, 1),
+            Rect::new(area.x, next_chrome_y, body.width, 1),
             ctrl,
             config,
             hits,
+        );
+    }
+    if budget_target.is_some() {
+        next_chrome_y = next_chrome_y.saturating_sub(1);
+        render_fore_rsi_budget_bar(
+            buffer,
+            Rect::new(area.x, next_chrome_y, body.width, 1),
+            workflow_status,
+            config,
+            hits,
+        );
+    }
+    if let Some(status) = workflow_status {
+        next_chrome_y = next_chrome_y.saturating_sub(1);
+        render_fore_rsi_workflow_status(
+            buffer,
+            Rect::new(area.x, next_chrome_y, body.width, 1),
+            status,
+            config,
         );
     }
     render_footer(
@@ -2172,18 +2212,26 @@ pub(crate) fn render_endpoint_sidebar(
     } else {
         None
     };
+    let budget_target = if config.fore_rsi && config.mouse_capture && area.height >= 5 {
+        active_snapshot.and_then(budget_button_target)
+    } else {
+        None
+    };
     let workflow_status = if config.fore_rsi && area.height >= 4 {
         active_snapshot.and_then(workflow_status_token)
     } else {
         None
     };
-    let bottom_chrome_rows =
-        1 + u16::from(controls.is_some()) + u16::from(workflow_status.is_some());
+    let bottom_chrome_rows = 1
+        + u16::from(controls.is_some())
+        + u16::from(budget_target.is_some())
+        + u16::from(workflow_status.is_some());
     hits.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
     hits.sidebar_section_divider = Rect::default();
     hits.sidebar_resume = Rect::default();
     hits.sidebar_pause = Rect::default();
     hits.sidebar_finish = Rect::default();
+    hits.sidebar_budget = Rect::default();
     hits.workspace_body = Rect::new(
         area.x,
         area.y,
@@ -2380,22 +2428,34 @@ pub(crate) fn render_endpoint_sidebar(
         super::scroll::render_list_scrollbar(buffer, hits.workspace_scrollbar, metrics, palette);
     }
     let footer_y = area.bottom() - 1;
-    if let Some(status) = workflow_status {
-        let status_y = footer_y.saturating_sub(1 + u16::from(controls.is_some()));
-        render_fore_rsi_workflow_status(
-            buffer,
-            Rect::new(area.x, status_y, body.width, 1),
-            status,
-            config,
-        );
-    }
+    let mut next_chrome_y = footer_y;
     if let Some(ctrl) = controls {
+        next_chrome_y = next_chrome_y.saturating_sub(1);
         render_fore_rsi_control_bar(
             buffer,
-            Rect::new(area.x, footer_y.saturating_sub(1), body.width, 1),
+            Rect::new(area.x, next_chrome_y, body.width, 1),
             ctrl,
             config,
             hits,
+        );
+    }
+    if budget_target.is_some() {
+        next_chrome_y = next_chrome_y.saturating_sub(1);
+        render_fore_rsi_budget_bar(
+            buffer,
+            Rect::new(area.x, next_chrome_y, body.width, 1),
+            workflow_status,
+            config,
+            hits,
+        );
+    }
+    if let Some(status) = workflow_status {
+        next_chrome_y = next_chrome_y.saturating_sub(1);
+        render_fore_rsi_workflow_status(
+            buffer,
+            Rect::new(area.x, next_chrome_y, body.width, 1),
+            status,
+            config,
         );
     }
     render_footer(
@@ -2645,8 +2705,23 @@ fn render_fore_rsi_workflow_status(
             config.palette.green,
         ),
         "paused" => (
-            "⏸",
+            "||",
             if is_zh { "已暂停" } else { "Paused" },
+            config.palette.yellow,
+        ),
+        "paused_quota" => (
+            "!",
+            if is_zh { "额度用尽" } else { "Quota out" },
+            config.palette.yellow,
+        ),
+        "paused_auth" => (
+            "!",
+            if is_zh { "需要登录" } else { "Sign in" },
+            config.palette.yellow,
+        ),
+        "paused_fault" => (
+            "!",
+            if is_zh { "异常暂停" } else { "Fault pause" },
             config.palette.yellow,
         ),
         "stopped_deadline" => (
@@ -2734,7 +2809,53 @@ fn render_fore_rsi_workflow_status(
     );
 }
 
-/// Render the pinned `▶ Resume` / `⏸ Pause` / `■ Terminate` row above the left-sidebar footer.
+/// Render the pinned `⚙ 订阅账号与预算` / `⚙ Accounts & Budgets` button row in the left sidebar.
+fn render_fore_rsi_budget_bar(
+    buffer: &mut Buffer,
+    area: Rect,
+    workflow_status: Option<&str>,
+    config: &ClientShellConfig,
+    hits: &mut ShellHitMap,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let is_zh = ui_language_is_chinese();
+    let label = if is_zh {
+        if area.width >= display_width(BUDGET_LABEL_ZH).saturating_add(1) {
+            BUDGET_LABEL_ZH
+        } else {
+            BUDGET_COMPACT_LABEL_ZH
+        }
+    } else if area.width >= display_width(BUDGET_LABEL).saturating_add(1) {
+        BUDGET_LABEL
+    } else {
+        BUDGET_COMPACT_LABEL
+    };
+    let urgent = matches!(
+        workflow_status,
+        Some("paused_quota" | "paused_auth" | "stopped_budget" | "stopped_deadline")
+    );
+    let style = if urgent {
+        Style::default()
+            .fg(config.palette.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(config.palette.accent)
+    };
+    let pad = u16::from(area.width > display_width(label).saturating_add(1));
+    hits.sidebar_budget = area;
+    put_text(
+        buffer,
+        area.x.saturating_add(pad),
+        area.y,
+        area.width.saturating_sub(pad),
+        label,
+        style,
+    );
+}
+
+/// Render the pinned `▶ Resume` / `|| Pause` / `■ Terminate` row above the left-sidebar footer.
 fn render_fore_rsi_control_bar(
     buffer: &mut Buffer,
     area: Rect,
@@ -2855,25 +2976,29 @@ fn render_fore_rsi_control_bar(
             let pad = u16::from(area.width > 16);
             let l_w = display_width(l_label).min(area.width.saturating_sub(pad));
             let l_x = area.x.saturating_add(pad);
-            let l_rect = Rect::new(l_x, area.y, l_w, 1);
-            if is_resume {
-                hits.sidebar_resume = l_rect;
-            } else {
-                hits.sidebar_pause = l_rect;
-            }
             put_text(buffer, l_x, area.y, l_w, l_label, l_style);
 
             let r_w = display_width(r_label);
             let avail_after_left = area
                 .right()
                 .saturating_sub(l_x.saturating_add(l_w).saturating_add(2));
+            let mut l_hit_right = l_x.saturating_add(l_w).saturating_add(1).min(area.right());
             if avail_after_left >= r_w && r_w > 0 {
                 let r_x = area
                     .right()
                     .saturating_sub(r_w.saturating_add(pad))
                     .max(l_x + l_w + 2);
-                hits.sidebar_finish = Rect::new(r_x, area.y, r_w, 1);
+                let r_hit_x = r_x.saturating_sub(1).max(l_x.saturating_add(l_w));
+                l_hit_right = l_hit_right.min(r_hit_x);
+                hits.sidebar_finish =
+                    Rect::new(r_hit_x, area.y, area.right().saturating_sub(r_hit_x), 1);
                 put_text(buffer, r_x, area.y, r_w, r_label, r_style);
+            }
+            let l_rect = Rect::new(area.x, area.y, l_hit_right.saturating_sub(area.x), 1);
+            if is_resume {
+                hits.sidebar_resume = l_rect;
+            } else {
+                hits.sidebar_pause = l_rect;
             }
         }
         (None, None) => {}

@@ -41,6 +41,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     managed_inner_sessions: list[str] = Field(default_factory=list)
     candidate_inner_sessions: dict[str, list[str]] = Field(default_factory=dict)
     observing_candidate_id: str | None = None
+    current_stage: str = "bootstrap_ruler"
     next_check_after_seconds: int = 1800
     wake_after_inner_events: int = 4
 

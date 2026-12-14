@@ -145,6 +145,8 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
         return False
 
     try:
+        if clone_cow_git_worktree(src, dest, common_dir, head_rev):
+            return True
         with acquire_git_worktree_lock(common_dir):
             if dest.exists():
                 remove_directory_tree(dest, ignore_errors=True)
@@ -316,9 +318,130 @@ def acquire_git_worktree_lock(common_dir: Path) -> Generator[None]:
                     os.close(fd)
 
 
+def has_nested_git_marker(root: Path) -> bool:
+    """Return True if `root` has any `.git` entry below its top-level directory."""
+    with suppress(OSError):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            if Path(dirpath) != root and (".git" in dirnames or ".git" in filenames):
+                return True
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_OVERLAY_PARTS]
+    return False
+
+
+def clone_cow_git_worktree(
+    src: Path,
+    dest: Path,
+    common_dir: Path,
+    head_rev: str,
+) -> bool:
+    """Provision a detached `git worktree` at `dest` via APFS `clonefile` / Linux `reflink` CoW."""
+    if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
+        return False
+    if has_nested_git_marker(src):
+        return False
+    entries = [str(entry) for entry in src.iterdir() if entry.name not in IGNORED_OVERLAY_PARTS]
+    try:
+        with acquire_git_worktree_lock(common_dir):
+            if dest.exists():
+                remove_directory_tree(dest, ignore_errors=True)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "-C", str(common_dir), "worktree", "prune"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(common_dir),
+                    "worktree",
+                    "add",
+                    "--no-checkout",
+                    "--detach",
+                    str(dest),
+                    head_rev,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=True,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+        if entries:
+            cp_cmd = (
+                ["cp", "-cR", *entries, f"{dest}/"]
+                if sys.platform == "darwin"
+                else ["cp", "--reflink=auto", "-R", "-p", *entries, f"{dest}/"]
+            )
+            subprocess.run(
+                cp_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=60,
+                check=True,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+        sanitize_cow_worktree_tree(src, dest)
+        subprocess.run(
+            ["git", "-C", str(dest), "reset", "--mixed", "-q", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        remove_provisioned_workspace(dest, src)
+        return False
+
+
+def sanitize_cow_worktree_tree(src: Path, dest: Path) -> None:
+    """Prune ignored cache dirs and drop or rewrite symlinks escaping `src` after a CoW clone."""
+    for dirpath, dirnames, filenames in os.walk(dest, followlinks=False):
+        parent = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = parent / dname
+            if dname == ".git" and parent == dest:
+                continue
+            if dname in IGNORED_OVERLAY_PARTS and not dpath.is_symlink():
+                shutil.rmtree(dpath, ignore_errors=True)
+                continue
+            if dpath.is_symlink():
+                sanitize_cloned_symlink(src, dest, dpath)
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            if fname == ".git" and parent == dest:
+                continue
+            fpath = parent / fname
+            if fpath.is_symlink():
+                sanitize_cloned_symlink(src, dest, fpath)
+
+
+def sanitize_cloned_symlink(src: Path, dest: Path, link_path: Path) -> None:
+    """Keep intra-tree symlinks (rewriting absolute `src` targets to `dest`) and drop external links."""
+    with suppress(OSError, ValueError):
+        rel_parent = link_path.parent.relative_to(dest)
+        raw_target = os.readlink(link_path)
+        resolved_src = ((src / rel_parent) / raw_target).resolve(strict=False)
+        if resolved_src.is_relative_to(src):
+            if Path(raw_target).is_absolute():
+                link_path.unlink(missing_ok=True)
+                os.symlink(str(dest / resolved_src.relative_to(src)), link_path)
+            return
+    link_path.unlink(missing_ok=True)
+
+
 def clone_cow_directory(src: Path, dest: Path) -> bool:
     """Clone `src` to `dest` via APFS `cp -cR` or Linux `cp --reflink=auto` when supported."""
-    if dest.exists() or has_symlinks_or_git(src):
+    if dest.exists() or (src / ".git").exists() or has_nested_git_marker(src):
         return False
     cmd: list[str] | None = None
     if sys.platform == "darwin":
@@ -338,9 +461,7 @@ def clone_cow_directory(src: Path, dest: Path) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    for cache_dir in list(dest.rglob("__pycache__")):
-        if cache_dir.is_dir() and not cache_dir.is_symlink():
-            shutil.rmtree(cache_dir, ignore_errors=True)
+    sanitize_cow_worktree_tree(src, dest)
     return dest.is_dir()
 
 
@@ -374,19 +495,6 @@ def safe_regular_checkout_file(root: Path, rel_str: str) -> Path | None:
     if target is None or target.is_symlink() or not target.is_file():
         return None
     return target
-
-
-def has_symlinks_or_git(root: Path) -> bool:
-    """Return True if `root` contains symlinks or nested `.git` markers requiring `copytree`."""
-    with suppress(OSError):
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            parent = Path(dirpath)
-            if ".git" in dirnames or ".git" in filenames:
-                return True
-            for name in (*dirnames, *filenames):
-                if (parent / name).is_symlink():
-                    return True
-    return False
 
 
 def frontier_leader_exploration_ids(

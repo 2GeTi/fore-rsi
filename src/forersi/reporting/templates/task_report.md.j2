@@ -137,17 +137,17 @@
 {% if group.baseline_source is not none and group.baseline_source != '0' %}{{ ('基线对照由 #' ~ markdown_cell(group.baseline_source) ~ ' 测得。') if is_zh else ('Baseline control measured in #' ~ markdown_cell(group.baseline_source) ~ '.') }}
 
 {% endif -%}
-![{{ ('采纳里程碑' if is_zh else 'Adopted milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_url }})
+![{{ ('采纳里程碑' if is_zh else 'Adopted milestones') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_svg_url | default(group.milestones_url) }})
 
-![{{ ('搜索历史' if is_zh else 'Search history') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_url }})
+![{{ ('搜索历史' if is_zh else 'Search history') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_svg_url | default(group.search_url) }})
 {% if group.milestones_time_url and group.search_step_url %}
 
 <details>
 <summary>{{ '切换横轴视图（里程碑按活跃时间 · 搜索历史按评测步数）' if is_zh else 'Switch X-axis views (milestones by active runtime · search history by evaluation step)' }}</summary>
 
-![{{ ('采纳里程碑（按活跃时间）' if is_zh else 'Adopted milestones (by active runtime)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_time_url }})
+![{{ ('采纳里程碑（按活跃时间）' if is_zh else 'Adopted milestones (by active runtime)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.milestones_time_svg_url | default(group.milestones_time_url) }})
 
-![{{ ('搜索历史（按评测步数）' if is_zh else 'Search history (by evaluation step)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_step_url }})
+![{{ ('搜索历史（按评测步数）' if is_zh else 'Search history (by evaluation step)') ~ ': ' ~ markdown_cell(group.title) }}]({{ group.search_step_svg_url | default(group.search_step_url) }})
 
 </details>
 {% endif -%}

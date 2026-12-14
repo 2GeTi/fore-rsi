@@ -27,6 +27,7 @@ from typing import ClassVar, cast
 
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
+    TokenUsage,
     collect_session_usage,
     read_saved_session_usage,
 )
@@ -278,15 +279,17 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             if matched_cid is not None and not self.checkpoint.active_inner_session:
                 self.checkpoint.active_inner_session = snap.session_name
 
-    def managed_inner_usage_totals(self) -> tuple[int, float]:
-        """Sum live or persisted `(total_tokens, cost_usd)` across detached managed inner sessions."""
-        extra_tokens = 0
-        extra_cost = 0.0
+    def managed_inner_usage_totals(self) -> tuple[int, float, dict[str, TokenUsage]]:
+        """Sum token, USD spend, and per-harness usage across detached inner sessions."""
+        if not self.checkpoint.managed_inner_sessions:
+            return 0, 0.0, {}
         subworkflow_dirs = {
-            item.directory.resolve()
-            for item in discover_session_subworkflows(self.session_directory)
+            b.directory.resolve() for b in discover_session_subworkflows(self.session_directory)
         }
         seen_dirs: set[Path] = set()
+        extra_tokens = 0
+        extra_cost = 0.0
+        extra_by_harness: dict[str, TokenUsage] = {}
         out_root = self.session_directory.parent.resolve()
         for ref in self.checkpoint.managed_inner_sessions:
             with suppress(OSError, ValueError):
@@ -301,22 +304,21 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                 seen_dirs.add(resolved)
                 live = collect_session_usage(resolved)
                 saved = read_saved_session_usage(resolved)
-                tok = max(
-                    live.total.total_tokens,
-                    saved.total.total_tokens if saved is not None else 0,
+                chosen = (
+                    saved
+                    if saved is not None and saved.total.total_tokens > live.total.total_tokens
+                    else live
                 )
-                cost = max(
-                    live.total.cost_usd,
-                    saved.total.cost_usd if saved is not None else 0.0,
-                )
-                extra_tokens += tok
-                extra_cost += cost
-        return extra_tokens, extra_cost
+                extra_tokens += chosen.total.total_tokens
+                extra_cost += chosen.total.cost_usd
+                for hk, hu in chosen.by_harness.items():
+                    extra_by_harness[hk] = extra_by_harness.get(hk, TokenUsage()).add(hu)
+        return extra_tokens, extra_cost, extra_by_harness
 
     def combined_spend_telemetry(self) -> dict[str, object]:
         """Return outer, managed-inner, and combined token/cost/turn telemetry for prompts."""
         outer = self.cached_usage_summary or self.collect_usage()
-        inner_tokens, inner_cost = self.managed_inner_usage_totals()
+        inner_tokens, inner_cost, _ = self.managed_inner_usage_totals()
         return {
             "outer_active_seconds": round(self.task.elapsed_seconds, 1),
             "outer_turns": outer.total.turns,
@@ -331,11 +333,20 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Enforce outer `token_budget` and `cost_budget` against outer plus managed inner spend."""
         if not self.shutting_down:
-            inner_tokens, inner_cost = self.managed_inner_usage_totals()
+            from forersi.agent_runtimes.usage import TokenUsage
+
+            inner_tokens, inner_cost, inner_by_harness = self.managed_inner_usage_totals()
+            merged_by_harness = dict(summary.by_harness)
+            for hk, hu in inner_by_harness.items():
+                merged_by_harness[hk] = merged_by_harness.get(hk, TokenUsage()).add(hu)
             self.task.record_usage(
                 total_tokens=summary.total.total_tokens + inner_tokens,
                 cost_usd=summary.total.cost_usd + inner_cost,
+                by_harness=merged_by_harness,
             )
+            for hk, reason in self.task.exhausted_harness_budgets().items():
+                if hk not in self.agent_scheduler.exhausted_harnesses:
+                    self.subflow_tasks.create_task(self.handle_harness_budget_exhausted(hk, reason))
 
     def refresh_combined_budget_usage(self) -> None:
         """Poll managed inner `usage.json` updates during zero-token monitor waits to enforce budgets."""

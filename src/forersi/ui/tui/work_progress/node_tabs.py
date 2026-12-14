@@ -544,7 +544,10 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
                 continue
             for result in group_results:
                 metric_cell = format_measurement_metric_cell(
-                    condition, result, multi_condition=multi_condition
+                    condition,
+                    result,
+                    multi_condition=multi_condition,
+                    is_zh=(app.language == "zh"),
                 )
                 value_cell = format_measured_value_cell(details, result)
                 ref_cells = [
@@ -597,15 +600,22 @@ def format_measurement_metric_cell(
     result: ExperimentMetricResult,
     *,
     multi_condition: bool,
+    is_zh: bool = False,
 ) -> Text:
-    """Format `<metric> (<short_unit>) ↑/↓` for one row of the `Measurements` table."""
-    del condition
+    """Format clickable `<metric> (<short_unit>) ↑/↓` for one row of the `Measurements` table."""
+    from forersi.reporting.chart_layout import localize_metric_identifier
+
     arrow = "↑" if result.direction == "higher" else "↓"
     short_unit = compact_metric_unit(result.unit)
+    disp_metric = localize_metric_identifier(result.metric, is_zh=is_zh)
+    click_action = f"app.open_metric_chart_png({condition!r}, {result.metric!r}, {result.unit!r}, {result.direction!r})"
     metric_cell = Text()
     if multi_condition:
         metric_cell.append("  ")
-    metric_cell.append(result.metric)
+    metric_cell.append(
+        disp_metric,
+        style=Style(meta={"@click": click_action}),
+    )
     if short_unit:
         metric_cell.append(f" ({short_unit}) ", style="dim")
     else:

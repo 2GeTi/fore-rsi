@@ -168,19 +168,27 @@ class MaxWidthBlock:
 
 
 class OverviewNoteBlock:
-    """Render an exploration's concise takeaway indented behind a subtle `     │ ` rail."""
+    """Render an exploration's concise takeaway or callout behind a left vertical rail."""
 
-    def __init__(self, renderable: RenderableType, *, max_width: int = PROSE_MAX_WIDTH) -> None:
-        """Bind `renderable` and maximum total line width."""
+    def __init__(
+        self,
+        renderable: RenderableType,
+        *,
+        max_width: int = PROSE_MAX_WIDTH,
+        rail_text: str = "     │ ",
+        rail_style: Style | None = None,
+    ) -> None:
+        """Bind `renderable`, rail prefix/style, and maximum total line width."""
         self.renderable = renderable
         self.max_width = max_width
+        self.rail_text = rail_text
+        self.rail_style = rail_style if rail_style is not None else Style(dim=True)
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        """Yield lines prefixed with `     │ ` and capped at `self.max_width`."""
-        rail_text = "     │ "
+        """Yield lines prefixed with `self.rail_text` and capped at `self.max_width`."""
         effective = min(options.max_width, self.max_width)
-        inner_width = max(16, effective - len(rail_text))
-        rail = Segment(rail_text, Style(dim=True))
+        inner_width = max(16, effective - cell_len(self.rail_text))
+        rail = Segment(self.rail_text, self.rail_style)
         newline = Segment.line()
         for line in console.render_lines(
             self.renderable, options.update_width(inner_width), pad=False
@@ -1101,10 +1109,21 @@ def split_balanced_chunks(items: list, max_cols: int) -> list[list]:
     return chunks
 
 
-def format_metric_column_header(metric: str, short_unit: str, arrow: str) -> str:
-    """Format a clean <=2-line benchmark column header (`output token\\nthroughput (tok/s) ↑`)."""
+def format_metric_column_header(
+    metric: str,
+    short_unit: str,
+    arrow: str,
+    *,
+    is_zh: bool = False,
+) -> str:
+    """Format a clean <=2-line benchmark column header (`输出吞吐量\\n(tok/s) ↑`)."""
+    from forersi.reporting.chart_layout import localize_metric_identifier
+
     unit_suffix = f"({short_unit}) {arrow}" if short_unit else arrow
     cleaned = metric.strip()
+    if is_zh:
+        zh_title = localize_metric_identifier(cleaned, is_zh=True)
+        return f"{zh_title}\n{unit_suffix}"
     if "_" not in cleaned:
         return f"{cleaned}\n{unit_suffix}"
     words = [part for part in cleaned.split("_") if part]

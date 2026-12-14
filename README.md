@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center">A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
+<p align="center"><strong>The best user of AI is AI itself.</strong><br>A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
 <p align="center">English | <a href="README_zh.md">简体中文</a> · <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a></p>
 

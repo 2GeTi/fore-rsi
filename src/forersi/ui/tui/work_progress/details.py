@@ -268,6 +268,7 @@ class ProgressDetails(Vertical):
                 self.app.task_goal,
                 self.goal_expanded,
                 self.app.workflow_state,
+                self.app.stop_reason,
                 self.app.task_stop,
                 self.app.has_task_report,
                 self.app.session_progress,
@@ -285,9 +286,17 @@ class ProgressDetails(Vertical):
         # Mode 1b: Session-wide `Cost & usage` breakdown (`<session>/runtime/usage.json`).
         if self.tab == "cost-tab":
             usage = self.app.usage_summary
+            hb_sig = tuple(sorted(self.app.task_budgets.harness_budgets.items()))
             sig = (
                 lang,
                 usage.total,
+                tuple(usage.by_harness.items()),
+                self.app.task_budgets.time_budget,
+                self.app.task_budgets.token_budget,
+                self.app.task_budgets.cost_budget,
+                hb_sig,
+                self.app.workflow_state,
+                self.app.stop_reason,
                 usage.experiment_seconds,
                 usage.experiment_unit_seconds,
                 round(usage.active_seconds or 0.0),

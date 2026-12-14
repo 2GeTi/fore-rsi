@@ -5,10 +5,12 @@
 
 import asyncio
 import os
+import shlex
 import signal
 import subprocess
+import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from forersi.config import user_config_dir, user_state_dir
@@ -24,11 +26,19 @@ from forersi.utils.terminal import (
 __all__ = [
     "OUTER_AGENT_HOST_ENV_PREFIX",
     "OUTER_MULTIPLEXER_ENV_VARS",
+    "PREFERRED_MACOS_GPU_TERMINALS",
     "TuiRunner",
     "inside_forersi_pane",
+    "maybe_handoff_to_gpu_terminal",
     "nested_forersi_blocked",
     "sanitized_terminal_env",
 ]
+
+PREFERRED_MACOS_GPU_TERMINALS: tuple[tuple[str, str], ...] = (
+    ("ghostty", "Ghostty.app"),
+    ("kitty", "kitty.app"),
+    ("iterm", "iTerm.app"),
+)
 
 OUTER_MULTIPLEXER_ENV_VARS = (
     "HERDR_ENV",
@@ -206,3 +216,178 @@ def sanitized_terminal_env(
     if extra:
         env.update(extra)
     return env
+
+
+def resolve_macos_gpu_terminal_app(preference: str) -> tuple[str, Path] | None:
+    """Locate an installed macOS GPU terminal (`Ghostty -> Kitty -> iTerm2`) matching `preference`."""
+    roots = (Path("/Applications"), Path.home() / "Applications")
+    for key, bundle_name in PREFERRED_MACOS_GPU_TERMINALS:
+        if preference not in ("auto", key):
+            continue
+        for root in roots:
+            app_path = root / bundle_name
+            if app_path.is_dir():
+                return key, app_path
+    return None
+
+
+def ghostty_has_explicit_theme() -> bool:
+    """Return True when the user's Ghostty config already sets `theme` or `background`."""
+    candidates = (
+        Path.home()
+        / "Library"
+        / "Application Support"
+        / "com.mitchellh.ghostty"
+        / "config.ghostty",
+        Path.home() / "Library" / "Application Support" / "com.mitchellh.ghostty" / "config",
+        Path.home() / ".config" / "ghostty" / "config.ghostty",
+        Path.home() / ".config" / "ghostty" / "config",
+    )
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                key, val = stripped.split("=", 1)
+                if key.strip() in ("theme", "background") and val.strip():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def calling_apple_terminal_is_light() -> bool:
+    """Detect whether macOS `Terminal.app` uses a light profile (such as default `Basic`)."""
+    colorfgbg = os.environ.get("COLORFGBG", "").strip()
+    if ";" in colorfgbg:
+        bg_code = colorfgbg.rsplit(";", 1)[-1].strip()
+        if bg_code in ("7", "15"):
+            return True
+        if bg_code in ("0", "8"):
+            return False
+    try:
+        proc = subprocess.run(
+            ["defaults", "read", "com.apple.Terminal", "Default Window Settings"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        profile = proc.stdout.strip().lower()
+        if profile in ("basic", "novel", "ocean", "grass", "man page", "red sands", "clear light"):
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def maybe_handoff_to_gpu_terminal(
+    session_name: str,
+    arguments: Sequence[str],
+) -> str | None:
+    """Open `forersi` in Ghostty, Kitty, or iTerm2 when invoked from macOS `Terminal.app`.
+
+    Controlled by `FORERSI_HOST_TERMINAL` (`auto` [default], `ghostty`, `kitty`, `iterm`, or
+    `current` to remain in the calling terminal). Returns the launched terminal display name when
+    handed off, or `None` when continuing in the current terminal.
+    """
+    if sys.platform != "darwin" or inside_forersi_pane():
+        return None
+    pref = os.environ.get("FORERSI_HOST_TERMINAL", "auto").strip().lower() or "auto"
+    if pref in ("current", "none", "0", "false", "off"):
+        return None
+    term_program = os.environ.get("TERM_PROGRAM", "").strip()
+    if pref == "auto" and term_program != "Apple_Terminal":
+        return None
+
+    found = resolve_macos_gpu_terminal_app(pref)
+    if found is None:
+        return None
+    kind, app_path = found
+    cwd = str(Path.cwd().resolve())
+    inner_cmd = [
+        "env",
+        "FORERSI_HOST_TERMINAL=current",
+        sys.executable,
+        "-m",
+        "forersi",
+        *arguments,
+    ]
+
+    try:
+        if kind == "ghostty":
+            ghostty_args = [
+                f"--working-directory={cwd}",
+                "--confirm-close-surface=false",
+            ]
+            if (
+                term_program == "Apple_Terminal"
+                and calling_apple_terminal_is_light()
+                and not ghostty_has_explicit_theme()
+            ):
+                ghostty_args.extend(
+                    [
+                        "--theme=Apple System Colors Light",
+                        "--window-theme=light",
+                        "--background=#ffffff",
+                        "--foreground=#000000",
+                    ]
+                )
+            quoted_cmd = " ".join(shlex.quote(part) for part in inner_cmd)
+            guarded_shell = (
+                f"{quoted_cmd}; rc=$?; "
+                'if [ "$rc" -ne 0 ] && [ "$rc" -ne 130 ]; then '
+                'printf "\\n[forersi exited with status %s — press Enter to close] " "$rc"; '
+                "read -r _; fi; exit $rc"
+            )
+            subprocess.run(
+                [
+                    "open",
+                    "-na",
+                    str(app_path),
+                    "--args",
+                    *ghostty_args,
+                    "-e",
+                    "/bin/sh",
+                    "-c",
+                    guarded_shell,
+                ],
+                check=True,
+            )
+            return f"Ghostty ({session_name})"
+        if kind == "kitty":
+            subprocess.run(
+                [
+                    "open",
+                    "-na",
+                    str(app_path),
+                    "--args",
+                    "--directory",
+                    cwd,
+                    *inner_cmd,
+                ],
+                check=True,
+            )
+            return f"Kitty ({session_name})"
+        if kind == "iterm":
+            shell_line = f"cd {shlex.quote(cwd)} && exec " + " ".join(
+                shlex.quote(part) for part in inner_cmd
+            )
+            osa_escaped = shell_line.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    f'tell application "iTerm" to create window with default profile command "{osa_escaped}"',
+                    "-e",
+                    'tell application "iTerm" to activate',
+                ],
+                check=True,
+            )
+            return f"iTerm2 ({session_name})"
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None

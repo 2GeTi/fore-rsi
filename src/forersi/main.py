@@ -68,7 +68,11 @@ async def main(args: Sequence[str] | None = None) -> None:
         return
 
     from forersi.sessions.host import resume_existing_workflow, run_new_workflow
-    from forersi.ui.tui.tui_runner import TuiRunner, nested_forersi_blocked
+    from forersi.ui.tui.tui_runner import (
+        TuiRunner,
+        maybe_handoff_to_gpu_terminal,
+        nested_forersi_blocked,
+    )
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     # Route 2: foreground sessions require an interactive TTY; `--detach` runs headlessly.
@@ -108,6 +112,13 @@ async def main(args: Sequence[str] | None = None) -> None:
             )
     if not saved and config.session_action == "resume":
         usage_error(f"Session {name!r} does not exist.")
+
+    if not config.detach and (handed_off := maybe_handoff_to_gpu_terminal(name, tuple(arguments))):
+        print(
+            f"forersi: Opened workspace in {handed_off} "
+            "(set FORERSI_HOST_TERMINAL=current to stay in Terminal.app)."
+        )
+        return
 
     terminal = TuiRunner(name)
     if config.session_action == "resume":

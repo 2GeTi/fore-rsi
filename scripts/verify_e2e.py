@@ -8994,7 +8994,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
     from forersi.reporting import comparison_baseline, group_measurements
     from forersi.reporting.frontier_brief import write_frontier_brief
     from forersi.reporting.progress_charts import (
-        CHART_PNG_CACHE,
+        CHART_BUNDLE_CACHE,
         render_progress_charts,
     )
     from forersi.reporting.task_report import write_task_report
@@ -9416,18 +9416,25 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
         render_progress_charts(
             chart_dir, "c16-tput", "c16 · throughput (tok/s)", "higher", obs, base_idx, base_val
         )
-        cache_len_after_first = len(CHART_PNG_CACHE)
+        cache_len_after_first = len(CHART_BUNDLE_CACHE)
         second_dir = sess / "chart_check_2"
         second_dir.mkdir(parents=True, exist_ok=True)
         m_name, s_name = render_progress_charts(
             second_dir, "c16-tput", "c16 · throughput (tok/s)", "higher", obs, base_idx, base_val
         )
+        m_svg = Path(m_name).with_suffix(".svg").name
+        s_svg = Path(s_name).with_suffix(".svg").name
         if (
             cache_len_after_first < 2
             or (second_dir / m_name).read_bytes() != (chart_dir / m_name).read_bytes()
             or (second_dir / s_name).read_bytes() != (chart_dir / s_name).read_bytes()
+            or b"acTL" not in (second_dir / m_name).read_bytes()
+            or b"<animate" not in (second_dir / m_svg).read_bytes()
+            or (second_dir / s_svg).read_bytes() != (chart_dir / s_svg).read_bytes()
         ):
-            raise AssertionError("Expected identical cached chart PNGs on repeated render.")
+            raise AssertionError(
+                "Expected identical cached dynamic APNG + SVG chart bundles on repeated render."
+            )
 
         from forersi.reporting.progress_charts import (
             ChartSessionMeta,

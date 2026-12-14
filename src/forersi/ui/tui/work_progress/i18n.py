@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +22,7 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
+from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
@@ -44,12 +46,15 @@ __all__ = [
     "ZH_TRANSLATIONS",
     "DisplayStatus",
     "GainTier",
+    "PauseDiagnostic",
+    "PauseKind",
     "classify_measurement_gain",
     "clean_model_label",
     "compact_author_badge",
     "compact_metric_unit",
     "compact_model_badge",
     "compact_node_owner_badge",
+    "display_harness_badge",
     "format_model_effort_badge",
     "localize_knowledge_category",
     "localize_role_noun",
@@ -62,11 +67,37 @@ __all__ = [
     "resolve_node_author_name",
     "resolve_node_display_color",
     "resolve_node_role_model",
+    "summarize_pause_reason",
     "translate",
 ]
 
 type DisplayStatus = ExplorationItemStatus | Literal["blocked"]
 type GainTier = Literal["parent", "baseline_only", "parent_only", "regressed", "neutral"]
+type PauseKind = Literal[
+    "quota",
+    "auth",
+    "budget",
+    "deadline",
+    "condition",
+    "operator",
+    "fault",
+    "completed",
+]
+
+
+@dataclass(frozen=True)
+class PauseDiagnostic:
+    """Human-readable diagnosis and recovery guidance when a session is paused or stopped."""
+
+    kind: PauseKind
+    sidebar_token: str
+    short_masthead: str
+    title: str
+    detail: str
+    toast: str
+    exhausted_model: str | None = None
+    reset_eta: str | None = None
+
 
 COLOR_BLUE = "#2f6fed"
 COLOR_SKY = "#0891b2"
@@ -754,7 +785,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Est. cost": "估算成本",
     "Members": "按成员查看",
     "Member": "成员",
-    "Harness": "后端",
+    "Harness": "运行后端",
     "{tokens} tok": "{tokens} Token",
     "Click for cost & usage details": "点击查看成本与用量明细",
     "Proposal": "节点方案",
@@ -916,4 +947,257 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Blocked": "受阻",
     "Not adopted": "未采纳",
     "Mature": "已成熟",
+    "ref": "快筛",
+    "Subscriptions & budgets": "账号与预算",
+    "Accounts & budgets": "账号与预算",
+    "Models & budgets": "账号与预算",
+    "Retry resume": "立即重试恢复",
+    "By harness & budget": "按后端统计",
+    "Cap": "分项上限",
+    "Unlimited": "不限",
+    "Healthy": "正常",
+    "Quota out": "额度用尽",
+    "Cap reached": "已达上限",
+    "Partial quota": "部分模型限流",
+    "Failover active": "已自动接力",
+    "Click any member card to open its terminal": "点击成员卡片可直达对话终端",
 }
+
+QUOTA_MEMBER_MODEL_RE = re.compile(
+    r"(?:Model quota or billing limit reached on\s+([^\s(]+)\s*\(([^)]+)\)|Per-harness budget reached\s*\(([^)]+)\))",
+    flags=re.IGNORECASE,
+)
+QUOTA_RESET_ETA_RE = re.compile(r"Resets?\s+in\s+([0-9hms\s]+)", flags=re.IGNORECASE)
+
+
+def display_harness_badge(harness_name: str) -> str:
+    """Format canonical harness names into concise operator labels (`antigravity` -> `agy`)."""
+    cleaned = harness_name.strip().lower()
+    if cleaned in ("antigravity", "agy"):
+        return "agy"
+    if cleaned in ("claude_code", "claude"):
+        return "claude"
+    return cleaned or "default"
+
+
+def compact_reset_eta(raw_eta: str) -> str:
+    """Trim trailing seconds from long countdowns (`2h53m37s` -> `2h53m`) for clean display."""
+    compact = "".join(raw_eta.split())
+    if "h" in compact and "m" in compact and compact.endswith("s"):
+        m_pos = compact.find("m")
+        return compact[: m_pos + 1]
+    return compact
+
+
+def format_member_actor_zh(raw_member: str) -> str:
+    """Format `explorers/explorer-7` or `global/coordinator` into natural Chinese (`探索者 explorer-7`)."""
+    cleaned = raw_member.strip()
+    if not cleaned:
+        return ""
+    agent = cleaned.rsplit("/", 1)[-1]
+    role_prefix = agent.split("-", 1)[0]
+    role_zh = localize_role_noun(role_prefix, "zh")
+    if role_zh and role_zh != role_prefix:
+        return f"{role_zh} {agent}"
+    return agent
+
+
+def strip_raw_json_diagnostics(raw: str) -> str:
+    """Remove raw JSON RPC payloads and ephemeral terminal pane IDs from user-facing messages."""
+    no_json = re.sub(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "", raw)
+    no_term = re.sub(r"\bterm_[0-9_a-zA-Z]+\b", "", no_json)
+    return " ".join(no_term.split()).strip(" :;,-")
+
+
+def summarize_pause_reason(
+    *,
+    state_value: str | None,
+    stop_reason: str | None,
+    task_stop_cause: str | None,
+    task_stop_reason: str | None,
+    language: UiLanguage,
+) -> PauseDiagnostic | None:
+    """Classify and localize why a session is currently paused, stopped, or failed."""
+    if state_value in (None, "running", "unknown"):
+        return None
+    is_zh = language == "zh"
+    raw = " ".join((task_stop_reason or stop_reason or "").split()).strip()
+    lower = raw.lower()
+    clean_raw = strip_raw_json_diagnostics(raw)
+
+    if task_stop_cause == "deadline":
+        title = "运行时间已达上限" if is_zh else "Time budget reached"
+        short = "运行时间已达上限" if is_zh else "Time budget reached"
+        detail = (
+            "已达到设定的运行时间上限。点击左侧「账号与预算」可延长时限（+2h / +6h）并恢复运行。"
+            if is_zh
+            else f"{clean_raw} Open Accounts & budgets to extend the time limit and resume."
+        )
+        return PauseDiagnostic("deadline", "stopped_deadline", short, title, detail, detail)
+
+    if task_stop_cause == "budget":
+        title = "预算已达上限" if is_zh else "Cost / token budget reached"
+        short = "预算已达上限" if is_zh else "Budget limit reached"
+        detail = (
+            "已达到设定的费用或 Token 上限。点击左侧「账号与预算」可上调预算后恢复运行。"
+            if is_zh
+            else f"{clean_raw} Open Accounts & budgets to raise the cap and resume."
+        )
+        return PauseDiagnostic("budget", "stopped_budget", short, title, detail, detail)
+
+    if task_stop_cause == "condition":
+        title = "已达标停止" if is_zh else "Stop condition met"
+        return PauseDiagnostic(
+            "condition", "stopped_condition", title, title, clean_raw or title, clean_raw or title
+        )
+
+    if state_value == "completed":
+        title = "任务已完成" if is_zh else "Session completed"
+        msg = (
+            "工作流已正常结项。"
+            if (is_zh and not contains_cjk(clean_raw))
+            else (clean_raw or title)
+        )
+        return PauseDiagnostic("completed", "completed", title, title, msg, msg)
+
+    if any(
+        kw in lower
+        for kw in (
+            "quota",
+            "billing limit",
+            "insufficient_quota",
+            "rate limit",
+            "per-harness budget reached",
+            "usage limit",
+        )
+    ):
+        m = QUOTA_MEMBER_MODEL_RE.search(raw)
+        member = m.group(1) if m and m.group(1) else ""
+        model = (m.group(2) or m.group(3) or "").strip() if m else ""
+        eta_m = QUOTA_RESET_ETA_RE.search(raw)
+        eta = compact_reset_eta(eta_m.group(1)) if eta_m else None
+        if is_zh:
+            title = "当前模型额度已用尽"
+            eta_part = f"（约 {eta} 后重置）" if eta else ""
+            short = f"额度已用尽 · {model}{eta_part}" if model else f"当前模型额度已用尽{eta_part}"
+            actor_zh = format_member_actor_zh(member)
+            who = f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
+            detail = (
+                f"{who} 触发了当前账号或模型额度上限{eta_part}。"
+                "点击左侧「账号与预算」可切换账号、更换模型或切至其他已登录后端继续。"
+            )
+            toast = (
+                f"未能直接恢复：{model or '当前模型'} 额度尚未重置{eta_part}。"
+                "请点左侧「账号与预算」换号或切换模型。"
+            )
+        else:
+            title = "Model quota reached"
+            eta_part = f" (resets in {eta})" if eta else ""
+            short = (
+                f"Quota reached · {model}{eta_part}" if model else f"Model quota reached{eta_part}"
+            )
+            who = f"{model} on {member}" if (member and model) else (model or "Active model")
+            detail = (
+                f"{who} hit its account or model quota limit{eta_part}. "
+                "Open Accounts & budgets to switch accounts or models."
+            )
+            toast = (
+                f"Still out of quota: {model or 'active model'}{eta_part}. "
+                "Open Accounts & budgets to switch accounts or models."
+            )
+        return PauseDiagnostic(
+            "quota",
+            "paused_quota",
+            short,
+            title,
+            detail,
+            toast,
+            exhausted_model=model or None,
+            reset_eta=eta,
+        )
+
+    if any(
+        kw in lower
+        for kw in (
+            "not signed in",
+            "credentials",
+            "authenticate",
+            "authentication",
+            "sign in",
+            "login",
+            "unauthorized",
+        )
+    ):
+        title = "需要完成账号登录" if is_zh else "Sign-in required"
+        detail = (
+            "当前运行后端需要完成账号授权。点击左侧「账号与预算」在对应后端右侧点「立即登录」，或切至其他已登录后端。"
+            if is_zh
+            else "Open Accounts & budgets -> Sign in on the active backend, or switch to another signed-in backend."
+        )
+        return PauseDiagnostic("auth", "paused_auth", title, title, detail, detail)
+
+    if (
+        task_stop_cause == "operator"
+        or not raw
+        or lower.startswith(("paused by ", "stopped by user", "paused from ui", "stopped from ui"))
+    ):
+        is_term = task_stop_cause == "operator"
+        tok = "stopped" if is_term else "paused"
+        if is_zh:
+            title = "已手动终止" if is_term else "已暂停"
+            detail = (
+                "会话已手动终止。"
+                if is_term
+                else "会话处于暂停待命状态，点击「立即重试恢复」或左侧「▶ 恢复运行」即可继续。"
+            )
+        else:
+            title = "Terminated" if is_term else "Paused"
+            detail = (
+                "Session terminated by operator."
+                if is_term
+                else "Session is paused. Click Retry resume or sidebar Resume to continue."
+            )
+        return PauseDiagnostic("operator", tok, title, title, detail, detail)
+
+    if any(
+        kw in lower
+        for kw in (
+            "server_not_running",
+            "turn interrupted",
+            "failed to submit",
+            "connection reset",
+            "broken pipe",
+        )
+    ):
+        sidebar_tok = "interrupted" if state_value == "interrupted" else "paused_fault"
+        if is_zh:
+            title = "终端连接曾中断"
+            detail = (
+                "工作区终端重连期间中断了正在执行的对话轮次，所有已完成节点与检查点均完好保留。"
+                "点击「立即重试恢复」即可重连继续；若原模型限流，也可点左侧「账号与预算」切换模型。"
+            )
+        else:
+            title = "Workspace connection interrupted"
+            detail = (
+                "An in-flight agent turn was interrupted when the terminal workspace disconnected. "
+                "All checkpoints are intact — click Retry resume to reconnect and continue."
+            )
+        return PauseDiagnostic("fault", sidebar_tok, title, title, detail, detail)
+
+    sidebar_tok = (
+        "failed"
+        if state_value == "failed"
+        else ("interrupted" if state_value == "interrupted" else "paused_fault")
+    )
+    title = "运行异常暂停" if is_zh else "Paused on runtime error"
+    display_err = clean_raw if (not is_zh or contains_cjk(clean_raw)) else ""
+    short_raw = display_err if len(display_err) <= 56 else f"{display_err[:53]}..."
+    short = f"{title} · {short_raw}" if short_raw else title
+    if is_zh:
+        prefix = f"{display_err} " if display_err else "运行过程中遇到临时异常，检查点已保存。"
+        detail = (
+            f"{prefix}点击「立即重试恢复」即可从断点续跑，或打开左侧「账号与预算」调整模型配置。"
+        )
+    else:
+        detail = f"{clean_raw} Click Retry resume to continue from checkpoint, or open Accounts & budgets."
+    return PauseDiagnostic("fault", sidebar_tok, short, title, detail, detail)

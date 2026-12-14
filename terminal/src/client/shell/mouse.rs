@@ -87,6 +87,37 @@ impl ClientShellState {
             outcome.repaint = true;
             return true;
         }
+        if super::contains(self.hits.sidebar_budget, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            if let Some((pane_id, root_dir)) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::budget_button_target)
+                .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+            {
+                if super::render::sidebar_fore_rsi::request_fore_rsi_open_budget(&root_dir).is_err()
+                {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法打开账号与预算设置"
+                        } else {
+                            "Cannot open accounts & budgets dialog"
+                        },
+                    );
+                } else {
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
+                            pane_id,
+                        }),
+                        outcome,
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
         if super::contains(self.hits.sidebar_detach, point) {
             self.overlay = None;
             self.record_binding(
@@ -796,6 +827,9 @@ impl ClientShellState {
     /// Hit-test order determines which overlapping control receives the event;
     /// the sidebar toggle takes precedence over the agent scrollbar beneath it.
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
+        if mouse.kind != MouseEventKind::Moved {
+            self.last_pane_hover = None;
+        }
         self.update_link_hover(mouse, outcome);
         let point = (mouse.column, mouse.row);
         if self.mode == ClientShellMode::Navigate
@@ -1044,7 +1078,7 @@ impl ClientShellState {
                         }
                     }
                     MouseEventKind::Moved if hit.mouse_reporting => {
-                        self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
+                        self.push_pane_hover_event(&hit, mouse, outcome);
                     }
                     MouseEventKind::ScrollUp
                     | MouseEventKind::ScrollDown
@@ -1052,8 +1086,14 @@ impl ClientShellState {
                     | MouseEventKind::ScrollRight => {
                         self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
                     }
-                    MouseEventKind::Up(_) | MouseEventKind::Drag(_) | MouseEventKind::Moved => {}
+                    MouseEventKind::Up(_) | MouseEventKind::Drag(_) | MouseEventKind::Moved => {
+                        if mouse.kind == MouseEventKind::Moved {
+                            self.last_pane_hover = None;
+                        }
+                    }
                 }
+            } else if mouse.kind == MouseEventKind::Moved {
+                self.last_pane_hover = None;
             }
             return;
         }
@@ -2494,7 +2534,9 @@ impl ClientShellState {
                     .find(|hit| super::contains(hit.inner_rect, point) && hit.mouse_reporting)
                     .cloned()
                 {
-                    self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
+                    self.push_pane_hover_event(&hit, mouse, outcome);
+                } else {
+                    self.last_pane_hover = None;
                 }
             }
             MouseEventKind::ScrollUp
@@ -2562,6 +2604,31 @@ impl ClientShellState {
         } else {
             cell
         }
+    }
+
+    fn push_pane_hover_event(
+        &mut self,
+        hit: &PaneHit,
+        mouse: MouseEvent,
+        outcome: &mut ClientShellInput,
+    ) {
+        let position = self.pane_mouse_position(hit, mouse);
+        if let ClientMousePosition::Cell { column, row } = position {
+            let key = (
+                hit.popup,
+                hit.pane_id.clone(),
+                column,
+                row,
+                mouse.modifiers.bits(),
+            );
+            if self.last_pane_hover.as_ref() == Some(&key) {
+                return;
+            }
+            self.last_pane_hover = Some(key);
+        } else {
+            self.last_pane_hover = None;
+        }
+        self.push_pane_mouse_event(hit, mouse, mouse.modifiers, outcome);
     }
 
     pub(super) fn push_pane_mouse_event(

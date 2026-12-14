@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center">面向多 Agent 团队的递归自我改进（RSI）框架</p>
+<p align="center"><strong>最好的 AI 使用者，是 AI 自己。</strong><br>面向多 Agent 团队的递归自我改进（RSI）框架</p>
 
 <p align="center"><a href="README.md">English</a> | 简体中文 · <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a></p>
 

@@ -70,6 +70,39 @@
       .replace(/"/g, "&quot;");
   }
 
+  function loc(val) {
+    if (val && typeof val === "object" && (val.en !== undefined || val.zh !== undefined)) {
+      return val[lang] !== undefined ? val[lang] : val.en;
+    }
+    return val;
+  }
+
+  const SIDEBAR_GROUP_ZH = {
+    global: "全局",
+    explorers: "探索池",
+    checkers: "审查池",
+    experimenters: "实验池",
+    watchdogs: "巡检池",
+    supervisors: "监督池",
+  };
+
+  const SIDEBAR_TAG_ZH = {
+    review: "审查",
+    "slot-0": "槽位-0",
+    "slot-1": "槽位-1",
+    "1 rev": "1 份报告",
+    "2 rev": "2 份报告",
+    "cpu-4t": "4 核 CPU",
+  };
+
+  function trSidebarGroup(name) {
+    return lang === "zh" && SIDEBAR_GROUP_ZH[name] ? SIDEBAR_GROUP_ZH[name] : name;
+  }
+
+  function trSidebarTag(tag) {
+    return lang === "zh" && SIDEBAR_TAG_ZH[tag] ? SIDEBAR_TAG_ZH[tag] : tag;
+  }
+
   function copyToClipboard(text, btn) {
     if (!navigator.clipboard) return;
     navigator.clipboard.writeText(text).then(function () {
@@ -321,7 +354,7 @@
         '<g class="g-node" data-nid="' + esc(gp.id) + '" style="cursor:pointer">' +
           (isSel ? '<circle cx="' + gx + '" cy="' + gy + '" r="9.5" fill="#dc2626" opacity="0.12"/>' : "") +
           '<path d="M ' + (gx - 4) + " " + (gy - 4) + " L " + (gx + 4) + " " + (gy + 4) + " M " + (gx + 4) + " " + (gy - 4) + " L " + (gx - 4) + " " + (gy + 4) + '" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round"/>' +
-          '<text x="' + gx + '" y="' + (gy + 14.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="#dc2626">' + esc(gp.label) + "</text>" +
+          '<text x="' + gx + '" y="' + (gy + 14.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="#dc2626">' + esc(loc(gp.label)) + "</text>" +
         "</g>";
     });
 
@@ -346,7 +379,7 @@
       }
       out +=
         '<text x="' + tx + '" y="' + Math.max(35, vy - 11) + '" text-anchor="' + anchor + '" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="' + (isWin ? "700" : "600") + '" fill="' + (isWin ? "#0b7a56" : (vp.kind === "base" ? "#334155" : "#1668dc")) + '">' +
-          esc(vp.label) +
+          esc(loc(vp.label)) +
         "</text></g>";
     });
 
@@ -457,9 +490,9 @@
     document.getElementById("wt-sb-tree").innerHTML = groups.map(function (g) {
       const rows = g[1].map(function (m) {
         const dot = m[1] ? '<span class="d-on">●</span>' : '<span class="d-off">◌</span>';
-        return '<div class="sb-mem"><span>' + dot + esc(m[0]) + '</span><span class="m-tag">' + esc(m[2]) + "</span></div>";
+        return '<div class="sb-mem"><span>' + dot + esc(m[0]) + '</span><span class="m-tag">' + esc(trSidebarTag(m[2])) + "</span></div>";
       }).join("");
-      return '<div class="sb-grp">▾ ' + esc(g[0]) + "</div>" + rows;
+      return '<div class="sb-grp">▾ ' + esc(trSidebarGroup(g[0])) + "</div>" + rows;
     }).join("");
 
     const termLayer = document.getElementById("wt-layer-term");
@@ -710,6 +743,7 @@
   function syncStaticCopy() {
     const L = COPY[lang];
     document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    if (L.pageTitle) document.title = L.pageTitle;
     document.getElementById("lang-toggle").textContent = lang === "zh" ? "English" : "简体中文";
 
     document.querySelectorAll("[data-i18n]").forEach(function (el) {
@@ -991,7 +1025,7 @@
             "<ul>" + lis + "</ul>" +
           "</div>" +
           '<div class="node-diff">' +
-            '<div class="node-diff-head"><span>' + esc(nodeObj.file) + "</span><span>diff / record</span></div>" +
+            '<div class="node-diff-head"><span>' + esc(nodeObj.file) + "</span><span>" + (lang === "zh" ? "代码差异 / 记录" : "diff / record") + "</span></div>" +
             "<pre><code>" + diffLines + "</code></pre>" +
           "</div>" +
         "</div>";
@@ -1036,16 +1070,16 @@
     document.getElementById("sb-tree").innerHTML = sc.sidebar.map(function (g) {
       const rows = g[1].map(function (m) {
         const dot = m[1] ? '<span class="d-on">●</span>' : '<span class="d-off">◌</span>';
-        return '<div class="sb-mem"><span>' + dot + esc(m[0]) + '</span><span class="m-tag">' + esc(m[2]) + "</span></div>";
+        return '<div class="sb-mem"><span>' + dot + esc(m[0]) + '</span><span class="m-tag">' + esc(trSidebarTag(m[2])) + "</span></div>";
       }).join("");
-      return '<div class="sb-grp">▾ ' + esc(g[0]) + "</div>" + rows;
+      return '<div class="sb-grp">▾ ' + esc(trSidebarGroup(g[0])) + "</div>" + rows;
     }).join("");
 
     const cColors = ["#15803d", "#1d4ed8", "#64748b"];
     document.getElementById("mh-counts").innerHTML = sc.counts[lang].map(function (c, i) {
       return '<span style="color:' + cColors[i % cColors.length] + '">' + esc(c) + "</span>";
     }).join("");
-    document.getElementById("mh-summary").textContent = sc.summary;
+    document.getElementById("mh-summary").textContent = loc(sc.summary);
 
     document.querySelectorAll("#upper-tabbar .t-tab").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-upper") === upperTab);
@@ -1245,11 +1279,15 @@
       return list.map(function (b) {
         const bx = ox + b.x * scale;
         const bw = b.w * scale;
-        const fits = bw >= b.label.length * 5.8 + 12;
+        const label = String(loc(b.label) || "");
+        const estW = Array.from(label).reduce(function (acc, ch) {
+          return acc + (ch.charCodeAt(0) > 127 ? 10.6 : 5.8);
+        }, 12);
+        const fits = bw >= estW;
         return (
           '<rect x="' + bx + '" y="' + y + '" width="' + bw + '" height="28" rx="4.5" fill="' + mechBarColor(b.kind) + '"/>' +
           '<text x="' + (fits ? bx + bw / 2 : bx + bw + 8) + '" y="' + (y + 18) + '" text-anchor="' + (fits ? "middle" : "start") + '" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="' + (fits ? "#ffffff" : "#0f172a") + '">' +
-            esc(b.label) +
+            esc(label) +
           "</text>"
         );
       }).join("");
@@ -1257,10 +1295,11 @@
 
     const lastAfter = m.barsAfter[m.barsAfter.length - 1];
     const afterEndX = ox + (lastAfter ? (lastAfter.x + lastAfter.w) * scale : 0);
-    const callout = m.afterTag && wipe > 0.72
+    const afterTagText = loc(m.afterTag);
+    const callout = afterTagText && wipe > 0.72
       ? '<g opacity="' + clamp01((wipe - 0.72) / 0.28).toFixed(2) + '">' +
           '<line x1="' + (afterEndX + 6) + '" y1="57" x2="' + (afterEndX + 6) + '" y2="89" stroke="#0d9468" stroke-width="1.5"/>' +
-          '<text x="' + (afterEndX + 14) + '" y="77.5" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="700" fill="#0b7a56">' + esc(m.afterTag) + "</text>" +
+          '<text x="' + (afterEndX + 14) + '" y="77.5" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="700" fill="#0b7a56">' + esc(afterTagText) + "</text>" +
         "</g>"
       : "";
 

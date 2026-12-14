@@ -98,10 +98,92 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
     app = details.app
     items: list[ExplorationItem] = app.items
     goal = clean_goal_display(app.task_goal)
-    if not goal and not items and not app.root_inner_sessions:
+    pause_diag = app.current_pause_diagnostic()
+    if not goal and not items and not app.root_inner_sessions and pause_diag is None:
         return Text(app.empty_message(), style="dim")
 
     parts: list[RenderableType] = []
+
+    # Section 0: Clean left-accented recovery callout when paused by a quota, auth, budget, or runtime fault.
+    if pause_diag is not None and pause_diag.kind in (
+        "quota",
+        "auth",
+        "budget",
+        "deadline",
+        "fault",
+    ):
+        accent = COLOR_ROSE if pause_diag.kind == "fault" else COLOR_AMBER
+        glyph = "■" if pause_diag.kind in ("budget", "deadline") else "!"
+        head = ProseText()
+        head.append(f"{glyph} {pause_diag.title}  ", style=f"bold {accent}")
+        head.append(pause_diag.detail)
+        actions = Text()
+        actions.append(
+            f"[▶ {app.tr('Retry resume')}]",
+            style=Style(
+                color=COLOR_GREEN,
+                bold=True,
+                meta={"@click": "app.resume_viewed_session"},
+            ),
+        )
+        actions.append("   ")
+        actions.append(
+            f"[⚙ {app.tr('Models & budgets')} (b)]",
+            style=Style(
+                color=COLOR_BLUE,
+                bold=True,
+                meta={"@click": "app.open_budget_settings"},
+            ),
+        )
+        parts.append(
+            OverviewNoteBlock(
+                Group(head, actions),
+                max_width=PROSE_MAX_WIDTH,
+                rail_text="▍ ",
+                rail_style=Style(color=accent),
+            )
+        )
+    elif app.show_live_progress and app.team_snapshot.quota_notices:
+        for qn in app.team_snapshot.quota_notices:
+            h_badge = "agy" if qn.harness == "antigravity" else qn.harness
+            models_txt = f" ({', '.join(qn.models)})" if qn.models else ""
+            eta_txt = (
+                (
+                    f" · 预计 {qn.reset_hint} 后重置"
+                    if app.language == "zh"
+                    else f" · resets in {qn.reset_hint}"
+                )
+                if qn.reset_hint
+                else ""
+            )
+            fb_txt = (
+                (
+                    f" — 已自动由 {', '.join(qn.active_fallbacks[:3])} 接力运行"
+                    if app.language == "zh"
+                    else f" — automatically failed over to {', '.join(qn.active_fallbacks[:3])}"
+                )
+                if qn.active_fallbacks
+                else (
+                    " — 部分角色等待可用模型槽位"
+                    if app.language == "zh"
+                    else " — some roles waiting for healthy model slots"
+                )
+            )
+            q_line = Text()
+            q_line.append(
+                f"⚡ {app.tr('Partial quota')}  ",
+                style=f"bold {COLOR_AMBER}",
+            )
+            q_line.append(f"{h_badge}{models_txt}{eta_txt}{fb_txt}  ")
+            q_line.append(
+                f"⚙ {app.tr('Models & budgets')} (b) →",
+                style=Style(
+                    color=COLOR_BLUE,
+                    bold=True,
+                    meta={"@click": "app.open_budget_settings"},
+                ),
+            )
+            parts.append(MaxWidthBlock(q_line, max_width=PROSE_MAX_WIDTH))
 
     # Section 1: Actionable resource-cleanup callout (shown only when active).
     pending_cleanup = [
@@ -525,7 +607,9 @@ def render_overview_measurements(
                 cond, metric, unit, direction = key
                 arrow = "↑" if direction == "higher" else "↓"
                 short_unit = compact_metric_unit(unit)
-                col_title = format_metric_column_header(metric, short_unit, arrow)
+                col_title = format_metric_column_header(
+                    metric, short_unit, arrow, is_zh=(app.language == "zh")
+                )
                 click_action = (
                     f"app.open_metric_chart_png({cond!r}, {metric!r}, {unit!r}, {direction!r})"
                 )

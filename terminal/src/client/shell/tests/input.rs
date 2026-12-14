@@ -1608,12 +1608,30 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let focused_zh_text = rendered_lines(&focused_zh_frame).join("\n");
         assert!(focused_zh_text.contains("◉ 工作进展"), "{focused_zh_text}");
         assert!(
-            focused_zh_text.contains("⏸ 当前状态：已暂停"),
+            focused_zh_text.contains("|| 当前状态：已暂停"),
             "{focused_zh_text}"
         );
         assert!(focused_zh_text.contains("▶ 恢复运行"), "{focused_zh_text}");
+        assert!(
+            focused_zh_text.contains("⚙ 账号与预算"),
+            "{focused_zh_text}"
+        );
+        assert!(!state.hits.sidebar_budget.is_empty());
         assert!(!state.hits.sidebar_resume.is_empty());
         assert!(state.hits.sidebar_resume.y < state.hits.language_toggle.y);
+
+        let budget_hit = state.hits.sidebar_budget;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: budget_hit.x + 1,
+            row: budget_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written open_budget view request"),
+            "open_budget\n"
+        );
 
         let resume_hit = state.hits.sidebar_resume;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
@@ -1634,7 +1652,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let resuming_text = rendered_lines(&resuming_frame).join("\n");
         assert!(resuming_text.contains("↻ 恢复中…"), "{resuming_text}");
 
-        // Advertising a running session pins `● 当前状态：运行中` + `⏸ 暂停` + `■ 终止` (with 2-click confirmation).
+        // Advertising a running session pins `● 当前状态：运行中` + `|| 暂停` + `■ 终止` (with 2-click confirmation).
         let mut running_snap = state.snapshot.as_deref().expect("snapshot").clone();
         running_snap.revision = 4;
         running_snap.panes[0]
@@ -1662,7 +1680,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             running_text.contains("● 当前状态：运行中"),
             "{running_text}"
         );
-        assert!(running_text.contains("⏸ 暂停"), "{running_text}");
+        assert!(running_text.contains("|| 暂停"), "{running_text}");
         assert!(running_text.contains("■ 终止"), "{running_text}");
         let finish_hit = state.hits.sidebar_finish;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
@@ -1943,4 +1961,52 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "en\n"
         );
     });
+}
+
+#[test]
+fn passive_mouse_hover_coalesces_bursts_and_deduplicates_same_cell() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.overlay = None;
+    let snap = snapshot();
+    let mut pane_surface = surface();
+    pane_surface.panes[0].mouse_reporting = true;
+    state.set_snapshot(Box::new(snap));
+    state.set_pane_surface(pane_surface);
+    let _ = state
+        .compose(106, 24)
+        .expect("compose mouse-reporting pane");
+    let pane_hit = state.hits.panes[0].clone();
+
+    let moved = |column, row| {
+        RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+
+    // A burst of three back-to-back passive Moved packets forwards only the latest hover cell.
+    let burst = state.handle_raw_events(vec![
+        moved(pane_hit.inner_rect.x, pane_hit.inner_rect.y),
+        moved(pane_hit.inner_rect.x + 1, pane_hit.inner_rect.y),
+        moved(pane_hit.inner_rect.x + 2, pane_hit.inner_rect.y + 1),
+    ]);
+    assert_eq!(burst.requests.len(), 1);
+
+    // Repeating passive hover on the exact same cell sends zero duplicate IPC traffic.
+    let same_cell = state.handle_raw_events(vec![moved(
+        pane_hit.inner_rect.x + 2,
+        pane_hit.inner_rect.y + 1,
+    )]);
+    assert!(same_cell.requests.is_empty());
+
+    // Moving onto the left sidebar clears the hover cell so returning to (2, 1) re-delivers it.
+    let leave = state.handle_raw_events(vec![moved(1, 2)]);
+    assert!(leave.requests.is_empty());
+    let reenter = state.handle_raw_events(vec![moved(
+        pane_hit.inner_rect.x + 2,
+        pane_hit.inner_rect.y + 1,
+    )]);
+    assert_eq!(reenter.requests.len(), 1);
 }

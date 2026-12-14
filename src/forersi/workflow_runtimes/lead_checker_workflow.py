@@ -494,7 +494,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         """Mark the exhausted agent's model depleted and return `True` when a healthy fallback exists."""
         exhausted_agent = error.agent
         if exhausted_agent is not None:
-            await self.agent_scheduler.report_quota_exhausted(exhausted_agent)
+            await self.agent_scheduler.report_quota_exhausted(exhausted_agent, reason=str(error))
             await exhausted_agent.workgroup.discard_member(exhausted_agent)
         if self.agent_scheduler.has_healthy_quota(required_roles):
             logger.warning("Failing over after model quota exhaustion: {}", error)

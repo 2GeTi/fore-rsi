@@ -43,6 +43,7 @@ dependencies = [
     "loguru>=0.8,<1",
     "matplotlib>=3.9,<4",
     "mcp>=2.3.0,<3",
+    "pillow>=10,<14",
     "platformdirs>=4,<5",
     "psutil>=7,<8",
     "pydantic>=2.11,<3",

@@ -397,6 +397,7 @@ class ProgressChartsView(Static):
             baseline,
             meta=meta,
             x_axis=axis,
+            write_svg=False,
         )
         return (cache_dir / m_name, cache_dir / s_name)
 

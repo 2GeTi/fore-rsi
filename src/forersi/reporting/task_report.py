@@ -253,7 +253,7 @@ def write_task_report(
             for existing in assets_directory.iterdir():
                 if (
                     existing.is_file()
-                    and existing.suffix == ".png"
+                    and existing.suffix in {".png", ".svg"}
                     and existing.name not in active_files
                 ):
                     existing.unlink(missing_ok=True)
@@ -309,7 +309,11 @@ def render_comparisons(
         base_meta = replace(base_meta, total_explorations=total_explorations)
     for key, observations in sorted(groups.items()):
         condition, metric, unit, direction = key
-        objective = "Higher is better" if direction == "higher" else "Lower is better"
+        objective = (
+            ("越高越好" if direction == "higher" else "越低越好")
+            if is_zh
+            else ("Higher is better" if direction == "higher" else "Lower is better")
+        )
         title = f"{condition} · {metric} ({unit})"
         stem = stems_by_key[key]
         baseline = comparison_baseline(observations, baseline_index)
@@ -365,6 +369,8 @@ def render_comparisons(
                     format_improvement_percent(improvement) if improvement is not None else None
                 ),
             }
+        milestones_svg = Path(milestones).with_suffix(".svg").name
+        search_svg = Path(search).with_suffix(".svg").name
         sections.append(
             {
                 "condition": condition,
@@ -376,14 +382,30 @@ def render_comparisons(
                 "baseline_source": baseline_source,
                 "results": results,
                 "milestones_url": (REPORT_ASSETS_DIRECTORY / milestones).as_posix(),
+                "milestones_svg_url": (REPORT_ASSETS_DIRECTORY / milestones_svg).as_posix(),
                 "search_url": (REPORT_ASSETS_DIRECTORY / search).as_posix(),
+                "search_svg_url": (REPORT_ASSETS_DIRECTORY / search_svg).as_posix(),
                 "milestones_time_url": (
                     (REPORT_ASSETS_DIRECTORY / alt_charts[0]).as_posix()
                     if alt_charts is not None
                     else None
                 ),
+                "milestones_time_svg_url": (
+                    (
+                        REPORT_ASSETS_DIRECTORY / Path(alt_charts[0]).with_suffix(".svg").name
+                    ).as_posix()
+                    if alt_charts is not None
+                    else None
+                ),
                 "search_step_url": (
                     (REPORT_ASSETS_DIRECTORY / alt_charts[1]).as_posix()
+                    if alt_charts is not None
+                    else None
+                ),
+                "search_step_svg_url": (
+                    (
+                        REPORT_ASSETS_DIRECTORY / Path(alt_charts[1]).with_suffix(".svg").name
+                    ).as_posix()
                     if alt_charts is not None
                     else None
                 ),

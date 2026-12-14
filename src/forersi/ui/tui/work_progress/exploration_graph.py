@@ -289,6 +289,7 @@ class ExplorationGraph(CanvasPanScrollView):
     BINDINGS: ClassVar[list[BindingType]] = [
         *CanvasPanScrollView.BINDINGS,
         *((key, f"move_node('{key}')", "") for key in ("left", "right", "up", "down")),
+        ("enter", "activate_selected", ""),
         ("minus", "app.zoom_graph(-1)", ""),
         ("plus,equals_sign", "app.zoom_graph(1)", ""),
         ("0", "app.zoom_graph(0)", ""),
@@ -1540,8 +1541,26 @@ class ExplorationGraph(CanvasPanScrollView):
         self.scroll_to_region(target, animate=False)
         self.post_message(self.Selected(self.node_regions[target]))
 
-    def on_click(self, event: events.Click) -> None:
-        """Select the exploration or Watchdog card containing the clicked canvas cell."""
+    async def action_activate_selected(self) -> None:
+        """Drill into the selected node's child session on `Enter`, or toggle its lower detail view."""
+        node = self.selected
+        if isinstance(node, ExplorationItem) and node.exploration_id:
+            node_sessions = self.app.node_inner_sessions.get(node.exploration_id, ())
+            if node_sessions:
+                await self.app.action_open_inner_session(
+                    node_sessions[0].name,
+                    from_node_id=node.exploration_id,
+                )
+                return
+            next_tab = (
+                "experiment"
+                if (self.app.details_visible and self.app.details.tab == "proposal-tab")
+                else "proposal-tab"
+            )
+            await self.app.action_jump_to_node(node.exploration_id, next_tab)
+
+    async def on_click(self, event: events.Click) -> None:
+        """Select the clicked card, or drill straight into its child session on row/double click."""
         if self.pan_suppress_click:
             self.pan_suppress_click = False
             return
@@ -1551,6 +1570,26 @@ class ExplorationGraph(CanvasPanScrollView):
         )
         for region, node in self.node_regions.items():
             if region.contains_point(point):
+                if isinstance(node, ExplorationItem) and node.exploration_id:
+                    node_sessions = self.app.node_inner_sessions.get(node.exploration_id, ())
+                    rel_y = point.y - region.y
+                    clicked_session_row = (
+                        bool(node_sessions) and self.zoom_percent >= 100 and rel_y == 3
+                    )
+                    if node_sessions and (clicked_session_row or event.chain >= 2):
+                        await self.app.action_open_inner_session(
+                            node_sessions[0].name,
+                            from_node_id=node.exploration_id,
+                        )
+                        return
+                    if event.chain >= 2:
+                        next_tab = (
+                            "experiment"
+                            if (self.app.details_visible and self.app.details.tab == "proposal-tab")
+                            else "proposal-tab"
+                        )
+                        await self.app.action_jump_to_node(node.exploration_id, next_tab)
+                        return
                 self.post_message(self.Selected(node))
                 return
 
@@ -2196,7 +2235,7 @@ def format_node_sessions_card_row(
     language: UiLanguage,
     inner_width: int = INNER_WIDTH,
 ) -> tuple[str, str]:
-    """Format subordinate task sessions (`● 任务 sglang-a100-r9 +2`) within `inner_width`."""
+    """Format clickable subordinate task sessions (`● 任务 sglang-a100-r9 →`) within `inner_width`."""
     any_live = any(sess.live for sess in sessions)
     style = f"bold {COLOR_SKY}" if any_live else "dim"
     if language == "zh":
@@ -2205,11 +2244,18 @@ def format_node_sessions_card_row(
         prefix = "● run " if any_live else "run "
     names = [sess.name for sess in sessions]
     if len(names) == 1:
-        return (fit_card_candidates((f"{prefix}{names[0]}",), inner_width=inner_width), style)
-    extra_one = f"+{len(names) - 1}"
-    candidates: list[str] = [f"{prefix}{', '.join(names)}"]
+        return (
+            fit_card_candidates(
+                (f"{prefix}{names[0]} →",),
+                inner_width=inner_width,
+                preserve_suffix="→",
+            ),
+            style,
+        )
+    extra_one = f"+{len(names) - 1} →"
+    candidates: list[str] = [f"{prefix}{', '.join(names)} →"]
     if len(names) >= 3:
-        candidates.append(f"{prefix}{names[0]}, {names[1]} +{len(names) - 2}")
+        candidates.append(f"{prefix}{names[0]}, {names[1]} +{len(names) - 2} →")
     candidates.append(f"{prefix}{names[0]} {extra_one}")
     return (
         fit_card_candidates(

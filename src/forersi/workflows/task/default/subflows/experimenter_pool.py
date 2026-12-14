@@ -386,7 +386,9 @@ class ExperimenterPoolBase:
                 raise fatal_error
             if quota_exhausted:
                 recovered = [
-                    await self.workflow.agent_scheduler.report_quota_exhausted(item.agent)
+                    await self.workflow.agent_scheduler.report_quota_exhausted(
+                        item.agent, reason=str(item)
+                    )
                     for item in quota_exhausted
                     if item.agent is not None
                 ]
