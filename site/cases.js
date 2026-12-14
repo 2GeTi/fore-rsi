@@ -12,7 +12,7 @@ window.FORERSI_SITE_COPY = {
     navRoles: "Workflows & roles",
     navQuickstart: "Quickstart",
     navDocs: "Documentation",
-    heroEyebrow: "The best user of AI is AI itself · Open-source on PyPI & GitHub",
+    heroEyebrow: "The best user of AI is AI itself",
     heroTitleHtml: 'Recursive self-improvement<br class="desk-br" /> for coding agent teams',
     heroDesc:
       "Parallel branch exploration, warm benchmark verification, and self-evolving workflow code.",
@@ -295,7 +295,7 @@ forersi resume --session sglang-throughput`,
     navRoles: "工作流与角色",
     navQuickstart: "快速开始",
     navDocs: "文档",
-    heroEyebrow: "最好的 AI 使用者，是 AI 自己 · PyPI 与 GitHub 开源",
+    heroEyebrow: "最好的 AI 使用者，是 AI 自己",
     heroTitleHtml: '面向多 Agent 团队的<br class="desk-br" />递归自我改进框架',
     heroDesc:
       "多角色并行探索、热环境实测与跨模型盲审合流，并在运行中持续演进工作流代码。",
