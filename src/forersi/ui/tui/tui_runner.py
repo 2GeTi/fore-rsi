@@ -13,7 +13,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from forersi.config import user_config_dir, user_state_dir
+from forersi.config import read_ui_language, ui_language_path, user_config_dir, user_state_dir
 from forersi.ui.tui.work_progress.work_progress_runner import ensure_work_progress_pane
 from forersi.ui.tui.work_progress.work_progress_runtime import prepare_progress_runtime
 from forersi.utils.terminal import (
@@ -29,6 +29,7 @@ __all__ = [
     "PREFERRED_MACOS_GPU_TERMINALS",
     "TuiRunner",
     "ensure_forersi_ghostty_bundle",
+    "format_workspace_handoff_notice",
     "inside_forersi_pane",
     "maybe_handoff_to_gpu_terminal",
     "nested_forersi_blocked",
@@ -540,9 +541,10 @@ def maybe_handoff_to_gpu_terminal(
                     guarded_shell,
                 ],
                 check=True,
+                capture_output=True,
             )
             display_app = "ForeRSI" if launch_bundle.name == "ForeRSI.app" else "Ghostty"
-            return f"{display_app} ({session_name})"
+            return format_workspace_handoff_notice(display_app, session_name)
         if kind == "kitty":
             subprocess.run(
                 [
@@ -555,8 +557,9 @@ def maybe_handoff_to_gpu_terminal(
                     *inner_cmd,
                 ],
                 check=True,
+                capture_output=True,
             )
-            return f"Kitty ({session_name})"
+            return format_workspace_handoff_notice("Kitty", session_name)
         if kind == "iterm":
             shell_line = f"cd {shlex.quote(cwd)} && exec " + " ".join(
                 shlex.quote(part) for part in inner_cmd
@@ -571,8 +574,20 @@ def maybe_handoff_to_gpu_terminal(
                     'tell application "iTerm" to activate',
                 ],
                 check=True,
+                capture_output=True,
             )
-            return f"iTerm2 ({session_name})"
+            return format_workspace_handoff_notice("iTerm2", session_name)
     except (OSError, subprocess.SubprocessError):
         return None
     return None
+
+
+def format_workspace_handoff_notice(display_app: str, session_name: str) -> str:
+    """Format a concise localized CLI confirmation after opening a macOS workspace window."""
+    if read_ui_language(ui_language_path()) == "zh":
+        if display_app == "ForeRSI":
+            return f"已打开 ForeRSI 工作区 · {session_name}"
+        return f"已在 {display_app} 中打开 ForeRSI 工作区 · {session_name}"
+    if display_app == "ForeRSI":
+        return f"Opened ForeRSI workspace · {session_name}"
+    return f"Opened ForeRSI workspace in {display_app} · {session_name}"

@@ -829,7 +829,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "{valid} valid": "{valid} 有效",
     "{screen} screen": "{screen} 快筛",
     "{failed} failed": "{failed} 失败",
-    "Control": "全局统筹",
+    "Control": "全局",
     "Control & oversight": "全局与巡检",
     "Oversight pool": "巡检池",
     "Review pool": "审查池",

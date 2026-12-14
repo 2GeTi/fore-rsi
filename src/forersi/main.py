@@ -114,10 +114,7 @@ async def main(args: Sequence[str] | None = None) -> None:
         usage_error(f"Session {name!r} does not exist.")
 
     if not config.detach and (handed_off := maybe_handoff_to_gpu_terminal(name, tuple(arguments))):
-        print(
-            f"forersi: Opened workspace in {handed_off} "
-            "(set FORERSI_HOST_TERMINAL=current to stay in Terminal.app)."
-        )
+        print(handed_off)
         return
 
     terminal = TuiRunner(name)
