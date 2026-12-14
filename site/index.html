@@ -297,7 +297,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <h3 data-i18n="cmpBadTitle">Serial trial-and-error, prone to local stalls</h3>
             </div>
             <div class="cmp-schematic tall" aria-hidden="true">
-              <svg id="cmp-svg-bad" viewBox="0 0 480 156"></svg>
+              <svg id="cmp-svg-bad" viewBox="0 0 480 124"></svg>
             </div>
             <div class="cmp-chips">
               <span class="cmp-chip bad"><i aria-hidden="true">✕</i><span data-i18n="cmpBad1">One branch at a time</span></span>
@@ -312,7 +312,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <h3 data-i18n="cmpGoodTitle">Parallel worktree exploration &amp; verified merges</h3>
             </div>
             <div class="cmp-schematic tall good-stage" aria-hidden="true">
-              <svg id="cmp-svg-good" viewBox="0 0 480 156"></svg>
+              <svg id="cmp-svg-good" viewBox="0 0 480 124"></svg>
             </div>
             <div class="cmp-chips">
               <span class="cmp-chip good"><i aria-hidden="true">✓</i><span data-i18n="cmpGood1">Parallel CoW worktrees</span></span>
@@ -322,14 +322,14 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           </div>
         </div>
 
-        <!-- Two Visual Benchmark Progression Cards (Row-Aligned Horizontal Progress Bars) -->
+        <!-- Three Cross-Domain Empirical Progression Cards (Zero Micro-Print, Bold Metrics) -->
         <div class="traj-grid">
-          <!-- Card 1: GPU Inference Trajectory -->
+          <!-- Card 1: LLM Serving Optimization -->
           <article class="traj-card">
             <div class="traj-top">
               <div class="traj-title-wrap">
-                <span class="traj-kicker blue" data-i18n="tr1Tag">Task Workflow · SGLang Qwen3.5-35B-A3B</span>
-                <h3 data-i18n="tr1Title">c16 P95 streaming interactivity (higher is better)</h3>
+                <span class="traj-kicker blue" data-i18n="tr1Tag">SGLang · Qwen3.5-35B</span>
+                <h3 data-i18n="tr1Title">c16 P95 streaming speed</h3>
               </div>
               <div class="traj-hero-stat">
                 <strong class="stat-big emerald" data-i18n="tr1Delta" data-count-to="98.9" data-prefix="+" data-suffix="%">+98.9%</strong>
@@ -343,54 +343,69 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
                 <div class="bar-track"><div class="bar-fill base" style="width: 50.2%"></div></div>
               </div>
               <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr1B1">#1 Two-tier adaptive MTP</span><code class="mono">112.8 tok/s (+66.6%)</code></div>
+                <div class="bar-meta"><span data-i18n="tr1B1">#1 Adaptive MTP step</span><code class="mono">112.8 tok/s</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 83.7%"></div></div>
               </div>
               <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr1B2">#4 Variable-width CUDA supergraph</span><code class="mono">118.4 tok/s (+74.9%)</code></div>
+                <div class="bar-meta"><span data-i18n="tr1B2">#4 CUDA supergraph</span><code class="mono">118.4 tok/s</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 87.9%"></div></div>
               </div>
               <div class="bar-row winner">
-                <div class="bar-meta"><strong data-i18n="tr1B3">#5 Synthesized trunk (#1 + #4)</strong><code class="mono win">134.7 tok/s (+98.9%)</code></div>
+                <div class="bar-meta"><strong data-i18n="tr1B3">#5 Merged trunk (#1 + #4)</strong><code class="mono win">134.7 tok/s</code></div>
                 <div class="bar-track"><div class="bar-fill win" style="width: 100%"></div></div>
               </div>
             </div>
 
-            <button type="button" class="mech-preview-btn" data-mech="0">
-              <div class="mpb-head">
-                <span class="mpb-title" data-i18n="mech1Btn">Adaptive 2/4-step MTP + fused CUDA supergraph</span>
-                <span class="mpb-cta mono" data-i18n="mechInspect">Mechanism →</span>
-              </div>
-              <svg viewBox="0 0 420 44" class="mpb-svg" aria-hidden="true">
-                <text x="0" y="14" class="mpb-lbl" data-i18n="mpbBefore">before</text>
-                <rect x="50" y="6" width="54" height="8" rx="1.5" fill="#94A3B8"/>
-                <rect x="112" y="6" width="14" height="8" rx="1.5" fill="#D97706" opacity="0.75"/>
-                <rect x="132" y="6" width="14" height="8" rx="1.5" fill="#D97706" opacity="0.75"/>
-                <rect x="152" y="6" width="14" height="8" rx="1.5" fill="#D97706" opacity="0.75"/>
-                <rect x="174" y="6" width="168" height="8" rx="1.5" fill="#CBD5E1"/>
-                <line x1="346" y1="2" x2="346" y2="18" stroke="#64748B" stroke-width="1.2"/>
-                <text x="352" y="13.5" class="mpb-lbl">67.7 tok/s</text>
-                <text x="0" y="35" class="mpb-lbl emerald" data-i18n="mpbAfter">after</text>
-                <rect x="50" y="27" width="102" height="8" rx="1.5" fill="#1668DC"/>
-                <rect x="155" y="27" width="44" height="8" rx="1.5" fill="#0D9468"/>
-                <line x1="203" y1="23" x2="203" y2="39" stroke="#0D9468" stroke-width="1.3"/>
-                <text x="210" y="34.5" class="mpb-lbl emerald">134.7 tok/s (2.0×)</text>
-                <line class="mpb-scanline" x1="50" y1="2" x2="50" y2="40"/>
-              </svg>
-            </button>
-
             <div class="traj-foot">
-              <span data-i18n="tr1Foot">c16 throughput +9.6% (242.8 tok/s) · GSM8K accuracy parity PASS</span>
-              <a href="./docs/tasks/sglang-throughput/" id="link-tr-inf" data-i18n="tr1Link">View inference task →</a>
+              <button type="button" class="traj-mech-link" data-mech="0" data-i18n="mechInspect">Mechanism →</button>
+              <a href="./docs/tasks/sglang-throughput/" id="link-tr-inf" data-i18n="tr1Link">Task template →</a>
             </div>
           </article>
 
-          <!-- Card 2: 10-Min Laptop CPU Trajectory -->
+          <!-- Card 2: Kaggle Google Quantum AI Circuit Compilation -->
           <article class="traj-card">
             <div class="traj-top">
               <div class="traj-title-wrap">
-                <span class="traj-kicker violet" data-i18n="tr2Tag">10-Min Laptop CPU · Kaggle House Prices</span>
-                <h3 data-i18n="tr2Title">Locked holdout log-RMSE (lower is better)</h3>
+                <span class="traj-kicker blue" data-i18n="trqTag">Kaggle · Google Quantum AI</span>
+                <h3 data-i18n="trqTitle">Quantum circuit compilation</h3>
+              </div>
+              <div class="traj-hero-stat">
+                <strong class="stat-big emerald" data-i18n="trqDelta" data-count-to="33.6" data-prefix="" data-suffix="×">33.6×</strong>
+                <span class="mono" data-i18n="trqSub">1.0 → 33.6× score</span>
+              </div>
+            </div>
+
+            <div class="bar-list">
+              <div class="bar-row">
+                <div class="bar-meta"><span data-i18n="trqB0">#0 Official baseline</span><code class="mono">1.0×</code></div>
+                <div class="bar-track"><div class="bar-fill base" style="width: 7%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span data-i18n="trqB1">DFTHCSOS circuit</span><code class="mono">13.7×</code></div>
+                <div class="bar-track"><div class="bar-fill step" style="width: 36%"></div></div>
+              </div>
+              <div class="bar-row">
+                <div class="bar-meta"><span data-i18n="trqB2">InvSqrt circuit</span><code class="mono">34.5×</code></div>
+                <div class="bar-track"><div class="bar-fill step" style="width: 65%"></div></div>
+              </div>
+              <div class="bar-row winner">
+                <div class="bar-meta"><strong data-i18n="trqB3">DQI decoding circuit</strong><code class="mono win">79.8×</code></div>
+                <div class="bar-track"><div class="bar-fill win" style="width: 100%"></div></div>
+              </div>
+            </div>
+
+            <div class="traj-foot">
+              <button type="button" class="traj-mech-link" data-mech="1" data-i18n="mechInspect">Mechanism →</button>
+              <a href="#workbench" id="jump-quantum-wb" data-i18n="trqLink">Inspect graph ↑</a>
+            </div>
+          </article>
+
+          <!-- Card 3: Kaggle Tabular Modeling -->
+          <article class="traj-card">
+            <div class="traj-top">
+              <div class="traj-title-wrap">
+                <span class="traj-kicker violet" data-i18n="tr2Tag">Kaggle · House Prices</span>
+                <h3 data-i18n="tr2Title">Holdout error log-RMSE</h3>
               </div>
               <div class="traj-hero-stat">
                 <strong class="stat-big emerald" data-i18n="tr2Delta" data-count-to="21.9" data-prefix="-" data-suffix="%">-21.9%</strong>
@@ -400,47 +415,26 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
             <div class="bar-list">
               <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr2B0">#0 Frozen split &amp; Ridge baseline</span><code class="mono">0.1462</code></div>
+                <div class="bar-meta"><span data-i18n="tr2B0">#0 Ridge baseline</span><code class="mono">0.1462</code></div>
                 <div class="bar-track"><div class="bar-fill base" style="width: 94%"></div></div>
               </div>
               <div class="bar-row rejected">
-                <div class="bar-meta"><span data-i18n="tr2B1">#2 Pre-split target encoding</span><code class="mono rej" data-i18n="tr2B1Val">Rejected by Checker (fold leakage)</code></div>
+                <div class="bar-meta"><span data-i18n="tr2B1">#2 Pre-split encoding</span><code class="mono rej" data-i18n="tr2B1Val">Checker ✕</code></div>
                 <div class="bar-track rej-track"><div class="bar-fill rej" style="width: 100%"></div></div>
               </div>
               <div class="bar-row">
-                <div class="bar-meta"><span data-i18n="tr2B2">#1 + #3 Domain ratios &amp; fold-local GBDT</span><code class="mono">0.1186 (-18.9%)</code></div>
+                <div class="bar-meta"><span data-i18n="tr2B2">#3 Ratios &amp; fold GBDT</span><code class="mono">0.1186</code></div>
                 <div class="bar-track"><div class="bar-fill step" style="width: 76.2%"></div></div>
               </div>
               <div class="bar-row winner">
-                <div class="bar-meta"><strong data-i18n="tr2B3">#4 Out-of-fold linear + GBDT blend</strong><code class="mono win">0.1142 (-21.9%)</code></div>
+                <div class="bar-meta"><strong data-i18n="tr2B3">#4 Out-of-fold blend</strong><code class="mono win">0.1142</code></div>
                 <div class="bar-track"><div class="bar-fill win" style="width: 73.4%"></div></div>
               </div>
             </div>
 
-            <button type="button" class="mech-preview-btn" data-mech="1">
-              <div class="mpb-head">
-                <span class="mpb-title" data-i18n="mech2Btn">Blind Checker catches pre-split target leakage</span>
-                <span class="mpb-cta mono" data-i18n="mechInspect">Mechanism →</span>
-              </div>
-              <svg viewBox="0 0 420 44" class="mpb-svg" aria-hidden="true">
-                <text x="0" y="14" class="mpb-lbl" data-i18n="mpbBefore">before</text>
-                <rect x="50" y="6" width="108" height="8" rx="1.5" fill="#FCA5A5"/>
-                <rect x="162" y="6" width="136" height="8" rx="1.5" fill="#FECACA"/>
-                <text x="306" y="13.5" class="mpb-lbl err" data-i18n="mpbLeak">✕ leaked CV</text>
-                <text x="0" y="35" class="mpb-lbl emerald" data-i18n="mpbAfter">after</text>
-                <rect x="50" y="27" width="42" height="8" rx="1.5" fill="#1668DC"/>
-                <rect x="96" y="27" width="42" height="8" rx="1.5" fill="#1668DC"/>
-                <rect x="142" y="27" width="42" height="8" rx="1.5" fill="#1668DC"/>
-                <rect x="188" y="27" width="54" height="8" rx="1.5" fill="#0D9468"/>
-                <line x1="246" y1="23" x2="246" y2="39" stroke="#0D9468" stroke-width="1.3"/>
-                <text x="253" y="34.5" class="mpb-lbl emerald">0.1142 OOF ✓</text>
-                <line class="mpb-scanline delay" x1="50" y1="2" x2="50" y2="40"/>
-              </svg>
-            </button>
-
             <div class="traj-foot">
-              <span data-i18n="tr2Foot">9m 42s on 4-thread laptop CPU · verified submission.csv ($3.40)</span>
-              <a href="./docs/tasks/kaggle-house-prices/" id="link-tr-cpu" data-i18n="tr2Link">Try 10-min CPU task →</a>
+              <button type="button" class="traj-mech-link" data-mech="2" data-i18n="mechInspect">Mechanism →</button>
+              <a href="./docs/tasks/kaggle-house-prices/" id="link-tr-cpu" data-i18n="tr2Link">Task template →</a>
             </div>
           </article>
         </div>
@@ -456,12 +450,12 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               </div>
             </div>
             <div class="rsc-actions">
-              <button type="button" class="btn-subtle rsc-btn" data-mech="2" data-i18n="rscMechBtn">Mechanism diagram</button>
+              <button type="button" class="btn-subtle rsc-btn" data-mech="3" data-i18n="rscMechBtn">Mechanism diagram</button>
               <button type="button" class="btn-subtle rsc-btn primary" id="jump-rsi-wb" data-i18n="rscJumpBtn">Inspect in workspace ↑</button>
             </div>
           </div>
           <div class="rsc-pipeline" aria-hidden="true">
-            <svg id="rsi-strip-svg" viewBox="0 0 1040 68"></svg>
+            <svg id="rsi-strip-svg" viewBox="0 0 1040 58"></svg>
           </div>
         </div>
       </div>
@@ -483,33 +477,24 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             <svg id="arch-blueprint-svg" viewBox="0 0 580 456" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Three-layer recursive self-improvement blueprint"></svg>
           </div>
 
-          <!-- Interactive Layer Cards (Lean Visual Tags + Semantic Color Accents) -->
+          <!-- Interactive Layer Cards (Zero Redundant Micro-Pills) -->
           <div class="layer-cards">
             <article class="layer-card lc-cobalt active" data-tier="1">
               <span class="layer-badge lb-cobalt" data-i18n="l1Badge">Layer 1 · Task</span>
               <h3 data-i18n="l1Title">Solve concrete engineering &amp; research problems</h3>
               <p data-i18n="l1Body">Parallel CoW branches, warm benchmarks, and blind Checker merges with persistent knowledge.</p>
-              <div class="layer-tags mono">
-                <span data-i18n="l1Tag1">CoW worktrees</span><span data-i18n="l1Tag2">Blind Checker</span><span data-i18n="l1Tag3">knowledge_base/</span>
-              </div>
             </article>
 
             <article class="layer-card lc-violet" data-tier="2">
               <span class="layer-badge lb-violet" data-i18n="l2Badge">Layer 2 · Workflow</span>
               <h3 data-i18n="l2Title">Audit trajectories and evolve workflow code</h3>
               <p data-i18n="l2Body">Supervisor audits run logs, refactors Python hooks, and hot-switches upgraded workflows live.</p>
-              <div class="layer-tags mono">
-                <span data-i18n="l2Tag1">workflow.py hooks</span><span data-i18n="l2Tag2">-18% prompt</span><span data-i18n="l2Tag3">&lt;1ms rollback</span>
-              </div>
             </article>
 
             <article class="layer-card lc-emerald" data-tier="3">
               <span class="layer-badge lb-emerald" data-i18n="l3Badge">Layer 3 · Core</span>
               <h3 data-i18n="l3Title">Consolidate cross-domain runtime foundations</h3>
               <p data-i18n="l3Body">Proven cross-domain mechanisms graduate into core scheduling, CoW storage, and terminal views.</p>
-              <div class="layer-tags mono">
-                <span data-i18n="l3Tag1">SharedCache</span><span data-i18n="l3Tag2">Quota failover</span><span data-i18n="l3Tag3">Rust TUI</span>
-              </div>
             </article>
           </div>
         </div>
@@ -626,7 +611,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               </div>
               <div class="wf-subitem">
                 <div class="wf-subtop">
-                  <strong class="wf-sublabel" data-i18n="wRsiCmd2">Live hot-switch (&lt;1ms rollback)</strong>
+                  <strong class="wf-sublabel" data-i18n="wRsiCmd2">Live hot-switch</strong>
                   <span class="wf-tag violet" data-i18n="wTagMeta">Workflow RSI</span>
                 </div>
                 <p data-i18n="wRsiDesc2">Switches active sessions onto upgraded workflows with instant fault rollback.</p>
@@ -745,11 +730,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
           </div>
         </div>
 
-        <!-- Part C: Sleek Single-Row Native CLI Compatibility Bar (Zero Redundant Sub-Captions) -->
+        <!-- Part C: Sleek Single-Row Native CLI Compatibility Bar -->
         <div class="cli-strip-card">
           <div class="cli-strip-head">
-            <h3 data-i18n="beTitle">Mix local coding agent CLIs per role (--harness)</h3>
-            <p data-i18n="beSub">Auto-verifies CLI installation &amp; login at launch, with live quota failover.</p>
+            <h3 data-i18n="beTitle">Mix local coding agent CLIs per role</h3>
           </div>
 
           <div class="cli-four-grid">

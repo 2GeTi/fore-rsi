@@ -182,8 +182,8 @@
 
     function stepBox(x, y, w, h, label, active) {
       return (
-        '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="6" fill="' + (active ? "#fafcff" : "#fafbfc") + '" stroke="' + (active ? "#cbd5e1" : "#e3e6ee") + '" stroke-width="1"/>' +
-        '<text x="' + (x + w / 2) + '" y="' + (y + h / 2 + 3.8) + '" text-anchor="middle" font-size="10.8" font-weight="560" fill="#1e293b">' + esc(label) + "</text>"
+        '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="6.5" fill="' + (active ? "#fafcff" : "#fafbfc") + '" stroke="' + (active ? "#cbd5e1" : "#e3e6ee") + '" stroke-width="1.1"/>' +
+        '<text x="' + (x + w / 2) + '" y="' + (y + h / 2 + 4.2) + '" text-anchor="middle" font-size="11.6" font-weight="650" fill="#1e293b">' + esc(label) + "</text>"
       );
     }
 
@@ -211,44 +211,39 @@
 
     let out = svgDefs("bp");
 
-    // Tier 1: Concrete Task Execution + Feedback Loop + Watchdog
+    // Tier 1: Concrete Task Execution + Watchdog (Zero Crammed Micro-Pills)
     out +=
-      tierShell("1", 12, 176, L.dL1Head, L.dL1Tag, 178) +
-        stepBox(34, 62, 148, 34, L.dStep1, activeTier === "1") +
-        hArrow(182, 206, 79) +
-        stepBox(206, 62, 168, 34, L.dStep2, activeTier === "1") +
-        hArrow(374, 398, 79) +
-        stepBox(398, 62, 148, 34, L.dStep3, activeTier === "1") +
-        '<path class="svg-loop-flow" d="M 472 96 L 472 114 Q 472 121 464 121 L 116 121 Q 108 121 108 114 L 108 99" fill="none" stroke="' + (activeTier === "1" ? "#1668dc" : "#94a3b8") + '" stroke-opacity="' + (activeTier === "1" ? "0.7" : "0.9") + '" stroke-width="1.2" stroke-dasharray="3 2.5"/>' +
-        '<path d="M 105.2 102.5 L 108 98 L 110.8 102.5" fill="none" stroke="' + (activeTier === "1" ? "#1668dc" : "#94a3b8") + '" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>' +
-        '<rect x="120" y="111" width="340" height="19" rx="9.5" fill="#ffffff" stroke="#e4e7ee"/>' +
-        '<text x="290" y="124" text-anchor="middle" font-size="9.8" font-weight="520" fill="#64748b">' + esc(L.dLoopNote) + "</text>" +
-        '<rect x="34" y="143" width="512" height="31" rx="6" fill="#f7f8fb" stroke="#e5e8f0"/>' +
-        '<rect x="43" y="149.5" width="68" height="18" rx="4" fill="#ffffff" stroke="#dce0ea"/>' +
-        '<text x="77" y="162" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600" fill="#090d16">' + esc(L.dWdRole) + "</text>" +
-        '<text x="122" y="162.5" font-size="10.6" fill="#475569">' + esc(L.dWdDesc) + "</text>" +
+      tierShell("1", 12, 162, L.dL1Head, L.dL1Tag, 178) +
+        stepBox(34, 62, 150, 38, L.dStep1, activeTier === "1") +
+        hArrow(184, 206, 81) +
+        stepBox(206, 62, 168, 38, L.dStep2, activeTier === "1") +
+        hArrow(374, 396, 81) +
+        stepBox(396, 62, 150, 38, L.dStep3, activeTier === "1") +
+        '<rect x="34" y="118" width="512" height="36" rx="6.5" fill="#f7f8fb" stroke="#e5e8f0"/>' +
+        '<text x="52" y="140.5" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="700" fill="#090d16">' + esc(L.dWdRole) + "</text>" +
+        '<text x="132" y="140.5" font-size="11.5" font-weight="550" fill="#475569">' + esc(L.dWdDesc) + "</text>" +
       "</g>";
 
     // Bridge 1 <-> 2
-    out += bridgeRow(188, 226, L.dArrow1Down, L.dArrow1Up, activeTier === "1" || activeTier === "2");
+    out += bridgeRow(174, 216, L.dArrow1Down, L.dArrow1Up, activeTier === "1" || activeTier === "2");
 
     // Tier 2: Workflow RSI Evolution
     out +=
-      tierShell("2", 226, 96, L.dL2Head, L.dL2Tag, 168) +
-        stepBox(34, 276, 238, 33, L.dL2Step1, activeTier === "2") +
-        hArrow(272, 308, 292.5) +
-        stepBox(308, 276, 238, 33, L.dL2Step2, activeTier === "2") +
+      tierShell("2", 216, 98, L.dL2Head, L.dL2Tag, 168) +
+        stepBox(34, 266, 238, 35, L.dL2Step1, activeTier === "2") +
+        hArrow(272, 308, 283.5) +
+        stepBox(308, 266, 238, 35, L.dL2Step2, activeTier === "2") +
       "</g>";
 
     // Bridge 2 <-> 3
-    out += bridgeRow(322, 358, L.dArrow2Down, L.dArrow2Up, activeTier === "2" || activeTier === "3");
+    out += bridgeRow(314, 354, L.dArrow2Down, L.dArrow2Up, activeTier === "2" || activeTier === "3");
 
     // Tier 3: Core Infrastructure
     out +=
-      tierShell("3", 358, 90, L.dL3Head, L.dL3Tag, 124) +
-        stepBox(34, 406, 238, 31, L.dL3Step1, activeTier === "3") +
-        hArrow(272, 308, 421.5) +
-        stepBox(308, 406, 238, 31, L.dL3Step2, activeTier === "3") +
+      tierShell("3", 354, 94, L.dL3Head, L.dL3Tag, 124) +
+        stepBox(34, 402, 238, 34, L.dL3Step1, activeTier === "3") +
+        hArrow(272, 308, 419) +
+        stepBox(308, 402, 238, 34, L.dL3Step2, activeTier === "3") +
       "</g>";
 
     svg.innerHTML = out;
@@ -264,7 +259,7 @@
     });
   }
 
-  /* Visual-First Single-Agent Stall vs ForeRSI Parallel Team SVG Diagrams */
+  /* Visual-First Single-Agent Stall vs ForeRSI Parallel Team SVG Diagrams (Zero Micro-Print) */
   function renderCompareSvgs() {
     const L = COPY[lang];
     const badSvg = document.getElementById("cmp-svg-bad");
@@ -273,134 +268,107 @@
 
     if (badSvg) {
       badSvg.innerHTML =
-        '<rect x="0" y="0" width="480" height="156" rx="8" fill="#fafafc"/>' +
-        // 4 sequential single-thread boxes
-        '<rect x="14" y="24" width="96" height="44" rx="6" fill="#ffffff" stroke="#cbd5e1"/>' +
-        '<text x="62" y="43" text-anchor="middle" font-size="11" font-weight="650" fill="#1e293b">' + esc(L.csBad1) + "</text>" +
-        '<text x="62" y="58" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#64748b">' + (zh ? "单分支阻塞" : "1 branch only") + "</text>" +
+        '<rect x="0" y="0" width="480" height="124" rx="8" fill="#fafafc"/>' +
+        '<rect x="14" y="20" width="96" height="42" rx="6.5" fill="#ffffff" stroke="#cbd5e1"/>' +
+        '<text x="62" y="45" text-anchor="middle" font-size="11.6" font-weight="650" fill="#1e293b">' + esc(L.csBad1) + "</text>" +
 
-        '<line x1="110" y1="46" x2="128" y2="46" stroke="#94a3b8" stroke-width="1.3"/>' +
-        '<path d="M124.5 43.2 L129 46 L124.5 48.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
+        '<line x1="110" y1="41" x2="128" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
+        '<path d="M124.5 38.2 L129 41 L124.5 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
 
-        '<rect x="130" y="24" width="102" height="44" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>' +
-        '<text x="181" y="43" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">' + esc(L.csBad2) + "</text>" +
-        '<text x="181" y="58" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#94a3b8">' + (zh ? "历史记忆丢失" : "memory loss") + "</text>" +
+        '<rect x="130" y="20" width="102" height="42" rx="6.5" fill="#f8fafc" stroke="#cbd5e1"/>' +
+        '<text x="181" y="45" text-anchor="middle" font-size="11.6" font-weight="600" fill="#475569">' + esc(L.csBad2) + "</text>" +
 
-        '<line x1="232" y1="46" x2="250" y2="46" stroke="#94a3b8" stroke-width="1.3"/>' +
-        '<path d="M246.5 43.2 L251 46 L246.5 48.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
+        '<line x1="232" y1="41" x2="250" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
+        '<path d="M246.5 38.2 L251 41 L246.5 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
 
-        '<rect x="252" y="24" width="108" height="44" rx="6" fill="#fff5f5" stroke="#fca5a5"/>' +
-        '<text x="306" y="43" text-anchor="middle" font-size="11" font-weight="650" fill="#dc2626">' + esc(L.csBad3) + "</text>" +
-        '<text x="306" y="58" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#ef4444">' + (zh ? "自改自测" : "self-graded") + "</text>" +
+        '<rect x="252" y="20" width="108" height="42" rx="6.5" fill="#fff5f5" stroke="#fca5a5"/>' +
+        '<text x="306" y="45" text-anchor="middle" font-size="11.6" font-weight="650" fill="#dc2626">' + esc(L.csBad3) + "</text>" +
 
-        '<line x1="360" y1="46" x2="378" y2="46" stroke="#94a3b8" stroke-width="1.3"/>' +
-        '<path d="M374.5 43.2 L379 46 L374.5 48.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
+        '<line x1="360" y1="41" x2="378" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
+        '<path d="M374.5 38.2 L379 41 L374.5 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
 
-        '<rect x="380" y="24" width="86" height="44" rx="6" fill="#fff8f1" stroke="#fdba74"/>' +
-        '<text x="423" y="43" text-anchor="middle" font-size="10.8" font-weight="650" fill="#c2410c">' + esc(L.csBad4) + "</text>" +
-        '<text x="423" y="58" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#ea580c">' + (zh ? "局部打转" : "local stall") + "</text>" +
+        '<rect x="380" y="20" width="86" height="42" rx="6.5" fill="#fff8f1" stroke="#fdba74"/>' +
+        '<text x="423" y="45" text-anchor="middle" font-size="11.4" font-weight="650" fill="#c2410c">' + esc(L.csBad4) + "</text>" +
 
-        // Animated stall loop back to step 1
-        '<path d="M423 68 L423 96 Q423 104 415 104 L70 104 Q62 104 62 96 L62 72" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3.5 3"/>' +
-        '<path class="svg-stall-flow" d="M423 68 L423 96 Q423 104 415 104 L70 104 Q62 104 62 96 L62 72" fill="none"/>' +
-        '<path d="M59 75.5 L62 70.5 L65 75.5" fill="none" stroke="#64748b" stroke-width="1.35" stroke-linecap="round"/>' +
-        '<rect x="112" y="93" width="256" height="21" rx="10.5" fill="#ffffff" stroke="#e2e8f0"/>' +
-        '<text x="240" y="107" text-anchor="middle" font-size="10" font-weight="550" fill="#64748b">' + esc(L.csBadLoop) + "</text>" +
-
-        // Bottom vanished-context bar
-        '<rect x="14" y="124" width="452" height="22" rx="5" fill="#f1f5f9" stroke="#e2e8f0" stroke-dasharray="3 2.5"/>' +
-        '<text x="240" y="138.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.6" fill="#94a3b8">' +
-          (zh ? "✕ 无持久知识库  ·  ✕ 无独立盲审  ·  ✕ 工作流不可演进" : "✕ no knowledge_base/  ·  ✕ no blind Checker  ·  ✕ static workflow") +
-        "</text>";
+        '<path d="M423 62 L423 94 Q423 102 415 102 L70 102 Q62 102 62 94 L62 66" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3.5 3"/>' +
+        '<path class="svg-stall-flow" d="M423 62 L423 94 Q423 102 415 102 L70 102 Q62 102 62 94 L62 66" fill="none"/>' +
+        '<path d="M59 69.5 L62 64.5 L65 69.5" fill="none" stroke="#64748b" stroke-width="1.35" stroke-linecap="round"/>' +
+        '<rect x="114" y="90" width="252" height="23" rx="11.5" fill="#ffffff" stroke="#e2e8f0"/>' +
+        '<text x="240" y="105.5" text-anchor="middle" font-size="11" font-weight="600" fill="#64748b">' + esc(L.csBadLoop) + "</text>";
     }
 
     if (goodSvg) {
       goodSvg.innerHTML =
-        '<rect x="0" y="0" width="480" height="156" rx="8" fill="#f8fbff"/>' +
-        // Parallel branching curves
+        '<rect x="0" y="0" width="480" height="124" rx="8" fill="#f8fbff"/>' +
         '<path d="M84 62 C112 62, 114 24, 140 24 M84 62 L140 62 M84 62 C112 62, 114 100, 140 100" fill="none" stroke="#94a3b8" stroke-width="1.3"/>' +
         '<path class="svg-branch-flow" d="M84 62 C112 62, 114 24, 140 24 M84 62 C112 62, 114 100, 140 100" fill="none"/>' +
-        // Synthesis curves into trunk #5
-        '<path d="M292 24 C324 24, 326 62, 354 62 M292 100 C324 100, 326 62, 354 62" fill="none" stroke="#0d9468" stroke-width="1.55"/>' +
-        '<path class="svg-merge-flow" d="M292 24 C324 24, 326 62, 354 62 M292 100 C324 100, 326 62, 354 62" fill="none"/>' +
+        '<path d="M294 24 C324 24, 326 62, 354 62 M294 100 C324 100, 326 62, 354 62" fill="none" stroke="#0d9468" stroke-width="1.55"/>' +
+        '<path class="svg-merge-flow" d="M294 24 C324 24, 326 62, 354 62 M294 100 C324 100, 326 62, 354 62" fill="none"/>' +
 
-        // #0 Base
-        '<rect x="14" y="42" width="70" height="40" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>' +
-        '<text x="49" y="59" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="700" fill="#090d16">' + esc(L.csGoodBase) + "</text>" +
-        '<text x="49" y="73" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.8" fill="#64748b">CoW clone</text>' +
+        '<rect x="14" y="42" width="70" height="40" rx="6.5" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>' +
+        '<text x="49" y="66" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11.8" font-weight="700" fill="#090d16">' + esc(L.csGoodBase) + "</text>" +
 
-        // Branch #1
-        '<rect x="140" y="9" width="152" height="30" rx="5.5" fill="#ffffff" stroke="#93c5fd" stroke-width="1.25"/>' +
-        '<text x="216" y="27.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="650" fill="#1668dc">' +
-          (zh ? "#1 自适应步长 +66.6% ✓" : "#1 Adaptive MTP +66.6% ✓") +
+        '<rect x="140" y="8" width="154" height="32" rx="6" fill="#ffffff" stroke="#93c5fd" stroke-width="1.25"/>' +
+        '<text x="217" y="28" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="650" fill="#1668dc">' +
+          (zh ? "#1 自适应步长 ✓" : "#1 Adaptive MTP ✓") +
         "</text>" +
 
-        // Branch #2 (Blocked by Blind Checker)
-        '<rect x="140" y="47" width="152" height="30" rx="5.5" fill="#fff5f5" stroke="#fca5a5" stroke-width="1.2" stroke-dasharray="3 2"/>' +
-        '<text x="216" y="65.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="650" fill="#dc2626">' + esc(L.csGoodRej) + "</text>" +
+        '<rect x="140" y="46" width="154" height="32" rx="6" fill="#fff5f5" stroke="#fca5a5" stroke-width="1.2" stroke-dasharray="3 2"/>' +
+        '<text x="217" y="66" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="650" fill="#dc2626">' + esc(L.csGoodRej) + "</text>" +
 
-        // Branch #4
-        '<rect x="140" y="85" width="152" height="30" rx="5.5" fill="#ffffff" stroke="#93c5fd" stroke-width="1.25"/>' +
-        '<text x="216" y="103.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="650" fill="#1668dc">' +
-          (zh ? "#4 变宽超级图 +74.9% ✓" : "#4 Supergraph +74.9% ✓") +
+        '<rect x="140" y="84" width="154" height="32" rx="6" fill="#ffffff" stroke="#93c5fd" stroke-width="1.25"/>' +
+        '<text x="217" y="104" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="650" fill="#1668dc">' +
+          (zh ? "#4 变宽超级图 ✓" : "#4 Supergraph ✓") +
         "</text>" +
 
-        // #5 Merged Trunk Winner
         '<rect x="354" y="34" width="114" height="56" rx="7" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>' +
-        '<text x="411" y="54" text-anchor="middle" font-size="11" font-weight="700" fill="#065f46">' + esc(L.csGoodMerge) + "</text>" +
-        '<text x="411" y="76" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="14.5" font-weight="800" fill="#059669">+98.9%</text>' +
-
-        // Bottom Compounding Memory & RSI Bar
-        '<rect x="14" y="124" width="454" height="23" rx="5.5" fill="#ffffff" stroke="#cfe0fc"/>' +
-        '<circle class="svg-dot-active" cx="28" cy="135.5" r="3" fill="#1668dc"/>' +
-        '<text x="246" y="139.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="600" fill="#1e3a8a">' + esc(L.csGoodKb) + "</text>";
+        '<text x="411" y="54" text-anchor="middle" font-size="11.5" font-weight="700" fill="#065f46">' + esc(L.csGoodMerge) + "</text>" +
+        '<text x="411" y="77" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="15" font-weight="800" fill="#059669">+98.9%</text>';
     }
   }
 
-  /* Inline Animated Layer-2 Workflow Evolution Pipeline SVG */
+  /* Inline Animated Layer-2 Workflow Evolution Pipeline SVG (Single Bold Label per Node) */
   function renderRsiStripSvg() {
     const svg = document.getElementById("rsi-strip-svg");
     if (!svg) return;
     const L = COPY[lang];
     const nodes = [
-      { x: 10, w: 222, t: L.rscS0, sub: "workflows/task/inference", bg: "#ffffff", bd: "#cbd5e1", fg: "#090d16" },
-      { x: 274, w: 226, t: L.rscS1, sub: "transcript.jsonl + spend", bg: "#ffffff", bd: "#93c5fd", fg: "#1668dc" },
-      { x: 542, w: 242, t: L.rscS2, sub: "validate_experiment_report()", bg: "#f0f6ff", bd: "#60a5fa", fg: "#1d4ed8" },
-      { x: 826, w: 204, t: L.rscS3, sub: "--workflow <dir>", bg: "#ecfdf5", bd: "#34d399", fg: "#059669" },
+      { x: 10, w: 222, t: L.rscS0, bg: "#ffffff", bd: "#cbd5e1", fg: "#090d16" },
+      { x: 274, w: 226, t: L.rscS1, bg: "#ffffff", bd: "#93c5fd", fg: "#1668dc" },
+      { x: 542, w: 242, t: L.rscS2, bg: "#f0f6ff", bd: "#60a5fa", fg: "#1d4ed8" },
+      { x: 826, w: 204, t: L.rscS3, bg: "#ecfdf5", bd: "#34d399", fg: "#059669" },
     ];
-    let out = '<rect x="0" y="0" width="1040" height="68" rx="8" fill="#fafafc"/>';
+    let out = '<rect x="0" y="0" width="1040" height="58" rx="8" fill="#fafafc"/>';
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       out +=
-        '<rect x="' + n.x + '" y="10" width="' + n.w + '" height="48" rx="7" fill="' + n.bg + '" stroke="' + n.bd + '" stroke-width="1.25"/>' +
-        '<text x="' + (n.x + n.w / 2) + '" y="30" text-anchor="middle" font-size="12" font-weight="700" fill="' + n.fg + '">' + esc(n.t) + "</text>" +
-        '<text x="' + (n.x + n.w / 2) + '" y="47" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.2" fill="#64748b">' + esc(n.sub) + "</text>";
+        '<rect x="' + n.x + '" y="9" width="' + n.w + '" height="40" rx="7" fill="' + n.bg + '" stroke="' + n.bd + '" stroke-width="1.25"/>' +
+        '<text x="' + (n.x + n.w / 2) + '" y="33.5" text-anchor="middle" font-size="12.6" font-weight="700" fill="' + n.fg + '">' + esc(n.t) + "</text>";
       if (i < nodes.length - 1) {
         const x1 = n.x + n.w;
         const x2 = nodes[i + 1].x;
         out +=
-          '<line x1="' + x1 + '" y1="34" x2="' + (x2 - 2) + '" y2="34" stroke="#94a3b8" stroke-width="1.4"/>' +
-          '<line class="svg-branch-flow" x1="' + x1 + '" y1="34" x2="' + (x2 - 2) + '" y2="34"/>' +
-          '<path d="M' + (x2 - 6) + ' 30.8 L' + (x2 - 1) + ' 34 L' + (x2 - 6) + ' 37.2" fill="none" stroke="#1668dc" stroke-width="1.4" stroke-linecap="round"/>';
+          '<line x1="' + x1 + '" y1="29" x2="' + (x2 - 2) + '" y2="29" stroke="#94a3b8" stroke-width="1.4"/>' +
+          '<line class="svg-branch-flow" x1="' + x1 + '" y1="29" x2="' + (x2 - 2) + '" y2="29"/>' +
+          '<path d="M' + (x2 - 6) + ' 25.8 L' + (x2 - 1) + ' 29 L' + (x2 - 6) + ' 32.2" fill="none" stroke="#1668dc" stroke-width="1.4" stroke-linecap="round"/>';
       }
     }
     svg.innerHTML = out;
   }
 
-  /* Animated Multi-Lane Workflow Architecture SVGs Inside Category 1 & Category 2 Cards */
+  /* Animated Multi-Lane Workflow Architecture SVGs Inside Category 1 & Category 2 Cards (Zero Micro-Print) */
   function renderWorkflowCategorySvgs() {
     const zh = lang === "zh";
     const taskSvg = document.getElementById("wf-task-svg");
     const rsiSvg = document.getElementById("wf-rsi-svg");
 
-    function roleNode(role, x, y, w, h, label, sub, accent) {
+    function roleNode(role, x, y, w, h, label, accent) {
       const bd = accent === "emerald" ? "#6ee7b7" : (accent === "amber" ? "#fcd34d" : (accent === "violet" ? "#c4b5fd" : "#bfdbfe"));
       const bg = accent === "emerald" ? "#f0fdf4" : (accent === "amber" ? "#fffbeb" : (accent === "violet" ? "#f5f3ff" : "#ffffff"));
       return (
         '<g class="wf-svg-node" data-role="' + role + '">' +
           '<rect class="wfn-box" x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="6.5" fill="' + bg + '" stroke="' + bd + '" stroke-width="1.25"/>' +
-          '<text x="' + (x + w / 2) + '" y="' + (y + (sub ? h / 2 - 3 : h / 2 + 4)) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.8" font-weight="700" fill="#090d16">' + esc(label) + "</text>" +
-          (sub ? '<text x="' + (x + w / 2) + '" y="' + (y + h / 2 + 12) + '" text-anchor="middle" font-size="9.5" fill="#64748b">' + esc(sub) + "</text>" : "") +
+          '<text x="' + (x + w / 2) + '" y="' + (y + h / 2 + 4.2) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="700" fill="#090d16">' + esc(label) + "</text>" +
         "</g>"
       );
     }
@@ -408,46 +376,42 @@
     if (taskSvg) {
       taskSvg.innerHTML =
         '<rect x="0" y="0" width="490" height="132" rx="8" fill="#fafafc"/>' +
-        // Edges: Coordinator -> Explorer xN -> Experimenter -> Checker & Watchdog
-        '<path d="M104 66 C120 66, 120 32, 136 32 M104 66 C120 66, 120 100, 136 100" fill="none" stroke="#94a3b8" stroke-width="1.3"/>' +
-        '<path class="svg-branch-flow" d="M104 66 C120 66, 120 32, 136 32 M104 66 C120 66, 120 100, 136 100" fill="none"/>' +
-        '<path d="M244 32 C260 32, 260 66, 274 66 M244 100 C260 100, 260 66, 274 66" fill="none" stroke="#94a3b8" stroke-width="1.3"/>' +
-        '<path class="svg-branch-flow" d="M244 32 C260 32, 260 66, 274 66 M244 100 C260 100, 260 66, 274 66" fill="none"/>' +
-        '<path d="M372 56 L392 34 M372 76 L392 98" fill="none" stroke="#0d9468" stroke-width="1.35"/>' +
-        '<path class="svg-merge-flow" d="M372 56 L392 34 M372 76 L392 98" fill="none"/>' +
+        '<path d="M106 66 C122 66, 122 34, 138 34 M106 66 C122 66, 122 98, 138 98" fill="none" stroke="#94a3b8" stroke-width="1.3"/>' +
+        '<path class="svg-branch-flow" d="M106 66 C122 66, 122 34, 138 34 M106 66 C122 66, 122 98, 138 98" fill="none"/>' +
+        '<path d="M244 34 C260 34, 260 66, 274 66 M244 98 C260 98, 260 66, 274 66" fill="none" stroke="#94a3b8" stroke-width="1.3"/>' +
+        '<path class="svg-branch-flow" d="M244 34 C260 34, 260 66, 274 66 M244 98 C260 98, 260 66, 274 66" fill="none"/>' +
+        '<path d="M374 56 L394 34 M374 76 L394 98" fill="none" stroke="#0d9468" stroke-width="1.35"/>' +
+        '<path class="svg-merge-flow" d="M374 56 L394 34 M374 76 L394 98" fill="none"/>' +
 
-        roleNode("Coordinator", 10, 44, 94, 44, "Coordinator", zh ? "配额与目标" : "quotas & goals", "blue") +
-        roleNode("Explorer", 136, 12, 108, 40, "Explorer ×N", zh ? "CoW 分支 #1..k" : "CoW branch #1..k", "blue") +
-        roleNode("Explorer", 136, 80, 108, 40, "Explorer ×N", zh ? "异步送测" : "async handoff", "blue") +
-        roleNode("Experimenter", 274, 42, 98, 48, "Experimenter", zh ? "共享热环境评测" : "warm benchmark", "amber") +
-        roleNode("Checker", 392, 12, 88, 42, "Checker", zh ? "清空盲审" : "blind audit", "emerald") +
-        roleNode("Watchdog", 392, 78, 88, 42, "Watchdog", zh ? "合流与知识库" : "merge & KB", "violet");
+        roleNode("Coordinator", 10, 46, 96, 40, "Coordinator", "blue") +
+        roleNode("Explorer", 138, 15, 106, 38, "Explorer ×N", "blue") +
+        roleNode("Explorer", 138, 79, 106, 38, "Explorer ×N", "blue") +
+        roleNode("Experimenter", 274, 46, 100, 40, "Experimenter", "amber") +
+        roleNode("Checker", 394, 15, 86, 38, "Checker", "emerald") +
+        roleNode("Watchdog", 394, 79, 86, 38, "Watchdog", "violet");
     }
 
     if (rsiSvg) {
       rsiSvg.innerHTML =
         '<rect x="0" y="0" width="490" height="132" rx="8" fill="#fafafc"/>' +
-        // Edges: Coordinator -> Supervisor <-> Checker => --workflow <dir>
-        '<line x1="106" y1="52" x2="136" y2="52" stroke="#94a3b8" stroke-width="1.35"/>' +
-        '<line class="svg-branch-flow" x1="106" y1="52" x2="136" y2="52"/>' +
-        '<line x1="258" y1="52" x2="286" y2="52" stroke="#94a3b8" stroke-width="1.35"/>' +
-        '<line class="svg-branch-flow" x1="258" y1="52" x2="286" y2="52"/>' +
-        '<line x1="378" y1="52" x2="402" y2="52" stroke="#0d9468" stroke-width="1.5"/>' +
-        '<line class="svg-merge-flow" x1="378" y1="52" x2="402" y2="52"/>' +
-        // Hot-switch feedback loop arc at bottom
-        '<path class="svg-loop-flow" d="M441 76 L441 108 Q441 115 433 115 L197 115 Q189 115 189 108 L189 76" fill="none" stroke="#6366f1" stroke-width="1.25" stroke-dasharray="3 2.5"/>' +
-        '<rect x="228" y="104" width="174" height="19" rx="9.5" fill="#ffffff" stroke="#e0e7ff"/>' +
-        '<text x="315" y="116.8" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.2" font-weight="600" fill="#4f46e5">' +
-          (zh ? "真实会话热切换 (<1ms 回退)" : "live hot-switch (<1ms rollback)") +
+        '<line x1="106" y1="50" x2="136" y2="50" stroke="#94a3b8" stroke-width="1.35"/>' +
+        '<line class="svg-branch-flow" x1="106" y1="50" x2="136" y2="50"/>' +
+        '<line x1="256" y1="50" x2="284" y2="50" stroke="#94a3b8" stroke-width="1.35"/>' +
+        '<line class="svg-branch-flow" x1="256" y1="50" x2="284" y2="50"/>' +
+        '<line x1="374" y1="50" x2="398" y2="50" stroke="#0d9468" stroke-width="1.5"/>' +
+        '<line class="svg-merge-flow" x1="374" y1="50" x2="398" y2="50"/>' +
+        '<path class="svg-loop-flow" d="M439 70 L439 106 Q439 113 431 113 L197 113 Q189 113 189 106 L189 70" fill="none" stroke="#6366f1" stroke-width="1.25" stroke-dasharray="3 2.5"/>' +
+        '<rect x="250" y="101" width="132" height="21" rx="10.5" fill="#ffffff" stroke="#e0e7ff"/>' +
+        '<text x="316" y="115.2" text-anchor="middle" font-size="10.8" font-weight="650" fill="#4f46e5">' +
+          (zh ? "在线热切换" : "live hot-switch") +
         "</text>" +
 
-        roleNode("Coordinator", 10, 30, 96, 44, "Coordinator", zh ? "目标工作流 #0" : "target #0 dir", "blue") +
-        roleNode("Supervisor", 136, 28, 122, 48, "Supervisor", zh ? "复盘日志 & 改钩子" : "inspect & edit hooks", "violet") +
-        roleNode("Checker", 286, 30, 92, 44, "Checker", zh ? "盲审实测增益" : "verify speedup", "emerald") +
+        roleNode("Coordinator", 10, 30, 96, 40, "Coordinator", "blue") +
+        roleNode("Supervisor", 136, 30, 120, 40, "Supervisor", "violet") +
+        roleNode("Checker", 284, 30, 90, 40, "Checker", "emerald") +
         '<g>' +
-          '<rect x="402" y="30" width="78" height="44" rx="6.5" fill="#ecfdf5" stroke="#34d399" stroke-width="1.4"/>' +
-          '<text x="441" y="49" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.8" font-weight="700" fill="#065f46">mature</text>' +
-          '<text x="441" y="63" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9" fill="#059669">&lt;dir&gt;/</text>' +
+          '<rect x="398" y="30" width="82" height="40" rx="6.5" fill="#ecfdf5" stroke="#34d399" stroke-width="1.4"/>' +
+          '<text x="439" y="54" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11.2" font-weight="700" fill="#065f46">&lt;dir&gt;/</text>' +
         "</g>";
     }
   }
@@ -1435,21 +1399,34 @@
     }
   });
 
-  // Jump from Layer-2 RSI strip straight into interactive RSI workspace
+  function jumpToScenarioById(scId) {
+    const idx = SCENARIOS.findIndex(function (s) { return s.id === scId; });
+    if (idx < 0) return;
+    userInteracted = true;
+    stageMode = "interactive";
+    scenarioIdx = idx;
+    selectedNodeId = SCENARIOS[idx].defaultNode;
+    upperTab = "dag";
+    lowerTab = "overview";
+    renderScenarioTabs();
+    syncStageMode();
+    renderWorkbench();
+    const wb = document.getElementById("workbench");
+    if (wb) wb.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
   const jumpRsiBtn = document.getElementById("jump-rsi-wb");
   if (jumpRsiBtn) {
     jumpRsiBtn.addEventListener("click", function () {
-      userInteracted = true;
-      stageMode = "interactive";
-      scenarioIdx = 2;
-      selectedNodeId = SCENARIOS[2].defaultNode;
-      upperTab = "dag";
-      lowerTab = "overview";
-      renderScenarioTabs();
-      syncStageMode();
-      renderWorkbench();
-      const wb = document.getElementById("workbench");
-      if (wb) wb.scrollIntoView({ behavior: "smooth", block: "center" });
+      jumpToScenarioById("rsi");
+    });
+  }
+
+  const jumpQuantumBtn = document.getElementById("jump-quantum-wb");
+  if (jumpQuantumBtn) {
+    jumpQuantumBtn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      jumpToScenarioById("quantum");
     });
   }
 
@@ -1749,10 +1726,10 @@
         setTier(nextTier);
         void archLayout.offsetWidth;
         archLayout.classList.add("auto-touring");
-      }, 4200);
+      }, 5400);
     }
 
-    // 5. Sequential Role Coordination Wave When #roles-workflows Is in View
+    // 5. Calm Sequential Role Coordination Wave When #roles-workflows Is in View
     const rolesSection = document.getElementById("roles-workflows");
     if (rolesSection) {
       const rolesObs = new IntersectionObserver(
@@ -1771,7 +1748,7 @@
         if (!rolesInView || roleUserLocked) return;
         roleStepIdx = (roleStepIdx + 1) % ROLE_ORDER.length;
         highlightRole(ROLE_ORDER[roleStepIdx]);
-      }, 1750);
+      }, 3400);
     }
   })();
 })();

@@ -1232,22 +1232,28 @@ html[lang="zh-CN"] .hero-title {
   line-height: 1.66;
 }
 
-/* #results: Strict 1fr / 1fr Symmetric Alignment Between Compare Cards & Trajectory Cards */
-.compare-grid,
-.traj-grid {
+/* #results: 2-Column Compare Grid + 3-Column Cross-Domain Empirical Showcase */
+.compare-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 22px;
-}
-
-.compare-grid {
   margin-bottom: 22px;
 }
 
-.cmp-card,
-.traj-card {
+.traj-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.cmp-card {
   border-radius: 14px;
   padding: 26px 28px;
+}
+
+.traj-card {
+  border-radius: 14px;
+  padding: 24px 24px 20px;
 }
 
 .cmp-card {
@@ -1543,11 +1549,28 @@ html[lang="zh-CN"] .hero-title {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  min-height: 36px;
+  min-height: 34px;
   padding-top: 13px;
   border-top: 1px solid var(--rail);
-  font-size: 12.4px;
+  font-size: 12.8px;
   color: var(--ink-3);
+}
+
+.traj-mech-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-family: var(--sans);
+  font-size: 12.8px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: color 0.15s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.traj-mech-link:hover {
+  color: var(--brand);
+  transform: translateX(2px);
 }
 
 .traj-foot a {
@@ -1771,7 +1794,7 @@ html[lang="zh-CN"] .hero-title {
 
 .arch-layout.auto-touring .layer-card.active::after {
   opacity: 0.72;
-  animation: tierTourFill 4.2s linear forwards;
+  animation: tierTourFill 5.4s linear forwards;
 }
 
 .layer-card:hover,
@@ -1813,10 +1836,10 @@ html[lang="zh-CN"] .hero-title {
 }
 
 .layer-card p {
-  margin: 0 0 10px;
-  font-size: 13.4px;
+  margin: 0;
+  font-size: 13.6px;
   color: var(--ink-2);
-  line-height: 1.54;
+  line-height: 1.56;
 }
 
 .layer-tags {
