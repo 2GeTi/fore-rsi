@@ -8428,6 +8428,69 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"Expected pre-deadline clamp ~{expected_clamped}s before 3600s expiry, got {clamped_t}s"
             )
 
+        # Verify Wave-1 `resolve_supervision_wait_bounds` caps blind outer sleep to <=900s while an
+        # active running inner session has `< 2` settled items, and verify automatic cross-harness
+        # standby failover (`with_standby_harness_allocations`) promotes signed-in standby harnesses.
+        wave1_inner_dir = ev_outputs / "wave1-inner-running"
+        write_private_text(
+            wave1_inner_dir / "runtime" / "workflow.json",
+            json.dumps({"state": "running", "workflow_name": "task-default"}),
+        )
+        budget_wf.checkpoint.active_inner_session = "wave1-inner-running"
+        budget_wf.task.base_elapsed_seconds = 100.0
+        wave1_t, _ = resolve_supervision_wait_bounds(
+            budget_wf,
+            budget_rev,
+            requested_seconds=1800,
+            pre_deadline_woken=False,
+        )
+        budget_wf.checkpoint.active_inner_session = None
+        if wave1_t != 900.0:
+            raise AssertionError(
+                f"Expected Wave-1 inner session (`settled_items < 2`) to cap supervision wait at 900s, got {wave1_t}s"
+            )
+
+        budget_wf.cached_standby_targets = (
+            ("codex", "gpt-5.4", "gpt-5.4"),
+            ("claude", "claude-opus-4-6", "claude-sonnet-4-6"),
+        )
+        single_harness_roles = {
+            "Supervisor": [
+                AgentAllocation(
+                    harness="agy",
+                    model="gemini-4-carbon",
+                    effort="high",
+                    quota=1,
+                )
+            ],
+            "Checker": [
+                AgentAllocation(
+                    harness="agy",
+                    model="gemini-4-neon",
+                    effort="high",
+                    quota=1,
+                )
+            ],
+        }
+        augmented_roles = await budget_wf.with_standby_harness_allocations(
+            single_harness_roles,
+            constraints=budget_rev.task_submission.constraints,
+        )
+        sup_harnesses = [a.harness for a in augmented_roles["Supervisor"]]
+        sup_quotas = [a.quota for a in augmented_roles["Supervisor"]]
+        if sup_harnesses != ["agy", "codex", "claude"] or sup_quotas != [1, 0, 0]:
+            raise AssertionError(
+                f"Expected automatic standby harnesses `['agy', 'codex', 'claude']` with `[1, 0, 0]`, got {augmented_roles['Supervisor']}"
+            )
+        async with budget_wf.agent_scheduler.role_quota_update(augmented_roles):
+            pass
+        if not await budget_wf.agent_scheduler.report_harness_exhausted(
+            "antigravity", "quota exhausted"
+        ):
+            raise AssertionError(
+                "Expected `report_harness_exhausted('antigravity')` to fail over cleanly onto standby `codex`."
+            )
+
         # Verify operator-to-Coordinator steering persists durably to `shared/operator_intent.md`
         # and surfaces via `operator_intent_path` for `Supervisor`, `Watchdog`, and blind `Checker`.
         from forersi.workflow_runtimes.session_monitor import build_monitored_session_context
@@ -15235,7 +15298,7 @@ async def verify_checker_pool_and_subagents() -> None:
         saved_leased = sub_wf.experiments.entries[id_active].leased_units
         sub_wf.experiments.entries[id_active].leased_units = ()
         running_explorer.state = AgentState.RUNNING
-        sub_wf.watchdog_last_review_elapsed_seconds = -8000.0
+        sub_wf.watchdog_last_review_elapsed_seconds = -1500.0
         sub_wf.watchdog_next_interval_seconds = 0.01
         wd_stall_reasons: list[tuple[str, ...]] = []
 

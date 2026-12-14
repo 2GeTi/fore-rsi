@@ -140,6 +140,7 @@ class AttachedCheckerSidecar:
             def configure(sub_base: BaseWorkflow) -> None:
                 assert isinstance(sub_base, SidecarCheckerWorkflow)
                 sub_base.attached_parent = self.parent
+                sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
                 if sub_base.task.recorded_stop is not None:
                     sub_base.task.clear_stop()
@@ -196,7 +197,11 @@ class AttachedCheckerSidecar:
 
         if active_rev.revision_number != self.synced_revision_number:
             new_sub = build_checker_sidecar_submission(self.parent, active_rev)
-            effective_roles = sub_wf.effective_team_roles(new_sub.agent_team.roles)
+            sub_wf.cached_standby_targets = self.parent.cached_standby_targets
+            effective_roles = await sub_wf.with_standby_harness_allocations(
+                sub_wf.effective_team_roles(new_sub.agent_team.roles),
+                constraints=active_rev.task_submission.constraints,
+            )
             async with sub_wf.agent_scheduler.role_quota_update(
                 effective_roles,
                 context_window_tokens=new_sub.agent_team.effective_context_window_tokens,
@@ -605,10 +610,8 @@ def build_checker_sidecar_submission(
     """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` from `revision`."""
     parent_sub = revision.task_submission
     effective_parent_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
-    checker_allocs = [
-        alloc for alloc in effective_parent_roles.get("Checker", ()) if alloc.quota != 0
-    ]
-    if not checker_allocs:
+    raw_checker_allocs = list(effective_parent_roles.get("Checker", ()))
+    if not any(alloc.quota != 0 for alloc in raw_checker_allocs):
         fallback_kwargs: dict[str, object] = {"quota": 1}
         if parent.config.harness in ("pi", "codex", "claude", "agy", "antigravity"):
             fallback_kwargs["harness"] = parent.config.harness
@@ -616,14 +619,17 @@ def build_checker_sidecar_submission(
             fallback_kwargs["model"] = parent.config.entry_model
         if parent.config.entry_effort is not None:
             fallback_kwargs["effort"] = parent.config.entry_effort
-        checker_allocs = [AgentAllocation.model_validate(fallback_kwargs)]
+        raw_checker_allocs = [AgentAllocation.model_validate(fallback_kwargs), *raw_checker_allocs]
 
-    verifier_allocs = [alloc.model_copy(update={"quota": 1}) for alloc in checker_allocs]
+    verifier_allocs = [
+        alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
+        for alloc in raw_checker_allocs
+    ]
     sidecar_team = parent_sub.agent_team.model_copy(
         update={
             "roles": {
                 VerifierAgent.role_name: verifier_allocs,
-                CheckerAgent.role_name: list(checker_allocs),
+                CheckerAgent.role_name: raw_checker_allocs,
             },
         }
     )

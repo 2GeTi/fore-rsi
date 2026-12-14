@@ -381,8 +381,8 @@ async def run_resilient_checker_audit(
 
 
 def settlement_reserve_seconds(time_budget: float) -> float:
-    """Return the pre-expiry outer reserve window (`30s..900s`) for final `Checker`-audited promotion."""
-    return min(900.0, max(30.0, min(180.0, time_budget * 0.25), time_budget * 0.12))
+    """Return the pre-expiry outer reserve window (`30s..1500s`) for final `Checker`-audited promotion."""
+    return min(1500.0, max(30.0, min(180.0, time_budget * 0.25), time_budget * 0.12))
 
 
 def evaluate_rsi_stage_machine(
@@ -523,6 +523,15 @@ def resolve_supervision_wait_bounds(
     """
     timeout_s = max(10.0, float(requested_seconds))
     min_routine_s = 15.0
+    if workflow.checkpoint.active_inner_session and timeout_s > 900.0:
+        inner_snap = workflow.inner_monitor.snapshot(workflow.checkpoint.active_inner_session)
+        if (
+            inner_snap is not None
+            and inner_snap.exists
+            and inner_snap.state == "running"
+            and inner_snap.settled_items < 2
+        ):
+            timeout_s = min(timeout_s, 900.0)
     time_budget = revision.task_submission.constraints.time_budget
     if time_budget is not None and time_budget > 0:
         remaining = max(0.0, float(time_budget) - workflow.task.elapsed_seconds)

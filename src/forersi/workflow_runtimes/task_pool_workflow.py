@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
@@ -25,7 +26,13 @@ from typing import Any, ClassVar, Literal, TypeVar
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
 
+from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.authentication import (
+    STANDBY_HARNESS_MODELS,
+    has_fast_local_harness_credentials,
+)
 from forersi.agent_runtimes.base_runtime import member_pane_key
+from forersi.agent_runtimes.pricing import resolve_model_pricing
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.agent_runtimes.usage import (
     MemberUsage,
@@ -37,7 +44,13 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     save_session_usage,
 )
-from forersi.config import AgentConfig, Config, WorkflowConfig, user_pricing_path
+from forersi.config import (
+    AgentConfig,
+    CanonicalHarness,
+    Config,
+    WorkflowConfig,
+    user_pricing_path,
+)
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.reporting.task_report import write_task_report
 from forersi.utils.paths import write_private_text
@@ -57,6 +70,7 @@ from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.task import (
     Task,
+    TaskConstraints,
     TaskRevision,
     TaskSubmission,
     check_team_backends_ready,
@@ -69,8 +83,12 @@ from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_wor
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
+LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
+    {"Supervisor", "Checker", "Verifier", "Watchdog", "Auditor", "Curator"}
+)
 
 __all__ = [
+    "LEAD_STANDBY_ROLE_NAMES",
     "OPERATOR_INTENT_FILENAME",
     "BaseCoordinatorAgent",
     "TaskPoolWorkflow",
@@ -136,6 +154,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.report_flushed_seq = 0
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.report_outcome: str | None = None
+        self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
 
@@ -281,16 +300,122 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Normalize declared role allocations into effective `AgentScheduler` role tables."""
         return {name: list(allocs) for name, allocs in roles.items()}
 
+    async def resolve_standby_harness_targets(
+        self,
+    ) -> tuple[tuple[CanonicalHarness, str, str], ...]:
+        """Discover locally installed and authenticated standby `(harness, lead_model, pool_model)` targets.
+
+        Cached per workflow process so multi-hour runs automatically fail over across other
+        locally signed-in backends (`codex`, `claude`, `antigravity`, `pi`) without pausing or
+        dropping warm compute reservations when one harness hits a rolling quota window.
+        """
+        if self.cached_standby_targets is not None:
+            return self.cached_standby_targets
+        if os.environ.get("FORERSI_ENABLE_STANDBY_FAILOVER") != "1":
+            self.cached_standby_targets = ()
+            return ()
+
+        fast_candidates: list[tuple[CanonicalHarness, str, str]] = []
+        for hk, lead_m, pool_m in STANDBY_HARNESS_MODELS:
+            installed, has_creds = has_fast_local_harness_credentials(hk)
+            if installed and has_creds:
+                fast_candidates.append((hk, lead_m, pool_m))
+
+        async def verify_candidate(
+            candidate: tuple[CanonicalHarness, str, str],
+        ) -> tuple[CanonicalHarness, str, str] | None:
+            hk, lead_m, pool_m = candidate
+            rt_cls = get_agent_runtime_class(hk)
+            try:
+                async with asyncio.timeout(5.0):
+                    lead_ok = await rt_cls.can_open_standby(model=lead_m)
+                    pool_ok = (
+                        lead_ok if pool_m == lead_m else await rt_cls.can_open_standby(model=pool_m)
+                    )
+                if lead_ok and pool_ok:
+                    return candidate
+            except Exception:
+                return None
+            return None
+
+        verified = (
+            await asyncio.gather(*(verify_candidate(cand) for cand in fast_candidates))
+            if fast_candidates
+            else ()
+        )
+        self.cached_standby_targets = tuple(item for item in verified if item is not None)
+        return self.cached_standby_targets
+
+    async def with_standby_harness_allocations(
+        self,
+        effective_roles: Mapping[str, Sequence[AgentAllocation]],
+        *,
+        constraints: TaskConstraints | None = None,
+    ) -> dict[str, list[AgentAllocation]]:
+        """Append `quota=0` standby allocations for verified signed-in fallback harnesses onto active roles."""
+        normalized: dict[str, list[AgentAllocation]] = {
+            role_name: list(allocs) for role_name, allocs in effective_roles.items()
+        }
+        targets = await self.resolve_standby_harness_targets()
+        if not targets:
+            return normalized
+
+        require_priced = constraints is not None and constraints.cost_budget is not None
+        blocked_harnesses: set[str] = set(self.agent_scheduler.exhausted_harnesses)
+        blocked_harnesses.update(self.task.exhausted_harness_budgets())
+        if constraints is not None:
+            for raw_hk, hb in constraints.harness_budgets.items():
+                norm_hk = canonical_harness_name(raw_hk)
+                if hb.token_budget == 0 or (hb.cost_budget is not None and hb.cost_budget <= 0.0):
+                    blocked_harnesses.add(norm_hk)
+
+        default_harness = canonical_harness_name(self.default_agent_config.harness)
+        for role_name, allocs in normalized.items():
+            if role_name == "Coordinator" or not any(item.quota != 0 for item in allocs):
+                continue
+            present = {
+                canonical_harness_name(item.harness)
+                if item.harness is not None
+                else default_harness
+                for item in allocs
+            }
+            is_lead_role = role_name in LEAD_STANDBY_ROLE_NAMES
+            for hk, lead_m, pool_m in targets:
+                if hk in present or hk in blocked_harnesses:
+                    continue
+                chosen_model = lead_m if is_lead_role else pool_m
+                if require_priced and resolve_model_pricing(chosen_model) is None:
+                    continue
+                allocs.append(
+                    AgentAllocation(
+                        harness=hk,
+                        model=chosen_model,
+                        effort="high",
+                        quota=0,
+                    )
+                )
+                present.add(hk)
+        return normalized
+
     async def apply_saved_task_quotas(self, revision: TaskRevision) -> None:
         """Restore `AgentScheduler` role quotas and context thresholds from `revision`."""
-        team = revision.task_submission.agent_team
-        effective = self.effective_team_roles(team.roles)
+        sub = revision.task_submission
+        team = sub.agent_team
+        effective = await self.with_standby_harness_allocations(
+            self.effective_team_roles(team.roles),
+            constraints=sub.constraints,
+        )
         async with self.agent_scheduler.role_quota_update(
             effective,
             context_window_tokens=team.effective_context_window_tokens,
             auto_compact_percent=team.effective_auto_compact_percent,
         ):
             pass
+
+    async def on_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
+        await self.apply_saved_task_quotas(revision)
+        self.request_report_refresh()
 
     def extra_prompt_context(self) -> dict[str, Any]:
         """Return extra template variables exposed to every `render_role_prompt` call."""
@@ -398,7 +523,9 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Watch `<session>/runtime/.stop-request` (`pause` or `finish`) and external task revisions."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
         while not self.shutting_down:
-            self.task.reload_external_revisions()
+            ext_rev = self.task.reload_external_revisions()
+            if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
+                await self.on_external_task_revision(ext_rev)
             if request_file.is_file():
                 try:
                     raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -928,8 +1055,12 @@ async def commit_coordinator_task_submission(
 
     try:
         team = task_submission.agent_team
-        async with workflow.agent_scheduler.role_quota_update(
+        scheduler_roles = await workflow.with_standby_harness_allocations(
             effective_roles,
+            constraints=task_submission.constraints,
+        )
+        async with workflow.agent_scheduler.role_quota_update(
+            scheduler_roles,
             context_window_tokens=team.effective_context_window_tokens,
             auto_compact_percent=team.effective_auto_compact_percent,
         ):

@@ -300,16 +300,27 @@ def probe_harness_account_status(
             False,
         )
 
+    from forersi.agent_runtimes.pi.runtime import has_local_pi_credentials
+
     exe = find_installed_cli(
         "pi",
         home / ".pi" / "agent" / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
     )
-    if exe is not None:
+    if exe is None:
         return HarnessAccountStatus(
-            hk, title, "✓ 已就绪" if is_zh else "✓ Ready", COLOR_GREEN, True, True
+            hk, title, "○ 未安装" if is_zh else "○ Not installed", COLOR_SLATE, False, False
+        )
+    pi_signed_in = has_local_pi_credentials({})
+    if quota_notice is not None and pi_signed_in:
+        return HarnessAccountStatus(
+            hk, title, "! 额度受限" if is_zh else "! Quota hit", COLOR_AMBER, True, True
+        )
+    if pi_signed_in:
+        return HarnessAccountStatus(
+            hk, title, "✓ 已登录" if is_zh else "✓ Signed in", COLOR_GREEN, True, True
         )
     return HarnessAccountStatus(
-        hk, title, "○ 未安装" if is_zh else "○ Not installed", COLOR_SLATE, False, False
+        hk, title, "○ 未登录" if is_zh else "○ Not signed in", COLOR_AMBER, True, False
     )
 
 
@@ -326,27 +337,22 @@ import asyncio, json, subprocess, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from forersi.config import user_state_dir
+from forersi.agent_runtimes import get_agent_runtime_class
 from forersi.agent_runtimes.authentication import AUTH_PROBE_CACHE_FILENAME
+from forersi.utils.paths import stage_runtime_asset
 
 hk = {hk!r}
 async def main() -> None:
+    rt_cls = get_agent_runtime_class(hk)
+    exe = await rt_cls.ensure_installed()
     if hk == "antigravity":
-        from forersi.agent_runtimes.antigravity.runtime import AntigravityRuntime
-        exe = await AntigravityRuntime.ensure_installed()
         subprocess.call([str(exe), "acp", "--login"])
     elif hk == "codex":
-        from forersi.agent_runtimes.codex.runtime import CodexRuntime
-        exe = await CodexRuntime.ensure_installed()
         subprocess.call([str(exe), "login"])
     elif hk == "claude":
-        from forersi.agent_runtimes.claude_code.runtime import ClaudeCodeRuntime
-        exe = await ClaudeCodeRuntime.ensure_installed()
         subprocess.call([str(exe), "auth", "login"])
     else:
         from forersi.agent_runtimes.pi import runtime as pi_mod
-        from forersi.agent_runtimes.pi.runtime import PiRuntime
-        from forersi.agent_runtimes.installation import stage_runtime_asset
-        exe = await PiRuntime.ensure_installed()
         with TemporaryDirectory(prefix="forersi-pi-login-") as d:
             cf = Path(d) / "choice.json"
             sel = [

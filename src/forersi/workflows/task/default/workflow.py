@@ -1176,8 +1176,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return {}
 
         prior_quota_event = self.agent_scheduler.quota_changed
-        async with self.agent_scheduler.role_quota_update(
+        scheduler_roles = await self.with_standby_harness_allocations(
             effective_roles,
+            constraints=updated_submission.constraints,
+        )
+        async with self.agent_scheduler.role_quota_update(
+            scheduler_roles,
             context_window_tokens=updated_team.effective_context_window_tokens,
             auto_compact_percent=updated_team.effective_auto_compact_percent,
         ):
@@ -1461,7 +1465,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         try:
             prior_quota_event = self.agent_scheduler.quota_changed
             team = current_rev.task_submission.agent_team
-            effective_roles = self.effective_team_roles(team.roles)
+            effective_roles = await self.with_standby_harness_allocations(
+                self.effective_team_roles(team.roles),
+                constraints=current_rev.task_submission.constraints,
+            )
             async with self.agent_scheduler.role_quota_update(
                 effective_roles,
                 context_window_tokens=team.effective_context_window_tokens,
@@ -1913,6 +1920,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     # ------------------------------------------------------------------
     # Live task-revision relay, shutdown finalization, and report sync
     # ------------------------------------------------------------------
+
+    async def on_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply live UI `TaskRevision` quota, resource, and budget updates without pausing workers."""
+        await super().on_external_task_revision(revision)
+        if hasattr(self, "experiments"):
+            self.experiments.request_team_update(None, revision)
+        if self.checker_sidecar is not None:
+            await self.checker_sidecar.sync_with_parent(revision)
+        if hasattr(self, "exploration"):
+            self.exploration.publish_explorer_slots()
+            self.exploration.wake_dispatcher()
 
     async def relay_task_revisions(self, previous: TaskRevision) -> None:
         """Deliver subsequent task revisions to active team members without disrupting scheduling drains.

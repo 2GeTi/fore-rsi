@@ -648,6 +648,11 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         )
         await self.wake_lead_member("task_revision_updated", message, steer=False)
 
+    async def on_external_task_revision(self, revision: TaskRevision) -> None:
+        """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
+        await self.notify_task_revision_updated(revision)
+        self.request_report_refresh()
+
     def retire_active_candidates(self, reason: str) -> None:
         """Archive, retire, and reclaim unfinished candidate checkouts when the session concludes."""
         for item in self.exploration_pool.list():

@@ -39,7 +39,10 @@ if TYPE_CHECKING:
     from ..workflow import SidecarWatchdogWorkflow
 
 __all__ = [
+    "IDLE_SLOT_STARVATION_SECONDS",
+    "INITIAL_WAVE_WATCHDOG_SECONDS",
     "MIN_WATCHDOG_COOLDOWN_SECONDS",
+    "WAVE_ONE_WATCHDOG_SECONDS",
     "apply_verified_intervention",
     "publish_target_watchdog_report",
     "run_watchdog_sidecar_subflow",
@@ -48,6 +51,9 @@ __all__ = [
 ]
 
 MIN_WATCHDOG_COOLDOWN_SECONDS = 180.0
+INITIAL_WAVE_WATCHDOG_SECONDS = 900.0
+WAVE_ONE_WATCHDOG_SECONDS = 1200.0
+IDLE_SLOT_STARVATION_SECONDS = 1200.0
 
 
 async def run_watchdog_sidecar_subflow(
@@ -287,6 +293,16 @@ async def wait_for_next_watchdog_trigger(
         )
         override_wait = getattr(parent, "watchdog_next_interval_seconds", None)
         scheduled_wait = float(override_wait if override_wait is not None else base_interval)
+        if override_wait is None and scheduled_wait > 0:
+            settled_non_baseline = sum(
+                1
+                for item in parent.exploration_pool.list()
+                if item.exploration_id != "0" and item.status in ("mature", "retired")
+            )
+            if last_review_monotonic is None:
+                scheduled_wait = min(scheduled_wait, INITIAL_WAVE_WATCHDOG_SECONDS)
+            elif settled_non_baseline < 2:
+                scheduled_wait = min(scheduled_wait, WAVE_ONE_WATCHDOG_SECONDS)
         if scheduled_wait <= 0:
             await workflow.wait_for_first_signal(
                 parent.stop_requested.wait(),
@@ -385,6 +401,15 @@ async def wait_for_next_watchdog_trigger(
             if not isinstance(member, BaseCoordinatorAgent)
         )
         stall_horizon = max(3600.0, base_interval * 2.0)
+        if (
+            has_running_workers
+            and not has_leased_units
+            and elapsed_since_actual_review >= IDLE_SLOT_STARVATION_SECONDS
+        ):
+            return (
+                "Compute slots sat idle while active Explorers ran with zero exploration-pool state changes — "
+                "inspect live worker transcripts, sub-goal diversity, and fast screen dispatch.",
+            )
         if (
             has_leased_units or has_running_workers
         ) and elapsed_since_actual_review >= stall_horizon:

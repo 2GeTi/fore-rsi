@@ -84,6 +84,7 @@ async def run_attached_watchdog_sidecar(
         ) -> None:
             assert isinstance(sub_base, SidecarWatchdogWorkflow)
             sub_base.attached_parent = parent
+            sub_base.cached_standby_targets = parent.cached_standby_targets
             sub_base.parent_prompts_dirs = bound_prompts
             sub_base.synced_parent_revision = bound_rev
             sub_base.synced_parent_prompts = bound_prompts
@@ -142,21 +143,24 @@ def build_watchdog_sidecar_submission(
     """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled."""
     parent_sub = revision.task_submission
     effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
-    watchdog_allocs = [alloc for alloc in effective_roles.get("Watchdog", ()) if alloc.quota != 0]
-    if not watchdog_allocs:
+    raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
+    if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs):
         return None
-    checker_allocs = [alloc for alloc in effective_roles.get("Checker", ()) if alloc.quota != 0]
-    if not checker_allocs:
-        checker_allocs = [watchdog_allocs[0].model_copy(update={"quota": 1})]
+    raw_checker_allocs = list(effective_roles.get("Checker", ()))
+    if not any(alloc.quota != 0 for alloc in raw_checker_allocs):
+        active_wd = next(alloc for alloc in raw_watchdog_allocs if alloc.quota != 0)
+        raw_checker_allocs = [active_wd.model_copy(update={"quota": 1}), *raw_checker_allocs]
 
     sidecar_team = parent_sub.agent_team.model_copy(
         update={
             "roles": {
                 AuditorAgent.role_name: [
-                    alloc.model_copy(update={"quota": 1}) for alloc in watchdog_allocs
+                    alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
+                    for alloc in raw_watchdog_allocs
                 ],
                 CheckerAgent.role_name: [
-                    alloc.model_copy(update={"quota": 1}) for alloc in checker_allocs
+                    alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
+                    for alloc in raw_checker_allocs
                 ],
             },
         }

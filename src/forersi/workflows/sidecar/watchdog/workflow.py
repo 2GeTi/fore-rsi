@@ -234,7 +234,11 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             if new_sub is None:
                 self.request_operator_stop("Watchdog disabled on parent session")
                 return
-            effective_roles = self.effective_team_roles(new_sub.agent_team.roles)
+            self.cached_standby_targets = parent.cached_standby_targets
+            effective_roles = await self.with_standby_harness_allocations(
+                self.effective_team_roles(new_sub.agent_team.roles),
+                constraints=parent_rev.task_submission.constraints,
+            )
             async with self.agent_scheduler.role_quota_update(
                 effective_roles,
                 context_window_tokens=new_sub.agent_team.effective_context_window_tokens,
