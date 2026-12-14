@@ -5,6 +5,7 @@
 
 import json
 import re
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -61,6 +62,7 @@ __all__ = [
     "localize_system_summary",
     "localize_workgroup_name",
     "measurement_parent_gains",
+    "parse_reset_eta_seconds",
     "read_saved_agent_model",
     "resolve_cached_reference_model",
     "resolve_node_agent_role",
@@ -97,6 +99,8 @@ class PauseDiagnostic:
     toast: str
     exhausted_model: str | None = None
     reset_eta: str | None = None
+    quota_reset_due: bool = False
+    auto_resume_ready: bool = False
 
 
 COLOR_BLUE = "#2f6fed"
@@ -1020,6 +1024,38 @@ def display_harness_badge(harness_name: str) -> str:
     return cleaned or "default"
 
 
+QUOTA_AUTO_RESUME_GRACE_SECONDS = 15.0
+
+
+def parse_reset_eta_seconds(raw_eta: str) -> float | None:
+    """Parse a `Resets in 1h47m39s` / `45m` / `30s` duration string into total seconds."""
+    matches = re.findall(r"(\d+)\s*([hms])", raw_eta.lower())
+    if not matches:
+        return None
+    total = 0.0
+    for amount_str, unit in matches:
+        amount = int(amount_str)
+        if unit == "h":
+            total += amount * 3600.0
+        elif unit == "m":
+            total += amount * 60.0
+        elif unit == "s":
+            total += float(amount)
+    return total if total > 0.0 else None
+
+
+def format_remaining_eta(seconds: float) -> str:
+    """Format remaining positive countdown seconds as `1h47m`, `12m`, or `30s`."""
+    secs = max(1, round(seconds))
+    if secs >= 3600:
+        hours = secs // 3600
+        mins = (secs % 3600) // 60
+        return f"{hours}h{mins}m" if mins else f"{hours}h"
+    if secs >= 60:
+        return f"{secs // 60}m"
+    return f"{secs}s"
+
+
 def compact_reset_eta(raw_eta: str) -> str:
     """Trim trailing seconds from long countdowns (`2h53m37s` -> `2h53m`) for clean display."""
     compact = "".join(raw_eta.split())
@@ -1056,6 +1092,8 @@ def summarize_pause_reason(
     task_stop_cause: str | None,
     task_stop_reason: str | None,
     language: UiLanguage,
+    paused_at_epoch: float | None = None,
+    now_epoch: float | None = None,
 ) -> PauseDiagnostic | None:
     """Classify and localize why a session is currently paused, stopped, or failed."""
     if state_value in (None, "running", "unknown"):
@@ -1115,7 +1153,58 @@ def summarize_pause_reason(
         member = m.group(1) if m and m.group(1) else ""
         model = (m.group(2) or m.group(3) or "").strip() if m else ""
         eta_m = QUOTA_RESET_ETA_RE.search(raw)
-        eta = compact_reset_eta(eta_m.group(1)) if eta_m else None
+        raw_eta_str = eta_m.group(1) if eta_m else ""
+        init_eta_secs = parse_reset_eta_seconds(raw_eta_str) if raw_eta_str else None
+        reset_due = False
+        auto_resume_ready = False
+        if init_eta_secs is not None and paused_at_epoch is not None and paused_at_epoch > 0.0:
+            now_ts = time.time() if now_epoch is None else now_epoch
+            elapsed = max(0.0, now_ts - paused_at_epoch)
+            rem_secs = init_eta_secs - elapsed
+            if rem_secs <= 0.0:
+                reset_due = True
+                auto_resume_ready = (-rem_secs) >= QUOTA_AUTO_RESUME_GRACE_SECONDS
+                eta = None
+            else:
+                eta = format_remaining_eta(rem_secs)
+        else:
+            eta = compact_reset_eta(raw_eta_str) if raw_eta_str else None
+
+        if reset_due:
+            if is_zh:
+                title = "模型额度重置时间已到"
+                short = f"额度预计已重置 · {model}" if model else "额度预计已重置"
+                actor_zh = format_member_actor_zh(member)
+                who = (
+                    f"{actor_zh} 使用的 {model}" if (actor_zh and model) else (model or "当前模型")
+                )
+                detail = (
+                    f"{who} 此前触发额度上限，预计滚动重置时间已到。"
+                    "正在自动尝试恢复，也可直接点击「立即重试恢复」或左侧「▶ 恢复运行」继续。"
+                )
+                toast = f"{model or '当前模型'} 预计额度重置时间已到，正在从断点恢复运行…"
+            else:
+                title = "Quota reset window reached"
+                short = f"Quota reset ready · {model}" if model else "Quota reset ready"
+                who = f"{model} on {member}" if (member and model) else (model or "Active model")
+                detail = (
+                    f"{who} passed its scheduled quota reset window. "
+                    "Auto-resuming from checkpoint, or click Retry resume to continue."
+                )
+                toast = f"{model or 'Active model'} quota reset window reached; resuming…"
+            return PauseDiagnostic(
+                "quota",
+                "paused_quota",
+                short,
+                title,
+                detail,
+                toast,
+                exhausted_model=model or None,
+                reset_eta=None,
+                quota_reset_due=True,
+                auto_resume_ready=auto_resume_ready,
+            )
+
         if is_zh:
             title = "当前模型额度已用尽"
             eta_part = f"（约 {eta} 后重置）" if eta else ""

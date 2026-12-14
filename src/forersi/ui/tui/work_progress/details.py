@@ -261,6 +261,8 @@ class ProgressDetails(Vertical):
         section_sig = tuple(sorted(self.section_states.items()))
         charts_view = getattr(self.app, "charts_view", None)
         active_chart_kind = getattr(charts_view, "chart_kind", "milestones")
+        pdiag = self.app.current_pause_diagnostic()
+        pause_sig = (pdiag.short_masthead, pdiag.quota_reset_due) if pdiag is not None else None
 
         # Mode 1a: Leftmost session-wide `Overview` (concise goal, highlights, metrics, branches).
         if self.tab == "overview-tab":
@@ -277,6 +279,7 @@ class ProgressDetails(Vertical):
                 self.app.workflow_state,
                 self.app.stop_reason,
                 self.app.task_stop,
+                pause_sig,
                 self.app.has_task_report,
                 self.app.session_progress,
                 self.app.team_snapshot.members,
@@ -304,6 +307,7 @@ class ProgressDetails(Vertical):
                 hb_sig,
                 self.app.workflow_state,
                 self.app.stop_reason,
+                pause_sig,
                 usage.experiment_seconds,
                 usage.experiment_unit_seconds,
                 round(usage.active_seconds or 0.0),

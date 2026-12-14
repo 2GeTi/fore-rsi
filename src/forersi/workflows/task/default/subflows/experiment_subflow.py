@@ -184,8 +184,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
                             )
                         ):
                             self.workflow.shutting_down = True
+                            quota_tail = (
+                                self.workflow.agent_scheduler.latest_quota_exhaustion_detail()
+                            )
+                            suffix = f" ({quota_tail})" if quota_tail else ""
                             raise AgentQuotaExhaustedError(
-                                "Model quota or billing limit reached for all configured Experimenter models."
+                                f"Model quota or billing limit reached for all configured Experimenter models.{suffix}"
                             )
                         if (
                             current_task is not None

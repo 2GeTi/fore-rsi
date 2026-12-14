@@ -9075,6 +9075,43 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     f"Expected Chinese runtime fault diagnostic to surface root exception string: {zh_err_diag!r}"
                 )
 
+            quota_mid_diag = summarize_pause_reason(
+                state_value="stopped",
+                stop_reason=(
+                    "Model quota or billing limit reached on supervisors/supervisor-1 "
+                    "(gemini-4-carbon): Individual quota reached. Resets in 1h47m39s."
+                ),
+                task_stop_cause=None,
+                task_stop_reason=None,
+                language="zh",
+                paused_at_epoch=1000.0,
+                now_epoch=4600.0,
+            )
+            quota_ready_diag = summarize_pause_reason(
+                state_value="stopped",
+                stop_reason=(
+                    "Model quota or billing limit reached on supervisors/supervisor-1 "
+                    "(gemini-4-carbon): Individual quota reached. Resets in 1h47m39s."
+                ),
+                task_stop_cause=None,
+                task_stop_reason=None,
+                language="zh",
+                paused_at_epoch=1000.0,
+                now_epoch=8000.0,
+            )
+            if (
+                quota_mid_diag is None
+                or quota_mid_diag.reset_eta != "47m"
+                or quota_mid_diag.quota_reset_due
+                or quota_ready_diag is None
+                or not quota_ready_diag.quota_reset_due
+                or not quota_ready_diag.auto_resume_ready
+                or "额度预计已重置" not in quota_ready_diag.short_masthead
+            ):
+                raise AssertionError(
+                    f"Expected live quota countdown & reset-ready diagnostics: mid={quota_mid_diag!r}, ready={quota_ready_diag!r}"
+                )
+
             write_private_text(
                 outer_wf.session_directory / "runtime" / ".client-kitty",
                 "1\n",

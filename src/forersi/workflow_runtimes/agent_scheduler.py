@@ -626,6 +626,16 @@ class AgentScheduler:
                 self.on_capacity_change()
             return self.has_healthy_role_quota(type(agent))
 
+    def latest_quota_exhaustion_detail(self) -> str:
+        """Return the latest recorded quota exhaustion detail (including `Resets in ...` when present)."""
+        for detail in reversed(list(self.exhausted_reasons.values())):
+            if detail.strip():
+                return detail.strip()
+        for detail in reversed(list(self.exhausted_harnesses.values())):
+            if detail.strip():
+                return detail.strip()
+        return ""
+
     def quota_notices_snapshot(self) -> list[dict[str, object]]:
         """Summarize partial or full harness/model quota depletion and active failover targets."""
         if not self.exhausted_harnesses and not self.exhausted_models:

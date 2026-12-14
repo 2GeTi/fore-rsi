@@ -327,6 +327,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_stop_reason: str | None = None
         self.root_standby_live = False
         self.last_workflow_sig: tuple[int, int] | None = None
+        self.last_root_workflow_sig: tuple[int, int] | None = None
+        self.last_pause_masthead: str = ""
+        self.auto_resumed_quota_sigs: set[tuple[int, int]] = set()
         self.last_pause_toast_at = 0.0
         self.auto_pinned_pause_overview = False
         self.resuming_session = False
@@ -482,6 +485,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.stop_reason = None
         self.standby_live = False
         self.last_workflow_sig = None
+        self.last_pause_masthead = ""
         self.auto_pinned_pause_overview = False
         self.published_controls = None
         self.has_task_report = False
@@ -965,13 +969,26 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             WorkflowRunner.runtime_directory(self.session_directory)
             / WorkflowConfig.SESSION_RECORD_NAME
         )
+        root_wf_sig = (
+            cur_wf_sig
+            if self.is_root_view
+            else file_stat_signature(
+                WorkflowRunner.runtime_directory(self.root_session_directory)
+                / WorkflowConfig.SESSION_RECORD_NAME
+            )
+        )
         self.last_workflow_sig = cur_wf_sig
+        self.last_root_workflow_sig = root_wf_sig
         self.root_workflow_state = root_state
         self.root_standby_live = root_standby_live
         self.root_stop_reason = root_stop_reason
         self.root_task_stop = root_task_stop
 
         pause_diag = self.current_pause_diagnostic()
+        cur_masthead = pause_diag.short_masthead if pause_diag is not None else ""
+        if cur_masthead != self.last_pause_masthead:
+            self.last_pause_masthead = cur_masthead
+            changed = True
         if pause_diag is not None and pause_diag.kind in ("quota", "auth", "budget", "deadline"):
             if not self.auto_pinned_pause_overview:
                 self.auto_pinned_pause_overview = True
@@ -988,6 +1005,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.notify(pause_diag.toast, severity="warning", timeout=8.0)
         elif self.workflow_state == WorkflowState.RUNNING:
             self.auto_pinned_pause_overview = False
+
+        root_diag = self.root_pause_diagnostic()
+        if (
+            root_diag is not None
+            and root_diag.auto_resume_ready
+            and root_wf_sig is not None
+            and root_wf_sig not in self.auto_resumed_quota_sigs
+            and self.can_resume_session
+            and not self.resuming_session
+            and self.stopping_mode is None
+            and inside_forersi_pane()
+        ):
+            self.auto_resumed_quota_sigs.add(root_wf_sig)
+            self.call_later(lambda: asyncio.create_task(self.action_resume_session()))
 
         if (
             self.stopping_mode == "pause" and self.root_workflow_state != WorkflowState.RUNNING
@@ -1735,12 +1766,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def current_pause_diagnostic(self) -> PauseDiagnostic | None:
         """Return localized pause/stop diagnosis for the currently viewed session."""
+        paused_at = (
+            self.last_workflow_sig[0] / 1_000_000_000.0
+            if self.last_workflow_sig is not None
+            else None
+        )
         return summarize_pause_reason(
             state_value=self.workflow_state.value if self.workflow_state is not None else None,
             stop_reason=self.stop_reason,
             task_stop_cause=self.task_stop.cause if self.task_stop is not None else None,
             task_stop_reason=self.task_stop.reason if self.task_stop is not None else None,
             language=self.language,
+            paused_at_epoch=paused_at,
         )
 
     def root_pause_diagnostic(self) -> PauseDiagnostic | None:
@@ -1748,12 +1785,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         stop = self.effective_root_task_stop
         st = self.effective_root_workflow_state
         reason = self.stop_reason if self.is_root_view else self.root_stop_reason
+        sig = self.last_workflow_sig if self.is_root_view else self.last_root_workflow_sig
+        paused_at = sig[0] / 1_000_000_000.0 if sig is not None else None
         return summarize_pause_reason(
             state_value=st.value if st is not None else None,
             stop_reason=reason,
             task_stop_cause=stop.cause if stop is not None else None,
             task_stop_reason=stop.reason if stop is not None else None,
             language=self.language,
+            paused_at_epoch=paused_at,
         )
 
     async def action_show_cost(self) -> None:
