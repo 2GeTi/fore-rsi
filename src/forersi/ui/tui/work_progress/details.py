@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, cast
 
 from rich.console import Group, RenderableType
 from rich.markdown import Markdown
+from rich.segment import Segment
 from rich.style import Style
+from rich.syntax import Syntax
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -96,9 +98,11 @@ class ProgressDetails(Vertical):
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
         self.toggled_shared_keys: set[str] = set()
-        self.file_cache: dict[Path, tuple[int, int, str, Markdown | None]] = {}
+        self.file_cache: dict[Path, tuple[int, int, str, RenderableType | None]] = {}
         self.markdown_cache: dict[str, Markdown] = {}
+        self.disclosed_lines_cache: dict[tuple[object, ...], list[list[Segment]]] = {}
         self.pane_signatures: dict[str, object] = {}
+        self.last_resize_width: int = -1
         self.read_error = ""
 
     @property
@@ -231,8 +235,11 @@ class ProgressDetails(Vertical):
             with tabs.prevent(Tabs.TabActivated):
                 tabs.active = self.tab
 
-    def on_resize(self) -> None:
-        """Reflow responsive `Overview` and `Experiments` tables when the pane width changes."""
+    def on_resize(self, event: events.Resize) -> None:
+        """Reflow responsive `Overview` and `Experiments` tables only when the pane width changes."""
+        if event.size.width <= 0 or event.size.width == self.last_resize_width:
+            return
+        self.last_resize_width = event.size.width
         if self.is_mounted and self.tab in ("overview-tab", "experiment"):
             self.show_selection()
 
@@ -570,10 +577,20 @@ class ProgressDetails(Vertical):
                 body = self.render_disclosed_document(
                     entry.path, fallback=entry.summary, title=entry.title
                 )
-                expanded_blocks: list[RenderableType] = [
-                    MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
-                ]
-                if assets:
+                doc_sig = self.file_cache.get(entry.path, (0, 0))[:2]
+                if not assets:
+                    parts.append(
+                        DisclosureBody(
+                            body,
+                            max_width=PROSE_MAX_WIDTH,
+                            cache_key=("kb", entry_key, doc_sig, self.app.language),
+                            cache_store=self.disclosed_lines_cache,
+                        )
+                    )
+                else:
+                    expanded_blocks: list[RenderableType] = [
+                        MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH)
+                    ]
                     assets_root = entry.assets_directory.resolve()
                     expanded_blocks.append(Text(""))
                     expanded_blocks.append(
@@ -582,15 +599,29 @@ class ProgressDetails(Vertical):
                             style="bold",
                         )
                     )
+                    asset_sigs: list[tuple[str, int, int]] = []
                     for asset in assets:
                         rel_asset = asset.relative_to(assets_root).as_posix()
                         expanded_blocks.append(Text(f"• {rel_asset}", style="cyan"))
                         cached_asset = self.file_cache.get(asset)
                         if cached_asset is not None and cached_asset[3] is not None:
+                            asset_sigs.append((rel_asset, cached_asset[0], cached_asset[1]))
                             expanded_blocks.append(
                                 MaxWidthBlock(cached_asset[3], max_width=TABLE_MAX_WIDTH)
                             )
-                parts.append(DisclosureBody(Group(*expanded_blocks)))
+                    parts.append(
+                        DisclosureBody(
+                            Group(*expanded_blocks),
+                            cache_key=(
+                                "kb_assets",
+                                entry_key,
+                                doc_sig,
+                                tuple(asset_sigs),
+                                self.app.language,
+                            ),
+                            cache_store=self.disclosed_lines_cache,
+                        )
+                    )
             elif entry.summary:
                 cleaned_summary = strip_markdown_inline(entry.summary)
                 snippet, _ = summarize_lead_text(cleaned_summary, OVERVIEW_NOTE_CELLS)
@@ -700,7 +731,20 @@ class ProgressDetails(Vertical):
                             title=entry.title if entry.is_markdown else None,
                         )
                     max_w = PROSE_MAX_WIDTH if entry.is_markdown else TABLE_MAX_WIDTH
-                    parts.append(DisclosureBody(MaxWidthBlock(body, max_width=max_w)))
+                    file_sig = self.file_cache.get(entry.path, (0, 0))[:2]
+                    cache_k = (
+                        ("shared", entry.key, file_sig, self.app.language)
+                        if file_sig != (0, 0)
+                        else None
+                    )
+                    parts.append(
+                        DisclosureBody(
+                            body,
+                            max_width=max_w,
+                            cache_key=cache_k,
+                            cache_store=self.disclosed_lines_cache,
+                        )
+                    )
                 elif entry.summary:
                     cleaned_summary = strip_markdown_inline(entry.summary)
                     snippet, _ = summarize_lead_text(cleaned_summary, OVERVIEW_NOTE_CELLS)
@@ -780,7 +824,7 @@ class ProgressDetails(Vertical):
         *,
         number: int,
         raw_text: str,
-        fallback_markdown: Markdown,
+        fallback_markdown: RenderableType,
     ) -> RenderableType:
         """Render a Watchdog review with collapsible `##` sections when 2+ sections exist."""
         preamble, h2_sections = split_markdown_h2_sections(raw_text)
@@ -929,18 +973,18 @@ class ProgressDetails(Vertical):
             if allow_binary:
                 text, is_binary = await asyncio.to_thread(read_companion_preview, path, root)
                 if is_binary:
-                    rendered_md: Markdown | None = CleanMarkdown(
+                    rendered_doc: RenderableType | None = CleanMarkdown(
                         f"*({stat.st_size:,} bytes binary file)*"
                     )
-                    self.file_cache[path] = (signature[0], signature[1], "", rendered_md)
+                    self.file_cache[path] = (signature[0], signature[1], "", rendered_doc)
                     return (True, "")
             else:
                 text = await asyncio.to_thread(read_document, path, root)
             stripped = text.strip()
             if not stripped:
-                rendered_md = None
+                rendered_doc = None
             elif path.suffix.lower() in (".md", ".markdown"):
-                rendered_md = CleanMarkdown(stripped)
+                rendered_doc = CleanMarkdown(stripped)
             else:
                 lexer = {
                     ".py": "python",
@@ -965,8 +1009,24 @@ class ProgressDetails(Vertical):
                     ".yaml": "yaml",
                     ".yml": "yaml",
                 }.get(path.suffix.lower(), "text")
-                rendered_md = CleanMarkdown(f"````{lexer}\n{stripped}\n````")
-            self.file_cache[path] = (signature[0], signature[1], text, rendered_md)
+                code_lines = stripped.splitlines()
+                max_preview_lines = 240
+                if len(code_lines) > max_preview_lines:
+                    omitted = len(code_lines) - max_preview_lines
+                    preview_text = (
+                        "\n".join(code_lines[:max_preview_lines])
+                        + f"\n\n# … ({omitted} more lines in {path.name})"
+                    )
+                else:
+                    preview_text = stripped
+                rendered_doc = Syntax(
+                    preview_text,
+                    lexer,
+                    theme="ansi_light",
+                    word_wrap=True,
+                    background_color="default",
+                )
+            self.file_cache[path] = (signature[0], signature[1], text, rendered_doc)
             return (True, "")
         except (OSError, UnicodeError) as exc:
             self.file_cache.pop(path, None)

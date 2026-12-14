@@ -925,6 +925,51 @@ fn pane_mouse_input_keeps_stable_target_and_endpoint_encoding() {
     assert!(state.pane_mouse_gesture.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn cell_mode_pane_drag_coalesces_sub_cell_pixel_motion() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    let mut pane_surface = surface();
+    pane_surface.panes[0].mouse_reporting = true;
+    pane_surface.panes[0].sgr_pixel_mouse = false;
+    state.set_pane_surface(pane_surface);
+    state.compose(106, 20).expect("composed frame");
+    let pane = state.hits.panes[0].clone();
+    let geometry =
+        crate::input::mouse::HostGeometry::new(106, 20, 106 * 10, 20 * 20).expect("host geometry");
+
+    let px_col = usize::from(pane.inner_rect.x) * 10;
+    let px_row = usize::from(pane.inner_rect.y) * 20;
+    let down = state.handle_pixel_mouse(
+        format!("\x1b[<0;{};{}M", px_col + 2, px_row + 3).as_bytes(),
+        geometry,
+    );
+    assert_eq!(down.requests.len(), 1);
+
+    let same_cell_drag = state.handle_pixel_mouse(
+        format!("\x1b[<32;{};{}M", px_col + 7, px_row + 15).as_bytes(),
+        geometry,
+    );
+    assert!(
+        same_cell_drag.requests.is_empty(),
+        "sub-cell pixel drag in cell mouse mode must not flood duplicate Drag RPCs"
+    );
+
+    let next_row_drag = state.handle_pixel_mouse(
+        format!("\x1b[<32;{};{}M", px_col + 7, px_row + 25).as_bytes(),
+        geometry,
+    );
+    assert_eq!(next_row_drag.requests.len(), 1);
+
+    let up = state.handle_pixel_mouse(
+        format!("\x1b[<0;{};{}m", px_col + 7, px_row + 25).as_bytes(),
+        geometry,
+    );
+    assert_eq!(up.requests.len(), 1);
+    assert!(state.pane_mouse_gesture.is_none());
+}
+
 #[test]
 fn pane_pixel_mouse_preserves_pane_relative_pixel_coordinates() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));

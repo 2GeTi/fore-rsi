@@ -80,37 +80,46 @@ class SelectableBody(Static):
         self.cached_width: int = -1
         self.cached_lines: int = 1
         self.cached_visual: Content | None = None
+        self.visual_cache: dict[int, tuple[Content, int]] = {}
 
     def set_renderable(self, renderable: RenderableType) -> None:
         """Store `renderable`, invalidate cached visual strips, and trigger layout refresh."""
         self.raw_renderable = renderable
         self.cached_width = -1
         self.cached_visual = None
+        self.visual_cache.clear()
         self.refresh(layout=True)
 
     def on_resize(self, event: events.Resize) -> None:
         """Re-wrap `self.raw_renderable` whenever the container width changes."""
         if event.size.width > 0 and event.size.width != self.cached_width:
-            self.cached_visual = None
             self.refresh(layout=True)
 
     def on_show(self) -> None:
         """Re-wrap `self.raw_renderable` if the terminal resized while this tab was hidden."""
         if self.content_size.width > 0 and self.content_size.width != self.cached_width:
-            self.cached_visual = None
             self.refresh(layout=True)
 
     def ensure_visual(self, width: int) -> Content:
-        """Render `self.raw_renderable` into a `Content` visual at `width` if not cached."""
+        """Render `self.raw_renderable` into a `Content` visual at `width`, caching +/-1 scrollbar widths."""
         target_width = max(20, width)
-        if self.cached_visual is None or target_width != self.cached_width:
+        hit = self.visual_cache.get(target_width)
+        if hit is not None:
+            self.cached_visual, self.cached_lines = hit
             self.cached_width = target_width
-            rendered = renderable_to_selectable_text(
-                self.app.console, self.raw_renderable, target_width
-            )
-            self.cached_lines = rendered.plain.count("\n") + 1
-            self.cached_visual = Content.from_rich_text(rendered, console=self.app.console)
-        return self.cached_visual
+            return self.cached_visual
+        rendered = renderable_to_selectable_text(
+            self.app.console, self.raw_renderable, target_width
+        )
+        line_count = rendered.plain.count("\n") + 1
+        visual = Content.from_rich_text(rendered, console=self.app.console)
+        if len(self.visual_cache) >= 3:
+            self.visual_cache.pop(next(iter(self.visual_cache)))
+        self.visual_cache[target_width] = (visual, line_count)
+        self.cached_width = target_width
+        self.cached_lines = line_count
+        self.cached_visual = visual
+        return visual
 
     def render(self) -> Content:
         """Return the current width-wrapped `Content` visual with selection offsets intact."""
@@ -201,18 +210,45 @@ class OverviewNoteBlock:
 class DisclosureBody:
     """Render an expanded collapsible body inside a quiet `  │ ` left vertical guide rail."""
 
-    def __init__(self, renderable: RenderableType) -> None:
-        """Wrap `renderable` so its rendered lines are indented behind a dim vertical bar."""
+    def __init__(
+        self,
+        renderable: RenderableType,
+        *,
+        max_width: int | None = None,
+        cache_key: tuple[object, ...] | None = None,
+        cache_store: dict[tuple[object, ...], list[list[Segment]]] | None = None,
+    ) -> None:
+        """Wrap `renderable` behind a dim rail, optionally caching rendered segment lines."""
         self.renderable = renderable
+        self.max_width = max_width
+        self.cache_key = cache_key
+        self.cache_store = cache_store
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         """Yield trimmed lines of `self.renderable` prefixed with `  │ `."""
-        inner_width = max(12, options.max_width - 4)
-        lines = console.render_lines(self.renderable, options.update_width(inner_width), pad=False)
-        while lines and not any(segment.text.strip() for segment in lines[0]):
-            lines.pop(0)
-        while lines and not any(segment.text.strip() for segment in lines[-1]):
-            lines.pop()
+        effective_outer = (
+            options.max_width if self.max_width is None else min(options.max_width, self.max_width)
+        )
+        inner_width = max(12, effective_outer - 4)
+        full_key = (*self.cache_key, inner_width) if self.cache_key is not None else None
+        lines: list[list[Segment]] | None = (
+            self.cache_store.get(full_key)
+            if (full_key is not None and self.cache_store is not None)
+            else None
+        )
+        if lines is None:
+            rendered = console.render_lines(
+                self.renderable, options.update_width(inner_width), pad=False
+            )
+            while rendered and not any(segment.text.strip() for segment in rendered[0]):
+                rendered.pop(0)
+            while rendered and not any(segment.text.strip() for segment in rendered[-1]):
+                rendered.pop()
+            lines = rendered
+            if full_key is not None and self.cache_store is not None:
+                if len(self.cache_store) >= 128:
+                    self.cache_store.pop(next(iter(self.cache_store)))
+                self.cache_store[full_key] = lines
         rail = Segment("  │ ", Style(dim=True))
         newline = Segment.line()
         for line in lines:
@@ -454,7 +490,7 @@ def summarize_lead_text(text: str, max_cells: int) -> tuple[str, bool]:
     return "".join(chars).rstrip() + "…", True
 
 
-CODE_SPAN_OR_FENCE_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
+CODE_SPAN_OR_FENCE_RE = re.compile(r"(````[\s\S]*?````|```[\s\S]*?```|`[^`\n]+`)")
 
 
 def normalize_prose_markdown(text: str) -> str:

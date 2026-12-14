@@ -1042,11 +1042,21 @@ impl ClientShellState {
                 }
                 .unwrap_or_else(|| gesture.hit.clone());
                 let position = self.pane_mouse_position(&hit, mouse);
+                let skip_duplicate_cell_drag = matches!(mouse.kind, MouseEventKind::Drag(_))
+                    && matches!(position, ClientMousePosition::Cell { .. })
+                    && position == gesture.last_position
+                    && modifiers
+                        == gesture
+                            .last_event
+                            .modifiers
+                            .difference(gesture.stripped_modifiers);
                 if let Some(gesture) = self.pane_mouse_gesture.as_mut() {
                     gesture.last_event = mouse;
                     gesture.last_position = position;
                 }
-                self.push_pane_mouse_event(&hit, mouse, modifiers, outcome);
+                if !skip_duplicate_cell_drag {
+                    self.push_pane_mouse_event(&hit, mouse, modifiers, outcome);
+                }
                 if mouse.kind == MouseEventKind::Up(button) {
                     self.pane_mouse_gesture = None;
                 }

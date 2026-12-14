@@ -1,0 +1,831 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Live experiment-slot, local-host, and inner-experiment telemetry for `Work progress`.
+
+Resolves configured vs provisioned vs actively leased experiment units from `<session>/runtime/task/`
+and `<session>/runtime/workflow/checkpoint.json` (delegating outer Layer-2 `rsi-default` views to
+their active inner task session when present), pairs them with zero-subprocess local host CPU/RAM/SSD
+headroom, and snapshots the active inner experiment session's frontier metrics and live GPU queue for
+Layer-2 `Overview` and `Progress charts`.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import platform
+import shutil
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from forersi.config import WorkflowConfig
+from forersi.reporting import (
+    BASELINE_ID,
+    ComparisonKey,
+    MeasuredBaseline,
+    Observation,
+    comparable_groups,
+    comparison_baseline,
+    format_improvement_percent,
+    group_measurements,
+    improvement_percent,
+)
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+
+__all__ = [
+    "ComputeSlotRow",
+    "HostResourceSnapshot",
+    "InnerActiveItemRow",
+    "InnerExperimentPulse",
+    "InnerFrontierMetricRow",
+    "ResourceTelemetrySnapshot",
+    "read_inner_experiment_pulse",
+    "read_resource_telemetry",
+]
+
+type SlotState = Literal["in_use", "online", "standby"]
+
+HOST_CACHE_TTL_SECONDS = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class ComputeSlotRow:
+    """Status and active lease metadata for one configured or provisioned experiment resource unit."""
+
+    unit_id: str
+    state: SlotState
+    active_item_id: str | None = None
+    active_owner: str = ""
+    spec: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class HostResourceSnapshot:
+    """Zero-subprocess local workstation CPU, memory, and filesystem headroom."""
+
+    os_arch: str
+    cpu_cores: int
+    load_1m: float | None
+    ram_total_gib: float | None
+    disk_free_gib: float
+    disk_total_gib: float
+    disk_used_pct: float
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceTelemetrySnapshot:
+    """Combined experiment resource pool status and local host headroom for `Work progress`."""
+
+    source_session_name: str
+    is_delegated_inner: bool
+    configured_count: int
+    online_count: int
+    in_use_count: int
+    deployment_summary: str
+    slots: tuple[ComputeSlotRow, ...]
+    host: HostResourceSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class InnerFrontierMetricRow:
+    """Primary benchmark metric comparison (`#0` baseline vs best valid inner measurement)."""
+
+    condition: str
+    metric: str
+    unit: str
+    baseline_value: float | None
+    best_value: float
+    gain_pct: float | None
+    best_item_id: str
+    best_item_mature: bool
+    best_new_item_id: str | None = None
+    best_new_value: float | None = None
+    best_new_mature: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class InnerActiveItemRow:
+    """Live or queued inner experiment item surfaced on Layer-2 `Overview`."""
+
+    item_id: str
+    name: str
+    status: str
+    has_valid_measurements: bool
+    leased_units: tuple[str, ...] = ()
+    owner: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class InnerExperimentPulse:
+    """Cached live snapshot of an outer Layer-2 session's active inner experiment session."""
+
+    session_name: str
+    directory: Path
+    observing_candidate_id: str | None
+    total_count: int
+    mature_count: int
+    experimenting_count: int
+    queued_count: int
+    exploring_count: int
+    pending_review_count: int
+    retired_count: int
+    items: tuple[ExplorationItem, ...]
+    baselines: dict[ComparisonKey, MeasuredBaseline]
+    comparable_groups: dict[ComparisonKey, list[Observation]]
+    frontier_metrics: tuple[InnerFrontierMetricRow, ...]
+    active_feed: tuple[InnerActiveItemRow, ...]
+
+
+@dataclass(slots=True)
+class CachedResourceEntry:
+    """`mtime_ns`-keyed cache record for `read_resource_telemetry`."""
+
+    signature: tuple[object, ...]
+    host_checked_at: float
+    snapshot: ResourceTelemetrySnapshot
+
+
+@dataclass(slots=True)
+class CachedInnerPulseEntry:
+    """`mtime_ns`-keyed cache record for `read_inner_experiment_pulse`."""
+
+    signature: tuple[object, ...]
+    pulse: InnerExperimentPulse | None
+
+
+RESOURCE_CACHE: dict[Path, CachedResourceEntry] = {}
+INNER_PULSE_CACHE: dict[Path, CachedInnerPulseEntry] = {}
+
+
+def read_resource_telemetry(
+    session_directory: Path,
+    items: Sequence[ExplorationItem] = (),
+) -> ResourceTelemetrySnapshot:
+    """Resolve configured/online/in-use experiment units and local host telemetry in `<0.5ms`.
+
+    Resolution flow:
+        read `<session>/runtime/workflow/checkpoint.json`
+            --> [has `active_inner_session` on disk] --> delegate slot & lease lookup to inner dir
+            --> diff `revision_1.json` (configured pool) vs latest `revision_N.json` (online pool)
+            --> overlay active leases from `checkpoint.json` (`interrupted_runs`) + `experimenting`
+            --> attach 5s-cached local workstation CPU / RAM / SSD usage
+    """
+    session_root = session_directory.resolve()
+    target_dir, delegated = resolve_compute_owner_directory(session_root)
+    sig = compute_files_signature(session_root, target_dir, items)
+    now = time.monotonic()
+    cached = RESOURCE_CACHE.get(session_root)
+    if (
+        cached is not None
+        and cached.signature == sig
+        and (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS
+    ):
+        return cached.snapshot
+
+    configured_units, online_units, deployment_summary = read_revision_resource_pools(target_dir)
+    leased_by_unit, unmapped_leases = read_active_unit_leases(
+        target_dir,
+        fallback_items=items if not delegated else (),
+    )
+
+    all_unit_specs: dict[str, str] = {}
+    for uid, spec in configured_units.items():
+        all_unit_specs[uid] = spec
+    for uid, spec in online_units.items():
+        all_unit_specs[uid] = spec or all_unit_specs.get(uid, "")
+    for uid in leased_by_unit:
+        all_unit_specs.setdefault(uid, "")
+
+    online_keys = set(online_units.keys()) | set(leased_by_unit.keys())
+    remaining_unmapped = list(unmapped_leases)
+    slot_rows: list[ComputeSlotRow] = []
+    for uid, spec in all_unit_specs.items():
+        lease = leased_by_unit.get(uid)
+        if lease is None and uid in online_keys and remaining_unmapped:
+            lease = remaining_unmapped.pop(0)
+        if lease is not None:
+            item_id, owner = lease
+            slot_rows.append(
+                ComputeSlotRow(
+                    unit_id=uid,
+                    state="in_use",
+                    active_item_id=item_id,
+                    active_owner=short_agent_name(owner),
+                    spec=compact_unit_spec(spec),
+                )
+            )
+        elif uid in online_keys:
+            slot_rows.append(
+                ComputeSlotRow(
+                    unit_id=uid,
+                    state="online",
+                    spec=compact_unit_spec(spec),
+                )
+            )
+        else:
+            slot_rows.append(
+                ComputeSlotRow(
+                    unit_id=uid,
+                    state="standby",
+                    spec=compact_unit_spec(spec),
+                )
+            )
+
+    state_rank: dict[SlotState, int] = {"in_use": 0, "online": 1, "standby": 2}
+    slot_rows.sort(key=lambda r: (state_rank[r.state], r.unit_id))
+
+    configured_count = max(len(all_unit_specs), len(online_keys))
+    online_count = len(online_keys)
+    in_use_count = sum(1 for r in slot_rows if r.state == "in_use")
+    if in_use_count == 0 and unmapped_leases:
+        in_use_count = len(unmapped_leases)
+
+    host = (
+        cached.snapshot.host
+        if (cached and (now - cached.host_checked_at) < HOST_CACHE_TTL_SECONDS)
+        else sample_local_host_resources(session_root)
+    )
+    snapshot = ResourceTelemetrySnapshot(
+        source_session_name=target_dir.name,
+        is_delegated_inner=delegated,
+        configured_count=configured_count,
+        online_count=online_count,
+        in_use_count=in_use_count,
+        deployment_summary=deployment_summary,
+        slots=tuple(slot_rows),
+        host=host,
+    )
+    RESOURCE_CACHE[session_root] = CachedResourceEntry(
+        signature=sig,
+        host_checked_at=now,
+        snapshot=snapshot,
+    )
+    return snapshot
+
+
+def read_inner_experiment_pulse(session_directory: Path) -> InnerExperimentPulse | None:
+    """Return a cached live snapshot of an outer RSI session's active inner experiment session."""
+    session_root = session_directory.resolve()
+    outer_ckpt = read_json_dict(
+        session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+    )
+    if not outer_ckpt:
+        return None
+    target_dir, delegated = resolve_compute_owner_directory(session_root, outer_ckpt=outer_ckpt)
+    if not delegated:
+        return None
+
+    db_path = target_dir / "explorations" / "lineage.sqlite3"
+    inner_ckpt_path = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+    sig = (
+        stat_pair(session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"),
+        target_dir,
+        stat_pair(db_path),
+        stat_pair(inner_ckpt_path),
+    )
+    cached = INNER_PULSE_CACHE.get(session_root)
+    if cached is not None and cached.signature == sig:
+        return cached.pulse
+
+    if not db_path.is_file():
+        INNER_PULSE_CACHE[session_root] = CachedInnerPulseEntry(signature=sig, pulse=None)
+        return None
+
+    try:
+        inner_items = ExplorationPool(target_dir, read_only=True).list()
+    except Exception:
+        INNER_PULSE_CACHE[session_root] = CachedInnerPulseEntry(signature=sig, pulse=None)
+        return None
+
+    if not inner_items:
+        INNER_PULSE_CACHE[session_root] = CachedInnerPulseEntry(signature=sig, pulse=None)
+        return None
+
+    baseline_index, groups = group_measurements(inner_items)
+    comparable = comparable_groups(inner_items, groups)
+    baselines = {
+        key: baseline
+        for key, observations in groups.items()
+        if (baseline := comparison_baseline(observations, baseline_index)) is not None
+    }
+    leased_by_item = read_leases_by_item(target_dir)
+
+    mature_count = 0
+    experimenting_count = 0
+    queued_count = 0
+    exploring_count = 0
+    pending_review_count = 0
+    retired_count = 0
+    for it in inner_items:
+        st = it.status
+        has_valid = any(m.status == "valid" and m.value is not None for m in it.measurements)
+        if st == "mature":
+            mature_count += 1
+        elif st == "experimenting":
+            experimenting_count += 1
+        elif st == "queued_for_experiment":
+            queued_count += 1
+        elif st == "pending_confirmation" or (st == "exploring" and has_valid):
+            pending_review_count += 1
+        elif st in ("retired", "rejected"):
+            retired_count += 1
+        else:
+            exploring_count += 1
+
+    items_by_id = {it.exploration_id: it for it in inner_items if it.exploration_id}
+    by_cond_rows: dict[str, list[InnerFrontierMetricRow]] = {}
+    for key, observations in comparable.items():
+        condition, metric, unit, direction = key
+        baseline = baselines.get(key)
+        base_val = float(baseline.value) if baseline is not None else None
+        best_obs: Observation | None = None
+        best_gain: float | None = None
+        best_new_obs: Observation | None = None
+        for obs in observations:
+            if (
+                obs.exploration_id == BASELINE_ID
+                or obs.measurement.status != "valid"
+                or obs.measurement.value is None
+            ):
+                continue
+            val = float(obs.measurement.value)
+            if best_new_obs is None or best_new_obs.measurement.value is None:
+                best_new_obs = obs
+            else:
+                prev_val = float(best_new_obs.measurement.value)
+                if (direction == "higher" and val > prev_val) or (
+                    direction != "higher" and val < prev_val
+                ):
+                    best_new_obs = obs
+            gain = improvement_percent(obs.measurement, baseline)
+            if (gain is not None and gain > 0.0 and (best_gain is None or gain > best_gain)) or (
+                base_val is None and best_obs is None
+            ):
+                best_obs = obs
+                best_gain = gain
+        if best_obs is not None and best_obs.measurement.value is not None:
+            owner_item = items_by_id.get(best_obs.exploration_id)
+            row = InnerFrontierMetricRow(
+                condition=condition,
+                metric=metric,
+                unit=unit or "",
+                baseline_value=base_val,
+                best_value=float(best_obs.measurement.value),
+                gain_pct=best_gain,
+                best_item_id=best_obs.exploration_id,
+                best_item_mature=bool(owner_item and owner_item.status == "mature"),
+            )
+            by_cond_rows.setdefault(condition, []).append(row)
+        elif base_val is not None:
+            new_owner = (
+                items_by_id.get(best_new_obs.exploration_id) if best_new_obs is not None else None
+            )
+            row = InnerFrontierMetricRow(
+                condition=condition,
+                metric=metric,
+                unit=unit or "",
+                baseline_value=base_val,
+                best_value=float(base_val),
+                gain_pct=None,
+                best_item_id=BASELINE_ID,
+                best_item_mature=True,
+                best_new_item_id=(
+                    best_new_obs.exploration_id
+                    if best_new_obs is not None and best_new_obs.measurement.value is not None
+                    else None
+                ),
+                best_new_value=(
+                    float(best_new_obs.measurement.value)
+                    if best_new_obs is not None and best_new_obs.measurement.value is not None
+                    else None
+                ),
+                best_new_mature=bool(new_owner and new_owner.status == "mature"),
+            )
+            by_cond_rows.setdefault(condition, []).append(row)
+
+    for cond_list in by_cond_rows.values():
+        cond_list.sort(
+            key=lambda r: (
+                0 if (r.gain_pct is not None and r.gain_pct >= 0.05) else 1,
+                -(r.gain_pct or 0.0),
+            )
+        )
+    frontier_rows: list[InnerFrontierMetricRow] = []
+    cond_queues = list(by_cond_rows.values())
+    round_idx = 0
+    while len(frontier_rows) < 6 and any(round_idx < len(q) for q in cond_queues):
+        for q in cond_queues:
+            if round_idx < len(q):
+                frontier_rows.append(q[round_idx])
+                if len(frontier_rows) >= 6:
+                    break
+        round_idx += 1
+
+    feed_candidates: list[tuple[int, int, InnerActiveItemRow]] = []
+    for idx, it in enumerate(inner_items):
+        eid = it.exploration_id or ""
+        if not eid or eid == BASELINE_ID or it.status in ("mature", "retired", "rejected"):
+            continue
+        has_valid = any(m.status == "valid" and m.value is not None for m in it.measurements)
+        units, lease_owner = leased_by_item.get(eid, ((), ""))
+        owner = short_agent_name(lease_owner or it.experimenter_name or it.explorer_name or "")
+        if it.status == "experimenting":
+            prio = 0
+        elif it.status == "pending_confirmation" or has_valid:
+            prio = 1
+        elif it.status == "queued_for_experiment":
+            prio = 2
+        else:
+            prio = 3
+        feed_candidates.append(
+            (
+                prio,
+                -idx,
+                InnerActiveItemRow(
+                    item_id=eid,
+                    name=it.name,
+                    status=it.status,
+                    has_valid_measurements=has_valid,
+                    leased_units=units,
+                    owner=owner,
+                ),
+            )
+        )
+    feed_candidates.sort(key=lambda entry: (entry[0], entry[1]))
+    active_feed = tuple(entry[2] for entry in feed_candidates[:6])
+
+    obs_cid = str(outer_ckpt.get("observing_candidate_id") or "").strip() or None
+    pulse = InnerExperimentPulse(
+        session_name=target_dir.name,
+        directory=target_dir,
+        observing_candidate_id=obs_cid,
+        total_count=len(inner_items),
+        mature_count=mature_count,
+        experimenting_count=experimenting_count,
+        queued_count=queued_count,
+        exploring_count=exploring_count,
+        pending_review_count=pending_review_count,
+        retired_count=retired_count,
+        items=tuple(inner_items),
+        baselines=baselines,
+        comparable_groups=comparable,
+        frontier_metrics=tuple(frontier_rows),
+        active_feed=active_feed,
+    )
+    INNER_PULSE_CACHE[session_root] = CachedInnerPulseEntry(signature=sig, pulse=pulse)
+    return pulse
+
+
+def resolve_compute_owner_directory(
+    session_root: Path,
+    *,
+    outer_ckpt: Mapping[str, Any] | None = None,
+) -> tuple[Path, bool]:
+    """Return `(owner_session_dir, is_delegated_inner)` for experiment slot & inner pulse lookups."""
+    ckpt = (
+        outer_ckpt
+        if outer_ckpt is not None
+        else read_json_dict(
+            session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+        )
+    )
+    if not ckpt:
+        return session_root, False
+    candidates: list[str] = []
+    active_raw = ckpt.get("active_inner_session")
+    if isinstance(active_raw, str) and active_raw.strip():
+        candidates.append(active_raw.strip())
+    managed_raw = ckpt.get("managed_inner_sessions")
+    if isinstance(managed_raw, list):
+        for entry in reversed(managed_raw):
+            if isinstance(entry, str) and entry.strip() and entry.strip() not in candidates:
+                candidates.append(entry.strip())
+    output_root = session_root.parent
+    sub_root = session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    for ref in candidates:
+        cand = Path(ref).expanduser()
+        if cand.is_absolute() or len(cand.parts) > 1:
+            resolved = cand.resolve()
+        elif (sub_cand := (sub_root / ref).resolve()).is_dir():
+            resolved = sub_cand
+        else:
+            resolved = (output_root / ref).resolve()
+        if (
+            resolved != session_root
+            and resolved.is_dir()
+            and (resolved / WorkflowConfig.RUNTIME_DIR_NAME / "workflow.json").is_file()
+        ):
+            return resolved, True
+    return session_root, False
+
+
+def read_revision_resource_pools(
+    target_dir: Path,
+) -> tuple[dict[str, str], dict[str, str], str]:
+    """Read `(configured_units, online_units, deployment_summary)` from `runtime/task/revision_*.json`."""
+    task_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    if not task_dir.is_dir():
+        return {}, {}, ""
+    rev_files: list[tuple[int, Path]] = []
+    with suppress(OSError):
+        for path in task_dir.iterdir():
+            if path.name.startswith("revision_") and path.suffix == ".json":
+                num_part = path.stem.removeprefix("revision_")
+                if num_part.isdigit():
+                    rev_files.append((int(num_part), path))
+    if not rev_files:
+        return {}, {}, ""
+    rev_files.sort(key=lambda pair: pair[0])
+
+    first_units, first_deploy = extract_revision_units_and_deploy(rev_files[0][1])
+    if len(rev_files) == 1:
+        return first_units, dict(first_units), first_deploy
+
+    latest_units, latest_deploy = extract_revision_units_and_deploy(rev_files[-1][1])
+    configured = dict(first_units)
+    for _, mid_path in rev_files[1:]:
+        mid_units, _ = extract_revision_units_and_deploy(mid_path)
+        for uid, spec in mid_units.items():
+            configured[uid] = spec or configured.get(uid, "")
+    return configured, latest_units, (latest_deploy or first_deploy)
+
+
+def extract_revision_units_and_deploy(rev_path: Path) -> tuple[dict[str, str], str]:
+    """Parse `experiment_resources.units` and a 1-line `deployment_resources` summary from `rev_path`."""
+    raw = read_json_dict(rev_path)
+    if not raw:
+        return {}, ""
+    sub = raw.get("task_submission")
+    body = sub if isinstance(sub, Mapping) else raw
+    constraints = body.get("constraints")
+    if not isinstance(constraints, Mapping):
+        return {}, ""
+    resources = constraints.get("resources")
+    if not isinstance(resources, Mapping):
+        return {}, ""
+
+    units_out: dict[str, str] = {}
+    exp_res = resources.get("experiment_resources")
+    if isinstance(exp_res, Mapping):
+        raw_units = exp_res.get("units")
+        if isinstance(raw_units, Mapping):
+            for k, v in raw_units.items():
+                uid = str(k).strip()
+                if uid:
+                    units_out[uid] = format_resource_value(v)
+        elif isinstance(raw_units, list):
+            for entry in raw_units:
+                uid = str(entry).strip()
+                if uid:
+                    units_out[uid] = ""
+
+    deploy_summary = ""
+    dep_res = resources.get("deployment_resources")
+    if isinstance(dep_res, Mapping):
+        for preferred_key in ("gpu", "serving_target", "per_node_spec", "hardware", "target"):
+            val = dep_res.get(preferred_key)
+            if isinstance(val, str) and val.strip():
+                deploy_summary = " ".join(val.split())
+                break
+        if not deploy_summary:
+            bits: list[str] = []
+            for k, v in dep_res.items():
+                if isinstance(v, str | int | float) and str(v).strip():
+                    bits.append(f"{k}: {v}")
+                if len(bits) >= 2:
+                    break
+            deploy_summary = " · ".join(bits)
+    elif isinstance(dep_res, str):
+        deploy_summary = " ".join(dep_res.split())
+    return units_out, deploy_summary
+
+
+def read_active_unit_leases(
+    target_dir: Path,
+    *,
+    fallback_items: Sequence[ExplorationItem] = (),
+) -> tuple[dict[str, tuple[str, str]], list[tuple[str, str]]]:
+    """Return `(leased_by_unit_id, unmapped_item_owner_leases)` for currently running experiments."""
+    leased_by_unit: dict[str, tuple[str, str]] = {}
+    unmapped: list[tuple[str, str]] = []
+    mapped_items: set[str] = set()
+
+    ckpt = read_json_dict(
+        target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+    )
+    runs = ckpt.get("interrupted_runs") if ckpt else None
+    if isinstance(runs, Mapping):
+        for raw_item_id, meta in runs.items():
+            item_id = str(raw_item_id).strip()
+            if not item_id or not isinstance(meta, Mapping):
+                continue
+            owner = str(meta.get("owner") or "").strip()
+            units = meta.get("units")
+            if isinstance(units, list) and units:
+                for u in units:
+                    uid = str(u).strip()
+                    if uid:
+                        leased_by_unit[uid] = (item_id, owner)
+                        mapped_items.add(item_id)
+            else:
+                unmapped.append((item_id, owner))
+                mapped_items.add(item_id)
+
+    pool_items: Sequence[ExplorationItem] = fallback_items
+    if not pool_items and not leased_by_unit and not unmapped:
+        db_path = target_dir / "explorations" / "lineage.sqlite3"
+        if db_path.is_file():
+            with suppress(Exception):
+                pool_items = ExplorationPool(target_dir, read_only=True).list()
+    for it in pool_items:
+        eid = it.exploration_id or ""
+        if it.status == "experimenting" and eid and eid not in mapped_items:
+            unmapped.append((eid, it.experimenter_name or ""))
+    return leased_by_unit, unmapped
+
+
+def read_leases_by_item(target_dir: Path) -> dict[str, tuple[tuple[str, ...], str]]:
+    """Map `item_id -> (leased_unit_ids, owner)` from `<target_dir>/runtime/workflow/checkpoint.json`."""
+    out: dict[str, tuple[tuple[str, ...], str]] = {}
+    ckpt = read_json_dict(
+        target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"
+    )
+    runs = ckpt.get("interrupted_runs") if ckpt else None
+    if not isinstance(runs, Mapping):
+        return out
+    for raw_item_id, meta in runs.items():
+        item_id = str(raw_item_id).strip()
+        if not item_id or not isinstance(meta, Mapping):
+            continue
+        owner = str(meta.get("owner") or "").strip()
+        raw_units = meta.get("units")
+        units = (
+            tuple(str(u).strip() for u in raw_units if str(u).strip())
+            if isinstance(raw_units, list)
+            else ()
+        )
+        out[item_id] = (units, owner)
+    return out
+
+
+def sample_local_host_resources(target_path: Path) -> HostResourceSnapshot:
+    """Collect zero-subprocess local OS, CPU, RAM, and disk headroom."""
+    sys_name = platform.system()
+    os_label = "macOS" if sys_name == "Darwin" else (sys_name or "Host")
+    arch = platform.machine() or ""
+    os_arch = f"{os_label} {arch}".strip()
+    cpu_cores = max(1, os.cpu_count() or 1)
+
+    load_1m: float | None = None
+    getloadavg_fn = getattr(os, "getloadavg", None)
+    if callable(getloadavg_fn):
+        with suppress(OSError):
+            load_tuple = getloadavg_fn()
+            if isinstance(load_tuple, tuple) and load_tuple:
+                load_1m = float(load_tuple[0])
+
+    ram_total_gib = detect_total_ram_gib()
+
+    disk_free_gib = 0.0
+    disk_total_gib = 0.0
+    disk_used_pct = 0.0
+    probe = target_path if target_path.exists() else Path.cwd()
+    with suppress(OSError):
+        du = shutil.disk_usage(probe)
+        gib = float(1024**3)
+        disk_free_gib = du.free / gib
+        disk_total_gib = du.total / gib
+        if du.total > 0:
+            disk_used_pct = (du.used / du.total) * 100.0
+
+    return HostResourceSnapshot(
+        os_arch=os_arch,
+        cpu_cores=cpu_cores,
+        load_1m=load_1m,
+        ram_total_gib=ram_total_gib,
+        disk_free_gib=disk_free_gib,
+        disk_total_gib=disk_total_gib,
+        disk_used_pct=disk_used_pct,
+    )
+
+
+def detect_total_ram_gib() -> float | None:
+    """Detect physical system RAM in GiB without spawning external subprocesses."""
+    gib = float(1024**3)
+    sysconf_fn = getattr(os, "sysconf", None)
+    if callable(sysconf_fn):
+        with suppress(OSError, ValueError, KeyError):
+            page_size = int(sysconf_fn("SC_PAGE_SIZE"))
+            phys_pages = int(sysconf_fn("SC_PHYS_PAGES"))
+            if page_size > 0 and phys_pages > 0:
+                return (page_size * phys_pages) / gib
+    if sys.platform == "win32":
+        with suppress(Exception):
+
+            class MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(MemoryStatusEx)
+            windll = getattr(ctypes, "windll", None)
+            if (
+                windll is not None
+                and windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+                and stat.ullTotalPhys > 0
+            ):
+                return float(stat.ullTotalPhys) / gib
+    return None
+
+
+def compute_files_signature(
+    session_root: Path,
+    target_dir: Path,
+    items: Sequence[ExplorationItem],
+) -> tuple[object, ...]:
+    """Build a lightweight stat signature across task revisions and workflow checkpoints."""
+    task_dir = target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "task"
+    task_stats: list[tuple[str, int, int]] = []
+    if task_dir.is_dir():
+        with suppress(OSError):
+            for p in sorted(task_dir.iterdir()):
+                if p.name.startswith("revision_") and p.suffix == ".json":
+                    st = p.stat()
+                    task_stats.append((p.name, st.st_mtime_ns, st.st_size))
+    exp_ids = tuple(
+        (it.exploration_id, it.experimenter_name) for it in items if it.status == "experimenting"
+    )
+    return (
+        stat_pair(session_root / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"),
+        target_dir,
+        tuple(task_stats),
+        stat_pair(target_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow" / "checkpoint.json"),
+        stat_pair(target_dir / "explorations" / "lineage.sqlite3"),
+        exp_ids,
+    )
+
+
+def stat_pair(path: Path) -> tuple[int, int] | None:
+    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
+    with suppress(OSError):
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    return None
+
+
+def read_json_dict(path: Path) -> dict[str, Any] | None:
+    """Read a JSON object from `path`, returning `None` on missing or invalid JSON."""
+    if not path.is_file():
+        return None
+    with suppress(OSError, ValueError):
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def format_resource_value(raw: object) -> str:
+    """Flatten a unit specification string or dict into a clean single-line description."""
+    if isinstance(raw, str):
+        return " ".join(raw.split())
+    if isinstance(raw, Mapping):
+        parts = [f"{k}={v}" for k, v in raw.items() if v is not None and str(v).strip()]
+        return ", ".join(parts)
+    return str(raw).strip() if raw is not None else ""
+
+
+def compact_unit_spec(spec: str, max_chars: int = 76) -> str:
+    """Trim a verbose unit specification to a concise single-line summary."""
+    cleaned = " ".join(spec.split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return f"{cleaned[: max_chars - 1].rstrip()}…"
+
+
+def short_agent_name(raw_owner: str) -> str:
+    """Extract the bare member name from `'experimenters/experimenter-2'`."""
+    cleaned = raw_owner.strip()
+    if "/" in cleaned:
+        return cleaned.rsplit("/", 1)[-1].strip()
+    return cleaned
+
+
+def format_gain_badge(gain_pct: float | None) -> str:
+    """Format an optional improvement percentage via canonical reporting formatting."""
+    return format_improvement_percent(gain_pct) if gain_pct is not None else "—"

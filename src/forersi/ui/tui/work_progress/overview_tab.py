@@ -56,6 +56,11 @@ from .i18n import (
     localize_system_summary,
     resolve_node_display_color,
 )
+from .resource_status import (
+    InnerExperimentPulse,
+    read_inner_experiment_pulse,
+    read_resource_telemetry,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -248,10 +253,16 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
             parts.append(Text(""))
         parts.append(MaxWidthBlock(digest_row, max_width=TABLE_MAX_WIDTH, indent="  "))
 
+    # Section 2a2: Live inner experiment dashboard on Layer-2 outer RSI sessions.
+    is_root = getattr(app, "is_root_view", True)
+    inner_pulse = read_inner_experiment_pulse(app.session_directory) if is_root else None
+    if inner_pulse is not None:
+        if parts:
+            parts.append(Text(""))
+        parts.extend(render_inner_experiment_pulse(details, inner_pulse))
+
     # Section 2b: Subordinate subworkflows and task sessions.
-    inner_sessions = (
-        getattr(app, "root_inner_sessions", ()) if getattr(app, "is_root_view", True) else ()
-    )
+    inner_sessions = getattr(app, "root_inner_sessions", ()) if is_root else ()
     if inner_sessions:
         if parts:
             parts.append(Text(""))
@@ -432,6 +443,32 @@ def render_overview_digest(
                 )
                 pills.append(best_pill)
 
+    resources = read_resource_telemetry(app.session_directory, app.items)
+    if resources.configured_count > 0:
+        res_pill = Text()
+        res_pill.append(f"{app.tr('Compute slots')} ", style="dim")
+        res_txt = (
+            app.tr("{online} online · {busy} in use ({total} total)").format(
+                online=resources.online_count,
+                busy=resources.in_use_count,
+                total=resources.configured_count,
+            )
+            if resources.configured_count != resources.online_count
+            else app.tr("{online} online · {busy} in use").format(
+                online=resources.online_count,
+                busy=resources.in_use_count,
+            )
+        )
+        res_pill.append(
+            res_txt,
+            style=Style(
+                color=COLOR_GREEN if resources.in_use_count > 0 else COLOR_SKY,
+                bold=resources.in_use_count > 0,
+                meta={"@click": "app.open_detail_tab('cost-tab')"},
+            ),
+        )
+        pills.append(res_pill)
+
     shared_entries = getattr(app, "shared_entries", ())
     msg_total = sum(e.message_count for e in shared_entries if e.is_message_channel)
     shared_files_total = sum(1 for e in shared_entries if not e.is_message_channel)
@@ -469,6 +506,157 @@ def render_overview_digest(
             bar.append("   ·   ", style="dim")
         bar.append_text(pill)
     return bar
+
+
+def render_inner_experiment_pulse(
+    details: ProgressDetails,
+    pulse: InnerExperimentPulse,
+) -> list[RenderableType]:
+    """Render live inner experiment frontier metrics, GPU slots, and active runs on Layer-2 `Overview`."""
+    app = details.app
+    subtitle = f"{pulse.session_name} · " + app.tr("{mature} mature / {total} nodes").format(
+        mature=pulse.mature_count,
+        total=pulse.total_count,
+    )
+    heading, expanded = details.collapsible_section_heading(
+        app.tr("Live experiments"),
+        section_key="overview:inner_pulse",
+        subtitle=subtitle,
+    )
+    blocks: list[RenderableType] = [heading]
+    if not expanded:
+        return blocks
+
+    ret_node = pulse.observing_candidate_id or ""
+    open_meta = {"@click": f"app.open_inner_session({pulse.session_name!r}, {ret_node!r})"}
+    strip = ProseText()
+    strip.append(
+        f"● {pulse.session_name}",
+        style=Style(color=COLOR_SKY, bold=True, meta=open_meta),
+    )
+    if pulse.observing_candidate_id:
+        strip.append("  ·  ", style="dim")
+        strip.append(
+            app.tr("Active workflow #{cid}").format(cid=pulse.observing_candidate_id),
+            style=Style(
+                color=COLOR_BLUE,
+                meta={"@click": f"app.jump_to_node({pulse.observing_candidate_id!r}, 'proposal')"},
+            ),
+        )
+    stat_bits: list[str] = []
+    if pulse.mature_count > 0:
+        stat_bits.append(app.tr("{count} mature").format(count=pulse.mature_count))
+    if pulse.experimenting_count > 0:
+        stat_bits.append(app.tr("{count} running").format(count=pulse.experimenting_count))
+    if pulse.pending_review_count > 0:
+        stat_bits.append(app.tr("{count} awaiting review").format(count=pulse.pending_review_count))
+    if pulse.queued_count > 0:
+        stat_bits.append(app.tr("{count} queued").format(count=pulse.queued_count))
+    if stat_bits:
+        strip.append("  ·  ", style="dim")
+        strip.append(" · ".join(stat_bits))
+    strip.append("   ")
+    strip.append(
+        app.tr("Open experiments →"),
+        style=Style(color=COLOR_BLUE, bold=True, meta=open_meta),
+    )
+    blocks.append(MaxWidthBlock(strip, max_width=TABLE_MAX_WIDTH, indent="  "))
+
+    if pulse.frontier_metrics:
+        mtable = Table(
+            box=None,
+            padding=(0, 2),
+            collapse_padding=True,
+            show_edge=False,
+            header_style="dim",
+        )
+        mtable.add_column(app.tr("Condition / Metric"), no_wrap=True)
+        mtable.add_column(app.tr("#0 Baseline"), justify="right", no_wrap=True)
+        mtable.add_column(app.tr("Best valid"), justify="right", no_wrap=True)
+        mtable.add_column(app.tr("Change"), justify="right", no_wrap=True)
+        mtable.add_column(app.tr("Node"), no_wrap=True)
+        for row in pulse.frontier_metrics:
+            unit_short = compact_metric_unit(row.unit) or row.unit
+            unit_suffix = f" {unit_short}" if unit_short else ""
+            label_txt = f"{row.condition} · {row.metric}" if row.condition else row.metric
+            base_str = (
+                f"{format_overview_number(row.baseline_value)}{unit_suffix}"
+                if row.baseline_value is not None
+                else "—"
+            )
+            best_str = f"{format_overview_number(row.best_value)}{unit_suffix}"
+            if row.gain_pct is not None and abs(row.gain_pct) >= 0.05:
+                gain_style = f"bold {COLOR_GREEN}" if row.gain_pct > 0 else COLOR_ROSE
+                gain_cell = Text(format_improvement_percent(row.gain_pct), style=gain_style)
+                best_style = f"bold {COLOR_GREEN}" if row.gain_pct > 0 else ""
+            else:
+                gain_cell = Text("—", style="dim")
+                best_style = "dim" if row.best_item_id == BASELINE_ID else ""
+            node_cell = Text(no_wrap=True)
+            if row.best_item_id == BASELINE_ID:
+                node_cell.append("#0", style="dim")
+                if row.best_new_item_id and row.best_new_value is not None:
+                    mark = "✓" if row.best_new_mature else "◌"
+                    new_val = format_overview_number(row.best_new_value)
+                    node_cell.append(" · ", style="dim")
+                    node_cell.append(
+                        f"{app.tr('new')} {mark} #{row.best_new_item_id} ({new_val})",
+                        style=Style(
+                            color=COLOR_BLUE if row.best_new_mature else COLOR_SKY,
+                            meta=open_meta,
+                        ),
+                    )
+            elif row.best_item_mature:
+                node_cell.append(
+                    f"✓ #{row.best_item_id}",
+                    style=Style(color=COLOR_GREEN, bold=True, meta=open_meta),
+                )
+            else:
+                node_cell.append(
+                    f"◌ #{row.best_item_id} ({app.tr('awaiting review')})",
+                    style=Style(color=COLOR_SKY, meta=open_meta),
+                )
+            mtable.add_row(
+                Text(label_txt),
+                Text(base_str, style="dim"),
+                Text(best_str, style=best_style),
+                gain_cell,
+                node_cell,
+            )
+        blocks.append(MaxWidthBlock(mtable, max_width=TABLE_MAX_WIDTH, indent="  "))
+
+    if pulse.active_feed:
+        avail_w = max(48, min(TABLE_MAX_WIDTH, details.available_content_width()) - 4)
+        for feed in pulse.active_feed[:5]:
+            line = Text(no_wrap=True)
+            if feed.status == "experimenting":
+                glyph, st_lbl, st_color = "●", app.tr("Running"), COLOR_SKY
+            elif feed.status == "pending_confirmation" or feed.has_valid_measurements:
+                glyph, st_lbl, st_color = "◌", app.tr("Awaiting review"), COLOR_GREEN
+            elif feed.status == "queued_for_experiment":
+                glyph, st_lbl, st_color = "◷", app.tr("Queued"), COLOR_AMBER
+            else:
+                glyph, st_lbl, st_color = "●", app.tr("Exploring"), "dim"
+            line.append(
+                f"{glyph} #{feed.item_id} ",
+                style=Style(
+                    color=st_color if st_color != "dim" else COLOR_BLUE, bold=True, meta=open_meta
+                ),
+            )
+            line.append(st_lbl, style=st_color)
+            meta_bits: list[str] = []
+            if feed.leased_units:
+                meta_bits.append(", ".join(feed.leased_units))
+            if feed.owner:
+                meta_bits.append(feed.owner)
+            if meta_bits:
+                line.append(f" ({' · '.join(meta_bits)})", style="dim")
+            line.append("  ")
+            rem = max(12, avail_w - display_cell_len(line.plain))
+            title_snip, _ = summarize_lead_text(" ".join(feed.name.split()), rem)
+            line.append(title_snip)
+            blocks.append(MaxWidthBlock(line, max_width=TABLE_MAX_WIDTH, indent="  "))
+    return blocks
 
 
 def active_benchmark_conditions(

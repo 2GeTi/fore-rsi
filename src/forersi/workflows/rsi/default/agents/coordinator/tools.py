@@ -59,11 +59,24 @@ async def submit_task(
 
 async def steer_supervisor(
     note: RequiredText,
+    interpreted_intent: str | None = None,
+    expanded_checks: list[str] | None = None,
     *,
     workflow: RsiDefaultWorkflow,
 ) -> dict[str, str]:
-    """Deliver an immediate operator steering instruction or inner-session focus update to Supervisor."""
-    return await steer_lead_member_tool(note, workflow=workflow)
+    """Deliver an immediate operator steering instruction with deep intent interpretation to Supervisor.
+
+    Users often give brief, casual feedback pointing at one visible symptom. Pass the user's exact
+    words in `note`, explain the deeper underlying motivation and quality bar in `interpreted_intent`,
+    and expand implied sibling surfaces, symmetric lifecycle paths, and acceptance checks in
+    `expanded_checks` so `shared/operator_intent.md` guides `Supervisor` and blind `Checker` cleanly.
+    """
+    return await steer_lead_member_tool(
+        note,
+        interpreted_intent=interpreted_intent,
+        expanded_checks=expanded_checks,
+        workflow=workflow,
+    )
 
 
 async def resume_workflow(*, workflow: RsiDefaultWorkflow) -> dict[str, object]:

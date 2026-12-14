@@ -50,6 +50,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
     TaskPoolWorkflow,
     commit_coordinator_task_submission,
+    record_operator_intent,
 )
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
@@ -609,11 +610,32 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         self.save_checkpoint()
         self.notify_operator_interrupt()
 
-    async def deliver_lead_steering(self, note: str) -> None:
-        """Deliver an operator steering note to `lead_role_cls` immediately or buffer for next turn."""
+    async def deliver_lead_steering(
+        self,
+        note: str,
+        *,
+        interpreted_intent: str | None = None,
+        expanded_checks: list[str] | None = None,
+    ) -> None:
+        """Persist verbatim + interpreted/expanded intent to `shared/operator_intent.md` and wake lead."""
+        cleaned = note.strip()
+        record_operator_intent(
+            self.session_directory,
+            source="Operator steering (`Coordinator`)",
+            note=cleaned,
+            interpreted_intent=interpreted_intent,
+            expanded_checks=expanded_checks,
+        )
+        msg_parts = [f"[Operator steering] {cleaned}"]
+        if interpreted_intent and interpreted_intent.strip():
+            msg_parts.append(f"Interpreted intent: {interpreted_intent.strip()}")
+        if expanded_checks:
+            clean_list = [c.strip() for c in expanded_checks if c and c.strip()]
+            if clean_list:
+                msg_parts.append("Expanded checks: " + "; ".join(clean_list))
         await self.wake_lead_member(
             "operator_steering",
-            f"[Operator steering] {note.strip()}",
+            "\n".join(msg_parts),
             steer=True,
         )
 
@@ -796,6 +818,8 @@ async def submit_lead_checker_task(
 async def steer_lead_member_tool(
     note: str,
     *,
+    interpreted_intent: str | None = None,
+    expanded_checks: list[str] | None = None,
     workflow: LeadCheckerPoolWorkflow[Any],
 ) -> dict[str, str]:
     """Validate active task state and deliver an operator steering note to `workflow.lead_role_cls`."""
@@ -805,5 +829,9 @@ async def steer_lead_member_tool(
     if workflow.task.current_task is None or workflow.task.submissions_closed:
         raise ToolError(f"Submit a task with `submit_task` before steering {lead_role}.")
     await workflow.activate_from_coordinator()
-    await workflow.deliver_lead_steering(note)
+    await workflow.deliver_lead_steering(
+        note,
+        interpreted_intent=interpreted_intent,
+        expanded_checks=expanded_checks,
+    )
     return {"steered": note}

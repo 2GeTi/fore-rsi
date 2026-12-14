@@ -119,6 +119,14 @@ class SupervisionTurnDecision(BaseModel):
         default=None,
         description="Exact string from `constraints.stop_conditions` when `action='finish'` satisfies one.",
     )
+    continue_immediately: bool = Field(
+        default=False,
+        description=(
+            "When `True` on `action='promote_candidate'` or `action='retire_candidate'`, wake "
+            "`Supervisor` immediately after settlement (`0s` delay) to branch and deploy the next "
+            "stage from a `'mature'` parent."
+        ),
+    )
 
 
 async def create_workflow_candidate(
@@ -200,7 +208,16 @@ async def create_workflow_candidate(
             )
         parent_ids = list(dict.fromkeys(raw_parents or [BASELINE_ID]))
         for pid in parent_ids:
-            require_candidate_item(workflow, pid)
+            parent_item = require_candidate_item(workflow, pid)
+            if parent_item.status != "mature":
+                raise ToolError(
+                    f"Parent workflow #{pid} has status {parent_item.status!r} (only 'mature' "
+                    f"workflows may be branched). Refine #{pid} in place inside "
+                    f"`{parent_item.code_workspace_path}`, promote a verified #{pid} to 'mature' "
+                    "first via `submit_supervision_turn(action='promote_candidate', "
+                    f"candidate_id={pid!r}, continue_immediately=True)`, or retire a falsified "
+                    "draft and branch from a 'mature' ancestor."
+                )
 
     try:
         submission = ExplorationSubmission(
@@ -297,8 +314,6 @@ async def create_workflow_candidate(
             register_managed=True,
         )
     if assigned_id == BASELINE_ID:
-        for ref in workflow.reference_sessions:
-            workflow.record_candidate_inner_session(BASELINE_ID, ref.name)
         workflow.checkpoint.cold_start_baseline = not is_seeded_baseline
     if not is_seeded_baseline:
         supervisor.active_candidate_id = assigned_id

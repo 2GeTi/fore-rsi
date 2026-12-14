@@ -18,6 +18,10 @@ from forersi.workflow_runtimes.session_monitor import (
     build_monitored_session_context,
 )
 from forersi.workflow_runtimes.task import TaskRevision
+from forersi.workflow_runtimes.task_pool_workflow import (
+    coordinator_transcript_paths,
+    operator_intent_file_path,
+)
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
 
@@ -113,9 +117,15 @@ class SupervisorAgent(BaseAgent):
             pre_deadline_woken="approaching_outer_time_budget" in wake_reasons,
         )
         self.workflow.checkpoint.current_stage = str(rsi_stage["stage"])
+        outer_intent = operator_intent_file_path(self.workflow.session_directory)
         context = {
             "revision": revision.revision_number,
             "task_file": revision.revision_file_path.resolve(),
+            "operator_intent_path": outer_intent,
+            "operator_intent_exists": outer_intent.is_file(),
+            "coordinator_transcript_paths": coordinator_transcript_paths(
+                self.workflow.session_directory
+            ),
             "wake_reasons": wake_reasons,
             "rsi_stage": rsi_stage,
             "inner_snapshot": inner_snapshot.to_dict() if inner_snapshot is not None else None,

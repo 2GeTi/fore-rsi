@@ -28,9 +28,11 @@ __all__ = [
     "OUTER_MULTIPLEXER_ENV_VARS",
     "PREFERRED_MACOS_GPU_TERMINALS",
     "TuiRunner",
+    "ensure_forersi_ghostty_bundle",
     "inside_forersi_pane",
     "maybe_handoff_to_gpu_terminal",
     "nested_forersi_blocked",
+    "resolve_forersi_macos_icon",
     "sanitized_terminal_env",
 ]
 
@@ -218,6 +220,128 @@ def sanitized_terminal_env(
     return env
 
 
+def resolve_forersi_macos_icon() -> Path | None:
+    """Locate the ForeRSI macOS Dock icon PNG from user config or packaged TUI assets."""
+    user_override = user_config_dir() / "forersi-macos-icon.png"
+    if user_override.is_file():
+        return user_override
+    packaged = Path(__file__).resolve().parent / "assets" / "forersi-macos-icon.png"
+    if packaged.is_file():
+        return packaged
+    return None
+
+
+def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = None) -> Path:
+    """Materialize a zero-copy APFS `ForeRSI.app` wrapper over `Ghostty.app` so macOS Dock says `ForeRSI`."""
+    import plistlib
+    import shutil
+    import tempfile
+
+    info_src = ghostty_app / "Contents" / "Info.plist"
+    if not info_src.is_file():
+        return ghostty_app
+    resolved_icon = icon_png if (icon_png and icon_png.is_file()) else resolve_forersi_macos_icon()
+    try:
+        info_st = info_src.stat()
+        icon_mtime = resolved_icon.stat().st_mtime_ns if resolved_icon is not None else 0
+    except OSError:
+        return ghostty_app
+
+    bundle_dir = user_state_dir() / "ForeRSI.app"
+    stamp_path = bundle_dir / "Contents" / ".forersi-stamp"
+    stamp = f"{info_st.st_mtime_ns}:{info_st.st_size}:{icon_mtime}\n"
+    try:
+        if (
+            (bundle_dir / "Contents" / "MacOS" / "ghostty").is_file()
+            and stamp_path.is_file()
+            and stamp_path.read_text(encoding="utf-8") == stamp
+        ):
+            return bundle_dir
+    except OSError:
+        pass
+
+    tmp_bundle = bundle_dir.with_name("ForeRSI.app.tmp")
+    try:
+        bundle_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(tmp_bundle, ignore_errors=True)
+        clone_res = subprocess.run(
+            ["cp", "-cR", str(ghostty_app), str(tmp_bundle)],
+            capture_output=True,
+            check=False,
+        )
+        if clone_res.returncode != 0:
+            shutil.rmtree(tmp_bundle, ignore_errors=True)
+            subprocess.run(
+                ["cp", "-R", str(ghostty_app), str(tmp_bundle)],
+                capture_output=True,
+                check=True,
+            )
+
+        tmp_info_path = tmp_bundle / "Contents" / "Info.plist"
+        plist_data = plistlib.loads(tmp_info_path.read_bytes())
+        if not isinstance(plist_data, dict):
+            shutil.rmtree(tmp_bundle, ignore_errors=True)
+            return ghostty_app
+        plist_data["CFBundleName"] = "ForeRSI"
+        plist_data["CFBundleDisplayName"] = "ForeRSI"
+
+        if resolved_icon is not None:
+            with tempfile.TemporaryDirectory() as td:
+                iconset = Path(td) / "ForeRSI.iconset"
+                iconset.mkdir()
+                for sz in (16, 32, 128, 256, 512):
+                    subprocess.run(
+                        [
+                            "sips",
+                            "-z",
+                            str(sz),
+                            str(sz),
+                            str(resolved_icon),
+                            "--out",
+                            str(iconset / f"icon_{sz}x{sz}.png"),
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                    sz2 = sz * 2
+                    subprocess.run(
+                        [
+                            "sips",
+                            "-z",
+                            str(sz2),
+                            str(sz2),
+                            str(resolved_icon),
+                            "--out",
+                            str(iconset / f"icon_{sz}x{sz}@2x.png"),
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                icns_out = tmp_bundle / "Contents" / "Resources" / "ForeRSI.icns"
+                subprocess.run(
+                    ["iconutil", "-c", "icns", str(iconset), "-o", str(icns_out)],
+                    check=True,
+                    capture_output=True,
+                )
+            plist_data["CFBundleIconFile"] = "ForeRSI"
+            plist_data.pop("CFBundleIconName", None)
+
+        tmp_info_path.write_bytes(plistlib.dumps(plist_data))
+        (tmp_bundle / "Contents" / ".forersi-stamp").write_text(stamp, encoding="utf-8")
+        subprocess.run(["xattr", "-cr", str(tmp_bundle)], check=False, capture_output=True)
+        subprocess.run(
+            ["codesign", "--force", "--deep", "--sign", "-", str(tmp_bundle)],
+            check=True,
+            capture_output=True,
+        )
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        tmp_bundle.rename(bundle_dir)
+        return bundle_dir
+    except (OSError, subprocess.SubprocessError, ValueError):
+        shutil.rmtree(tmp_bundle, ignore_errors=True)
+        return ghostty_app
+
+
 def resolve_macos_gpu_terminal_app(preference: str) -> tuple[str, Path] | None:
     """Locate an installed macOS GPU terminal (`Ghostty -> Kitty -> iTerm2`) matching `preference`."""
     roots = (Path("/Applications"), Path.home() / "Applications")
@@ -231,8 +355,8 @@ def resolve_macos_gpu_terminal_app(preference: str) -> tuple[str, Path] | None:
     return None
 
 
-def ghostty_has_explicit_theme() -> bool:
-    """Return True when the user's Ghostty config already sets `theme` or `background`."""
+def ghostty_configured_keys() -> frozenset[str]:
+    """Return the set of explicitly configured keys in the user's Ghostty config files."""
     candidates = (
         Path.home()
         / "Library"
@@ -243,6 +367,7 @@ def ghostty_has_explicit_theme() -> bool:
         Path.home() / ".config" / "ghostty" / "config.ghostty",
         Path.home() / ".config" / "ghostty" / "config",
     )
+    keys: set[str] = set()
     for path in candidates:
         if not path.is_file():
             continue
@@ -252,11 +377,41 @@ def ghostty_has_explicit_theme() -> bool:
                 if not stripped or stripped.startswith("#") or "=" not in stripped:
                     continue
                 key, val = stripped.split("=", 1)
-                if key.strip() in ("theme", "background") and val.strip():
-                    return True
+                if key.strip() and val.strip():
+                    keys.add(key.strip())
         except OSError:
             continue
-    return False
+    return frozenset(keys)
+
+
+def apple_terminal_font_size() -> float | None:
+    """Read the default font point size from `com.apple.Terminal.plist` (`Basic` is `11.0`)."""
+    import plistlib
+
+    plist_path = Path.home() / "Library" / "Preferences" / "com.apple.Terminal.plist"
+    if not plist_path.is_file():
+        return None
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+        if not isinstance(data, dict):
+            return None
+        prof_name = str(data.get("Default Window Settings") or "Basic")
+        settings = data.get("Window Settings")
+        prof = settings.get(prof_name) if isinstance(settings, dict) else None
+        font_blob = prof.get("Font") if isinstance(prof, dict) else None
+        if not isinstance(font_blob, bytes):
+            return None
+        archived = plistlib.loads(font_blob)
+        objs = archived.get("$objects") if isinstance(archived, dict) else None
+        if isinstance(objs, list):
+            for obj in objs:
+                if isinstance(obj, dict) and isinstance(obj.get("NSSize"), int | float):
+                    size = float(obj["NSSize"])
+                    if 8.0 <= size <= 28.0:
+                        return size
+    except Exception:
+        return None
+    return None
 
 
 def calling_apple_terminal_is_light() -> bool:
@@ -319,14 +474,43 @@ def maybe_handoff_to_gpu_terminal(
 
     try:
         if kind == "ghostty":
+            configured_keys = ghostty_configured_keys()
             ghostty_args = [
                 f"--working-directory={cwd}",
                 "--confirm-close-surface=false",
+                "--auto-update=off",
             ]
+            if "font-thicken" not in configured_keys:
+                ghostty_args.extend(
+                    [
+                        "--font-thicken=true",
+                        "--font-thicken-strength=85",
+                    ]
+                )
+            if (
+                "font-size" not in configured_keys
+                and term_program == "Apple_Terminal"
+                and (native_pt := apple_terminal_font_size()) is not None
+            ):
+                pt_str = (
+                    str(int(native_pt))
+                    if abs(native_pt - round(native_pt)) < 0.05
+                    else f"{native_pt:.1f}"
+                )
+                ghostty_args.append(f"--font-size={pt_str}")
+            custom_icon = resolve_forersi_macos_icon()
+            if custom_icon is not None and "macos-custom-icon" not in configured_keys:
+                ghostty_args.extend(
+                    [
+                        "--macos-icon=custom",
+                        f"--macos-custom-icon={custom_icon}",
+                    ]
+                )
+            launch_bundle = ensure_forersi_ghostty_bundle(app_path, custom_icon)
             if (
                 term_program == "Apple_Terminal"
                 and calling_apple_terminal_is_light()
-                and not ghostty_has_explicit_theme()
+                and not ({"theme", "background"} & configured_keys)
             ):
                 ghostty_args.extend(
                     [
@@ -347,7 +531,7 @@ def maybe_handoff_to_gpu_terminal(
                 [
                     "open",
                     "-na",
-                    str(app_path),
+                    str(launch_bundle),
                     "--args",
                     *ghostty_args,
                     "-e",
@@ -357,7 +541,8 @@ def maybe_handoff_to_gpu_terminal(
                 ],
                 check=True,
             )
-            return f"Ghostty ({session_name})"
+            display_app = "ForeRSI" if launch_bundle.name == "ForeRSI.app" else "Ghostty"
+            return f"{display_app} ({session_name})"
         if kind == "kitty":
             subprocess.run(
                 [

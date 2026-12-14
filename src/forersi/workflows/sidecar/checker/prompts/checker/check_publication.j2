@@ -7,6 +7,7 @@ Audit the active publication / completion batch ({{ candidates | length }} item(
 - Target session root: `{{ target_session_dir }}` (ExplorationPool DB: `{{ exploration_database }}`)
 {% if target_profile_path %}- Target profile: `{{ target_profile_path }}`
 {% endif %}{% if runbook_path %}- Experiment runbook: `{{ runbook_path }}`
+{% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator intent & extrapolated verification ledger: `{{ operator_intent_path }}`
 {% endif %}{% if stop_conditions %}- Whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
 {% endif %}{% if conversation_records %}- Primary member transcripts: {% for member, info in conversation_records.items() %}`{{ member }}` ({% for p in info[1] %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}){% if not loop.last %}; {% endif %}{% endfor %}
 {% endif %}
@@ -28,6 +29,6 @@ Current ExplorationPool lineage:
 {% endfor %}
 
 Re-anchor your blind audit on primary evidence, architectural elegance, causal attribution, and forward logical prediction:
-1. Read `{{ task_file }}`, every candidate's full `diff -ru` across all `parent_workspaces`, `record.md`, and raw `artifacts/` directly. Verify `#0` evaluation rulers and candidate runs have full sample/request/token completion parity without survivorship-bias truncation, data leakage, or artificial preset caps (setting `approved=false` and `invalidate_measurements=true` whenever recorded metrics come from a truncated or broken evaluation).
+1. Read `{{ task_file }}`{% if operator_intent_path is defined and operator_intent_path %}, `{{ operator_intent_path }}`{% endif %}, every candidate's full `diff -ru` across all `parent_workspaces`, `record.md`, and raw `artifacts/` directly. Reject superficial verification: confirm `#0` evaluation rulers and candidate runs have full sample/request/token completion parity without survivorship-bias truncation, data leakage, or artificial preset caps (setting `approved=false` and `invalidate_measurements=true` whenever recorded metrics come from a truncated or broken evaluation), and verify every symmetric sibling path and recorded or extrapolated operator expectation holds end to end.
 2. Check structural cleanliness and causal attribution: confirm changes live cleanly in their owning modules without cumulative patch-stacking, dead scaffolding, or un-ablated regressions across sibling conditions. Approve (`approved=true`) both `status="valid"` condition breakthroughs (`adopted_conditions=[...]`) and verified higher-ceiling component/architectural or evaluation-turnaround foundations (`adopted_conditions=[]`), and reject (`approved=false`) when invariants break, multi-parent merges drop a parent's win, or orthogonal `mature` wins remain unmerged on a whole-task `is_finish` claim.
 3. Submit one `PublicationVerdict` per batch item via `{{ tool }}(verdicts=[...], stop_confirmation=...)`, populating `stop_confirmation` only when approving an `is_finish=true` item that demonstrably satisfies an exact string in `stop_conditions`.

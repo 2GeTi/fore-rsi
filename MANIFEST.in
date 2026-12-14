@@ -8,6 +8,7 @@ recursive-include docs/assets *.png *.svg
 recursive-include tasks *.md
 graft src/forersi/workflows
 recursive-include src/forersi/reporting/templates *.j2
+recursive-include src/forersi/ui/tui/assets *.png
 recursive-include src/forersi/workflow_runtimes/templates *.md
 include terminal/Cargo.toml terminal/Cargo.lock terminal/build.rs
 include terminal/rust-toolchain.toml terminal/.cargo/config.toml

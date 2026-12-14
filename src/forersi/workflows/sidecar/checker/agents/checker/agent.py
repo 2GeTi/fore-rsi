@@ -173,6 +173,7 @@ class CheckerAgent(BaseAgent):
             target_shared = (target_session_dir / "shared").resolve()
             target_profile = target_shared / "target_profile.md"
             runbook_path = target_shared / "experiment_runbook.md"
+            operator_intent = target_shared / "operator_intent.md"
             context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
@@ -183,6 +184,7 @@ class CheckerAgent(BaseAgent):
                 "has_finish_claim": any(spec.is_finish for spec in specs),
                 "target_profile_path": target_profile if target_profile.is_file() else None,
                 "runbook_path": runbook_path if runbook_path.is_file() else None,
+                "operator_intent_path": operator_intent if operator_intent.is_file() else None,
                 "conversation_records": dict(conversation_records or {}),
                 "pool_items": target_pool.list(),
                 "tool": PublicationCheck.tool_name,

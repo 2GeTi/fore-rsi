@@ -530,6 +530,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel", show=False),
+        Binding("b", "cancel", "Cancel", show=False),
     ]
 
     DEFAULT_CSS = """

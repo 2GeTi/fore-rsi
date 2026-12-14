@@ -283,6 +283,11 @@ async def run_readonly_publication_audit(
         "has_finish_claim": spec.is_finish,
         "target_profile_path": target_profile if target_profile.is_file() else None,
         "runbook_path": runbook_path if runbook_path.is_file() else None,
+        "operator_intent_path": (
+            intent_p
+            if (intent_p := (target_dir / "shared" / "operator_intent.md").resolve()).is_file()
+            else None
+        ),
         "conversation_records": conversation_records,
         "pool_items": target_pool.list(),
         "tool": PublicationCheck.tool_name,

@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from forersi.config import WorkflowConfig
-from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_KIND,
@@ -120,7 +119,7 @@ def resolve_node_inner_sessions(
     output_root = session_root.parent.resolve()
     workspaces_root = (session_root / WorkflowConfig.WORKSPACES_DIR_NAME).resolve()
 
-    node_ids, ws_path_to_id, baseline_item = index_node_workspaces(items)
+    node_ids, ws_path_to_id = index_node_workspaces(items)
     subworkflows = (
         tuple(discovered_subworkflows)
         if discovered_subworkflows is not None
@@ -140,6 +139,7 @@ def resolve_node_inner_sessions(
         if sub.node_id and sub.node_id in node_ids:
             explicit_by_node.setdefault(sub.node_id, []).append(sub.name)
 
+    excluded_refs = excluded_reference_session_names(session_root, raw_checkpoint)
     collect_checkpoint_bindings(
         raw_checkpoint,
         session_root=session_root,
@@ -147,18 +147,18 @@ def resolve_node_inner_sessions(
         node_ids=node_ids,
         candidate_dirs=candidate_dirs,
         explicit_by_node=explicit_by_node,
+        excluded_names=excluded_refs,
     )
     if has_rsi_ckpt or has_workflow_workspace:
         with suppress(OSError):
             for sib in sorted(output_root.iterdir()):
-                if sib != session_root and (sib / "runtime" / "workflow.json").is_file():
+                if (
+                    sib != session_root
+                    and sib.name not in excluded_refs
+                    and (sib / "runtime" / "workflow.json").is_file()
+                ):
                     candidate_dirs.setdefault(sib.name, sib.resolve())
 
-    reference_by_node = collect_baseline_reference_bindings(
-        session_root=session_root,
-        output_root=output_root,
-        baseline_item=baseline_item,
-    )
     live_by_node, historical_by_node = classify_candidate_directories(
         candidate_dirs=candidate_dirs,
         subworkflow_by_name=subworkflow_by_name,
@@ -176,7 +176,6 @@ def resolve_node_inner_sessions(
             (True, live_by_node.get(cid, ())),
             (False, historical_by_node.get(cid, ())),
             (False, explicit_by_node.get(cid, ())),
-            (False, reference_by_node.get(cid, ())),
         ):
             for sname in bucket:
                 if sname in seen:
@@ -381,21 +380,18 @@ def format_inner_session_catalog_token(summaries: Sequence[InnerSessionSummary])
 
 def index_node_workspaces(
     items: Sequence[ExplorationItem],
-) -> tuple[set[str], dict[Path, str], ExplorationItem | None]:
-    """Build `(node_ids, resolved_workspace_to_id, baseline_item)` from `items`."""
+) -> tuple[set[str], dict[Path, str]]:
+    """Build `(node_ids, resolved_workspace_to_id)` from `items`."""
     node_ids: set[str] = set()
     ws_path_to_id: dict[Path, str] = {}
-    baseline_item: ExplorationItem | None = None
     for item in items:
         if not item.exploration_id:
             continue
         node_ids.add(item.exploration_id)
-        if item.exploration_id == BASELINE_ID:
-            baseline_item = item
         if item.code_workspace_path:
             with suppress(OSError):
                 ws_path_to_id[Path(item.code_workspace_path).resolve()] = item.exploration_id
-    return node_ids, ws_path_to_id, baseline_item
+    return node_ids, ws_path_to_id
 
 
 def resolve_session_ref_dir(
@@ -421,6 +417,44 @@ def resolve_session_ref_dir(
     return target_dir
 
 
+def excluded_reference_session_names(
+    session_root: Path,
+    raw_checkpoint: Mapping[str, Any] | None,
+) -> set[str]:
+    """Return CLI `--reference` archive names that are not managed child sessions of `session_root`."""
+    raw_wf = read_raw_workflow_record(session_root)
+    if not isinstance(raw_wf, Mapping):
+        return set()
+    ref_names: set[str] = set()
+    for key in ("references", "reference_sessions"):
+        raw_refs = raw_wf.get(key)
+        if not isinstance(raw_refs, list):
+            continue
+        for entry in raw_refs:
+            if isinstance(entry, Mapping):
+                nm = str(entry.get("name") or "").strip()
+                if nm:
+                    ref_names.add(nm)
+                raw_dir = str(entry.get("directory") or "").strip()
+                if raw_dir:
+                    ref_names.add(Path(raw_dir).name)
+            elif isinstance(entry, str) and entry.strip():
+                ref_names.add(Path(entry.strip()).name)
+    if not ref_names:
+        return set()
+    managed: set[str] = set()
+    if isinstance(raw_checkpoint, Mapping):
+        act = raw_checkpoint.get("active_inner_session")
+        if isinstance(act, str) and act.strip():
+            managed.add(Path(act.strip()).name)
+        mlist = raw_checkpoint.get("managed_inner_sessions")
+        if isinstance(mlist, list):
+            for item in mlist:
+                if isinstance(item, str) and item.strip():
+                    managed.add(Path(item.strip()).name)
+    return ref_names - managed
+
+
 def collect_checkpoint_bindings(
     raw_checkpoint: Mapping[str, Any] | None,
     *,
@@ -429,13 +463,15 @@ def collect_checkpoint_bindings(
     node_ids: set[str],
     candidate_dirs: dict[str, Path],
     explicit_by_node: dict[str, list[str]],
+    excluded_names: set[str] | None = None,
 ) -> None:
     """Populate `candidate_dirs` and `explicit_by_node` from `RsiCheckpoint` fields when present."""
     if not isinstance(raw_checkpoint, Mapping):
         return
     sub_root = (session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
+    skip_names = excluded_names or set()
 
-    def register_ref(raw_ref: str | None) -> str | None:
+    def register_ref(raw_ref: str | None, *, allow_excluded: bool = False) -> str | None:
         target_dir = resolve_session_ref_dir(
             raw_ref,
             session_root=session_root,
@@ -443,6 +479,8 @@ def collect_checkpoint_bindings(
             sub_root=sub_root,
         )
         if target_dir is None:
+            return None
+        if not allow_excluded and target_dir.name in skip_names:
             return None
         candidate_dirs.setdefault(target_dir.name, target_dir)
         return target_dir.name
@@ -456,52 +494,17 @@ def collect_checkpoint_bindings(
                     if isinstance(entry, str) and (sname := register_ref(entry)):
                         explicit_by_node.setdefault(cid, []).append(sname)
     active_ref = raw_checkpoint.get("active_inner_session")
-    active_name = register_ref(active_ref) if isinstance(active_ref, str) else None
+    active_name = (
+        register_ref(active_ref, allow_excluded=True) if isinstance(active_ref, str) else None
+    )
     managed_list = raw_checkpoint.get("managed_inner_sessions")
     if isinstance(managed_list, list):
         for entry in managed_list:
             if isinstance(entry, str):
-                register_ref(entry)
+                register_ref(entry, allow_excluded=True)
     obs_cid = str(raw_checkpoint.get("observing_candidate_id") or "").strip()
     if obs_cid in node_ids and active_name:
         explicit_by_node.setdefault(obs_cid, []).append(active_name)
-
-
-def collect_baseline_reference_bindings(
-    *,
-    session_root: Path,
-    output_root: Path,
-    baseline_item: ExplorationItem | None,
-) -> dict[str, list[str]]:
-    """Map `--reference` sessions matching `#0`'s workflow source onto `BASELINE_ID`."""
-    if baseline_item is None:
-        return {}
-    outer_raw_wf = read_raw_workflow_record(session_root)
-    if not isinstance(outer_raw_wf, Mapping):
-        return {}
-    raw_refs = outer_raw_wf.get("references")
-    if not isinstance(raw_refs, list):
-        return {}
-    base_source = (baseline_item.workflow_source or "").strip()
-    reference_by_node: dict[str, list[str]] = {}
-    for entry in raw_refs:
-        if not isinstance(entry, Mapping):
-            continue
-        ref_name = str(entry.get("name") or "").strip()
-        ref_dir_raw = str(entry.get("directory") or "").strip()
-        if not ref_name:
-            continue
-        ref_dir = Path(ref_dir_raw).resolve() if ref_dir_raw else (output_root / ref_name).resolve()
-        if ref_dir == session_root:
-            continue
-        ref_raw_wf = read_raw_workflow_record(ref_dir) if ref_dir.is_dir() else None
-        if ref_raw_wf is not None:
-            ref_wf_name = str(ref_raw_wf.get("workflow_name") or "").strip()
-            ref_wf_spec = str(ref_raw_wf.get("workflow_spec") or "").strip()
-            if base_source and base_source not in (ref_wf_name, ref_wf_spec):
-                continue
-        reference_by_node.setdefault(BASELINE_ID, []).append(ref_name)
-    return reference_by_node
 
 
 def match_workspace_node_id(

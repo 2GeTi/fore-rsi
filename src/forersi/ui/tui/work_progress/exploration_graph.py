@@ -101,7 +101,7 @@ BRIDGE_CROSS_GLYPH = "╪"
 SKIP_RAIL_GLYPH = "┄"
 EDGE_STYLE = "dim"
 SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-ANIMATION_INTERVAL_SECONDS = 0.09
+ANIMATION_INTERVAL_SECONDS = 0.07
 
 STATUS_GLYPHS: dict[DisplayStatus, str] = {
     "pending_confirmation": "◌",
@@ -820,10 +820,10 @@ class ExplorationGraph(CanvasPanScrollView):
             self.node_boxes[card.x, card.y + offset] = (card.width, line)
 
     def sync_animation_timer(self) -> None:
-        """Run the periodic animation timer only while at least one visible node is actively working."""
+        """Run the 14.3 FPS animation timer only while viewed by an active terminal client."""
         if self.anim_timer is None:
             return
-        if self.active_nodes and self.display:
+        if self.active_nodes and self.display and getattr(self.app, "viewer_active", True):
             self.anim_timer.resume()
         else:
             self.anim_timer.pause()
@@ -865,7 +865,11 @@ class ExplorationGraph(CanvasPanScrollView):
 
     def advance_animation(self) -> None:
         """Advance pre-baked comets and spinners ONLY on cards inside the visible viewport."""
-        if not self.active_nodes or not self.display:
+        if (
+            not self.active_nodes
+            or not self.display
+            or not getattr(self.app, "viewer_active", True)
+        ):
             if self.anim_timer is not None:
                 self.anim_timer.pause()
             return

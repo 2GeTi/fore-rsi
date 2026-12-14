@@ -34,10 +34,13 @@ from .i18n import (
     COLOR_AMBER,
     COLOR_BLUE,
     COLOR_GREEN,
+    COLOR_ROSE,
+    COLOR_SKY,
     display_harness_badge,
     localize_role_noun,
     localize_workgroup_name,
 )
+from .resource_status import ResourceTelemetrySnapshot, read_resource_telemetry
 
 if TYPE_CHECKING:
     from .details import ProgressDetails
@@ -52,7 +55,13 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     """Render a clean KPI strip, 6-column role/model tables, and collapsible member drill-down."""
     app = details.app
     budgets = app.task_budgets
-    if summary.is_empty and not budgets.has_any:
+    resources = read_resource_telemetry(app.session_directory, app.items)
+    if (
+        summary.is_empty
+        and not budgets.has_any
+        and resources.configured_count == 0
+        and resources.host.disk_total_gib <= 0.0
+    ):
         return Text(app.tr("No token or experiment usage recorded yet"), style="dim")
 
     parts: list[RenderableType] = []
@@ -120,6 +129,53 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             exp_pill.append(wall_str, style=COLOR_AMBER)
         kpi_pills.append(exp_pill)
 
+    if resources.configured_count > 0:
+        slot_pill = Text(no_wrap=True)
+        slot_pill.append(f"{app.tr('Compute slots')}  ", style="dim")
+        slot_style = f"bold {COLOR_GREEN}" if resources.in_use_count > 0 else COLOR_SKY
+        if resources.configured_count != resources.online_count:
+            slot_pill.append(
+                app.tr("{online} online · {busy} in use ({total} total)").format(
+                    online=resources.online_count,
+                    busy=resources.in_use_count,
+                    total=resources.configured_count,
+                ),
+                style=slot_style,
+            )
+        else:
+            slot_pill.append(
+                app.tr("{online} online · {busy} in use").format(
+                    online=resources.online_count,
+                    busy=resources.in_use_count,
+                ),
+                style=slot_style,
+            )
+        kpi_pills.append(slot_pill)
+
+    host = resources.host
+    if host.disk_total_gib > 0.0:
+        host_pill = Text(no_wrap=True)
+        host_pill.append(f"{app.tr('Local host')}  ", style="dim")
+        disk_style = (
+            f"bold {COLOR_ROSE}"
+            if host.disk_free_gib < 6.0
+            else (COLOR_AMBER if host.disk_free_gib < 12.0 else "")
+        )
+        ram_bit = (
+            f" · {host.ram_total_gib:.0f} GiB"
+            if host.ram_total_gib is not None and host.ram_total_gib >= 1.0
+            else ""
+        )
+        host_pill.append(
+            app.tr("{cores} cores{ram} · {free:.1f} GiB free").format(
+                cores=host.cpu_cores,
+                ram=ram_bit,
+                free=host.disk_free_gib,
+            ),
+            style=disk_style,
+        )
+        kpi_pills.append(host_pill)
+
     if kpi_pills:
         cfg_pill = Text(no_wrap=True)
         cfg_pill.append(
@@ -133,6 +189,24 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         kpi_pills.append(cfg_pill)
         max_kpi_width = min(TABLE_MAX_WIDTH, details.available_content_width())
         parts.extend(layout_kpi_pills(kpi_pills, max_width=max_kpi_width))
+
+    # Section 1a: Live experiment compute slots and local workstation resources.
+    if resources.configured_count > 0 or host.disk_total_gib > 0.0:
+        if parts:
+            parts.append(Text(""))
+        res_sub = (
+            f"{resources.source_session_name}"
+            if resources.is_delegated_inner
+            else (str(resources.configured_count) if resources.configured_count > 0 else "")
+        )
+        res_heading, res_expanded = details.collapsible_section_heading(
+            app.tr("Compute & local resources"),
+            section_key="cost:resources",
+            subtitle=res_sub,
+        )
+        parts.append(res_heading)
+        if res_expanded:
+            parts.extend(render_compute_and_host_section(details, resources))
 
     # Section 1b: Per-harness spend, optional cap, and live quota status.
     harness_keys = list(
@@ -273,6 +347,85 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         parts.extend(render_collapsible_members(details, summary))
 
     return Group(*parts)
+
+
+def render_compute_and_host_section(
+    details: ProgressDetails,
+    resources: ResourceTelemetrySnapshot,
+) -> list[RenderableType]:
+    """Render local workstation CPU/RAM/SSD headroom and per-slot experiment lease table."""
+    app = details.app
+    blocks: list[RenderableType] = []
+    host = resources.host
+    if host.disk_total_gib > 0.0:
+        host_line = Text()
+        host_line.append(f"{app.tr('Local machine')}  ", style="dim")
+        host_bits = [host.os_arch, app.tr("{cores} CPU cores").format(cores=host.cpu_cores)]
+        if host.ram_total_gib is not None and host.ram_total_gib >= 1.0:
+            host_bits.append(app.tr("{ram:.0f} GiB RAM").format(ram=host.ram_total_gib))
+        if host.load_1m is not None:
+            host_bits.append(app.tr("load {load:.1f}").format(load=host.load_1m))
+        host_line.append(" · ".join(host_bits))
+        host_line.append(" · ", style="dim")
+        disk_style = (
+            f"bold {COLOR_ROSE}"
+            if host.disk_free_gib < 6.0
+            else (COLOR_AMBER if host.disk_free_gib < 12.0 else COLOR_GREEN)
+        )
+        host_line.append(
+            app.tr("Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)").format(
+                free=host.disk_free_gib,
+                total=host.disk_total_gib,
+                used=host.disk_used_pct,
+            ),
+            style=disk_style,
+        )
+        blocks.append(MaxWidthBlock(host_line, max_width=TABLE_MAX_WIDTH, indent="  "))
+
+    if resources.deployment_summary:
+        dep_line = Text()
+        dep_line.append(f"{app.tr('Target environment')}  ", style="dim")
+        dep_line.append(resources.deployment_summary)
+        blocks.append(MaxWidthBlock(dep_line, max_width=TABLE_MAX_WIDTH, indent="  "))
+
+    if resources.slots:
+        table = Table(
+            box=None,
+            padding=(0, 2),
+            collapse_padding=True,
+            show_edge=False,
+            header_style="dim",
+        )
+        table.add_column(app.tr("Resource slot"), no_wrap=True)
+        table.add_column(app.tr("Status"), no_wrap=True)
+        table.add_column(app.tr("Active lease"), no_wrap=True)
+        table.add_column(app.tr("Specification"))
+        for slot in resources.slots:
+            if slot.state == "in_use":
+                st_cell = Text(f"● {app.tr('In use')}", style=f"bold {COLOR_GREEN}")
+                lease_bits = []
+                if slot.active_item_id:
+                    lease_bits.append(f"#{slot.active_item_id}")
+                if slot.active_owner:
+                    lease_bits.append(slot.active_owner)
+                lease_cell = Text(" · ".join(lease_bits) or "—", style=COLOR_SKY)
+                name_style = "bold"
+            elif slot.state == "online":
+                st_cell = Text(f"● {app.tr('Ready')}", style=COLOR_GREEN)
+                lease_cell = Text("—", style="dim")
+                name_style = ""
+            else:
+                st_cell = Text(f"○ {app.tr('Standby')}", style="dim")
+                lease_cell = Text("—", style="dim")
+                name_style = "dim"
+            table.add_row(
+                Text(slot.unit_id, style=name_style),
+                st_cell,
+                lease_cell,
+                Text(slot.spec or "—", style="dim"),
+            )
+        blocks.append(MaxWidthBlock(table, max_width=TABLE_MAX_WIDTH, indent="  "))
+    return blocks
 
 
 def build_harness_budget_table(

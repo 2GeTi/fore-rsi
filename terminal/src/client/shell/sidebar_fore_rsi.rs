@@ -134,10 +134,12 @@ enum NavigationRow<'a> {
     Group {
         label: &'a str,
         depth: u16,
+        inner_rail: bool,
     },
     Member {
         member: Member<'a>,
         depth: u16,
+        inner_rail: bool,
     },
     InnerSession {
         name: &'a str,
@@ -1059,16 +1061,14 @@ pub(super) fn render_progress_shortcuts(
         }
         if config.mouse_capture {
             if let Some(progress) = pane {
-                if viewed_inner.is_some() {
-                    if let Some(ref rdir) = root_dir {
-                        hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
-                            rect: brand_rect,
-                            progress_pane_id: progress.pane_id.clone(),
-                            root_session_dir: rdir.as_ref().to_owned(),
-                            inner_session: None,
-                            default_open: false,
-                        });
-                    }
+                if let Some(ref rdir) = root_dir {
+                    hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+                        rect: brand_rect,
+                        progress_pane_id: progress.pane_id.clone(),
+                        root_session_dir: rdir.as_ref().to_owned(),
+                        inner_session: None,
+                        default_open: false,
+                    });
                 } else if state.endpoints.len() > 1 {
                     hits.endpoint_agents.push((
                         brand_rect,
@@ -1129,12 +1129,7 @@ pub(super) fn render_progress_shortcuts(
                 .add_modifier(Modifier::BOLD),
         );
     } else {
-        if config.palette.surface0 != ratatui::style::Color::Reset {
-            buffer.set_style(row, Style::default().bg(config.palette.surface0));
-        }
-        let shortcut_style = Style::default()
-            .fg(config.palette.accent)
-            .add_modifier(Modifier::BOLD);
+        let shortcut_style = Style::default().fg(config.palette.accent);
         let marker_end = put_segment(buffer, row.x, row.y, row.right(), " ◈ ", shortcut_style);
         put_text(
             buffer,
@@ -1158,16 +1153,14 @@ pub(super) fn render_progress_shortcuts(
             Style::default().fg(config.palette.overlay1),
         );
     }
-    if viewed_inner.is_some() {
-        if let Some(rdir) = root_dir {
-            hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
-                rect: row,
-                progress_pane_id: pane.pane_id.clone(),
-                root_session_dir: rdir.into_owned(),
-                inner_session: None,
-                default_open: false,
-            });
-        }
+    if let Some(rdir) = root_dir {
+        hits.fore_rsi_view_switches.push(ForeRsiViewSwitchHit {
+            rect: row,
+            progress_pane_id: pane.pane_id.clone(),
+            root_session_dir: rdir.into_owned(),
+            inner_session: None,
+            default_open: false,
+        });
     } else if state.endpoints.len() > 1 {
         hits.endpoint_agents
             .push((row, state.active_endpoint_id.clone(), pane.pane_id.clone()));
@@ -1390,7 +1383,11 @@ fn navigation_rows<'a>(
         groups.sort_by_key(|(label, g)| (!g.has_entry, g.order.unwrap_or(u64::MAX), *label));
         for (label, mut group) in groups {
             if let Some(label) = label {
-                rows.push(NavigationRow::Group { label, depth });
+                rows.push(NavigationRow::Group {
+                    label,
+                    depth,
+                    inner_rail: false,
+                });
             }
             group.members.sort_by_key(|m| {
                 let member_key = workflow_member_sort_key(m.token(MEMBER_TOKEN));
@@ -1409,6 +1406,7 @@ fn navigation_rows<'a>(
                     .map(|member| NavigationRow::Member {
                         member,
                         depth: depth + u16::from(label.is_some()),
+                        inner_rail: false,
                     }),
             );
         }
@@ -1436,6 +1434,7 @@ fn navigation_rows<'a>(
             rows.push(NavigationRow::Group {
                 label: INNER_SESSIONS_GROUP_KEY,
                 depth: 0,
+                inner_rail: false,
             });
             for entry in catalog {
                 let default_open = entry.live || viewed_inner.as_deref() == Some(entry.name);
@@ -1467,7 +1466,11 @@ fn navigation_rows<'a>(
                         });
                         for (label, mut group) in groups {
                             if let Some(label) = label {
-                                rows.push(NavigationRow::Group { label, depth: 1 });
+                                rows.push(NavigationRow::Group {
+                                    label,
+                                    depth: 1,
+                                    inner_rail: true,
+                                });
                             }
                             group.members.sort_by_key(|m| {
                                 let member_key = workflow_member_sort_key(m.token(MEMBER_TOKEN));
@@ -1482,6 +1485,7 @@ fn navigation_rows<'a>(
                                 NavigationRow::Member {
                                     member,
                                     depth: 1 + u16::from(label.is_some()),
+                                    inner_rail: true,
                                 }
                             }));
                         }
@@ -1641,29 +1645,73 @@ fn render_row(
                 group_toggle,
             });
         }
-        NavigationRow::Group { label, depth } => {
+        NavigationRow::Group {
+            label,
+            depth,
+            inner_rail,
+        } => {
             let is_zh = context.config.fore_rsi && ui_language_is_chinese();
             let display_label = localized_group_label(label, is_zh);
-            let x = rect.x.saturating_add(depth.saturating_mul(2));
-            put_text(
-                buffer,
-                x,
-                rect.y,
-                rect.width.saturating_sub(x.saturating_sub(rect.x)),
-                &display_label,
-                Style::default()
-                    .fg(palette.overlay1)
-                    .add_modifier(Modifier::BOLD),
-            );
+            if *inner_rail {
+                put_segment(
+                    buffer,
+                    rect.x,
+                    rect.y,
+                    rect.right(),
+                    " │",
+                    Style::default()
+                        .fg(palette.overlay0)
+                        .add_modifier(Modifier::DIM),
+                );
+                let x = rect.x.saturating_add(3);
+                put_text(
+                    buffer,
+                    x,
+                    rect.y,
+                    rect.width.saturating_sub(x.saturating_sub(rect.x)),
+                    &display_label,
+                    Style::default().fg(palette.overlay1),
+                );
+            } else {
+                let x = rect.x.saturating_add(depth.saturating_mul(2));
+                put_text(
+                    buffer,
+                    x,
+                    rect.y,
+                    rect.width.saturating_sub(x.saturating_sub(rect.x)),
+                    &display_label,
+                    Style::default()
+                        .fg(palette.overlay1)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
         }
-        NavigationRow::Member { member, depth } => {
+        NavigationRow::Member {
+            member,
+            depth,
+            inner_rail,
+        } => {
             let is_zh = context.config.fore_rsi && ui_language_is_chinese();
             let Member {
                 pane,
                 agent,
                 tab_label,
             } = *member;
-            let indent = if *depth <= 1 {
+            if *inner_rail {
+                put_segment(
+                    buffer,
+                    rect.x,
+                    rect.y,
+                    rect.right(),
+                    " │",
+                    Style::default()
+                        .fg(palette.overlay0)
+                        .add_modifier(Modifier::DIM),
+                );
+            }
+            let indent = if *inner_rail {
+                4
+            } else if *depth <= 1 {
                 depth.saturating_mul(2)
             } else {
                 3 + depth.saturating_sub(2).saturating_mul(2)
@@ -1769,7 +1817,12 @@ fn render_row(
                 format!("{label} {}", compact_agent_state(state, is_zh))
             });
             if context.endpoint_active && pane.focused {
-                buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+                let hl_rect = if *inner_rail && rect.width > 2 {
+                    Rect::new(rect.x + 2, rect.y, rect.width - 2, rect.height)
+                } else {
+                    rect
+                };
+                buffer.set_style(hl_rect, Style::default().bg(palette.active_row_bg));
             }
             put_text(
                 buffer,
@@ -1907,14 +1960,31 @@ fn render_row(
             } else {
                 WORK_PROGRESS_LABEL
             };
-            if *focused {
-                buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
+            put_segment(
+                buffer,
+                rect.x,
+                rect.y,
+                rect.right(),
+                " │",
+                Style::default()
+                    .fg(palette.overlay0)
+                    .add_modifier(Modifier::DIM),
+            );
+            if *focused && rect.width > 2 {
+                buffer.set_style(
+                    Rect::new(rect.x + 2, rect.y, rect.width - 2, rect.height),
+                    Style::default().bg(palette.active_row_bg),
+                );
             }
-            let x = rect.x.saturating_add(3);
-            let marker = if *focused { "◉ " } else { "◈ " };
-            let marker_style = Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD);
+            let x = rect.x.saturating_add(2);
+            let marker = if *focused { " ◉ " } else { " ◈ " };
+            let marker_style = if *focused {
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.accent)
+            };
             let marker_end = put_segment(buffer, x, rect.y, rect.right(), marker, marker_style);
             let text_style = if *focused {
                 Style::default()
@@ -2025,11 +2095,31 @@ pub(crate) fn render_sidebar(
     let gaps = rows
         .iter()
         .enumerate()
-        .map(|(index, _)| {
-            u16::from(matches!(
-                rows.get(index + 1),
-                Some(NavigationRow::Workspace { .. } | NavigationRow::Group { depth: 0, .. })
-            ))
+        .map(|(index, cur)| {
+            let cur_in_inner = matches!(
+                cur,
+                NavigationRow::InnerProgress { .. }
+                    | NavigationRow::Group {
+                        inner_rail: true,
+                        ..
+                    }
+                    | NavigationRow::Member {
+                        inner_rail: true,
+                        ..
+                    }
+            );
+            u16::from(match rows.get(index + 1) {
+                Some(
+                    NavigationRow::Workspace { .. }
+                    | NavigationRow::Group {
+                        depth: 0,
+                        inner_rail: false,
+                        ..
+                    },
+                ) => true,
+                Some(NavigationRow::InnerSession { .. }) if cur_in_inner => true,
+                _ => false,
+            })
         })
         .collect::<Vec<_>>();
     let can_reveal = body.height > 1;

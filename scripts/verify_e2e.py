@@ -8428,6 +8428,86 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"Expected pre-deadline clamp ~{expected_clamped}s before 3600s expiry, got {clamped_t}s"
             )
 
+        # Verify operator-to-Coordinator steering persists durably to `shared/operator_intent.md`
+        # and surfaces via `operator_intent_path` for `Supervisor`, `Watchdog`, and blind `Checker`.
+        from forersi.workflow_runtimes.session_monitor import build_monitored_session_context
+        from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
+
+        await outer_wf.deliver_lead_steering(
+            "Verify every stage settles mature promptly and check all sibling UI states.",
+            interpreted_intent="Settle each verified milestone before branching further and audit sibling UI paths.",
+            expanded_checks="1. Promote verified candidates promptly.\n2. Audit running/paused and light/dark UI states.",
+        )
+        outer_wf.checkpoint.pending_feedback = None
+        outer_wf.checkpoint.pending_wake_reasons.clear()
+        outer_intent_file = operator_intent_file_path(outer_wf.session_directory)
+        outer_intent_body = (
+            outer_intent_file.read_text(encoding="utf-8") if outer_intent_file.is_file() else ""
+        )
+        outer_mon_ctx = build_monitored_session_context(
+            outer_wf.session_directory.parent,
+            outer_wf.session_directory.name,
+        )
+        if (
+            not outer_intent_file.is_file()
+            or "Verify every stage settles mature promptly" not in outer_intent_body
+            or "### Interpreted underlying intent" not in outer_intent_body
+            or "### Expanded symmetric & sibling checks" not in outer_intent_body
+            or not outer_mon_ctx
+            or outer_mon_ctx.get("operator_intent_path") != str(outer_intent_file)
+        ):
+            raise AssertionError(
+                f"Expected structured `shared/operator_intent.md` persistence & context exposure: {outer_intent_body!r}"
+            )
+
+        # Verify Jinja2 `| tojson` serializes Pydantic `ExperimentMetricResult` in Layer-2 `check_workflow.j2`.
+        from forersi.workflow_runtimes import ExperimentMetricResult
+
+        rendered_check_prompt = outer_wf.render_role_prompt(
+            "checker/check_workflow.j2",
+            {
+                "revision": ev_rev.revision_number,
+                "task_file": ev_rev.revision_file_path.resolve(),
+                "is_finish": False,
+                "candidate": outer_wf.exploration_pool.get("0"),
+                "record_path": outer_wf.session_directory / "record.md",
+                "analysis_summary": "Verified stage milestone.",
+                "experiment_summary": "Completed parity run.",
+                "proposed_measurements": [
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="output_throughput",
+                        value=312.5,
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        evidence="benchmark.json",
+                    )
+                ],
+                "confirmed_stop_condition": None,
+                "stop_conditions": (),
+                "active_inner_session": inner_live_name,
+                "output_directory": outer_wf.session_directory.parent.resolve(),
+                "managed_inner_sessions": (inner_live_name,),
+                "candidate_inner_sessions": {"0": [inner_live_name]},
+                "operator_intent_path": outer_intent_file,
+                "coordinator_transcript_paths": (),
+                "spend_telemetry": {},
+                "inner_snapshot": None,
+                "inner_context": None,
+                "baseline_path": outer_wf.baseline_workspace_path(),
+                "pool_items": outer_wf.exploration_pool.list(),
+                "tool": "submit_workflow_check",
+            },
+        )
+        if (
+            '"output_throughput"' not in rendered_check_prompt
+            or "312.5" not in rendered_check_prompt
+        ):
+            raise AssertionError(
+                f"Expected `check_workflow.j2` to serialize `ExperimentMetricResult` cleanly:\n{rendered_check_prompt}"
+            )
+
         # Drive unified `Supervisor` + independent `Checker` loop:
         # Round 1: `Supervisor` allocates `#1` via `create_workflow_candidate`, edits files in place,
         #          hot-switches `inner_live_dir`, and submits `promote_candidate` -> `Checker` rejects (`approved=False`).
@@ -8595,6 +8675,24 @@ async def verify_directory_workflow_and_live_switching() -> None:
             encoding="utf-8",
         )
 
+        # Unsettled (`exploring` / `experimenting`) parents must be rejected until settled `mature`.
+        from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+        rejected_unsettled_parent = False
+        try:
+            await create_workflow_candidate(
+                name="PrematureChild",
+                description="Must not chain off an unsettled draft before promote_candidate.",
+                parent_exploration_ids=[cid],
+                supervisor=supervisor,
+            )
+        except McpToolError as exc:
+            rejected_unsettled_parent = "only 'mature' workflows may be branched" in str(exc)
+        if not rejected_unsettled_parent:
+            raise AssertionError(
+                "Expected `create_workflow_candidate` to reject unsettled parent_exploration_ids."
+            )
+
         # Verify retiring a non-Git candidate workflow directory (`#2`) archives a compact
         # parent-relative unified diff (`workspace.patch`) instead of dumping unchanged files.
         retired_sub = await create_workflow_candidate(
@@ -8621,14 +8719,19 @@ async def verify_directory_workflow_and_live_switching() -> None:
             action="retire_candidate",
             candidate_id=retired_cid,
             analysis_summary="Falsified draft retired cleanly.",
+            continue_immediately=True,
         )
-        await execute_supervision_decision(
+        retire_done, retire_reasons = await execute_supervision_decision(
             outer_wf,
             ev_rev,
             retire_decision,
             supervisor=supervisor,
             checker=rsi_checker,
         )
+        if retire_done or retire_reasons != ("candidate_retired_continue",):
+            raise AssertionError(
+                f"Expected `continue_immediately=True` to return immediate wake reason, got {(retire_done, retire_reasons)}"
+            )
         retired_patch = (
             outer_wf.exploration_pool.item_directory(retired_cid, "FalsifiedDraft")
             / "workspace.patch"
@@ -8848,8 +8951,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     f"EN:\n{en_team_text}\nZH:\n{zh_team_text}\nPROP:\n{prop_text}\nCUSTOM:\n{custom_meta_text}"
                 )
 
-            from textual.widgets import Static
-
             from forersi.ui.tui.work_progress.overview_tab import render_overview_view
 
             rsi_ov_console = Console(file=io.StringIO(), width=120, record=True)
@@ -8867,16 +8968,40 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
             await ev_app.action_open_inner_session(inner_live_name, cid)
             await pilot.pause()
-            inner_masthead = str(ev_app.query_one("#session-status", Static).render())
-            if (
-                ev_app.is_root_view
-                or ev_app.session_directory.name != inner_live_name
-                or f"← {outer_wf.session_directory.name} · #{cid}" not in inner_masthead
-                or inner_live_name not in inner_masthead
-            ):
+            if ev_app.is_root_view or ev_app.session_directory.name != inner_live_name:
                 raise AssertionError(
-                    f"Expected nested RSI drill-down into {inner_live_name} with parent return breadcrumb, got masthead={inner_masthead!r}, dir={ev_app.session_directory}"
+                    f"Expected nested RSI drill-down into {inner_live_name}, got dir={ev_app.session_directory}"
                 )
+
+            # Verify sidebar `open_budget` toggles `BudgetHarnessModal` open/closed and `root` dismisses it.
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".view-request",
+                "open_budget\n",
+            )
+            await ev_app.watch_sidebar_view_request()
+            await pilot.pause()
+            from forersi.ui.tui.work_progress.budget_modal import BudgetHarnessModal
+
+            if not isinstance(ev_app.screen, BudgetHarnessModal):
+                raise AssertionError(
+                    "Expected first `open_budget` request to open BudgetHarnessModal."
+                )
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".view-request",
+                "open_budget\n",
+            )
+            await ev_app.watch_sidebar_view_request()
+            await pilot.pause()
+            if isinstance(ev_app.screen, BudgetHarnessModal):
+                raise AssertionError(
+                    "Expected second `open_budget` request to toggle modal closed."
+                )
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".view-request",
+                "open_budget\n",
+            )
+            await ev_app.watch_sidebar_view_request()
+            await pilot.pause()
 
             write_private_text(
                 outer_wf.session_directory / "runtime" / ".view-request",
@@ -8893,6 +9018,119 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 raise AssertionError(
                     f"Expected `.view-request=root` to return to outer RSI node #{cid}, got selected={ev_app.selected!r}"
                 )
+
+            from forersi.ui.tui.work_progress.cost_tab import render_cost_view
+
+            ev_app.language = "zh"
+            zh_cost_console = Console(file=io.StringIO(), width=120, record=True)
+            zh_cost_console.print(render_cost_view(ev_app.details, ev_app.usage_summary))
+            zh_cost_txt = zh_cost_console.export_text()
+            zh_ov_console = Console(file=io.StringIO(), width=120, record=True)
+            zh_ov_console.print(render_overview_view(ev_app.details))
+            zh_ov_txt = zh_ov_console.export_text()
+            if (
+                "实验与本机资源" not in zh_cost_txt
+                or "本机环境" not in zh_cost_txt
+                or "磁盘可用" not in zh_cost_txt
+                or "实验实时进展" not in zh_ov_txt
+                or inner_live_name not in zh_ov_txt
+            ):
+                raise AssertionError(
+                    f"Expected Layer-2 Chinese Cost & Overview resource/experiment telemetry:\nCOST:\n{zh_cost_txt}\nOV:\n{zh_ov_txt}"
+                )
+
+            # Verify 14.3 FPS active animation + 0 FPS detached pause, Chinese runtime error diagnostic,
+            # `--reference` archive exclusion, and lag-free `ProgressDivider` chart overlay clamping.
+            from forersi.ui.tui.work_progress.exploration_graph import ANIMATION_INTERVAL_SECONDS
+            from forersi.ui.tui.work_progress.i18n import summarize_pause_reason
+            from forersi.ui.tui.work_progress.subworkflow_sessions import (
+                excluded_reference_session_names,
+            )
+
+            if ANIMATION_INTERVAL_SECONDS != 0.07:
+                raise AssertionError(
+                    f"Expected smooth 14.3 FPS (`0.07s`) active animation interval, got {ANIMATION_INTERVAL_SECONDS}"
+                )
+            ev_app.set_viewer_active(False)
+            if (
+                ev_app.graph.anim_timer is not None and ev_app.graph.anim_timer._active.is_set()
+            ) or (
+                ev_app.team_graph.anim_timer is not None
+                and ev_app.team_graph.anim_timer._active.is_set()
+            ):
+                raise AssertionError(
+                    "Expected background/blurred viewer (`set_viewer_active(False)`) to pause 14.3 FPS timers."
+                )
+            ev_app.set_viewer_active(True)
+
+            zh_err_diag = summarize_pause_reason(
+                state_value="failed",
+                stop_reason="Object of type ExperimentMetricResult is not JSON serializable",
+                task_stop_cause=None,
+                task_stop_reason=None,
+                language="zh",
+            )
+            if zh_err_diag is None or "ExperimentMetricResult" not in zh_err_diag.detail:
+                raise AssertionError(
+                    f"Expected Chinese runtime fault diagnostic to surface root exception string: {zh_err_diag!r}"
+                )
+
+            write_private_text(
+                outer_wf.session_directory / "runtime" / ".client-kitty",
+                "1\n",
+            )
+            ev_app.active_graph_mode = "charts"
+            ev_app.charts_view.display = True
+            await pilot.pause()
+            dummy_png = outer_wf.session_directory / "runtime" / "dummy.png"
+            dummy_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            ev_app.begin_split_drag()
+            ev_app.charts_view.publish_overlay([(dummy_png, 1, 2, 80, 999)])
+            overlay_json_path = outer_wf.session_directory / "runtime" / ".charts-overlay.json"
+            drag_overlay = json.loads(overlay_json_path.read_text(encoding="utf-8"))
+            if drag_overlay.get("visible") is not False:
+                raise AssertionError(
+                    f"Expected Kitty chart overlay hidden during divider drag: {drag_overlay}"
+                )
+            ev_app.end_split_drag()
+            await pilot.pause()
+            ev_app.charts_view.publish_overlay([(dummy_png, 1, 2, 80, 999)])
+            clamped_overlay = json.loads(overlay_json_path.read_text(encoding="utf-8"))
+            graphs_bottom = ev_app.query_one("#graphs").region.bottom
+            for ch_box in clamped_overlay.get("charts", ()):
+                if int(ch_box["y"]) + int(ch_box["height"]) > graphs_bottom:
+                    raise AssertionError(
+                        f"Chart overlay spilled past `#graphs.bottom` ({graphs_bottom}): {clamped_overlay}"
+                    )
+
+            ref_probe_dir = outer_wf.session_directory.parent / "ref-exclusion-probe"
+            (ref_probe_dir / "runtime").mkdir(parents=True, exist_ok=True)
+            (ref_probe_dir / "runtime" / "workflow.json").write_text(
+                json.dumps(
+                    {
+                        "workflow_name": "rsi-default",
+                        "references": [{"name": "old-archive-v1"}, {"name": inner_live_name}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            excl = excluded_reference_session_names(
+                ref_probe_dir,
+                {
+                    "active_inner_session": inner_live_name,
+                    "managed_inner_sessions": [inner_live_name],
+                },
+            )
+            if excl != {"old-archive-v1"}:
+                raise AssertionError(
+                    f"Expected only unmanaged CLI references excluded, got {excl!r}"
+                )
+
+            from forersi.ui.tui.tui_runner import resolve_forersi_macos_icon
+
+            bundled_icon = resolve_forersi_macos_icon()
+            if bundled_icon is None or not bundled_icon.is_file():
+                raise AssertionError("Expected packaged `forersi-macos-icon.png` asset to resolve.")
 
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
         # built-in `rsi-default` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
@@ -15462,13 +15700,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(
                 f"Expected workflow stop indicator and controls moved to left sidebar, got status={status_banner!r}, token={app.sidebar_workflow_status()!r}"
             )
-        if (
-            "$1.52 / $10.00" not in cost_banner
-            or "567K / 2.00M tok" not in cost_banner
-            or "55% cache" not in cost_banner
-        ):
+        if "$1.52 / $10.00" not in cost_banner or "tok" in cost_banner or "cache" in cost_banner:
             raise AssertionError(
-                f"Expected dedicated `#session-cost` badge with budget caps in TUI, got: {cost_banner!r}"
+                f"Expected concise `#session-cost` USD badge in TUI masthead, got: {cost_banner!r}"
             )
         if (
             "#0 Baseline" not in canvas_text

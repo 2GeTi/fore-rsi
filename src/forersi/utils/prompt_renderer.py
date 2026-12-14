@@ -3,8 +3,12 @@
 
 """Jinja2 template rendering and section-joining helpers for agent prompts and reports."""
 
+import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
+from enum import Enum
 from pathlib import Path
+
+from pydantic import BaseModel
 
 from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
@@ -14,9 +18,25 @@ from forersi.workflow_runtimes.loader import (
 __all__ = [
     "build_prompt_environment",
     "merge_prompts",
+    "prompt_json_default",
     "render_prompt",
     "render_prompt_from_dirs",
 ]
+
+
+def prompt_json_default(value: object) -> object:
+    """Serialize Pydantic models, dataclasses, `Path`s, `Enum`s, and sets safely in Jinja `tojson`."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (set, frozenset)):
+        return sorted(value, key=str)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def render_prompt(
@@ -60,12 +80,17 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
         if builtin_prompts.is_dir():
             loader = FileSystemLoader(builtin_prompts)
             prefixed[decl.workflow_name] = loader
-    return Environment(
+    environment = Environment(
         loader=ChoiceLoader([FileSystemLoader(paths), PrefixLoader(prefixed)]),
         undefined=StrictUndefined,
         autoescape=False,
         keep_trailing_newline=True,
     )
+    environment.policies["json.dumps_kwargs"] = {
+        "default": prompt_json_default,
+        "ensure_ascii": False,
+    }
+    return environment
 
 
 def render_prompt_from_dirs(

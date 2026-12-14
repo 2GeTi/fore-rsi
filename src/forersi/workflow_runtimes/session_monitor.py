@@ -490,6 +490,15 @@ def build_monitored_session_context(
             and not str(row.get("member", "")).startswith(("checkers/", "global/"))
         }
         watchdog_paths = [str(p.resolve()) for p in WatchdogReports(session_dir).list()]
+        coord_transcripts = [
+            p
+            for row in conversations
+            if str(row.get("member", "")).startswith("global/coordinator")
+            and isinstance(raw_paths := row.get("all_transcript_paths"), list)
+            for p in raw_paths
+            if isinstance(p, str)
+        ]
+        intent_file = (session_dir / "shared" / "operator_intent.md").resolve()
         disk_free_gib: float | None = None
         with suppress(OSError):
             disk_free_gib = round(shutil.disk_usage(session_dir).free / (1024**3), 2)
@@ -502,6 +511,8 @@ def build_monitored_session_context(
             ),
             "database_path": str(db_path.resolve()),
             "shared_directory": str((session_dir / "shared").resolve()),
+            "operator_intent_path": str(intent_file) if intent_file.is_file() else None,
+            "coordinator_transcript_paths": coord_transcripts,
             "knowledge_base_directory": str((session_dir / "knowledge_base").resolve()),
             "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "watchdog_report_paths": watchdog_paths,

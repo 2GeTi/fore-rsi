@@ -1784,7 +1784,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "{inner_active_text}"
         );
         assert!(
-            inner_active_text.contains("   ◉ 工作进展"),
+            inner_active_text.contains(" │ ◉ 工作进展"),
             "{inner_active_text}"
         );
 

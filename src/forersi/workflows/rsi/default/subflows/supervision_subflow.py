@@ -220,6 +220,8 @@ async def execute_supervision_decision(
             workflow.workspaces_directory,
             shared_cache=workflow.shared_cache,
         )
+        if decision.continue_immediately:
+            return False, ("candidate_retired_continue",)
         return False, ()
 
     if decision.action == "promote_candidate":
@@ -318,6 +320,8 @@ async def execute_supervision_decision(
                 verdict.reason,
             )
             return True, ()
+        if decision.continue_immediately:
+            return False, ("candidate_promoted_continue",)
         return False, ()
 
     _, verdict = await run_resilient_checker_audit(
@@ -446,6 +450,19 @@ def evaluate_rsi_stage_machine(
     unmerged_mature_leaves = sorted(
         mid for mid in mature_ids if mid != "0" and mid not in referenced_parents
     )
+    unsettled_outer_ids = [
+        it.exploration_id
+        for it in pool_items
+        if it.exploration_id is not None and it.status in ("exploring", "experimenting")
+    ]
+    obs_cid = workflow.checkpoint.observing_candidate_id
+    milestone_ready = bool(
+        obs_cid
+        and obs_cid in unsettled_outer_ids
+        and snap is not None
+        and snap.exists
+        and snap.settled_items >= 1
+    )
 
     if anomalies:
         stage = "anomaly_repair"
@@ -470,12 +487,20 @@ def evaluate_rsi_stage_machine(
         stage = "deliverable_and_ux_polish"
         objective = "Audit human-facing deliverables (`report.md`, kinetic `.svg`/`.png` charts, `knowledge_base/`, UX/recovery flows) firsthand and promote verified workflow candidates."
 
+    if milestone_ready and stage not in ("anomaly_repair", "bootstrap_ruler", "settlement"):
+        objective = (
+            f"{objective} Bank active candidate `#{obs_cid}` into `mature` via `promote_candidate` "
+            "(`continue_immediately=true` when branching the next stage) once its stage improvement is empirically verified."
+        )
+
     return {
         "stage": stage,
         "prior_stage": workflow.checkpoint.current_stage,
         "focus_objective": objective,
         "anomalies": anomalies,
         "unmerged_mature_leaves": unmerged_mature_leaves,
+        "unsettled_outer_candidates": unsettled_outer_ids,
+        "ready_for_milestone_promotion": milestone_ready,
         "unit_utilization": util,
         "disk_free_gib": disk_gib,
     }

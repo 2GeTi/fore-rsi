@@ -808,7 +808,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "prior stages: {count}": "已完成 {count} 个前序阶段",
     "Adopted conditions": "采纳工况",
     "Exploration graph": "探索图",
-    "Agent team": "Agent 团队",
+    "Agent team": "团队",
     "Progress charts": "进展曲线",
     "Milestones": "里程碑演进",
     "Search trajectory": "探索轨迹",
@@ -914,6 +914,9 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Completed": "已完成",
     "Interrupted": "已中断",
     "Best vs #0": "当前最优",
+    "new": "本轮",
+    "Release divider to fit chart": "松开分隔条后自动适配图表",
+    "Expand upper pane to view chart": "拉高上方区域以查看图表",
     "{count} messages": "消息 {count} 条",
     "{count} shared files": "共享基建 {count} 项",
     "{count} knowledge articles": "知识沉淀 {count} 篇",
@@ -961,6 +964,43 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
     "Click any member card to open its terminal": "点击成员卡片可直达对话终端",
+    "Compute slots": "实验资源",
+    "{online} online · {busy} in use ({total} total)": "已申请 {online} · 使用中 {busy}（共 {total}）",
+    "{online} online · {busy} in use": "已申请 {online} · 使用中 {busy}",
+    "Local host": "本机资源",
+    "{cores} cores{ram} · {free:.1f} GiB free": "{cores} 核{ram} · 磁盘可用 {free:.1f} GiB",
+    "Compute & local resources": "实验与本机资源",
+    "Local machine": "本机环境",
+    "{cores} CPU cores": "{cores} 核 CPU",
+    "{ram:.0f} GiB RAM": "{ram:.0f} GiB 内存",
+    "load {load:.1f}": "负载 {load:.1f}",
+    "Disk {free:.1f} / {total:.1f} GiB free ({used:.0f}% used)": (
+        "磁盘可用 {free:.1f} / {total:.1f} GiB（已用 {used:.0f}%）"
+    ),
+    "Target environment": "目标环境",
+    "Resource slot": "资源槽位",
+    "Status": "状态",
+    "Active lease": "当前占用",
+    "Specification": "规格说明",
+    "In use": "使用中",
+    "Standby": "待申请",
+    "Live experiments": "实验实时进展",
+    "{mature} mature / {total} nodes": "{mature} 已成熟 / 共 {total} 节点",
+    "Active workflow #{cid}": "当前工作流 #{cid}",
+    "{count} mature": "{count} 已成熟",
+    "{count} running": "{count} 实验中",
+    "{count} awaiting review": "{count} 待复核",
+    "{count} queued": "{count} 排队",
+    "Open experiments →": "进入实验详情 →",
+    "Condition / Metric": "条件 / 指标",
+    "#0 Baseline": "#0 基线",
+    "Best valid": "当前最优",
+    "Change": "提升",
+    "awaiting review": "待复核",
+    "Awaiting review": "已测待审",
+    "Slots {busy}/{online} ({total})": "槽位 {busy}/{online}（共 {total}）",
+    "Slots {busy}/{online}": "槽位 {busy}/{online}",
+    "Inner experiments · {name}": "内层实验 · {name}",
 }
 
 QUOTA_MEMBER_MODEL_RE = re.compile(
@@ -1190,11 +1230,15 @@ def summarize_pause_reason(
         else ("interrupted" if state_value == "interrupted" else "paused_fault")
     )
     title = "运行异常暂停" if is_zh else "Paused on runtime error"
-    display_err = clean_raw if (not is_zh or contains_cjk(clean_raw)) else ""
-    short_raw = display_err if len(display_err) <= 56 else f"{display_err[:53]}..."
+    short_raw = clean_raw if len(clean_raw) <= 56 else f"{clean_raw[:53]}..."
     short = f"{title} · {short_raw}" if short_raw else title
     if is_zh:
-        prefix = f"{display_err} " if display_err else "运行过程中遇到临时异常，检查点已保存。"
+        if clean_raw and contains_cjk(clean_raw):
+            prefix = f"{clean_raw}。检查点已保存，"
+        elif clean_raw:
+            prefix = f"异常原因：{clean_raw}（详见 runtime/workflow.log）。检查点已保存，"
+        else:
+            prefix = "运行过程中遇到临时异常，检查点已保存。"
         detail = (
             f"{prefix}点击「立即重试恢复」即可从断点续跑，或打开左侧「账号与预算」调整模型配置。"
         )

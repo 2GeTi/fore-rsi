@@ -63,6 +63,7 @@ from .i18n import (
     COLOR_GREEN,
     compact_metric_unit,
 )
+from .resource_status import read_inner_experiment_pulse
 
 if TYPE_CHECKING:
     from .app import WorkProgressApp
@@ -105,6 +106,7 @@ class ProgressChartsView(Static):
     ProgressChartsView {
         height: 1fr;
         width: 1fr;
+        overflow: hidden;
     }
     """
 
@@ -140,13 +142,64 @@ class ProgressChartsView(Static):
         """Return `True` only when the attached terminal supports inline Kitty PNGs and data exists."""
         return self.client_kitty_active() and self.has_chart_data()
 
+    def chart_data_source(
+        self,
+    ) -> tuple[
+        Path,
+        Sequence[object],
+        dict[ComparisonKey, MeasuredBaseline],
+        dict[ComparisonKey, list[Observation]],
+        str | None,
+    ]:
+        """Return `(session_dir, items, baselines, comparable_groups, delegated_inner_name)`.
+
+        When viewing a Layer-2 outer RSI session whose own outer workflow nodes do not yet have
+        numeric benchmark series, seamlessly proxies the active inner experiment session's live
+        benchmark curves so `Progress charts` works directly on Layer 2.
+        """
+        app = self.progress_app
+        has_own_numeric = any(
+            app.baselines.get(key) is not None
+            or any(obs.measurement.value is not None for obs in observations)
+            for key, observations in app.comparable_groups.items()
+        )
+        if has_own_numeric:
+            return (
+                app.session_directory,
+                app.items,
+                app.baselines,
+                app.comparable_groups,
+                None,
+            )
+        if getattr(app, "is_root_view", True):
+            pulse = read_inner_experiment_pulse(app.session_directory)
+            if pulse is not None and any(
+                pulse.baselines.get(key) is not None
+                or any(obs.measurement.value is not None for obs in observations)
+                for key, observations in pulse.comparable_groups.items()
+            ):
+                return (
+                    pulse.directory,
+                    pulse.items,
+                    pulse.baselines,
+                    pulse.comparable_groups,
+                    pulse.session_name,
+                )
+        return (
+            app.session_directory,
+            app.items,
+            app.baselines,
+            app.comparable_groups,
+            None,
+        )
+
     def sorted_numeric_keys(self) -> list[ComparisonKey]:
         """Return comparable numeric metric keys in canonical `#0` / `comparable_groups` order."""
-        app = self.progress_app
+        _, _, baselines, comparable, _ = self.chart_data_source()
         return [
             key
-            for key, observations in app.comparable_groups.items()
-            if app.baselines.get(key) is not None
+            for key, observations in comparable.items()
+            if baselines.get(key) is not None
             or any(obs.measurement.value is not None for obs in observations)
         ]
 
@@ -193,11 +246,15 @@ class ProgressChartsView(Static):
 
     def build_meta(self, key: ComparisonKey, *, compact_unit: bool = True) -> ChartSessionMeta:
         """Build session-wide `ChartSessionMeta` for `key` including external reference lines."""
+        from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+
         app = self.progress_app
+        source_dir, raw_items, _, _, delegated_inner = self.chart_data_source()
+        items_list = [it for it in raw_items if isinstance(it, ExplorationItem)]
         condition, metric, unit, _ = key
         resolved_unit = (compact_metric_unit(unit) or unit) if compact_unit else unit
-        base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
-        landmarks = read_reference_landmarks(app.session_directory)
+        base_item = next((it for it in items_list if it.exploration_id == BASELINE_ID), None)
+        landmarks = read_reference_landmarks(source_dir)
         matched_refs = tuple(
             (lbl, val)
             for ref_cond, ref_metric, lbl, val in landmarks
@@ -209,8 +266,8 @@ class ProgressChartsView(Static):
             unit=resolved_unit,
             is_zh=app.language == "zh",
             is_evolving=app.show_live_progress,
-            items=app.items,
-            usage=app.usage_summary,
+            items=items_list,
+            usage=None if delegated_inner else app.usage_summary,
             baseline_name=base_item.name if base_item is not None else "",
             reference_lines=matched_refs,
             include_stage_history=False,
@@ -246,12 +303,13 @@ class ProgressChartsView(Static):
     async def open_chart_png(self, kind: str, key: ComparisonKey | None = None) -> None:
         """Ensure the requested `milestones` or `search` PNG exists on disk and open it externally."""
         app = self.progress_app
-        resolved_key = key if key in app.comparable_groups else self.sync_selection()
+        _, _, baselines, comparable, _ = self.chart_data_source()
+        resolved_key = key if key in comparable else self.sync_selection()
         if resolved_key is None:
             return
         resolved_kind = kind if kind in VALID_CHART_KINDS else self.chart_kind
-        observations = list(app.comparable_groups.get(resolved_key, ()))
-        baseline = app.baselines.get(resolved_key)
+        observations = list(comparable.get(resolved_key, ()))
+        baseline = baselines.get(resolved_key)
         meta = self.build_meta(resolved_key, compact_unit=False)
         has_time = has_meaningful_time_axis(observations, baseline, meta)
         axis = self.effective_axis(observations, baseline, meta)
@@ -293,24 +351,21 @@ class ProgressChartsView(Static):
     ) -> tuple[Path | None, Path | None]:
         """Locate up-to-date `(milestones_png, search_png)` in `report_assets/` or `.chart_cache/`."""
         app = self.progress_app
-        stems = comparison_asset_stems(list(app.comparable_groups))
+        source_dir, _, _, comparable, delegated_inner = self.chart_data_source()
+        stems = comparison_asset_stems(list(comparable))
         stem = stems.get(key)
         if not stem:
             return (None, None)
-        assets_dir = app.session_directory / REPORT_ASSETS_DIRECTORY
-        cache_dir = app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
+        assets_dir = source_dir / REPORT_ASSETS_DIRECTORY
+        cache_dir = source_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
         db_mtime = 0
         with suppress(OSError):
-            db_mtime = (
-                (app.session_directory / "explorations" / "lineage.sqlite3").stat().st_mtime_ns
-            )
+            db_mtime = (source_dir / "explorations" / "lineage.sqlite3").stat().st_mtime_ns
         usage_mtime = 0
         if axis in ("cost", "calls", "tokens", "compute"):
             with suppress(OSError):
                 usage_mtime = (
-                    (app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json")
-                    .stat()
-                    .st_mtime_ns
+                    (source_dir / WorkflowConfig.RUNTIME_DIR_NAME / "usage.json").stat().st_mtime_ns
                 )
         min_mtime = max(db_mtime, usage_mtime)
 
@@ -328,7 +383,7 @@ class ProgressChartsView(Static):
                     return candidate
             return None
 
-        allow_report = app.has_task_report and not app.show_live_progress
+        allow_report = (not delegated_inner) and app.has_task_report and not app.show_live_progress
         if axis == "time":
             m_candidates: tuple[Path, ...] = (
                 assets_dir / f"{stem}-time-milestones.png",
@@ -372,19 +427,28 @@ class ProgressChartsView(Static):
         axis: ResolvedXAxis,
     ) -> tuple[Path | None, Path | None]:
         """Render `(milestones_png, search_png)` for `(key, axis)` into `.chart_cache/`."""
-        app = self.progress_app
-        observations = app.comparable_groups.get(key)
+        from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+
+        source_dir, raw_items, baselines, comparable, _ = self.chart_data_source()
+        observations = comparable.get(key)
         if not observations:
             return (None, None)
-        stems = comparison_asset_stems(list(app.comparable_groups))
+        stems = comparison_asset_stems(list(comparable))
         stem = stems.get(key, "metric")
-        cache_dir = app.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
+        cache_dir = source_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         condition, metric, unit, direction = key
         objective = "Higher is better" if direction == "higher" else "Lower is better"
         title = f"{condition} · {metric} ({unit}) · {objective}"
-        baseline = app.baselines.get(key)
-        base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
+        baseline = baselines.get(key)
+        base_item = next(
+            (
+                it
+                for it in raw_items
+                if isinstance(it, ExplorationItem) and it.exploration_id == BASELINE_ID
+            ),
+            None,
+        )
         baseline_idx = 0 if base_item is not None else None
         meta = self.build_meta(key, compact_unit=False)
         m_name, s_name = render_progress_charts(
@@ -404,7 +468,8 @@ class ProgressChartsView(Static):
     def schedule_background_png_render(self, key: ComparisonKey, axis: ResolvedXAxis) -> None:
         """Trigger non-blocking PNG generation when Kitty graphics needs an uncached chart pair."""
         app = self.progress_app
-        job_key = (app.session_directory, key, axis)
+        source_dir, _, _, _, _ = self.chart_data_source()
+        job_key = (source_dir, key, axis)
         if job_key in self.rendering_keys:
             return
         self.rendering_keys.add(job_key)
@@ -423,23 +488,49 @@ class ProgressChartsView(Static):
         self,
         placements: list[tuple[Path, int, int, int, int]],
     ) -> None:
-        """Write pane-relative PNG placement coordinates to `<root_session>/runtime/.charts-overlay.json`."""
-        root_dir = self.progress_app.root_session_directory
+        """Write pane-relative PNG placement coordinates clamped strictly inside `#graphs`."""
+        app = self.progress_app
+        if getattr(app, "resizing_split", False) or not self.display or not placements:
+            self.hide_overlay()
+            return
+        root_dir = app.root_session_directory
         overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
         origin_x = self.region.x
         origin_y = self.region.y
+        clip_rect = self.region
+        clip_left, clip_top = clip_rect.x, clip_rect.y
+        clip_right, clip_bottom = clip_rect.right, clip_rect.bottom
+        with suppress(Exception):
+            graphs_rect = app.query_one("#graphs").region
+            clip_left = max(clip_left, graphs_rect.x)
+            clip_top = max(clip_top, graphs_rect.y)
+            clip_right = min(clip_right, graphs_rect.right)
+            clip_bottom = min(clip_bottom, graphs_rect.bottom)
+
+        clamped_charts: list[dict[str, object]] = []
+        for png_path, rx, ry, rw, rh in placements:
+            x0 = max(0, clip_left, origin_x + rx)
+            y0 = max(0, clip_top, origin_y + ry)
+            x1 = min(clip_right, origin_x + rx + max(1, rw))
+            y1 = min(clip_bottom, origin_y + ry + max(1, rh))
+            cw = x1 - x0
+            ch = y1 - y0
+            if cw >= 8 and ch >= 4:
+                clamped_charts.append(
+                    {
+                        "path": str(png_path.resolve()),
+                        "x": x0,
+                        "y": y0,
+                        "width": cw,
+                        "height": ch,
+                    }
+                )
+        if not clamped_charts:
+            self.hide_overlay()
+            return
         data = {
-            "visible": bool(placements and self.display),
-            "charts": [
-                {
-                    "path": str(png_path.resolve()),
-                    "x": max(0, origin_x + rx),
-                    "y": max(0, origin_y + ry),
-                    "width": max(1, rw),
-                    "height": max(1, rh),
-                }
-                for png_path, rx, ry, rw, rh in placements
-            ],
+            "visible": True,
+            "charts": clamped_charts,
         }
         serialized = json.dumps(data, ensure_ascii=False)
         if serialized == self.last_overlay_payload:
@@ -450,10 +541,15 @@ class ProgressChartsView(Static):
         except OSError:
             pass
 
-    def build_kind_toggle(self) -> Text:
+    def build_kind_toggle(self, delegated_inner: str | None = None) -> Text:
         """Build clickable `● Milestones   ○ Search trajectory` header toggle for the PNG card."""
         app = self.progress_app
         toggle = Text(no_wrap=True)
+        if delegated_inner:
+            toggle.append(
+                app.tr("Inner experiments · {name}").format(name=delegated_inner) + "   ",
+                style="dim",
+            )
         for idx, (kind_val, label_key) in enumerate(CHART_KIND_OPTIONS):
             if idx > 0:
                 toggle.append("   ")
@@ -474,46 +570,79 @@ class ProgressChartsView(Static):
         """Render the metric/axis selector bar above the full-width Kitty PNG overlay frame."""
         app = self.progress_app
         width = max(40, self.content_size.width or (app.size.width - 4))
-        height = max(6, self.content_size.height or 14)
+        raw_h = self.content_size.height if self.content_size.height > 0 else 14
         key = self.sync_selection()
         if key is None or not self.client_kitty_active():
             self.hide_overlay()
             return Text("", style="dim")
 
-        observations = list(app.comparable_groups.get(key, ()))
-        baseline = app.baselines.get(key)
+        _, raw_items, baselines, comparable, delegated_inner = self.chart_data_source()
+        observations = list(comparable.get(key, ()))
+        baseline = baselines.get(key)
         meta = self.build_meta(key, compact_unit=True)
         has_time = has_meaningful_time_axis(observations, baseline, meta)
         active_axis = self.effective_axis(observations, baseline, meta)
         toolbar = self.build_toolbar_line(width, active_axis)
-        avail_h = max(5, height - 1)
+        if raw_h < 5:
+            self.hide_overlay()
+            return toolbar
 
-        milestones_png, search_png = self.find_existing_png_pair(
-            key,
-            active_axis,
-            has_time=has_time,
+        avail_h = raw_h - 1
+        resizing_split = bool(getattr(app, "resizing_split", False))
+        milestones_png, search_png = (
+            (None, None)
+            if resizing_split
+            else self.find_existing_png_pair(
+                key,
+                active_axis,
+                has_time=has_time,
+            )
         )
         active_png = milestones_png if self.chart_kind == "milestones" else search_png
-        if active_png is None:
+        if active_png is None and not resizing_split:
             self.schedule_background_png_render(key, active_axis)
 
-        kitty_ready = (
-            self.display and self.region.width > 0 and active_png is not None and avail_h >= 6
+        layout_settled = (
+            self.content_size.height <= 0 or self.region.height == self.content_size.height
         )
-        right_rail = self.build_right_rail(key, observations, baseline, meta=meta)
+        kitty_ready = (
+            not resizing_split
+            and layout_settled
+            and self.display
+            and self.region.width > 0
+            and active_png is not None
+            and avail_h >= 6
+        )
+        if not resizing_split and not layout_settled and self.display:
+            app.call_after_refresh(self.refresh)
+
+        right_rail = self.build_right_rail(
+            key,
+            observations,
+            baseline,
+            meta=meta,
+            source_items=raw_items,
+        )
         inner_w = max(1, width - 2)
         inner_h = max(1, avail_h - 2)
         inner_rows = [Text(" " * inner_w, no_wrap=True) for _ in range(inner_h)]
         if not kitty_ready and inner_h >= 1:
-            loading = app.tr("Rendering chart PNG…")
-            pad_left = max(0, (inner_w - cell_len(loading)) // 2)
-            msg = Text(" " * pad_left + loading, style="dim", no_wrap=True)
-            inner_rows[inner_h // 2] = msg
+            hint = (
+                app.tr("Release divider to fit chart")
+                if resizing_split
+                else (
+                    app.tr("Expand upper pane to view chart")
+                    if avail_h < 6
+                    else app.tr("Rendering chart PNG…")
+                )
+            )
+            pad_left = max(0, (inner_w - cell_len(hint)) // 2)
+            inner_rows[inner_h // 2] = Text(" " * pad_left + hint, style="dim", no_wrap=True)
 
         rows: list[Text] = [
             toolbar,
             *wrap_chart_card(
-                title=self.build_kind_toggle(),
+                title=self.build_kind_toggle(delegated_inner),
                 right_rail=right_rail,
                 interior=inner_rows,
                 width=width,
@@ -523,7 +652,7 @@ class ProgressChartsView(Static):
             self.publish_overlay([(active_png, 1, 2, inner_w, inner_h)])
         else:
             self.hide_overlay()
-        return Text("\n", no_wrap=True).join(rows)
+        return Text("\n", no_wrap=True).join(rows[:raw_h])
 
     def build_right_rail(
         self,
@@ -532,15 +661,26 @@ class ProgressChartsView(Static):
         baseline: MeasuredBaseline | None,
         *,
         meta: ChartSessionMeta,
+        source_items: Sequence[object] | None = None,
     ) -> Text:
         """Build the top-right KPI summary and `PNG ↗` hyperlink for the active PNG card."""
+        from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+
         app = self.progress_app
         _, _, unit, direction = key
         short_unit = compact_metric_unit(unit)
         right_rail = Text(no_wrap=True)
+        items_pool = source_items if source_items is not None else app.items
 
         if self.chart_kind == "milestones":
-            base_item = next((it for it in app.items if it.exploration_id == BASELINE_ID), None)
+            base_item = next(
+                (
+                    it
+                    for it in items_pool
+                    if isinstance(it, ExplorationItem) and it.exploration_id == BASELINE_ID
+                ),
+                None,
+            )
             scale = build_chart_scale(direction, observations, baseline, meta)
             stops = select_milestone_chain(
                 observations,

@@ -25,6 +25,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.dom import DOMNode
+from textual.screen import ModalScreen
 from textual.widgets import Button, Static, Tab, Tabs
 
 from forersi.agent_runtimes.base_runtime import (
@@ -59,7 +60,11 @@ from forersi.reporting import (
 )
 from forersi.ui.tui.tui_runner import inside_forersi_pane
 from forersi.utils.paths import write_private_text
-from forersi.utils.terminal import ensure_terminal_pane, report_terminal_metadata
+from forersi.utils.terminal import (
+    call_terminal_rpc,
+    ensure_terminal_pane,
+    report_terminal_metadata,
+)
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
@@ -237,7 +242,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     #graph-zoom > #graph-zoom-reset { width: 6; min-width: 6; }
     #toggle-details:hover, #graph-zoom > Button:hover { color: #2f6fed; }
     #progress-panels { height: 1fr; }
-    #graphs { height: 1fr; padding: 0 2; }
+    #graphs { height: 1fr; padding: 0 2; overflow: hidden; }
     #details { height: 1fr; }
     #empty { height: 1fr; width: 1fr; content-align: left middle; color: $text-muted; }
     #panel-divider { height: 1; }
@@ -348,6 +353,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details_visible = True
         self.split_ratio = 0.42
         self.applied_split_key: tuple[int, bool, int] | None = None
+        self.resizing_split = False
         self.initial_redraw_done = False
         self.pointer_down_offset: tuple[int, int] | None = None
         self.pointer_button_down = False
@@ -355,6 +361,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pointer_dragged = False
         self.last_mouseup_was_drag = False
         self.deferred_refresh_after_drag = False
+        self.viewer_active = True
+        self.presence_poll_tick = 0
         self._disable_tooltips = True
 
     def _set_pointer_shape(self, shape: str) -> None:
@@ -420,16 +428,14 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.team_graph = self.query_one(AgentTeamGraph)
         self.charts_view = self.query_one(ProgressChartsView)
         self.details = self.query_one(ProgressDetails)
+        await self.sync_terminal_client_presence()
         await self.refresh_items()
         if not self.initial_redraw_done:
             self.redraw()
         if self.graph.display:
             self.graph.focus()
         self.set_interval(1.0, self.refresh_items)
-        self.set_interval(1.0, self.sync_language)
-        self.set_interval(0.5, self.watch_sidebar_resume_request)
-        self.set_interval(0.5, self.watch_sidebar_stop_request)
-        self.set_interval(0.3, self.watch_sidebar_view_request)
+        self.set_interval(0.4, self.poll_ui_controls)
         self.call_after_refresh(self.mark_graph_tabs_ready)
         self.call_after_refresh(self.apply_split)
         self.call_after_refresh(self.graph.center_initial_viewport)
@@ -581,9 +587,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.exit("reload")
             return
         if payload == "open_budget":
-            if not isinstance(self.screen, BudgetHarnessModal):
+            if isinstance(self.screen, BudgetHarnessModal):
+                self.screen.dismiss(None)
+            else:
                 self.action_open_budget_settings()
             return
+        if isinstance(self.screen, ModalScreen):
+            self.screen.dismiss(None)
         if payload == "root":
             if not self.view_stack:
                 return
@@ -654,6 +664,46 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.language_mtime_ns = mtime_ns
         return read_ui_language(self.language_path)
 
+    def set_viewer_active(self, active: bool) -> None:
+        """Resume 14.3 FPS animations immediately when viewed; pause to 0 FPS when detached/hidden."""
+        if active == self.viewer_active:
+            return
+        self.viewer_active = active
+        if hasattr(self, "graph"):
+            self.graph.sync_animation_timer()
+        if hasattr(self, "team_graph"):
+            self.team_graph.sync_animation_timer()
+
+    def on_app_focus(self, _event: events.AppFocus) -> None:
+        """Resume smooth animations the instant the user focuses or switches to `Work progress`."""
+        self.set_viewer_active(True)
+
+    def on_app_blur(self, _event: events.AppBlur) -> None:
+        """Pause background animations when the host window blurs or switches to an agent pane."""
+        self.set_viewer_active(False)
+
+    async def sync_terminal_client_presence(self) -> None:
+        """Query `herdr.sock` keepalive RPC to pause 14.3 FPS timers on detached background servers."""
+        herdr_pane = os.environ.get("HERDR_PANE_ID")
+        if not herdr_pane or not inside_forersi_pane():
+            return
+        herdr_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
+        with suppress(Exception):
+            res = await call_terminal_rpc(herdr_session, "session.snapshot")
+            if isinstance(res, dict) and isinstance(snap := res.get("snapshot"), dict):
+                clients = snap.get("attached_clients")
+                attached = int(clients) > 0 if isinstance(clients, int) else True
+                viewed = snap.get("viewed_pane_ids")
+                pane_visible = (not isinstance(viewed, list)) or (herdr_pane in viewed)
+                self.set_viewer_active(attached and pane_visible)
+
+    async def poll_ui_controls(self) -> None:
+        """Coalesce language sync and sidebar request-file checks into one low-CPU timer tick."""
+        self.sync_language()
+        await self.watch_sidebar_view_request()
+        await self.watch_sidebar_resume_request()
+        await self.watch_sidebar_stop_request()
+
     def sync_language(self) -> None:
         """Apply sidebar language switches within 1 second without re-reading unchanged files."""
         language = self.poll_language_file()
@@ -668,6 +718,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.pointer_down_at = 0.0
         if getattr(self.screen, "_selecting", False):
             self.screen._selecting = False  # type: ignore[attr-defined]
+        self.end_split_drag()
         if self.deferred_refresh_after_drag:
             self.deferred_refresh_after_drag = False
             self.call_later(self.refresh_items)
@@ -962,11 +1013,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.redraw()
         elif clock_changed:
             self.update_cost_badge()
-            if self.active_graph_mode == "charts":
-                self.charts_view.refresh()
             if self.details_visible and self.details.tab == "cost-tab":
                 self.details.show_selection()
         await self.sync_sidebar_resume_metadata()
+        self.presence_poll_tick += 1
+        if self.presence_poll_tick >= 3:
+            self.presence_poll_tick = 0
+            await self.sync_terminal_client_presence()
         if self.root_inner_sessions or self.mounted_inner_pane_terminals:
             await self.sync_inner_session_sidebar_panes()
         if self.details_visible:
@@ -1540,8 +1593,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.details.show_selection()
             return
         self.details.expanded_knowledge_keys.add(entry_key)
-        self.details.show_selection()
         await self.details.refresh_file()
+        self.details.show_selection()
 
     async def action_toggle_shared_entry(self, entry_key: str) -> None:
         """Expand or collapse one shared profile, runbook, or benchmark script inside `ProgressDetails`."""
@@ -1557,8 +1610,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.details.show_selection()
             return
         self.details.expanded_shared_keys.add(entry_key)
-        self.details.show_selection()
         await self.details.refresh_file()
+        self.details.show_selection()
 
     def action_toggle_members(self) -> None:
         """Expand or collapse per-member token/cost breakdown rows inside `Cost & usage`."""
@@ -1607,11 +1660,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.details.tab = tab_id
         self.details.pinned_session_tab = True
         self.apply_split()
-        self.details.show_selection()
         if not self.details_visible:
             await self.action_toggle_details()
         else:
             await self.details.refresh_file()
+        self.details.show_selection()
 
     def action_open_budget_settings(self) -> None:
         """Open the zero-LLM modal for editing subscriptions, sign-in, per-backend caps, and role models."""
@@ -2056,45 +2109,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             await self.sync_sidebar_resume_metadata()
 
     def show_session_status(self) -> None:
-        """Render parent-RSI return breadcrumb (when nested), active slots, blockers, and filters."""
+        """Render concise quota, auth, or experiment-blocker alerts in `#session-status`."""
         status = self.query_one("#session-status", Static)
         segments: list[Text] = []
         details: list[str] = []
-
-        crumb: Text | None = None
-        if self.view_stack:
-            parent_dir, return_node_id = self.view_stack[-1]
-            back_label = f"← {parent_dir.name}" + (
-                f" · #{return_node_id}" if return_node_id else ""
-            )
-            crumb = Text(no_wrap=True)
-            crumb.append(
-                back_label,
-                Style(
-                    color=COLOR_BLUE,
-                    bold=True,
-                    meta={"@click": "app.return_parent_session"},
-                ),
-            )
-            crumb.append("  ▸  ", style="dim")
-            dot = "● " if self.show_live_progress else ""
-            crumb.append(
-                f"{dot}{self.session_directory.name}",
-                Style(color=COLOR_SKY if self.show_live_progress else None, bold=True),
-            )
-
-        show_dag_controls = self.active_graph_mode == "exploration"
-        if (
-            show_dag_controls
-            and self.show_live_progress
-            and (slots := self.session_progress.explorer_slots) is not None
-        ):
-            active, quota = slots
-            quota_text = quota if quota != "unlimited" else "∞"
-            label = f"{self.tr('Exploration pool')} {active}/{quota_text}"
-            if quota == 0:
-                label += f" ({self.tr('New explorations paused' if active else 'Paused')})"
-            segments.append(Text(label, style="bold"))
 
         if (
             not self.show_live_progress
@@ -2157,14 +2175,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             segments.append(Text.assemble((title + ": ", f"bold {COLOR_LAVENDER}"), short_reason))
             details.append(f"{title}: {self.session_progress.experiment_blocker}")
 
-        if show_dag_controls and (filters := self.status_filters()):
-            segments.append(filters)
-
         line = Text(no_wrap=True)
-        if crumb is not None:
-            line.append_text(crumb)
-            if segments:
-                line.append("   │   ", style="dim")
         for index, part in enumerate(segments):
             if index:
                 line.append("  ·  ", style="dim")
@@ -2174,7 +2185,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.update_cost_badge()
 
     def update_cost_badge(self) -> None:
-        """Render the right-aligned clickable `#session-cost` summary in `#masthead`."""
+        """Render a clean, minimal clickable `#session-cost` pill in `#masthead`."""
         badge_widget = self.query_one("#session-cost", Static)
         tot = self.usage_summary.total
         budgets = self.task_budgets
@@ -2189,38 +2200,22 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         badge_widget.display = True
         click = {"@click": "app.show_cost"}
         badge = Text(no_wrap=True)
-        if tot.total_tokens > 0 or has_token_or_cost_cap:
-            show_cost = tot.has_cost or budgets.cost_budget is not None
-            if show_cost:
-                cost_str = format_usd(
-                    tot.cost_usd, partial=bool(self.usage_summary.unpriced_models)
-                )
-                badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
-                if budgets.cost_budget is not None:
-                    badge.append(
-                        f" / {format_usd(budgets.cost_budget)}",
-                        Style(dim=True, meta=click),
-                    )
-                if tot.total_tokens > 0 or budgets.token_budget is not None:
-                    badge.append(" · ", Style(dim=True, meta=click))
-            if tot.total_tokens > 0 or budgets.token_budget is not None:
-                tok_text = format_token_count(tot.total_tokens)
-                if budgets.token_budget is not None:
-                    tok_text = f"{tok_text} / {format_token_count(budgets.token_budget)}"
-                tok_label = self.tr("{tokens} tok").format(tokens=tok_text)
+        if tot.has_cost or budgets.cost_budget is not None:
+            cost_str = format_usd(tot.cost_usd, partial=bool(self.usage_summary.unpriced_models))
+            badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
+            if budgets.cost_budget is not None:
                 badge.append(
-                    tok_label,
-                    Style(
-                        color=None if show_cost else COLOR_SKY,
-                        bold=not show_cost,
-                        meta=click,
-                    ),
-                )
-            if tot.cache_hit_rate is not None and tot.cache_read_tokens > 0:
-                badge.append(
-                    f" ({tot.cache_hit_rate * 100:.0f}% {self.tr('cache')})",
+                    f" / {format_usd(budgets.cost_budget)}",
                     Style(dim=True, meta=click),
                 )
+        elif tot.total_tokens > 0 or budgets.token_budget is not None:
+            tok_text = format_token_count(tot.total_tokens)
+            if budgets.token_budget is not None:
+                tok_text = f"{tok_text} / {format_token_count(budgets.token_budget)}"
+            badge.append(
+                self.tr("{tokens} tok").format(tokens=tok_text),
+                Style(color=COLOR_SKY, bold=True, meta=click),
+            )
         else:
             badge.append(
                 f"{self.tr('Experiment compute')} {format_seconds(self.usage_summary.experiment_seconds)}",
@@ -2325,6 +2320,35 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     # Panel split sizing, detail collapse/expand, and bilingual localization
     # -------------------------------------------------------------------------
 
+    def begin_split_drag(self) -> None:
+        """Suspend Kitty PNG placements while dragging `ProgressDivider` so resizing stays lag-free."""
+        if self.resizing_split:
+            return
+        self.resizing_split = True
+        if hasattr(self, "charts_view"):
+            self.charts_view.hide_overlay()
+            if self.charts_view.display:
+                self.charts_view.refresh()
+
+    def end_split_drag(self) -> None:
+        """Restore post-layout Kitty PNG placement once `ProgressDivider` drag finishes."""
+        was_resizing = self.resizing_split
+        self.resizing_split = False
+        with suppress(Exception):
+            divider = self.query_one(ProgressDivider)
+            if divider.dragging:
+                divider.dragging = False
+                divider.remove_class("-dragging")
+                divider.release_mouse()
+                divider.refresh()
+        if was_resizing:
+            self.call_after_refresh(self.sync_charts_after_split)
+
+    def sync_charts_after_split(self) -> None:
+        """Re-render and publish clamped Kitty PNG coordinates after Textual commits split geometry."""
+        if not self.resizing_split and hasattr(self, "charts_view") and self.charts_view.display:
+            self.charts_view.refresh()
+
     def apply_split(self) -> None:
         """Partition vertical height between `#graphs` and `#details`, skipping redundant updates."""
         panels = self.query_one("#progress-panels")
@@ -2348,6 +2372,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         graphs.styles.height = upper
         if show_details:
             details.styles.height = available - upper
+        if not self.resizing_split and hasattr(self, "charts_view") and self.charts_view.display:
+            self.call_after_refresh(self.sync_charts_after_split)
 
     def resize_panels(self, screen_y: int) -> None:
         """Recompute `self.split_ratio` from a mouse-drag `screen_y` coordinate on `ProgressDivider`."""
@@ -2357,6 +2383,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         available = max(1, panels.content_size.height - 1)
         minimum = min(6, available // 2)
         upper = max(minimum, min(available - minimum, screen_y - panels.content_region.y))
+        if self.applied_split_key == (available, self.details_visible, upper):
+            return
         self.split_ratio = upper / available
         self.apply_split()
 
@@ -2510,6 +2538,7 @@ class ProgressDivider(Static):
         if event.button == 1 and not self.disabled:
             self.dragging = True
             self.add_class("-dragging")
+            self.progress_app.begin_split_drag()
             self.capture_mouse()
             self.refresh()
             event.stop()
@@ -2527,6 +2556,7 @@ class ProgressDivider(Static):
             self.remove_class("-dragging")
             self.progress_app.resize_panels(event.screen_offset.y)
             self.release_mouse()
+            self.progress_app.end_split_drag()
             self.refresh()
             event.stop()
 
@@ -2535,6 +2565,7 @@ class ProgressDivider(Static):
         if self.dragging:
             self.dragging = False
             self.remove_class("-dragging")
+            self.progress_app.end_split_drag()
             self.refresh()
 
 
