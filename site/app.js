@@ -291,7 +291,7 @@
 
         '<rect x="252" y="24" width="108" height="44" rx="6" fill="#fff5f5" stroke="#fca5a5"/>' +
         '<text x="306" y="43" text-anchor="middle" font-size="11" font-weight="650" fill="#dc2626">' + esc(L.csBad3) + "</text>" +
-        '<text x="306" y="58" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#ef4444">' + (zh ? "自改自测偏移" : "self-graded") + "</text>" +
+        '<text x="306" y="58" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.2" fill="#ef4444">' + (zh ? "自改自测" : "self-graded") + "</text>" +
 
         '<line x1="360" y1="46" x2="378" y2="46" stroke="#94a3b8" stroke-width="1.3"/>' +
         '<path d="M374.5 43.2 L379 46 L374.5 48.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
@@ -442,7 +442,7 @@
         "</text>" +
 
         roleNode("Coordinator", 10, 30, 96, 44, "Coordinator", zh ? "目标工作流 #0" : "target #0 dir", "blue") +
-        roleNode("Supervisor", 136, 28, 122, 48, "Supervisor", zh ? "审计轨迹 & 改钩子" : "audit & edit hooks", "violet") +
+        roleNode("Supervisor", 136, 28, 122, 48, "Supervisor", zh ? "复盘日志 & 改钩子" : "inspect & edit hooks", "violet") +
         roleNode("Checker", 286, 30, 92, 44, "Checker", zh ? "盲审实测增益" : "verify speedup", "emerald") +
         '<g>' +
           '<rect x="402" y="30" width="78" height="44" rx="6.5" fill="#ecfdf5" stroke="#34d399" stroke-width="1.4"/>' +

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -233,6 +234,7 @@ def build_site(repo_root: Path, out_dir: Path) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     shutil.copytree(repo_root / "site", out_dir)
+    asset_versions = stamp_homepage_asset_versions(out_dir)
 
     docs_assets_out = out_dir / "docs" / "assets"
     docs_assets_out.mkdir(parents=True, exist_ok=True)
@@ -262,9 +264,34 @@ def build_site(repo_root: Path, out_dir: Path) -> None:
                 md_to_url=md_to_url,
                 search_entries=search_entries,
                 mermaid_src=mermaid_src,
+                asset_versions=asset_versions,
             )
         search_path = out_dir / "docs" / f"search-{lang}.json"
         search_path.write_text(json.dumps(search_entries, ensure_ascii=False), encoding="utf-8")
+
+
+def asset_sha_short(path: Path) -> str:
+    """Return an 8-character SHA-256 content digest used for cache-busting static JS/CSS URLs."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+
+
+def stamp_homepage_asset_versions(out_dir: Path) -> dict[str, str]:
+    """Append `?v=<sha>` query parameters to homepage & docs static asset references so deploys bypass stale browser caches."""
+    tracked = (
+        "styles.css",
+        "cases.js",
+        "app.js",
+        "docs-assets/docs.css",
+        "docs-assets/docs.js",
+    )
+    versions = {rel: asset_sha_short(out_dir / rel) for rel in tracked}
+    index_path = out_dir / "index.html"
+    index_html = index_path.read_text(encoding="utf-8")
+    for rel in ("styles.css", "cases.js", "app.js"):
+        ver = versions[rel]
+        index_html = index_html.replace(f'"{rel}"', f'"{rel}?v={ver}"')
+    index_path.write_text(index_html, encoding="utf-8")
+    return versions
 
 
 def resolve_mermaid_script(out_dir: Path) -> str:
@@ -305,6 +332,7 @@ def render_doc_page(
     md_to_url: dict[str, str],
     search_entries: list[dict[str, str]],
     mermaid_src: str,
+    asset_versions: dict[str, str],
 ) -> None:
     """Render one Markdown source file into its full 3-column HTML page and append search records."""
     ui = UI_STRINGS[lang]
@@ -403,7 +431,7 @@ def render_doc_page(
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
   <link rel="icon" type="image/svg+xml" href="{root_prefix}assets/favicon.svg">
-  <link rel="stylesheet" href="{root_prefix}docs-assets/docs.css">
+  <link rel="stylesheet" href="{root_prefix}docs-assets/docs.css?v={asset_versions["docs-assets/docs.css"]}">
 </head>
 <body>
   <header class="docs-topbar">
@@ -483,7 +511,7 @@ def render_doc_page(
   </div>
 
   <script>window.FORERSI_DOC_META = {meta_json};</script>
-  <script src="{root_prefix}docs-assets/docs.js"></script>{mermaid_script}
+  <script src="{root_prefix}docs-assets/docs.js?v={asset_versions["docs-assets/docs.js"]}"></script>{mermaid_script}
 </body>
 </html>
 """
