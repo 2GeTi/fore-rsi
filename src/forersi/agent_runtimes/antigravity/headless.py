@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -243,6 +244,9 @@ def build_agy_headless_command(
     return command, env
 
 
+HEADLESS_IDLE_STALL_TIMEOUT_SECONDS = 900.0
+
+
 async def consume_agy_headless_stdout(
     runtime: AntigravityAgentRuntime,
     stdout: asyncio.StreamReader,
@@ -250,8 +254,20 @@ async def consume_agy_headless_stdout(
     """Parse NDJSON lines from `agy --print --output-format stream-json`, returning any error text."""
     result_error: str | None = None
     buffer = bytearray()
+    last_activity_mono = time.monotonic()
     while True:
-        chunk = await stdout.read(16384)
+        try:
+            chunk = await asyncio.wait_for(stdout.read(16384), timeout=30.0)
+        except TimeoutError:
+            if runtime.headless_in_flight_steps or runtime.native_active_subagents() > 0:
+                last_activity_mono = time.monotonic()
+                continue
+            idle_elapsed = time.monotonic() - last_activity_mono
+            if idle_elapsed >= HEADLESS_IDLE_STALL_TIMEOUT_SECONDS:
+                raise TimeoutError(
+                    f"Antigravity headless turn stalled with no stream or tool activity for {idle_elapsed:.0f}s."
+                ) from None
+            continue
         if not chunk:
             if buffer:
                 err = apply_agy_headless_stream_line(
@@ -260,6 +276,7 @@ async def consume_agy_headless_stdout(
                 if err:
                     result_error = err
             return result_error
+        last_activity_mono = time.monotonic()
         buffer.extend(chunk)
         while (nl := buffer.find(b"\n")) != -1:
             raw_line = bytes(buffer[:nl]).decode("utf-8", errors="replace")

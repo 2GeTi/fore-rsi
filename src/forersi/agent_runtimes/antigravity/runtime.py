@@ -122,7 +122,8 @@ class AntigravityAgentRuntime(AgentRuntime):
     harness_name = "agy"
     supports_ephemeral_subagent = True
     START_ACK_TIMEOUT_SECONDS = 60.0
-    DISPATCH_READY_TIMEOUT_SECONDS = 60.0
+    DISPATCH_READY_TIMEOUT_SECONDS = 150.0
+    MCP_WARMUP_RETRY_INTERVAL_SECONDS = 20.0
     BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS = 1800.0
 
     def __init__(
@@ -457,12 +458,14 @@ class AntigravityAgentRuntime(AgentRuntime):
         target = str(agent["terminal_id"])
         mcp_deadline = time.monotonic() + self.DISPATCH_READY_TIMEOUT_SECONDS
         opened_overlay = False
+        next_mcp_nudge = time.monotonic()
         if not self.tool_mcp_host.has_listed_tools(self.tool_mcp):
             try:
                 await self.tool_mcp_host.wait_for_tools_listed(self.tool_mcp, timeout=1.0)
             except TimeoutError:
-                await self.submit_idle_prompt(target, "/mcp", timeout=10.0)
+                await self.submit_idle_prompt(target, "/mcp", timeout=15.0)
                 opened_overlay = True
+                next_mcp_nudge = time.monotonic() + self.MCP_WARMUP_RETRY_INTERVAL_SECONDS
         try:
             while not self.tool_mcp_host.has_listed_tools(self.tool_mcp):
                 self.sync_status_from_disk()
@@ -471,7 +474,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                         raise RuntimeError(self.failure)
                     if self.closed:
                         raise RuntimeError("Antigravity member closed before loading MCP tools.")
-                remaining = mcp_deadline - time.monotonic()
+                now = time.monotonic()
+                remaining = mcp_deadline - now
                 if remaining <= 0:
                     raise RuntimeError(
                         "Antigravity did not load ForeRSI MCP tools within "
@@ -479,9 +483,21 @@ class AntigravityAgentRuntime(AgentRuntime):
                     )
                 if await self.get_agent() is None:
                     raise RuntimeError("Antigravity exited before loading ForeRSI MCP tools.")
+                if now >= next_mcp_nudge and remaining > 5.0:
+                    if opened_overlay:
+                        await run_terminal(
+                            ["agent", "send-keys", target, "esc"],
+                            self.terminal_session_name,
+                            capture_output=True,
+                        )
+                        await asyncio.sleep(0.35)
+                    with suppress(RuntimeError, TimeoutError):
+                        await self.submit_idle_prompt(target, "/mcp", timeout=8.0)
+                        opened_overlay = True
+                    next_mcp_nudge = time.monotonic() + self.MCP_WARMUP_RETRY_INTERVAL_SECONDS
                 with suppress(TimeoutError):
                     await self.tool_mcp_host.wait_for_tools_listed(
-                        self.tool_mcp, timeout=min(0.25, remaining)
+                        self.tool_mcp, timeout=min(0.25, max(0.05, mcp_deadline - time.monotonic()))
                     )
             await asyncio.sleep(0.2)
         finally:
