@@ -99,6 +99,8 @@ class WorkflowConfig:
     max_attempts: Annotated[int, arg(prefix_name=False)] = 3
     # Stop an exploration branch after N consecutive rounds without verified progress.
     max_rounds_without_progress: Annotated[int, arg(prefix_name=False, metavar="N")] = 3
+    # Allow opening up to 2x role slots while earlier members passively await queued or running downstream work.
+    elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
 
     def __post_init__(self) -> None:
         """Validate positive retry/progress thresholds and normalize comma-separated `--reference` names."""

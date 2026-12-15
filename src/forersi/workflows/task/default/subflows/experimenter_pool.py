@@ -224,9 +224,15 @@ class ExperimenterPoolBase:
         )
         if not effective_roles.get(ExperimenterAgent.role_name):
             return 0
-        quota = self.workflow.agent_scheduler.max_concurrent_workgroups((ExperimenterAgent,))
+        scheduler = self.workflow.agent_scheduler
+        quota = scheduler.max_concurrent_workgroups((ExperimenterAgent,))
         units = derive_resource_units(revision.task_submission)
-        return len(units) if quota == "unlimited" else int(quota)
+        if quota == "unlimited":
+            return len(units)
+        max_slots = scheduler.max_role_slots(ExperimenterAgent, quota)
+        if scheduler.is_role_elastic(ExperimenterAgent) and max_slots is not None:
+            return min(max(int(quota), len(units)), max_slots)
+        return int(quota)
 
     def is_member_retirable(self, member: ExperimenterAgent) -> bool:
         """Return True when `member` is idle (or `FAILED`) and holds no active experiment assignment."""
@@ -427,7 +433,10 @@ class ExperimenterPoolBase:
                 submission.constraints.resources.experiment_resources
                 == previous_submission.constraints.resources.experiment_resources
             )
-            if same_roles and same_resources:
+            same_elastic = (
+                submission.agent_team.elastic_slots == previous_submission.agent_team.elastic_slots
+            )
+            if same_roles and same_resources and same_elastic:
                 return
         self.consecutive_team_failures = 0
         self.sync_resource_units(revision)
@@ -1035,13 +1044,21 @@ class ExperimenterPoolBase:
         async def create_and_seed() -> ExperimenterAgent | None:
             nonlocal created_group, persisted_member_name, failed_by_quota
             group = created_group = self.ensure_experimenter_workgroup(EXPERIMENTERS_WORKGROUP_NAME)
-            member = await self.workflow.agent_scheduler.create_agent(
+            scheduler = self.workflow.agent_scheduler
+            quota = scheduler.max_concurrent_workgroups((ExperimenterAgent,))
+            allow_elastic = (
+                quota != "unlimited"
+                and scheduler.is_role_elastic(ExperimenterAgent)
+                and len(self.members) >= int(quota)
+            )
+            member = await scheduler.create_agent(
                 agent_class=ExperimenterAgent,
                 workgroup=group,
                 workflow=self.workflow,
                 workspace_id=self.workspace_id,
                 is_entry_agent=False,
                 saved_agent_name=saved_member_name,
+                allow_over_quota=allow_elastic,
             )
             if member.agent_runtime.has_saved_conversation():
                 persisted_member_name = member.agent_name

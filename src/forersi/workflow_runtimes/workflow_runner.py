@@ -548,6 +548,19 @@ class WorkflowRunner:
                     )
                 )
             ),
+            elastic_slots=(
+                overrides.elastic_slots
+                if (
+                    "--elastic-slots" in supplied_options
+                    or "--no-elastic-slots" in supplied_options
+                )
+                else bool(
+                    record.get(
+                        "elastic_slots",
+                        overrides.elastic_slots,
+                    )
+                )
+            ),
         )
         return state, workflow_spec, merged, resolved_cache
 
@@ -950,6 +963,7 @@ class WorkflowRunner:
             "entry_effort": cfg.entry_effort,
             "max_attempts": cfg.max_attempts,
             "max_rounds_without_progress": cfg.max_rounds_without_progress,
+            "elastic_slots": cfg.elastic_slots,
             "task": str(cfg.task) if cfg.task is not None else None,
             "cache_dir": str(self.workflow.cache_directory),
             "working_directory": str(self.working_directory),

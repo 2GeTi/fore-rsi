@@ -8,7 +8,7 @@ Reference for `forersi` commands, options, exit codes, and session files. For ta
 
 ```text
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--elastic-slots] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--output-dir PATH] list
 forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
@@ -139,7 +139,7 @@ forersi delete --session sglang-throughput
 
 ### Workflow options
 
-`--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--workflow`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
+`--task`, `--harness`, and `--reference` apply only when starting a new session (`run` or default launch). `--workflow`, `--model`, `--effort`, `--max-attempts`, `--max-rounds-without-progress`, `--elastic-slots`, and `--cache-dir` also work with `resume` to override saved settings. Passing workflow options or `--cache-dir` with `list`, `stop`, or `delete` exits with code `2`.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -151,6 +151,7 @@ forersi delete --session sglang-throughput
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | Backend default | Reasoning effort level passed to the entry agent |
 | `--max-attempts INT` | `3` | Maximum attempts (minimum `1`, including the initial try) per required tool submission, direction proposal round, implementation review, or cumulative workgroup finish review |
 | `--max-rounds-without-progress N` | `3` | Positive integer setting how many consecutive rounds without Checker-verified progress an exploration branch may run before stopping in `task-default` |
+| `--elastic-slots` | `false` | Allow role pools whose members passively wait on downstream work to open elastic slots up to `2 * quota` (can also be overridden per team via `agent_team.elastic_slots` or per role via `AgentAllocation.elastic_slots`) |
 
 ### Logging options
 

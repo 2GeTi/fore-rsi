@@ -243,6 +243,7 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
                 effective_roles,
                 context_window_tokens=new_sub.agent_team.effective_context_window_tokens,
                 auto_compact_percent=new_sub.agent_team.effective_auto_compact_percent,
+                elastic_slots=new_sub.agent_team.elastic_slots,
             ):
                 self.task.publish_task(new_sub)
             self.synced_parent_revision = parent_rev.revision_number

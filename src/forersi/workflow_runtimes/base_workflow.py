@@ -217,6 +217,7 @@ class BaseWorkflow(ABC):
             role_classes=self.agent_roles,
             default_harness=self.default_agent_config.harness,
             companion_role_names=self.companion_role_names,
+            default_elastic_slots=config.elastic_slots,
         )
         self.workgroups: Workgroups = Workgroups(self)
         self.resume = False
@@ -1288,6 +1289,7 @@ class BaseWorkflow(ABC):
             entry_effort=effort if effort is not None else self.config.entry_effort,
             max_attempts=max_attempts if max_attempts is not None else self.config.max_attempts,
             max_rounds_without_progress=self.config.max_rounds_without_progress,
+            elastic_slots=self.config.elastic_slots,
         )
         runner = WorkflowRunner(
             workflow_class=workflow_cls,

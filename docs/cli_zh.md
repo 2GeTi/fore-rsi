@@ -8,7 +8,7 @@
 
 ```text
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [LOGGING_OPTIONS] resume
+forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--elastic-slots] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--output-dir PATH] list
 forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
@@ -137,7 +137,7 @@ forersi delete --session sglang-throughput
 
 ### 工作流参数
 
-`--task`、`--harness`、`--reference` 仅用于新建会话；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress` 与 `--cache-dir` 也支持在 `resume` 时传入以覆盖原值。与 `list`、`stop`、`delete` 同传时以退出码 `2` 报错。
+`--task`、`--harness`、`--reference` 仅用于新建会话；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress`、`--elastic-slots` 与 `--cache-dir` 也支持在 `resume` 时传入以覆盖原值。与 `list`、`stop`、`delete` 同传时以退出码 `2` 报错。
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -149,6 +149,7 @@ forersi delete --session sglang-throughput
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 入口 Agent 的推理强度档位 |
 | `--max-attempts INT` | `3` | 单步工具提交、方向提议、实现审查与工作组结项审查的最大尝试次数（最小 `1`） |
 | `--max-rounds-without-progress N` | `3` | 分支连续多少轮未取得经确认的实质进展后自动停止（正整数） |
+| `--elastic-slots` | `false` | 允许成员在被动等待下游执行时将角色槽位弹性扩展至 `2 * quota`（也可在任务声明中按团队设置 `agent_team.elastic_slots` 或按单角色设置 `AgentAllocation.elastic_slots`） |
 
 ### 日志参数
 

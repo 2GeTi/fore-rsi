@@ -383,10 +383,8 @@ class ExplorerPoolBase:
         return waiting < max(4, slot_count, eff_units * 2)
 
     def max_elastic_explorer_slots(self, quota: Quota) -> int | None:
-        """Bound total non-dormant Explorer slots (working + awaiting experiment) to `2 * quota`."""
-        if quota == "unlimited":
-            return None
-        return max(0, quota * 2)
+        """Return total non-dormant Explorer slot ceiling from `AgentScheduler.max_role_slots`."""
+        return self.workflow.agent_scheduler.max_role_slots(ExplorerAgent, quota)
 
     async def reconcile_explorer_pool(
         self,
@@ -426,13 +424,19 @@ class ExplorerPoolBase:
                 changed = True
 
         working_slots = [s for s in self.slots.values() if s.is_working_slot()]
-        if quota != "unlimited" and len(working_slots) > quota:
+        max_total_slots = self.max_elastic_explorer_slots(quota)
+        occupied_slots = sum(1 for s in self.slots.values() if not s.dormant)
+        if (quota != "unlimited" and len(working_slots) > quota) or (
+            max_total_slots is not None and occupied_slots > max_total_slots
+        ):
             park_order = [
                 *[s for s in reversed(working_slots) if not self.can_reuse_slot(s)],
                 *[s for s in reversed(working_slots) if self.can_reuse_slot(s)],
             ]
             for slot in park_order:
-                if len(working_slots) <= quota:
+                if (quota == "unlimited" or len(working_slots) <= quota) and (
+                    max_total_slots is None or occupied_slots <= max_total_slots
+                ):
                     break
                 if slot.item_id is not None or (
                     slot.driver_task is not None and not slot.driver_task.done()
@@ -449,6 +453,7 @@ class ExplorerPoolBase:
                     continue
                 await self.park_slot_dormant(slot)
                 working_slots.remove(slot)
+                occupied_slots -= 1
                 changed = True
 
         # Stage 2: Launch `run_slot` for ready working slots.
@@ -858,12 +863,18 @@ class ExplorerPoolBase:
             self.wake_dispatcher()
 
     def should_park_surplus(self, slot: ExplorerSlot) -> bool:
-        """Return True at a round boundary when concurrently working slots exceed `quota`."""
+        """Return True at a round boundary when working or non-dormant slots exceed pool bounds."""
         quota = self.explorer_pool_quota()
         if quota == "unlimited" or slot.item_id == BASELINE_ID:
             return False
         working_slots = [s for s in self.slots.values() if s.is_working_slot()]
-        return len(working_slots) > quota
+        if len(working_slots) > quota:
+            return True
+        max_total = self.max_elastic_explorer_slots(quota)
+        return (
+            max_total is not None
+            and sum(1 for s in self.slots.values() if not s.dormant) > max_total
+        )
 
     async def park_slot_waiting(self, slot: ExplorerSlot) -> None:
         """Release `slot.explorer`'s active scheduler quota while keeping its pane open in `SLEEPING`."""

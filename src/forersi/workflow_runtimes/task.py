@@ -194,6 +194,14 @@ class AgentTeam(BaseModel):
             "(defaults to workflow config `--max-rounds-without-progress`, 3 when omitted or null)."
         ),
     )
+    elastic_slots: Annotated[bool, Field(strict=True)] | None = Field(
+        default=None,
+        description=(
+            "Default across team roles for whether members passively awaiting queued or running "
+            "downstream work may open elastic slots up to `2 * quota` (per-role `AgentAllocation.elastic_slots` "
+            "overrides this; defaults to workflow config `--elastic-slots`, `false` when omitted or null)."
+        ),
+    )
     team_comments: list[str]
 
     @property

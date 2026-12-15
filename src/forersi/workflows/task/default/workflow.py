@@ -1184,6 +1184,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             scheduler_roles,
             context_window_tokens=updated_team.effective_context_window_tokens,
             auto_compact_percent=updated_team.effective_auto_compact_percent,
+            elastic_slots=updated_team.elastic_slots,
         ):
             new_revision = self.task.publish_task(updated_submission)
         if self.agent_scheduler.quota_changed is prior_quota_event:
@@ -1473,6 +1474,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 effective_roles,
                 context_window_tokens=team.effective_context_window_tokens,
                 auto_compact_percent=team.effective_auto_compact_percent,
+                elastic_slots=team.elastic_slots,
             ):
                 pass
             if self.agent_scheduler.quota_changed is prior_quota_event:

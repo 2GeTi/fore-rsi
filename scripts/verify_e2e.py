@@ -14743,9 +14743,9 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"entries={list(sub_wf.experiments.entries)}"
             )
 
-        # Verify elastic active-worker spawning: when `explorer-1..3` wait on queued experiments
-        # (`awaiting_experiment_id`), `reconcile_explorer_pool` releases their active reservations
-        # and opens new `explorer-5+` workers so `quota` Explorers stay actively working.
+        # Verify default `elastic_slots=False` keeps total non-dormant role slots bounded by
+        # `quota`, and opt-in per-role (`AgentAllocation.elastic_slots=True`) or workflow-level
+        # (`WorkflowConfig(elastic_slots=True)`) elasticity opens `2 * quota` slots across roles.
         elastic_wf = TaskDefaultWorkflow(
             WorkflowConfig(),
             sess.parent / "elastic-queued-spawn-check",
@@ -14810,11 +14810,40 @@ async def verify_checker_pool_and_subagents() -> None:
             async with asyncio.TaskGroup() as el_tg:
                 await elastic_sub.reconcile_explorer_pool(4, el_tg)
                 await asyncio.sleep(0.02)
+                if spawned_drivers or len(elastic_sub.slots) != 4:
+                    raise AssertionError(
+                        f"Expected default `elastic_slots=False` to spawn 0 extra slots, got {spawned_drivers}"
+                    )
+                if elastic_wf.agent_scheduler.max_role_slots(
+                    ExperimenterAgent, 2
+                ) != 2 or elastic_wf.agent_scheduler.is_role_elastic(ExperimenterAgent):
+                    raise AssertionError("Expected default Experimenter `elastic_slots=False`.")
+                async with elastic_wf.agent_scheduler.role_quota_update(
+                    {
+                        ExplorerAgent.role_name: [
+                            AgentAllocation(
+                                model="gpt-5.4", effort="high", quota=4, elastic_slots=True
+                            )
+                        ],
+                        ExperimenterAgent.role_name: [
+                            AgentAllocation(
+                                model="gpt-5.4", effort="high", quota=2, elastic_slots=True
+                            )
+                        ],
+                    }
+                ):
+                    pass
+                if elastic_wf.agent_scheduler.max_role_slots(ExperimenterAgent, 2) != 4:
+                    raise AssertionError(
+                        "Expected per-role `elastic_slots=True` to double Experimenter slot ceiling to 4."
+                    )
+                await elastic_sub.reconcile_explorer_pool(4, el_tg)
+                await asyncio.sleep(0.02)
                 if spawned_drivers != ["explorer-5", "explorer-6", "explorer-7"] or (
                     sum(1 for s in elastic_sub.slots.values() if s.is_working_slot()) != 4
                 ):
                     raise AssertionError(
-                        f"Expected elastic spawn of explorer-5..7 while explorer-1..3 await queued experiments, got {spawned_drivers}"
+                        f"Expected opt-in elastic spawn of explorer-5..7 while explorer-1..3 await queued experiments, got {spawned_drivers}"
                     )
                 # Verify `2 * quota` (`8` total slots for `quota=4`) ceiling prevents unbounded
                 # `explorer-9+` spawning when all `8` slots enter `awaiting_experiment_id`.

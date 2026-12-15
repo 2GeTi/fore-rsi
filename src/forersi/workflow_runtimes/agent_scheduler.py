@@ -8,7 +8,7 @@ from collections import Counter, deque
 from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, Field, NonNegativeInt
 
@@ -65,6 +65,13 @@ class AgentAllocation(BaseModel):
             "(defaults to 5 when omitted or null; 0 disables subagents)."
         ),
     )
+    elastic_slots: Annotated[bool, Field(strict=True)] | None = Field(
+        default=None,
+        description=(
+            "Optional per-role override enabling (`true`) or disabling (`false`) elastic `2 * quota` "
+            "slot expansion while members of this role passively await downstream work."
+        ),
+    )
 
 
 @dataclass(eq=False)
@@ -98,6 +105,7 @@ class AgentScheduler:
         *,
         default_harness: str = AgentConfig.harness,
         companion_role_names: Collection[str] = (),
+        default_elastic_slots: bool = False,
     ) -> None:
         """Initialize each registered role with a default quota of 1 native-model slot."""
         self.role_classes = dict(role_classes or {})
@@ -112,6 +120,9 @@ class AgentScheduler:
             role: {(self.default_harness, None, None): 1} for role in self.role_classes.values()
         }
         self.subagent_limits: dict[Slot, int | None] = {}
+        self.default_elastic_slots: bool = default_elastic_slots
+        self.team_elastic_slots: bool | None = None
+        self.role_elastic_slots: dict[type[BaseAgent], bool] = {}
         self.context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS
         self.auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
@@ -401,6 +412,7 @@ class AgentScheduler:
         *,
         context_window_tokens: int | None = None,
         auto_compact_percent: int | None = None,
+        elastic_slots: bool | None = None,
     ) -> AsyncGenerator[None]:
         """Validate `role_allocations` before the caller commits, then publish new quotas.
 
@@ -417,6 +429,7 @@ class AgentScheduler:
         updated: dict[type[BaseAgent], dict[ModelSettings, Quota]] = {}
         updated_companions: dict[str, tuple[AgentAllocation, ...]] = {}
         updated_subagents: dict[Slot, int | None] = {}
+        updated_role_elastic: dict[type[BaseAgent], bool] = {}
         refreshed_models: set[tuple[CanonicalHarness, str | None]] = set()
         for comp_name in self.companion_role_names:
             comp_allocs = tuple(role_allocations.get(comp_name, ()))
@@ -431,12 +444,17 @@ class AgentScheduler:
         for name, role in self.role_classes.items():
             if name not in role_allocations and role in self.entry_roles:
                 updated[role] = dict(self.quotas[role])
+                if role in self.role_elastic_slots:
+                    updated_role_elastic[role] = self.role_elastic_slots[role]
                 for slot_key, sub_cap in self.subagent_limits.items():
                     if slot_key[0] is role:
                         updated_subagents[slot_key] = sub_cap
                 continue
             merged_role: dict[ModelSettings, Quota] = {}
+            explicit_elastic: list[bool] = []
             for allocation in role_allocations.get(name, ()):
+                if allocation.elastic_slots is not None:
+                    explicit_elastic.append(bool(allocation.elastic_slots))
                 norm_harness = (
                     canonical_harness_name(allocation.harness)
                     if allocation.harness is not None
@@ -456,6 +474,8 @@ class AgentScheduler:
                         if existing_cap is not None
                         else allocation.max_subagents
                     )
+            if explicit_elastic:
+                updated_role_elastic[role] = any(explicit_elastic)
             updated[role] = merged_role or {(self.default_harness, None, None): 1}
 
         configured_models: set[tuple[CanonicalHarness, str | None]] = {
@@ -518,9 +538,16 @@ class AgentScheduler:
                                 member.subagent_condition.notify_all()
             companions_changed = self.companion_allocations != updated_companions
             self.companion_allocations = updated_companions
+            elastic_changed = (
+                self.team_elastic_slots != elastic_slots
+                or self.role_elastic_slots != updated_role_elastic
+            )
+            self.team_elastic_slots = elastic_slots
+            self.role_elastic_slots = updated_role_elastic
             if (
                 self.quotas != updated
                 or companions_changed
+                or elastic_changed
                 or self.exhausted_models != prior_exhausted
                 or self.exhausted_harnesses != prior_harnesses
                 or subagents_changed
@@ -767,6 +794,25 @@ class AgentScheduler:
     def has_healthy_quota(self, roles: Sequence[type[BaseAgent]]) -> bool:
         """Return whether every role in `roles` retains non-exhausted nonzero quota."""
         return all(self.has_healthy_role_quota(role) for role in Counter(roles))
+
+    def is_role_elastic(self, role: type[BaseAgent]) -> bool:
+        """Return whether `role` may expand up to `2 * quota` slots while earlier members wait passively."""
+        if role in self.role_elastic_slots:
+            return self.role_elastic_slots[role]
+        if self.team_elastic_slots is not None:
+            return self.team_elastic_slots
+        return bool(self.default_elastic_slots)
+
+    def max_role_slots(
+        self,
+        role: type[BaseAgent],
+        base_quota: Quota | None = None,
+    ) -> int | None:
+        """Return total non-dormant slot ceiling for `role` (`2 * quota` when elastic, else `quota`)."""
+        quota = self.max_concurrent_workgroups((role,)) if base_quota is None else base_quota
+        if quota == "unlimited":
+            return None
+        return max(0, int(quota) * 2) if self.is_role_elastic(role) else max(0, int(quota))
 
     def max_concurrent_role(self, role: type[BaseAgent]) -> Quota:
         """Return healthy concurrent member capacity for `role`."""

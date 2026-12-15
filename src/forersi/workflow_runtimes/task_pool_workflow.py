@@ -409,6 +409,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             effective,
             context_window_tokens=team.effective_context_window_tokens,
             auto_compact_percent=team.effective_auto_compact_percent,
+            elastic_slots=team.elastic_slots,
         ):
             pass
 
@@ -1063,6 +1064,7 @@ async def commit_coordinator_task_submission(
             scheduler_roles,
             context_window_tokens=team.effective_context_window_tokens,
             auto_compact_percent=team.effective_auto_compact_percent,
+            elastic_slots=team.elastic_slots,
         ):
             previous = workflow.task.current_task
             revision = workflow.task.publish_task(
