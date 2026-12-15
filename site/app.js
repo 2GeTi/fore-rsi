@@ -157,25 +157,19 @@
     if (!svg) return;
     const L = COPY[lang];
 
-    function tierShell(id, y, h, headText, tagText, tagW) {
+    function tierShell(id, y, h, headText) {
       const act = activeTier === id;
       const stroke = act ? "#090d16" : "#dfe3ec";
       const sw = act ? "1.5" : "1.1";
       const shY = act ? (y + 3) : (y + 1.6);
       const shOp = act ? "0.06" : "0.028";
       const dotFill = act ? "#1668dc" : "#94a3b8";
-      const tagBg = act ? "#f0f6ff" : "#f5f6f9";
-      const tagBd = act ? "#cfe0fc" : "#e4e7ee";
-      const tagFg = act ? "#1668dc" : "#475569";
-      const tagX = 544 - tagW;
       return (
         '<g class="bp-tier" data-tier="' + id + '" style="cursor:pointer">' +
           '<rect x="18" y="' + shY + '" width="544" height="' + h + '" rx="10" fill="#090d16" fill-opacity="' + shOp + '"/>' +
           '<rect x="18" y="' + y + '" width="544" height="' + h + '" rx="10" fill="#ffffff" stroke="' + stroke + '" stroke-width="' + sw + '"/>' +
           '<circle' + (act ? ' class="svg-dot-active"' : "") + ' cx="35" cy="' + (y + 21) + '" r="3.4" fill="' + dotFill + '"/>' +
           '<text x="47" y="' + (y + 25) + '" font-size="12.8" font-weight="700" fill="#090d16">' + esc(headText) + "</text>" +
-          '<rect x="' + tagX + '" y="' + (y + 10) + '" width="' + tagW + '" height="21" rx="5" fill="' + tagBg + '" stroke="' + tagBd + '"/>' +
-          '<text x="' + (tagX + tagW / 2) + '" y="' + (y + 24) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="' + tagFg + '">' + esc(tagText) + "</text>" +
           '<line x1="34" y1="' + (y + 40) + '" x2="546" y2="' + (y + 40) + '" stroke="#eef0f5" stroke-width="1"/>'
       );
     }
@@ -213,7 +207,7 @@
 
     // Tier 1: Concrete Task Execution + Watchdog (Zero Crammed Micro-Pills)
     out +=
-      tierShell("1", 12, 162, L.dL1Head, L.dL1Tag, 178) +
+      tierShell("1", 12, 162, L.dL1Head) +
         stepBox(34, 62, 150, 38, L.dStep1, activeTier === "1") +
         hArrow(184, 206, 81) +
         stepBox(206, 62, 168, 38, L.dStep2, activeTier === "1") +
@@ -229,7 +223,7 @@
 
     // Tier 2: Workflow RSI Evolution
     out +=
-      tierShell("2", 216, 98, L.dL2Head, L.dL2Tag, 168) +
+      tierShell("2", 216, 98, L.dL2Head) +
         stepBox(34, 266, 238, 35, L.dL2Step1, activeTier === "2") +
         hArrow(272, 308, 283.5) +
         stepBox(308, 266, 238, 35, L.dL2Step2, activeTier === "2") +
@@ -240,7 +234,7 @@
 
     // Tier 3: Core Infrastructure
     out +=
-      tierShell("3", 354, 94, L.dL3Head, L.dL3Tag, 124) +
+      tierShell("3", 354, 94, L.dL3Head) +
         stepBox(34, 402, 238, 34, L.dL3Step1, activeTier === "3") +
         hArrow(272, 308, 419) +
         stepBox(308, 402, 238, 34, L.dL3Step2, activeTier === "3") +
@@ -269,31 +263,31 @@
     if (badSvg) {
       badSvg.innerHTML =
         '<rect x="0" y="0" width="480" height="124" rx="8" fill="#fafafc"/>' +
-        '<rect x="14" y="20" width="96" height="42" rx="6.5" fill="#ffffff" stroke="#cbd5e1"/>' +
-        '<text x="62" y="45" text-anchor="middle" font-size="11.6" font-weight="650" fill="#1e293b">' + esc(L.csBad1) + "</text>" +
+        '<rect x="10" y="20" width="98" height="42" rx="6.5" fill="#ffffff" stroke="#cbd5e1"/>' +
+        '<text x="59" y="45" text-anchor="middle" font-size="11.4" font-weight="650" fill="#1e293b">' + esc(L.csBad1) + "</text>" +
 
-        '<line x1="110" y1="41" x2="128" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
-        '<path d="M124.5 38.2 L129 41 L124.5 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
+        '<line x1="108" y1="41" x2="120" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
+        '<path d="M117 38.2 L121.5 41 L117 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
 
-        '<rect x="130" y="20" width="102" height="42" rx="6.5" fill="#f8fafc" stroke="#cbd5e1"/>' +
-        '<text x="181" y="45" text-anchor="middle" font-size="11.6" font-weight="600" fill="#475569">' + esc(L.csBad2) + "</text>" +
+        '<rect x="122" y="20" width="104" height="42" rx="6.5" fill="#f8fafc" stroke="#cbd5e1"/>' +
+        '<text x="174" y="45" text-anchor="middle" font-size="11.4" font-weight="600" fill="#475569">' + esc(L.csBad2) + "</text>" +
 
-        '<line x1="232" y1="41" x2="250" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
-        '<path d="M246.5 38.2 L251 41 L246.5 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
+        '<line x1="226" y1="41" x2="238" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
+        '<path d="M235 38.2 L239.5 41 L235 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
 
-        '<rect x="252" y="20" width="108" height="42" rx="6.5" fill="#fff5f5" stroke="#fca5a5"/>' +
-        '<text x="306" y="45" text-anchor="middle" font-size="11.6" font-weight="650" fill="#dc2626">' + esc(L.csBad3) + "</text>" +
+        '<rect x="240" y="20" width="112" height="42" rx="6.5" fill="#fff5f5" stroke="#fca5a5"/>' +
+        '<text x="296" y="45" text-anchor="middle" font-size="11.4" font-weight="650" fill="#dc2626">' + esc(L.csBad3) + "</text>" +
 
-        '<line x1="360" y1="41" x2="378" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
-        '<path d="M374.5 38.2 L379 41 L374.5 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
+        '<line x1="352" y1="41" x2="364" y2="41" stroke="#94a3b8" stroke-width="1.3"/>' +
+        '<path d="M361 38.2 L365.5 41 L361 43.8" fill="none" stroke="#94a3b8" stroke-width="1.3" stroke-linecap="round"/>' +
 
-        '<rect x="380" y="20" width="86" height="42" rx="6.5" fill="#fff8f1" stroke="#fdba74"/>' +
-        '<text x="423" y="45" text-anchor="middle" font-size="11.4" font-weight="650" fill="#c2410c">' + esc(L.csBad4) + "</text>" +
+        '<rect x="366" y="20" width="104" height="42" rx="6.5" fill="#fff8f1" stroke="#fdba74"/>' +
+        '<text x="418" y="45" text-anchor="middle" font-size="11.4" font-weight="650" fill="#c2410c">' + esc(L.csBad4) + "</text>" +
 
-        '<path d="M423 62 L423 94 Q423 102 415 102 L70 102 Q62 102 62 94 L62 66" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3.5 3"/>' +
-        '<path class="svg-stall-flow" d="M423 62 L423 94 Q423 102 415 102 L70 102 Q62 102 62 94 L62 66" fill="none"/>' +
-        '<path d="M59 69.5 L62 64.5 L65 69.5" fill="none" stroke="#64748b" stroke-width="1.35" stroke-linecap="round"/>' +
-        '<rect x="114" y="90" width="252" height="23" rx="11.5" fill="#ffffff" stroke="#e2e8f0"/>' +
+        '<path d="M418 62 L418 94 Q418 102 410 102 L67 102 Q59 102 59 94 L59 66" fill="none" stroke="#cbd5e1" stroke-width="1.3" stroke-dasharray="3.5 3"/>' +
+        '<path class="svg-stall-flow" d="M418 62 L418 94 Q418 102 410 102 L67 102 Q59 102 59 94 L59 66" fill="none"/>' +
+        '<path d="M56 69.5 L59 64.5 L62 69.5" fill="none" stroke="#64748b" stroke-width="1.35" stroke-linecap="round"/>' +
+        '<rect x="92" y="90" width="296" height="23" rx="11.5" fill="#ffffff" stroke="#e2e8f0"/>' +
         '<text x="240" y="105.5" text-anchor="middle" font-size="11" font-weight="600" fill="#64748b">' + esc(L.csBadLoop) + "</text>";
     }
 
