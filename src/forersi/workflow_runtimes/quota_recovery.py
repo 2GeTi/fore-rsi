@@ -39,21 +39,15 @@ from forersi.workflow_runtimes.task_state import read_task_stop
 __all__ = [
     "AUTH_STOP_KEYWORDS",
     "DEFAULT_QUOTA_FALLBACK_RESET_SECONDS",
-    "MAX_QUOTA_WATCHER_WAIT_SECONDS",
     "QUOTA_AUTO_RESUME_GRACE_SECONDS",
-    "QUOTA_AUTO_RESUME_LOCK_NAME",
-    "QUOTA_MEMBER_MODEL_RE",
     "QUOTA_RESET_ETA_RE",
     "ROLLING_QUOTA_KEYWORDS",
     "compact_reset_eta",
     "is_quota_auto_resume_enabled",
-    "is_rolling_quota_stop_reason",
     "parse_quota_stop_actor_and_model",
     "parse_reset_eta_seconds",
     "quota_auto_resume_due_signature",
-    "quota_reset_remaining_seconds",
     "read_saved_paused_at_epoch",
-    "set_quota_auto_resume_enabled",
     "spawn_detached_quota_resume_watcher",
     "spawn_detached_session_resume",
     "toggle_quota_auto_resume",
@@ -98,9 +92,18 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
     """
     if os.environ.get("FORERSI_SANDBOX_ID") and os.environ.get("FORERSI_TEST_QUOTA_WATCHER") != "1":
         return False
-    # Internal `<parent>/subworkflows/<name>` sidecars are owned in-process by their parent session.
+    # Internal `<parent>/subworkflows/<name>` sidecars are owned in-process by their parent session,
+    # and local `--ssh` mirror directories delegate quota recovery to the remote host.
     if session_directory.resolve().parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         return False
+    record_path = (
+        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        if record_path.is_file():
+            raw_record = json.loads(record_path.read_text(encoding="utf-8"))
+            if isinstance(raw_record, dict) and raw_record.get("remote_ssh_target"):
+                return False
     if not is_quota_auto_resume_enabled(session_directory):
         return False
     countdown = quota_reset_remaining_seconds(session_directory)
@@ -169,18 +172,27 @@ def spawn_detached_session_resume(session_name: str, output_dir: Path) -> bool:
         return False
 
 
-def set_quota_auto_resume_enabled(session_directory: Path, enabled: bool) -> bool:
+def set_quota_auto_resume_enabled(
+    session_directory: Path,
+    enabled: bool,
+    *,
+    session_name: str | None = None,
+) -> bool:
     """Persist `auto_resume_on_quota_reset` across `Task` revisions and `runtime/workflow.json`.
 
     Preserves `workflow.json` modification timestamps so pause-countdown clocks anchored on `mtime`
     are not reset when the user toggles auto-resume while paused, and spawns the background watcher
     immediately when `enabled` is `True`.
     """
+    # Break import cycle with workflow_runtimes.task.
     from forersi.workflow_runtimes.task import Task
 
     resolved_directory = session_directory.resolve()
     task_store = Task(resolved_directory, auto_start_clock=False)
-    if (current_revision := task_store.current_task) is not None:
+    if (
+        (current_revision := task_store.current_task) is not None
+        and current_revision.task_submission.constraints.auto_resume_on_quota_reset != enabled
+    ):
         updated_constraints = current_revision.task_submission.constraints.model_copy(
             update={"auto_resume_on_quota_reset": enabled}
         )
@@ -199,7 +211,11 @@ def set_quota_auto_resume_enabled(session_directory: Path, enabled: bool) -> boo
         with suppress(OSError, ValueError):
             original_stat = record_path.stat()
             raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-            if isinstance(raw_record, dict):
+            if (
+                isinstance(raw_record, dict)
+                and raw_record.get("auto_resume_on_quota_reset") != enabled
+                and str(raw_record.get("state") or "") != WorkflowState.RUNNING.value
+            ):
                 raw_record["auto_resume_on_quota_reset"] = enabled
                 write_private_text(
                     record_path,
@@ -208,7 +224,10 @@ def set_quota_auto_resume_enabled(session_directory: Path, enabled: bool) -> boo
                 os.utime(record_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
 
     if enabled:
-        spawn_detached_quota_resume_watcher(resolved_directory.name, resolved_directory)
+        spawn_detached_quota_resume_watcher(
+            session_name or resolved_directory.name,
+            resolved_directory,
+        )
     return enabled
 
 
@@ -359,6 +378,7 @@ def is_standby_viewer_live(raw_record: dict[str, object]) -> bool:
     """Return whether `raw_record` currently has an attached live `WorkProgressApp` standby host."""
     if raw_record.get("standby_live"):
         return True
+    # Break import cycle with workflow_runtimes.workflow_runner.
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     standby_pid = raw_record.get("standby_pid")
@@ -418,7 +438,48 @@ def compact_reset_eta(raw_eta: str) -> str:
 
 
 def run_quota_resume_watcher_cli(argv: list[str]) -> int:
-    """Sleep at zero tokens until `expected_signature` reaches its quota reset window, then resume."""
+    """Execute quota preference persistence, paused-stop finalization, or zero-token reset watch.
+
+    CLI modes:
+        --set-auto-resume <session_name> <session_dir> <0|1>
+            --> persist `auto_resume_on_quota_reset` & arm background watcher
+        --finalize-paused-stop <session_dir>
+            --> run `wf_cls.finalize_paused_session_stop` & clear `.stop-request`
+        <session_name> <session_dir> <mtime_ns> <size>
+            --> sleep at zero tokens until `expected_signature` reaches reset window --> resume
+    """
+    if argv and argv[0] == "--set-auto-resume":
+        if len(argv) != 4:
+            return 2
+        target_session_name, raw_target_dir, raw_flag = argv[1], argv[2], argv[3]
+        set_quota_auto_resume_enabled(
+            Path(raw_target_dir).resolve(),
+            raw_flag == "1",
+            session_name=target_session_name,
+        )
+        return 0
+    if argv and argv[0] == "--finalize-paused-stop":
+        if len(argv) != 2:
+            return 2
+        # Break import cycle with workflow_runtimes.base_workflow / loader / workflow_runner.
+        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+        from forersi.workflow_runtimes.loader import load_workflow_class
+        from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+        target_directory = Path(argv[1]).resolve()
+        saved_record = WorkflowRunner.read_workflow_session(target_directory)
+        workflow_spec = str(
+            (saved_record or {}).get("workflow_spec")
+            or (saved_record or {}).get("workflow_name")
+            or WorkflowConfig.DEFAULT_WORKFLOW_NAME
+        )
+        try:
+            workflow_class: type[BaseWorkflow] = load_workflow_class(workflow_spec)
+        except Exception:
+            workflow_class = BaseWorkflow
+        workflow_class.finalize_paused_session_stop(target_directory, "Stopped from UI")
+        WorkflowRunner.stop_request_path(target_directory).unlink(missing_ok=True)
+        return 0
     if len(argv) != 4:
         return 2
     session_name, raw_directory, raw_mtime, raw_size = argv

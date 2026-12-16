@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from forersi.utils.paths import write_private_bytes
+
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .chart_animation import encode_animated_apng, enrich_animated_svg
 from .chart_layout import (
@@ -85,6 +87,7 @@ PEAK_RING_CYAN = "#0ea5e9"
 BASELINE_CORAL = "#e05263"
 REFERENCE_INDIGO = "#6366f1"
 GRID_LINE = "#eaecf0"
+CHART_RENDER_LOCK = threading.Lock()
 
 
 def render_progress_charts(
@@ -238,72 +241,90 @@ def render_chart_pair(
 
     from matplotlib import rc_context
 
-    families = resolve_chart_fonts()
-    scale = build_chart_scale(direction, observations, baseline, meta)
-    with (
-        rc_context(
-            {
-                "font.family": "sans-serif",
-                "font.sans-serif": families,
-                "axes.unicode_minus": False,
-                "mathtext.fontset": "dejavusans",
-                "mathtext.default": "regular",
-                "svg.fonttype": "none",
-            }
-        ),
-        warnings.catch_warnings(),
-    ):
-        warnings.filterwarnings(
-            "ignore", message=r"Glyph .* missing from font", category=UserWarning
-        )
-        if cached_milestones is not None:
-            m_bundle = cached_milestones
-        else:
-            m_bundle = render_milestones_chart(
-                milestones_path.stem,
-                title,
-                direction,
-                observations,
-                baseline_index,
-                baseline,
-                scale,
-                meta,
-                x_axis=milestones_axis,
-                animate=animate,
+    with CHART_RENDER_LOCK:
+        cached_milestones = lookup_cached_chart_bundle(milestones_key)
+        cached_search = lookup_cached_chart_bundle(search_key)
+        if cached_milestones is not None and cached_search is not None:
+            write_chart_bundle(
+                milestones_path,
+                milestones_svg_path,
+                cached_milestones,
                 write_svg=write_svg,
-                dpi=dpi,
             )
-            store_cached_chart_bundle(milestones_key, m_bundle)
-        write_chart_bundle(
-            milestones_path,
-            milestones_svg_path,
-            m_bundle,
-            write_svg=write_svg,
-        )
+            write_chart_bundle(
+                search_path,
+                search_svg_path,
+                cached_search,
+                write_svg=write_svg,
+            )
+            return milestones_name, search_name
 
-        if cached_search is not None:
-            s_bundle = cached_search
-        else:
-            s_bundle = render_search_chart(
-                search_path.stem,
-                title,
-                direction,
-                observations,
-                baseline,
-                scale,
-                meta,
-                x_axis=search_axis,
-                animate=animate,
-                write_svg=write_svg,
-                dpi=dpi,
+        families = resolve_chart_fonts()
+        scale = build_chart_scale(direction, observations, baseline, meta)
+        with (
+            rc_context(
+                {
+                    "font.family": "sans-serif",
+                    "font.sans-serif": families,
+                    "axes.unicode_minus": False,
+                    "mathtext.fontset": "dejavusans",
+                    "mathtext.default": "regular",
+                    "svg.fonttype": "none",
+                }
+            ),
+            warnings.catch_warnings(),
+        ):
+            warnings.filterwarnings(
+                "ignore", message=r"Glyph .* missing from font", category=UserWarning
             )
-            store_cached_chart_bundle(search_key, s_bundle)
-        write_chart_bundle(
-            search_path,
-            search_svg_path,
-            s_bundle,
-            write_svg=write_svg,
-        )
+            if cached_milestones is not None:
+                m_bundle = cached_milestones
+            else:
+                m_bundle = render_milestones_chart(
+                    milestones_path.stem,
+                    title,
+                    direction,
+                    observations,
+                    baseline_index,
+                    baseline,
+                    scale,
+                    meta,
+                    x_axis=milestones_axis,
+                    animate=animate,
+                    write_svg=write_svg,
+                    dpi=dpi,
+                )
+                store_cached_chart_bundle(milestones_key, m_bundle)
+            write_chart_bundle(
+                milestones_path,
+                milestones_svg_path,
+                m_bundle,
+                write_svg=write_svg,
+            )
+
+            if cached_search is not None:
+                s_bundle = cached_search
+            else:
+                s_bundle = render_search_chart(
+                    search_path.stem,
+                    title,
+                    direction,
+                    observations,
+                    baseline,
+                    scale,
+                    meta,
+                    x_axis=search_axis,
+                    animate=animate,
+                    write_svg=write_svg,
+                    dpi=dpi,
+                )
+                store_cached_chart_bundle(search_key, s_bundle)
+            write_chart_bundle(
+                search_path,
+                search_svg_path,
+                s_bundle,
+                write_svg=write_svg,
+            )
     return milestones_name, search_name
 
 
@@ -314,11 +335,11 @@ def write_chart_bundle(
     *,
     write_svg: bool,
 ) -> None:
-    """Write cached `(apng_bytes, svg_bytes)` to `png_path` and optionally `svg_path`."""
+    """Atomically write cached `(apng_bytes, svg_bytes)` to `png_path` and optionally `svg_path`."""
     png_bytes, svg_bytes = bundle
-    png_path.write_bytes(png_bytes)
+    write_private_bytes(png_path, png_bytes)
     if write_svg:
-        svg_path.write_bytes(svg_bytes)
+        write_private_bytes(svg_path, svg_bytes)
 
 
 def format_plain_axis_number(val: float) -> str:

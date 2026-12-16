@@ -15,6 +15,7 @@ __all__ = [
     "remove_directory_tree",
     "resolve_project_path",
     "stage_runtime_asset",
+    "write_private_bytes",
     "write_private_text",
 ]
 
@@ -66,6 +67,21 @@ def write_private_text(path: Path, text: str, *, newline: str | None = None) -> 
             temporary_path.unlink(missing_ok=True)
 
 
+def write_private_bytes(path: Path, data: bytes) -> None:
+    """Atomically write raw `data` bytes to `path` inside a `0700` parent directory."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with NamedTemporaryFile(mode="wb", dir=path.parent, delete_on_close=False) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(data)
+            temporary.close()
+            temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 def stage_runtime_asset(source: Path, namespace: str) -> Path:
     """Mirror helper script or plugin `source` under `user_state_dir()/runtime-assets/<namespace>/`.
 
@@ -76,6 +92,7 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
     """
     target: Path | None = None
     try:
+        # Break import cycle with forersi.config.
         from forersi.config import user_state_dir
 
         target = user_state_dir() / "runtime-assets" / namespace / source.name
@@ -108,6 +125,7 @@ def stage_runtime_asset(source: Path, namespace: str) -> Path:
         if target is not None and target.exists():
             return target.resolve()
         try:
+            # Break import cycle with forersi.utils.terminal.
             from forersi.utils.terminal import terminal_executable
 
             installed = terminal_executable().with_name(source.name)

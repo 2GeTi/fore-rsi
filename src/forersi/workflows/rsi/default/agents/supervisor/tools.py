@@ -61,14 +61,12 @@ __all__ = [
     "create_workflow_candidate",
     "require_candidate_item",
     "resolve_parent_workspace_path",
-    "scaffold_overlay_workflow_directory",
     "validate_deep_issue_excavation",
     "validate_primary_evidence_check",
     "validate_research_dynamics_diagnosis",
     "validate_workflow_architecture_and_craft_audit",
     "validate_workflow_change_execution",
     "validate_workflow_design_plan",
-    "verify_workflow_directory",
 ]
 
 type SupervisionAction = Literal[
@@ -294,7 +292,7 @@ class WorkflowChangeExecution(BaseModel):
 
 
 class WorkflowArchitectureAndCraftAudit(BaseModel):
-    """Post-edit AST-backed module-decomposition, top-down ordering, and code/prompt craft audit."""
+    """Post-edit full-module reading, dead-code subtraction, and single-owner architecture audit."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_workflow_architecture_and_craft_audit"
@@ -302,6 +300,13 @@ class WorkflowArchitectureAndCraftAudit(BaseModel):
     inspected_candidate_modules: list[str] = Field(
         default_factory=list,
         description="Complete candidate `.py`, `.j2`, or `knowledge_base/` files read end to end after editing.",
+    )
+    dead_and_redundant_code_cleanup_check: RequiredText = Field(
+        description=(
+            "Caller trace across candidate workflow Python modules, `.j2` variables, `knowledge_base/` "
+            "helpers, and `__all__` exports—confirming zero dead/unread fields or helpers, zero "
+            "superseded overlay rules left behind, and zero helpers duplicating core runtime utilities."
+        )
     )
     single_owner_decomposition_check: RequiredText = Field(
         description=(
@@ -318,16 +323,9 @@ class WorkflowArchitectureAndCraftAudit(BaseModel):
             "diagrams, and `.j2` prompts stay concise, optimization-task-agnostic, and free of buzzwords."
         )
     )
-    advisory_resolutions: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Concrete in-place refactorings or single-owner justifications for each AST structural "
-            "advisory reported by `craft_audit` (`[]` only when zero advisories were flagged)."
-        ),
-    )
     unresolved_defects: list[str] = Field(
         default_factory=list,
-        description="Remaining architecture or craft defects (`[]` only after fixing every flaw in place).",
+        description="Remaining architecture, dead-code, or craft defects (`[]` only after fixing every flaw in place).",
     )
 
 
@@ -826,7 +824,7 @@ def validate_workflow_architecture_and_craft_audit(
     supervisor: SupervisorAgent,
     craft_audit: WorkflowArchitectureAndCraftAudit,
 ) -> WorkflowArchitectureAndCraftAudit:
-    """Enforce zero deterministic `craft_audit` violations and AST advisory resolution on candidate workflows."""
+    """Enforce full-module reading and zero deterministic hygiene violations on candidate workflows."""
     workflow = supervisor.workflow
     candidate_id = (
         supervisor.current_evolution.candidate_id
@@ -869,9 +867,6 @@ def validate_workflow_architecture_and_craft_audit(
             "read the actual candidate `.py`, `.j2`, or `knowledge_base/` files end to end."
         )
 
-    cleaned_resolutions = [
-        entry.strip() for entry in craft_audit.advisory_resolutions if entry and entry.strip()
-    ]
     cleaned_defects = [
         defect.strip() for defect in craft_audit.unresolved_defects if defect and defect.strip()
     ]
@@ -887,16 +882,9 @@ def validate_workflow_architecture_and_craft_audit(
             f"{list(report.hard_violations)}; fix them in place inside `{candidate_dir}` before "
             "submitting clean architecture audit."
         )
-    if report.advisory_count > 0 and not cleaned_resolutions:
-        raise ToolError(
-            f"`craft_audit` flagged {report.advisory_count} AST structural advisory item(s) in "
-            f"`{candidate_dir}`; refactor them in place or explain each module's single-owner "
-            "design in `advisory_resolutions`."
-        )
     return craft_audit.model_copy(
         update={
             "inspected_candidate_modules": cleaned_modules,
-            "advisory_resolutions": cleaned_resolutions,
             "unresolved_defects": cleaned_defects,
         }
     )

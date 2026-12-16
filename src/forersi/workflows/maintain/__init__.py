@@ -6,13 +6,12 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .craft_audit import CraftAuditReport, ModuleStructureObservation, audit_fore_rsi_craft
+    from .craft_audit import CraftAuditReport, audit_fore_rsi_craft
     from .default import ForersiMaintainWorkflow
 
 __all__ = [
     "CraftAuditReport",
     "ForersiMaintainWorkflow",
-    "ModuleStructureObservation",
     "audit_fore_rsi_craft",
 ]
 
@@ -23,7 +22,7 @@ def __getattr__(name: str) -> object:
         from .default import ForersiMaintainWorkflow
 
         return ForersiMaintainWorkflow
-    if name in ("CraftAuditReport", "ModuleStructureObservation", "audit_fore_rsi_craft"):
+    if name in ("CraftAuditReport", "audit_fore_rsi_craft"):
         from . import craft_audit
 
         return getattr(craft_audit, name)

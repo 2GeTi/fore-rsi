@@ -10,6 +10,6 @@ Maintainer Step 7 (Full Local Verification Gate Execution & Authorization Check)
 
 Re-anchor Step 7 on direct command execution, raw output inspection (never assuming earlier edits stayed green), and strict remote publication boundaries:
 1. Inside `{{ active_worktree_path | default(repository_root) }}`, execute the full local verification gate suite (`uvx pre-commit run --all-files --show-diff-on-failure` including `ruff`, 3-OS `ty check`, `rustfmt`, and 3-OS `clippy`; `cargo test --manifest-path terminal/Cargo.toml` when `terminal/` is affected; `uv build --wheel` + `uvx twine check --strict`; and clean-room `uv run --no-cache --isolated --no-project ... scripts/verify_e2e.py`), inspect raw exit codes and stdout/stderr directly, and clean up temporary `dist/` / `build/` / `*.egg-info` directories afterward.
-2. If any gate fails, diagnose and repair the root cause inside the candidate worktree, re-check the affected Step-5 craft rules, and re-run the full gate suite until 100% green.
+2. If any gate fails, diagnose and repair the root cause inside the candidate worktree, re-check the affected Step-5/6 dead-code, single-owner, and craft rules, and re-run the full gate suite until 100% green.
 3. Perform remote `git push` / `gh pr` actions ONLY if `allow_remote_pr_actions` is `true` (using one or more bracket tags `[Tag] [Module]... Summary` without parenthesized `type(scope):` prefixes, `.github/PULL_REQUEST_TEMPLATE.md`, and zero `Co-Authored-By`); otherwise keep all commits strictly local.
 4. Submit `{{ step_tool }}`.

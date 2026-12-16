@@ -9981,18 +9981,15 @@ async def verify_directory_workflow_and_live_switching() -> None:
             validate_workflow_architecture_and_craft_audit,
         )
 
-        # Verify `audit_fore_rsi_craft` AST & deterministic gates across Layer 2 and Layer 3:
-        # 1) catches `_foo` private defs, helper-above-primary-class ordering, parallel `dict` params,
-        #    cryptic short parameter names, and undeleted `expected_deleted_paths`;
+        # Verify `audit_fore_rsi_craft` deterministic hygiene gates across Layer 2 and Layer 3:
+        # 1) catches `_foo` private defs and undeleted `expected_deleted_paths`;
         # 2) blocks `validate_module_architecture_self_audit` and `validate_workflow_architecture_and_craft_audit`
-        #    until `_foo` violations are removed and AST advisories are explicitly addressed.
+        #    until `_foo` violations are removed and dead-code/ownership checks are completed.
         bad_mod = wt1_path / "bad_craft.py"
         write_private_text(
             bad_mod,
             "# SPDX-License-Identifier: Apache-2.0\n"
             "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
-            "def helper_above(sdir: str, a: dict[str, int], b: dict[str, int], c: dict[str, int]) -> int:\n"
-            "    return len(sdir) + len(a) + len(b) + len(c)\n\n"
             "def _private_helper() -> int:\n"
             "    return 1\n\n"
             "class PrimaryService:\n"
@@ -10004,19 +10001,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
             target_paths=[bad_mod],
             expected_deleted_paths=["README.md"],
         )
-        advisory_blob = "\n".join(
-            adv for obs in craft_probe.module_observations for adv in obs.advisories
-        )
         if (
             len(craft_probe.hard_violations) < 2
             or not any("_private_helper" in v for v in craft_probe.hard_violations)
             or not any("README.md" in v for v in craft_probe.hard_violations)
-            or "helper_above" not in advisory_blob
-            or "sdir" not in advisory_blob
-            or "accepts 3 `dict` parameters" not in advisory_blob
         ):
             raise AssertionError(
-                f"Expected `audit_fore_rsi_craft` to surface hard violations and AST advisories: {craft_probe!r}"
+                f"Expected `audit_fore_rsi_craft` to surface deterministic hard violations: {craft_probe!r}"
             )
         repo_maint.current_implementation = WorktreeImplementationReport(
             candidate_id=worktree1_candidate_id,
@@ -10030,8 +10021,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 repo_maint,
                 ModuleArchitectureSelfAudit(
                     inspected_complete_modules=[str(bad_mod)],
+                    dead_and_redundant_code_cleanup_check="Traced callers across worktree.",
                     single_owner_decomposition_check="Claimed clean despite `_private_helper`.",
-                    top_down_order_and_contracts_check="Claimed top-down despite `helper_above`.",
+                    top_down_order_and_contracts_check="Claimed clean despite `_private_helper`.",
                 ),
             )
         except McpToolError:
@@ -10055,6 +10047,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             repo_maint,
             ModuleArchitectureSelfAudit(
                 inspected_complete_modules=[str(bad_mod)],
+                dead_and_redundant_code_cleanup_check="Confirmed every method and helper has a live caller.",
                 single_owner_decomposition_check="Single-owner class with zero fragmentation or wrappers.",
                 top_down_order_and_contracts_check="PrimaryService placed above compute_length with full names.",
             ),
@@ -10180,7 +10173,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     "plan": {"verification_plan": ["uvx pre-commit run --all-files"]},
                     "implementation": checked_implementation.model_dump(),
                     "architecture_audit": checked_arch_audit.model_dump(),
-                    "craft_telemetry": craft_probe.format_markdown_summary(),
                     "craft_audit": checked_craft_with_defect.model_dump(),
                     "verification": {
                         "candidate_id": worktree1_candidate_id,
@@ -10632,6 +10624,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 supervisor,
                 WorkflowArchitectureAndCraftAudit(
                     inspected_candidate_modules=["workflow.py", "bad_helper.py"],
+                    dead_and_redundant_code_cleanup_check="Traced candidate symbols.",
                     single_owner_decomposition_check="Claimed clean.",
                     top_down_order_and_prompt_craft_check="Claimed clean.",
                 ),
@@ -10647,6 +10640,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             supervisor,
             WorkflowArchitectureAndCraftAudit(
                 inspected_candidate_modules=["workflow.py", "prompts/explorer/exploration.j2"],
+                dead_and_redundant_code_cleanup_check="Confirmed zero dead attributes or unused helpers.",
                 single_owner_decomposition_check="Single-owner overlay hooks and prompt block.",
                 top_down_order_and_prompt_craft_check="Primary workflow class at top; concise task-agnostic prompt.",
             ),
@@ -10659,7 +10653,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "evolution": {"candidate_id": cid, "changed_files": ["workflow.py"]},
                 "design_plan": {"root_causes_addressed": ["boundary_probe"]},
                 "candidate_directory": str(cand_ws),
-                "craft_telemetry": audit_fore_rsi_craft(cand_ws).format_markdown_summary(),
                 "step_tool": WorkflowArchitectureAndCraftAudit.tool_name,
             },
         )
@@ -18640,11 +18633,68 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             if not coordinator_prompts_path(port_root / "coord-sess").is_file():
                 raise AssertionError("Expected `enqueue_coordinator_prompt` to write prompt queue.")
 
-            # Cross-machine session export -> import relocation check (SQLite workspaces + dangling .git).
+            # Cross-machine session export -> import relocation check (SQLite workspaces, dangling .git,
+            # and external `$CODEX_HOME` Codex rollout + token-usage portability).
+            from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+            from forersi.agent_runtimes.saved_transcript import (
+                discover_saved_members,
+                render_saved_member_transcript,
+            )
+            from forersi.agent_runtimes.usage import collect_session_usage
+
+            export_codex_home = port_root / "export_codex_home"
+            export_codex_id = "0196e2e0-0000-7000-8000-00000000e890"
+            export_scoped_id = "0196e2e0-0000-7000-8000-000000005c09"
+            export_member_id_file = CodexAgentRuntime.member_file_path(
+                app.session_directory, "experimenters", "experimenter-export", ".id"
+            )
+            export_scoped_id_file = CodexAgentRuntime.member_file_path(
+                app.session_directory, "checkers", "checker-export", ".scope-0001.id"
+            )
+            write_private_text(export_member_id_file, f"{export_codex_id}\n")
+            write_private_text(export_scoped_id_file, f"{export_scoped_id}\n")
+            write_private_text(
+                export_codex_home
+                / "sessions"
+                / "2026"
+                / "01"
+                / "01"
+                / f"rollout-2026-01-01T00-00-00-{export_codex_id}.jsonl",
+                '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                '{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":300,"total_tokens":1500},"last_token_usage":{"input_tokens":1200,"cached_input_tokens":200,"cache_write_input_tokens":0,"output_tokens":300,"total_tokens":1500}}}}\n'
+                '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex exported across machines"}]}}\n',
+            )
+            write_private_text(
+                export_codex_home
+                / "sessions"
+                / "2026"
+                / "01"
+                / "01"
+                / f"rollout-2026-01-01T00-00-02-{export_scoped_id}.jsonl",
+                '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                '{"timestamp":"2026-01-01T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":400,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"total_tokens":500},"last_token_usage":{"input_tokens":400,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"total_tokens":500}}}}\n'
+                '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Scoped Codex checker exported"}]}}\n',
+            )
+            prev_export_codex_home = os.environ.get("CODEX_HOME")
+            os.environ["CODEX_HOME"] = str(export_codex_home)
             src_outputs = app.session_directory.parent
             src_name = app.session_directory.name
             archive_file = port_root / f"{src_name}.forersi.tar.gz"
-            exported = export_session_archive(src_name, src_outputs, archive_path=archive_file)
+            try:
+                exported = export_session_archive(src_name, src_outputs, archive_path=archive_file)
+            finally:
+                if prev_export_codex_home is None:
+                    os.environ.pop("CODEX_HOME", None)
+                else:
+                    os.environ["CODEX_HOME"] = prev_export_codex_home
+                export_member_id_file.unlink(missing_ok=True)
+                export_scoped_id_file.unlink(missing_ok=True)
+                shutil.rmtree(
+                    app.session_directory / "runtime" / "harnesses" / "codex",
+                    ignore_errors=True,
+                )
+                shutil.rmtree(export_codex_home, ignore_errors=True)
+
             if not exported.is_file():
                 raise AssertionError(
                     "Expected `export_session_archive` to create `.tar.gz` bundle."
@@ -18665,6 +18715,31 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     or "pid" in imp_record
                 ):
                     raise AssertionError(f"Unexpected imported session record: {imp_record}")
+                imported_members = discover_saved_members(imp_dir)
+                imported_codex_text = render_saved_member_transcript(
+                    imp_dir, "experimenters", "experimenter-export"
+                )
+                imported_scoped_text = render_saved_member_transcript(
+                    imp_dir, "checkers", "checker-export"
+                )
+                imported_usage = collect_session_usage(imp_dir)
+                if (
+                    ("experimenters", "experimenter-export") not in imported_members
+                    or ("checkers", "checker-export") not in imported_members
+                    or "Codex exported across machines" not in imported_codex_text
+                    or "Scoped Codex checker exported" not in imported_scoped_text
+                    or not any(
+                        m.agent == "experimenter-export" and m.usage.total_tokens == 1500
+                        for m in imported_usage.members
+                    )
+                    or not any(
+                        m.agent == "checker-export" and m.usage.total_tokens == 500
+                        for m in imported_usage.members
+                    )
+                ):
+                    raise AssertionError(
+                        f"Expected `export_session_archive` -> `import_session_archive` to preserve regular & scoped Codex transcripts & token usage without source `$CODEX_HOME`: members={imported_members!r}, text={imported_codex_text!r} / {imported_scoped_text!r}, usage={imported_usage.members!r}"
+                    )
                 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 
                 imp_pool = ExplorationPool(imp_dir, read_only=True)
@@ -18721,47 +18796,744 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         raise AssertionError(
                             f"Expected `forersi list --ssh` to list {imp_name}: {ssh_list_proc.stdout!r} / {ssh_list_proc.stderr!r}"
                         )
-                    from forersi.sessions.remote_sync import (
-                        RemoteSessionMirror,
-                        read_next_protocol_frame,
+                    from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+                    from forersi.agent_runtimes.codex.threads import open_thread_index
+                    from forersi.agent_runtimes.saved_transcript import (
+                        discover_saved_members,
+                        render_saved_member_transcript,
+                        resolve_external_session_member_roster,
                     )
+                    from forersi.sessions.remote_mirror import (
+                        RemoteSessionMirror,
+                        prune_stale_remote_mirrors,
+                        read_next_protocol_frame,
+                        remote_python_shell_command,
+                    )
+                    from forersi.utils.process import process_create_time
                     from forersi.workflow_runtimes import WorkflowRunner
+                    from forersi.workflow_runtimes.task_pool_workflow import (
+                        enqueue_coordinator_prompt,
+                    )
+                    from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
+
+                    compact_ssh_cmd = remote_python_shell_command({"mode": "list"})
+                    spaced_python_cmd = remote_python_shell_command(
+                        {"mode": "list"},
+                        python_executable="C:/Program Files/Python313/python.exe",
+                    )
+                    if len(compact_ssh_cmd) >= 350 or not spaced_python_cmd.startswith(
+                        '"C:/Program Files/Python313/python.exe" -u -c '
+                    ):
+                        raise AssertionError(
+                            f"Expected compact stdin-bootstrapped SSH command (<350 chars & quoted spaces), got {len(compact_ssh_cmd)} chars: {compact_ssh_cmd!r} / {spaced_python_cmd!r}"
+                        )
+
+                    embedded_probe = port_root / "src" / "forersi" / "bad_embedded.py"
+                    embedded_probe.parent.mkdir(parents=True, exist_ok=True)
+                    embedded_body = "\n".join(
+                        [
+                            "import os",
+                            "import sys",
+                            *[f"CONST_{idx} = {idx}" for idx in range(22)],
+                            "def hidden_worker() -> int:",
+                            "    return os.getpid() + len(sys.argv)",
+                        ]
+                    )
+                    embedded_probe.write_text(
+                        "# SPDX-License-Identifier: Apache-2.0\n"
+                        "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n"
+                        f'EMBEDDED_SCRIPT = """{embedded_body}"""\n',
+                        encoding="utf-8",
+                    )
+                    craft_report = audit_fore_rsi_craft(
+                        port_root,
+                        target_paths=[embedded_probe],
+                    )
+                    if not any(
+                        "embeds a" in violation
+                        and "Python script inside a string literal" in violation
+                        for violation in craft_report.hard_violations
+                    ):
+                        raise AssertionError(
+                            f"Expected `craft_audit` to flag embedded Python script string literals: {craft_report.hard_violations}"
+                        )
+                    shutil.rmtree(port_root / "src", ignore_errors=True)
+
+                    custom_meta = imp_dir / "custom_notes" / "summary.json"
+                    write_private_text(custom_meta, '{"custom": true}\n')
+                    agy_transcript = (
+                        imp_dir
+                        / "runtime"
+                        / "harnesses"
+                        / "agy"
+                        / "conversations"
+                        / "coordinator"
+                        / "uuid-1"
+                        / ".system_generated"
+                        / "logs"
+                        / "transcript.jsonl"
+                    )
+                    write_private_text(agy_transcript, '{"role":"assistant","text":"ok"}\n')
+                    fake_codex_home = port_root / "remote_codex_home"
+                    codex_thread_id = "0196e2e0-0000-7000-8000-00000000c0de"
+                    codex_active_id = "0196e2e0-0000-7000-8000-00000000ac71"
+                    codex_rotated_id = "0196e2e0-0000-7000-8000-000000007777"
+                    codex_subagent_id = "0196e2e0-0000-7000-8000-0000000050ba"
+                    codex_post_import_rotated_id = "0196e2e0-0000-7000-8000-000000008888"
+                    codex_post_import_subagent_id = "0196e2e0-0000-7000-8000-000000008889"
+                    (imp_dir / "subworkflows" / "sidecar-checker" / "runtime").mkdir(
+                        parents=True, exist_ok=True
+                    )
+                    rsi_child_dir = imp_dir / "subworkflows" / "inner-rsi-eval"
+                    write_private_text(
+                        rsi_child_dir / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "inner-rsi-eval",
+                                "workflow_name": "task-default",
+                                "workflow_spec": str(
+                                    imp_dir / "workspaces" / "1-cand" / "workflow.py"
+                                ),
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        rsi_child_dir / "runtime" / "active_workflow.json",
+                        json.dumps(
+                            {
+                                "status": "active",
+                                "workflow_dir": str(imp_dir / "workspaces" / "1-cand"),
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        rsi_child_dir / "runtime" / "workflow_archive" / "history.jsonl",
+                        json.dumps(
+                            {
+                                "previous_workflow_dir": str(imp_dir / "workspaces" / "0-base"),
+                                "next_workflow_dir": str(imp_dir / "workspaces" / "1-cand"),
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        rsi_child_dir
+                        / "runtime"
+                        / "workflow_archive"
+                        / "0001-cand"
+                        / "workflow.py",
+                        "# heavy archived workflow snapshot excluded over SSH\n",
+                    )
+                    write_private_text(
+                        imp_dir / "runtime" / "agent_states.json",
+                        json.dumps(
+                            {
+                                "members": [
+                                    {
+                                        "workgroup": "global",
+                                        "agent": "coordinator",
+                                        "state": "sleeping",
+                                        "model": "gpt-5.4",
+                                        "effort": "high",
+                                    },
+                                    {
+                                        "workgroup": "explorers",
+                                        "agent": "explorer-codex",
+                                        "state": "running",
+                                        "model": "gpt-5.4",
+                                        "effort": "medium",
+                                    },
+                                ]
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        CodexAgentRuntime.member_file_path(
+                            imp_dir, "global", "checker", ".scope-0001.id"
+                        ),
+                        f"{codex_thread_id}\n",
+                    )
+                    write_private_text(
+                        CodexAgentRuntime.member_file_path(
+                            imp_dir, "explorers", "explorer-codex", ".id"
+                        ),
+                        f"{codex_active_id}\n",
+                    )
+                    with open_thread_index() as thread_idx:
+                        thread_idx.execute(
+                            "INSERT OR REPLACE INTO codex_thread_history "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(imp_dir.resolve()),
+                                CodexAgentRuntime.member_file_path(
+                                    imp_dir, "watchdogs", "watchdog-1", ".id"
+                                ).name,
+                                codex_rotated_id,
+                                str(fake_codex_home),
+                                str(fake_codex_home),
+                                "",
+                            ),
+                        )
+                        thread_idx.execute(
+                            "INSERT OR REPLACE INTO codex_subagent_threads "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(imp_dir.resolve()),
+                                CodexAgentRuntime.member_file_path(
+                                    imp_dir, "explorers", "explorer-codex", ".id"
+                                ).name,
+                                codex_subagent_id,
+                                str(fake_codex_home),
+                                str(fake_codex_home),
+                                "",
+                            ),
+                        )
+                        thread_idx.execute(
+                            "INSERT OR REPLACE INTO codex_thread_history "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(imp_dir.resolve()),
+                                CodexAgentRuntime.member_file_path(
+                                    imp_dir, "experimenters", "experimenter-export", ".id"
+                                ).name,
+                                codex_post_import_rotated_id,
+                                str(fake_codex_home),
+                                str(fake_codex_home),
+                                "",
+                            ),
+                        )
+                        thread_idx.execute(
+                            "INSERT OR REPLACE INTO codex_subagent_threads "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(imp_dir.resolve()),
+                                CodexAgentRuntime.member_file_path(
+                                    imp_dir, "experimenters", "experimenter-export", ".id"
+                                ).name,
+                                codex_post_import_subagent_id,
+                                str(fake_codex_home),
+                                str(fake_codex_home),
+                                "",
+                            ),
+                        )
+                    write_private_text(
+                        fake_codex_home
+                        / "sessions"
+                        / "2026"
+                        / "01"
+                        / "01"
+                        / f"rollout-2026-01-01T00-00-05-{codex_post_import_rotated_id}.jsonl",
+                        '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Post-import Codex rotated thread synced"}]}}\n'
+                        '{"timestamp":"2026-01-01T00:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"total_tokens":300},"last_token_usage":{"input_tokens":200,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"total_tokens":300}}}}\n',
+                    )
+                    write_private_text(
+                        fake_codex_home
+                        / "sessions"
+                        / "2026"
+                        / "01"
+                        / "01"
+                        / f"rollout-2026-01-01T00-00-07-{codex_post_import_subagent_id}.jsonl",
+                        '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                        '{"timestamp":"2026-01-01T00:00:08Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":50,"total_tokens":200},"last_token_usage":{"input_tokens":150,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":50,"total_tokens":200}}}}\n',
+                    )
+                    write_private_text(
+                        fake_codex_home
+                        / "sessions"
+                        / "2026"
+                        / "01"
+                        / "01"
+                        / f"rollout-2026-01-01T00-00-04-{codex_subagent_id}.jsonl",
+                        '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                        '{"timestamp":"2026-01-01T00:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":600,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":150,"total_tokens":750},"last_token_usage":{"input_tokens":600,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":150,"total_tokens":750}}}}\n',
+                    )
+                    write_private_text(
+                        fake_codex_home
+                        / "sessions"
+                        / "2026"
+                        / "01"
+                        / "01"
+                        / f"rollout-2026-01-01T00-00-00-{codex_thread_id}.jsonl",
+                        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex SSH rollout synced"}]}}\n',
+                    )
+                    write_private_text(
+                        fake_codex_home
+                        / "sessions"
+                        / "2026"
+                        / "01"
+                        / "01"
+                        / f"rollout-2026-01-01T00-00-01-{codex_active_id}.jsonl",
+                        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex active SSH member synced"}]}}\n',
+                    )
+                    write_private_text(
+                        fake_codex_home
+                        / "sessions"
+                        / "2026"
+                        / "01"
+                        / "01"
+                        / f"rollout-2026-01-01T00-00-02-{codex_rotated_id}.jsonl",
+                        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex rotated history synced"}]}}\n',
+                    )
+                    prev_codex_home = os.environ.get("CODEX_HOME")
+                    os.environ["CODEX_HOME"] = str(fake_codex_home)
+                    heavy_excluded = imp_dir / "workspaces" / "heavy-node" / "weights.bin"
+                    write_private_text(heavy_excluded, "skip-heavy-checkout\n")
+                    prior_remote_mtime_ns = (
+                        (imp_dir / "runtime" / "workflow.json").stat().st_mtime_ns
+                    )
+
+                    from forersi.workflow_runtimes.quota_recovery import (
+                        spawn_detached_quota_resume_watcher,
+                    )
 
                     mirror = RemoteSessionMirror(
                         "tester@gpu-host",
                         imp_name,
                         remote_output_dir=str(machine_b_outputs),
                     )
-                    await mirror.start(resume_remote=False)
+                    stale_cached_file = mirror.mirror_directory / "stale_dir" / "obsolete.json"
+                    write_private_text(stale_cached_file, '{"obsolete": true}\n')
+                    local_kitty_flag = mirror.mirror_directory / "runtime" / ".client-kitty"
+                    write_private_text(local_kitty_flag, "1\n")
+                    paused_live = await mirror.start(resume_remote=False)
                     try:
+                        if stale_cached_file.exists() or not local_kitty_flag.is_file():
+                            raise AssertionError(
+                                "Expected `RemoteSessionMirror` `initial=True` snapshot to purge stale cached files while preserving local `.client-kitty`."
+                            )
+                        discovered_ssh_members = discover_saved_members(mirror.mirror_directory)
+                        rendered_codex_ssh = render_saved_member_transcript(
+                            mirror.mirror_directory, "global", "checker"
+                        )
+                        rendered_codex_active = render_saved_member_transcript(
+                            mirror.mirror_directory, "explorers", "explorer-codex"
+                        )
+                        rendered_codex_rotated = render_saved_member_transcript(
+                            mirror.mirror_directory, "watchdogs", "watchdog-1"
+                        )
+                        rendered_codex_post_import = render_saved_member_transcript(
+                            mirror.mirror_directory, "experimenters", "experimenter-export"
+                        )
+                        if (
+                            ("global", "checker") not in discovered_ssh_members
+                            or ("explorers", "explorer-codex") not in discovered_ssh_members
+                            or ("watchdogs", "watchdog-1") not in discovered_ssh_members
+                            or "Codex SSH rollout synced" not in rendered_codex_ssh
+                            or "Codex active SSH member synced" not in rendered_codex_active
+                            or "Codex rotated history synced" not in rendered_codex_rotated
+                            or "Codex exported across machines" not in rendered_codex_post_import
+                            or "Post-import Codex rotated thread synced"
+                            not in rendered_codex_post_import
+                        ):
+                            raise AssertionError(
+                                f"Expected `RemoteSessionMirror` to merge pre-import & post-import `CODEX_HOME` rollouts into `discover_saved_members` ({discovered_ssh_members!r}) & `render_saved_member_transcript`: {rendered_codex_ssh!r} / {rendered_codex_active!r} / {rendered_codex_rotated!r} / {rendered_codex_post_import!r}"
+                            )
+                        live_roster = {
+                            (workgroup_name, agent_name): (member_state, badge)
+                            for (
+                                workgroup_name,
+                                agent_name,
+                                member_state,
+                                badge,
+                                _,
+                            ) in resolve_external_session_member_roster(
+                                mirror.mirror_directory,
+                                workflow_state="running",
+                                session_live=True,
+                                saved_pairs=discovered_ssh_members,
+                            )
+                        }
+                        stopped_roster = {
+                            (workgroup_name, agent_name): member_state
+                            for (
+                                workgroup_name,
+                                agent_name,
+                                member_state,
+                                _,
+                                _,
+                            ) in resolve_external_session_member_roster(
+                                mirror.mirror_directory,
+                                workflow_state="stopped",
+                                session_live=False,
+                                saved_pairs=discovered_ssh_members,
+                            )
+                        }
+                        completed_roster = {
+                            (workgroup_name, agent_name): member_state
+                            for (
+                                workgroup_name,
+                                agent_name,
+                                member_state,
+                                _,
+                                _,
+                            ) in resolve_external_session_member_roster(
+                                mirror.mirror_directory,
+                                workflow_state="completed",
+                                session_live=False,
+                                saved_pairs=discovered_ssh_members,
+                            )
+                        }
+                        if (
+                            live_roster.get(("global", "coordinator"))
+                            != ("ready", "gpt-5.4 · high")
+                            or live_roster.get(("explorers", "explorer-codex"))
+                            != ("running", "gpt-5.4 · medium")
+                            or stopped_roster.get(("explorers", "explorer-codex")) != "paused"
+                            or completed_roster.get(("explorers", "explorer-codex")) != "retired"
+                            or completed_roster.get(("global", "coordinator")) != "retired"
+                        ):
+                            raise AssertionError(
+                                f"Unexpected SSH member roster hydration across live/stopped/completed: live={live_roster!r}, stopped={stopped_roster!r}, completed={completed_roster!r}"
+                            )
+                        paused_observed = WorkflowRunner.read_workflow_session(
+                            mirror.mirror_directory
+                        )
+                        if (
+                            paused_live
+                            or paused_observed is None
+                            or paused_observed.get("state") != "stopped"
+                            or paused_observed.get("standby_live") is not True
+                            or WorkflowRunner.display_session_name(mirror.mirror_directory)
+                            != imp_name
+                        ):
+                            raise AssertionError(
+                                f"Expected paused `--ssh` mirror to preserve `state='stopped'`, `standby_live=True`, and `display_session_name=={imp_name!r}`: {paused_observed!r}"
+                            )
+                        if spawn_detached_quota_resume_watcher(
+                            mirror.local_session_name, mirror.mirror_directory
+                        ):
+                            raise AssertionError(
+                                "Expected `spawn_detached_quota_resume_watcher` to skip local `--ssh` mirror directories."
+                            )
                         mirrored_pool = ExplorationPool(mirror.mirror_directory, read_only=True)
                         if len(mirrored_pool.list()) != len(app.items):
                             raise AssertionError(
                                 "Expected `RemoteSessionMirror` initial SQLite snapshot to match source items."
                             )
+                        if not (
+                            mirror.mirror_directory / "custom_notes" / "summary.json"
+                        ).is_file():
+                            raise AssertionError(
+                                "Expected `RemoteSessionMirror` exclusion filter to sync custom non-heavy metadata directories."
+                            )
+                        if not (
+                            mirror.mirror_directory
+                            / "runtime"
+                            / "harnesses"
+                            / "agy"
+                            / "conversations"
+                            / "coordinator"
+                            / "uuid-1"
+                            / ".system_generated"
+                            / "logs"
+                            / "transcript.jsonl"
+                        ).is_file():
+                            raise AssertionError(
+                                "Expected `RemoteSessionMirror` to sync Antigravity `.system_generated/logs/transcript.jsonl` transcripts."
+                            )
+                        if (
+                            mirror.mirror_directory / "workspaces" / "heavy-node" / "weights.bin"
+                        ).exists():
+                            raise AssertionError(
+                                "Expected `RemoteSessionMirror` to exclude heavy `workspaces/` checkouts."
+                            )
+                        from forersi.ui.tui.work_progress.subworkflow_sessions import (
+                            resolve_node_inner_sessions,
+                        )
+                        from forersi.workflow_runtimes.subworkflows import (
+                            read_subworkflow_bindings,
+                        )
+
+                        mirrored_rsi_child = (
+                            mirror.mirror_directory / "subworkflows" / "inner-rsi-eval"
+                        )
+                        mirrored_node_sessions = resolve_node_inner_sessions(
+                            mirror.mirror_directory,
+                            mirrored_pool.list(),
+                            raw_checkpoint={
+                                "active_inner_session": str(rsi_child_dir),
+                            },
+                        )
+                        if (
+                            not (mirrored_rsi_child / "runtime" / "active_workflow.json").is_file()
+                            or not (
+                                mirrored_rsi_child
+                                / "runtime"
+                                / "workflow_archive"
+                                / "history.jsonl"
+                            ).is_file()
+                            or (
+                                mirrored_rsi_child
+                                / "runtime"
+                                / "workflow_archive"
+                                / "0001-cand"
+                                / "workflow.py"
+                            ).exists()
+                            or not any(
+                                entry.name == "inner-rsi-eval"
+                                for entry in mirrored_node_sessions.get("1", ())
+                            )
+                            or not any(
+                                entry.name == "inner-rsi-eval"
+                                for entry in mirrored_node_sessions.get("0", ())
+                            )
+                        ):
+                            raise AssertionError(
+                                f"Expected Layer-2 `active_workflow.json` & `workflow_archive/history.jsonl` to survive `--ssh` mirror rebasing and resolve node inner sessions: {mirrored_node_sessions!r}"
+                            )
+
+                        mirrored_usage = collect_session_usage(mirror.mirror_directory)
+                        if not any(
+                            m.agent == "experimenter-export" and m.usage.total_tokens == 2000
+                            for m in mirrored_usage.members
+                        ) or not any(
+                            m.agent == "explorer-codex" and m.usage.total_tokens == 750
+                            for m in mirrored_usage.members
+                        ):
+                            raise AssertionError(
+                                f"Expected `collect_session_usage` on `--ssh` mirror to read merged pre/post-import Codex parent & subagent rollouts: {mirrored_usage.members!r}"
+                            )
+                        import base64 as std_b64
+                        import zlib as std_zlib
+
+                        incremental_subwf_blob = std_b64.b64encode(
+                            std_zlib.compress(
+                                json.dumps(
+                                    {
+                                        "subworkflows": [
+                                            {
+                                                "name": "sidecar-checker",
+                                                "workflow_name": "sidecar-checker",
+                                                "directory": str(
+                                                    imp_dir / "subworkflows" / "sidecar-checker"
+                                                ),
+                                                "state": "stopped",
+                                            }
+                                        ]
+                                    }
+                                ).encode("utf-8")
+                            )
+                        ).decode("ascii")
+                        mirror.apply_delta_frame(
+                            {
+                                "updates": {"runtime/subworkflows.json": incremental_subwf_blob},
+                                "removed": [],
+                            },
+                            initial=False,
+                        )
+                        mirrored_bindings = read_subworkflow_bindings(mirror.mirror_directory)
+                        raw_subwf_record = json.loads(
+                            (mirror.mirror_directory / "runtime" / "subworkflows.json").read_text(
+                                encoding="utf-8"
+                            )
+                        )
+                        expected_subwf_dir = (
+                            mirror.mirror_directory / "subworkflows" / "sidecar-checker"
+                        ).resolve()
+                        if (
+                            not mirrored_bindings
+                            or mirrored_bindings[0].directory != expected_subwf_dir
+                            or raw_subwf_record["subworkflows"][0]["directory"]
+                            != str(expected_subwf_dir)
+                        ):
+                            raise AssertionError(
+                                f"Expected incremental `apply_delta_frame(initial=False)` to rebase `subworkflows.json` onto local mirror ({expected_subwf_dir}), got {mirrored_bindings!r} / {raw_subwf_record!r}"
+                            )
                         write_private_text(
                             WorkflowRunner.stop_request_path(mirror.mirror_directory),
                             "pause\n",
                         )
+                        enqueue_coordinator_prompt(
+                            mirror.mirror_directory, "Steer root coordinator over SSH"
+                        )
+                        (
+                            mirror.mirror_directory / "subworkflows" / "sidecar-checker" / "runtime"
+                        ).mkdir(parents=True, exist_ok=True)
+                        enqueue_coordinator_prompt(
+                            mirror.mirror_directory / "subworkflows" / "sidecar-checker",
+                            "Steer subworkflow coordinator over SSH",
+                        )
+                        mirror_record_file = mirror.mirror_directory / "runtime" / "workflow.json"
+                        mirror_record = json.loads(mirror_record_file.read_text("utf-8"))
+                        mirror_record["auto_resume_on_quota_reset"] = True
+                        mirror_record["harness"] = "codex"
+                        mirror_record["entry_model"] = "gpt-5.4"
+                        write_private_text(mirror_record_file, json.dumps(mirror_record) + "\n")
                         await mirror.forward_local_controls()
                         assert mirror.process is not None
-                        ack_frame = await asyncio.wait_for(
-                            read_next_protocol_frame(mirror.process, ssh_target="tester@gpu-host"),
-                            timeout=5.0,
-                        )
+                        ack_sequence: list[str] = []
+                        seen_acks: set[str] = set()
+                        prompt_ack_count = 0
+                        spurious_sqlite_deltas = 0
+                        while (
+                            not {"stop_request", "update_workflow_preferences"}.issubset(seen_acks)
+                            or prompt_ack_count < 2
+                        ):
+                            next_frame = await asyncio.wait_for(
+                                read_next_protocol_frame(
+                                    mirror.process, ssh_target="tester@gpu-host"
+                                ),
+                                timeout=5.0,
+                            )
+                            if next_frame.get("type") == "ack":
+                                ack_cmd = str(next_frame.get("cmd") or "")
+                                ack_sequence.append(ack_cmd)
+                                seen_acks.add(ack_cmd)
+                                if ack_cmd == "push_coordinator_prompts":
+                                    prompt_ack_count += 1
+                            elif next_frame.get("type") == "delta":
+                                frame_updates = next_frame.get("updates")
+                                if (
+                                    isinstance(frame_updates, dict)
+                                    and "explorations/lineage.sqlite3" in frame_updates
+                                ):
+                                    spurious_sqlite_deltas += 1
                         remote_stop = WorkflowRunner.stop_request_path(imp_dir)
+                        remote_wf_path = imp_dir / "runtime" / "workflow.json"
+                        remote_record = json.loads(remote_wf_path.read_text("utf-8"))
+                        remote_root_prompts = imp_dir / "runtime" / ".coordinator-prompts.jsonl"
+                        remote_sub_prompts = (
+                            imp_dir
+                            / "subworkflows"
+                            / "sidecar-checker"
+                            / "runtime"
+                            / ".coordinator-prompts.jsonl"
+                        )
                         if (
-                            ack_frame.get("type") != "ack"
+                            spurious_sqlite_deltas != 0
+                            or ack_sequence.index("update_workflow_preferences")
+                            > ack_sequence.index("stop_request")
                             or not remote_stop.is_file()
                             or remote_stop.read_text("utf-8").strip() != "pause"
+                            or remote_record.get("auto_resume_on_quota_reset") is not True
+                            or remote_record.get("harness") != "codex"
+                            or remote_record.get("entry_model") != "gpt-5.4"
+                            or remote_wf_path.stat().st_mtime_ns != prior_remote_mtime_ns
+                            or not remote_root_prompts.is_file()
+                            or "Steer root coordinator over SSH"
+                            not in remote_root_prompts.read_text("utf-8")
+                            or not remote_sub_prompts.is_file()
+                            or "Steer subworkflow coordinator over SSH"
+                            not in remote_sub_prompts.read_text("utf-8")
                         ):
                             raise AssertionError(
-                                f"Expected local mirror `.stop-request` to forward over SSH to remote session (ack={ack_frame!r})."
+                                f"Expected local mirror controls, migrated harness, steering prompts & quota prefs to forward over SSH in mutation-before-lifecycle order preserving pause mtime (ack_sequence={ack_sequence!r}, spurious_sqlite={spurious_sqlite_deltas}, record={remote_record!r})."
                             )
                         remote_stop.unlink(missing_ok=True)
+                        # Verify `stop_request` with `mode="finish"` on a paused remote session
+                        # finalizes `runtime/task/stop.json` directly on the remote host.
+                        write_private_text(
+                            WorkflowRunner.stop_request_path(mirror.mirror_directory),
+                            "finish\n",
+                        )
+                        await mirror.forward_local_controls()
+                        seen_finish_ack = False
+                        while not seen_finish_ack:
+                            finish_frame = await asyncio.wait_for(
+                                read_next_protocol_frame(
+                                    mirror.process, ssh_target="tester@gpu-host"
+                                ),
+                                timeout=10.0,
+                            )
+                            if (
+                                finish_frame.get("type") == "ack"
+                                and finish_frame.get("cmd") == "stop_request"
+                            ):
+                                seen_finish_ack = True
+                        if not (imp_dir / "runtime" / "task" / "stop.json").is_file():
+                            raise AssertionError(
+                                "Expected `stop_request` (`mode='finish'`) on a paused remote session to finalize `runtime/task/stop.json`."
+                            )
                     finally:
                         await mirror.close()
-                        shutil.rmtree(mirror.mirror_output_dir, ignore_errors=True)
+                        if prev_codex_home is None:
+                            os.environ.pop("CODEX_HOME", None)
+                        else:
+                            os.environ["CODEX_HOME"] = prev_codex_home
+
+                    # Verify a dead remote PID (`99999991`) reconciles to `"interrupted"` over SSH,
+                    # whereas a genuinely alive remote PID (`os.getpid()`) stays `"running"`.
+                    dead_remote_record = json.loads(
+                        (imp_dir / "runtime" / "workflow.json").read_text("utf-8")
+                    )
+                    dead_remote_record["state"] = "running"
+                    dead_remote_record["pid"] = 99999991
+                    dead_remote_record["process_created_at"] = 1234567890.0
+                    write_private_text(
+                        imp_dir / "runtime" / "workflow.json",
+                        json.dumps(dead_remote_record) + "\n",
+                    )
+                    dead_mirror = RemoteSessionMirror(
+                        "tester@gpu-host",
+                        imp_name,
+                        remote_output_dir=str(machine_b_outputs),
+                    )
+                    is_dead_started = await dead_mirror.start(resume_remote=False)
+                    try:
+                        dead_observed = WorkflowRunner.read_workflow_session(
+                            dead_mirror.mirror_directory
+                        )
+                        if (
+                            is_dead_started
+                            or dead_observed is None
+                            or dead_observed.get("state") != "interrupted"
+                            or dead_observed.get("standby_live") is not True
+                        ):
+                            raise AssertionError(
+                                f"Expected dead remote PID to reconcile to `state='interrupted'` over SSH: {dead_observed!r}"
+                            )
+                    finally:
+                        await dead_mirror.close()
+
+                    live_remote_record = json.loads(
+                        (imp_dir / "runtime" / "workflow.json").read_text("utf-8")
+                    )
+                    live_remote_record["state"] = "running"
+                    live_remote_record["pid"] = os.getpid()
+                    live_remote_record["process_created_at"] = process_create_time(
+                        psutil.Process(os.getpid())
+                    )
+                    write_private_text(
+                        imp_dir / "runtime" / "workflow.json",
+                        json.dumps(live_remote_record) + "\n",
+                    )
+                    live_mirror = RemoteSessionMirror(
+                        "tester@gpu-host",
+                        imp_name,
+                        remote_output_dir=str(machine_b_outputs),
+                    )
+                    is_live_started = await live_mirror.start(resume_remote=False)
+                    try:
+                        live_observed = WorkflowRunner.read_workflow_session(
+                            live_mirror.mirror_directory
+                        )
+                        if (
+                            not is_live_started
+                            or live_observed is None
+                            or live_observed.get("state") != "running"
+                            or live_observed.get("standby_live") is not False
+                        ):
+                            raise AssertionError(
+                                f"Expected live `--ssh` mirror to report `state='running'` through `WorkflowRunner.read_workflow_session`: {live_observed!r}"
+                            )
+                    finally:
+                        await live_mirror.close()
+                        stale_extra = live_mirror.mirror_output_dir / "ssh-stale-old"
+                        stale_extra.mkdir(parents=True, exist_ok=True)
+                        prune_stale_remote_mirrors(max_mirrors=0)
+                        if live_mirror.mirror_directory.exists() or stale_extra.exists():
+                            raise AssertionError(
+                                "Expected `prune_stale_remote_mirrors(max_mirrors=0)` to clean mirror directories."
+                            )
+                        shutil.rmtree(live_mirror.mirror_output_dir, ignore_errors=True)
                 finally:
                     if prev_ssh_cmd is None:
                         os.environ.pop("FORERSI_SSH_COMMAND", None)

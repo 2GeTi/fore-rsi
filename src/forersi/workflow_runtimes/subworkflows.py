@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 __all__ = [
     "SubworkflowBinding",
     "SubworkflowResult",
-    "allocate_subworkflow_name",
     "build_subworkflow_result",
     "discover_session_subworkflows",
     "materialize_subworkflow_task",
@@ -162,11 +161,16 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
         if not name or name in seen:
             continue
         raw_dir = str(entry.get("directory") or "").strip()
-        cand_dir = Path(raw_dir).expanduser().resolve() if raw_dir else (sub_root / name).resolve()
         local_fallback = (sub_root / name).resolve()
-        resolved_dir = (
-            local_fallback if (not cand_dir.is_dir() and local_fallback.is_dir()) else cand_dir
-        )
+        normalized_raw = raw_dir.replace("\\", "/").rstrip("/")
+        if (
+            not raw_dir
+            or local_fallback.is_dir()
+            or normalized_raw.endswith(f"/{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/{name}")
+        ):
+            resolved_dir = local_fallback
+        else:
+            resolved_dir = Path(raw_dir).expanduser().resolve()
         if resolved_dir == session_root:
             continue
         wf_name = (

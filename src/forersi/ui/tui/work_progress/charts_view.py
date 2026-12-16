@@ -28,6 +28,7 @@ from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
 from textual import events
+from textual.geometry import Region
 from textual.widgets import Static
 
 from forersi.config import WorkflowConfig
@@ -52,6 +53,7 @@ from forersi.reporting.task_report import (
     comparison_asset_stems,
 )
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.task_state import read_reference_landmarks
 
 from .detail_widgets import format_overview_number
@@ -70,10 +72,6 @@ if TYPE_CHECKING:
     from .app import WorkProgressApp
 
 __all__ = [
-    "CHARTS_OVERLAY_FILENAME",
-    "CLIENT_KITTY_FILENAME",
-    "CLIENT_SSH_FILENAME",
-    "ChartKind",
     "ProgressChartsView",
     "client_ssh_active",
     "hide_charts_overlay",
@@ -87,6 +85,7 @@ CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
 LOCAL_INLINE_CHART_DPI = 200
 SSH_INLINE_CHART_DPI = 144
+MAX_CACHED_CHART_FILES = 36
 
 CHART_KIND_OPTIONS: tuple[tuple[ChartKind, str], ...] = (
     ("milestones", "Milestones"),
@@ -231,8 +230,8 @@ class ProgressChartsView(Static):
         keys = self.sorted_numeric_keys()
         if not keys:
             return
-        cur = keys.index(self.selected_key) if self.selected_key in keys else 0
-        self.selected_key = keys[(cur + delta) % len(keys)]
+        current_index = keys.index(self.selected_key) if self.selected_key in keys else 0
+        self.selected_key = keys[(current_index + delta) % len(keys)]
         self.refresh()
 
     def set_chart_kind(self, kind: str) -> None:
@@ -252,14 +251,12 @@ class ProgressChartsView(Static):
 
     def build_meta(self, key: ComparisonKey, *, compact_unit: bool = True) -> ChartSessionMeta:
         """Build session-wide `ChartSessionMeta` for `key` including external reference lines."""
-        from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-
         app = self.progress_app
         source_dir, raw_items, _, _, delegated_inner = self.chart_data_source()
-        items_list = [it for it in raw_items if isinstance(it, ExplorationItem)]
+        items_list = [item for item in raw_items if isinstance(item, ExplorationItem)]
         condition, metric, unit, _ = key
         resolved_unit = (compact_metric_unit(unit) or unit) if compact_unit else unit
-        base_item = next((it for it in items_list if it.exploration_id == BASELINE_ID), None)
+        base_item = next((item for item in items_list if item.exploration_id == BASELINE_ID), None)
         landmarks = read_reference_landmarks(source_dir)
         matched_refs = tuple(
             (lbl, val)
@@ -427,11 +424,11 @@ class ProgressChartsView(Static):
         if not stem:
             return (None, None, False)
         cache_dir = source_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
-        m_png = cache_dir / f"{stem}-{axis}-milestones.png"
-        s_png = cache_dir / f"{stem}-{axis}-search.png"
+        milestones_png = cache_dir / f"{stem}-{axis}-milestones.png"
+        search_png = cache_dir / f"{stem}-{axis}-search.png"
         sig_file = cache_dir / f"{stem}-{axis}.sig"
-        have_m = m_png.is_file() and m_png.stat().st_size > 0
-        have_s = s_png.is_file() and s_png.stat().st_size > 0
+        has_milestones = milestones_png.is_file() and milestones_png.stat().st_size > 0
+        has_search = search_png.is_file() and search_png.stat().st_size > 0
         expected_sig = self.build_inline_cache_signature(
             key,
             axis,
@@ -441,13 +438,13 @@ class ProgressChartsView(Static):
             dpi=self.inline_chart_dpi(),
         )
         sig_matches = False
-        if have_m and have_s and sig_file.is_file():
+        if has_milestones and has_search and sig_file.is_file():
             with suppress(OSError):
                 sig_matches = sig_file.read_text(encoding="utf-8").strip() == expected_sig
         return (
-            m_png if have_m else None,
-            s_png if have_s else None,
-            not (have_m and have_s and sig_matches),
+            milestones_png if has_milestones else None,
+            search_png if has_search else None,
+            not (has_milestones and has_search and sig_matches),
         )
 
     def find_existing_png_pair(
@@ -480,14 +477,14 @@ class ProgressChartsView(Static):
         def pick_fresh(candidates: Sequence[Path], *, allow_older_report: bool) -> Path | None:
             for candidate in candidates:
                 try:
-                    st = candidate.stat()
+                    candidate_stat = candidate.stat()
                 except OSError:
                     continue
-                if st.st_size <= 0:
+                if candidate_stat.st_size <= 0:
                     continue
                 if (
                     allow_older_report and candidate.parent == assets_dir
-                ) or st.st_mtime_ns >= min_mtime:
+                ) or candidate_stat.st_mtime_ns >= min_mtime:
                     return candidate
             return None
 
@@ -535,8 +532,6 @@ class ProgressChartsView(Static):
         axis: ResolvedXAxis,
     ) -> tuple[Path | None, Path | None]:
         """Render `(milestones_png, search_png)` for `(key, axis)` into `.chart_cache/`."""
-        from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-
         source_dir, raw_items, baselines, comparable, _ = self.chart_data_source()
         observations = comparable.get(key)
         if not observations:
@@ -551,9 +546,9 @@ class ProgressChartsView(Static):
         baseline = baselines.get(key)
         base_item = next(
             (
-                it
-                for it in raw_items
-                if isinstance(it, ExplorationItem) and it.exploration_id == BASELINE_ID
+                item
+                for item in raw_items
+                if isinstance(item, ExplorationItem) and item.exploration_id == BASELINE_ID
             ),
             None,
         )
@@ -585,6 +580,7 @@ class ProgressChartsView(Static):
         )
         with suppress(OSError):
             write_private_text(cache_dir / f"{stem}-{axis}.sig", signature + "\n")
+            prune_chart_cache_directory(cache_dir)
         return (cache_dir / m_name, cache_dir / s_name)
 
     def schedule_background_png_render(self, key: ComparisonKey, axis: ResolvedXAxis) -> None:
@@ -606,6 +602,17 @@ class ProgressChartsView(Static):
 
         app.call_later(lambda: asyncio.create_task(worker()))
 
+    def effective_viewport_region(self) -> Region:
+        """Return `self.region`, falling back to `#graphs.content_region` before first layout pass."""
+        current_region = self.region
+        if current_region.width > 0 and current_region.height > 0:
+            return current_region
+        with suppress(Exception):
+            graphs_content = self.progress_app.query_one("#graphs").content_region
+            if graphs_content.width > 0 and graphs_content.height > 0:
+                return graphs_content
+        return current_region
+
     def publish_overlay(
         self,
         placements: list[tuple[Path, int, int, int, int]],
@@ -617,34 +624,35 @@ class ProgressChartsView(Static):
             return
         root_dir = app.root_session_directory
         overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
-        origin_x = self.region.x
-        origin_y = self.region.y
-        clip_rect = self.region
+        clip_rect = self.effective_viewport_region()
+        origin_x = clip_rect.x
+        origin_y = clip_rect.y
         clip_left, clip_top = clip_rect.x, clip_rect.y
         clip_right, clip_bottom = clip_rect.right, clip_rect.bottom
         with suppress(Exception):
             graphs_rect = app.query_one("#graphs").region
-            clip_left = max(clip_left, graphs_rect.x)
-            clip_top = max(clip_top, graphs_rect.y)
-            clip_right = min(clip_right, graphs_rect.right)
-            clip_bottom = min(clip_bottom, graphs_rect.bottom)
+            if graphs_rect.width > 0 and graphs_rect.height > 0:
+                clip_left = max(clip_left, graphs_rect.x)
+                clip_top = max(clip_top, graphs_rect.y)
+                clip_right = min(clip_right, graphs_rect.right)
+                clip_bottom = min(clip_bottom, graphs_rect.bottom)
 
         clamped_charts: list[dict[str, object]] = []
-        for png_path, rx, ry, rw, rh in placements:
-            x0 = max(0, clip_left, origin_x + rx)
-            y0 = max(0, clip_top, origin_y + ry)
-            x1 = min(clip_right, origin_x + rx + max(1, rw))
-            y1 = min(clip_bottom, origin_y + ry + max(1, rh))
-            cw = x1 - x0
-            ch = y1 - y0
-            if cw >= 8 and ch >= 4:
+        for png_path, relative_x, relative_y, relative_width, relative_height in placements:
+            x0 = max(0, clip_left, origin_x + relative_x)
+            y0 = max(0, clip_top, origin_y + relative_y)
+            x1 = min(clip_right, origin_x + relative_x + max(1, relative_width))
+            y1 = min(clip_bottom, origin_y + relative_y + max(1, relative_height))
+            clamped_width = x1 - x0
+            clamped_height = y1 - y0
+            if clamped_width >= 8 and clamped_height >= 4:
                 clamped_charts.append(
                     {
                         "path": str(png_path.resolve()),
                         "x": x0,
                         "y": y0,
-                        "width": cw,
-                        "height": ch,
+                        "width": clamped_width,
+                        "height": clamped_height,
                     }
                 )
         if not clamped_charts:
@@ -691,8 +699,16 @@ class ProgressChartsView(Static):
     def render(self) -> Text:
         """Render the metric/axis selector bar above the full-width Kitty PNG overlay frame."""
         app = self.progress_app
-        width = max(40, self.content_size.width or (app.size.width - 4))
-        raw_h = self.content_size.height if self.content_size.height > 0 else 14
+        effective_region = self.effective_viewport_region()
+        width = max(
+            40,
+            self.content_size.width or effective_region.width or (app.size.width - 4),
+        )
+        raw_height = (
+            self.content_size.height
+            if self.content_size.height > 0
+            else (effective_region.height if effective_region.height > 0 else 14)
+        )
         key = self.sync_selection()
         if key is None or not self.client_kitty_active():
             self.hide_overlay()
@@ -704,11 +720,11 @@ class ProgressChartsView(Static):
         meta = self.build_meta(key, compact_unit=True)
         active_axis = self.effective_axis(observations, baseline, meta)
         toolbar = self.build_toolbar_line(width, active_axis)
-        if raw_h < 5:
+        if raw_height < 5:
             self.hide_overlay()
             return toolbar
 
-        avail_h = raw_h - 1
+        available_height = raw_height - 1
         resizing_split = bool(getattr(app, "resizing_split", False))
         if resizing_split:
             milestones_png, search_png, needs_render = (None, None, False)
@@ -725,17 +741,20 @@ class ProgressChartsView(Static):
             self.schedule_background_png_render(key, active_axis)
 
         layout_settled = (
-            self.content_size.height <= 0 or self.region.height == self.content_size.height
+            self.content_size.height <= 0 or effective_region.height == self.content_size.height
+        )
+        widget_layout_pending = self.region.width <= 0 or (
+            self.content_size.height > 0 and self.region.height != self.content_size.height
         )
         kitty_ready = (
             not resizing_split
             and layout_settled
             and self.display
-            and self.region.width > 0
+            and effective_region.width > 0
             and active_png is not None
-            and avail_h >= 6
+            and available_height >= 6
         )
-        if not resizing_split and not layout_settled and self.display:
+        if not resizing_split and widget_layout_pending and self.display:
             app.call_after_refresh(self.refresh)
 
         right_rail = self.build_right_rail(
@@ -745,21 +764,21 @@ class ProgressChartsView(Static):
             meta=meta,
             source_items=raw_items,
         )
-        inner_w = max(1, width - 2)
-        inner_h = max(1, avail_h - 2)
-        inner_rows = [Text(" " * inner_w, no_wrap=True) for _ in range(inner_h)]
-        if not kitty_ready and inner_h >= 1:
+        inner_width = max(1, width - 2)
+        inner_height = max(1, available_height - 2)
+        inner_rows = [Text(" " * inner_width, no_wrap=True) for _ in range(inner_height)]
+        if not kitty_ready and inner_height >= 1:
             hint = (
                 app.tr("Release divider to fit chart")
                 if resizing_split
                 else (
                     app.tr("Expand upper pane to view chart")
-                    if avail_h < 6
+                    if available_height < 6
                     else app.tr("Rendering chart PNG…")
                 )
             )
-            pad_left = max(0, (inner_w - cell_len(hint)) // 2)
-            inner_rows[inner_h // 2] = Text(" " * pad_left + hint, style="dim", no_wrap=True)
+            pad_left = max(0, (inner_width - cell_len(hint)) // 2)
+            inner_rows[inner_height // 2] = Text(" " * pad_left + hint, style="dim", no_wrap=True)
 
         rows: list[Text] = [
             toolbar,
@@ -771,10 +790,10 @@ class ProgressChartsView(Static):
             ),
         ]
         if kitty_ready and active_png is not None:
-            self.publish_overlay([(active_png, 1, 2, inner_w, inner_h)])
+            self.publish_overlay([(active_png, 1, 2, inner_width, inner_height)])
         else:
             self.hide_overlay()
-        return Text("\n", no_wrap=True).join(rows[:raw_h])
+        return Text("\n", no_wrap=True).join(rows[:raw_height])
 
     def build_right_rail(
         self,
@@ -786,8 +805,6 @@ class ProgressChartsView(Static):
         source_items: Sequence[object] | None = None,
     ) -> Text:
         """Build the top-right KPI summary and `PNG ↗` hyperlink for the active PNG card."""
-        from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-
         app = self.progress_app
         _, _, unit, direction = key
         short_unit = compact_metric_unit(unit)
@@ -797,9 +814,9 @@ class ProgressChartsView(Static):
         if self.chart_kind == "milestones":
             base_item = next(
                 (
-                    it
-                    for it in items_pool
-                    if isinstance(it, ExplorationItem) and it.exploration_id == BASELINE_ID
+                    item
+                    for item in items_pool
+                    if isinstance(item, ExplorationItem) and item.exploration_id == BASELINE_ID
                 ),
                 None,
             )
@@ -816,7 +833,7 @@ class ProgressChartsView(Static):
                 val_txt = format_overview_number(lead_stop.raw_value)
                 unit_txt = f" {short_unit}" if short_unit else ""
                 gain = (
-                    compute_raw_gain_pct(lead_stop.raw_value, baseline, direction)
+                    compute_raw_gain_percent(lead_stop.raw_value, baseline, direction)
                     if not lead_stop.is_baseline
                     else None
                 )
@@ -870,12 +887,12 @@ class ProgressChartsView(Static):
 
         right = Text(no_wrap=True)
         right.append(f"{app.tr('X-axis')} ", style="dim")
-        for idx, (axis_val, en_lbl, zh_lbl) in enumerate(CHART_AXIS_OPTIONS):
+        for idx, (axis_val, english_label, chinese_label) in enumerate(CHART_AXIS_OPTIONS):
             if idx > 0:
                 right.append(" · ", style="dim")
             active = active_axis == axis_val
             right.append(
-                zh_lbl if is_zh else en_lbl,
+                chinese_label if is_zh else english_label,
                 style=Style(
                     color=COLOR_BLUE if active else None,
                     bold=active,
@@ -892,12 +909,12 @@ class ProgressChartsView(Static):
         )
 
         pill_labels: list[str] = []
-        for k in self.ordered_keys:
-            cond_short = compact_condition_label(k[0]) if multi_cond else ""
-            metric_short = abbreviate_metric_name(k[1], lang)
-            arrow = "↑" if k[3] == "higher" else "↓"
-            lbl = f"{cond_short} {metric_short} {arrow}".strip()
-            pill_labels.append(lbl)
+        for metric_key in self.ordered_keys:
+            cond_short = compact_condition_label(metric_key[0]) if multi_cond else ""
+            metric_short = abbreviate_metric_name(metric_key[1], lang)
+            arrow = "↑" if metric_key[3] == "higher" else "↓"
+            pill_label = f"{cond_short} {metric_short} {arrow}".strip()
+            pill_labels.append(pill_label)
 
         start = selected_idx
         end = selected_idx + 1
@@ -930,14 +947,14 @@ class ProgressChartsView(Static):
         for idx in range(start, end):
             if idx > start:
                 left.append("  ")
-            is_sel = idx == selected_idx
-            dot = "● " if is_sel else "○ "
+            is_selected = idx == selected_idx
+            dot = "● " if is_selected else "○ "
             left.append(
                 f"{dot}{pill_labels[idx]}",
                 style=Style(
-                    color=COLOR_BLUE if is_sel else None,
-                    bold=is_sel,
-                    dim=not is_sel,
+                    color=COLOR_BLUE if is_selected else None,
+                    bold=is_selected,
+                    dim=not is_selected,
                     meta={"@click": f"app.select_chart_metric({idx})"},
                 ),
             )
@@ -955,7 +972,7 @@ class ProgressChartsView(Static):
         return Text.assemble(left, " " * gap, right, no_wrap=True)
 
 
-def compute_raw_gain_pct(
+def compute_raw_gain_percent(
     value: float,
     baseline: MeasuredBaseline | None,
     direction: str,
@@ -976,17 +993,17 @@ def wrap_chart_card(
     width: int,
 ) -> list[Text]:
     """Wrap `interior` rows inside a rounded `╭─ title ─── right_rail ─╮` card of `width` cells."""
-    inner_w = max(2, width - 2)
+    inner_width = max(2, width - 2)
     title_text = title.copy() if isinstance(title, Text) else Text(title, style="bold")
     title_text.no_wrap = True
-    left_w = 2 + title_text.cell_len + 1
+    left_width = 2 + title_text.cell_len + 1
 
     right_copy = right_rail.copy()
-    max_right = max(0, inner_w - left_w - 3)
+    max_right = max(0, inner_width - left_width - 3)
     if right_copy.cell_len > max_right:
         right_copy.truncate(max_right, overflow="ellipsis")
     right_total = (right_copy.cell_len + 3) if right_copy.cell_len > 0 else 0
-    fill = max(0, inner_w - left_w - right_total)
+    fill = max(0, inner_width - left_width - right_total)
 
     top = Text(no_wrap=True)
     top.append("╭─ ", style="dim")
@@ -1002,11 +1019,30 @@ def wrap_chart_card(
     for row in interior:
         fitted = row.copy()
         fitted.no_wrap = True
-        if fitted.cell_len != inner_w:
-            fitted.truncate(inner_w, overflow="ellipsis", pad=True)
+        if fitted.cell_len != inner_width:
+            fitted.truncate(inner_width, overflow="ellipsis", pad=True)
         lines.append(Text.assemble(("│", "dim"), fitted, ("│", "dim"), no_wrap=True))
-    lines.append(Text("╰" + ("─" * inner_w) + "╯", style="dim", no_wrap=True))
+    lines.append(Text("╰" + ("─" * inner_width) + "╯", style="dim", no_wrap=True))
     return lines
+
+
+def prune_chart_cache_directory(
+    cache_directory: Path, *, max_files: int = MAX_CACHED_CHART_FILES
+) -> None:
+    """Keep at most `max_files` recent `.png`/`.sig` entries inside `cache_directory`."""
+    if not cache_directory.is_dir():
+        return
+    entries: list[tuple[int, Path]] = []
+    for candidate in cache_directory.iterdir():
+        if candidate.is_file() and candidate.suffix in (".png", ".sig"):
+            with suppress(OSError):
+                entries.append((candidate.stat().st_mtime_ns, candidate))
+    if len(entries) <= max_files:
+        return
+    entries.sort(key=lambda pair: pair[0], reverse=True)
+    for _, stale_file in entries[max_files:]:
+        with suppress(OSError):
+            stale_file.unlink(missing_ok=True)
 
 
 def client_ssh_active(root_session_directory: Path) -> bool:

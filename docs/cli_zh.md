@@ -164,7 +164,7 @@ forersi stop --ssh user@gpu-server --session sglang-throughput
 ```
 
 - 仅复用单条持久化 `ssh` 标准输入输出通道（无需在服务器开放额外端口或配置后台服务），按需增量同步压缩后的状态记录、`explorations/lineage.sqlite3` 原子在线快照及尾部截断的成员对话记录至本机 `<user-state-dir>/remote_sessions/`。
-- `Work progress` 二维图谱、高清 Matplotlib 图表及历史对话窗格均在本机原生终端本地渲染，同时将本机侧栏触发的 `暂停`、`终止`、`恢复运行` 与预算修订反向同步回远程服务器；关闭本机查看窗口不会中断远程服务器上正在执行的工作流。
+- `Work progress` 二维图谱、高清 Matplotlib 图表及历史对话窗格均在本机原生终端本地渲染，同时将本机侧栏触发的 `暂停`、`终止`、`恢复运行`、预算修订与额度重置自动恢复偏好反向同步回远程服务器；关闭本机查看窗口不会中断远程服务器上正在执行的工作流。
 
 ## 参数说明
 

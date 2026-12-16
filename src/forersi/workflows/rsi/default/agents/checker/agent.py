@@ -24,7 +24,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 from .tools import (
     InnerEvidenceAndDynamicsAudit,
@@ -155,11 +154,6 @@ class CheckerAgent(BaseAgent):
                     inner_context.get("all_transcript_paths") or inner_context.get("nodes_summary")
                 )
             )
-            craft_telemetry = (
-                audit_fore_rsi_craft(candidate_dir).format_markdown_summary()
-                if candidate_dir is not None and candidate_dir.is_dir()
-                else ""
-            )
             outer_intent_path = operator_intent_file_path(self.workflow.session_directory)
             base_context = {
                 "revision": revision.revision_number,
@@ -171,7 +165,6 @@ class CheckerAgent(BaseAgent):
                 "is_finish": decision.action == "finish",
                 "candidate": candidate,
                 "record_path": record_path,
-                "craft_telemetry": craft_telemetry,
                 "inherited_prompt_directories": tuple(inherited_prompt_directories),
                 "analysis_summary": decision.analysis_summary,
                 "experiment_summary": decision.experiment_summary,

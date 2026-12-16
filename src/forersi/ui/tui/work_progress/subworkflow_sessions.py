@@ -27,10 +27,10 @@ from loguru import logger
 
 from forersi.agent_runtimes.base_runtime import AGENT_STATE_METADATA_KEY, member_pane_key
 from forersi.agent_runtimes.saved_transcript import (
-    agent_sort_key,
     discover_saved_members,
     format_dormant_member_transcript,
     list_saved_member_transcript_files,
+    resolve_external_session_member_roster,
     workgroup_order,
 )
 from forersi.config import UiLanguage, WorkflowConfig
@@ -52,8 +52,6 @@ from forersi.workflow_runtimes.subworkflows import (
     discover_session_subworkflows,
 )
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-
-from .i18n import format_model_effort_badge
 
 __all__ = [
     "ChildSessionStatsCache",
@@ -201,11 +199,13 @@ class InnerSessionPaneRegistry:
                 / WorkflowConfig.RUNTIME_DIR_NAME
                 / WorkflowConfig.HARNESSES_DIR_NAME
             )
+            raw_inner_record = read_raw_workflow_record(session_directory) or {}
+            is_ssh_mirror = bool(str(raw_inner_record.get("remote_ssh_target") or "").strip())
             states_signature = file_stat_signature(states_file)
-            harnesses_signature = file_stat_signature(harnesses_directory)
+            harnesses_signature = harnesses_tree_signature(harnesses_directory)
             raw_states: Mapping[str, Any] | None = None
             transcript_signatures: list[tuple[str, tuple[int, int] | None]] = []
-            if states_signature is not None:
+            if states_signature is not None and not is_ssh_mirror:
                 try:
                     loaded = json.loads(states_file.read_text(encoding="utf-8"))
                     raw_states = loaded if isinstance(loaded, Mapping) else None
@@ -233,75 +233,29 @@ class InnerSessionPaneRegistry:
             if mounted_state.session_signature == combined_signature:
                 continue
 
-            member_metadata: dict[tuple[str, str], tuple[str, str, str]] = {}
-            if raw_states is not None:
-                for entry in raw_states.get("members", ()) or ():
-                    if not isinstance(entry, Mapping):
-                        continue
-                    workgroup_name = str(entry.get("workgroup") or "").strip()
-                    agent_name = str(entry.get("agent") or "").strip()
-                    if not workgroup_name or not agent_name:
-                        continue
-                    member_state = str(entry.get("state") or "").strip().lower()
-                    if not inner_session.live and member_state in (
-                        "running",
-                        "queued",
-                        "ready",
-                        "sleeping",
-                    ):
-                        member_state = (
-                            "paused" if inner_session.state in ("stopped", "paused") else "retired"
-                        )
-                    elif (
-                        inner_session.live
-                        and workgroup_name == "global"
-                        and agent_name == "coordinator"
-                        and member_state in ("", "sleeping")
-                    ):
-                        member_state = "ready"
-                    model_name = str(entry.get("model") or "").strip()
-                    effort_name = str(entry.get("effort") or "").strip()
-                    model_badge = format_model_effort_badge(model_name, effort_name)
-                    transcript_path = str(entry.get("transcript_path") or "").strip()
-                    default_state = (
-                        (
-                            "ready"
-                            if (workgroup_name == "global" and agent_name == "coordinator")
-                            else "sleeping"
-                        )
-                        if inner_session.live
-                        else "retired"
-                    )
-                    member_metadata[workgroup_name, agent_name] = (
-                        member_state or default_state,
-                        model_badge,
-                        transcript_path,
-                    )
-
             saved_pairs = await asyncio.to_thread(discover_saved_members, session_directory)
-            all_pairs = sorted(
-                set(saved_pairs) | set(member_metadata),
-                key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
+            roster = resolve_external_session_member_roster(
+                session_directory,
+                workflow_state=inner_session.state,
+                session_live=inner_session.live,
+                saved_pairs=saved_pairs,
             )
-            has_live_roster = inner_session.live and bool(member_metadata)
-            for workgroup_name, agent_name in all_pairs:
-                if workgroup_name == "global" and agent_name == "coordinator":
-                    fallback_state = "ready" if inner_session.live else "retired"
-                elif has_live_roster or not inner_session.live:
-                    fallback_state = "retired"
-                else:
-                    fallback_state = "sleeping"
-                member_state, model_badge, transcript_path = member_metadata.get(
-                    (workgroup_name, agent_name),
-                    (fallback_state, "", ""),
-                )
+            for (
+                workgroup_name,
+                agent_name,
+                member_state,
+                model_badge,
+                transcript_path,
+            ) in roster:
                 is_live_coordinator = (
                     inner_session.live
                     and workgroup_name == "global"
                     and agent_name == "coordinator"
                 )
                 transcript_signature: object = (
-                    file_stat_signature(Path(transcript_path)) if transcript_path else None
+                    file_stat_signature(Path(transcript_path))
+                    if (transcript_path and not is_ssh_mirror)
+                    else None
                 )
                 if transcript_signature is None and not is_live_coordinator:
                     saved_files = await asyncio.to_thread(
@@ -310,8 +264,9 @@ class InnerSessionPaneRegistry:
                         workgroup_name,
                         agent_name,
                     )
-                    transcript_signature = tuple(
-                        file_stat_signature(path) for path in saved_files[-2:]
+                    transcript_signature = (
+                        len(saved_files),
+                        *(file_stat_signature(path) for path in saved_files[-4:]),
                     )
                 member_signature = (
                     inner_session.live,
@@ -464,13 +419,13 @@ def resolve_node_inner_sessions(
     )
     if has_rsi_ckpt or has_workflow_workspace:
         with suppress(OSError):
-            for sib in sorted(output_root.iterdir()):
+            for sibling_dir in sorted(output_root.iterdir()):
                 if (
-                    sib != session_root
-                    and sib.name not in excluded_refs
-                    and (sib / "runtime" / "workflow.json").is_file()
+                    sibling_dir != session_root
+                    and sibling_dir.name not in excluded_refs
+                    and (sibling_dir / "runtime" / "workflow.json").is_file()
                 ):
-                    candidate_dirs.setdefault(sib.name, sib.resolve())
+                    candidate_dirs.setdefault(sibling_dir.name, sibling_dir.resolve())
 
     live_by_node, historical_by_node = classify_candidate_directories(
         candidate_dirs=candidate_dirs,
@@ -482,41 +437,48 @@ def resolve_node_inner_sessions(
 
     local_meta: dict[str, tuple[str, str, str, int, int, int]] = {}
     resolved_map: dict[str, tuple[NodeInnerSession, ...]] = {}
-    for cid in node_ids:
+    for candidate_id in node_ids:
         seen: set[str] = set()
         ordered: list[NodeInnerSession] = []
         for is_live_bucket, bucket in (
-            (True, live_by_node.get(cid, ())),
-            (False, historical_by_node.get(cid, ())),
-            (False, explicit_by_node.get(cid, ())),
+            (True, live_by_node.get(candidate_id, ())),
+            (False, historical_by_node.get(candidate_id, ())),
+            (False, explicit_by_node.get(candidate_id, ())),
         ):
-            for sname in bucket:
-                if sname in seen:
+            for child_name in bucket:
+                if child_name in seen:
                     continue
-                seen.add(sname)
-                wf_nm, st_val, sum_val, tot_n, mat_n, kb_n = resolve_child_metadata(
-                    sname,
+                seen.add(child_name)
+                (
+                    workflow_name,
+                    state_value,
+                    summary_value,
+                    total_nodes,
+                    mature_nodes,
+                    knowledge_count,
+                ) = resolve_child_metadata(
+                    child_name,
                     candidate_dirs=candidate_dirs,
                     subworkflow_by_name=subworkflow_by_name,
                     local_meta=local_meta,
                     stats_cache=stats_cache,
                 )
-                live_flag = True if is_live_bucket else (st_val == "running")
+                live_flag = True if is_live_bucket else (state_value == "running")
                 ordered.append(
                     NodeInnerSession(
-                        name=sname,
+                        name=child_name,
                         live=live_flag,
-                        workflow_name=wf_nm,
-                        state="running" if live_flag else st_val,
-                        summary=sum_val,
-                        directory=candidate_dirs.get(sname),
-                        node_count=tot_n,
-                        mature_count=mat_n,
-                        knowledge_count=kb_n,
+                        workflow_name=workflow_name,
+                        state="running" if live_flag else state_value,
+                        summary=summary_value,
+                        directory=candidate_dirs.get(child_name),
+                        node_count=total_nodes,
+                        mature_count=mature_nodes,
+                        knowledge_count=knowledge_count,
                     )
                 )
         if ordered:
-            resolved_map[cid] = tuple(ordered)
+            resolved_map[candidate_id] = tuple(ordered)
     return resolved_map
 
 
@@ -544,8 +506,8 @@ def summarize_inner_sessions(
 
     output_root = session_root.parent.resolve()
     sub_root = (session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
-    items_by_id = {it.exploration_id: it for it in items if it.exploration_id}
-    ordered_item_ids = [it.exploration_id for it in items if it.exploration_id]
+    items_by_id = {item.exploration_id: item for item in items if item.exploration_id}
+    ordered_item_ids = [item.exploration_id for item in items if item.exploration_id]
     sub_by_name = {sub.name: sub for sub in subworkflows}
     target_dirs: dict[str, Path] = {}
 
@@ -554,24 +516,24 @@ def summarize_inner_sessions(
             key = (raw_ref or explicit_dir.name).strip() or explicit_dir.name
             target_dirs.setdefault(key, explicit_dir.resolve())
             return key
-        sdir = resolve_session_ref_dir(
+        child_directory = resolve_session_ref_dir(
             raw_ref,
             session_root=session_root,
             output_root=output_root,
             sub_root=sub_root,
         )
-        if sdir is None or not sdir.is_dir():
+        if child_directory is None or not child_directory.is_dir():
             return None
-        target_dirs.setdefault(sdir.name, sdir)
-        return sdir.name
+        target_dirs.setdefault(child_directory.name, child_directory)
+        return child_directory.name
 
     for sub in subworkflows:
         register(sub.name, sub.directory)
     existing_node_meta: dict[str, NodeInnerSession] = {}
-    for ns_list in node_inner_sessions.values():
-        for ns in ns_list:
-            existing_node_meta.setdefault(ns.name, ns)
-            register(ns.name, ns.directory)
+    for inner_list in node_inner_sessions.values():
+        for inner_entry in inner_list:
+            existing_node_meta.setdefault(inner_entry.name, inner_entry)
+            register(inner_entry.name, inner_entry.directory)
 
     active_name: str | None = None
     if isinstance(raw_checkpoint, Mapping):
@@ -588,18 +550,18 @@ def summarize_inner_sessions(
         return ()
 
     summaries: list[InnerSessionSummary] = []
-    for sname, sdir in target_dirs.items():
+    for child_name, child_directory in target_dirs.items():
         bound_nodes: list[str] = []
         live_node_id: str | None = None
-        for cid in ordered_item_ids:
-            for ns in node_inner_sessions.get(cid, ()):
-                if ns.name == sname:
-                    if cid not in bound_nodes:
-                        bound_nodes.append(cid)
-                    if ns.live:
-                        live_node_id = cid
+        for candidate_id in ordered_item_ids:
+            for inner_entry in node_inner_sessions.get(candidate_id, ()):
+                if inner_entry.name == child_name:
+                    if candidate_id not in bound_nodes:
+                        bound_nodes.append(candidate_id)
+                    if inner_entry.live:
+                        live_node_id = candidate_id
 
-        bound_sub = sub_by_name.get(sname)
+        bound_sub = sub_by_name.get(child_name)
         if (
             bound_sub is not None
             and bound_sub.node_id
@@ -608,30 +570,30 @@ def summarize_inner_sessions(
         ):
             bound_nodes.append(bound_sub.node_id)
 
-        known = existing_node_meta.get(sname)
-        if known is not None and known.directory == sdir:
+        known = existing_node_meta.get(child_name)
+        if known is not None and known.directory == child_directory:
             raw_state = known.state
-            wf_name = known.workflow_name
+            workflow_name = known.workflow_name
             total_nodes = known.node_count
             mature_nodes = known.mature_count
-            kb_count = known.knowledge_count
+            knowledge_count = known.knowledge_count
             cached_summary = known.summary
         else:
-            wf_info = read_observed_workflow_session(sdir)
-            raw_wf = read_raw_workflow_record(sdir) or {}
+            wf_info = read_observed_workflow_session(child_directory)
+            raw_wf = read_raw_workflow_record(child_directory) or {}
             raw_state = (
                 str((wf_info or {}).get("state") or raw_wf.get("state") or "").strip().lower()
             )
-            wf_name = str(
+            workflow_name = str(
                 (wf_info or {}).get("workflow_name")
                 or raw_wf.get("workflow_name")
                 or (bound_sub.workflow_name if bound_sub else "")
                 or ""
             ).strip()
-            stats = inspect_child_stats(sdir, stats_cache=stats_cache)
+            stats = inspect_child_stats(child_directory, stats_cache=stats_cache)
             total_nodes = stats.total_nodes
             mature_nodes = stats.mature_nodes
-            kb_count = stats.knowledge_count
+            knowledge_count = stats.knowledge_count
             cached_summary = stats.outcome_summary
 
         is_live = raw_state == "running" or live_node_id is not None
@@ -645,8 +607,8 @@ def summarize_inner_sessions(
         )
         summaries.append(
             InnerSessionSummary(
-                name=sname,
-                directory=sdir,
+                name=child_name,
+                directory=child_directory,
                 live=is_live,
                 state=state,
                 node_ids=tuple(bound_nodes),
@@ -654,8 +616,8 @@ def summarize_inner_sessions(
                 primary_node_name=primary_name,
                 inner_node_count=total_nodes,
                 inner_mature_count=mature_nodes,
-                workflow_name=wf_name,
-                knowledge_count=kb_count,
+                workflow_name=workflow_name,
+                knowledge_count=knowledge_count,
                 summary=summary_text,
             )
         )
@@ -718,14 +680,35 @@ def resolve_session_ref_dir(
     if not raw_ref or not raw_ref.strip():
         return None
     cleaned = raw_ref.strip()
+    normalized = cleaned.replace("\\", "/").rstrip("/")
+    leaf_name = normalized.rsplit("/", 1)[-1]
     candidate = Path(cleaned).expanduser()
-    if candidate.is_absolute() or len(candidate.parts) > 1:
-        target_dir = candidate.resolve()
-    elif sub_root is not None and (sub_candidate := (sub_root / cleaned).resolve()).is_dir():
-        target_dir = sub_candidate
-    else:
-        target_dir = (output_root / cleaned).resolve()
-    if target_dir == session_root or not target_dir.name:
+    target_dir: Path | None = None
+    if candidate.is_absolute() or len(candidate.parts) > 1 or "/" in normalized:
+        resolved_candidate = candidate.resolve()
+        if resolved_candidate.is_dir():
+            target_dir = resolved_candidate
+    if target_dir is None and leaf_name:
+        if sub_root is not None and (sub_candidate := (sub_root / leaf_name).resolve()).is_dir():
+            target_dir = sub_candidate
+        elif (sibling_candidate := (output_root / leaf_name).resolve()).is_dir():
+            target_dir = sibling_candidate
+        else:
+            raw_outer = read_raw_workflow_record(session_root) or {}
+            remote_name = str(raw_outer.get("remote_session_name") or "").strip()
+            if (
+                remote_name
+                and session_root.name.endswith(f"-{remote_name}")
+                and (
+                    mirror_sibling := (
+                        output_root / f"{session_root.name[: -len(remote_name)]}{leaf_name}"
+                    ).resolve()
+                ).is_dir()
+            ):
+                target_dir = mirror_sibling
+            else:
+                target_dir = (output_root / leaf_name).resolve()
+    if target_dir is None or target_dir == session_root or not target_dir.name:
         return None
     return target_dir
 
@@ -745,9 +728,9 @@ def excluded_reference_session_names(
             continue
         for entry in raw_refs:
             if isinstance(entry, Mapping):
-                nm = str(entry.get("name") or "").strip()
-                if nm:
-                    ref_names.add(nm)
+                ref_name = str(entry.get("name") or "").strip()
+                if ref_name:
+                    ref_names.add(ref_name)
                 raw_dir = str(entry.get("directory") or "").strip()
                 if raw_dir:
                     ref_names.add(Path(raw_dir).name)
@@ -757,12 +740,12 @@ def excluded_reference_session_names(
         return set()
     managed: set[str] = set()
     if isinstance(raw_checkpoint, Mapping):
-        act = raw_checkpoint.get("active_inner_session")
-        if isinstance(act, str) and act.strip():
-            managed.add(Path(act.strip()).name)
-        mlist = raw_checkpoint.get("managed_inner_sessions")
-        if isinstance(mlist, list):
-            for item in mlist:
+        active_session = raw_checkpoint.get("active_inner_session")
+        if isinstance(active_session, str) and active_session.strip():
+            managed.add(Path(active_session.strip()).name)
+        managed_sessions = raw_checkpoint.get("managed_inner_sessions")
+        if isinstance(managed_sessions, list):
+            for item in managed_sessions:
                 if isinstance(item, str) and item.strip():
                     managed.add(Path(item.strip()).name)
     return ref_names - managed
@@ -801,11 +784,11 @@ def collect_checkpoint_bindings(
     raw_map = raw_checkpoint.get("candidate_inner_sessions")
     if isinstance(raw_map, Mapping):
         for raw_cid, raw_list in raw_map.items():
-            cid = str(raw_cid).strip()
-            if cid in node_ids and isinstance(raw_list, list):
+            candidate_id = str(raw_cid).strip()
+            if candidate_id in node_ids and isinstance(raw_list, list):
                 for entry in raw_list:
-                    if isinstance(entry, str) and (sname := register_ref(entry)):
-                        explicit_by_node.setdefault(cid, []).append(sname)
+                    if isinstance(entry, str) and (child_name := register_ref(entry)):
+                        explicit_by_node.setdefault(candidate_id, []).append(child_name)
     active_ref = raw_checkpoint.get("active_inner_session")
     active_name = (
         register_ref(active_ref, allow_excluded=True) if isinstance(active_ref, str) else None
@@ -815,9 +798,9 @@ def collect_checkpoint_bindings(
         for entry in managed_list:
             if isinstance(entry, str):
                 register_ref(entry, allow_excluded=True)
-    obs_cid = str(raw_checkpoint.get("observing_candidate_id") or "").strip()
-    if obs_cid in node_ids and active_name:
-        explicit_by_node.setdefault(obs_cid, []).append(active_name)
+    observing_candidate_id = str(raw_checkpoint.get("observing_candidate_id") or "").strip()
+    if observing_candidate_id in node_ids and active_name:
+        explicit_by_node.setdefault(observing_candidate_id, []).append(active_name)
 
 
 def match_workspace_node_id(
@@ -830,7 +813,8 @@ def match_workspace_node_id(
     """Match a workflow path against `workspaces/<id>-*` or `ExplorationItem.code_workspace_path`."""
     if not raw_wf_path or not raw_wf_path.strip():
         return None
-    candidate = Path(raw_wf_path.strip()).expanduser()
+    cleaned = raw_wf_path.strip()
+    candidate = Path(cleaned).expanduser()
     if candidate.name == "workflow.py":
         candidate = candidate.parent
     with suppress(OSError):
@@ -839,6 +823,21 @@ def match_workspace_node_id(
             return direct
         if resolved.parent == workspaces_root:
             prefix, sep, _ = resolved.name.partition("-")
+            if sep and prefix in node_ids:
+                return prefix
+
+    normalized = cleaned.replace("\\", "/").rstrip("/")
+    if normalized.endswith("/workflow.py"):
+        normalized = normalized[: -len("/workflow.py")]
+    path_parts = [part for part in normalized.split("/") if part]
+    if WorkflowConfig.WORKSPACES_DIR_NAME in path_parts:
+        ws_index = len(path_parts) - 1 - path_parts[::-1].index(WorkflowConfig.WORKSPACES_DIR_NAME)
+        if ws_index + 1 < len(path_parts):
+            workspace_leaf = path_parts[ws_index + 1]
+            for workspace_path, exploration_id in ws_path_to_id.items():
+                if workspace_path.name == workspace_leaf:
+                    return exploration_id
+            prefix, sep, _ = workspace_leaf.partition("-")
             if sep and prefix in node_ids:
                 return prefix
     return None
@@ -855,13 +854,13 @@ def classify_candidate_directories(
     """Bucket candidate child directories into `(live_by_node, historical_by_node)`."""
     live_by_node: dict[str, list[str]] = {}
     historical_by_node: dict[str, list[str]] = {}
-    for sname, sdir in candidate_dirs.items():
-        if not sdir.is_dir():
+    for child_name, child_directory in candidate_dirs.items():
+        if not child_directory.is_dir():
             continue
-        wf_info = read_observed_workflow_session(sdir)
-        raw_inner_wf = read_raw_workflow_record(sdir)
+        wf_info = read_observed_workflow_session(child_directory)
+        raw_inner_wf = read_raw_workflow_record(child_directory)
         is_running = bool(wf_info and str(wf_info.get("state") or "") == "running")
-        spec_cid = (
+        spec_candidate_id = (
             match_workspace_node_id(
                 str(raw_inner_wf.get("workflow_spec") or ""),
                 node_ids=node_ids,
@@ -871,29 +870,35 @@ def classify_candidate_directories(
             if isinstance(raw_inner_wf, Mapping)
             else None
         )
-        active_cid: str | None = None
-        active_wf_file = sdir / "runtime" / "active_workflow.json"
+        active_candidate_id: str | None = None
+        active_wf_file = child_directory / "runtime" / "active_workflow.json"
         if active_wf_file.is_file():
             with suppress(OSError, ValueError):
-                parsed_aw = json.loads(active_wf_file.read_text("utf-8"))
-                if isinstance(parsed_aw, Mapping) and parsed_aw.get("status") == "active":
-                    active_cid = match_workspace_node_id(
-                        str(parsed_aw.get("workflow_dir") or ""),
+                parsed_active_workflow = json.loads(active_wf_file.read_text("utf-8"))
+                if (
+                    isinstance(parsed_active_workflow, Mapping)
+                    and parsed_active_workflow.get("status") == "active"
+                ):
+                    active_candidate_id = match_workspace_node_id(
+                        str(parsed_active_workflow.get("workflow_dir") or ""),
                         node_ids=node_ids,
                         ws_path_to_id=ws_path_to_id,
                         workspaces_root=workspaces_root,
                     )
 
-        current_cid = active_cid or spec_cid
-        if current_cid is None and (bound_sub := subworkflow_by_name.get(sname)) is not None:
-            current_cid = bound_sub.node_id if bound_sub.node_id in node_ids else None
-        if current_cid is not None:
+        current_candidate_id = active_candidate_id or spec_candidate_id
+        if (
+            current_candidate_id is None
+            and (bound_sub := subworkflow_by_name.get(child_name)) is not None
+        ):
+            current_candidate_id = bound_sub.node_id if bound_sub.node_id in node_ids else None
+        if current_candidate_id is not None:
             target_bucket = live_by_node if is_running else historical_by_node
-            target_bucket.setdefault(current_cid, []).append(sname)
-            if spec_cid is not None and spec_cid != current_cid:
-                historical_by_node.setdefault(spec_cid, []).append(sname)
+            target_bucket.setdefault(current_candidate_id, []).append(child_name)
+            if spec_candidate_id is not None and spec_candidate_id != current_candidate_id:
+                historical_by_node.setdefault(spec_candidate_id, []).append(child_name)
 
-        history_file = sdir / "runtime" / "workflow_archive" / "history.jsonl"
+        history_file = child_directory / "runtime" / "workflow_archive" / "history.jsonl"
         if history_file.is_file():
             with suppress(OSError, ValueError):
                 for line in history_file.read_text("utf-8").splitlines():
@@ -906,19 +911,24 @@ def classify_candidate_directories(
                             "previous_workflow_dir",
                             "next_workflow_dir",
                         ):
-                            arch_cid = match_workspace_node_id(
+                            archived_candidate_id = match_workspace_node_id(
                                 str(row.get(key) or ""),
                                 node_ids=node_ids,
                                 ws_path_to_id=ws_path_to_id,
                                 workspaces_root=workspaces_root,
                             )
-                            if arch_cid is not None and arch_cid != current_cid:
-                                historical_by_node.setdefault(arch_cid, []).append(sname)
+                            if (
+                                archived_candidate_id is not None
+                                and archived_candidate_id != current_candidate_id
+                            ):
+                                historical_by_node.setdefault(archived_candidate_id, []).append(
+                                    child_name
+                                )
     return live_by_node, historical_by_node
 
 
 def resolve_child_metadata(
-    sname: str,
+    child_name: str,
     *,
     candidate_dirs: Mapping[str, Path],
     subworkflow_by_name: Mapping[str, SubworkflowBinding],
@@ -926,11 +936,11 @@ def resolve_child_metadata(
     stats_cache: ChildSessionStatsCache | None,
 ) -> tuple[str, str, str, int, int, int]:
     """Return `(workflow_name, state, summary, total_nodes, mature_nodes, knowledge_count)`."""
-    if (cached_meta := local_meta.get(sname)) is not None:
+    if (cached_meta := local_meta.get(child_name)) is not None:
         return cached_meta
-    sdir = candidate_dirs.get(sname)
-    bound_sub = subworkflow_by_name.get(sname)
-    if sdir is None or not sdir.is_dir():
+    child_directory = candidate_dirs.get(child_name)
+    bound_sub = subworkflow_by_name.get(child_name)
+    if child_directory is None or not child_directory.is_dir():
         meta = (
             bound_sub.workflow_name if bound_sub else "",
             bound_sub.state if bound_sub else "",
@@ -939,15 +949,15 @@ def resolve_child_metadata(
             0,
             0,
         )
-        local_meta[sname] = meta
+        local_meta[child_name] = meta
         return meta
 
-    raw_wf = read_raw_workflow_record(sdir) or {}
-    wf_info = read_observed_workflow_session(sdir)
-    wf_name = str(
+    raw_wf = read_raw_workflow_record(child_directory) or {}
+    wf_info = read_observed_workflow_session(child_directory)
+    workflow_name = str(
         raw_wf.get("workflow_name") or (bound_sub.workflow_name if bound_sub else "") or ""
     ).strip()
-    state_val = (
+    state_value = (
         str(
             (wf_info or {}).get("state")
             or raw_wf.get("state")
@@ -957,19 +967,19 @@ def resolve_child_metadata(
         .strip()
         .lower()
     )
-    stats = inspect_child_stats(sdir, stats_cache=stats_cache)
-    summary_val = (bound_sub.summary if (bound_sub and bound_sub.summary) else "") or (
-        stats.outcome_summary if state_val != "running" else ""
+    stats = inspect_child_stats(child_directory, stats_cache=stats_cache)
+    summary_value = (bound_sub.summary if (bound_sub and bound_sub.summary) else "") or (
+        stats.outcome_summary if state_value != "running" else ""
     )
     meta = (
-        wf_name,
-        state_val,
-        summary_val,
+        workflow_name,
+        state_value,
+        summary_value,
         stats.total_nodes,
         stats.mature_nodes,
         stats.knowledge_count,
     )
-    local_meta[sname] = meta
+    local_meta[child_name] = meta
     return meta
 
 
@@ -982,8 +992,8 @@ def inspect_child_stats(
     db_path = session_directory / "explorations" / "lineage.sqlite3"
     db_sig: tuple[int, int] | None = None
     with suppress(OSError):
-        st = db_path.stat()
-        db_sig = (st.st_mtime_ns, st.st_size)
+        stat_result = db_path.stat()
+        db_sig = (stat_result.st_mtime_ns, stat_result.st_size)
 
     kb_root = session_directory / "knowledge_base"
     kb_store: KnowledgeBase | None = None
@@ -1004,12 +1014,14 @@ def inspect_child_stats(
         with suppress(Exception):
             child_items = ExplorationPool(session_directory, read_only=True).list()
             total_nodes = len(child_items)
-            mature_items = [it for it in child_items if it.status == "mature"]
+            mature_items = [item for item in child_items if item.status == "mature"]
             mature_nodes = len(mature_items)
             if mature_items:
                 chosen = mature_items[-1]
                 raw_text = (chosen.analysis_summary or chosen.description or chosen.name).strip()
-                first_line = next((ln.strip() for ln in raw_text.splitlines() if ln.strip()), "")
+                first_line = next(
+                    (line.strip() for line in raw_text.splitlines() if line.strip()), ""
+                )
                 latest_mature_summary = first_line[:160]
 
     knowledge_count = 0
@@ -1070,3 +1082,23 @@ def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
     except OSError:
         return None
     return (stat_result.st_mtime_ns, stat_result.st_size)
+
+
+def harnesses_tree_signature(harnesses_directory: Path) -> tuple[int, int, int] | None:
+    """Return `(file_count, max_mtime_ns, total_bytes)` across `runtime/harnesses/`."""
+    if not harnesses_directory.is_dir():
+        return None
+    file_count = 0
+    max_mtime_ns = 0
+    total_bytes = 0
+    with suppress(OSError):
+        for walk_root, _, file_names in os.walk(harnesses_directory):
+            root_path = Path(walk_root)
+            for file_name in file_names:
+                with suppress(OSError):
+                    stat_result = (root_path / file_name).stat()
+                    file_count += 1
+                    total_bytes += stat_result.st_size
+                    if stat_result.st_mtime_ns > max_mtime_ns:
+                        max_mtime_ns = stat_result.st_mtime_ns
+    return (file_count, max_mtime_ns, total_bytes)

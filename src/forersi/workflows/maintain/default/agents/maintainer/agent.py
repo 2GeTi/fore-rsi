@@ -19,7 +19,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 from .tools import (
     BlankSlateDesignPlan,
@@ -64,8 +63,8 @@ class MaintainerAgent(BaseAgent):
                 --> `create_maintenance_candidate` (isolated Git worktree) + edit/delete or check out PR
                 --> `ask(WorktreeImplementationReport)`
             --> Step 5 `maintainer/audit_module_architecture.j2`
-                --> live AST `craft_audit` telemetry + single-owner decomposition, anti-fragmentation,
-                    top-down ordering, and code-aligned ASCII docstring audit (`ask(ModuleArchitectureSelfAudit)`)
+                --> full-module reading, repo-wide dead-code/retired-concept subtraction, single-owner
+                    decomposition, top-down ordering, and ASCII docstring audit (`ask(ModuleArchitectureSelfAudit)`)
             --> Step 6 `maintainer/audit_craft_and_symmetry.j2`
                 --> deterministic `craft_audit` gate + 3-OS/4-harness symmetry, task-agnosticism, UI & bilingual docs
                 --> `ask(CraftAndSymmetrySelfAudit)` (fix any hit in place before running test suites)
@@ -281,14 +280,6 @@ class MaintainerAgent(BaseAgent):
                 worktree_context = {
                     "active_worktree_path": str(worktree_root),
                 }
-                craft_telemetry = audit_fore_rsi_craft(
-                    worktree_root,
-                    target_paths=implementation.touched_or_reviewed_files,
-                    expected_deleted_paths=[
-                        *plan.superseded_paths_to_delete,
-                        *implementation.deleted_paths,
-                    ],
-                ).format_markdown_summary()
 
                 self.workflow.checkpoint.current_stage = "module_architecture_audit"
                 architecture_audit = await cycle.run_step(
@@ -303,27 +294,17 @@ class MaintainerAgent(BaseAgent):
                         "excavation": excavation_dump,
                         "plan": plan.model_dump(),
                         "implementation": implementation_dump,
-                        "craft_telemetry": craft_telemetry,
                         "step_tool": ModuleArchitectureSelfAudit.tool_name,
                     },
                     step="audit_module_architecture",
                     validate=lambda item: validate_module_architecture_self_audit(self, item),
                     retry_prompt=(
-                        "Fix any hard `craft_audit` violation in place, resolve all AST structural "
-                        f"advisories, and submit `{ModuleArchitectureSelfAudit.tool_name}`."
+                        "Read complete touched modules end to end, remove dead/redundant code and "
+                        f"any format violation in place, and submit `{ModuleArchitectureSelfAudit.tool_name}`."
                     ),
                 )
                 self.current_architecture_audit = architecture_audit
                 architecture_audit_dump = architecture_audit.model_dump()
-
-                refreshed_craft_telemetry = audit_fore_rsi_craft(
-                    worktree_root,
-                    target_paths=implementation.touched_or_reviewed_files,
-                    expected_deleted_paths=[
-                        *plan.superseded_paths_to_delete,
-                        *implementation.deleted_paths,
-                    ],
-                ).format_markdown_summary()
 
                 self.workflow.checkpoint.current_stage = "craft_and_symmetry_audit"
                 craft_audit = await cycle.run_step(
@@ -339,7 +320,6 @@ class MaintainerAgent(BaseAgent):
                         "plan": plan.model_dump(),
                         "implementation": implementation_dump,
                         "architecture_audit": architecture_audit_dump,
-                        "craft_telemetry": refreshed_craft_telemetry,
                         "step_tool": CraftAndSymmetrySelfAudit.tool_name,
                     },
                     step="audit_craft_and_symmetry",

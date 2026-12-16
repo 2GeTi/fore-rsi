@@ -25,6 +25,7 @@ from forersi.agent_runtimes.usage_store import (
 __all__ = [
     "collect_codex_members",
     "collect_single_codex_member",
+    "discover_codex_history_members",
     "latest_codex_prompt_tokens",
 ]
 
@@ -46,8 +47,13 @@ def collect_codex_members(
         if not entry.is_file():
             continue
         parsed = decode_member_entry(entry.name)
-        if parsed is not None and parsed[2] == "id":
-            member_stems[entry.stem] = (parsed[0], parsed[1])
+        if parsed is not None:
+            ext = parsed[2] or ""
+            if ext in ("id", "history-ids", "subagent-ids") or ext.endswith(
+                (".id", ".history-ids", ".subagent-ids")
+            ):
+                canonical_stem = f"member-{parsed[0].encode().hex()}-{parsed[1].encode().hex()}"
+                member_stems[canonical_stem] = (parsed[0], parsed[1])
     for hist_member in discover_codex_history_members(session_dir):
         parsed = decode_member_entry(hist_member)
         if parsed is not None and parsed[2] == "id":
@@ -85,10 +91,12 @@ def collect_single_codex_member(
     """Scan all archived and active rollout files for one Codex member."""
     if not codex_dir.is_dir():
         return None
+    # Break import cycle: base_workflow -> usage -> codex.usage -> codex.threads -> sessions.manager.
     from forersi.agent_runtimes.codex.threads import (
         member_record_files,
         member_subagent_files,
     )
+    from forersi.agent_runtimes.saved_transcript import collect_mirrored_codex_thread_ids
 
     entry = codex_dir / f"{member_stem}.id"
     parent_list = [p for p in member_record_files(session_dir, entry) if p.suffix == ".jsonl"]
@@ -98,6 +106,29 @@ def collect_single_codex_member(
         for p in member_subagent_files(session_dir, entry)
         if p.suffix == ".jsonl" and p not in parent_rollouts
     ]
+    mirrored_sessions_dir = codex_dir / "sessions"
+    if mirrored_sessions_dir.is_dir():
+        for thread_id in collect_mirrored_codex_thread_ids(entry):
+            for match in sorted(mirrored_sessions_dir.rglob(f"rollout-*{thread_id}*.jsonl")):
+                if match not in parent_rollouts:
+                    parent_list.append(match)
+                    parent_rollouts.add(match)
+        for subagent_ids_file in (
+            codex_dir / f"{member_stem}.subagent-ids",
+            *sorted(codex_dir.glob(f"{member_stem}.scope-*.subagent-ids")),
+        ):
+            if subagent_ids_file.is_file():
+                with suppress(OSError):
+                    for raw_sub_id in subagent_ids_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).splitlines():
+                        clean_sub_id = raw_sub_id.strip()
+                        if clean_sub_id:
+                            for match in sorted(
+                                mirrored_sessions_dir.rglob(f"rollout-*{clean_sub_id}*.jsonl")
+                            ):
+                                if match not in parent_rollouts and match not in subagent_list:
+                                    subagent_list.append(match)
     rollouts = [*parent_list, *subagent_list]
     if not rollouts:
         return None
@@ -115,7 +146,7 @@ def collect_single_codex_member(
     if found:
         return cached_member
 
-    acc = MemberAccumulator(workgroup, agent, role, "codex")
+    accumulator = MemberAccumulator(workgroup, agent, role, "codex")
     parent_model: str | None = None
     parent_seen_events: set[tuple[str, int]] = set()
     for rollout in rollouts:
@@ -144,46 +175,46 @@ def collect_single_codex_member(
             elif rec_type == "event_msg" and payload.get("type") == "token_count":
                 info = payload.get("info")
                 if not isinstance(info, dict) or not isinstance(
-                    tot := info.get("total_token_usage"), dict
+                    total_usage := info.get("total_token_usage"), dict
                 ):
                     continue
-                cur = (
-                    int_field(tot, "input_tokens"),
-                    int_field(tot, "cached_input_tokens"),
-                    int_field(tot, "cache_write_input_tokens"),
-                    int_field(tot, "output_tokens"),
-                    int_field(tot, "total_tokens"),
+                current_counts = (
+                    int_field(total_usage, "input_tokens"),
+                    int_field(total_usage, "cached_input_tokens"),
+                    int_field(total_usage, "cache_write_input_tokens"),
+                    int_field(total_usage, "output_tokens"),
+                    int_field(total_usage, "total_tokens"),
                 )
-                sig = (str(record.get("timestamp") or ""), cur[4])
-                if sig in seen_events:
-                    prev_counts = cur
+                signature = (str(record.get("timestamp") or ""), current_counts[4])
+                if signature in seen_events:
+                    prev_counts = current_counts
                     continue
-                seen_events.add(sig)
-                if cur[4] < prev_counts[4] and isinstance(
-                    last := info.get("last_token_usage"), dict
+                seen_events.add(signature)
+                if current_counts[4] < prev_counts[4] and isinstance(
+                    last_usage := info.get("last_token_usage"), dict
                 ):
-                    d_in_raw = int_field(last, "input_tokens")
-                    d_cr = int_field(last, "cached_input_tokens")
-                    d_cw = int_field(last, "cache_write_input_tokens")
-                    d_out = int_field(last, "output_tokens")
-                elif cur[4] > prev_counts[4]:
-                    d_in_raw = max(0, cur[0] - prev_counts[0])
-                    d_cr = max(0, cur[1] - prev_counts[1])
-                    d_cw = max(0, cur[2] - prev_counts[2])
-                    d_out = max(0, cur[3] - prev_counts[3])
+                    delta_input_raw = int_field(last_usage, "input_tokens")
+                    delta_cache_read = int_field(last_usage, "cached_input_tokens")
+                    delta_cache_write = int_field(last_usage, "cache_write_input_tokens")
+                    delta_output = int_field(last_usage, "output_tokens")
+                elif current_counts[4] > prev_counts[4]:
+                    delta_input_raw = max(0, current_counts[0] - prev_counts[0])
+                    delta_cache_read = max(0, current_counts[1] - prev_counts[1])
+                    delta_cache_write = max(0, current_counts[2] - prev_counts[2])
+                    delta_output = max(0, current_counts[3] - prev_counts[3])
                 else:
                     continue
-                prev_counts = cur
+                prev_counts = current_counts
                 # Codex `input_tokens` includes `cached_input_tokens` + `cache_write_input_tokens`.
-                acc.add_call(
+                accumulator.add_call(
                     current_model,
-                    input_tokens=max(0, d_in_raw - d_cr - d_cw),
-                    cache_read_tokens=d_cr,
-                    cache_write_tokens=d_cw,
-                    output_tokens=d_out,
+                    input_tokens=max(0, delta_input_raw - delta_cache_read - delta_cache_write),
+                    cache_read_tokens=delta_cache_read,
+                    cache_write_tokens=delta_cache_write,
+                    output_tokens=delta_output,
                     pricing_overrides=pricing_overrides,
                 )
-    built = acc.build()
+    built = accumulator.build()
     kept = built if built.usage.total_tokens > 0 else None
     store_cached_member(cache_key, kept)
     return kept
@@ -194,11 +225,12 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
     id_file = codex_dir / f"{stem}.id"
     if not id_file.is_file():
         return 0
+    # Break import cycle: base_workflow -> usage -> codex.usage -> codex.threads -> sessions.manager.
     from forersi.agent_runtimes.codex.threads import CodexThread, open_thread_index
 
     try:
-        saved_tid = id_file.read_text(encoding="utf-8").strip()
-        if not saved_tid:
+        saved_thread_id = id_file.read_text(encoding="utf-8").strip()
+        if not saved_thread_id:
             return 0
         with open_thread_index() as index:
             row = index.execute(
@@ -206,7 +238,7 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
                 "WHERE workflow = ? AND member = ?",
                 (str(session_dir), id_file.name),
             ).fetchone()
-        if row is None or row[0] != saved_tid:
+        if row is None or row[0] != saved_thread_id:
             return 0
         thread_id, codex_home, sqlite_home, log_dir = row
         home = Path(codex_home)
@@ -238,6 +270,7 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
 
 def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
     """Return `member-*.id` names recorded in Codex history/subagent tables for `session_dir`."""
+    # Break import cycle: base_workflow -> usage -> codex.usage -> codex.threads -> sessions.manager.
     from forersi.agent_runtimes.codex.threads import open_thread_index
 
     with suppress(OSError, sqlite3.Error), open_thread_index() as index:

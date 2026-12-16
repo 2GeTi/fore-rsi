@@ -141,10 +141,7 @@ from .work_progress_runtime import installed_ui_package_mtime_ns
 
 __all__ = [
     "ProgressDivider",
-    "ProgressPanels",
     "WorkProgressApp",
-    "extract_goal_from_report_markdown",
-    "file_stat_signature",
 ]
 
 MAX_SELECTION_REFRESH_DEFER_SECONDS = 10.0
@@ -409,7 +406,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.auto_resumed_quota_sigs: set[tuple[int, int]] = set()
         self.auto_resumed_child_quota_sigs: set[tuple[str, tuple[int, int]]] = set()
         self.last_pause_toast_at = 0.0
-        self.auto_pinned_pause_overview = False
         self.resuming_session = False
         self.stopping_mode: Literal["pause", "finish"] | None = None
         self.published_controls: tuple[bool, bool, bool, str, str, str, str, str, str] | None = None
@@ -425,8 +421,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.language_path = ui_language_path()
         self.language_mtime_ns: int | None = None
         self.language = self.poll_language_file()
-        self.last_filter: str = "retired"
-        self.hidden_status: str | None = None
         self.items: list[ExplorationItem] = []
         self.baselines: dict[ComparisonKey, MeasuredBaseline] = {}
         self.comparable_groups: dict[ComparisonKey, list[Observation]] = {}
@@ -588,7 +582,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.standby_live = False
         self.last_workflow_sig = None
         self.last_pause_masthead = ""
-        self.auto_pinned_pause_overview = False
         self.published_controls = None
         self.has_task_report = False
         self.usage_summary = SessionUsageSummary()
@@ -596,7 +589,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.knowledge_entries = []
         self.meta_knowledge_entries = []
         self.shared_entries = []
-        self.hidden_status = None
         self.items = []
         self.baselines = {}
         self.comparable_groups = {}
@@ -1088,19 +1080,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         prev_state = self.workflow_state
         prev_wf_sig = self.last_workflow_sig
-        cur_wf_sig = file_stat_signature(
+        current_workflow_signature = file_stat_signature(
             WorkflowRunner.runtime_directory(self.session_directory)
             / WorkflowConfig.SESSION_RECORD_NAME
         )
         root_wf_sig = (
-            cur_wf_sig
+            current_workflow_signature
             if self.is_root_view
             else file_stat_signature(
                 WorkflowRunner.runtime_directory(self.root_session_directory)
                 / WorkflowConfig.SESSION_RECORD_NAME
             )
         )
-        self.last_workflow_sig = cur_wf_sig
+        self.last_workflow_sig = current_workflow_signature
         self.last_root_workflow_sig = root_wf_sig
         self.root_workflow_state = root_state
         self.root_standby_live = root_standby_live
@@ -1108,21 +1100,20 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.root_task_stop = root_task_stop
 
         pause_diag = self.current_pause_diagnostic()
-        cur_masthead = pause_diag.short_masthead if pause_diag is not None else ""
-        if cur_masthead != self.last_pause_masthead:
-            self.last_pause_masthead = cur_masthead
+        current_masthead = pause_diag.short_masthead if pause_diag is not None else ""
+        if current_masthead != self.last_pause_masthead:
+            self.last_pause_masthead = current_masthead
             changed = True
-        if pause_diag is not None and pause_diag.kind in ("quota", "auth", "budget", "deadline"):
-            if (
-                prev_wf_sig is not None
-                and cur_wf_sig != prev_wf_sig
-                and (prev_state == WorkflowState.RUNNING or not standby_live)
-                and (time.monotonic() - self.last_pause_toast_at) > 3.5
-            ):
-                self.last_pause_toast_at = time.monotonic()
-                self.notify(pause_diag.toast, severity="warning", timeout=8.0)
-        elif self.workflow_state == WorkflowState.RUNNING:
-            self.auto_pinned_pause_overview = False
+        if (
+            pause_diag is not None
+            and pause_diag.kind in ("quota", "auth", "budget", "deadline")
+            and prev_wf_sig is not None
+            and current_workflow_signature != prev_wf_sig
+            and (prev_state == WorkflowState.RUNNING or not standby_live)
+            and (time.monotonic() - self.last_pause_toast_at) > 3.5
+        ):
+            self.last_pause_toast_at = time.monotonic()
+            self.notify(pause_diag.toast, severity="warning", timeout=8.0)
 
         root_diag = self.root_pause_diagnostic()
         if (
@@ -1444,12 +1435,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Re-render the single-row top bar, exploration/Watchdog graph, and lower detail tabs."""
         self.initial_redraw_done = True
         self.show_session_status()
-        hidden = {
-            item.exploration_id
-            for item in self.items
-            if self.display_status(item) == self.hidden_status
-        }
-        visible = [item for item in self.items if item.exploration_id not in hidden]
+        visible = list(self.items)
         if selection is None:
             selection = self.selected
         if isinstance(selection, Path) and selection in self.report_paths:
@@ -1493,7 +1479,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         elif self.active_graph_mode == "charts":
             self.charts_view.refresh()
         else:
-            self.graph.show_items(self.items, selection, hidden, self.report_paths)
+            self.graph.show_items(self.items, selection, frozenset(), self.report_paths)
         self.sync_tab_labels()
         self.sync_upper_graph_visibility(
             has_graph_nodes=has_graph_nodes,
@@ -1583,11 +1569,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         else:
             self.active_graph_mode = "exploration"
         self.show_session_status()
-        hidden = {
-            item.exploration_id
-            for item in self.items
-            if self.display_status(item) == self.hidden_status
-        }
         if self.active_graph_mode == "team":
             self.team_graph.show_team(
                 self.team_snapshot,
@@ -1597,10 +1578,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         elif self.active_graph_mode == "charts":
             self.charts_view.refresh()
         else:
-            self.graph.show_items(self.items, self.selected, hidden, self.report_paths)
-        has_graph_nodes = bool(
-            any(item.exploration_id not in hidden for item in self.items) or self.report_paths
-        )
+            self.graph.show_items(self.items, self.selected, frozenset(), self.report_paths)
+        has_graph_nodes = bool(self.items or self.report_paths)
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
@@ -1610,7 +1589,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.active_graph_mode = (
                 "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
             )
-            self.graph.show_items(self.items, self.selected, hidden, self.report_paths)
+            self.graph.show_items(self.items, self.selected, frozenset(), self.report_paths)
         self.sync_upper_graph_visibility(
             has_graph_nodes=has_graph_nodes,
             has_team_nodes=has_team_nodes,
@@ -1820,9 +1799,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         )
         if target is None:
             return
-        if self.display_status(target) == self.hidden_status:
-            self.hidden_status = None
-            self.redraw(target, node_clicked=True)
         if target.exploration_id is not None and self.active_graph_mode != "exploration":
             self.user_selected_graph_tab = True
             self.active_graph_mode = "exploration"
@@ -1896,7 +1872,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.task_goal_sig = None
         await self.refresh_items()
         if outcome.resume_requested:
-            await self.action_resume_viewed_session()
+            if outcome.message:
+                self.notify(outcome.message)
+            await self.resume_target_session(outcome.target_session_dir or self.session_directory)
         elif outcome.message:
             self.notify(outcome.message)
 
@@ -1945,7 +1923,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.action_open_budget_settings(target.session_directory if target is not None else None)
 
     async def resume_target_session(self, target_dir: Path) -> None:
-        """Resume `target_dir`, dispatching root interactively and child sessions detached."""
+        """Resume `target_dir`, dispatching root interactively and child sessions detached or over SSH."""
         resolved_target = target_dir.resolve()
         if resolved_target == self.root_session_directory.resolve():
             await self.action_resume_session()
@@ -1955,11 +1933,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             return
         self.notify(self.tr("Resuming workflow…"))
         self.last_pause_toast_at = 0.0
-        await asyncio.to_thread(
-            spawn_detached_session_resume,
-            resolved_target.name,
-            resolved_target.parent,
-        )
+        if child_record is not None and (
+            child_record.get("remote_ssh_target") or child_record.get("standby_live")
+        ):
+            write_private_text(WorkflowRunner.resume_request_path(resolved_target), "resume\n")
+        else:
+            await asyncio.to_thread(
+                spawn_detached_session_resume,
+                resolved_target.name,
+                resolved_target.parent,
+            )
         self.set_timer(0.8, self.refresh_items)
 
     async def action_resume_viewed_session(self) -> None:
@@ -2451,24 +2434,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Return localized phase badge text uniformly across task workflows and meta-workflows."""
         return self.tr(STATUS_STYLES[status][0])
 
-    def status_filters(self) -> Text:
-        """Build inline clickable status-filter badges (`● Exploring  ○ Retired`) for `#masthead`."""
-        badges = Text(no_wrap=True)
-        present = {self.display_status(item) for item in self.items}
-        for status, (_, color) in STATUS_STYLES.items():
-            if status not in present:
-                continue
-            if badges:
-                badges.append("  ")
-            hidden = status == self.hidden_status
-            click = {"@click": f"app.filter('{status}')"}
-            badges.append("○" if hidden else "●", Style(color=color, meta=click))
-            badges.append(
-                " " + self.status_phase_label(status),
-                Style(dim=hidden, strike=hidden, meta=click),
-            )
-        return badges
-
     def display_status(self, item: ExplorationItem) -> DisplayStatus:
         """Return the item phase used for filtering, ordering, and choosing its visual style."""
         return "blocked" if self.item_blocker(item) else item.status
@@ -2518,13 +2483,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 "Resource allocation failed. Ask the Coordinator to resubmit the task to retry."
             )
         return None
-
-    async def action_filter(self, status: str | None = None) -> None:
-        """Toggle filtering out explorations matching `status` when clicked in `#masthead`."""
-        self.last_filter = status or self.last_filter
-        self.hidden_status = None if self.hidden_status == self.last_filter else self.last_filter
-        self.redraw()
-        await self.details.refresh_file()
 
     # -------------------------------------------------------------------------
     # Panel split sizing, detail collapse/expand, and bilingual localization
@@ -2636,10 +2594,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     def empty_message(self) -> str:
         """Return the localized placeholder for an empty exploration graph or overview."""
-        if self.items and self.hidden_status:
-            return self.tr(
-                "All explorations are hidden by the active status filter (click the filter dot above to show)"
-            )
         if self.show_live_progress and not self.items:
             if (slots := self.session_progress.explorer_slots) is not None:
                 active, quota = slots

@@ -112,6 +112,7 @@ class BudgetModalOutcome:
     saved: bool
     resume_requested: bool
     message: str = ""
+    target_session_dir: Path | None = None
     switch_session_dir: Path | None = None
 
 
@@ -510,10 +511,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def compose(self) -> ComposeResult:
         """Build the centered account, multi-subscription, role allocation, and budget dialog."""
         is_zh = self.is_zh
+        session_label = WorkflowRunner.display_session_name(self.session_directory)
         title = (
-            f"账号、模型与预算 ({self.session_directory.name})"
+            f"账号、模型与预算 ({session_label})"
             if is_zh
-            else f"Accounts, Models & Budgets ({self.session_directory.name})"
+            else f"Accounts, Models & Budgets ({session_label})"
         )
         alternate_target = self.alternate_session_target()
         with Vertical(id="budget-dialog"):
@@ -521,17 +523,18 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 yield Static(title, id="budget-title")
                 if alternate_target is not None:
                     is_to_root = alternate_target == self.root_session_directory
+                    alternate_label = WorkflowRunner.display_session_name(alternate_target)
                     switch_label = (
                         (
-                            f"⇄ 父会话 {alternate_target.name}"
+                            f"⇄ 父会话 {alternate_label}"
                             if is_to_root
-                            else f"⇄ 子会话 {alternate_target.name}"
+                            else f"⇄ 子会话 {alternate_label}"
                         )
                         if is_zh
                         else (
-                            f"⇄ Parent {alternate_target.name}"
+                            f"⇄ Parent {alternate_label}"
                             if is_to_root
-                            else f"⇄ Child {alternate_target.name}"
+                            else f"⇄ Child {alternate_label}"
                         )
                     )
                     yield Button(switch_label, id="btn-switch-target-session", classes="quick-btn")
@@ -1513,13 +1516,19 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             error_widget.update(str(exc))
             return
 
+        session_label = WorkflowRunner.display_session_name(self.session_directory)
         notice_text = (
-            f"已保存 {self.session_directory.name} 第 {revision.revision_number} 版配置"
+            f"已保存 {session_label} 第 {revision.revision_number} 版配置"
             if self.is_zh
-            else f"Saved {self.session_directory.name} revision {revision.revision_number}"
+            else f"Saved {session_label} revision {revision.revision_number}"
         )
         self.dismiss(
-            BudgetModalOutcome(saved=True, resume_requested=resume_after, message=notice_text)
+            BudgetModalOutcome(
+                saved=True,
+                resume_requested=resume_after,
+                message=notice_text,
+                target_session_dir=self.session_directory,
+            )
         )
 
     def sync_session_record_flags(self) -> None:

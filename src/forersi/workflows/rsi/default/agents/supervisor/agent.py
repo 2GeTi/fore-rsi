@@ -24,7 +24,6 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import Workgroup
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
 
 from .tools import (
     DeepIssueExcavation,
@@ -76,7 +75,7 @@ class SupervisorAgent(BaseAgent):
                 |     --> Repair Step `supervisor/evolve_workflow.j2`
                 |         --> `ask(WorkflowChangeExecution)` (edit candidate, verify in Bash, deploy)
                 |     --> Architecture & Craft Audit `supervisor/audit_workflow_craft.j2`
-                |         --> `ask(WorkflowArchitectureAndCraftAudit)` (AST `craft_audit` + decomposition/order check)
+                |         --> `ask(WorkflowArchitectureAndCraftAudit)` (full-module dead-code & single-owner audit)
                 |     --> Settlement Step `supervisor/decide_turn.j2` --> `ask(SupervisionTurnDecision)`
                 +-- `requires_workflow_change=False`:
                       --> Settlement Step `supervisor/decide_turn.j2` --> `ask(SupervisionTurnDecision)`
@@ -394,10 +393,6 @@ class SupervisorAgent(BaseAgent):
                         self.current_evolution.candidate_id,
                     )
                     candidate_dir = Path(str(evolved_item.code_workspace_path)).resolve()
-                    craft_telemetry = audit_fore_rsi_craft(
-                        candidate_dir,
-                        expected_deleted_paths=design_plan.superseded_rules_or_shims_to_delete,
-                    ).format_markdown_summary()
                     self.current_craft_audit = await cycle.run_step(
                         "craft_audit",
                         WorkflowArchitectureAndCraftAudit,
@@ -408,7 +403,6 @@ class SupervisorAgent(BaseAgent):
                             "design_plan": design_plan.model_dump(),
                             "evolution": self.current_evolution.model_dump(),
                             "candidate_directory": str(candidate_dir),
-                            "craft_telemetry": craft_telemetry,
                             "step_tool": WorkflowArchitectureAndCraftAudit.tool_name,
                         },
                         step="audit_workflow_architecture_and_craft",
@@ -417,8 +411,8 @@ class SupervisorAgent(BaseAgent):
                             item,
                         ),
                         retry_prompt=(
-                            "Fix any `craft_audit` violation in place inside the candidate workflow "
-                            "directory, resolve all AST advisories, and submit "
+                            "Read complete candidate files end to end, delete dead/redundant code "
+                            "and fix any hygiene violation in place, and submit "
                             f"`{WorkflowArchitectureAndCraftAudit.tool_name}`."
                         ),
                     )

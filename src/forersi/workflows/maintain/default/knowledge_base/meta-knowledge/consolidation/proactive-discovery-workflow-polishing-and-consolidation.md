@@ -30,11 +30,11 @@ Hold every product surface, runtime state store, and external CLI boundary to fo
 
 ## Practice
 
-Execute every Layer-3 task sequentially across seven steps without merging implementation, self-audit, test gates, and blind review into one turn:
+Execute every Layer-3 task sequentially across eight steps without merging implementation, full-module dead-code subtraction, self-audit, test gates, and blind review into one turn:
 1. Inspect primary records first: read `git log -S/-L`, recent failed CI runs, complete owning/caller modules, and (whenever `outputs/<session>` runs exist) raw harness transcripts, `lineage.sqlite3`, `usage.json`, `watchdog/` reports, and all `mature` leaves so complementary breakthroughs and silent workflow bottlenecks are discovered together.
 2. Excavate sibling issues whenever any single flaw appears: treat any bug, leftover phrase, or reviewer correction as a canary, running `rg` across `src/`, `terminal/`, `scripts/`, `docs/`, `tasks/`, and `.agents/` and reading untouched collaborating roles and initial drafts end to end before planning edits.
 3. Design from a blank slate: fold evolved overlay workflow directories directly into their owning first-party Python/Jinja2 files (deleting overlay wrapper subclasses and superseded templates), guard optional `.j2` variables with `is defined` for `StrictUndefined` safety, and validate every touched `knowledge_base/` root with `validate_knowledge_tree(..., source="builtin")`.
-4. Isolate edits, run the five-dimension command-backed self-audit (`rg` for `_foo`, banned phrases, double-asterisk bold in Markdown docs, SPDX headers, `__pycache__` ghost folders, and task-specific terms), pass `pre-commit`, Rust tests, and clean-room wheel `scripts/verify_e2e.py`, and run the four-pass fresh-context blind review loop until every pass returns `APPROVED`.
+4. Isolate edits, read complete touched modules end to end to subtract dead/write-only/retired-concept code and trim `__all__`, run the command-backed symmetry and craft self-audits (`craft_audit --strict` plus `rg` for `_foo`, banned phrases, double-asterisk bold in Markdown docs, SPDX headers, `__pycache__` ghost folders, and task-specific terms), pass `pre-commit`, Rust tests, and clean-room wheel `scripts/verify_e2e.py`, and run the four-pass fresh-context blind review loop until every pass returns `APPROVED`.
 
 ## Boundaries and Exceptions
 
@@ -42,5 +42,5 @@ Do not split naturally atomic single-decision turns (such as `Coordinator` parsi
 
 ## Examples and References
 
-- Assimilating an `rsi-default` inner-supervision upgrade: fold the multi-step `PrimaryEvidenceCheck` -> `ResearchDynamicsDiagnosis` -> `DeepIssueExcavation` -> `WorkflowDesignPlan` -> `WorkflowChangeExecution` state machine directly into `src/forersi/workflows/rsi/default/agents/supervisor/` and lift `pending_cycle_state` onto `LeadCheckerCheckpoint`, rather than committing an overlay `workflow.py` subclass.
+- Assimilating an `rsi-default` inner-supervision upgrade: fold the multi-step `PrimaryEvidenceCheck` -> `ResearchDynamicsDiagnosis` -> `DeepIssueExcavation` -> `WorkflowDesignPlan` -> `WorkflowChangeExecution` -> `WorkflowArchitectureAndCraftAudit` state machine directly into `src/forersi/workflows/rsi/default/agents/supervisor/` and lift `pending_cycle_state` onto `LeadCheckerCheckpoint`, rather than committing an overlay `workflow.py` subclass.
 - Consolidating an inference profiling script discovered during a session: place the `--workspace`-parameterized script and domain entry under `src/forersi/workflows/task/inference/knowledge_base/`, run `validate_knowledge_tree(..., source="builtin")`, and keep `task-default` and `sidecar-watchdog` prompts free of GPU-only or scalar-only assumptions.

@@ -50,20 +50,12 @@ __all__ = [
     "COLOR_LIME",
     "COLOR_ROSE",
     "COLOR_SKY",
-    "MEMBER_INDEX_SUFFIX_RE",
-    "ROLE_NOUNS_ZH",
     "STATUS_STYLES",
-    "WORKGROUP_NAMES_ZH",
-    "ZH_TRANSLATIONS",
     "DisplayStatus",
     "GainTier",
     "PauseDiagnostic",
-    "PauseKind",
     "classify_measurement_gain",
-    "clean_model_label",
-    "compact_author_badge",
     "compact_metric_unit",
-    "compact_model_badge",
     "compact_node_owner_badge",
     "display_harness_badge",
     "format_model_effort_badge",
@@ -73,10 +65,7 @@ __all__ = [
     "localize_workgroup_name",
     "measurement_parent_gains",
     "parse_reset_eta_seconds",
-    "read_saved_agent_model",
-    "resolve_cached_reference_model",
     "resolve_node_agent_role",
-    "resolve_node_author_name",
     "resolve_node_display_color",
     "resolve_node_role_model",
     "summarize_pause_reason",
@@ -481,8 +470,12 @@ def resolve_node_author_name(item: ExplorationItem | None) -> str:
         return ""
     if item.explorer_name and (member := item.explorer_name.strip()):
         return member
-    if item.workgroup_name and (wg := item.workgroup_name.strip()) and wg != "global":
-        return wg
+    if (
+        item.workgroup_name
+        and (workgroup_name := item.workgroup_name.strip())
+        and workgroup_name != "global"
+    ):
+        return workgroup_name
     return ""
 
 
@@ -540,7 +533,7 @@ def resolve_node_role_model(
     }[role]
     if not agent_name:
         return ""
-    expected_wg = {
+    expected_workgroup = {
         "explorer": item.workgroup_name or "explorers",
         "checker": "checkers",
         "experimenter": "experimenters",
@@ -551,7 +544,7 @@ def resolve_node_role_model(
         fallback_model = ""
         for member in team_snapshot.members:
             if member.agent == agent_name and member.model:
-                if not expected_wg or member.workgroup == expected_wg:
+                if not expected_workgroup or member.workgroup == expected_workgroup:
                     return clean_model_label(member.model)
                 if not fallback_model:
                     fallback_model = clean_model_label(member.model)
@@ -572,7 +565,7 @@ def resolve_node_role_model(
                 candidate_model = clean_model_label(member.models[0])
             if not candidate_model:
                 continue
-            if not expected_wg or member.workgroup == expected_wg:
+            if not expected_workgroup or member.workgroup == expected_workgroup:
                 return candidate_model
             if not fallback_usage_model:
                 fallback_usage_model = candidate_model
@@ -702,9 +695,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Zoom out (-)": "缩小进展图 (-)",
     "Reset zoom (0)": "重置进展图缩放 (0)",
     "Zoom in (+)": "放大进展图 (+)",
-    "All explorations are hidden by the active status filter (click the filter dot above to show)": (
-        "所有节点已被顶栏状态过滤隐藏（点击上方状态圆点可恢复显示）"
-    ),
     "Waiting for task submission…": "等待提交任务…",
     "New explorations are paused.": "新探索已暂停。",
     "Exploration is paused.": "探索已暂停。",

@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import os
+import sqlite3
 import time
 from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
@@ -50,7 +51,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "WorkflowRunner",
-    "parse_saved_reference_sessions",
 ]
 
 
@@ -114,10 +114,13 @@ class WorkflowRunner:
                 record.get("references"),
                 output_dir=output_dir,
             )
-            if isinstance(saved_wd := record.get("working_directory"), str) and saved_wd:
-                candidate_wd = Path(saved_wd)
-                if candidate_wd.is_dir():
-                    self.working_directory = candidate_wd.resolve()
+            if (
+                isinstance(saved_working_dir := record.get("working_directory"), str)
+                and saved_working_dir
+            ):
+                candidate_working_dir = Path(saved_working_dir)
+                if candidate_working_dir.is_dir():
+                    self.working_directory = candidate_working_dir.resolve()
             if (
                 cache_dir is None
                 and isinstance(saved_cache := record.get("cache_dir"), str)
@@ -160,20 +163,24 @@ class WorkflowRunner:
         self.workflow.resume = resume
         self.workflow.standby = standby
         if resume and not standby:
+            # Break import cycle with workflow_runtimes.task.
             from forersi.workflow_runtimes.task import Task
 
             task_store = getattr(self.workflow, "task", None)
-            if isinstance(task_store, Task) and (cur_rev := task_store.current_task) is not None:
+            if (
+                isinstance(task_store, Task)
+                and (current_revision := task_store.current_task) is not None
+            ):
                 saved_auto = record.get("auto_resume_on_quota_reset")
                 if (
                     saved_auto != workflow_config.auto_resume_on_quota_reset
-                    and cur_rev.task_submission.constraints.auto_resume_on_quota_reset
+                    and current_revision.task_submission.constraints.auto_resume_on_quota_reset
                     != workflow_config.auto_resume_on_quota_reset
                 ):
                     task_store.publish_task(
-                        cur_rev.task_submission.model_copy(
+                        current_revision.task_submission.model_copy(
                             update={
-                                "constraints": cur_rev.task_submission.constraints.model_copy(
+                                "constraints": current_revision.task_submission.constraints.model_copy(
                                     update={
                                         "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset
                                     }
@@ -323,8 +330,6 @@ class WorkflowRunner:
     @staticmethod
     def is_saved_session_compatible(session_directory: Path) -> bool:
         """Return whether `session_directory`'s persisted record, harness, and stores match current schemas."""
-        import sqlite3
-
         try:
             WorkflowRunner.validate_saved_session_directory(session_directory)
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, IndexError):
@@ -339,6 +344,7 @@ class WorkflowRunner:
         `workspaces/`, `shared/`, and `knowledge_base/` read-only without loading `checkpoint.json`)
         and by `validate_saved_session_directory` ahead of workflow-specific checkpoint validation.
         """
+        # Break import cycle with agent_runtimes and workflow_runtimes.base_workflow.
         from forersi.agent_runtimes import canonical_harness_name
         from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 
@@ -355,20 +361,36 @@ class WorkflowRunner:
     @staticmethod
     def validate_saved_session_directory(session_directory: Path) -> None:
         """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
+        # Break import cycle with workflow_runtimes.loader.
         from forersi.workflow_runtimes.loader import validate_saved_workflow_session
 
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
-        wf_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
-        raw_spec = str(record.get("workflow_spec") or wf_name).strip()
+        workflow_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
+        raw_spec = str(record.get("workflow_spec") or workflow_name).strip()
         spec = rebase_workflow_spec(
             raw_spec,
-            fallback_workflow_name=wf_name,
+            fallback_workflow_name=workflow_name,
             session_root=session_directory.resolve(),
             output_root=session_directory.resolve().parent,
         )
         if spec:
             with suppress(ImportError, AttributeError):
                 validate_saved_workflow_session(spec, session_directory)
+
+    @staticmethod
+    def display_session_name(session_directory: Path) -> str:
+        """Return user-facing session name (`remote_session_name` on `--ssh` mirrors, else directory name)."""
+        record_file = (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            if record_file.is_file():
+                record = json.loads(record_file.read_text(encoding="utf-8"))
+                if isinstance(record, dict):
+                    remote_name = record.get("remote_session_name")
+                    if isinstance(remote_name, str) and remote_name.strip():
+                        return remote_name.strip()
+        return session_directory.name
 
     @staticmethod
     def read_workflow_session(session_directory: Path) -> dict[str, object] | None:
@@ -387,18 +409,33 @@ class WorkflowRunner:
             "session_name": record["session_name"],
             "workflow_name": record["workflow_name"],
         }
+        is_ssh_mirror = bool(
+            isinstance(record.get("remote_ssh_target"), str) and record["remote_ssh_target"]
+        )
         if "state" in record:
-            session["state"] = WorkflowRunner.observe_workflow_state(
-                WorkflowState(record["state"]),
-                record.get("pid"),
-                record.get("process_created_at"),
-            ).value
+            if is_ssh_mirror:
+                session["state"] = WorkflowState(record["state"]).value
+            else:
+                session["state"] = WorkflowRunner.observe_workflow_state(
+                    WorkflowState(record["state"]),
+                    record.get("pid"),
+                    record.get("process_created_at"),
+                ).value
         if isinstance(stop_reason := record.get("stop_reason"), str) and stop_reason:
             session["stop_reason"] = stop_reason
         if isinstance(working_dir := record.get("working_directory"), str) and working_dir:
             session["working_directory"] = working_dir
         if isinstance(saved_cache := record.get("cache_dir"), str) and saved_cache:
             session["cache_dir"] = saved_cache
+        if is_ssh_mirror:
+            session["remote_ssh_target"] = record["remote_ssh_target"]
+            if (
+                isinstance(remote_session_name := record.get("remote_session_name"), str)
+                and remote_session_name
+            ):
+                session["remote_session_name"] = remote_session_name
+            session["standby_live"] = bool(record.get("standby_live"))
+            return session
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
         standby_live = False
@@ -422,6 +459,7 @@ class WorkflowRunner:
         supplied_options: Collection[str],
     ) -> list[str]:
         """Return sorted creation-only flags (`--harness`, `--task`, `--workflow`) that conflict with `record_path`."""
+        # Break import cycle with agent_runtimes.
         from forersi.agent_runtimes import canonical_harness_name
 
         rebase_relocated_session_directory(record_path.parent.parent)
@@ -472,6 +510,7 @@ class WorkflowRunner:
         """Resolve `--reference` session names to verified read-only `ReferenceSession` directories."""
         if not names:
             return ()
+        # Break import cycle with sessions.manager.
         from forersi.sessions.manager import resolve_session_storage
 
         resolved: list[ReferenceSession] = []
@@ -817,6 +856,7 @@ class WorkflowRunner:
                     recorded_harness = record.get("harness", AgentConfig.harness)
                     saved_cache_dir = record.get("cache_dir")
 
+        # Break import cycle with agent_runtimes and workflow_runtimes.base_workflow.
         from forersi.agent_runtimes import (
             HARNESS_STORAGE_DIRS,
             get_agent_runtime_class,
@@ -832,10 +872,10 @@ class WorkflowRunner:
         seen_dirs: set[Path] = set()
         while pending_dirs:
             current_dir = pending_dirs.pop(0)
-            resolved_cur = current_dir.resolve() if current_dir.exists() else current_dir
-            if resolved_cur in seen_dirs:
+            resolved_current_dir = current_dir.resolve() if current_dir.exists() else current_dir
+            if resolved_current_dir in seen_dirs:
                 continue
-            seen_dirs.add(resolved_cur)
+            seen_dirs.add(resolved_current_dir)
             cleanup_targets.append(current_dir)
             sub_root = current_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
             if sub_root.is_dir():
@@ -843,6 +883,7 @@ class WorkflowRunner:
                     pending_dirs.extend(
                         p for p in sorted(sub_root.iterdir()) if p.is_dir() and not p.is_symlink()
                     )
+        # Break import cycle with exploration_pool and workspace_provisioning.
         from forersi.workflow_runtimes.exploration_pool import (
             EXPLORATION_DB_FILENAME,
             EXPLORATIONS_DIR_NAME,
@@ -1057,9 +1098,10 @@ class WorkflowRunner:
         standby: bool = False,
     ) -> None:
         """Atomically write `runtime/workflow.json` with session identity, paths, config, and host PID."""
+        # Break import cycle with workflow_runtimes.task.
         from forersi.workflow_runtimes.task import Task
 
-        cfg = self.workflow.config
+        workflow_config = self.workflow.config
         task_store = getattr(self.workflow, "task", None)
         if isinstance(task_store, Task):
             task_store.reload_external_revisions()
@@ -1068,10 +1110,10 @@ class WorkflowRunner:
                     current_revision.task_submission.constraints.auto_resume_on_quota_reset
                 )
                 if revision_auto_resume is not None:
-                    cfg.auto_resume_on_quota_reset = bool(revision_auto_resume)
+                    workflow_config.auto_resume_on_quota_reset = bool(revision_auto_resume)
                 revision_elastic = current_revision.task_submission.agent_team.elastic_slots
                 if revision_elastic is not None:
-                    cfg.elastic_slots = bool(revision_elastic)
+                    workflow_config.elastic_slots = bool(revision_elastic)
 
         prior_paused_at: float | None = None
         if state != WorkflowState.RUNNING and self.record_path.is_file():
@@ -1097,13 +1139,13 @@ class WorkflowRunner:
             "workflow_name": self.workflow.workflow_name,
             "workflow_spec": self.workflow_spec,
             "harness": self.workflow.default_agent_config.harness,
-            "entry_model": cfg.entry_model,
-            "entry_effort": cfg.entry_effort,
-            "max_attempts": cfg.max_attempts,
-            "max_rounds_without_progress": cfg.max_rounds_without_progress,
-            "elastic_slots": cfg.elastic_slots,
-            "auto_resume_on_quota_reset": cfg.auto_resume_on_quota_reset,
-            "task": str(cfg.task) if cfg.task is not None else None,
+            "entry_model": workflow_config.entry_model,
+            "entry_effort": workflow_config.entry_effort,
+            "max_attempts": workflow_config.max_attempts,
+            "max_rounds_without_progress": workflow_config.max_rounds_without_progress,
+            "elastic_slots": workflow_config.elastic_slots,
+            "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset,
+            "task": str(workflow_config.task) if workflow_config.task is not None else None,
             "cache_dir": str(self.workflow.cache_directory),
             "working_directory": str(self.working_directory),
             "state": state,
@@ -1135,7 +1177,7 @@ class WorkflowRunner:
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
         snapshot_portable_session_assets(
             self.session_dir,
-            task_path=cfg.task,
+            task_path=workflow_config.task,
             workflow_spec=self.workflow_spec,
         )
 

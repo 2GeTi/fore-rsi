@@ -70,6 +70,7 @@ class CodexThread:
         pattern = f"rollout-*-{self.id}*.jsonl*"
         candidates = {
             self.rollout,
+            *(self.home / "sessions").glob(pattern),
             *(self.home / "sessions").glob(f"*/*/*/{pattern}"),
             *(self.home / "archived_sessions").glob(pattern),
         }
@@ -158,22 +159,21 @@ def register_subagent_thread(
 
 
 def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
-    """Return all historical and active rollout files owned directly by `(workflow, record)`."""
+    """Return all historical, scoped, and active rollout files owned by `(workflow, record)`."""
+    canonical_stem = record.name.split(".", 1)[0]
+    exact_member = f"{canonical_stem}.id"
+    scoped_pattern = f"{canonical_stem}.scope-%.id"
     with open_thread_index() as index:
         history_rows = index.execute(
             "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_thread_history "
-            "WHERE workflow = ? AND member = ? ORDER BY rowid ASC",
-            (str(workflow), record.name),
+            "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
+            (str(workflow), exact_member, scoped_pattern),
         ).fetchall()
-        active_row = (
-            index.execute(
-                "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
-                "WHERE workflow = ? AND member = ?",
-                (str(workflow), record.name),
-            ).fetchone()
-            if record.is_file()
-            else None
-        )
+        active_rows = index.execute(
+            "SELECT member, thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+            "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
+            (str(workflow), exact_member, scoped_pattern),
+        ).fetchall()
     files: list[Path] = []
     for thread_id, codex_home, sqlite_home, log_dir in history_rows:
         home = Path(codex_home)
@@ -186,9 +186,9 @@ def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
         ).record_files():
             if path not in files:
                 files.append(path)
-    if active_row is not None:
-        thread_id, codex_home, sqlite_home, log_dir = active_row
-        if record.is_file() and record.read_text(encoding="utf-8").strip() == thread_id:
+    for member_col, thread_id, codex_home, sqlite_home, log_dir in active_rows:
+        id_candidate = record.parent / str(member_col)
+        if id_candidate.is_file() and id_candidate.read_text(encoding="utf-8").strip() == thread_id:
             home = Path(codex_home)
             for path in CodexThread(
                 id=thread_id,
@@ -203,12 +203,15 @@ def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
 
 
 def member_subagent_files(workflow: Path, record: Path) -> tuple[Path, ...]:
-    """Return native child subagent rollout files recorded under `(workflow, record.name)`."""
+    """Return native child subagent rollout files recorded under `(workflow, record)`."""
+    canonical_stem = record.name.split(".", 1)[0]
+    exact_member = f"{canonical_stem}.id"
+    scoped_pattern = f"{canonical_stem}.scope-%.id"
     with open_thread_index() as index:
         subagent_rows = index.execute(
             "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_subagent_threads "
-            "WHERE workflow = ? AND member = ? ORDER BY rowid ASC",
-            (str(workflow), record.name),
+            "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
+            (str(workflow), exact_member, scoped_pattern),
         ).fetchall()
     files: list[Path] = []
     for thread_id, codex_home, sqlite_home, log_dir in subagent_rows:

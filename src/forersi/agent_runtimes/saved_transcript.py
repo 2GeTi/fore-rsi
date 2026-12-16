@@ -12,6 +12,7 @@ import re
 import tempfile
 from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -41,13 +42,12 @@ from forersi.utils.math_text import render_markdown_math
 from forersi.utils.terminal import ensure_terminal_pane
 
 __all__ = [
-    "DORMANT_FOLD_OSC_PREFIX",
+    "collect_mirrored_codex_thread_ids",
     "discover_saved_members",
     "encode_dormant_fold_marker",
     "format_dormant_member_transcript",
     "format_jsonl_sequence",
     "format_prose_block",
-    "format_transcript_markdown_ansi",
     "infer_member_role_name",
     "list_saved_member_transcript_files",
     "mount_saved_member_panes",
@@ -56,8 +56,29 @@ __all__ = [
     "parse_dormant_transcript_blocks",
     "read_tail_lines",
     "render_saved_member_transcript",
+    "resolve_external_session_member_roster",
     "workgroup_order",
 ]
+
+DORMANT_RENDER_BYTE_CAP = 720_000
+DORMANT_JSONL_TAIL_BYTES = 2_097_152
+DORMANT_FOLD_OSC_PREFIX = "\x1b]777;fold;"
+MAX_FOLD_DETAIL_LINES = 80
+MAX_FOLD_DETAIL_CHARS = 4_800
+EFFORT_TOKEN_SET = frozenset({"low", "medium", "high", "xhigh", "max"})
+EMBEDDED_EFFORT_PAREN_RE = re.compile(
+    r"\s*\((low|medium|high|xhigh|max)\)\s*$",
+    flags=re.IGNORECASE,
+)
+EMBEDDED_EFFORT_SUFFIX_RE = re.compile(
+    r"^(gemini-[0-9a-z.-]+?)-(low|medium|high|xhigh|max)$",
+    flags=re.IGNORECASE,
+)
+TRANSCRIPT_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(([^()\s]+)\)")
+TRANSCRIPT_HEADING_RE = re.compile(r"^(\s*)#{1,6}\s+(.+?)\s*$")
+TRANSCRIPT_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.+)$")
+TRANSCRIPT_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+TRANSCRIPT_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
 
 
 async def mount_saved_member_panes(
@@ -80,7 +101,7 @@ async def mount_saved_member_panes(
     Mount flow:
         scan `<session>/runtime/harnesses/*` for saved `(workgroup, agent)` pairs
             --> sort by `(int(workgroup_order), workgroup, agent)` and skip `skip_members`
-            --> `ensure_terminal_pane(key=member_pane_key(wg, ag), dormant=True, tokens={group, order, member, state})`
+            --> `ensure_terminal_pane(key=member_pane_key(workgroup, agent), dormant=True, tokens={group, order, member, state})`
     """
     skipped = set(skip_members)
     members = discover_saved_members(session_directory) - skipped
@@ -127,11 +148,119 @@ async def mount_saved_member_panes(
             dormant_text=rendered,
         )
 
-    await asyncio.gather(*(mount_member(wg, ag) for wg, ag in ordered))
+    await asyncio.gather(
+        *(mount_member(workgroup_name, agent_name) for workgroup_name, agent_name in ordered)
+    )
 
 
-DORMANT_RENDER_BYTE_CAP = 720_000
-DORMANT_JSONL_TAIL_BYTES = 2_097_152
+def resolve_external_session_member_roster(
+    session_directory: Path,
+    *,
+    workflow_state: str,
+    session_live: bool,
+    saved_pairs: AbstractSet[tuple[str, str]] | None = None,
+) -> list[tuple[str, str, str, str, str]]:
+    """Hydrate `(workgroup, agent, state, model_badge, transcript_path)` from `agent_states.json`."""
+    inactive_fallback_state = (
+        "paused" if workflow_state in ("stopped", "paused", "interrupted", "failed") else "retired"
+    )
+    resolved_session_root = session_directory.resolve()
+    is_ssh_mirror = False
+    workflow_record_path = (
+        resolved_session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    if workflow_record_path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed_workflow = json.loads(workflow_record_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_workflow, Mapping):
+                is_ssh_mirror = bool(str(parsed_workflow.get("remote_ssh_target") or "").strip())
+    member_metadata: dict[tuple[str, str], tuple[str, str, str]] = {}
+    states_path = resolved_session_root / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+    if states_path.is_file():
+        try:
+            raw_states = json.loads(states_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raw_states = None
+        if isinstance(raw_states, Mapping):
+            for entry in raw_states.get("members", ()) or ():
+                if not isinstance(entry, Mapping):
+                    continue
+                workgroup_name = str(entry.get("workgroup") or "").strip()
+                agent_name = str(entry.get("agent") or "").strip()
+                if not workgroup_name or not agent_name:
+                    continue
+                member_state = str(entry.get("state") or "").strip().lower()
+                if not session_live and member_state in (
+                    "",
+                    "running",
+                    "queued",
+                    "ready",
+                    "sleeping",
+                ):
+                    member_state = inactive_fallback_state
+                elif (
+                    session_live
+                    and workgroup_name == "global"
+                    and agent_name == "coordinator"
+                    and member_state in ("", "sleeping")
+                ):
+                    member_state = "ready"
+                model_name = str(entry.get("model") or "").strip()
+                effort_name = str(entry.get("effort") or "").strip()
+                model_badge = (
+                    normalize_transcript_model_label(model_name, effort_name)
+                    if (model_name or effort_name)
+                    else ""
+                )
+                transcript_path = str(entry.get("transcript_path") or "").strip()
+                if is_ssh_mirror and transcript_path:
+                    try:
+                        if (
+                            not Path(transcript_path)
+                            .resolve()
+                            .is_relative_to(resolved_session_root)
+                        ):
+                            transcript_path = ""
+                    except OSError:
+                        transcript_path = ""
+                default_state = (
+                    (
+                        "ready"
+                        if (workgroup_name == "global" and agent_name == "coordinator")
+                        else "sleeping"
+                    )
+                    if session_live
+                    else inactive_fallback_state
+                )
+                member_metadata[workgroup_name, agent_name] = (
+                    member_state or default_state,
+                    model_badge,
+                    transcript_path,
+                )
+
+    discovered_pairs = (
+        set(saved_pairs) if saved_pairs is not None else discover_saved_members(session_directory)
+    )
+    all_pairs = sorted(
+        discovered_pairs | set(member_metadata),
+        key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
+    )
+    roster: list[tuple[str, str, str, str, str]] = []
+    for workgroup_name, agent_name in all_pairs:
+        if workgroup_name == "global" and agent_name == "coordinator":
+            fallback_state = "ready" if session_live else inactive_fallback_state
+        elif bool(member_metadata):
+            fallback_state = "retired"
+        elif not session_live:
+            fallback_state = inactive_fallback_state
+        else:
+            fallback_state = "sleeping"
+        member_state, model_badge, transcript_path = member_metadata.get(
+            (workgroup_name, agent_name),
+            (fallback_state, "", ""),
+        )
+        roster.append((workgroup_name, agent_name, member_state, model_badge, transcript_path))
+    return roster
 
 
 def format_dormant_member_transcript(
@@ -185,6 +314,7 @@ def render_saved_member_transcript(
     for harness in harnesses:
         runtime_cls = get_agent_runtime_class(harness)
         if runtime_cls.harness_name == "agy":
+            # Break import cycle with agent_runtimes.antigravity.transcript_view.
             from forersi.agent_runtimes.antigravity.record_file import (
                 agy_member_conversations_dir,
             )
@@ -197,9 +327,9 @@ def render_saved_member_transcript(
             )
             candidate_ids: list[str] = []
             if id_path.is_file():
-                cid = id_path.read_text(encoding="utf-8").strip()
-                if cid:
-                    candidate_ids.append(cid)
+                conversation_id = id_path.read_text(encoding="utf-8").strip()
+                if conversation_id:
+                    candidate_ids.append(conversation_id)
             if id_path.parent.is_dir():
                 scope_ids = sorted(
                     id_path.parent.glob(f"{id_path.stem}.scope-*.id"),
@@ -207,9 +337,9 @@ def render_saved_member_transcript(
                     reverse=True,
                 )
                 for scope_path in scope_ids:
-                    cid = scope_path.read_text(encoding="utf-8").strip()
-                    if cid and cid not in candidate_ids:
-                        candidate_ids.append(cid)
+                    conversation_id = scope_path.read_text(encoding="utf-8").strip()
+                    if conversation_id and conversation_id not in candidate_ids:
+                        candidate_ids.append(conversation_id)
             history_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-ids"
             )
@@ -303,12 +433,21 @@ def render_saved_member_transcript(
             if text := format_jsonl_sequence(claude_paths):
                 return text
         elif runtime_cls.harness_name == "codex":
+            # Break import cycle with agent_runtimes.codex.
             from forersi.agent_runtimes.codex.threads import member_record_files
 
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            if text := format_jsonl_sequence(member_record_files(session_directory, id_path)):
+            rollouts = list(member_record_files(session_directory, id_path))
+            if id_path.parent.is_dir() and (id_path.parent / "sessions").is_dir():
+                for thread_id in collect_mirrored_codex_thread_ids(id_path):
+                    for match in sorted(
+                        (id_path.parent / "sessions").rglob(f"rollout-*{thread_id}*.jsonl")
+                    ):
+                        if match not in rollouts:
+                            rollouts.append(match)
+            if text := format_jsonl_sequence(rollouts):
                 return text
 
     checkpoint_path = (
@@ -334,6 +473,7 @@ def render_saved_member_transcript(
                     continue
                 seen_retired.add(resolved)
                 if candidate.name == "transcript.jsonl" and ".system_generated" in candidate.parts:
+                    # Break import cycle with agent_runtimes.antigravity.transcript_view.
                     from forersi.agent_runtimes.antigravity.transcript_view import (
                         format_native_transcript,
                     )
@@ -389,6 +529,7 @@ def discover_saved_members(session_directory: Path) -> set[tuple[str, str]]:
                 if parsed is not None:
                     candidates.add((parsed[0], parsed[1]))
     if (harnesses_root / "codex").is_dir():
+        # Break import cycle with agent_runtimes.codex.usage.
         from forersi.agent_runtimes.codex.usage import discover_codex_history_members
 
         for hist_member in discover_codex_history_members(session_directory):
@@ -432,6 +573,7 @@ def list_saved_member_transcript_files(
     for harness in harnesses:
         runtime_cls = get_agent_runtime_class(harness)
         if runtime_cls.harness_name == "agy":
+            # Break import cycle with agent_runtimes.antigravity.usage.
             from forersi.agent_runtimes.antigravity.record_file import (
                 agy_member_conversations_dir,
             )
@@ -453,25 +595,25 @@ def list_saved_member_transcript_files(
                 ),
             ):
                 if meta.is_file():
-                    cid = meta.read_text(encoding="utf-8", errors="replace").strip()
-                    if cid and (
-                        tp := find_agy_transcript(
-                            cid, agy_dir=id_path.parent, member_stem=id_path.stem
+                    conversation_id = meta.read_text(encoding="utf-8", errors="replace").strip()
+                    if conversation_id and (
+                        transcript_path := find_agy_transcript(
+                            conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
                         )
                     ):
-                        add_path(tp)
+                        add_path(transcript_path)
             history_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-ids"
             )
             if history_path.is_file():
                 for line in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    cid = line.strip()
-                    if cid and (
-                        tp := find_agy_transcript(
-                            cid, agy_dir=id_path.parent, member_stem=id_path.stem
+                    conversation_id = line.strip()
+                    if conversation_id and (
+                        transcript_path := find_agy_transcript(
+                            conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
                         )
                     ):
-                        add_path(tp)
+                        add_path(transcript_path)
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
             if member_dir.is_dir():
@@ -502,11 +644,11 @@ def list_saved_member_transcript_files(
                         if isinstance(link := payload.get("transcript_link"), str) and link:
                             add_path(Path(link))
                         if (
-                            isinstance(cid := payload.get("id"), str)
-                            and cid
+                            isinstance(conversation_id := payload.get("id"), str)
+                            and conversation_id
                             and session_file.parent.is_dir()
                         ):
-                            for match in session_file.parent.rglob(f"{cid}.jsonl"):
+                            for match in session_file.parent.rglob(f"{conversation_id}.jsonl"):
                                 if "subagents" not in match.parts:
                                     add_path(match)
             history_file = runtime_cls.member_file_path(
@@ -524,14 +666,15 @@ def list_saved_member_transcript_files(
                         if isinstance(link := payload.get("transcript_link"), str) and link:
                             add_path(Path(link))
                         if (
-                            isinstance(cid := payload.get("id"), str)
-                            and cid
+                            isinstance(conversation_id := payload.get("id"), str)
+                            and conversation_id
                             and session_file.parent.is_dir()
                         ):
-                            for match in session_file.parent.rglob(f"{cid}.jsonl"):
+                            for match in session_file.parent.rglob(f"{conversation_id}.jsonl"):
                                 if "subagents" not in match.parts:
                                     add_path(match)
         elif runtime_cls.harness_name == "codex":
+            # Break import cycle with agent_runtimes.codex.
             from forersi.agent_runtimes.codex.threads import member_record_files
 
             id_path = runtime_cls.member_file_path(
@@ -542,10 +685,11 @@ def list_saved_member_transcript_files(
             ]
             for rollout in rollouts:
                 add_path(rollout)
-            if not rollouts and id_path.is_file() and (id_path.parent / "sessions").is_dir():
-                tid = id_path.read_text(encoding="utf-8", errors="replace").strip()
-                if tid:
-                    for match in (id_path.parent / "sessions").rglob(f"rollout-*{tid}*.jsonl"):
+            if id_path.parent.is_dir() and (id_path.parent / "sessions").is_dir():
+                for thread_id in collect_mirrored_codex_thread_ids(id_path):
+                    for match in (id_path.parent / "sessions").rglob(
+                        f"rollout-*{thread_id}*.jsonl"
+                    ):
                         add_path(match)
 
     checkpoint_path = (
@@ -568,20 +712,31 @@ def list_saved_member_transcript_files(
     return discovered
 
 
-EFFORT_TOKEN_SET = frozenset({"low", "medium", "high", "xhigh", "max"})
-EMBEDDED_EFFORT_PAREN_RE = re.compile(
-    r"\s*\((low|medium|high|xhigh|max)\)\s*$",
-    flags=re.IGNORECASE,
-)
-EMBEDDED_EFFORT_SUFFIX_RE = re.compile(
-    r"^(gemini-[0-9a-z.-]+?)-(low|medium|high|xhigh|max)$",
-    flags=re.IGNORECASE,
-)
-TRANSCRIPT_MD_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(([^()\s]+)\)")
-TRANSCRIPT_HEADING_RE = re.compile(r"^(\s*)#{1,6}\s+(.+?)\s*$")
-TRANSCRIPT_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.+)$")
-TRANSCRIPT_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-TRANSCRIPT_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
+def collect_mirrored_codex_thread_ids(id_path: Path) -> list[str]:
+    """Return chronological Codex `thread_id`s from `.history-ids`, `.scope-*.id`, and `.id`."""
+    canonical_stem = id_path.name.split(".", 1)[0]
+    parent_dir = id_path.parent
+    thread_ids: list[str] = []
+    for history_file in (
+        parent_dir / f"{canonical_stem}.history-ids",
+        *sorted(parent_dir.glob(f"{canonical_stem}.scope-*.history-ids")),
+    ):
+        if history_file.is_file():
+            for raw_line in history_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                clean_id = raw_line.strip()
+                if clean_id and clean_id not in thread_ids:
+                    thread_ids.append(clean_id)
+    for candidate_file in (
+        *sorted(parent_dir.glob(f"{canonical_stem}.scope-*.id")),
+        parent_dir / f"{canonical_stem}.id",
+    ):
+        if candidate_file.is_file():
+            clean_id = candidate_file.read_text(encoding="utf-8", errors="replace").strip()
+            if clean_id:
+                if clean_id in thread_ids:
+                    thread_ids.remove(clean_id)
+                thread_ids.append(clean_id)
+    return thread_ids
 
 
 def infer_member_role_name(
@@ -751,11 +906,6 @@ def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
     return (role_rank.get(agent_name, 9), agent_name, 0)
 
 
-DORMANT_FOLD_OSC_PREFIX = "\x1b]777;fold;"
-MAX_FOLD_DETAIL_LINES = 80
-MAX_FOLD_DETAIL_CHARS = 4_800
-
-
 def parse_dormant_transcript_blocks(
     rendered_body: str,
 ) -> list[tuple[int | None, str, list[str]]]:
@@ -855,12 +1005,12 @@ def format_jsonl_sequence(
         if remaining <= 0:
             break
         try:
-            fsize = path.stat().st_size
+            file_size = path.stat().st_size
         except OSError:
             continue
-        budget = min(fsize, remaining)
+        budget = min(file_size, remaining)
         selected_reversed.append((path, max(1, budget)))
-        remaining -= fsize
+        remaining -= file_size
 
     segments: list[str] = []
     next_fold_id = 1
@@ -891,8 +1041,8 @@ def format_jsonl_messages(
         return marker
 
     def format_user_block(raw_text: str) -> str:
-        full_lines = [ln.rstrip() for ln in raw_text.splitlines()]
-        non_empty = [ln.strip() for ln in full_lines if ln.strip()]
+        full_lines = [line.rstrip() for line in raw_text.splitlines()]
+        non_empty = [line.strip() for line in full_lines if line.strip()]
         if not non_empty:
             return ""
         head = non_empty[0][:140]
@@ -926,10 +1076,10 @@ def format_jsonl_messages(
                 and isinstance(payload, dict)
                 and payload.get("type") in ("function_call_output", "custom_tool_call_output")
             ):
-                cid = str(payload.get("call_id") or "").strip()
+                call_id = str(payload.get("call_id") or "").strip()
                 out = payload.get("output")
-                if cid and out is not None:
-                    tool_outputs_by_id[cid] = (
+                if call_id and out is not None:
+                    tool_outputs_by_id[call_id] = (
                         out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
                     )
             msg = raw_msg if isinstance(raw_msg := entry.get("message"), dict) else entry
@@ -940,10 +1090,12 @@ def format_jsonl_messages(
                         "tool_result",
                         "toolResult",
                     ):
-                        tid = str(block.get("tool_use_id") or block.get("toolCallId") or "").strip()
+                        tool_call_id = str(
+                            block.get("tool_use_id") or block.get("toolCallId") or ""
+                        ).strip()
                         out_txt = extract_plain_tool_output(block.get("content"))
-                        if tid and out_txt:
-                            tool_outputs_by_id[tid] = out_txt
+                        if tool_call_id and out_txt:
+                            tool_outputs_by_id[tool_call_id] = out_txt
 
         coalesced_entries = coalesce_streaming_message_entries(parsed_entries)
         for entry in coalesced_entries:
@@ -981,10 +1133,10 @@ def format_jsonl_messages(
                         except ValueError:
                             parsed_args = None
                     hint = format_tool_input_hint(parsed_args)
-                    cid = str(payload.get("call_id") or "").strip()
+                    call_id = str(payload.get("call_id") or "").strip()
                     detail_lines = build_generic_tool_detail(
                         parsed_args if parsed_args is not None else raw_args,
-                        tool_outputs_by_id.get(cid, ""),
+                        tool_outputs_by_id.get(call_id, ""),
                     )
                     marker = next_fold(detail_lines) if detail_lines else ""
                     chunks.append(f"{marker}  \x1b[32m• {tname}\x1b[0m{hint}")
@@ -992,12 +1144,12 @@ def format_jsonl_messages(
                     summary_txt = extract_content_text(payload.get("summary"))
                     if summary_txt:
                         summary_lines = [
-                            ln.strip() for ln in summary_txt.splitlines() if ln.strip()
+                            line.strip() for line in summary_txt.splitlines() if line.strip()
                         ]
                         if summary_lines:
                             has_codex_response_items = True
                             marker = (
-                                next_fold([ln.rstrip() for ln in summary_txt.splitlines()])
+                                next_fold([line.rstrip() for line in summary_txt.splitlines()])
                                 if len(summary_lines) > 1 or len(summary_lines[-1]) > 120
                                 else ""
                             )
@@ -1059,27 +1211,27 @@ def extract_plain_tool_output(raw_content: object) -> str:
     return ""
 
 
-def build_generic_tool_detail(raw_in: object, raw_out: str) -> list[str]:
+def build_generic_tool_detail(raw_input: object, raw_output: str) -> list[str]:
     """Format expandable argument + execution output lines for a JSONL tool call."""
     lines: list[str] = []
-    if isinstance(raw_in, dict) and raw_in:
-        if isinstance(cmd := raw_in.get("command") or raw_in.get("cmd"), str) and cmd.strip():
-            for idx, ln in enumerate(cmd.strip().splitlines()):
-                lines.append(f"\x1b[36m{'$ ' if idx == 0 else '  '}{ln}\x1b[0m")
+    if isinstance(raw_input, dict) and raw_input:
+        if isinstance(cmd := raw_input.get("command") or raw_input.get("cmd"), str) and cmd.strip():
+            for idx, line in enumerate(cmd.strip().splitlines()):
+                lines.append(f"\x1b[36m{'$ ' if idx == 0 else '  '}{line}\x1b[0m")
         else:
-            lines.extend(json.dumps(raw_in, ensure_ascii=False, indent=2).splitlines())
-    elif isinstance(raw_in, str) and raw_in.strip():
-        lines.extend(raw_in.strip().splitlines())
-    if raw_out and raw_out.strip():
+            lines.extend(json.dumps(raw_input, ensure_ascii=False, indent=2).splitlines())
+    elif isinstance(raw_input, str) and raw_input.strip():
+        lines.extend(raw_input.strip().splitlines())
+    if raw_output and raw_output.strip():
         if lines:
             lines.append("\x1b[2m── output ──\x1b[0m")
-        lines.extend(raw_out.strip().splitlines())
+        lines.extend(raw_output.strip().splitlines())
     return lines
 
 
-def format_tool_input_hint(raw_in: object) -> str:
+def format_tool_input_hint(raw_input: object) -> str:
     """Format a compact one-field argument preview for a tool call block."""
-    if isinstance(raw_in, dict):
+    if isinstance(raw_input, dict):
         for key in (
             "file_path",
             "path",
@@ -1089,7 +1241,7 @@ def format_tool_input_hint(raw_in: object) -> str:
             "description",
             "session_name",
         ):
-            if isinstance(val := raw_in.get(key), str) and val.strip():
+            if isinstance(val := raw_input.get(key), str) and val.strip():
                 first = " ".join(val.strip().splitlines()[0].split())
                 return f" \x1b[2m{first[:72]}\x1b[0m"
     return ""
@@ -1220,21 +1372,23 @@ def extract_content_text(
                 if block_type in ("tool_result", "toolResult"):
                     continue
                 if block_type == "thinking" and isinstance(thought := item.get("thinking"), str):
-                    lines = [ln.strip() for ln in thought.splitlines() if ln.strip()]
+                    lines = [line.strip() for line in thought.splitlines() if line.strip()]
                     if lines:
                         marker = ""
                         if fold_fn is not None and (len(lines) > 1 or len(lines[-1]) > 120):
-                            marker = str(fold_fn([ln.rstrip() for ln in thought.splitlines()]))
+                            marker = str(fold_fn([line.rstrip() for line in thought.splitlines()]))
                         parts.append(f"{marker}  \x1b[2;3m· {lines[-1][:120]}\x1b[0m")
                 elif block_type in ("tool_use", "toolCall") and isinstance(
                     tool_name := item.get("name"), str
                 ):
-                    raw_in = item.get("input") or item.get("arguments")
-                    hint = format_tool_input_hint(raw_in)
-                    tid = str(item.get("id") or "").strip()
+                    raw_input = item.get("input") or item.get("arguments")
+                    hint = format_tool_input_hint(raw_input)
+                    tool_call_id = str(item.get("id") or "").strip()
                     marker = ""
                     if fold_fn is not None:
-                        details = build_generic_tool_detail(raw_in, outputs.get(tid, ""))
+                        details = build_generic_tool_detail(
+                            raw_input, outputs.get(tool_call_id, "")
+                        )
                         if details:
                             marker = str(fold_fn(details))
                     parts.append(f"{marker}  \x1b[32m• {tool_name}\x1b[0m{hint}")

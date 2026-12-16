@@ -35,9 +35,6 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.run_state import WorkflowState
 
 __all__ = [
-    "HOST_LOCATION_MARKER_NAME",
-    "PORTABLE_TASK_FILENAME",
-    "PORTABLE_WORKFLOW_DIR_NAME",
     "export_session_archive",
     "import_session_archive",
     "is_directory_usable_for_cache",
@@ -335,8 +332,16 @@ def rebase_relocated_session_directory(
         record["session_name"] = session_root.name
         record_changed = True
 
+    is_ssh_mirror = bool(
+        isinstance(record.get("remote_ssh_target"), str) and record["remote_ssh_target"]
+    )
     raw_state = str(record.get("state") or "")
-    if relocated_copy:
+    if is_ssh_mirror:
+        for process_key in ("pid", "process_created_at", "standby_pid", "standby_created_at"):
+            if process_key in record:
+                record.pop(process_key, None)
+                record_changed = True
+    elif relocated_copy:
         if raw_state == WorkflowState.RUNNING.value:
             record["state"] = WorkflowState.STOPPED.value
             record.setdefault("paused_at", original_stat.st_mtime_ns / 1_000_000_000.0)
@@ -403,16 +408,17 @@ def rebase_relocated_session_directory(
             record_changed = True
 
     workflow_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
-    saved_spec = str(record.get("workflow_spec") or workflow_name)
-    rebased_spec = rebase_workflow_spec(
-        saved_spec,
-        fallback_workflow_name=workflow_name,
-        session_root=session_root,
-        output_root=output_root,
-    )
-    if rebased_spec != saved_spec:
-        record["workflow_spec"] = rebased_spec
-        record_changed = True
+    if not is_ssh_mirror:
+        saved_spec = str(record.get("workflow_spec") or workflow_name)
+        rebased_spec = rebase_workflow_spec(
+            saved_spec,
+            fallback_workflow_name=workflow_name,
+            session_root=session_root,
+            output_root=output_root,
+        )
+        if rebased_spec != saved_spec:
+            record["workflow_spec"] = rebased_spec
+            record_changed = True
 
     raw_references = record.get("references")
     if isinstance(raw_references, list):
@@ -449,15 +455,17 @@ def rebase_relocated_session_directory(
             write_private_text(record_file, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
             os.utime(record_file, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
 
-    rebase_active_workflow_record(
-        session_root,
-        output_root=output_root,
-        fallback_workflow_name=workflow_name,
-    )
+    if not is_ssh_mirror:
+        rebase_active_workflow_record(
+            session_root,
+            output_root=output_root,
+            fallback_workflow_name=workflow_name,
+        )
     rebase_subworkflow_records(session_root, cache_dir=effective_cache, force=force)
     rebase_lineage_workspaces(session_root)
-    repair_relocated_git_workspaces(session_root, cache_dir=effective_cache)
-    reconcile_relocated_harness_storage(session_root)
+    if not is_ssh_mirror:
+        repair_relocated_git_workspaces(session_root, cache_dir=effective_cache)
+        reconcile_relocated_harness_storage(session_root)
 
     with suppress(OSError):
         write_private_text(
@@ -500,6 +508,8 @@ def snapshot_portable_session_assets(
                     ignore_dangling_symlinks=True,
                     ignore=shutil.ignore_patterns(*PORTABLE_WORKFLOW_IGNORE),
                 )
+
+    snapshot_portable_harness_storage(session_root)
 
 
 def rebase_workspace_path_string(raw_path: str | None, session_directory: Path) -> str | None:
@@ -715,7 +725,17 @@ def rebase_subworkflow_records(
                 if not sub_name:
                     continue
                 local_subworkflow = (subworkflows_root / sub_name).resolve()
-                if local_subworkflow.is_dir() and raw_directory != str(local_subworkflow):
+                normalized_raw = raw_directory.replace("\\", "/").rstrip("/")
+                is_relocated_subworkflow_path = normalized_raw.endswith(
+                    f"/{WorkflowConfig.SUBWORKFLOWS_DIR_NAME}/{sub_name}"
+                )
+                should_rebase_entry = (
+                    not raw_directory
+                    or local_subworkflow.is_dir()
+                    or is_relocated_subworkflow_path
+                    or not Path(raw_directory).expanduser().is_dir()
+                )
+                if should_rebase_entry and raw_directory != str(local_subworkflow):
                     entry["directory"] = str(local_subworkflow)
                     changed = True
             if changed:
@@ -975,6 +995,26 @@ def materialize_standalone_git_workspace(
                 check=True,
                 creationflags=BACKGROUND_PROCESS_FLAGS,
             )
+
+
+def snapshot_portable_harness_storage(session_root: Path) -> None:
+    """Snapshot external native CLI transcripts into `session_root` and any child `subworkflows/*`."""
+    workflow_targets = [session_root]
+    subworkflows_root = session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
+    if subworkflows_root.is_dir():
+        with suppress(OSError):
+            for child_dir in sorted(subworkflows_root.iterdir()):
+                if child_dir.is_dir():
+                    workflow_targets.append(child_dir.resolve())
+
+    for target_dir in workflow_targets:
+        harnesses_root = (
+            target_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.HARNESSES_DIR_NAME
+        )
+        for harness_key, storage_subdir in HARNESS_STORAGE_DIRS.items():
+            if harness_key == "codex" or (harnesses_root / storage_subdir).is_dir():
+                with suppress(Exception):
+                    get_agent_runtime_class(harness_key).snapshot_portable_storage(target_dir)
 
 
 def reconcile_relocated_harness_storage(session_root: Path) -> None:

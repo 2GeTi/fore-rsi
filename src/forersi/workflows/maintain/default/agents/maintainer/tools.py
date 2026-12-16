@@ -45,8 +45,7 @@ __all__ = [
     "WorktreeVerificationReport",
     "commit_maintenance_turn",
     "create_maintenance_candidate",
-    "require_maintenance_candidate_item",
-    "resolve_git_repository_root",
+    "resolve_active_maintainer_worktree",
     "validate_blank_slate_plan",
     "validate_craft_and_symmetry_self_audit",
     "validate_history_and_impact_audit",
@@ -192,7 +191,7 @@ class WorktreeImplementationReport(BaseModel):
 
 
 class ModuleArchitectureSelfAudit(BaseModel):
-    """Step-5 dedicated module-decomposition, single-owner, and AST reading-order self-audit."""
+    """Step-5 full-module reading, dead-code subtraction, and single-owner architecture self-audit."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_module_architecture_self_audit"
@@ -201,47 +200,51 @@ class ModuleArchitectureSelfAudit(BaseModel):
         default_factory=list,
         description="Complete modified/added/owning files read end to end inside the candidate worktree during Step 5.",
     )
+    dead_and_redundant_code_cleanup_check: RequiredText = Field(
+        description=(
+            "Repo-wide `rg` caller trace across every touched, replaced, or newly added class, "
+            "function, field, attribute, constant, `__all__` export, prompt variable, i18n key, "
+            "and branch—confirming zero dead/unread fields or functions, zero superseded helpers "
+            "kept alive only by `__all__` or old tests, and zero helpers duplicating an existing "
+            "owning module."
+        )
+    )
     single_owner_decomposition_check: RequiredText = Field(
         description=(
-            "Verification that multi-responsibility god-files are split along single state/decision "
-            "ownership (Python sub-modules or Rust `<module>/{mod.rs,...}`), shared parsers/cycle-runners/UI "
-            "chrome live in one single owner, and zero mechanical helper fragmentation, 1-line forwarding "
-            "shells, parallel mutable `dict`s, reverse `TYPE_CHECKING` host callbacks, or cross-module storage "
+            "Verification by reading the full execution flow that multi-responsibility god-files are "
+            "split along single state/decision ownership (Python sub-modules or Rust "
+            "`<module>/{mod.rs,...}`), shared parsers/cycle-runners/UI chrome live in one single "
+            "owner, and zero mechanical helper fragmentation, 1-line forwarding shells, parallel "
+            "mutable `dict`s, reverse `TYPE_CHECKING` host callbacks, or cross-module storage "
             "mutations exist."
         )
     )
     top_down_order_and_contracts_check: RequiredText = Field(
         description=(
-            "Verification across touched Python and Rust files that primary state-owning classes and public "
-            "entry functions sit on screen 1 ahead of stage helpers, all names are complete and unabbreviated "
-            "(zero `_foo`, zero `sdir`/`wg`/`cur`/`hb`), and multi-stage flows carry code-aligned ASCII diagrams."
+            "Verification across touched Python and Rust files that primary state-owning classes and "
+            "public entry functions sit on screen 1 ahead of stage helpers, all names are complete "
+            "and unabbreviated (zero `_foo`, zero `sdir`/`wg`/`cur`/`hb`), and multi-stage flows "
+            "carry code-aligned ASCII diagrams."
         )
-    )
-    advisory_resolutions: list[str] = Field(
-        default_factory=list,
-        description=(
-            "Concrete in-place refactorings or ownership justifications for each AST structural advisory "
-            "reported by `craft_audit` (`[]` only when zero advisories were flagged)."
-        ),
     )
     unresolved_architecture_defects: list[str] = Field(
         default_factory=list,
         description=(
-            "Remaining structural/modularity defects (`[]` in `evolve` mode after fixing every flaw in place; "
-            "concrete target architecture findings in `audit` or `review_pr` mode)."
+            "Remaining structural, dead-code, or modularity defects (`[]` in `evolve` mode after "
+            "fixing every flaw in place; concrete target findings in `audit` or `review_pr` mode)."
         ),
     )
 
 
 class CraftAndSymmetrySelfAudit(BaseModel):
-    """Step-5 mandatory 5-dimension command-backed self-audit executed before local test gates."""
+    """Step-6 mandatory 5-dimension command-backed self-audit executed before local test gates."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_craft_and_symmetry_self_audit"
 
     inspection_commands_run: list[str] = Field(
         default_factory=list,
-        description="Actual `rg`, `git diff`, or file-inspection commands run across the candidate worktree during Step 5.",
+        description="Actual `rg`, `git diff`, or file-inspection commands run across the candidate worktree during Step 6.",
     )
     blank_slate_and_directory_audit: RequiredText = Field(
         description=(
@@ -267,14 +270,14 @@ class CraftAndSymmetrySelfAudit(BaseModel):
     unresolved_defects: list[str] = Field(
         default_factory=list,
         description=(
-            "Remaining defects uncovered in Step 5 (`[]` in `evolve` mode after fixing every hit in place; "
+            "Remaining defects uncovered in Step 6 (`[]` in `evolve` mode after fixing every hit in place; "
             "concrete repository/trajectory/PR findings in read-only `audit` or `review_pr` mode)."
         ),
     )
 
 
 class WorktreeVerificationReport(BaseModel):
-    """Step-6 full local verification gate execution and remote-PR authorization report."""
+    """Step-7 full local verification gate execution and remote-PR authorization report."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_worktree_verification_report"
@@ -299,7 +302,7 @@ class WorktreeVerificationReport(BaseModel):
 
 
 class MaintenanceTurnDecision(BaseModel):
-    """Step-7 final settlement decision for this `Maintainer` cycle."""
+    """Step-8 final settlement decision for this `Maintainer` cycle."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_maintenance_turn"
@@ -509,7 +512,7 @@ def commit_maintenance_turn(
     maintainer: MaintainerAgent,
     decision: MaintenanceTurnDecision,
 ) -> MaintenanceTurnDecision:
-    """Validate final Step-7 turn settlement before retiring or invoking four-pass blind `Checker`."""
+    """Validate final Step-8 turn settlement before retiring or invoking four-pass blind `Checker`."""
     workflow = maintainer.workflow
     clean_candidate_id = (
         decision.candidate_id.strip().lstrip("#")
@@ -814,7 +817,7 @@ def validate_module_architecture_self_audit(
     maintainer: MaintainerAgent,
     architecture_audit: ModuleArchitectureSelfAudit,
 ) -> ModuleArchitectureSelfAudit:
-    """Enforce deterministic `craft_audit` invariants and AST advisory resolution in Step 5."""
+    """Enforce full-module reading and zero deterministic hygiene violations in Step 5."""
     workflow = maintainer.workflow
     active_mode = (
         maintainer.current_audit.mode
@@ -847,11 +850,6 @@ def validate_module_architecture_self_audit(
             "read the actual worktree source modules, templates, or repository docs end to end."
         )
 
-    cleaned_resolutions = [
-        entry.strip()
-        for entry in architecture_audit.advisory_resolutions
-        if entry and entry.strip()
-    ]
     cleaned_defects = [
         defect.strip()
         for defect in architecture_audit.unresolved_architecture_defects
@@ -886,16 +884,9 @@ def validate_module_architecture_self_audit(
                 f"({list(craft_report.hard_violations)}); fix them in place inside `{worktree_root}` "
                 "before submitting clean Step-5 architecture audit."
             )
-        if craft_report.advisory_count > 0 and not cleaned_resolutions:
-            raise ToolError(
-                f"`craft_audit` surfaced {craft_report.advisory_count} AST structural advisory item(s) "
-                "across touched modules; either refactor them in place or explain each module's "
-                "single-owner design in `advisory_resolutions`."
-            )
     return architecture_audit.model_copy(
         update={
             "inspected_complete_modules": cleaned_modules,
-            "advisory_resolutions": cleaned_resolutions,
             "unresolved_architecture_defects": cleaned_defects,
         }
     )
@@ -968,7 +959,7 @@ def validate_worktree_verification_report(
     maintainer: MaintainerAgent,
     report: WorktreeVerificationReport,
 ) -> WorktreeVerificationReport:
-    """Verify Step-6 candidate worktree existence, local gates, and remote-PR authorization."""
+    """Verify Step-7 candidate worktree existence, local gates, and remote-PR authorization."""
     workflow = maintainer.workflow
     candidate_id = report.candidate_id.strip().lstrip("#")
     candidate_item = require_maintenance_candidate_item(workflow, candidate_id)

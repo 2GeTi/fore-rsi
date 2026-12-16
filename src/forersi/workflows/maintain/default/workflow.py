@@ -5,10 +5,11 @@
 
 `ForersiMaintainWorkflow` (`--workflow forersi-maintain`, paired 1-to-1 with the standalone cross-agent
 skill `.agents/skills/forersi-maintain/SKILL.md`) consolidates discoveries from `--reference` sessions
-or user requests into blank-slate upstream ForeRSI code inside isolated Git worktrees, runs a 7-step
-Maintainer pipeline (separating implementation, 5-dimension craft/symmetry self-audit, and full local
-verification gates), enforces strict explicit user authorization before any remote `git push` or GitHub
-PR action, and runs a mandatory 4-pass full-module blind `Checker` review.
+or user requests into blank-slate upstream ForeRSI code inside isolated Git worktrees, runs an 8-step
+Maintainer pipeline (separating implementation, full-module dead-code/ownership review, 5-dimension
+craft/symmetry self-audit, and full local verification gates), enforces strict explicit user
+authorization before any remote `git push` or GitHub PR action, and runs a mandatory 4-pass
+full-module blind `Checker` review.
 """
 
 from __future__ import annotations
@@ -47,22 +48,23 @@ __all__ = [
 
 
 class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]):
-    """Orchestrate 7-step `Maintainer` repository maintenance/PR review and 4-pass blind `Checker` verification.
+    """Orchestrate 8-step `Maintainer` repository maintenance/PR review and 4-pass blind `Checker` verification.
 
     End-to-end Layer-3 `forersi-maintain` flow:
         Coordinator (`global`)     --> `submit_task` (`Maintainer` + `Checker`, `allow_remote_pr_actions=False`)
-            --> [7-Step Maintainer State Machine (`Maintainer`)]
+            --> [8-Step Maintainer State Machine (`Maintainer`)]
                   Step 1: `git log -S/-L`, `--reference` transcripts, & live symmetric Impact sweep
                   +-- any defect / PR review / correction --> Step 2 `MaintenanceDeepIssueExcavation`
-                  Step 3: blank-slate single-owner design & deletion plan (`BlankSlateDesignPlan`)
+                  Step 3: blank-slate single-owner design, downstream consumer trace & deletion plan (`BlankSlateDesignPlan`)
                   Step 4: `create_maintenance_candidate` (`git worktree add`) + implementation (`WorktreeImplementationReport`)
-                  Step 5: command-backed 5-dimension craft/symmetry/task-agnostic self-audit (`CraftAndSymmetrySelfAudit`)
-                  Step 6: full local verification gates (`WorktreeVerificationReport`)
-                  Step 7: `promote_candidate` / `finish` (`MaintenanceTurnDecision`) --------+
+                  Step 5: full-module reading, dead-code/retired-concept subtraction & single-owner review (`ModuleArchitectureSelfAudit`)
+                  Step 6: command-backed 5-dimension craft/symmetry/task-agnostic self-audit (`CraftAndSymmetrySelfAudit`)
+                  Step 7: full local verification gates (`WorktreeVerificationReport`)
+                  Step 8: `promote_candidate` / `finish` (`MaintenanceTurnDecision`) --------+
                                                                                              v
             <-- [Four-Pass Full-Module Blind Audit (`Checker`, fresh context)] <-------------+
-                  Pass 1: motivation/premise, full owning/caller file reads, failure & symmetric paths
-                  Pass 2: `git log -S/-L` invariants, blank-slate subtraction, directory rules, optimization-task-agnosticism
+                  Pass 1: motivation/premise, full owning/caller/consumer file reads, failure & symmetric paths
+                  Pass 2: `git log -S/-L` invariants, repo-wide dead-code/retired-concept subtraction, directory rules, task-agnosticism
                   Pass 3: command-backed `_foo`/naming/ordering/SPDX/ASCII-docstring, UI/copy, anti-buzzword, bold-free EN/ZH docs
                   Pass 4: local verification gates, PR auth boundary, & deterministic zero-defect verdict
     """
@@ -104,7 +106,7 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
         self.checkpoint.active_candidate_id = None
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Drive the 7-step `Maintainer` + 4-pass blind `Checker` loop."""
+        """Drive the 8-step `Maintainer` + 4-pass blind `Checker` loop."""
         await run_maintenance_subflow(self, workspace_id)
 
     async def ensure_maintainer_member(self, workspace_id: str) -> MaintainerAgent:

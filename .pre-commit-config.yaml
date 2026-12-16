@@ -56,6 +56,24 @@ repos:
         files: ^(src/forersi/.*\.(py|pyi)|pyproject\.toml|\.pre-commit-config\.yaml)$
         pass_filenames: false
 
+      - id: forersi-craft-audit
+        name: ForeRSI Layer-3 craft and documentation invariants
+        entry: >-
+          uv run --no-sync python -c 'import os, subprocess, sys;
+          subprocess.call([sys.executable, "-c", "import jinja2, loguru"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0
+          and subprocess.check_call(["uv", "sync", "--frozen", "--no-install-project", "--quiet"]);
+          env = {**os.environ, "PYTHONPATH": "src"};
+          raise SystemExit(subprocess.call([
+          sys.executable, "-m", "forersi.workflows.maintain.craft_audit",
+          "--root", ".", "--strict",
+          "src/forersi", "scripts", "docs", "tasks", ".agents",
+          "README.md", "README_zh.md", "CONTRIBUTING.md", "CONTRIBUTING_zh.md", "AGENTS.md",
+          "terminal/src/client/shell/sidebar_fore_rsi"
+          ], env=env))'
+        language: system
+        files: ^(src/forersi/|scripts/|docs/|tasks/|\.agents/|terminal/src/client/shell/sidebar_fore_rsi/|(README|README_zh|CONTRIBUTING|CONTRIBUTING_zh|AGENTS)\.md$|\.pre-commit-config\.yaml$)
+        pass_filenames: false
+
       - id: forersi-terminal-format
         name: ForeRSI terminal rustfmt
         entry: uv run --no-sync python -c 'import subprocess; raise SystemExit(subprocess.call(["cargo", "fmt", "--check"], cwd="terminal"))'

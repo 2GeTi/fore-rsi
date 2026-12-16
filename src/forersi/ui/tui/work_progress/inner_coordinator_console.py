@@ -21,6 +21,7 @@ from textual.widgets import Button, Input, Static
 
 from forersi.__main__ import configure_utf8_stdio
 from forersi.agent_runtimes.saved_transcript import (
+    list_saved_member_transcript_files,
     normalize_transcript_model_label,
     parse_dormant_transcript_blocks,
     render_saved_member_transcript,
@@ -32,59 +33,8 @@ from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
     "InnerCoordinatorConsole",
-    "TranscriptFoldRow",
     "main",
 ]
-
-
-class TranscriptFoldRow(Static):
-    """Clickable expandable/collapsible row for one prompt, reasoning block, or tool call."""
-
-    def __init__(
-        self,
-        fold_id: int,
-        summary_ansi: str,
-        detail_ansi_lines: list[str],
-        *,
-        expanded: bool,
-    ) -> None:
-        """Bind `fold_id`, summary text, detail lines, and initial `expanded` state."""
-        super().__init__("", classes="transcript-fold-row", markup=False)
-        self.fold_id = fold_id
-        self.summary_ansi = summary_ansi
-        self.detail_ansi_lines = detail_ansi_lines
-        self.expanded = expanded
-        self.refresh_row_content()
-
-    def set_expanded(self, expanded: bool) -> None:
-        """Update `self.expanded` and re-render the fold summary and optional detail block."""
-        if self.expanded != expanded:
-            self.expanded = expanded
-            self.refresh_row_content()
-
-    def refresh_row_content(self) -> None:
-        """Render the `▸`/`▾` summary line plus indented detail lines when expanded."""
-        stripped_summary = (
-            self.summary_ansi[2:] if self.summary_ansi.startswith("  ") else self.summary_ansi
-        )
-        rendered = Text()
-        rendered.append(
-            "▾ " if self.expanded else "▸ ",
-            style="bold #0284c7" if self.expanded else "dim",
-        )
-        rendered.append_text(Text.from_ansi(stripped_summary))
-        if self.expanded and self.detail_ansi_lines:
-            for detail_line in self.detail_ansi_lines:
-                rendered.append("\n")
-                rendered.append_text(Text.from_ansi(detail_line))
-        self.update(rendered)
-
-    def on_click(self, event: Click) -> None:
-        """Toggle this fold row in place when clicked."""
-        event.stop()
-        app = self.app
-        if isinstance(app, InnerCoordinatorConsole):
-            app.toggle_fold(self.fold_id)
 
 
 class InnerCoordinatorConsole(App[None]):
@@ -230,26 +180,31 @@ class InnerCoordinatorConsole(App[None]):
         self.theme = "ansi-dark"
         self.animation_level = "none"
         self.session_directory = session_directory.resolve()
+        self.display_session_name = WorkflowRunner.display_session_name(self.session_directory)
         self.language: UiLanguage = read_ui_language(ui_language_path())
         self.last_render_signature: tuple[object, ...] | None = None
         self.last_rendered_body: str | None = None
         self.expanded_fold_ids: set[int] = set()
         self.known_fold_ids: set[int] = set()
         self.pending_echoes: list[str] = []
+        self.pending_echo_baseline_mtimes: tuple[tuple[str, int, int], ...] | None = None
+        self.pending_echo_baseline_body: str | None = None
 
     @property
     def is_zh(self) -> bool:
         """Return whether the active UI language is Chinese (`zh`)."""
         return self.language == "zh"
 
+    def composer_placeholder(self) -> str:
+        """Format the localized prompt-composer placeholder using `self.display_session_name`."""
+        if self.is_zh:
+            return f"向 {self.display_session_name} 协调者发送指令（回车发送）"
+        return f"Send instructions to {self.display_session_name} Coordinator (Enter to send)"
+
     def compose(self) -> ComposeResult:
         """Build the pinned header bar, scrollable foldable transcript, and prompt composer."""
         is_zh = self.is_zh
-        placeholder = (
-            f"向 {self.session_directory.name} 协调者发送指令（回车发送）"
-            if is_zh
-            else f"Send instructions to {self.session_directory.name} Coordinator (Enter to send)"
-        )
+        placeholder = self.composer_placeholder()
         with Vertical(id="console-root"):
             with Horizontal(id="console-header-bar"):
                 yield Static("", id="console-header-title", markup=False)
@@ -274,6 +229,7 @@ class InnerCoordinatorConsole(App[None]):
     def read_coordinator_status(self) -> tuple[str, str, bool]:
         """Return `(agent_state, model_badge, session_live)` for `<session>/global/coordinator`."""
         workflow_record = WorkflowRunner.read_workflow_session(self.session_directory) or {}
+        self.display_session_name = WorkflowRunner.display_session_name(self.session_directory)
         session_live = workflow_record.get("state") == WorkflowState.RUNNING.value
         states_path = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
         agent_state = "ready" if session_live else "paused"
@@ -394,44 +350,71 @@ class InnerCoordinatorConsole(App[None]):
             await blocks_container.mount(*widgets_to_mount)
         self.update_fold_button_label()
 
-    async def refresh_transcript(self, *, initial: bool = False) -> None:
-        """Re-render the saved/live Coordinator transcript whenever disk state or language changes."""
-        self.language = read_ui_language(ui_language_path())
-        agent_state, model_badge, session_live = self.read_coordinator_status()
+    def collect_coordinator_file_mtimes(self) -> tuple[tuple[str, int, int], ...]:
+        """Snapshot `(path, st_mtime_ns, st_size)` tuples for Coordinator transcript and state files."""
+        candidate_paths = list(
+            list_saved_member_transcript_files(
+                self.session_directory,
+                "global",
+                "coordinator",
+            )
+        )
         harnesses_directory = (
             self.session_directory
             / WorkflowConfig.RUNTIME_DIR_NAME
             / WorkflowConfig.HARNESSES_DIR_NAME
         )
-        file_mtimes: list[tuple[str, int, int]] = []
+        coordinator_stem = f"member-{b'global'.hex()}-{b'coordinator'.hex()}"
         if harnesses_directory.is_dir():
             for file_path in sorted(harnesses_directory.rglob("*")):
-                if file_path.is_file() and (
-                    "coordinator" in str(file_path) or file_path.suffix in {".jsonl", ".id"}
+                if not file_path.is_file():
+                    continue
+                if coordinator_stem in file_path.name or any(
+                    part in ("coordinator", coordinator_stem) for part in file_path.parts
                 ):
-                    try:
-                        stat_result = file_path.stat()
-                        file_mtimes.append(
-                            (str(file_path), stat_result.st_mtime_ns, stat_result.st_size)
-                        )
-                    except OSError:
-                        continue
+                    candidate_paths.append(file_path)
+
+        seen_paths: set[Path] = set()
+        file_mtimes: list[tuple[str, int, int]] = []
+        for file_path in candidate_paths:
+            try:
+                resolved = file_path.resolve()
+                if resolved in seen_paths:
+                    continue
+                seen_paths.add(resolved)
+                stat_result = resolved.stat()
+                file_mtimes.append((str(resolved), stat_result.st_mtime_ns, stat_result.st_size))
+            except OSError:
+                continue
+        file_mtimes.sort(key=lambda entry: entry[0])
+        return tuple(file_mtimes)
+
+    def clear_pending_echoes(self) -> None:
+        """Reset temporary submitted-prompt echoes once persisted transcript activity catches up."""
+        self.pending_echoes.clear()
+        self.pending_echo_baseline_mtimes = None
+        self.pending_echo_baseline_body = None
+
+    async def refresh_transcript(self, *, initial: bool = False) -> None:
+        """Re-render the saved/live Coordinator transcript whenever disk state or language changes."""
+        self.language = read_ui_language(ui_language_path())
+        agent_state, model_badge, session_live = self.read_coordinator_status()
+        file_mtimes = self.collect_coordinator_file_mtimes()
         if (
-            agent_state == "ready"
-            and self.pending_echoes
-            and file_mtimes
-            and self.last_render_signature
+            self.pending_echoes
+            and agent_state == "ready"
+            and self.pending_echo_baseline_mtimes is not None
+            and file_mtimes != self.pending_echo_baseline_mtimes
         ):
-            previous_mtimes = self.last_render_signature[4]
-            if tuple(file_mtimes) != previous_mtimes:
-                self.pending_echoes.clear()
+            self.clear_pending_echoes()
 
         render_signature: tuple[object, ...] = (
             self.language,
+            self.display_session_name,
             agent_state,
             model_badge,
             session_live,
-            tuple(file_mtimes),
+            file_mtimes,
             tuple(self.pending_echoes),
         )
         if render_signature == self.last_render_signature:
@@ -454,7 +437,7 @@ class InnerCoordinatorConsole(App[None]):
             else ("#0284c7" if agent_state == "running" else "#64748b")
         )
         header_text = Text(no_wrap=True)
-        header_text.append(f"{self.session_directory.name} / coordinator", style="bold #2563eb")
+        header_text.append(f"{self.display_session_name} / coordinator", style="bold #2563eb")
         if model_badge:
             header_text.append(f"  ·  {model_badge}", style="dim")
         header_text.append("  ·  ", style="dim")
@@ -464,6 +447,7 @@ class InnerCoordinatorConsole(App[None]):
         send_button = self.query_one("#btn-send-prompt", Button)
         prompt_input = self.query_one("#composer-input", Input)
         send_button.label = "发送" if is_zh else "Send"
+        prompt_input.placeholder = self.composer_placeholder()
         send_button.disabled = not session_live
         prompt_input.disabled = not session_live
 
@@ -479,6 +463,21 @@ class InnerCoordinatorConsole(App[None]):
         if rendered_body != self.last_rendered_body:
             self.last_rendered_body = rendered_body
             await self.rebuild_transcript_blocks(rendered_body)
+        if (
+            self.pending_echoes
+            and self.pending_echo_baseline_body is not None
+            and rendered_body != self.pending_echo_baseline_body
+        ):
+            self.clear_pending_echoes()
+            self.last_render_signature = (
+                self.language,
+                self.display_session_name,
+                agent_state,
+                model_badge,
+                session_live,
+                file_mtimes,
+                tuple(self.pending_echoes),
+            )
 
         pending_block = self.query_one("#pending-echo-block", Static)
         if self.pending_echoes:
@@ -534,9 +533,62 @@ class InnerCoordinatorConsole(App[None]):
         )
         if queued:
             prompt_input.value = ""
+            if not self.pending_echoes:
+                self.pending_echo_baseline_mtimes = self.collect_coordinator_file_mtimes()
+                self.pending_echo_baseline_body = self.last_rendered_body
             self.pending_echoes.append(prompt_value)
             await self.refresh_transcript()
             prompt_input.focus()
+
+
+class TranscriptFoldRow(Static):
+    """Clickable expandable/collapsible row for one prompt, reasoning block, or tool call."""
+
+    def __init__(
+        self,
+        fold_id: int,
+        summary_ansi: str,
+        detail_ansi_lines: list[str],
+        *,
+        expanded: bool,
+    ) -> None:
+        """Bind `fold_id`, summary text, detail lines, and initial `expanded` state."""
+        super().__init__("", classes="transcript-fold-row", markup=False)
+        self.fold_id = fold_id
+        self.summary_ansi = summary_ansi
+        self.detail_ansi_lines = detail_ansi_lines
+        self.expanded = expanded
+        self.refresh_row_content()
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Update `self.expanded` and re-render the fold summary and optional detail block."""
+        if self.expanded != expanded:
+            self.expanded = expanded
+            self.refresh_row_content()
+
+    def refresh_row_content(self) -> None:
+        """Render the `▸`/`▾` summary line plus indented detail lines when expanded."""
+        stripped_summary = (
+            self.summary_ansi[2:] if self.summary_ansi.startswith("  ") else self.summary_ansi
+        )
+        rendered = Text()
+        rendered.append(
+            "▾ " if self.expanded else "▸ ",
+            style="bold #0284c7" if self.expanded else "dim",
+        )
+        rendered.append_text(Text.from_ansi(stripped_summary))
+        if self.expanded and self.detail_ansi_lines:
+            for detail_line in self.detail_ansi_lines:
+                rendered.append("\n")
+                rendered.append_text(Text.from_ansi(detail_line))
+        self.update(rendered)
+
+    def on_click(self, event: Click) -> None:
+        """Toggle this fold row in place when clicked."""
+        event.stop()
+        app = self.app
+        if isinstance(app, InnerCoordinatorConsole):
+            app.toggle_fold(self.fold_id)
 
 
 def main(argv: list[str] | None = None) -> int:

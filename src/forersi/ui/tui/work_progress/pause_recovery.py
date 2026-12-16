@@ -35,12 +35,9 @@ __all__ = [
     "ACTIONABLE_PAUSE_KINDS",
     "PauseAlertResolution",
     "PauseAlertTarget",
-    "PauseBarSpec",
     "build_pause_bar_spec",
-    "compute_exhausted_budget_axes",
     "extend_paused_session_budget",
     "format_global_alert_metadata",
-    "resolve_child_pause_diagnostic",
     "resolve_pause_alert_targets",
     "resolve_sidebar_budget_attention",
 ]
@@ -167,7 +164,8 @@ def build_pause_bar_spec(
     headline = diagnostic.short_masthead or diagnostic.title
     if target.is_delegated:
         separator = "：" if is_chinese else ": "
-        headline = f"{target.session_directory.name}{separator}{headline}"
+        target_label = WorkflowRunner.display_session_name(target.session_directory)
+        headline = f"{target_label}{separator}{headline}"
 
     detail = ""
     if is_fault and diagnostic.detail and diagnostic.detail not in headline:
@@ -398,7 +396,8 @@ def format_global_alert_metadata(
     headline = diagnostic.short_masthead or diagnostic.title
     if target.is_delegated:
         separator = "：" if language == "zh" else ": "
-        headline = f"{target.session_directory.name}{separator}{headline}"
+        target_label = WorkflowRunner.display_session_name(target.session_directory)
+        headline = f"{target_label}{separator}{headline}"
     if len(headline) > 72:
         headline = f"{headline[:69]}..."
     return (kind, headline)

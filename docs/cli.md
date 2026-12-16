@@ -166,7 +166,7 @@ forersi stop --ssh user@gpu-server --session sglang-throughput
 ```
 
 - Uses a single persistent `ssh` stdio stream without opening server ports or installing extra daemons, transferring compressed JSON/Markdown deltas, atomic SQLite snapshots of `explorations/lineage.sqlite3`, and tail-bounded agent transcripts into `<user-state-dir>/remote_sessions/`.
-- Renders `Work progress`, interactive 2D graphs, high-DPI Matplotlib PNG charts, and saved member transcripts natively on your local terminal, and forwards local `Pause`, `Terminate`, `Resume`, and budget updates back to the remote session. Detaching or closing the local viewer leaves the remote server workflow running.
+- Renders `Work progress`, interactive 2D graphs, high-DPI Matplotlib PNG charts, and saved member transcripts natively on your local terminal, and forwards local `Pause`, `Terminate`, `Resume`, budget updates, and quota auto-resume preferences back to the remote session. Detaching or closing the local viewer leaves the remote server workflow running.
 
 ## Options
 

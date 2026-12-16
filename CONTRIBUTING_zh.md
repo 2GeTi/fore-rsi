@@ -25,13 +25,13 @@ uv tool install --python 3.13 -e .
 | --- | --- |
 | `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`LeadCheckerCheckpoint`、`BaseCoordinatorAgent`、`SharedCache`、`BaseAgent`、`TaskDefaultWorkflow`、`TaskInferenceWorkflow`、`RsiDefaultWorkflow`、`ForersiMaintainWorkflow`、`SidecarCheckerWorkflow`、`SidecarWatchdogWorkflow`、`SidecarKnowledgeWorkflow`、`SubworkflowBinding`、`SubworkflowResult`、`SessionMonitor`、`SessionSnapshot`、`KnowledgeTreeDiff`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`register_agent_tool` 及配置与状态类型）。 |
 | `src/forersi/cli/`、`main.py` | 命令行参数解析、合法性校验与顶层命令分发。 |
-| `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话路径绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
+| `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复编排（`host.py`）、会话文件锁、基于 SQLite 的会话路径绑定管理（`manager.py`：`list`、`stop`、`delete`），以及 `--ssh` 远程增量流同步与本地镜像管理（`remote_responder.py`、`remote_mirror.py`、`remote_ssh.py`）。 |
 | `src/forersi/workflow_runtimes/` | 与具体工作流无关的核心运行时和工作流加载器（`loader.py`：支持 AST 自动发现自声明 `workflow_name` 的内置工作流、`forersi.workflows` 入口点、含 `workflow.py` 的目录、`<file.py>[:ClassName]` 与 `module:ClassName`），包含 `BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`BaseCoordinatorAgent`、`SharedCache`、`SessionMonitor`、`KnowledgeTreeDiff`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports` 与 `KnowledgeBase`。 |
 | `src/forersi/workflows/` | 按四类正交职责组织的内置工作流：`task/`（`TaskDefaultWorkflow`，`--workflow task-default`；`TaskInferenceWorkflow`，`--workflow task-inference`）、`rsi/`（`RsiDefaultWorkflow`，`--workflow rsi-default`）、`maintain/`（`ForersiMaintainWorkflow`，`--workflow forersi-maintain`，配套 `.agents/skills/forersi-maintain/SKILL.md`）与 `sidecar/`（`SidecarCheckerWorkflow`，`--workflow sidecar-checker`；`SidecarWatchdogWorkflow`，`--workflow sidecar-watchdog`；`SidecarKnowledgeWorkflow`，`--workflow sidecar-knowledge`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 生成、基线对比汇总表与趋势图绘制。 |
 | `src/forersi/ui/tui/` | 终端工作区编排，以及基于 Textual 的 `Work progress` 界面（探索图、团队拓扑、概览、成本、消息空间与知识库）。 |
-| `src/forersi/utils/` | 跨工作流命名空间的分层 Jinja2 提示词模板渲染（`prompt_renderer.py`）与跨平台进程生命周期工具（`process.py`）。 |
+| `src/forersi/utils/` | 跨工作流命名空间的分层 Jinja2 提示词模板渲染（`prompt_renderer.py`）、原子安全文件写入（`paths.py`）与跨平台进程生命周期工具（`process.py`）。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游第三方 crate 与补丁）。 |
 | `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`ci-cd`）与示例任务。 |
 
@@ -55,7 +55,7 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-钩子会检查 YAML/JSON/TOML 格式、私钥残留、合并冲突、GitHub Actions 工作流（`actionlint`）、Python 语法、`ruff check` 与覆盖 macOS、Linux、Windows 三平台的 `ty check` 静态类型检查，并对 `terminal/Cargo.toml` 执行 `cargo fmt --check` 以及三平台目标的 `cargo clippy --tests -D warnings`，在单台开发机上即可拦住跨平台类型与条件编译问题。
+钩子会检查 YAML/JSON/TOML 格式、私钥残留、合并冲突、GitHub Actions 工作流（`actionlint`）、Python 语法、`ruff check`、覆盖 macOS、Linux、Windows 三平台的 `ty check` 静态类型检查与 `python -m forersi.workflows.maintain.craft_audit --strict` 代码与文档规范校验，并对 `terminal/Cargo.toml` 执行 `cargo fmt --check` 以及三平台目标的 `cargo clippy --tests -D warnings`，在单台开发机上即可拦住跨平台类型与条件编译问题。
 
 随后构建 wheel 包，在与 CI 一致的仓库外隔离环境中跑通端到端验证，并实际运行本次改动涉及的命令或工作流路径：
 
