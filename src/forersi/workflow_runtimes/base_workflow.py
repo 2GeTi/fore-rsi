@@ -998,6 +998,10 @@ class BaseWorkflow(ABC):
             return "auth_required"
         if raw == "paused":
             return raw
+        if raw == "sleeping" and (
+            agent.agent_runtime.is_entry_pane or agent.role_name == "Coordinator"
+        ):
+            return "ready"
         if (
             raw == "ready"
             and not agent.agent_runtime.is_entry_pane
@@ -1290,6 +1294,7 @@ class BaseWorkflow(ABC):
             max_attempts=max_attempts if max_attempts is not None else self.config.max_attempts,
             max_rounds_without_progress=self.config.max_rounds_without_progress,
             elastic_slots=self.config.elastic_slots,
+            auto_resume_on_quota_reset=self.config.auto_resume_on_quota_reset,
         )
         runner = WorkflowRunner(
             workflow_class=workflow_cls,

@@ -38,6 +38,8 @@ __all__ = [
 ]
 
 MAX_IDLE_RPC_CONNECTIONS = 8
+RPC_STREAM_READ_LIMIT_BYTES = 16 * 1024 * 1024
+ARGV_DORMANT_TEXT_CHAR_CAP = 16_384
 REQUEST_SEQUENCE = count(1)
 
 
@@ -179,7 +181,9 @@ async def subscribe_terminal_events(
     if sys.platform == "win32" or not can_subscribe_terminal_events(session):
         return
     socket_path = terminal_socket_path(session)
-    reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
+    reader, writer = await asyncio.open_unix_connection(
+        str(socket_path), limit=RPC_STREAM_READ_LIMIT_BYTES
+    )
     conn = TerminalRpcConnection(reader, writer)
     try:
         await conn.request(
@@ -347,8 +351,8 @@ async def ensure_terminal_pane(
         if dormant:
             arguments.append("--dormant")
         if dormant_text is not None:
-            # Clamp CLI argv fallback well below Windows CreateProcess 32 KiB command-line cap.
-            clipped = dormant_text[-16_384:] if len(dormant_text) > 16_384 else dormant_text
+            # Clamp CLI argv fallback below Windows CreateProcess 32 KiB cap on whole-line boundaries.
+            clipped = clip_dormant_text_for_argv(dormant_text, ARGV_DORMANT_TEXT_CHAR_CAP)
             arguments.extend(["--dormant-text", clipped])
         if environment:
             for name, value in sorted(environment.items()):
@@ -387,6 +391,36 @@ async def report_terminal_metadata(
     await run_terminal(arguments, session, capture_output=True)
 
 
+def clip_dormant_text_for_argv(
+    dormant_text: str,
+    max_chars: int = ARGV_DORMANT_TEXT_CHAR_CAP,
+) -> str:
+    """Clip `dormant_text` to `max_chars` preserving line-0 header and whole OSC-777 lines."""
+    if len(dormant_text) <= max_chars:
+        return dormant_text
+    lines = dormant_text.splitlines()
+    if not lines:
+        return ""
+    header_count = 2 if len(lines) >= 2 and not lines[1] else 1
+    header_lines = lines[:header_count]
+    header_block = "\n".join(header_lines)
+    remaining_budget = max_chars - len(header_block) - 2
+    if remaining_budget <= 0:
+        return header_lines[0][:max_chars]
+    selected_tail: list[str] = []
+    used_chars = 0
+    for line in reversed(lines[header_count:]):
+        addition = len(line) + 1
+        if used_chars + addition > remaining_budget:
+            if not selected_tail and not line.startswith("\x1b]777;fold;"):
+                selected_tail.append(line[-remaining_budget:])
+            break
+        selected_tail.append(line)
+        used_chars += addition
+    selected_tail.reverse()
+    return "\n".join([*header_lines, *selected_tail]) + "\n"
+
+
 def terminal_socket_path(session: str) -> Path:
     """Return the local JSON control socket path (`herdr.sock`) for `session`."""
     return user_state_dir() / "sessions" / session / "herdr.sock"
@@ -396,7 +430,9 @@ async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnect
     """Open `socket_path` and negotiate persistent multi-request keepalive framing via `ping`."""
     if sys.platform == "win32":
         raise OSError("Unix domain socket RPC is not available on Windows.")
-    reader, writer = await asyncio.open_unix_connection(str(socket_path), limit=2 * 1024 * 1024)
+    reader, writer = await asyncio.open_unix_connection(
+        str(socket_path), limit=RPC_STREAM_READ_LIMIT_BYTES
+    )
     conn = TerminalRpcConnection(reader, writer)
     try:
         pong = await conn.request("ping", {"keepalive": True})

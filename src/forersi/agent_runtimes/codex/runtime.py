@@ -632,6 +632,97 @@ class CodexAgentRuntime(AgentRuntime):
         return options
 
     @classmethod
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+        """Reconcile relocated `member-*.id` files against `codex_threads` and local rollout files."""
+        codex_directory = cls.harness_dir(workflow_directory)
+        if not codex_directory.is_dir():
+            return
+        resolved_workflow = workflow_directory.resolve()
+        codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+        owned_sessions = codex_directory / "sessions"
+        seen_records: set[str] = set()
+
+        for id_file in sorted(codex_directory.glob("member-*.id")):
+            seen_records.add(id_file.name)
+            try:
+                saved_thread_id = id_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            with open_thread_index() as index:
+                row = index.execute(
+                    "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+                    "WHERE workflow = ? AND member = ?",
+                    (str(resolved_workflow), id_file.name),
+                ).fetchone()
+            registered_id = row[0] if row is not None else None
+            has_rollout = False
+            if saved_thread_id and registered_id == saved_thread_id and row is not None:
+                thread = CodexThread(
+                    id=saved_thread_id,
+                    rollout=Path(row[1]) / "sessions",
+                    home=Path(row[1]),
+                    sqlite_home=Path(row[2]),
+                    log_dir=row[3],
+                )
+                has_rollout = bool(thread.record_files())
+            if saved_thread_id and registered_id == saved_thread_id and has_rollout:
+                continue
+
+            if row is not None:
+                archive_member_thread(resolved_workflow, id_file)
+            elif saved_thread_id:
+                history_home = (
+                    codex_directory
+                    if (
+                        owned_sessions.is_dir()
+                        and any(owned_sessions.rglob(f"*{saved_thread_id}*.jsonl"))
+                    )
+                    else codex_home
+                )
+                with open_thread_index() as index:
+                    foreign_owner = index.execute(
+                        "SELECT 1 FROM codex_threads WHERE thread_id = ? AND workflow != ? "
+                        "UNION ALL "
+                        "SELECT 1 FROM codex_thread_history WHERE thread_id = ? AND workflow != ? "
+                        "UNION ALL "
+                        "SELECT 1 FROM codex_subagent_threads WHERE thread_id = ? AND workflow != ? "
+                        "LIMIT 1",
+                        (
+                            saved_thread_id,
+                            str(resolved_workflow),
+                            saved_thread_id,
+                            str(resolved_workflow),
+                            saved_thread_id,
+                            str(resolved_workflow),
+                        ),
+                    ).fetchone()
+                    if foreign_owner is None:
+                        index.execute(
+                            "INSERT OR IGNORE INTO codex_thread_history "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(resolved_workflow),
+                                id_file.name,
+                                saved_thread_id,
+                                str(history_home),
+                                str(history_home),
+                                None,
+                            ),
+                        )
+                with suppress(OSError):
+                    id_file.unlink(missing_ok=True)
+
+        with open_thread_index() as index:
+            orphan_rows = index.execute(
+                "SELECT member FROM codex_threads WHERE workflow = ?",
+                (str(resolved_workflow),),
+            ).fetchall()
+        for (member_record_name,) in orphan_rows:
+            if member_record_name not in seen_records:
+                archive_member_thread(resolved_workflow, codex_directory / str(member_record_name))
+
+    @classmethod
     async def is_authenticated(cls, executable: Path) -> bool:
         """Check local Codex credentials/config first, falling back to a short-lived `CodexAppServer`."""
         if codex_home := os.environ.get("CODEX_HOME"):

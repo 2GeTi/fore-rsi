@@ -1,0 +1,22 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Maintainer Step 5 (Dedicated Module Decomposition, Ownership & Top-Down Architecture Self-Audit) for revision {{ revision }} (`{{ task_file }}`).
+- Active candidate `#{{ implementation.candidate_id }}` worktree: `{{ active_worktree_path | default(repository_root) }}`
+{% if implementation.touched_or_reviewed_files is defined and implementation.touched_or_reviewed_files %}- Touched/reviewed worktree files: `{{ implementation.touched_or_reviewed_files | tojson }}`
+{% endif %}{% if plan is defined and plan.superseded_paths_to_delete is defined and plan.superseded_paths_to_delete %}- Planned superseded deletions: `{{ plan.superseded_paths_to_delete | tojson }}`
+{% endif %}{% if craft_telemetry is defined and craft_telemetry %}- Surface AST pre-check (`craft_audit` floor only — never trust `0` advisories as proof of clean architecture):
+```text
+{{ craft_telemetry }}
+```
+{% endif %}
+Do NOT trust your Step-4 summary or treat `0` advisories in `craft_telemetry` as architectural sign-off. Open and read complete modified, added, and owning `.py` / `.rs` / `.j2` files and `git diff` directly inside `{{ active_worktree_path | default(repository_root) }}` (`inspected_complete_modules`) and fix any structural flaw in place (`evolve` mode) BEFORE moving to Step 6:
+1. Resolve every `[VIOLATION]` item in `craft_telemetry` immediately in place (`_foo` private helpers, missing SPDX headers, broken `.j2` templates, invalid `knowledge_base/` trees, `__pycache__`-only ghost folders, `**` bold emphasis in repo docs, or undeleted `plan.superseded_paths_to_delete`). The runtime validator re-runs `craft_audit` on submission and blocks `{{ step_tool }}` until hard violations reach `0` in `evolve` mode.
+2. Audit decomposition boundaries (`single_owner_decomposition_check`) and resolve or justify every `[ADVISORY]` item (`advisory_resolutions`):
+   - Split multi-responsibility god-files strictly along single state/decision ownership (cohesive state-owning classes, one-way Python sub-modules, or Rust `<module>/{mod.rs, ...}` packages), and lift shared parsers, cycle-checkpoint runners (`ResumableCycleSession`), or dual UI chrome blocks into one single owner.
+   - Eliminate anti-patterns of mechanical file-chopping: merge back fragmented single-caller helper files that own no state boundary, delete 1-line thin forwarding shells (`host.foo(self) -> helper_foo(self)`), replace parallel mutable `dict` parameters with one cohesive owner class, break reverse `TYPE_CHECKING` host callbacks (`host -> helper -> host`), and move direct mutations of another module's persistence files back to that persistence file's single owner.
+3. Audit top-down human reading order, naming, and lifecycle contracts (`top_down_order_and_contracts_check`): verify primary state-owning classes and public entry functions appear on screen 1 ahead of stage helpers across Python and Rust, every function/parameter/local variable uses complete unabbreviated domain names (never `sdir`, `wg`, `cur`, `hb`), and multi-stage lifecycle/handshake functions carry standalone English docstrings with code-aligned ASCII flow diagrams (`-->`, `+--`, `+->`).
+
+Submit `{{ step_tool }}` (leaving `unresolved_architecture_defects=[]` in `evolve` mode only after fixing every structural flaw in place).

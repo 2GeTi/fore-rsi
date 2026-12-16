@@ -1,0 +1,15 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Watchdog Review #{{ review_number }} — Step 3/4 (Deep Excavation Across Untouched Roles & Earlier Records) for task revision {{ revision }} (`{{ task_file }}`).
+- {% if target_session_dir is defined and target_session_dir %}Target session root: `{{ target_session_dir }}` ({% else %}Mode: {% endif %}`attached_companion={{ (is_attached | default(true)) | tojson }}`{% if target_session_dir is defined and target_session_dir %}){% endif %}
+{% if evidence is defined and evidence and evidence.discovered_issues is defined and evidence.discovered_issues %}- Step-1 discovered issues: `{{ evidence.discovered_issues | tojson }}`
+{% endif %}{% if diagnosis is defined and diagnosis and diagnosis.discovered_issues is defined and diagnosis.discovered_issues %}- Step-2 discovered issues: `{{ diagnosis.discovered_issues | tojson }}`
+{% endif %}{% if feedback is defined and feedback %}- Feedback: {{ feedback }}
+{% endif %}
+
+Core rule — finding ANY single problem proves earlier sweeps likely missed sibling issues across collaborating roles or earlier nodes, and you must inspect underlying files directly rather than trusting `record.md` or earlier step notes:
+1. Open and inspect untouched role transcripts (`runtime/harnesses/` and `subworkflows/*/runtime/harnesses/`), earlier node raw `artifacts/` and checkouts/patches, `shared/` scripts, and `<target_session>/knowledge_base/` entries on disk right now (`additional_inspected_paths`—never derived `report.md`/`record.md` summaries alone).
+2. Identify every missed sibling flaw or overstated negative `knowledge_base/` claim (`earlier_missed_issues`), trace the deeper structural root cause (`deeper_root_cause`), and list the concrete Step-4 actions (`planned_actions`: `invalidate_measurements`, `nudges`, `{{ stage_tool }}` `knowledge_base/` repairs, and—when `attached_companion=true`—`requested_directions`, queue cancellations, or quota/resource updates) before submitting `{{ step_tool }}`.

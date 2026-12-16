@@ -338,8 +338,8 @@ impl App {
             .terminals
             .get(terminal_id)
             .filter(|t| t.dormant && t.restore_error.is_none())?;
-        let raw = terminal.dormant_text.as_deref().unwrap_or("");
-        let inner_rect = terminal
+        let raw = terminal.effective_dormant_text().unwrap_or("");
+        let pane_area = terminal
             .dormant_inner_rect()
             .or_else(|| {
                 self.state
@@ -347,24 +347,32 @@ impl App {
                     .pane_infos
                     .iter()
                     .find(|info| info.id == pane_id)
-                    .map(|info| info.inner_rect)
+                    .map(|info| {
+                        ratatui::layout::Rect::new(
+                            info.inner_rect.x,
+                            info.inner_rect.y,
+                            info.inner_rect
+                                .width
+                                .saturating_add(u16::from(info.scrollbar_rect.is_some())),
+                            info.inner_rect.height,
+                        )
+                    })
                     .filter(|rect| rect.width > 0 && rect.height > 0)
             })
             .unwrap_or_else(|| {
                 let area = self.state.new_pane_area();
-                let fallback = if area.width > 0 && area.height > 0 {
+                if area.width > 0 && area.height > 0 {
                     area
                 } else {
                     ratatui::layout::Rect::new(0, 0, 80, 24)
-                };
-                let (inner, _, _) = crate::ui::dormant_pane_layout_and_metrics(
-                    raw,
-                    fallback,
-                    self.state.pane_scrollbars,
-                    terminal.dormant_scroll_offset,
-                );
-                inner
+                }
             });
+        let (inner_rect, _, _) = crate::ui::dormant_pane_layout_and_metrics(
+            raw,
+            pane_area,
+            self.state.pane_scrollbars,
+            terminal.dormant_scroll_offset,
+        );
         Some((terminal, raw, inner_rect))
     }
 

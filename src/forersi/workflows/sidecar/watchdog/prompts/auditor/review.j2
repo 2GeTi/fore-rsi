@@ -3,22 +3,26 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Watchdog review #{{ review_number }} for task revision {{ revision }} (`{{ task_file }}`).
-- Target session root: `{{ target_session_dir }}` (`attached_companion={{ is_attached | tojson }}`)
-- Wake reasons: `{{ wake_reasons | list | tojson }}`
-- Draft report path (write full Markdown review here before submitting): `{{ draft_report_path }}`
-{% if target_snapshot %}- Target session snapshot: `{{ target_snapshot | tojson }}`
-{% endif %}{% if live_queues %}- Live queue & streak telemetry: `{{ live_queues | tojson }}`
-{% endif %}- Target session paths, recent nodes, usage, resets, & transcripts: `{{ target_context | tojson }}`
-{% if active_staged_candidate_id %}- Active staged knowledge batch: `#{{ active_staged_candidate_id }}`
-{% endif %}{% if staged_items %}Staged knowledge batches:
+Watchdog Review #{{ review_number }} — Step 4/4 (Write Report & Commit Oversight Action) for task revision {{ revision }} (`{{ task_file }}`).
+- Target session root: `{{ target_session_dir }}` (`attached_companion={{ (is_attached | default(true)) | tojson }}`)
+- Draft report path (write full plain-language Markdown review here before submitting): `{{ draft_report_path }}`
+{% if target_snapshot is defined and target_snapshot %}- Target session snapshot: `{{ target_snapshot | tojson }}`
+{% endif %}{% if live_queues is defined and live_queues %}- Live queue & streak telemetry: `{{ live_queues | tojson }}`
+{% endif %}{% if target_context is defined and target_context %}- Target session paths, recent nodes, usage, resets, & transcripts: `{{ target_context | tojson }}`
+{% endif %}{% if evidence is defined and evidence and evidence.inaccurate_node_ids is defined and evidence.inaccurate_node_ids %}- Step-1 `inaccurate_node_ids`: `{{ evidence.inaccurate_node_ids | tojson }}`
+{% endif %}{% if diagnosis is defined and diagnosis and ((diagnosis.unmerged_leader_ids is defined and diagnosis.unmerged_leader_ids) or (diagnosis.stagnating_in_shallow_tweaks is defined and diagnosis.stagnating_in_shallow_tweaks)) %}- Step-2 synthesis/plateau flags: `unmerged_leader_ids={{ (diagnosis.unmerged_leader_ids | default([])) | tojson }}`, `stagnating_in_shallow_tweaks={{ (diagnosis.stagnating_in_shallow_tweaks | default(false)) | tojson }}`
+{% endif %}{% if excavation is defined and excavation and excavation.planned_actions is defined and excavation.planned_actions %}- Step-3 planned actions: `{{ excavation.planned_actions | tojson }}`
+{% endif %}{% if active_staged_candidate_id is defined and active_staged_candidate_id %}- Active staged knowledge batch: `#{{ active_staged_candidate_id }}`
+{% endif %}{% if staged_items is defined and staged_items %}Staged knowledge batches:
 {% for item in staged_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, dir=`{{ item.code_workspace_path }}`)
-{% endfor %}{% endif %}{% if feedback %}
+{% endfor %}{% endif %}{% if feedback is defined and feedback %}
 `Checker` or operator feedback:
 {{ feedback }}
 {% endif %}
 
-Re-anchor this review on primary evidence, physical-limit ambition, evaluation parity, and high-velocity turnaround:
-1. Inspect primary `agent_conversations` (`coordinator_transcript_paths`), `operator_intent_path`, `nodes_summary`, `lineage.sqlite3`, `shared/`, `disk_free_gib`, and raw `artifacts/`: extrapolate sibling expectations from any operator dialogue and re-verify all accumulated items; verify `#0` and candidate runs complete the full workload without timeout truncation or preset target caps and that fixable failed runs are repaired and re-evaluated rather than abandoned; verify `target_profile.md` grounds the team on real external papers and runnable community baselines toward original high-ceiling mechanisms; and verify `experiment_runbook.md` + `shared/` harnesses enforce host locks, warm reuse, low host CPU/SSD overhead, and fast screening funnels.
-2. Break local-optimum plateaus, balance composite bottlenecks and hardware queues, and maintain knowledge hygiene: prioritize substantive target-metric and accuracy breakthroughs over vanity slot-utilization percentages (idle compute slots while Explorers construct deep algorithmic, mathematical, or architectural mechanisms cost nothing—never impose mechanical minute caps or rush shallow patches just to fill idle Experimenters; intervene only when lanes crowd one sub-goal while higher-sensitivity composite bottlenecks sit untouched or when queued experiments wait on under-provisioned slots); when consecutive settled nodes stall or cluster around flag sweeps and micro-tweaks on a locally saturated representation, diagnose the structural ceiling holding the current leader back and issue `requested_directions` that shift lanes onto higher-ceiling editable foundations, deeper algorithmic/system redesigns, and coordinated `adopted_conditions=[]` stepping-stone synthesis rather than passive observation. Compare `experiment_unit_seconds` and live queue wait times against `experiment_resources.units` and `Explorer`/`Experimenter` quotas; prune or scope overstated `knowledge_base/` impossibility claims that block valid alternative designs (staging any `knowledge_base/` additions, merges, or removals via `{{ stage_tool }}`); and prompt multi-parent synthesis whenever complementary `mature` leaves accumulate unmerged.
-3. Write your concise evidence-backed review to `{{ draft_report_path }}` (opening with a 2–3 sentence plain-language executive summary before detailed diagnostics so operators can scan key findings in seconds), choose `next_review_after_seconds` and `wake_after_settled_nodes` matched to the active evaluation cadence, and call `{{ tool }}(action='observe' | 'intervene', ...)`.
+Re-anchor Step 4 on zero-human-babysitting whole-session ownership:
+1. Write your direct, plain-language Markdown review to `{{ draft_report_path }}` (opening with a 3-bullet executive takeaway any reader grasps in 10 seconds—what advanced, what bottleneck or readability/evaluation defect is dragging the run, and what concrete action follows—free of filler praise, coined noun pileups, and AI buzzwords), and if `knowledge_base/` entries are overstated or unreadable jargon walls, stage crisp plain-language repairs via `{{ stage_tool }}`.
+2. Convert every issue uncovered in Steps 1–3 into concrete action—never submitting a passive empty `observe`:
+   - If `inaccurate_node_ids` includes nodes with distorted active `valid`/`reference` measurements, submit `action='intervene'` with `invalidate_measurements` covering them (for unmeasured/qualitative `design` nodes, send concrete repair `nudges` and—when `attached_companion=true`—`requested_directions`).
+   - When `attached_companion=true` and `unmerged_leader_ids` or `stagnating_in_shallow_tweaks` holds, enqueue explicit multi-parent synthesis or two-step foundation-relay items in `requested_directions`, send sharp technical `nudges` to working teammates (`explorers/explorer-<k>`, `experimenters/experimenter-<k>`), and cancel duplicate unstarted queue items or rebalance quotas/resources via `action='intervene'` when warranted (when `attached_companion=false`, standalone mode supports `nudges`, `invalidate_measurements`, and `staged_knowledge_candidate_id` only).
+3. Choose `next_review_after_seconds` and `wake_after_settled_nodes`, and call `{{ tool }}(action='observe' | 'intervene', ...)`.

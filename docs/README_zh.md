@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # ForeRSI 文档索引
 
 [English](README.md) | 简体中文

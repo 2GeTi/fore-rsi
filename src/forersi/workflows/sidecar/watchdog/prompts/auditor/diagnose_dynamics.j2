@@ -1,0 +1,19 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Watchdog Review #{{ review_number }} — Step 2/4 (4-Dimension Research Dynamics & Synthesis Diagnosis) for task revision {{ revision }} (`{{ task_file }}`).
+- {% if target_session_dir is defined and target_session_dir %}Target session root: `{{ target_session_dir }}` ({% else %}Mode: {% endif %}`attached_companion={{ (is_attached | default(true)) | tojson }}`{% if target_session_dir is defined and target_session_dir %}){% endif %}
+{% if evidence is defined and evidence and evidence.discovered_issues is defined and evidence.discovered_issues %}- Step-1 discovered issues: `{{ evidence.discovered_issues | tojson }}`
+{% endif %}{% if live_queues is defined and live_queues %}- Live queue & streak telemetry: `{{ live_queues | tojson }}`
+{% endif %}{% if target_context is defined and target_context %}- Target session context: `{{ target_context | tojson }}`
+{% endif %}
+
+Do NOT rely on `report.md`, `frontier_brief.md`, or Step-1 summary notes alone—inspect `lineage.sqlite3`, `shared/` scripts, `runtime/agent_states.json`, and candidate `workspaces/` / `workspace.patch` directly across all four research-velocity dimensions against the task's true ceiling:
+1. Frontier depth vs. shallow micro-tweak spinning (`frontier_depth_and_plateau_diagnosis`, `stagnating_in_shallow_tweaks`): check whether settled nodes advance root bottlenecks toward the task's true performance, generalization, or design ceiling or cluster around minor parameter or cosmetic micro-edits.
+2. Unmerged component leaders (`unmerged_component_synthesis_diagnosis`, `unmerged_leader_ids`): check whether distinct `mature` nodes lead different conditions/sub-objectives or hold verified fast-screen (`reference`) wins not yet synthesized into one unified trunk.
+3. Screening speed & two-step foundation relays (`screening_speed_and_relay_diagnosis`): check whether slow unscreened evaluations or checks need seconds-to-minute `shared/` fast screens or two-step decomposition (Step 1: land a clean `adopted_conditions=[]` `mature` foundation; Step 2: branch from it for the target jump).
+4. Execution/resource utilization, role quotas, disk headroom & code/report craft (`resource_quota_and_craft_diagnosis`): compare active execution utilization (when resources are configured) against `Explorer`/`Experimenter` quotas, check SSD headroom and duplicate queue items, and inspect candidate checkouts/reports for monkey-patches, `_foo` clutter, or AI buzzwords.
+
+Record every concrete problem spotted in `discovered_issues` and submit `{{ step_tool }}`.

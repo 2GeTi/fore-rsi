@@ -13,7 +13,11 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
-from forersi.agent_runtimes.installation import find_installed_cli
+from forersi.agent_runtimes.account_profiles import (
+    AUTH_PROBE_CACHE_FILENAME,
+    inspect_local_harness_account,
+    read_json_dict,
+)
 from forersi.config import CanonicalHarness, user_state_dir
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
@@ -35,7 +39,6 @@ __all__ = [
 ]
 
 CANCELLED_SIGN_IN = "forersi: Sign-in was not completed; session was not started."
-AUTH_PROBE_CACHE_FILENAME = "auth_probe_cache.json"
 AUTH_PROBE_CACHE_TTL_SECONDS = 1800.0
 STANDBY_HARNESS_MODELS: tuple[tuple[CanonicalHarness, str, str], ...] = (
     ("codex", "gpt-5.4", "gpt-5.4"),
@@ -225,13 +228,7 @@ def stat_mtime_ns(path: Path) -> int:
 
 def read_auth_probe_cache(cache_file: Path) -> dict[str, object]:
     """Read `auth_probe_cache.json`, returning an empty dict when absent or malformed."""
-    if not cache_file.is_file():
-        return {}
-    try:
-        parsed = json.loads(cache_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return read_json_dict(cache_file)
 
 
 def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
@@ -242,64 +239,5 @@ def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> N
 
 def has_fast_local_harness_credentials(harness_key: str) -> tuple[bool, bool]:
     """Return `(cli_installed, has_local_credentials)` in `<3ms` without spawning subprocesses."""
-    home = Path.home()
-    state_dir = user_state_dir()
-    if harness_key in ("agy", "antigravity"):
-        exe = find_installed_cli(
-            "agy",
-            home / ".local" / "bin" / ("agy.cmd" if os.name == "nt" else "agy"),
-        )
-        agy_stamp = read_auth_probe_cache(state_dir / "agy_headless_auth.json")
-        probe_cache = read_auth_probe_cache(state_dir / AUTH_PROBE_CACHE_FILENAME)
-        has_stamp_ok = any(
-            isinstance(v, Mapping) and v.get("status") == "ok" for v in agy_stamp.values()
-        )
-        has_unauth = any(
-            isinstance(v, Mapping) and v.get("status") == "unauthenticated"
-            for v in agy_stamp.values()
-        )
-        has_cache_ok = any(str(k).startswith("agy:") for k in probe_cache)
-        has_cli_state = (home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt").is_file()
-        has_env = bool(
-            os.environ.get("AGY_ADC_AUTH", "").lower() == "true" or os.environ.get("GEMINI_API_KEY")
-        )
-        signed_in = has_env or ((has_stamp_ok or has_cache_ok or has_cli_state) and not has_unauth)
-        return (exe is not None, exe is not None and signed_in)
-
-    if harness_key == "codex":
-        exe = find_installed_cli(
-            "codex",
-            home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
-        )
-        codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex")).expanduser()
-        auth_data = read_auth_probe_cache(codex_home / "auth.json")
-        auth_mode = str(auth_data.get("auth_mode") or "").strip().lower()
-        tokens = auth_data.get("tokens")
-        has_oauth = auth_mode == "chatgpt" or (isinstance(tokens, Mapping) and bool(tokens))
-        has_apikey = bool(auth_data.get("OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY"))
-        return (exe is not None, has_oauth or has_apikey)
-
-    if harness_key == "claude":
-        exe = find_installed_cli(
-            "claude",
-            home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
-        )
-        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-        claude_cfg = (
-            Path(cfg_dir).expanduser() / ".claude.json" if cfg_dir else (home / ".claude.json")
-        )
-        cdata = read_auth_probe_cache(claude_cfg)
-        oauth = cdata.get("oauthAccount")
-        has_oauth = isinstance(oauth, Mapping) and bool(
-            oauth.get("accountUuid") or oauth.get("emailAddress")
-        )
-        has_apikey = bool(os.environ.get("ANTHROPIC_API_KEY"))
-        return (exe is not None, has_oauth or has_apikey)
-
-    from forersi.agent_runtimes.pi.runtime import has_local_pi_credentials
-
-    exe = find_installed_cli(
-        "pi",
-        home / ".pi" / "agent" / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
-    )
-    return (exe is not None, exe is not None and has_local_pi_credentials({}))
+    snapshot = inspect_local_harness_account(harness_key)
+    return (snapshot.cli_installed, snapshot.signed_in)

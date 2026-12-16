@@ -90,21 +90,7 @@ impl App {
                     if has_runtime || !terminal.dormant {
                         terminal.suspend_for_dormant(params.dormant_text);
                     } else if let Some(next_text) = params.dormant_text {
-                        let prev_len = terminal.dormant_text.as_ref().map_or(0, String::len);
-                        if next_text.len() < prev_len {
-                            terminal.dormant_scroll_offset = 0;
-                        } else if terminal.dormant_scroll_offset > 0 && next_text.len() > prev_len {
-                            let prev_lines = terminal
-                                .dormant_text
-                                .as_deref()
-                                .map_or(0, |s| s.bytes().filter(|&b| b == b'\n').count());
-                            let next_lines = next_text.bytes().filter(|&b| b == b'\n').count();
-                            terminal.dormant_scroll_offset = terminal
-                                .dormant_scroll_offset
-                                .saturating_add(next_lines.saturating_sub(prev_lines));
-                        }
-                        terminal.dormant_text = Some(next_text);
-                        terminal.revision = terminal.revision.saturating_add(1);
+                        terminal.update_dormant_text(next_text);
                     }
                     if let Some(label) = params.label {
                         terminal.set_manual_label(label.clone());
@@ -313,9 +299,7 @@ impl App {
         };
         self.terminal_runtimes.insert(terminal_id.clone(), runtime);
         if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
-            terminal.dormant = false;
-            terminal.dormant_text = None;
-            terminal.dormant_scroll_offset = 0;
+            terminal.clear_dormant_state();
             terminal.cwd = cwd;
             if !params.argv.is_empty() {
                 terminal.launch_argv = Some(params.argv.clone());
@@ -558,17 +542,71 @@ impl App {
             .and_then(|ws| ws.pane_state(pane_id))
             .map(|p| p.attached_terminal_id.clone())
         {
+            let pane_scrollbars = self.state.pane_scrollbars;
+            let view_pane_area = self
+                .state
+                .view
+                .pane_infos
+                .iter()
+                .find(|info| info.id == pane_id)
+                .map(|info| {
+                    ratatui::layout::Rect::new(
+                        info.inner_rect.x,
+                        info.inner_rect.y,
+                        info.inner_rect
+                            .width
+                            .saturating_add(u16::from(info.scrollbar_rect.is_some())),
+                        info.inner_rect.height,
+                    )
+                })
+                .filter(|rect| rect.width > 0 && rect.height > 0);
             let Some(terminal) = self
                 .state
                 .terminals
                 .get_mut(&terminal_id)
-                .filter(|t| t.dormant && t.dormant_text.is_some())
+                .filter(|t| t.dormant && t.effective_dormant_text().is_some())
             else {
                 return pane_not_found(id, &params.pane_id);
             };
-            if terminal.dormant_scroll_offset != requested_offset {
-                terminal.dormant_scroll_offset = requested_offset;
-                terminal.revision = terminal.revision.saturating_add(1);
+            let rect = terminal
+                .dormant_inner_rect()
+                .or(view_pane_area)
+                .unwrap_or_else(|| ratatui::layout::Rect::new(0, 0, 80, 24));
+            let mut mutated = false;
+            if let Some(raw) = terminal.effective_dormant_text().map(str::to_owned) {
+                let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
+                    &raw,
+                    rect,
+                    pane_scrollbars,
+                    requested_offset,
+                );
+                let clamped = metrics.offset_from_bottom;
+                if terminal.dormant_scroll_offset != clamped {
+                    terminal.dormant_scroll_offset = clamped;
+                    terminal.revision = terminal.revision.saturating_add(1);
+                    mutated = true;
+                }
+                if terminal.maybe_expand_dormant_history(
+                    metrics.offset_from_bottom,
+                    metrics.max_offset_from_bottom,
+                    metrics.viewport_rows,
+                ) {
+                    if requested_offset > metrics.max_offset_from_bottom {
+                        if let Some(expanded_raw) = terminal.effective_dormant_text() {
+                            let (_, _, expanded_metrics) =
+                                crate::ui::dormant_pane_layout_and_metrics(
+                                    expanded_raw,
+                                    rect,
+                                    pane_scrollbars,
+                                    requested_offset,
+                                );
+                            terminal.dormant_scroll_offset = expanded_metrics.offset_from_bottom;
+                        }
+                    }
+                    mutated = true;
+                }
+            }
+            if mutated {
                 self.render_dirty.request_generic();
                 self.render_notify.notify_one();
             }
@@ -1990,7 +2028,7 @@ impl App {
         };
         let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
             if let Some(terminal) = self.pane_terminal(ws_idx, pane_id).filter(|t| t.dormant) {
-                let raw = terminal.dormant_text.as_deref().unwrap_or("");
+                let raw = terminal.effective_dormant_text().unwrap_or("");
                 let text = if params.strip_ansi {
                     strip_ansi_codes(raw)
                 } else {
@@ -3159,8 +3197,8 @@ mod tests {
             "sel-1".into(),
             PaneSelectionReadParams {
                 pane_id: public_pane_id.clone(),
-                anchor: crate::api::schema::PaneTextPoint { row: 2, col: 0 },
-                cursor: crate::api::schema::PaneTextPoint { row: 2, col: 17 },
+                anchor: crate::api::schema::PaneTextPoint { row: 2, col: 2 },
+                cursor: crate::api::schema::PaneTextPoint { row: 2, col: 19 },
                 content_revision: Some(14),
             },
         );
@@ -3187,7 +3225,7 @@ mod tests {
             motion_ok.result,
             ResponseResult::PaneCopyMotion {
                 pane_id: public_pane_id.clone(),
-                cursor: crate::api::schema::PaneTextPoint { row: 3, col: 22 },
+                cursor: crate::api::schema::PaneTextPoint { row: 3, col: 24 },
                 content_revision: 14,
             }
         );

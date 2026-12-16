@@ -23,6 +23,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 
+from forersi.agent_runtimes.account_profiles import (
+    PI_AMBIENT_KEY_ENV_VARS,
+    has_local_pi_credentials,
+)
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
     run_auth_probe,
@@ -842,44 +846,6 @@ def parse_pi_ephemeral_jsonl(
         cache_write_tokens=cw,
         output_tokens=out,
         provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
-    )
-
-
-PI_AMBIENT_KEY_ENV_VARS = (
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "XAI_API_KEY",
-    "MISTRAL_API_KEY",
-    "GROQ_API_KEY",
-    "DEEPSEEK_API_KEY",
-)
-
-
-def has_local_pi_credentials(environment: dict[str, str]) -> bool:
-    """Return `True` when Pi's `auth.json` or standard provider env vars already hold credentials."""
-    merged_env = os.environ | environment
-    if any(merged_env.get(name, "").strip() for name in PI_AMBIENT_KEY_ENV_VARS):
-        return True
-    override = merged_env.get("PI_CODING_AGENT_DIR")
-    profile_dir = (
-        Path(override).expanduser().absolute() if override else Path.home() / ".pi" / "agent"
-    )
-    auth_file = profile_dir / "auth.json"
-    if not auth_file.is_file():
-        return False
-    try:
-        parsed = json.loads(auth_file.read_bytes())
-    except (OSError, ValueError):
-        return False
-    if not isinstance(parsed, dict):
-        return False
-    return any(
-        (isinstance(val, str) and bool(val.strip()))
-        or (isinstance(val, dict) and any(bool(v) for v in val.values()))
-        for val in parsed.values()
     )
 
 

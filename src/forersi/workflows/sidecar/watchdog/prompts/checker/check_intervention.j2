@@ -5,12 +5,12 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 Audit `Auditor`'s proposed high-impact intervention for task revision {{ revision }} (`{{ task_file }}`).
 - Target session root: `{{ target_session_dir }}`
-- Draft review report: `{{ draft_report_path }}`
-- Proposed `WatchdogAuditDecision`: `{{ decision | tojson }}`
-{% if staged_kb_dir %}- Staged `knowledge_base/` directory: `{{ staged_kb_dir }}` (target `knowledge_base/`: `{{ target_kb_dir }}`)
-{% endif %}{% if tree_diff %}
+- Auditor draft review report (untrusted claim under audit): `{{ draft_report_path }}`
+- Proposed `WatchdogAuditDecision` (untrusted): `{{ decision | tojson }}`
+{% if staged_kb_dir is defined and staged_kb_dir %}- Staged `knowledge_base/` directory: `{{ staged_kb_dir }}` (target `knowledge_base/`: `{{ target_kb_dir }}`)
+{% endif %}{% if tree_diff is defined and tree_diff %}
 Staged `knowledge_base/` diff:
 {% for line in tree_diff.to_markdown_lines() %}{{ line }}
 {% endfor %}{% endif %}- Target session paths, recent nodes, usage, & transcripts: `{{ target_context | tojson }}`
 
-Re-anchor your blind audit on primary evidence and anti-false-positive discipline: read `{{ task_file }}`, `{{ draft_report_path }}`, any staged `knowledge_base/` diff (`diff -ru` vs `{{ target_kb_dir }}`), and the referenced raw `artifacts/`, `record.md`, and transcripts in `{{ target_session_dir }}` directly. Confirm every knowledge edit scopes negative bounds strictly to the tested regime without single-incident noise, every `invalidate_measurements` target genuinely violated workload parity or truncated, every `cancel_queued_experiments` target is truly redundant or broken, and every quota/resource rebalance matches physical hardware before calling `{{ tool }}(approved=..., summary=...)`.
+Re-anchor this blind review on whole-session ownership, direct primary-source verification (never trusting `Auditor`'s `{{ draft_report_path }}`, `record.md`, or `experiment_report.md` claims without checking underlying files), and anti-false-positive rigor: inspect `{{ task_file }}`, `lineage.sqlite3`, raw `artifacts/`, `shared/` evaluation scripts, candidate checkouts/patches, raw `runtime/harnesses/` transcripts in `{{ target_session_dir }}`, and any staged `knowledge_base/` diff (`diff -ru` vs `{{ target_kb_dir }}`) directly before checking `{{ draft_report_path }}`. Confirm every knowledge edit is written in plain buzzword-free prose and scopes negative bounds strictly to the tested assumptions, every `invalidate_measurements` target genuinely violated `#0` workload parity or truncated, every `cancel_queued_experiments` target is truly redundant or low-ceiling, and every quota/resource rebalance protects account quota while matching available execution resources and queue load before calling `{{ tool }}(approved=..., summary=...)`.

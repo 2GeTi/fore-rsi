@@ -505,12 +505,18 @@ impl ClientShellState {
             .find(|endpoint| endpoint.endpoint_id == self.active_endpoint_id)
             .filter(|endpoint| endpoint.status != ClientEndpointStatus::Online)
             .map(|endpoint| (endpoint.label.clone(), endpoint.status));
+        let show_fore_rsi_alert = self.config.fore_rsi
+            && self.overlay.is_none()
+            && surface.popup.is_none()
+            && layout.mobile_header.is_empty()
+            && render::sidebar_fore_rsi::has_non_progress_global_alert(snapshot);
         if has_config_diagnostic
             || active_lifecycle.is_some()
+            || show_fore_rsi_alert
             || self.visible_endpoint_notice.is_some()
             || self.visible_notification.is_some()
         {
-            let cursor = frame.cursor.clone();
+            let mut cursor = frame.cursor.clone();
             let mut composed = frame.to_ratatui_buffer()?;
             if let Some(diagnostic) = self.config_diagnostic.as_deref() {
                 let diagnostic_area = if layout.mobile_header.is_empty() {
@@ -526,17 +532,40 @@ impl ClientShellState {
                     |rect| occlusion.cover(rect),
                 );
             }
-            let lifecycle_offset = active_lifecycle.as_ref().map_or(0, |(label, status)| {
+            let mut top_banner_offset = u16::from(has_config_diagnostic);
+            if let Some((label, status)) = active_lifecycle.as_ref() {
                 occlusion.cover(endpoint_notices::render_lifecycle_banner(
                     &mut composed,
                     Rect::new(0, 0, cols, rows),
                     label,
                     *status,
-                    u16::from(has_config_diagnostic) + layout.mobile_header.height,
+                    top_banner_offset + layout.mobile_header.height,
                     &self.config.palette,
                 ));
-                1
-            });
+                top_banner_offset = top_banner_offset.saturating_add(1);
+            }
+            if show_fore_rsi_alert {
+                let alert_rect = render::sidebar_fore_rsi::render_fore_rsi_global_alert_bar(
+                    &mut composed,
+                    layout.pane_surface,
+                    snapshot,
+                    self.sidebar_is_light(),
+                    &self.config,
+                    top_banner_offset,
+                    &mut self.hits,
+                );
+                if !alert_rect.is_empty() {
+                    occlusion.cover(alert_rect);
+                    if cursor.as_ref().is_some_and(|cur| {
+                        cur.y == alert_rect.y && cur.x >= alert_rect.x && cur.x < alert_rect.right()
+                    }) {
+                        cursor = None;
+                    }
+                    top_banner_offset = top_banner_offset.saturating_add(1);
+                }
+            }
+            let lifecycle_offset =
+                top_banner_offset.saturating_sub(u16::from(has_config_diagnostic));
             if let Some(notice) = self.visible_endpoint_notice.as_ref() {
                 self.hits.notification_toast = if layout.mobile_header.is_empty() {
                     endpoint_notices::render_notice(
@@ -683,6 +712,8 @@ impl ClientShellState {
             self.hits.panes.clear();
             self.hits.pane_splits.clear();
             self.hits.popup = None;
+            self.hits.fore_rsi_alert_resume = Rect::default();
+            self.hits.fore_rsi_alert_budget = Rect::default();
         }
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         if let Some(bar) = mode_bar {

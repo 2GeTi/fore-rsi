@@ -1864,6 +1864,73 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "root\n"
         );
 
+        // Cross-page global alert pill: hidden while `工作进展` is focused (so `#pause-bar` is never
+        // duplicated), visible + 1-click actionable at top-right when viewing any agent pane.
+        let mut alert_on_progress = state.snapshot.as_deref().expect("snapshot").clone();
+        alert_on_progress.revision = 6;
+        alert_on_progress.panes[0].focused = true;
+        alert_on_progress.panes[0]
+            .tokens
+            .push(("forersi_alert_kind".into(), "quota_ready".into()));
+        alert_on_progress.panes[0].tokens.push((
+            "forersi_alert_text".into(),
+            "gemini-4-neon 额度预计已重置".into(),
+        ));
+        let mut alert_surface_progress = surface();
+        alert_surface_progress.projection_revision = 6;
+        state.set_snapshot(Box::new(alert_on_progress.clone()));
+        state.set_pane_surface(alert_surface_progress);
+        let _ = state.compose(116, 30).expect("compose alert on progress");
+        assert!(
+            state.hits.fore_rsi_alert_resume.is_empty(),
+            "Global alert pill must stay hidden on focused progress pane"
+        );
+
+        let mut alert_on_agent = alert_on_progress;
+        alert_on_agent.revision = 7;
+        alert_on_agent.panes[0].focused = false;
+        if let Some(agent_pane) = alert_on_agent
+            .panes
+            .iter_mut()
+            .find(|p| p.pane_id == "pane_inner_exp")
+        {
+            agent_pane.focused = true;
+        }
+        let mut alert_surface_agent = surface();
+        alert_surface_agent.projection_revision = 7;
+        state.set_snapshot(Box::new(alert_on_agent));
+        state.set_pane_surface(alert_surface_agent);
+        let agent_alert_frame = state
+            .compose(116, 30)
+            .expect("compose alert on agent pane")
+            .frame;
+        let agent_alert_text = rendered_lines(&agent_alert_frame).join("\n");
+        assert!(
+            agent_alert_text.contains("● gemini-4-neon 额度预计已重置"),
+            "{agent_alert_text}"
+        );
+        assert!(
+            agent_alert_text.contains("▶ 恢复运行"),
+            "{agent_alert_text}"
+        );
+        assert!(
+            !state.hits.fore_rsi_alert_resume.is_empty()
+                && !state.hits.fore_rsi_alert_budget.is_empty(),
+            "Expected clickable alert pill buttons on focused agent pane"
+        );
+        let alert_resume_hit = state.hits.fore_rsi_alert_resume;
+        let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: alert_resume_hit.x + 1,
+            row: alert_resume_hit.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".view-request"))
+                .expect("written resume_alert request"),
+            "resume_alert\n"
+        );
+
         // Legacy 80-char server token truncation recovery: when a running server truncated
         // `forersi_root_session_dir` (> 80 chars) and `forersi_inner_catalog` at 80 chars,
         // the client resolves the real sibling session directory containing `runtime/workflow.json`,
@@ -1903,11 +1970,16 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "{truncated_catalog}"
         );
         let mut trunc_snap = state.snapshot.as_deref().expect("snapshot").clone();
-        trunc_snap.revision = 6;
+        trunc_snap.revision = 8;
+        trunc_snap.panes[0].focused = true;
         trunc_snap.panes[0].tokens.retain(|(k, _)| {
             !matches!(
                 k.as_str(),
-                "forersi_session_dir" | "forersi_root_session_dir" | "forersi_inner_catalog"
+                "forersi_session_dir"
+                    | "forersi_root_session_dir"
+                    | "forersi_inner_catalog"
+                    | "forersi_alert_kind"
+                    | "forersi_alert_text"
             )
         });
         trunc_snap.panes[0]
@@ -1920,7 +1992,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .tokens
             .push(("forersi_inner_catalog".into(), truncated_catalog));
         let mut trunc_surface = surface();
-        trunc_surface.projection_revision = 6;
+        trunc_surface.projection_revision = 8;
         state.set_snapshot(Box::new(trunc_snap));
         state.set_pane_surface(trunc_surface);
         let trunc_frame = state.compose(106, 44).expect("compose truncated rsi").frame;

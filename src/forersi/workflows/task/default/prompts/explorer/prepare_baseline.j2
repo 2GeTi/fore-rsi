@@ -14,6 +14,8 @@ Attached `--reference` session(s) are available:
 
 {% endif %}Prepare the unedited starting checkout and baseline evaluation request for `{{ task_file }}` (consulting `{{ target_profile_path }}` if present). Reuse a matching task checkout or clone once under `{{ shared_cache.repos_dir.resolve() }}/<repo>` and create a detached `git worktree` at `{{ workspaces_directory }}/0-<name>` (or populate directly for non-Git sources). Keep `#0` unedited and leave benchmark execution to `experimenters`.
 {% block baseline_domain_guidance %}{% endblock %}
+Re-anchor `#0` on whole-session ownership: an inaccurate, mismatched, or unnecessarily slow `#0` baseline poisons every downstream comparison and incentivizes the wrong trade-offs. Ensure `#0` reflects the exact honest starting baseline under `{{ task_file }}`'s rules without preset target caps or slow redundant setup.
+
 Submit `#0` (no JSON-escaped Markdown):
 1. Write baseline `record` Markdown to `{{ record_draft_path }}` (source origin, revision, architecture notes, baseline settings, and expected artifacts).
 2. If an evaluation applies, write `{{ spec_draft_path }}` (baseline flags, conditions, quality invariants, and breakdown metrics—no hardcoded device IDs, ports, containers, or guessed durations); otherwise leave it unwritten.

@@ -1,0 +1,17 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Maintainer Step 2 (Deep-Sweep Excavation of Earlier Missed Issues & Deeper Root Causes) for revision {{ revision }} (`{{ task_file }}`).
+- Repository root: `{{ repository_root }}` (`mode={{ audit.mode | default("evolve") }}`)
+{% if audit is defined and audit.initial_issues_found is defined and audit.initial_issues_found %}- Initial Step-1 findings triggering deep excavation: `{{ audit.initial_issues_found | tojson }}`
+{% endif %}{% if feedback is defined and feedback %}- Operator or `Checker` correction: {{ feedback }}
+{% endif %}
+
+Core rule — finding ANY single flaw proves earlier passes likely missed a broader cluster of sibling flaws, and you must inspect underlying source files directly rather than trusting Step-1 notes or derived reports:
+1. Never patch only the single line or file that triggered this finding, and never revert only the latest incremental edit while leaving initial-draft flaws behind.
+2. Open and read complete initial drafts, untouched sibling workflows/adapters/views/docs, raw `--reference` transcripts/artifacts, and earlier source files on disk right now (`additional_inspected_files`—never derived `report.md`/`record.md`/`watchdog/` summaries alone):
+   - Sweep repo-wide (`rg` and line-count/AST checks) for every sibling occurrence of the same class of defect (e.g., multi-responsibility god-files accumulating orthogonal features, duplicated regexes/state-machine cycle loops/render blocks across workflows or `reporting/`+`ui/`, task-specific terms in general layers, buzzwords across `i18n.py`/templates/docs, asymmetric behavior across `pi`/`codex`/`claude`/`agy` or `run`/`attach`/`standby`/`resume`/`.workflow-switch`, or ghost `__pycache__` folders);
+   - Trace the deeper structural root cause (`deeper_root_cause`) explaining why the defect or incomplete sweep occurred.
+3. Re-anchor on zero-human-babysitting principal-owner standards: record every uncovered earlier or sibling defect in `earlier_missed_issues`, list every file and symmetric surface to fix together in `unified_fix_surfaces`, and submit `{{ step_tool }}`.

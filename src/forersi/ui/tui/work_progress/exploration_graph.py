@@ -186,20 +186,51 @@ class CanvasPanScrollView(ScrollView):
         """Pan the viewport horizontally via `h`/`l` or `[`/`]` without changing node selection."""
         self.pan_horizontal_by(delta_x)
 
+    def pointer_inside_canvas(self, event: events.MouseEvent) -> bool:
+        """Return whether `event`'s screen coordinates fall inside this canvas viewport."""
+        return self.region.contains(event.screen_x, event.screen_y)
+
+    def cancel_active_pan(self) -> None:
+        """Release any latched drag-pan anchor and mouse capture immediately."""
+        if self.pan_anchor is not None or self.pan_active:
+            self.pan_anchor = None
+            self.pan_active = False
+        self.release_mouse()
+
+    def on_blur(self, _event: events.Blur) -> None:
+        """Release drag-pan state when keyboard/focus moves to another pane or modal."""
+        self.cancel_active_pan()
+
+    def swallow_outside_wheel_if_captured(self, event: events.MouseEvent) -> bool:
+        """Return True when pointer is outside this canvas (releasing any latched drag pan)."""
+        if self.pointer_inside_canvas(event):
+            return False
+        if self.pan_active or self.pan_anchor is not None:
+            self.cancel_active_pan()
+            event.prevent_default()
+            event.stop()
+        return True
+
     def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
-        """Scroll left crisply on two-finger horizontal trackpad swipes."""
+        """Scroll left crisply on two-finger horizontal trackpad swipes inside this canvas."""
+        if self.swallow_outside_wheel_if_captured(event):
+            return
         if self.allow_horizontal_scroll and self.pan_horizontal_by(-HORIZONTAL_WHEEL_CELLS):
             event.prevent_default()
             event.stop()
 
     def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
-        """Scroll right crisply on two-finger horizontal trackpad swipes."""
+        """Scroll right crisply on two-finger horizontal trackpad swipes inside this canvas."""
+        if self.swallow_outside_wheel_if_captured(event):
+            return
         if self.allow_horizontal_scroll and self.pan_horizontal_by(HORIZONTAL_WHEEL_CELLS):
             event.prevent_default()
             event.stop()
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         """Pan left when modifiers are held or when the canvas only overflows horizontally."""
+        if self.swallow_outside_wheel_if_captured(event):
+            return
         if self.allow_horizontal_scroll and (
             event.shift
             or event.ctrl
@@ -212,6 +243,8 @@ class CanvasPanScrollView(ScrollView):
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
         """Pan right when modifiers are held or when the canvas only overflows horizontally."""
+        if self.swallow_outside_wheel_if_captured(event):
+            return
         if self.allow_horizontal_scroll and (
             event.shift
             or event.ctrl
@@ -257,9 +290,7 @@ class CanvasPanScrollView(ScrollView):
         if self.pan_anchor is None:
             return
         was_panning = self.pan_active
-        self.pan_anchor = None
-        self.pan_active = False
-        self.release_mouse()
+        self.cancel_active_pan()
         if was_panning:
             self.pan_suppress_click = True
             event.prevent_default()

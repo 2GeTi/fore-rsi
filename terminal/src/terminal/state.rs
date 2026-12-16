@@ -168,8 +168,87 @@ pub struct TerminalState {
     pub restore_error: Option<String>,
     pub dormant: bool,
     pub dormant_text: Option<String>,
+    dormant_entries: Vec<DormantTranscriptEntry>,
+    dormant_rendered_text: Option<String>,
+    dormant_line_fold_ids: Vec<Option<u32>>,
     pub dormant_scroll_offset: usize,
+    dormant_tail_lines_cap: usize,
+    dormant_omitted_entries: usize,
+    dormant_expanded_folds: std::collections::BTreeSet<u32>,
+    pub dormant_active_fold: Option<u32>,
     dormant_inner_size: std::sync::atomic::AtomicU32,
+}
+
+const DORMANT_INITIAL_TAIL_LINES: usize = 600;
+const DORMANT_FOLD_OSC_PREFIX: &str = "\x1b]777;fold;";
+
+#[derive(Debug, Clone)]
+enum DormantTranscriptEntry {
+    Plain(String),
+    Fold {
+        id: u32,
+        summary: String,
+        detail_lines: Vec<String>,
+    },
+}
+
+fn parse_dormant_transcript_entries(raw: &str) -> Vec<DormantTranscriptEntry> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let mut raw_lines: Vec<&str> = raw.split('\n').collect();
+    if raw_lines.len() > 1 && raw_lines.last().is_some_and(|line| line.is_empty()) {
+        raw_lines.pop();
+    }
+    let mut entries = Vec::with_capacity(raw_lines.len());
+    for raw_line in raw_lines {
+        let clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(after_prefix) = clean.strip_prefix(DORMANT_FOLD_OSC_PREFIX) {
+            if let Some((osc_body, summary_rest)) = after_prefix.split_once('\x07') {
+                if let Some((id_str, b64_str)) = osc_body.split_once(';') {
+                    if let (Ok(id), Ok(bytes)) = (id_str.parse::<u32>(), STANDARD.decode(b64_str)) {
+                        let decoded = String::from_utf8_lossy(&bytes);
+                        let detail_lines = decoded
+                            .split('\n')
+                            .map(|ln| ln.strip_suffix('\r').unwrap_or(ln).to_string())
+                            .collect::<Vec<_>>();
+                        if !detail_lines.is_empty() {
+                            entries.push(DormantTranscriptEntry::Fold {
+                                id,
+                                summary: summary_rest.to_string(),
+                                detail_lines,
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        entries.push(DormantTranscriptEntry::Plain(clean.to_string()));
+    }
+    entries
+}
+
+fn format_dormant_fold_summary(summary: &str, expanded: bool, active: bool) -> String {
+    let lead = if active {
+        "\x1b[1;36m›\x1b[0m "
+    } else {
+        "  "
+    };
+    let icon = match (expanded, active) {
+        (true, _) => "\x1b[36m▾\x1b[0m",
+        (false, true) => "\x1b[1;36m▸\x1b[0m",
+        (false, false) => "\x1b[2m▸\x1b[0m",
+    };
+    if let Some(rest) = summary.strip_prefix("  ") {
+        format!("{lead}{icon} {rest}")
+    } else {
+        format!("{lead}{icon} {summary}")
+    }
+}
+
+fn dormant_text_prefers_cjk(raw: &str) -> bool {
+    raw.chars()
+        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
 }
 
 impl TerminalState {
@@ -214,9 +293,327 @@ impl TerminalState {
             restore_error: None,
             dormant: false,
             dormant_text: None,
+            dormant_entries: Vec::new(),
+            dormant_rendered_text: None,
+            dormant_line_fold_ids: Vec::new(),
             dormant_scroll_offset: 0,
+            dormant_tail_lines_cap: DORMANT_INITIAL_TAIL_LINES,
+            dormant_omitted_entries: 0,
+            dormant_expanded_folds: std::collections::BTreeSet::new(),
+            dormant_active_fold: None,
             dormant_inner_size: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    pub fn effective_dormant_text(&self) -> Option<&str> {
+        self.dormant_rendered_text
+            .as_deref()
+            .or(self.dormant_text.as_deref())
+    }
+
+    pub fn clear_dormant_state(&mut self) {
+        self.dormant = false;
+        self.dormant_text = None;
+        self.dormant_entries.clear();
+        self.dormant_rendered_text = None;
+        self.dormant_line_fold_ids.clear();
+        self.dormant_scroll_offset = 0;
+        self.dormant_tail_lines_cap = DORMANT_INITIAL_TAIL_LINES;
+        self.dormant_omitted_entries = 0;
+        self.dormant_expanded_folds.clear();
+        self.dormant_active_fold = None;
+    }
+
+    fn rebuild_dormant_rendered_view(&mut self) {
+        if self.dormant_text.is_none() {
+            self.dormant_rendered_text = None;
+            self.dormant_line_fold_ids.clear();
+            self.dormant_omitted_entries = 0;
+            return;
+        }
+        let total = self.dormant_entries.len();
+        if total == 0 {
+            self.dormant_rendered_text = Some(String::new());
+            self.dormant_line_fold_ids.clear();
+            self.dormant_omitted_entries = 0;
+            return;
+        }
+        let is_cjk = self
+            .dormant_text
+            .as_deref()
+            .is_some_and(dormant_text_prefers_cjk);
+        let header_len = if total >= 2
+            && matches!(self.dormant_entries.get(1), Some(DormantTranscriptEntry::Plain(s)) if s.is_empty())
+        {
+            2
+        } else {
+            1
+        };
+        let has_any_folds = self
+            .dormant_entries
+            .iter()
+            .any(|entry| matches!(entry, DormantTranscriptEntry::Fold { .. }));
+        let body_len = total.saturating_sub(header_len);
+        let (body_start, omitted) = if body_len > self.dormant_tail_lines_cap {
+            let cut = header_len + (body_len - self.dormant_tail_lines_cap);
+            (cut, cut - header_len)
+        } else {
+            (header_len, 0)
+        };
+        self.dormant_omitted_entries = omitted;
+
+        let mut out_lines = Vec::with_capacity(total.saturating_sub(omitted) + 8);
+        let mut fold_ids = Vec::with_capacity(total.saturating_sub(omitted) + 8);
+
+        for (idx, entry) in self.dormant_entries[..header_len].iter().enumerate() {
+            match entry {
+                DormantTranscriptEntry::Plain(s) => {
+                    if idx == 0 && has_any_folds && !s.contains('▸') {
+                        let hint = if is_cjk {
+                            "点击展开  Tab 切换  e 展开全部"
+                        } else {
+                            "Click to expand  Tab/Enter  e expand all"
+                        };
+                        out_lines.push(format!("  {s}   \x1b[2m{hint}\x1b[0m"));
+                    } else if s.is_empty() {
+                        out_lines.push(String::new());
+                    } else {
+                        out_lines.push(format!("  {s}"));
+                    }
+                    fold_ids.push(None);
+                }
+                DormantTranscriptEntry::Fold { id, summary, .. } => {
+                    let is_open = self.dormant_expanded_folds.contains(id);
+                    let is_active = self.dormant_active_fold == Some(*id);
+                    out_lines.push(format_dormant_fold_summary(summary, is_open, is_active));
+                    fold_ids.push(Some(*id));
+                }
+            }
+        }
+
+        if omitted > 0 {
+            if is_cjk {
+                out_lines.push(format!(
+                    "  \x1b[2m↑ 向上滚动加载更早记录（已省略前 {omitted} 行）\x1b[0m"
+                ));
+            } else {
+                out_lines.push(format!(
+                    "  \x1b[2m↑ Scroll up to load earlier turns ({omitted} earlier lines)\x1b[0m"
+                ));
+            }
+            fold_ids.push(None);
+            out_lines.push(String::new());
+            fold_ids.push(None);
+        }
+
+        for entry in &self.dormant_entries[body_start..] {
+            match entry {
+                DormantTranscriptEntry::Plain(s) => {
+                    if s.is_empty() {
+                        out_lines.push(String::new());
+                    } else {
+                        out_lines.push(format!("  {s}"));
+                    }
+                    fold_ids.push(None);
+                }
+                DormantTranscriptEntry::Fold {
+                    id,
+                    summary,
+                    detail_lines,
+                } => {
+                    let is_open = self.dormant_expanded_folds.contains(id);
+                    let is_active = self.dormant_active_fold == Some(*id);
+                    out_lines.push(format_dormant_fold_summary(summary, is_open, is_active));
+                    fold_ids.push(Some(*id));
+                    if is_open {
+                        for detail in detail_lines {
+                            if detail.is_empty() {
+                                out_lines.push(String::new());
+                            } else {
+                                out_lines.push(format!("  {detail}"));
+                            }
+                            fold_ids.push(None);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut joined = out_lines.join("\n");
+        joined.push('\n');
+        self.dormant_rendered_text = Some(joined);
+        self.dormant_line_fold_ids = fold_ids;
+    }
+
+    pub fn update_dormant_text(&mut self, next_text: String) {
+        if self.dormant_text.as_deref() == Some(next_text.as_str()) {
+            return;
+        }
+        let same_header = self
+            .dormant_text
+            .as_deref()
+            .and_then(|s| s.lines().next())
+            .is_some_and(|prev_head| Some(prev_head) == next_text.lines().next());
+        let prev_rendered_lines = self.dormant_line_fold_ids.len();
+        self.dormant_text = Some(next_text);
+        self.dormant_entries =
+            parse_dormant_transcript_entries(self.dormant_text.as_deref().unwrap_or(""));
+        if !same_header {
+            self.dormant_scroll_offset = 0;
+            self.dormant_tail_lines_cap = DORMANT_INITIAL_TAIL_LINES;
+            self.dormant_expanded_folds.clear();
+            self.dormant_active_fold = None;
+        }
+        self.rebuild_dormant_rendered_view();
+        if same_header && self.dormant_scroll_offset > 0 && prev_rendered_lines > 0 {
+            let next_rendered_lines = self.dormant_line_fold_ids.len();
+            if next_rendered_lines >= prev_rendered_lines {
+                self.dormant_scroll_offset = self
+                    .dormant_scroll_offset
+                    .saturating_add(next_rendered_lines - prev_rendered_lines);
+            } else {
+                self.dormant_scroll_offset = self
+                    .dormant_scroll_offset
+                    .saturating_sub(prev_rendered_lines - next_rendered_lines);
+            }
+        }
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    pub fn maybe_expand_dormant_history(
+        &mut self,
+        offset_from_bottom: usize,
+        max_offset: usize,
+        viewport_rows: usize,
+    ) -> bool {
+        if self.dormant_omitted_entries == 0 {
+            return false;
+        }
+        let threshold = viewport_rows.saturating_mul(2).max(16);
+        if offset_from_bottom.saturating_add(threshold) < max_offset {
+            return false;
+        }
+        self.dormant_tail_lines_cap = if (max_offset > 0 && offset_from_bottom >= max_offset)
+            || self.dormant_tail_lines_cap >= 5400
+        {
+            usize::MAX
+        } else {
+            self.dormant_tail_lines_cap.saturating_mul(3).max(1800)
+        };
+        self.rebuild_dormant_rendered_view();
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn expand_all_dormant_history(&mut self) -> bool {
+        if self.dormant_omitted_entries == 0 {
+            return false;
+        }
+        self.dormant_tail_lines_cap = usize::MAX;
+        self.rebuild_dormant_rendered_view();
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn dormant_fold_id_at_line(&self, line_index: usize) -> Option<u32> {
+        self.dormant_line_fold_ids
+            .get(line_index)
+            .copied()
+            .flatten()
+    }
+
+    pub fn toggle_dormant_fold(&mut self, fold_id: u32) -> bool {
+        let exists = self.dormant_entries.iter().any(
+            |entry| matches!(entry, DormantTranscriptEntry::Fold { id, .. } if *id == fold_id),
+        );
+        if !exists {
+            return false;
+        }
+        self.dormant_active_fold = Some(fold_id);
+        if !self.dormant_expanded_folds.remove(&fold_id) {
+            self.dormant_expanded_folds.insert(fold_id);
+        }
+        self.rebuild_dormant_rendered_view();
+        self.revision = self.revision.saturating_add(1);
+        true
+    }
+
+    pub fn step_dormant_active_fold(
+        &mut self,
+        forward: bool,
+        visible_range: std::ops::Range<usize>,
+    ) -> Option<usize> {
+        let rendered_folds: Vec<(usize, u32)> = self
+            .dormant_line_fold_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(line_idx, maybe_id)| maybe_id.map(|id| (line_idx, id)))
+            .collect();
+        if rendered_folds.is_empty() {
+            return None;
+        }
+        let next_choice = if let Some(curr_id) = self.dormant_active_fold {
+            if let Some(pos) = rendered_folds.iter().position(|&(_, id)| id == curr_id) {
+                let next_pos = if forward {
+                    (pos + 1).min(rendered_folds.len() - 1)
+                } else {
+                    pos.saturating_sub(1)
+                };
+                rendered_folds[next_pos]
+            } else if forward {
+                rendered_folds
+                    .iter()
+                    .copied()
+                    .find(|&(idx, _)| visible_range.contains(&idx))
+                    .unwrap_or(rendered_folds[0])
+            } else {
+                rendered_folds
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&(idx, _)| visible_range.contains(&idx))
+                    .unwrap_or(*rendered_folds.last().expect("non-empty"))
+            }
+        } else if forward {
+            rendered_folds
+                .iter()
+                .copied()
+                .find(|&(idx, _)| visible_range.contains(&idx))
+                .unwrap_or(rendered_folds[0])
+        } else {
+            rendered_folds
+                .iter()
+                .rev()
+                .copied()
+                .find(|&(idx, _)| visible_range.contains(&idx))
+                .unwrap_or(*rendered_folds.last().expect("non-empty"))
+        };
+        self.dormant_active_fold = Some(next_choice.1);
+        self.rebuild_dormant_rendered_view();
+        self.revision = self.revision.saturating_add(1);
+        Some(next_choice.0)
+    }
+
+    pub fn toggle_all_dormant_folds(&mut self) -> bool {
+        let all_ids: Vec<u32> = self
+            .dormant_entries
+            .iter()
+            .filter_map(|entry| match entry {
+                DormantTranscriptEntry::Fold { id, .. } => Some(*id),
+                DormantTranscriptEntry::Plain(_) => None,
+            })
+            .collect();
+        if all_ids.is_empty() {
+            return false;
+        }
+        if self.dormant_expanded_folds.len() < all_ids.len() {
+            self.dormant_expanded_folds.extend(all_ids);
+        } else {
+            self.dormant_expanded_folds.clear();
+        }
+        self.rebuild_dormant_rendered_view();
+        self.revision = self.revision.saturating_add(1);
+        true
     }
 
     pub fn record_dormant_inner_size(&self, width: u16, height: u16) {
@@ -2403,12 +2800,10 @@ impl TerminalState {
         self.persisted_agent_session = saved_session;
         self.dormant = true;
         if let Some(next_text) = text {
-            if self.dormant_text.as_deref() != Some(next_text.as_str()) {
-                self.dormant_scroll_offset = 0;
-            }
-            self.dormant_text = Some(next_text);
+            self.update_dormant_text(next_text);
+        } else {
+            self.revision = self.revision.saturating_add(1);
         }
-        self.revision = self.revision.saturating_add(1);
     }
 
     pub fn is_agent_terminal(&self) -> bool {
@@ -6496,5 +6891,63 @@ mod tests {
             terminal.hook_authority.as_ref().unwrap().source,
             "custom:pi"
         );
+    }
+
+    #[test]
+    fn dormant_transcript_supports_progressive_upward_history_scroll_lock_and_fold_toggles() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let mut terminal = test_terminal();
+        terminal.dormant = true;
+        let b64_detail = STANDARD.encode("    │ $ echo hi\n    │ hi");
+        let mut lines = vec![
+            "\x1b[1;36mexplorers/explorer-1\x1b[0m \x1b[2m· gemini-4-neon\x1b[0m".to_string(),
+            String::new(),
+        ];
+        for idx in 1..=750 {
+            if idx == 740 {
+                lines.push(format!(
+                    "\x1b]777;fold;42;{b64_detail}\x07  • run_command $ echo hi"
+                ));
+            } else {
+                lines.push(format!("turn line {idx}"));
+            }
+        }
+        lines.push("\x1b[36m● Running in background\x1b[0m".to_string());
+        terminal.update_dormant_text(lines.join("\n") + "\n");
+
+        // Initial render caps tail to 600 body entries and shows collapsed `▸` affordance.
+        let initial = terminal.effective_dormant_text().unwrap().to_string();
+        assert!(initial.contains("Scroll up to load earlier turns"));
+        assert!(initial.contains("\x1b[2m▸\x1b[0m • run_command $ echo hi"));
+        assert!(!initial.contains("$ echo hi\n    │ hi"));
+
+        // User scrolls up; live background footer removal (`next_text.len() < prev_len`) preserves scroll position.
+        terminal.dormant_scroll_offset = 40;
+        let without_footer = lines[..lines.len() - 1].join("\n") + "\n";
+        terminal.update_dormant_text(without_footer);
+        assert!(terminal.dormant_scroll_offset >= 38);
+
+        // Expanding fold #42 reveals full detail lines and switches `▸` to `▾`, while keeping
+        // detail body lines untagged (`None`) so clicks/double-clicks inside expanded output do not collapse it.
+        assert!(terminal.toggle_dormant_fold(42));
+        let expanded = terminal.effective_dormant_text().unwrap().to_string();
+        assert!(expanded.contains("\x1b[36m▾\x1b[0m • run_command $ echo hi"));
+        assert!(expanded.contains("    │ hi"));
+        let fold_tagged_lines = (0..expanded.lines().count())
+            .filter(|&idx| terminal.dormant_fold_id_at_line(idx) == Some(42))
+            .count();
+        assert_eq!(fold_tagged_lines, 1);
+
+        // Unsigned saturating arithmetic in `update_dormant_text` handles `usize::MAX` without overflow/wraparound.
+        terminal.dormant_scroll_offset = usize::MAX;
+        terminal.update_dormant_text(lines.join("\n") + "\n");
+        assert!(terminal.dormant_scroll_offset > usize::MAX / 2);
+
+        // Upward scroll near top dynamically loads the remaining earlier history turns.
+        assert!(terminal.maybe_expand_dormant_history(580, 590, 20));
+        let full = terminal.effective_dormant_text().unwrap();
+        assert!(full.contains("turn line 1\n"));
+        assert!(!full.contains("Scroll up to load earlier turns"));
     }
 }

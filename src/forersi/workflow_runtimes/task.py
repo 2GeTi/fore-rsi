@@ -158,6 +158,15 @@ class TaskConstraints(BaseModel):
             "('agy' / 'antigravity', 'codex', 'claude', 'pi')."
         ),
     )
+    auto_resume_on_quota_reset: Annotated[bool, Field(strict=True)] | None = Field(
+        default=None,
+        description=(
+            "Optional override controlling whether the session automatically resumes from checkpoint "
+            "after a rolling provider/model quota window resets (defaults to workflow config "
+            "`--auto-resume-on-quota-reset`, `false` when omitted or null so reset quota is never "
+            "consumed unexpectedly)."
+        ),
+    )
 
 
 class AgentTeam(BaseModel):

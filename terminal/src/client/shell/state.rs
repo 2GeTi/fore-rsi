@@ -140,6 +140,8 @@ pub(super) struct ShellHitMap {
     pub(super) sidebar_pause: Rect,
     pub(super) sidebar_finish: Rect,
     pub(super) sidebar_budget: Rect,
+    pub(super) fore_rsi_alert_resume: Rect,
+    pub(super) fore_rsi_alert_budget: Rect,
     pub(super) sidebar_detach: Rect,
     pub(super) language_toggle: Rect,
     pub(super) global_launcher: Rect,

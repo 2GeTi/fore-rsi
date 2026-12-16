@@ -1,0 +1,19 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Blind Checker Pass 2/4 (Historical Invariants, Blank-Slate Workflow/Knowledge Consolidation, Directory Boundaries & Optimization-Task-Agnosticism) for revision {{ revision }} (`{{ task_file }}`).
+- Maintenance mode: `{{ maintenance_mode | default("evolve") }}`
+- Audit root: `{{ candidate.code_workspace_path if (candidate is defined and candidate and candidate.code_workspace_path) else repository_root }}`
+{% if pass1 is defined and pass1 and pass1.pass1_defects is defined and pass1.pass1_defects %}- Open Pass-1 defects already recorded: `{{ pass1.pass1_defects | tojson }}`
+{% endif %}{% if craft_telemetry is defined and craft_telemetry %}- Surface AST pre-check (`craft_audit` floor only — `0` advisories never proves clean architecture):
+```text
+{{ craft_telemetry }}
+```
+{% endif %}
+
+Do NOT trust `craft_telemetry`, `Maintainer` notes, or Pass-1 summaries. Inspect the underlying repository/worktree modules, directories, and `git log` directly inside `{{ candidate.code_workspace_path if (candidate is defined and candidate and candidate.code_workspace_path) else repository_root }}` (before checking `Maintainer`'s report accuracy in `audit` / `review_pr` mode):
+1. Run `git log -S/-L` on modified/deleted regions and check `knowledge_base/meta-knowledge/` + PR history to verify BOTH that historical OS, harness, subclass-template, hot-switch, numerical, storage, and TUI invariants remain intact AND that previously falsified pitfalls (such as `fork` fan-out, rigid word/second/percentage caps, polling loops, or static AST linters) were not revived, keeping the architecture extensible for the next 6 months (`historical_invariants_preserved`).
+2. Inspect module, workflow, and `knowledge_base/` placement and nuanced modular maintainability (`inspected_files`): confirm only entry points and shared config sit at `src/forersi/`, `workflow_runtimes/` stays workflow-neutral, `agent_runtimes/` stays thin over native CLIs, MCP tools stay minimal (zero Bash/file-edit wrappers), multi-responsibility god-files are decomposed along genuine state/decision boundaries into cohesive state-owning classes or one-way Python sub-modules / Rust `<module>/{mod.rs, ...}` packages (rejecting mechanical line-count file fragmentation, 1-line forwarding shells, parallel mutable `dict`s, reverse `TYPE_CHECKING` host callbacks, and caller/UI direct mutations of another module's persistence format), shared parsers/cycle-hydration runners/UI-chrome blocks live in one single owner without cross-layer or cross-workflow copy-paste, evolved overlay workflows were folded into their owning first-party modules without raw overlay wrapper subclasses, multi-responsibility workflow turns were split into sequential `step_models` with deterministic cross-step `ToolError` gates, touched `knowledge_base/` trees pass `validate_knowledge_tree(..., source="builtin")`, and all superseded paths, compatibility shims, defensive null-masks, micro-tests, and `__pycache__` ghost folders are removed (`blank_slate_and_directory_clean`).
+3. Test every touched general runtime, TUI/reporting, workflow (`task-default`, `rsi-default`, `sidecar-*`, `forersi-maintain`), prompt, and doc sentence across `inference`, `design` (non-scalar/non-hardware tasks), and `Kaggle`, recording any single-task vocabulary/assumption leak (or any architectural flaw missed by `Maintainer`'s report in `audit` / `review_pr` mode) in `pass2_defects` (`optimization_task_agnostic`) before submitting `{{ step_tool }}`.

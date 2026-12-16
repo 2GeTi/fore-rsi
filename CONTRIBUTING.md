@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # Contributing to ForeRSI
 
 English | [简体中文](CONTRIBUTING_zh.md)
@@ -18,11 +23,11 @@ Edits to Python modules under `src/forersi/` take effect immediately on `forersi
 
 | Path | Responsibility |
 | --- | --- |
-| `src/forersi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, `LeadCheckerCheckpoint`, `BaseCoordinatorAgent`, `SharedCache`, `BaseAgent`, `TaskDefaultWorkflow`, `TaskInferenceWorkflow`, `RsiDefaultWorkflow`, `SidecarCheckerWorkflow`, `SidecarWatchdogWorkflow`, `SidecarKnowledgeWorkflow`, `SubworkflowBinding`, `SubworkflowResult`, `SessionMonitor`, `SessionSnapshot`, `KnowledgeTreeDiff`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `register_agent_tool`, and configuration/state types). |
+| `src/forersi/__init__.py` | Lazy-loaded public SDK exports (`BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, `LeadCheckerCheckpoint`, `BaseCoordinatorAgent`, `SharedCache`, `BaseAgent`, `TaskDefaultWorkflow`, `TaskInferenceWorkflow`, `RsiDefaultWorkflow`, `ForersiMaintainWorkflow`, `SidecarCheckerWorkflow`, `SidecarWatchdogWorkflow`, `SidecarKnowledgeWorkflow`, `SubworkflowBinding`, `SubworkflowResult`, `SessionMonitor`, `SessionSnapshot`, `KnowledgeTreeDiff`, `KnowledgeBase`, `Workgroup`, `Workgroups`, `AgentScheduler`, `ExpectedToolCalls`, `register_agent_tool`, and configuration/state types). |
 | `src/forersi/cli/`, `main.py` | Command-line option parsing, validation, and top-level command dispatch. |
 | `src/forersi/sessions/` | Detached workflow host startup and resume/standby orchestration (`host.py`), per-session locks, and SQLite-backed session storage bindings (`manager.py`: `list`, `stop`, `delete`). |
 | `src/forersi/workflow_runtimes/` | Workflow-neutral runtime primitives and discovery (`loader.py`: AST discovery of self-declared `workflow_name` classes, `forersi.workflows` entry points, workflow directories containing `workflow.py`, `<file.py>[:ClassName]`, and `module:ClassName` targets), plus `BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, `BaseCoordinatorAgent`, `SharedCache`, `SessionMonitor`, `KnowledgeTreeDiff`, `WorkflowRunner`, `BaseAgent`, `Workgroups`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, and `KnowledgeBase`. |
-| `src/forersi/workflows/` | Built-in workflows across three categories: `task/` (`TaskDefaultWorkflow`, `--workflow task-default`; `TaskInferenceWorkflow`, `--workflow task-inference`), `rsi/` (`RsiDefaultWorkflow`, `--workflow rsi-default`), and `sidecar/` (`SidecarCheckerWorkflow`, `--workflow sidecar-checker`; `SidecarWatchdogWorkflow`, `--workflow sidecar-watchdog`; `SidecarKnowledgeWorkflow`, `--workflow sidecar-knowledge`). See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
+| `src/forersi/workflows/` | Built-in workflows across four categories: `task/` (`TaskDefaultWorkflow`, `--workflow task-default`; `TaskInferenceWorkflow`, `--workflow task-inference`), `rsi/` (`RsiDefaultWorkflow`, `--workflow rsi-default`), `maintain/` (`ForersiMaintainWorkflow`, `--workflow forersi-maintain`, paired with `.agents/skills/forersi-maintain/SKILL.md`), and `sidecar/` (`SidecarCheckerWorkflow`, `--workflow sidecar-checker`; `SidecarWatchdogWorkflow`, `--workflow sidecar-watchdog`; `SidecarKnowledgeWorkflow`, `--workflow sidecar-knowledge`). See [docs/workflows.md](docs/workflows.md) for the architecture and extension API. |
 | `src/forersi/agent_runtimes/` | Native agent CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), installation and authentication checks, cross-harness usage and pricing (`usage.py`, `usage_store.py`, `pricing.py`, and per-adapter `<adapter>/usage.py`), and the loopback MCP tool host ([tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py), `tool_stdio.py`). |
 | `src/forersi/reporting/` | Live `report.md` and `explorations/frontier_brief.md` generation, baseline comparison tables, and Matplotlib progress charts. |
 | `src/forersi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (exploration graph, agent team, overview, cost, message space, and knowledge tabs). |
@@ -97,16 +102,16 @@ docs/contributing-guide
 refactor/workflow-tool-bindings
 ```
 
-Use Conventional Commit-style pull request titles and commit messages in English:
+Use one or more bracket tags in pull request titles and commit messages in English (`[Tag] [Module]... Summary`, without parenthesized `type(scope):` prefixes):
 
 ```text
-feat(default-workflow): preserve metric-leading frontier checkouts
-fix(terminal): enable scrollback and scrollbar drag on dormant panes
-refactor(tui): align horizontal scrollbar hit boxes in Work progress
-docs: add pull request templates and contributor guidelines
+[Feat] [Workflows] [TUI] Add step-by-step forersi-maintain pipeline and quota modal
+[Feat] [Workflows] Preserve metric-leading frontier checkouts
+[Fix] [Terminal] Enable scrollback and scrollbar drag on dormant panes
+[Docs] Add pull request templates and contributor guidelines
 ```
 
-Common prefixes include `feat`, `fix`, `docs`, `refactor`, `perf`, `ci`, and `chore`. Describe the actual change instead of using vague messages such as `update` or `fix issues`.
+Combine one or more bracket tags for the change type (`[Feat]`, `[Fix]`, `[Docs]`, `[Refactor]`, `[Perf]`, `[CI]`, `[Chore]`) and every primary affected module (`[Workflows]`, `[Runtime]`, `[TUI]`, `[Terminal]`, `[CLI]`, `[Reporting]`). Describe the actual change instead of using vague messages such as `update` or `fix issues`.
 
 ## License
 

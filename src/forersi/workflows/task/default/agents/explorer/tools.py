@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
+    ExplorationPool,
     ExplorationSubmission,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
@@ -55,6 +56,7 @@ __all__ = [
     "NextAction",
     "ParentNote",
     "announce_exploration_focus",
+    "find_unmerged_component_leaders",
     "is_screen_verified_lookahead",
     "read_markdown_draft",
     "report_no_viable_direction",
@@ -174,8 +176,6 @@ async def submit_exploration_item(
         status = "exploring"  # Baseline `#0` enters static Checker review and optional measurement.
     else:
         required_parent_id = explorer.required_parent_exploration_id
-        if required_parent_id is not None and required_parent_id not in item.parent_exploration_ids:
-            raise ToolError(f"Include the completed item {required_parent_id} as a direct parent.")
         if not item.parent_exploration_ids:
             raise ToolError(
                 "Choose at least one parent for the proposed direction, such as the baseline."
@@ -186,6 +186,13 @@ async def submit_exploration_item(
             for existing_item in existing_items
             if existing_item.exploration_id is not None
         }
+        if required_parent_id is not None and required_parent_id not in item.parent_exploration_ids:
+            req_item = items_by_id.get(required_parent_id)
+            if req_item is None or req_item.status != "mature":
+                raise ToolError(
+                    f"Include the completed item {required_parent_id} as a direct parent, "
+                    "or call `report_no_viable_direction` to release that retired continuation."
+                )
         leader_ids = frontier_leader_exploration_ids(exploration_pool)
         settled_trunk_ids = {
             eid
@@ -698,6 +705,111 @@ def is_screen_verified_lookahead(
         )
         for parent_id in candidate.parent_exploration_ids
     )
+
+
+def find_unmerged_component_leaders(
+    exploration_pool: ExplorationPool,
+) -> list[dict[str, object]]:
+    """Return `mature` per-metric leaders not yet combined into the primary `valid` leader trunk."""
+    catalog = exploration_pool.comparison_catalog()
+    if not catalog:
+        return []
+    items = exploration_pool.list()
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
+    raw_primary = str(catalog[0].get("best_source") or "").lstrip("#").strip()
+    primary_id = raw_primary if raw_primary in items_by_id else BASELINE_ID
+    primary_covered = (
+        {primary_id, *exploration_pool.ancestor_ids(primary_id)}
+        if primary_id in items_by_id and primary_id != BASELINE_ID
+        else {BASELINE_ID}
+    )
+
+    leaders_by_id: dict[str, dict[str, object]] = {}
+    for row in catalog:
+        for src_key, val_key, gain_key, m_status in (
+            ("best_source", "best_value", "best_vs_baseline", "valid"),
+            (
+                "best_reference_source",
+                "best_reference_value",
+                "best_reference_vs_baseline",
+                "reference",
+            ),
+        ):
+            raw_src = str(row.get(src_key) or "").lstrip("#").strip()
+            if not raw_src or raw_src == BASELINE_ID or raw_src in primary_covered:
+                continue
+            cand = items_by_id.get(raw_src)
+            if cand is None or cand.status != "mature":
+                continue
+            entry = leaders_by_id.setdefault(
+                raw_src,
+                {
+                    "exploration_id": raw_src,
+                    "name": cand.name,
+                    "leading_metrics": [],
+                },
+            )
+            metric_list = entry["leading_metrics"]
+            if isinstance(metric_list, list):
+                metric_list.append(
+                    {
+                        "condition": row.get("condition"),
+                        "metric": row.get("metric"),
+                        "status": m_status,
+                        "value": row.get(val_key),
+                        "vs_baseline": row.get(gain_key),
+                    }
+                )
+
+    candidate_ids = set(leaders_by_id)
+    if primary_id != BASELINE_ID and items_by_id[primary_id].status == "mature":
+        candidate_ids.add(primary_id)
+    has_reference_only_leader = len(leaders_by_id) == 1 and any(
+        isinstance(m, dict) and m.get("status") == "reference"
+        for row in leaders_by_id.values()
+        if isinstance(row_metrics := row.get("leading_metrics"), list)
+        for m in row_metrics
+    )
+    if len(candidate_ids) < 2 and not has_reference_only_leader:
+        return []
+
+    for active in items:
+        if active.status in ACTIVE_EXPLORATION_STATUSES:
+            active_ancestors = {
+                *active.parent_exploration_ids,
+                *(
+                    exploration_pool.ancestor_ids(active.exploration_id)
+                    if active.exploration_id
+                    else ()
+                ),
+            }
+            if candidate_ids.issubset(active_ancestors):
+                return []
+
+    if (
+        primary_id != BASELINE_ID
+        and primary_id not in leaders_by_id
+        and items_by_id[primary_id].status == "mature"
+        and leaders_by_id
+    ):
+        primary_item = items_by_id[primary_id]
+        return [
+            {
+                "exploration_id": primary_id,
+                "name": primary_item.name,
+                "leading_metrics": [
+                    {
+                        "condition": catalog[0].get("condition"),
+                        "metric": catalog[0].get("metric"),
+                        "status": "valid",
+                        "value": catalog[0].get("best_value"),
+                        "vs_baseline": catalog[0].get("best_vs_baseline"),
+                    }
+                ],
+            },
+            *leaders_by_id.values(),
+        ]
+    return list(leaders_by_id.values())
 
 
 def read_markdown_draft(path: Path | None, *, required: bool, label: str) -> str | None:

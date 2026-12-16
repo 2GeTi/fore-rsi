@@ -162,8 +162,10 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
         if not name or name in seen:
             continue
         raw_dir = str(entry.get("directory") or "").strip()
+        cand_dir = Path(raw_dir).expanduser().resolve() if raw_dir else (sub_root / name).resolve()
+        local_fallback = (sub_root / name).resolve()
         resolved_dir = (
-            Path(raw_dir).expanduser().resolve() if raw_dir else (sub_root / name).resolve()
+            local_fallback if (not cand_dir.is_dir() and local_fallback.is_dir()) else cand_dir
         )
         if resolved_dir == session_root:
             continue

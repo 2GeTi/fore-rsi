@@ -929,18 +929,126 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 from uuid import UUID
 
                 link_path = Path(str(binding["transcript_link"]))
-                remove_project_link(
-                    link_path,
-                    project_directory / f"{conversation}.jsonl",
-                )
+                expected_target = project_directory / f"{conversation}.jsonl"
+                owned_link = False
+                with suppress(OSError):
+                    owned_link = (
+                        link_path.is_symlink() and link_path.resolve() == expected_target.resolve()
+                    )
+                remove_project_link(link_path, expected_target)
                 try:
                     valid_uuid = str(UUID(conversation))
                 except ValueError:
                     valid_uuid = ""
-                if valid_uuid:
+                if valid_uuid and owned_link:
                     subagent_root = link_path.parent / valid_uuid
                     if subagent_root.is_dir() and not subagent_root.is_symlink():
                         shutil.rmtree(subagent_root, ignore_errors=True)
+
+    @classmethod
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+        """Archive relocated `member-*.session` bindings whose native profile or transcript differs."""
+        claude_directory = cls.harness_dir(workflow_directory)
+        if not claude_directory.is_dir():
+            return
+        local_profile = str(
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
+        )
+        resolved_workflow = workflow_directory.resolve()
+        for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
+            cleaned_lines: list[str] = []
+            mutated_history = False
+            try:
+                raw_history_lines = history_file.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            for raw_line in raw_history_lines:
+                stripped_line = raw_line.strip()
+                if not stripped_line:
+                    continue
+                try:
+                    parsed_entry = json.loads(stripped_line)
+                except ValueError:
+                    cleaned_lines.append(stripped_line)
+                    continue
+                if isinstance(parsed_entry, dict) and "transcript_link" in parsed_entry:
+                    raw_hist_link = str(parsed_entry.get("transcript_link") or "").strip()
+                    keep_hist_link = False
+                    if raw_hist_link:
+                        hist_candidate = Path(raw_hist_link)
+                        with suppress(OSError):
+                            keep_hist_link = (
+                                hist_candidate.is_absolute()
+                                and hist_candidate.is_symlink()
+                                and hist_candidate.resolve().is_relative_to(resolved_workflow)
+                            )
+                    if not keep_hist_link:
+                        parsed_entry.pop("transcript_link", None)
+                        parsed_entry.pop("native_profile", None)
+                        mutated_history = True
+                        cleaned_lines.append(json.dumps(parsed_entry, ensure_ascii=False))
+                        continue
+                cleaned_lines.append(stripped_line)
+            if mutated_history:
+                with suppress(OSError):
+                    write_private_text(history_file, "\n".join(cleaned_lines) + "\n")
+
+        for record_file in sorted(claude_directory.glob("member-*.session")):
+            try:
+                binding = json.loads(record_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(binding, dict):
+                continue
+            conversation_id = str(binding.get("id") or "").strip()
+            saved_profile = str(binding.get("native_profile") or "").strip()
+            raw_link = str(binding.get("transcript_link") or "").strip()
+            expected_owned = (
+                session_directory(
+                    claude_directory / f"{record_file.name.split('.scope-', 1)[0]}"
+                    if ".scope-" in record_file.name
+                    else record_file
+                )
+                / f"{conversation_id}.jsonl"
+            )
+            link_valid = False
+            if raw_link and saved_profile == local_profile and expected_owned.is_file():
+                link_candidate = Path(raw_link)
+                with suppress(OSError):
+                    if (
+                        link_candidate.is_absolute()
+                        and link_candidate.is_file()
+                        and link_candidate.resolve() == expected_owned.resolve()
+                    ):
+                        link_valid = True
+            if link_valid:
+                continue
+            member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
+            history_file = claude_directory / f"{member_stem}.history-sessions"
+            if conversation_id:
+                existing_ids: set[str] = set()
+                existing_lines: list[str] = []
+                if history_file.is_file():
+                    with suppress(OSError):
+                        for raw_line in history_file.read_text(encoding="utf-8").splitlines():
+                            stripped_line = raw_line.strip()
+                            if not stripped_line:
+                                continue
+                            existing_lines.append(stripped_line)
+                            with suppress(ValueError):
+                                parsed_hist = json.loads(stripped_line)
+                                if isinstance(parsed_hist, dict) and isinstance(
+                                    parsed_hist.get("id"), str
+                                ):
+                                    existing_ids.add(parsed_hist["id"])
+                if conversation_id not in existing_ids:
+                    existing_lines.append(json.dumps({"id": conversation_id}, ensure_ascii=False))
+                with suppress(OSError):
+                    write_private_text(history_file, "\n".join(existing_lines) + "\n")
+            with suppress(OSError):
+                record_file.unlink(missing_ok=True)
 
     # -------------------------------------------------------------------------
     # Custom HTTP routes (`/inputs`, `/turn`) and MCP / auth helpers

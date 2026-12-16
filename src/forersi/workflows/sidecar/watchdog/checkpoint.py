@@ -38,6 +38,7 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     target_session: str | None = None
     next_review_after_seconds: int = 1800
     wake_after_settled_nodes: int | None = 4
+    current_stage: str = "evidence_inspection"
 
 
 def watchdog_checkpoint_path(session_directory: Path) -> Path:

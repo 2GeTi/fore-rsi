@@ -55,6 +55,7 @@ from forersi.workflow_runtimes.experiment_report import (
     MetricTarget,
     StageEvaluationRecord,
 )
+from forersi.workflow_runtimes.session_portability import rebase_workspace_path_string
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
 __all__ = [
@@ -1425,7 +1426,7 @@ class ExplorationPool:
             with self.connection() as database, database:
                 database.execute("BEGIN")
                 validate_exploration_schema(database)
-                items = self.read_items(database)
+                items = self.read_items(database, session_directory=self.directory.parent)
                 row = database.execute("SELECT * FROM session_progress").fetchone()
                 slots = (
                     None
@@ -1579,7 +1580,9 @@ class ExplorationPool:
                 raise FileNotFoundError(self.database_path)
             if not self.read_only:
                 with self.connection() as database:
-                    items = tuple(self.read_items(database))
+                    items = tuple(
+                        self.read_items(database, session_directory=self.directory.parent)
+                    )
                 self.cached_all_items = items
                 self.cached_items_by_id = {
                     item.exploration_id: item for item in items if item.exploration_id is not None
@@ -1591,7 +1594,7 @@ class ExplorationPool:
         if token is not None and token == self.cached_token:
             return self.cached_all_items
         with self.connection() as database:
-            items = tuple(self.read_items(database))
+            items = tuple(self.read_items(database, session_directory=self.directory.parent))
             post_token = database_commit_token(self.database_path)
         self.cached_all_items = items
         self.cached_items_by_id = {
@@ -1608,11 +1611,14 @@ class ExplorationPool:
         ).fetchone()
         if row is None:
             raise FileNotFoundError(f"Exploration {exploration_id!r} not found in {self.directory}")
-        return item_from_row(row)
+        return item_from_row(row, session_directory=self.directory.parent)
 
     @staticmethod
     def read_items(
-        database: sqlite3.Connection, task_revision_number: int | None = None
+        database: sqlite3.Connection,
+        task_revision_number: int | None = None,
+        *,
+        session_directory: Path | None = None,
     ) -> builtins.list[ExplorationItem]:
         """Query exploration items in numeric-then-lexical ID order within `database`'s snapshot."""
         query = "SELECT * FROM explorations"
@@ -1622,7 +1628,10 @@ class ExplorationPool:
         query += """ ORDER BY exploration_id GLOB '*[^0-9]*',
             CASE WHEN exploration_id NOT GLOB '*[^0-9]*' THEN length(ltrim(exploration_id, '0')) END,
             CASE WHEN exploration_id NOT GLOB '*[^0-9]*' THEN ltrim(exploration_id, '0') END, exploration_id"""
-        return [item_from_row(row) for row in database.execute(query, parameters)]
+        return [
+            item_from_row(row, session_directory=session_directory)
+            for row in database.execute(query, parameters)
+        ]
 
     @staticmethod
     def append_record_file(path: Path, entry: str, undo: ExitStack) -> None:
@@ -1938,7 +1947,11 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
     }
 
 
-def item_from_row(row: sqlite3.Row) -> ExplorationItem:
+def item_from_row(
+    row: sqlite3.Row,
+    *,
+    session_directory: Path | None = None,
+) -> ExplorationItem:
     """Deserialize a SQLite `explorations` row into an `ExplorationItem`."""
     fields = dict(row)
     for key in (
@@ -1957,6 +1970,10 @@ def item_from_row(row: sqlite3.Row) -> ExplorationItem:
         fields["cleanup_pending"] = bool(fields["cleanup_pending"])
     if fields.get("required_units") is None:
         fields["required_units"] = 1
+    if session_directory is not None and isinstance(fields.get("code_workspace_path"), str):
+        fields["code_workspace_path"] = rebase_workspace_path_string(
+            fields["code_workspace_path"], session_directory
+        )
     return ExplorationItem.model_validate(fields)
 
 

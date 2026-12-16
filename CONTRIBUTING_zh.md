@@ -1,3 +1,8 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
 # 参与贡献
 
 [English](CONTRIBUTING.md) | 简体中文
@@ -18,11 +23,11 @@ uv tool install --python 3.13 -e .
 
 | 路径 | 职责说明 |
 | --- | --- |
-| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`LeadCheckerCheckpoint`、`BaseCoordinatorAgent`、`SharedCache`、`BaseAgent`、`TaskDefaultWorkflow`、`TaskInferenceWorkflow`、`RsiDefaultWorkflow`、`SidecarCheckerWorkflow`、`SidecarWatchdogWorkflow`、`SidecarKnowledgeWorkflow`、`SubworkflowBinding`、`SubworkflowResult`、`SessionMonitor`、`SessionSnapshot`、`KnowledgeTreeDiff`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`register_agent_tool` 及配置与状态类型）。 |
+| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出符号（`BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`LeadCheckerCheckpoint`、`BaseCoordinatorAgent`、`SharedCache`、`BaseAgent`、`TaskDefaultWorkflow`、`TaskInferenceWorkflow`、`RsiDefaultWorkflow`、`ForersiMaintainWorkflow`、`SidecarCheckerWorkflow`、`SidecarWatchdogWorkflow`、`SidecarKnowledgeWorkflow`、`SubworkflowBinding`、`SubworkflowResult`、`SessionMonitor`、`SessionSnapshot`、`KnowledgeTreeDiff`、`KnowledgeBase`、`Workgroup`、`Workgroups`、`AgentScheduler`、`ExpectedToolCalls`、`register_agent_tool` 及配置与状态类型）。 |
 | `src/forersi/cli/`、`main.py` | 命令行参数解析、合法性校验与顶层命令分发。 |
 | `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复编排（`host.py`）、会话文件锁，以及基于 SQLite 的会话路径绑定管理（`manager.py`：`list`、`stop`、`delete`）。 |
-| `src/forersi/workflow_runtimes/` | 与具体工作流无关的运行时底座和工作流加载器（`loader.py`：支持 AST 自动发现自声明 `workflow_name` 的内置工作流、`forersi.workflows` 入口点、含 `workflow.py` 的目录、`<file.py>[:ClassName]` 与 `module:ClassName`），包含 `BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`BaseCoordinatorAgent`、`SharedCache`、`SessionMonitor`、`KnowledgeTreeDiff`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports` 与 `KnowledgeBase`。 |
-| `src/forersi/workflows/` | 按三类正交职责组织的内置工作流：`task/`（`TaskDefaultWorkflow`，`--workflow task-default`；`TaskInferenceWorkflow`，`--workflow task-inference`）、`rsi/`（`RsiDefaultWorkflow`，`--workflow rsi-default`）与 `sidecar/`（`SidecarCheckerWorkflow`，`--workflow sidecar-checker`；`SidecarWatchdogWorkflow`，`--workflow sidecar-watchdog`；`SidecarKnowledgeWorkflow`，`--workflow sidecar-knowledge`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
+| `src/forersi/workflow_runtimes/` | 与具体工作流无关的核心运行时和工作流加载器（`loader.py`：支持 AST 自动发现自声明 `workflow_name` 的内置工作流、`forersi.workflows` 入口点、含 `workflow.py` 的目录、`<file.py>[:ClassName]` 与 `module:ClassName`），包含 `BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`BaseCoordinatorAgent`、`SharedCache`、`SessionMonitor`、`KnowledgeTreeDiff`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports` 与 `KnowledgeBase`。 |
+| `src/forersi/workflows/` | 按四类正交职责组织的内置工作流：`task/`（`TaskDefaultWorkflow`，`--workflow task-default`；`TaskInferenceWorkflow`，`--workflow task-inference`）、`rsi/`（`RsiDefaultWorkflow`，`--workflow rsi-default`）、`maintain/`（`ForersiMaintainWorkflow`，`--workflow forersi-maintain`，配套 `.agents/skills/forersi-maintain/SKILL.md`）与 `sidecar/`（`SidecarCheckerWorkflow`，`--workflow sidecar-checker`；`SidecarWatchdogWorkflow`，`--workflow sidecar-watchdog`；`SidecarKnowledgeWorkflow`，`--workflow sidecar-knowledge`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 生成、基线对比汇总表与趋势图绘制。 |
 | `src/forersi/ui/tui/` | 终端工作区编排，以及基于 Textual 的 `Work progress` 界面（探索图、团队拓扑、概览、成本、消息空间与知识库）。 |
@@ -52,7 +57,7 @@ pre-commit run --all-files
 
 钩子会检查 YAML/JSON/TOML 格式、私钥残留、合并冲突、GitHub Actions 工作流（`actionlint`）、Python 语法、`ruff check` 与覆盖 macOS、Linux、Windows 三平台的 `ty check` 静态类型检查，并对 `terminal/Cargo.toml` 执行 `cargo fmt --check` 以及三平台目标的 `cargo clippy --tests -D warnings`，在单台开发机上即可拦住跨平台类型与条件编译问题。
 
-随后构建 wheel 包，在与 CI 一致的仓库外隔离环境中跑通端到端验证，并实测本次改动涉及的命令或工作流路径：
+随后构建 wheel 包，在与 CI 一致的仓库外隔离环境中跑通端到端验证，并实际运行本次改动涉及的命令或工作流路径：
 
 ```bash
 forersi --help
@@ -95,16 +100,16 @@ docs/contributing-guide
 refactor/workflow-tool-bindings
 ```
 
-Pull Request 标题与 Git 提交信息统一使用英文，遵循 Conventional Commits 规范：
+Pull Request 标题与 Git 提交信息统一使用英文方括号标签格式，可叠加一个或多个方括号标签（`[Tag] [Module]... Summary`，不使用圆括号 `type(scope):` 前缀）：
 
 ```text
-feat(default-workflow): preserve metric-leading frontier checkouts
-fix(terminal): enable scrollback and scrollbar drag on dormant panes
-refactor(tui): align horizontal scrollbar hit boxes in Work progress
-docs: add pull request templates and contributor guidelines
+[Feat] [Workflows] [TUI] Add step-by-step forersi-maintain pipeline and quota modal
+[Feat] [Workflows] Preserve metric-leading frontier checkouts
+[Fix] [Terminal] Enable scrollback and scrollbar drag on dormant panes
+[Docs] Add pull request templates and contributor guidelines
 ```
 
-常用前缀包括 `feat`、`fix`、`docs`、`refactor`、`perf`、`ci` 和 `chore`。提交信息应具体说明改了什么，避免 `update`、`fix issues` 等含糊写法。
+可根据涉及范围自由叠加一个或多个方括号标签，涵盖改动类型（`[Feat]`、`[Fix]`、`[Docs]`、`[Refactor]`、`[Perf]`、`[CI]`、`[Chore]`）与各主要模块（`[Workflows]`、`[Runtime]`、`[TUI]`、`[Terminal]`、`[CLI]`、`[Reporting]`）。标题应具体说明改了什么，避免 `update`、`fix issues` 等含糊写法。
 
 ## 许可证
 

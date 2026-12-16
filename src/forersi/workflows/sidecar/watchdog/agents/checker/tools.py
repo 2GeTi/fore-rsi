@@ -30,7 +30,7 @@ class InterventionCheckDecision(BaseModel):
         description=(
             "True only when every proposed knowledge-base edit, measurement invalidation, queued "
             "experiment cancellation, quota/resource rebalance, and direction request is backed by "
-            "primary transcripts, raw artifacts, and live hardware telemetry without overstated "
+            "primary transcripts, raw artifacts, and execution/queue telemetry without overstated "
             "impossibility walls or unverified premature pruning."
         )
     )

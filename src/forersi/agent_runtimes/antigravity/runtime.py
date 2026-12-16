@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -55,6 +55,7 @@ from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal
 
 from .acp import check_auth_method
+from .auth_gate import is_agy_models_table_output, write_agy_auth_stamp
 from .ephemeral import delete_agy_conversations, run_agy_ephemeral_subagent
 from .headless import run_agy_headless_turn_loop, stop_agy_headless_turn
 from .native_status import (
@@ -63,7 +64,14 @@ from .native_status import (
     status_line_environment,
     status_line_settings,
 )
-from .record_file import agy_member_conversations_dir, bind_agy_member_conversations
+from .record_file import (
+    AGY_BRAIN_STORES,
+    agy_member_conversations_dir,
+    bind_agy_member_conversations,
+    is_link_or_junction,
+    link_directory,
+    remove_agy_brain_entry,
+)
 from .transcript_view import decode_transcript_arg
 from .usage import (
     AGY_SUBAGENT_CREATED_RE,
@@ -1101,7 +1109,19 @@ class AntigravityAgentRuntime(AgentRuntime):
                                     with suppress(ValueError):
                                         session_ids.add(str(UUID(parts[idx + 2])))
 
-        delete_agy_conversations(session_ids, agy_dir=agy_directory)
+        resolved_workflow = workflow_directory.resolve()
+        foreign_ids = cls.read_foreign_host_ids(agy_directory)
+        owned_session_ids = {
+            cid
+            for cid in session_ids
+            if not cls.is_brain_owned_outside_workflow(
+                cid,
+                resolved_workflow,
+                native_root,
+                foreign_host_ids=foreign_ids,
+            )
+        }
+        delete_agy_conversations(owned_session_ids, agy_dir=agy_directory)
 
         name_file = agy_directory / "mcp-name"
         if name_file.is_file():
@@ -1112,6 +1132,140 @@ class AntigravityAgentRuntime(AgentRuntime):
             if mcp_name.startswith("frsi_") and "/" not in mcp_name and "\\" not in mcp_name:
                 for store in ("antigravity-cli", "antigravity"):
                     shutil.rmtree(native_root / store / "mcp" / mcp_name, ignore_errors=True)
+
+    @staticmethod
+    def read_foreign_host_ids(agy_directory: Path) -> set[str]:
+        """Read host-owned `conversation_id`s recorded during same-machine session import."""
+        marker_file = agy_directory / ".foreign-host-ids"
+        if not marker_file.is_file():
+            return set()
+        try:
+            return {
+                line.strip()
+                for line in marker_file.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            }
+        except OSError:
+            return set()
+
+    @staticmethod
+    def is_brain_owned_outside_workflow(
+        conversation_id: str,
+        resolved_workflow: Path,
+        native_root: Path,
+        *,
+        foreign_host_ids: Collection[str] = (),
+    ) -> bool:
+        """Return whether `~/.gemini/*/brain/<conversation_id>` belongs to another live workflow."""
+        if conversation_id in foreign_host_ids:
+            return True
+        for store_name in AGY_BRAIN_STORES:
+            native_brain = native_root / store_name / "brain" / conversation_id
+            if not (is_link_or_junction(native_brain) and native_brain.exists()):
+                continue
+            try:
+                resolved_target = native_brain.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved_target.is_relative_to(resolved_workflow):
+                return True
+        return False
+
+    @classmethod
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+        """Link relocated `conversations/<member>/<uuid>` trees and archive missing or foreign IDs."""
+        agy_directory = cls.harness_dir(workflow_directory)
+        if not agy_directory.is_dir():
+            return
+        resolved_workflow = workflow_directory.resolve()
+        native_root = Path.home() / ".gemini"
+        foreign_ids = cls.read_foreign_host_ids(agy_directory)
+        with suppress(OSError):
+            (agy_directory / "mcp-name").unlink(missing_ok=True)
+
+        def mark_if_foreign_live_brain(conversation_id: str) -> None:
+            for store_name in AGY_BRAIN_STORES:
+                native_brain = native_root / store_name / "brain" / conversation_id
+                if not native_brain.exists():
+                    continue
+                try:
+                    resolved_target = native_brain.resolve(strict=True)
+                except OSError:
+                    continue
+                if not resolved_target.is_relative_to(resolved_workflow):
+                    foreign_ids.add(conversation_id)
+
+        conversations_root = agy_directory / "conversations"
+        if conversations_root.is_dir():
+            for owned_conversation in sorted(conversations_root.glob("member-*/*")):
+                if not owned_conversation.is_dir():
+                    continue
+                with suppress(ValueError):
+                    valid_uuid = str(UUID(owned_conversation.name))
+                    for store_name in AGY_BRAIN_STORES:
+                        native_brain = native_root / store_name / "brain" / valid_uuid
+                        if is_link_or_junction(native_brain) and not native_brain.exists():
+                            remove_agy_brain_entry(native_brain)
+                            with suppress(OSError):
+                                link_directory(native_brain, owned_conversation)
+                            continue
+                        if native_brain.exists() or is_link_or_junction(native_brain):
+                            mark_if_foreign_live_brain(valid_uuid)
+                            continue
+                        with suppress(OSError):
+                            link_directory(native_brain, owned_conversation)
+
+        conversation_stores = [
+            native_root / store_name / "conversations" for store_name in AGY_BRAIN_STORES
+        ]
+        for id_file in sorted(agy_directory.glob("member-*.id")):
+            try:
+                conversation_id = id_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if not conversation_id:
+                continue
+            mark_if_foreign_live_brain(conversation_id)
+            has_local_database = any(
+                (store_path / f"{conversation_id}.db").is_file()
+                for store_path in conversation_stores
+            )
+            owned_by_other = cls.is_brain_owned_outside_workflow(
+                conversation_id,
+                resolved_workflow,
+                native_root,
+                foreign_host_ids=foreign_ids,
+            )
+            if has_local_database and not owned_by_other:
+                continue
+            member_stem = id_file.name.split(".scope-", 1)[0].removesuffix(".id")
+            history_file = agy_directory / f"{member_stem}.history-ids"
+            existing_history: list[str] = []
+            if history_file.is_file():
+                with suppress(OSError):
+                    existing_history = [
+                        line.strip()
+                        for line in history_file.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+            if conversation_id not in existing_history:
+                existing_history.append(conversation_id)
+            with suppress(OSError):
+                write_private_text(history_file, "\n".join(existing_history) + "\n")
+                id_file.unlink(missing_ok=True)
+
+        for history_record in sorted(agy_directory.glob("member-*.history-ids")):
+            with suppress(OSError):
+                for raw_line in history_record.read_text(encoding="utf-8").splitlines():
+                    with suppress(ValueError):
+                        mark_if_foreign_live_brain(str(UUID(raw_line.strip())))
+
+        if foreign_ids:
+            with suppress(OSError):
+                write_private_text(
+                    agy_directory / ".foreign-host-ids",
+                    "\n".join(sorted(foreign_ids)) + "\n",
+                )
 
     # -------------------------------------------------------------------------
     # Private prompt dispatcher, `/status` & `/turn` routes, and config helpers
@@ -1946,21 +2100,22 @@ class AntigravityAgentRuntime(AgentRuntime):
     @classmethod
     async def has_account_login(cls, executable: Path) -> bool:
         """Return whether `agy models` succeeds with at least one tabular model row."""
-        agy_dir = Path.home() / ".gemini" / "antigravity-cli"
+        gemini_dir = Path.home() / ".gemini"
+        agy_dir = gemini_dir / "antigravity-cli"
         watched = (
             agy_dir / "settings.json",
             agy_dir / "antigravity_state.pbtxt",
             agy_dir / "jetski_state.pbtxt",
+            gemini_dir / "antigravity" / "antigravity_state.pbtxt",
+            gemini_dir / "jetski-standalone-oauth-token-unified",
         )
 
         async def probe() -> bool:
             returncode, stdout, stderr = await run_auth_probe([str(executable), "models"])
-            return (
-                returncode == 0
-                and "Error:" not in stdout
-                and "Error:" not in stderr
-                and any("\t" in line for line in stdout.splitlines())
-            )
+            ok = is_agy_models_table_output(returncode, stdout, stderr)
+            if ok:
+                write_agy_auth_stamp(executable, status="ok")
+            return ok
 
         return await cached_account_auth_probe("agy", executable, watched, probe)
 

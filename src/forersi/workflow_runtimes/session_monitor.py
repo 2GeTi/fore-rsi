@@ -39,17 +39,28 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "DERIVED_SUMMARY_REPORT_FILENAMES",
     "MONITOR_POLL_SECONDS",
     "SessionMonitor",
     "SessionSnapshot",
     "build_monitored_session_context",
     "capture_session_snapshot",
     "evaluate_wakeup_reasons",
+    "filter_non_report_primary_paths",
+    "is_derived_summary_report_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
 ]
 
 MONITOR_POLL_SECONDS = 0.5
+DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
+    {
+        "experiment_report.md",
+        FRONTIER_BRIEF_FILENAME,
+        "record.md",
+        "report.md",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,23 +413,55 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     )
 
 
+def is_derived_summary_report_path(candidate_path: str | Path) -> bool:
+    """Return `True` when `candidate_path` is a derived/self-reported summary rather than a raw primary artifact.
+
+    Derived reports (`report.md`, `frontier_brief.md`, `record.md`, `experiment_report.md`, and
+    `watchdog/` Markdown/JSON digests) are outputs under audit and must never be trusted as
+    sole evidence in place of raw harness transcripts, `lineage.sqlite3`, `artifacts/`, `shared/`
+    scripts, or workspace source files.
+    """
+    resolved = Path(candidate_path)
+    if resolved.name in DERIVED_SUMMARY_REPORT_FILENAMES:
+        return True
+    return "watchdog" in resolved.parts and resolved.suffix.lower() in {".json", ".md"}
+
+
+def filter_non_report_primary_paths(paths: Sequence[str | Path]) -> list[str]:
+    """Return entries from `paths` that point to raw primary sources rather than derived summary reports."""
+    return [str(entry) for entry in paths if not is_derived_summary_report_path(entry)]
+
+
 def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, object]]:
-    """List per-member conversation JSONL paths on disk across all agent harnesses (`pi`, `codex`, `claude`, `agy`)."""
+    """List per-member conversation JSONL paths on disk across the session and attached companion subworkflows."""
     rows: list[dict[str, object]] = []
-    for wg, ag in sorted(discover_saved_members(session_dir)):
-        transcripts = list_saved_member_transcript_files(session_dir, wg, ag)
-        if not transcripts:
-            continue
-        ordered_paths = [str(p) for p in transcripts]
-        rows.append(
-            {
-                "member": f"{wg}/{ag}",
-                "conversation_count": len(ordered_paths),
-                "reset_count": max(0, len(ordered_paths) - 1),
-                "latest_transcript_path": ordered_paths[-1],
-                "all_transcript_paths": ordered_paths,
-            }
-        )
+    scan_targets: list[tuple[str, Path]] = [("", session_dir)]
+    subworkflows_root = session_dir / "subworkflows"
+    if subworkflows_root.is_dir():
+        for child_dir in sorted(subworkflows_root.iterdir()):
+            if child_dir.is_dir():
+                scan_targets.append((f"subworkflows/{child_dir.name}/", child_dir))
+
+    for member_prefix, root_directory in scan_targets:
+        for workgroup_name, agent_name in sorted(discover_saved_members(root_directory)):
+            transcripts = list_saved_member_transcript_files(
+                root_directory,
+                workgroup_name,
+                agent_name,
+            )
+            if not transcripts:
+                continue
+            ordered_paths = [str(transcript_path) for transcript_path in transcripts]
+            rows.append(
+                {
+                    "member": f"{member_prefix}{workgroup_name}/{agent_name}",
+                    "workgroup": workgroup_name,
+                    "conversation_count": len(ordered_paths),
+                    "reset_count": max(0, len(ordered_paths) - 1),
+                    "latest_transcript_path": ordered_paths[-1],
+                    "all_transcript_paths": ordered_paths,
+                }
+            )
     return rows
 
 
@@ -460,9 +503,29 @@ def build_monitored_session_context(
             else None
         )
         nodes_summary: list[dict[str, object]] = []
+        explorations_dir = (session_dir / EXPLORATIONS_DIR_NAME).resolve()
+        workspaces_dir = (session_dir / "workspaces").resolve()
+        target_pool_for_paths = (
+            ExplorationPool(session_dir, read_only=True) if db_path.is_file() else None
+        )
         for it in items:
             eid = it.exploration_id or ""
             nu = usage.by_node.get(eid)
+            artifacts_dir: str | None = None
+            patch_path: str | None = None
+            if target_pool_for_paths is not None and eid:
+                item_dir = target_pool_for_paths.item_directory(eid, it.name)
+                candidate_artifacts = (item_dir / "artifacts").resolve()
+                if candidate_artifacts.is_dir():
+                    artifacts_dir = str(candidate_artifacts)
+                candidate_patch = (item_dir / "workspace.patch").resolve()
+                if candidate_patch.is_file():
+                    patch_path = str(candidate_patch)
+            workspace_path = (
+                str(Path(it.code_workspace_path).resolve())
+                if it.code_workspace_path and Path(it.code_workspace_path).exists()
+                else patch_path
+            )
             nodes_summary.append(
                 {
                     "id": eid,
@@ -479,6 +542,9 @@ def build_monitored_session_context(
                     "cost_usd": round(nu.cost_usd, 4) if nu is not None else 0.0,
                     "author": it.explorer_name,
                     "model": it.explorer_model,
+                    "workflow_source": it.workflow_source,
+                    "workspace_or_patch_path": workspace_path,
+                    "artifacts_directory": artifacts_dir,
                 }
             )
         conversations = summarize_session_agent_conversations(session_dir)
@@ -487,6 +553,7 @@ def build_monitored_session_context(
             for row in conversations
             if isinstance(rc := row.get("reset_count"), int)
             and rc > 0
+            and str(row.get("workgroup") or "") not in {"checkers", "global"}
             and not str(row.get("member", "")).startswith(("checkers/", "global/"))
         }
         watchdog_paths = [str(p.resolve()) for p in WatchdogReports(session_dir).list()]
@@ -498,23 +565,33 @@ def build_monitored_session_context(
             for p in raw_paths
             if isinstance(p, str)
         ]
+        all_transcript_paths = [
+            p
+            for row in conversations
+            if isinstance(raw_paths := row.get("all_transcript_paths"), list)
+            for p in raw_paths
+            if isinstance(p, str)
+        ]
         intent_file = (session_dir / "shared" / "operator_intent.md").resolve()
         disk_free_gib: float | None = None
         with suppress(OSError):
             disk_free_gib = round(shutil.disk_usage(session_dir).free / (1024**3), 2)
         return {
             "session_directory": str(session_dir),
+            "explorations_directory": str(explorations_dir),
+            "workspaces_directory": str(workspaces_dir),
+            "database_path": str(db_path.resolve()),
+            "shared_directory": str((session_dir / "shared").resolve()),
+            "operator_intent_path": str(intent_file) if intent_file.is_file() else None,
+            "coordinator_transcript_paths": coord_transcripts,
+            "all_transcript_paths": all_transcript_paths,
+            "knowledge_base_directory": str((session_dir / "knowledge_base").resolve()),
+            "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "report_path": str((session_dir / "report.md").resolve()),
             "report_assets_directory": str((session_dir / "report_assets").resolve()),
             "frontier_brief_path": str(
                 (session_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve()
             ),
-            "database_path": str(db_path.resolve()),
-            "shared_directory": str((session_dir / "shared").resolve()),
-            "operator_intent_path": str(intent_file) if intent_file.is_file() else None,
-            "coordinator_transcript_paths": coord_transcripts,
-            "knowledge_base_directory": str((session_dir / "knowledge_base").resolve()),
-            "workflow_log_path": str(WorkflowRunner.host_log_path(session_dir).resolve()),
             "watchdog_report_paths": watchdog_paths,
             "disk_free_gib": disk_free_gib,
             "metric_progress": metric_progress,

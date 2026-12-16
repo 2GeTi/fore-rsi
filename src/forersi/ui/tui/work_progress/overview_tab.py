@@ -108,87 +108,6 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
 
     parts: list[RenderableType] = []
 
-    # Section 0: Clean left-accented recovery callout when paused by a quota, auth, budget, or runtime fault.
-    if pause_diag is not None and pause_diag.kind in (
-        "quota",
-        "auth",
-        "budget",
-        "deadline",
-        "fault",
-    ):
-        accent = COLOR_ROSE if pause_diag.kind == "fault" else COLOR_AMBER
-        glyph = "■" if pause_diag.kind in ("budget", "deadline") else "!"
-        head = ProseText()
-        head.append(f"{glyph} {pause_diag.title}  ", style=f"bold {accent}")
-        head.append(pause_diag.detail)
-        actions = Text()
-        actions.append(
-            f"[▶ {app.tr('Retry resume')}]",
-            style=Style(
-                color=COLOR_GREEN,
-                bold=True,
-                meta={"@click": "app.resume_viewed_session"},
-            ),
-        )
-        actions.append("   ")
-        actions.append(
-            f"[⚙ {app.tr('Models & budgets')} (b)]",
-            style=Style(
-                color=COLOR_BLUE,
-                bold=True,
-                meta={"@click": "app.open_budget_settings"},
-            ),
-        )
-        parts.append(
-            OverviewNoteBlock(
-                Group(head, actions),
-                max_width=PROSE_MAX_WIDTH,
-                rail_text="▍ ",
-                rail_style=Style(color=accent),
-            )
-        )
-    elif app.show_live_progress and app.team_snapshot.quota_notices:
-        for qn in app.team_snapshot.quota_notices:
-            h_badge = "agy" if qn.harness == "antigravity" else qn.harness
-            models_txt = f" ({', '.join(qn.models)})" if qn.models else ""
-            eta_txt = (
-                (
-                    f" · 预计 {qn.reset_hint} 后重置"
-                    if app.language == "zh"
-                    else f" · resets in {qn.reset_hint}"
-                )
-                if qn.reset_hint
-                else ""
-            )
-            fb_txt = (
-                (
-                    f" — 已自动由 {', '.join(qn.active_fallbacks[:3])} 接力运行"
-                    if app.language == "zh"
-                    else f" — automatically failed over to {', '.join(qn.active_fallbacks[:3])}"
-                )
-                if qn.active_fallbacks
-                else (
-                    " — 部分角色等待可用模型槽位"
-                    if app.language == "zh"
-                    else " — some roles waiting for healthy model slots"
-                )
-            )
-            q_line = Text()
-            q_line.append(
-                f"⚡ {app.tr('Partial quota')}  ",
-                style=f"bold {COLOR_AMBER}",
-            )
-            q_line.append(f"{h_badge}{models_txt}{eta_txt}{fb_txt}  ")
-            q_line.append(
-                f"⚙ {app.tr('Models & budgets')} (b) →",
-                style=Style(
-                    color=COLOR_BLUE,
-                    bold=True,
-                    meta={"@click": "app.open_budget_settings"},
-                ),
-            )
-            parts.append(MaxWidthBlock(q_line, max_width=PROSE_MAX_WIDTH))
-
     # Section 1: Actionable resource-cleanup callout (shown only when active).
     pending_cleanup = [
         item.exploration_id for item in items if item.cleanup_pending and item.exploration_id
@@ -1051,24 +970,28 @@ def append_overview_branch_rows(
                 )
             )
 
-        status_text = app.exploration_status_label(status, item)
-        inactive = app.inactive_exploration_label(status, item)
         live_elapsed = app.usage_summary.active_seconds if app.show_live_progress else None
         node_secs = item.node_duration_seconds(live_elapsed)
-        if status == "experimenting" and item.estimated_seconds and not has_body:
-            template = "estimated {duration}" if inactive else "Running · est. {duration}"
-            timing = app.tr(template).format(duration=format_seconds(item.estimated_seconds))
-            status_text = f"{status_text} · {timing}" if inactive else timing
-        elif (
-            not inactive
-            and status in ("approved", "exploring")
-            and item.prior_stage_durations
-            and not has_body
-        ):
-            status_text = app.tr("Stage {stage} · implementing").format(
+        # Single-channel status rule: leading glyph (`✓` mature, `●` active, `○` retired) and
+        # session-wide `#pause-bar` already encode primary status & pause state; append text only
+        # when a specific sub-phase (`queued`, `running`, `awaiting review`, `blocked`, or stage N)
+        # adds genuinely new information.
+        phase_qualifier = ""
+        if status == "experimenting":
+            if item.estimated_seconds and not has_body:
+                phase_qualifier = app.tr("Running · est. {duration}").format(
+                    duration=format_seconds(item.estimated_seconds)
+                )
+            else:
+                phase_qualifier = app.status_phase_label(status)
+        elif status in ("queued_for_experiment", "pending_confirmation", "blocked"):
+            phase_qualifier = app.status_phase_label(status)
+        elif status in ("approved", "exploring") and item.prior_stage_durations and not has_body:
+            phase_qualifier = app.tr("Stage {stage} · implementing").format(
                 stage=len(item.prior_stage_durations) + 1
             )
-        meta_parts.append(status_text)
+        if phase_qualifier:
+            meta_parts.append(phase_qualifier)
         if node_secs is not None and node_secs > 0:
             meta_parts.append(format_seconds(node_secs))
 
@@ -1099,13 +1022,22 @@ def format_overview_item_summary(
     muted = status in ("retired", "rejected")
     summary = ProseText()
     if item.adopted_conditions:
-        adopted_label = app.tr("Adopted {conditions}").format(
-            conditions=", ".join(item.adopted_conditions)
-        )
+        distinct_conds = {cond for cond, *_ in app.comparable_groups}
+        if len(distinct_conds) > 1 or len(item.adopted_conditions) > 1:
+            adopted_label = app.tr("Adopted {conditions}").format(
+                conditions=", ".join(item.adopted_conditions)
+            )
+        else:
+            adopted_label = "已采纳" if app.language == "zh" else "Adopted"
         summary.append(adopted_label, style=f"bold {COLOR_GREEN}")
 
+    preferred_note = (
+        (item.experiment_summary or item.analysis_summary or "")
+        if status in ("experimenting", "queued_for_experiment")
+        else (item.analysis_summary or item.experiment_summary or "")
+    )
     localized_note = localize_system_summary(
-        item.experiment_summary or item.analysis_summary or "",
+        preferred_note,
         app.language,
     )
     raw_note = REDUNDANT_NODE_LEAD_RE.sub("", strip_markdown_inline(localized_note)).strip()

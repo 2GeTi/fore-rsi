@@ -49,8 +49,10 @@ __all__ = [
     "has_fresh_agy_auth_stamp",
     "has_unauthenticated_agy_auth_stamp",
     "invalidate_agy_headless_auth",
+    "is_agy_models_table_output",
     "is_agy_session_auth_error",
     "probe_agy_account_models",
+    "write_agy_auth_stamp",
 ]
 
 AGY_HEADLESS_AUTH_STATE_FILENAME = "agy_headless_auth.json"
@@ -71,6 +73,9 @@ AGY_SESSION_AUTH_ERROR_RE = re.compile(
     r"|sign in again",
     re.IGNORECASE,
 )
+
+AGY_MODELS_TABLE_ROW_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._/-]*)(?:\t|\s{2,})\S")
+AGY_MODELS_HEADER_TOKENS: frozenset[str] = frozenset({"id", "model", "models", "name", "display"})
 
 LOOP_AUTH_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 
@@ -179,6 +184,22 @@ def is_agy_session_auth_error(detail: str | None) -> bool:
     return bool(detail and AGY_SESSION_AUTH_ERROR_RE.search(detail))
 
 
+def is_agy_models_table_output(returncode: int, stdout: str, stderr: str) -> bool:
+    """Return whether `agy models` exited cleanly with at least one model ID + display-name row."""
+    if returncode != 0 or "Error:" in stdout or "Error:" in stderr:
+        return False
+    for raw_line in stdout.splitlines():
+        row_match = AGY_MODELS_TABLE_ROW_RE.match(raw_line.strip())
+        if row_match is None:
+            continue
+        model_id = row_match.group(1)
+        if model_id.lower() in AGY_MODELS_HEADER_TOKENS:
+            continue
+        if any(ch in model_id for ch in "-./0123456789"):
+            return True
+    return False
+
+
 async def probe_agy_account_status(
     executable: Path,
     environment: Mapping[str, str],
@@ -199,13 +220,7 @@ async def probe_agy_account_status(
         return "timeout"
     except OSError:
         return "unauthenticated"
-    is_ok = (
-        returncode == 0
-        and "Error:" not in stdout
-        and "Error:" not in stderr
-        and any("\t" in line for line in stdout.splitlines())
-    )
-    return "ok" if is_ok else "unauthenticated"
+    return "ok" if is_agy_models_table_output(returncode, stdout, stderr) else "unauthenticated"
 
 
 async def probe_agy_account_models(

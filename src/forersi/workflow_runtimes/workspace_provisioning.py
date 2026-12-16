@@ -587,21 +587,20 @@ def reclaim_retired_workspaces(
         patch_file = item_dir / "workspace.patch"
         if item_dir.is_dir() and not patch_file.exists():
             base_checkout: Path | None = None
-            if not (resolved / ".git").exists():
-                candidate_parent_ids = list(item.parent_exploration_ids)
-                if item.exploration_id != BASELINE_ID and BASELINE_ID not in candidate_parent_ids:
-                    candidate_parent_ids.append(BASELINE_ID)
-                for pid in candidate_parent_ids:
-                    parent_item = items_by_id.get(pid)
-                    if parent_item is None or not parent_item.code_workspace_path:
-                        continue
-                    raw_parent = Path(parent_item.code_workspace_path)
-                    if raw_parent.is_symlink() or not raw_parent.is_dir():
-                        continue
-                    resolved_parent = raw_parent.resolve()
-                    if not same_directory(resolved, resolved_parent):
-                        base_checkout = resolved_parent
-                        break
+            candidate_parent_ids = list(item.parent_exploration_ids)
+            if item.exploration_id != BASELINE_ID and BASELINE_ID not in candidate_parent_ids:
+                candidate_parent_ids.append(BASELINE_ID)
+            for pid in candidate_parent_ids:
+                parent_item = items_by_id.get(pid)
+                if parent_item is None or not parent_item.code_workspace_path:
+                    continue
+                raw_parent = Path(parent_item.code_workspace_path)
+                if raw_parent.is_symlink() or not raw_parent.is_dir():
+                    continue
+                resolved_parent = raw_parent.resolve()
+                if not same_directory(resolved, resolved_parent):
+                    base_checkout = resolved_parent
+                    break
             archive_retired_workspace(resolved, patch_file, base_checkout=base_checkout)
         if (resolved / ".git").is_file():
             pruned_git = True
@@ -631,7 +630,50 @@ def archive_retired_workspace(
         budget_bytes = 0
         untracked_rel_paths: list[str] = []
 
-        if (checkout_root / ".git").exists():
+        use_git_diff = (checkout_root / ".git").exists()
+        diff_ref = "HEAD"
+        if (
+            use_git_diff
+            and base_checkout is not None
+            and not base_checkout.is_symlink()
+            and base_checkout.is_dir()
+            and (base_checkout / ".git").exists()
+            and not same_directory(checkout_root, base_checkout.resolve())
+        ):
+            base_rev = subprocess.run(
+                ["git", "-C", str(base_checkout.resolve()), "rev-parse", "HEAD"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            cand_base = base_rev.stdout.strip() if base_rev.returncode == 0 else ""
+            if cand_base:
+                has_base = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(checkout_root),
+                        "cat-file",
+                        "-e",
+                        f"{cand_base}^{{commit}}",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
+                if has_base.returncode == 0:
+                    diff_ref = cand_base
+                else:
+                    use_git_diff = False
+
+        if use_git_diff:
             status_proc = subprocess.run(
                 [
                     "git",
@@ -660,7 +702,7 @@ def archive_retired_workspace(
                     "-C",
                     str(checkout_root),
                     "diff",
-                    "HEAD",
+                    diff_ref,
                     "--no-ext-diff",
                 ],
                 stdin=subprocess.DEVNULL,
@@ -1065,7 +1107,43 @@ def inside_directory(path: Path, directory: Path) -> bool:
 
 
 def list_workspace_relative_paths(root: Path, *, max_files: int | None = None) -> list[str]:
-    """Return sorted non-symlink relative POSIX file paths under `root`, excluding archive/artifact noise."""
+    """Return sorted non-symlink relative POSIX file paths under `root`, honoring `.gitignore`."""
+    if (root / ".git").exists():
+        with suppress(OSError, subprocess.SubprocessError):
+            listed = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+            if listed.returncode == 0:
+                git_paths: list[str] = []
+                seen_rel: set[str] = set()
+                for raw_entry in listed.stdout.split(b"\x00"):
+                    if not raw_entry:
+                        continue
+                    rel = raw_entry.decode("utf-8", errors="surrogateescape").replace("\\", "/")
+                    if rel in seen_rel or is_ignored_workspace_rel_path(rel):
+                        continue
+                    candidate = root / rel
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                    seen_rel.add(rel)
+                    git_paths.append(rel)
+                git_paths.sort()
+                return git_paths[:max_files] if max_files is not None else git_paths
+
     rel_paths: list[str] = []
     with suppress(OSError):
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):

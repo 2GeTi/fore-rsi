@@ -1465,58 +1465,65 @@ impl HeadlessServer {
         else {
             return false;
         };
-        let pane_rect = self
-            .clients
-            .get(&client_id)
-            .and_then(|client| {
-                client
-                    .render_state
-                    .last_pane_surface()
-                    .and_then(|surface| {
-                        surface
-                            .panes
-                            .iter()
-                            .find(|pane| pane.pane_id == public_pane_id)
-                            .map(|pane| {
-                                Rect::new(
-                                    pane.inner_rect.x,
-                                    pane.inner_rect.y,
-                                    pane.inner_rect.width,
-                                    pane.inner_rect.height,
-                                )
-                            })
-                    })
-                    .or_else(|| {
-                        let (cols, rows) = client.terminal_size;
-                        Some(Rect::new(0, 0, cols.max(1), rows.max(1)))
-                    })
-            })
-            .unwrap_or_else(|| Rect::new(0, 0, 80, 24));
+        let pane_scrollbars = self.app.state.pane_scrollbars;
+        let client_pane_area = self.clients.get(&client_id).and_then(|client| {
+            client
+                .render_state
+                .last_pane_surface()
+                .and_then(|surface| {
+                    surface
+                        .panes
+                        .iter()
+                        .find(|pane| pane.pane_id == public_pane_id)
+                        .map(|pane| {
+                            Rect::new(
+                                pane.inner_rect.x,
+                                pane.inner_rect.y,
+                                pane.inner_rect
+                                    .width
+                                    .saturating_add(u16::from(pane.scrollbar_rect.is_some())),
+                                pane.inner_rect.height,
+                            )
+                        })
+                })
+                .or_else(|| {
+                    let (cols, rows) = client.terminal_size;
+                    Some(Rect::new(0, 0, cols.max(1), rows.max(1)))
+                })
+        });
         let Some(terminal) = self
             .app
             .state
             .terminals
             .get_mut(&terminal_id)
-            .filter(|t| t.dormant && t.dormant_text.is_some())
+            .filter(|t| t.dormant && t.effective_dormant_text().is_some())
         else {
             return false;
         };
-        let Some(raw) = terminal.dormant_text.as_deref() else {
-            return false;
-        };
-        let (_, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
-            raw,
-            pane_rect,
-            false,
-            terminal.dormant_scroll_offset,
-        );
-        let max_offset = metrics.max_offset_from_bottom;
-        let page_step = metrics.viewport_rows.saturating_sub(1).max(1);
-        let before = metrics.offset_from_bottom;
-        let mut next = before;
+        let pane_area = client_pane_area
+            .or_else(|| terminal.dormant_inner_rect())
+            .unwrap_or_else(|| Rect::new(0, 0, 80, 24));
+        let mut mutated = false;
         for event in events {
+            let Some(raw) = terminal.effective_dormant_text().map(str::to_owned) else {
+                break;
+            };
+            let (active_inner_rect, _, metrics) = crate::ui::dormant_pane_layout_and_metrics(
+                &raw,
+                pane_area,
+                pane_scrollbars,
+                terminal.dormant_scroll_offset,
+            );
+            let max_offset = metrics.max_offset_from_bottom;
+            let page_step = metrics.viewport_rows.saturating_sub(1).max(1);
+            let mut next = metrics.offset_from_bottom;
             match event {
-                protocol::ClientPaneInputEvent::Mouse { kind, lines, .. } => match kind {
+                protocol::ClientPaneInputEvent::Mouse {
+                    kind,
+                    position,
+                    lines,
+                    ..
+                } => match kind {
                     protocol::ClientMouseKind::ScrollUp => {
                         next = next
                             .saturating_add(usize::from((*lines).max(1)))
@@ -1525,12 +1532,45 @@ impl HeadlessServer {
                     protocol::ClientMouseKind::ScrollDown => {
                         next = next.saturating_sub(usize::from((*lines).max(1)));
                     }
+                    protocol::ClientMouseKind::Up(protocol::ClientMouseButton::Left) => {
+                        let click_row = match position {
+                            protocol::ClientMousePosition::Cell { row, .. }
+                            | protocol::ClientMousePosition::Pixels { row, .. } => *row,
+                        };
+                        let old_scroll_top = max_offset.saturating_sub(next);
+                        if let Some(line_idx) = crate::ui::dormant_logical_line_at_viewport_row(
+                            &raw,
+                            active_inner_rect,
+                            next,
+                            click_row,
+                        ) {
+                            if let Some(fold_id) = terminal.dormant_fold_id_at_line(line_idx) {
+                                if terminal.toggle_dormant_fold(fold_id) {
+                                    if let Some(new_raw) = terminal.effective_dormant_text() {
+                                        let (_, _, new_metrics) =
+                                            crate::ui::dormant_pane_layout_and_metrics(
+                                                new_raw,
+                                                pane_area,
+                                                pane_scrollbars,
+                                                0,
+                                            );
+                                        terminal.dormant_scroll_offset = new_metrics
+                                            .max_offset_from_bottom
+                                            .saturating_sub(old_scroll_top);
+                                    }
+                                    mutated = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     _ => {}
                 },
                 _ => {
                     if let crate::raw_input::RawInputEvent::Key(key) = event.to_raw_input_event() {
                         let key_event = key.as_key_event();
-                        if key_event.modifiers.is_empty()
+                        if (key_event.modifiers.is_empty()
+                            || key_event.modifiers == crossterm::event::KeyModifiers::SHIFT)
                             && matches!(
                                 key_event.kind,
                                 crossterm::event::KeyEventKind::Press
@@ -1538,23 +1578,137 @@ impl HeadlessServer {
                             )
                         {
                             match key_event.code {
-                                crossterm::event::KeyCode::PageUp => {
+                                crossterm::event::KeyCode::PageUp
+                                | crossterm::event::KeyCode::Char('u' | 'U') => {
                                     next = next.saturating_add(page_step).min(max_offset);
                                 }
-                                crossterm::event::KeyCode::PageDown => {
+                                crossterm::event::KeyCode::PageDown
+                                | crossterm::event::KeyCode::Char('d' | 'D') => {
                                     next = next.saturating_sub(page_step);
                                 }
-                                crossterm::event::KeyCode::Up => {
+                                crossterm::event::KeyCode::Up
+                                | crossterm::event::KeyCode::Char('k' | 'K') => {
                                     next = next.saturating_add(1).min(max_offset);
                                 }
-                                crossterm::event::KeyCode::Down => {
+                                crossterm::event::KeyCode::Down
+                                | crossterm::event::KeyCode::Char('j' | 'J') => {
                                     next = next.saturating_sub(1);
                                 }
-                                crossterm::event::KeyCode::Home => {
-                                    next = max_offset;
+                                crossterm::event::KeyCode::Home
+                                | crossterm::event::KeyCode::Char('g') => {
+                                    if terminal.expand_all_dormant_history() {
+                                        mutated = true;
+                                    }
+                                    if let Some(full_raw) = terminal.effective_dormant_text() {
+                                        let (_, _, full_metrics) =
+                                            crate::ui::dormant_pane_layout_and_metrics(
+                                                full_raw,
+                                                pane_area,
+                                                pane_scrollbars,
+                                                terminal.dormant_scroll_offset,
+                                            );
+                                        next = full_metrics.max_offset_from_bottom;
+                                    } else {
+                                        next = max_offset;
+                                    }
                                 }
-                                crossterm::event::KeyCode::End => {
+                                crossterm::event::KeyCode::End
+                                | crossterm::event::KeyCode::Char('G') => {
                                     next = 0;
+                                }
+                                crossterm::event::KeyCode::Tab
+                                | crossterm::event::KeyCode::BackTab
+                                | crossterm::event::KeyCode::Char(']' | '[') => {
+                                    let forward = matches!(
+                                        key_event.code,
+                                        crossterm::event::KeyCode::Tab
+                                            | crossterm::event::KeyCode::Char(']')
+                                    ) && !key_event
+                                        .modifiers
+                                        .contains(crossterm::event::KeyModifiers::SHIFT);
+                                    let visible = crate::ui::dormant_visible_line_range(
+                                        &raw,
+                                        active_inner_rect,
+                                        next,
+                                    );
+                                    if let Some(target_line) =
+                                        terminal.step_dormant_active_fold(forward, visible.clone())
+                                    {
+                                        if !visible.contains(&target_line) {
+                                            if let Some(new_raw) = terminal.effective_dormant_text()
+                                            {
+                                                next = crate::ui::dormant_scroll_offset_for_line(
+                                                    new_raw,
+                                                    pane_area,
+                                                    pane_scrollbars,
+                                                    target_line,
+                                                );
+                                                terminal.dormant_scroll_offset = next;
+                                            }
+                                        }
+                                        mutated = true;
+                                    }
+                                    continue;
+                                }
+                                crossterm::event::KeyCode::Char('e' | 'E') => {
+                                    let old_scroll_top = max_offset.saturating_sub(next);
+                                    if terminal.toggle_all_dormant_folds() {
+                                        if let Some(new_raw) = terminal.effective_dormant_text() {
+                                            let (_, _, new_metrics) =
+                                                crate::ui::dormant_pane_layout_and_metrics(
+                                                    new_raw,
+                                                    pane_area,
+                                                    pane_scrollbars,
+                                                    0,
+                                                );
+                                            terminal.dormant_scroll_offset = new_metrics
+                                                .max_offset_from_bottom
+                                                .saturating_sub(old_scroll_top);
+                                        }
+                                        mutated = true;
+                                    }
+                                    continue;
+                                }
+                                crossterm::event::KeyCode::Enter
+                                | crossterm::event::KeyCode::Char(' ') => {
+                                    let old_scroll_top = max_offset.saturating_sub(next);
+                                    let visible = crate::ui::dormant_visible_line_range(
+                                        &raw,
+                                        active_inner_rect,
+                                        next,
+                                    );
+                                    let target_fold = terminal
+                                        .dormant_active_fold
+                                        .filter(|active_id| {
+                                            visible.clone().any(|idx| {
+                                                terminal.dormant_fold_id_at_line(idx)
+                                                    == Some(*active_id)
+                                            })
+                                        })
+                                        .or_else(|| {
+                                            visible.into_iter().rev().find_map(|idx| {
+                                                terminal.dormant_fold_id_at_line(idx)
+                                            })
+                                        });
+                                    if let Some(fold_id) = target_fold {
+                                        if terminal.toggle_dormant_fold(fold_id) {
+                                            if let Some(new_raw) = terminal.effective_dormant_text()
+                                            {
+                                                let (_, _, new_metrics) =
+                                                    crate::ui::dormant_pane_layout_and_metrics(
+                                                        new_raw,
+                                                        pane_area,
+                                                        pane_scrollbars,
+                                                        0,
+                                                    );
+                                                terminal.dormant_scroll_offset = new_metrics
+                                                    .max_offset_from_bottom
+                                                    .saturating_sub(old_scroll_top);
+                                            }
+                                            mutated = true;
+                                        }
+                                    }
+                                    continue;
                                 }
                                 _ => {}
                             }
@@ -1562,14 +1716,20 @@ impl HeadlessServer {
                     }
                 }
             }
+            if next != terminal.dormant_scroll_offset {
+                terminal.dormant_scroll_offset = next;
+                terminal.revision = terminal.revision.saturating_add(1);
+                mutated = true;
+            }
+            if terminal.maybe_expand_dormant_history(next, max_offset, metrics.viewport_rows) {
+                mutated = true;
+            }
         }
-        if next != terminal.dormant_scroll_offset {
-            terminal.dormant_scroll_offset = next;
-            terminal.revision = terminal.revision.saturating_add(1);
+        if mutated {
             self.app.render_dirty.request_generic();
             self.app.render_notify.notify_one();
         }
-        next != before
+        mutated
     }
 
     /// Pulls only titles reported dirty by the PTY parser. A focused pane title

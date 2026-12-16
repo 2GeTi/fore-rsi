@@ -9,10 +9,10 @@
    `<session>/subworkflows/sidecar-watchdog/` (`run_attached_watchdog_sidecar`):
    - Sleeps at zero idle tokens between scheduled or event-driven wakeups.
    - Observational pulses (`action='observe'`) publish `<session>/watchdog/<agent>-review-<n>.md`
-     and deliver low-impact peer `nudges` in 1 turn without waking `Checker`.
+     and deliver low-impact peer `nudges` and `requested_directions` directly without waking `Checker`.
    - High-impact interventions (`action='intervene'` — staged `knowledge_base/` edits, measurement
-     invalidations, queued experiment cancellations, role/resource rebalancing, or stagnation
-     `requested_directions`) pass blind cross-family `Checker` verification before live commit.
+     invalidations, queued experiment cancellations, or role/resource rebalancing) pass blind
+     cross-family `Checker` verification before live commit.
 2. Standalone oversight session (`forersi --workflow sidecar-watchdog --reference <session>`):
    monitors a detached session via `SessionMonitor(..., wake_on_watchdog_reports=False)` and
    applies blind-checked `knowledge_base/` and `invalidate_measurements` repairs.
@@ -65,7 +65,19 @@ __all__ = [
 
 
 class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]):
-    """Orchestrate zero-idle-token `Auditor` telemetry oversight and blind `Checker` intervention gating."""
+    """Orchestrate zero-idle-token `Auditor` oversight and blind `Checker` intervention gating.
+
+    End-to-end `sidecar-watchdog` flow:
+        Coordinator (`global`) / attached parent session
+            --> zero-idle-token wait (`wait_for_next_watchdog_trigger` / `SessionMonitor`)
+            --> [4-Step Oversight State Machine (`Auditor`)]
+                  Step 1: `WatchdogEvidenceAudit` (raw transcripts, `artifacts/`, 100% workload/deliverable parity)
+                  Step 2: `WatchdogDynamicsDiagnosis` (plateau vs jumps, unmerged leaders, screening speed, quotas)
+                  +-- any issue / anomaly / correction --> Step 3 `WatchdogDeepIssueExcavation`
+                  Step 4: `WatchdogAuditDecision`:
+                    +-- `action='observe'`   --> publish review + deliver `nudges` / `requested_directions` directly
+                    +-- `action='intervene'` --> blind `Checker.review_intervention` --> atomic live commit / rework
+    """
 
     workflow_name = "sidecar-watchdog"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
@@ -133,9 +145,9 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
     def latest_mature_id(self) -> str | None:
         """Return the most recent `'mature'` staged batch ID in `exploration_pool`."""
         mature = [
-            it.exploration_id
-            for it in self.exploration_pool.list()
-            if it.exploration_id and it.status == "mature"
+            pool_item.exploration_id
+            for pool_item in self.exploration_pool.list()
+            if pool_item.exploration_id and pool_item.status == "mature"
         ]
         return mature[-1] if mature else None
 
@@ -153,11 +165,11 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
-            active_ctx_fn = getattr(parent, "active_prompt_context", None)
-            if callable(active_ctx_fn):
-                raw_ctx = active_ctx_fn()
-                if isinstance(raw_ctx, Mapping):
-                    inherited.update(raw_ctx)
+            active_context_hook = getattr(parent, "active_prompt_context", None)
+            if callable(active_context_hook):
+                raw_context = active_context_hook()
+                if isinstance(raw_context, Mapping):
+                    inherited.update(raw_context)
             else:
                 inherited.update(parent.extra_prompt_context())
         target_root = (self.resolve_target_session_dir() or self.session_directory).resolve()
@@ -205,19 +217,20 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
 
     async def sync_from_attached_parent(self) -> None:
         """Synchronize `TaskRevision`, `Auditor`/`Checker` allocations, and overlay prompts from `attached_parent`."""
+        # Break import cycle with `.attach`.
         from .attach import build_watchdog_sidecar_submission
 
         parent = self.attached_parent
         if parent is None or parent.shutting_down or self.shutting_down:
             return
-        parent_rev = parent.task.current_task
-        if parent_rev is None:
+        parent_revision = parent.task.current_task
+        if parent_revision is None:
             return
-        active_prompts_fn = getattr(parent, "active_prompts_dirs", None)
+        active_prompts_hook = getattr(parent, "active_prompts_dirs", None)
         prompts_dirs = (
-            tuple(Path(p).resolve() for p in active_prompts_fn())
-            if callable(active_prompts_fn)
-            else tuple(Path(p).resolve() for p in parent.prompts_dirs)
+            tuple(Path(prompt_dir).resolve() for prompt_dir in active_prompts_hook())
+            if callable(active_prompts_hook)
+            else tuple(Path(prompt_dir).resolve() for prompt_dir in parent.prompts_dirs)
         )
         if prompts_dirs != self.synced_parent_prompts:
             self.parent_prompts_dirs = prompts_dirs
@@ -229,24 +242,24 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
                 if isinstance(member, AuditorAgent) and member.state != AgentState.RUNNING:
                     member.refresh_system_prompt()
 
-        if parent_rev.revision_number != self.synced_parent_revision:
-            new_sub = build_watchdog_sidecar_submission(parent, parent_rev)
-            if new_sub is None:
+        if parent_revision.revision_number != self.synced_parent_revision:
+            new_submission = build_watchdog_sidecar_submission(parent, parent_revision)
+            if new_submission is None:
                 self.request_operator_stop("Watchdog disabled on parent session")
                 return
             self.cached_standby_targets = parent.cached_standby_targets
             effective_roles = await self.with_standby_harness_allocations(
-                self.effective_team_roles(new_sub.agent_team.roles),
-                constraints=parent_rev.task_submission.constraints,
+                self.effective_team_roles(new_submission.agent_team.roles),
+                constraints=parent_revision.task_submission.constraints,
             )
             async with self.agent_scheduler.role_quota_update(
                 effective_roles,
-                context_window_tokens=new_sub.agent_team.effective_context_window_tokens,
-                auto_compact_percent=new_sub.agent_team.effective_auto_compact_percent,
-                elastic_slots=new_sub.agent_team.elastic_slots,
+                context_window_tokens=new_submission.agent_team.effective_context_window_tokens,
+                auto_compact_percent=new_submission.agent_team.effective_auto_compact_percent,
+                elastic_slots=new_submission.agent_team.elastic_slots,
             ):
-                self.task.publish_task(new_sub)
-            self.synced_parent_revision = parent_rev.revision_number
+                self.task.publish_task(new_submission)
+            self.synced_parent_revision = parent_revision.revision_number
 
     async def ensure_auditor_member(self, workspace_id: str) -> AuditorAgent:
         """Ensure one live quota-eligible `AuditorAgent` in `auditors`."""

@@ -11,14 +11,36 @@ summaries (`InnerSessionSummary`) while caching SQLite and `knowledge_base/` cou
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import subprocess
+import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from forersi.config import WorkflowConfig
+from loguru import logger
+
+from forersi.agent_runtimes.base_runtime import AGENT_STATE_METADATA_KEY, member_pane_key
+from forersi.agent_runtimes.saved_transcript import (
+    agent_sort_key,
+    discover_saved_members,
+    format_dormant_member_transcript,
+    list_saved_member_transcript_files,
+    workgroup_order,
+)
+from forersi.config import UiLanguage, WorkflowConfig
+from forersi.ui.tui.tui_runner import inside_forersi_pane
+from forersi.utils.terminal import (
+    call_terminal_rpc,
+    ensure_terminal_pane,
+    report_terminal_metadata,
+    run_terminal,
+)
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import (
     KNOWLEDGE_KIND,
@@ -31,10 +53,14 @@ from forersi.workflow_runtimes.subworkflows import (
 )
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+from .i18n import format_model_effort_badge
+
 __all__ = [
     "ChildSessionStatsCache",
+    "InnerSessionPaneRegistry",
     "InnerSessionSummary",
     "NodeInnerSession",
+    "file_stat_signature",
     "format_inner_session_catalog_token",
     "resolve_node_inner_sessions",
     "summarize_inner_sessions",
@@ -94,6 +120,293 @@ class CachedChildStats:
 
 
 type ChildSessionStatsCache = dict[Path, CachedChildStats]
+
+
+@dataclass(slots=True)
+class MountedInnerSessionPanes:
+    """Incremental terminal-pane mount state owned for one subordinate inner session."""
+
+    session_signature: object = None
+    pane_terminals: dict[str, str] = field(default_factory=dict)
+    member_signatures: dict[tuple[str, str], object] = field(default_factory=dict)
+    live_coordinator_pane_id: str | None = None
+
+
+class InnerSessionPaneRegistry:
+    """Synchronize zero-PTY dormant member panes and live coordinator consoles for child sessions.
+
+    Synchronization flow:
+        `sync(root_session_directory, inner_sessions, language, entry_archive_path)`
+          --> evict removed inner sessions (`pane.remove` + drop `MountedInnerSessionPanes`)
+          --> for each active inner session whose `(live, state, agent_states, transcripts)` changed:
+                +-- live `global/coordinator` --> ensure `inner_coordinator_console` PTY pane
+                +-------------------------------> ensure zero-PTY `dormant` transcript pane
+    """
+
+    def __init__(self) -> None:
+        """Initialize an empty per-session terminal-pane mount map."""
+        self.sessions: dict[str, MountedInnerSessionPanes] = {}
+
+    @property
+    def has_mounted_panes(self) -> bool:
+        """Return `True` when any subordinate inner session currently owns terminal panes."""
+        return bool(self.sessions)
+
+    async def sync(
+        self,
+        *,
+        root_session_directory: Path,
+        inner_sessions: Sequence[InnerSessionSummary],
+        language: UiLanguage,
+        entry_archive_path: Path | None,
+    ) -> None:
+        """Mount, refresh, or tear down sidebar member panes for `inner_sessions`."""
+        if not inside_forersi_pane():
+            return
+        terminal_session = os.environ.get("HERDR_SESSION") or root_session_directory.name
+        workspace_id = os.environ.get("HERDR_WORKSPACE_ID")
+        if not workspace_id:
+            return
+        working_directory = Path(tempfile.gettempdir())
+        active_session_names = {
+            session.name for session in inner_sessions if session.directory.is_dir()
+        }
+        for stale_name in tuple(self.sessions):
+            if stale_name not in active_session_names:
+                stale_state = self.sessions.pop(stale_name)
+                for pane_key, terminal_id in stale_state.pane_terminals.items():
+                    with suppress(OSError, subprocess.CalledProcessError):
+                        removed = await call_terminal_rpc(
+                            terminal_session,
+                            "pane.remove",
+                            {"key": pane_key, "terminal_id": terminal_id},
+                        )
+                        if removed is None:
+                            await run_terminal(
+                                ["pane", "remove", "--key", pane_key, "--terminal-id", terminal_id],
+                                terminal_session,
+                                capture_output=True,
+                            )
+
+        console_environment = (
+            {"PYTHONPATH": str(entry_archive_path)} if entry_archive_path is not None else None
+        )
+        for inner_session in inner_sessions:
+            session_directory = inner_session.directory
+            if not session_directory.is_dir():
+                continue
+            states_file = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+            harnesses_directory = (
+                session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / WorkflowConfig.HARNESSES_DIR_NAME
+            )
+            states_signature = file_stat_signature(states_file)
+            harnesses_signature = file_stat_signature(harnesses_directory)
+            raw_states: Mapping[str, Any] | None = None
+            transcript_signatures: list[tuple[str, tuple[int, int] | None]] = []
+            if states_signature is not None:
+                try:
+                    loaded = json.loads(states_file.read_text(encoding="utf-8"))
+                    raw_states = loaded if isinstance(loaded, Mapping) else None
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    raw_states = None
+                if raw_states is not None:
+                    for entry in raw_states.get("members", ()) or ():
+                        if isinstance(entry, Mapping):
+                            transcript_path = str(entry.get("transcript_path") or "").strip()
+                            if transcript_path:
+                                transcript_signatures.append(
+                                    (transcript_path, file_stat_signature(Path(transcript_path)))
+                                )
+            combined_signature = (
+                inner_session.live,
+                inner_session.state,
+                states_signature,
+                harnesses_signature,
+                tuple(transcript_signatures),
+            )
+            mounted_state = self.sessions.setdefault(
+                inner_session.name,
+                MountedInnerSessionPanes(),
+            )
+            if mounted_state.session_signature == combined_signature:
+                continue
+
+            member_metadata: dict[tuple[str, str], tuple[str, str, str]] = {}
+            if raw_states is not None:
+                for entry in raw_states.get("members", ()) or ():
+                    if not isinstance(entry, Mapping):
+                        continue
+                    workgroup_name = str(entry.get("workgroup") or "").strip()
+                    agent_name = str(entry.get("agent") or "").strip()
+                    if not workgroup_name or not agent_name:
+                        continue
+                    member_state = str(entry.get("state") or "").strip().lower()
+                    if not inner_session.live and member_state in (
+                        "running",
+                        "queued",
+                        "ready",
+                        "sleeping",
+                    ):
+                        member_state = (
+                            "paused" if inner_session.state in ("stopped", "paused") else "retired"
+                        )
+                    elif (
+                        inner_session.live
+                        and workgroup_name == "global"
+                        and agent_name == "coordinator"
+                        and member_state in ("", "sleeping")
+                    ):
+                        member_state = "ready"
+                    model_name = str(entry.get("model") or "").strip()
+                    effort_name = str(entry.get("effort") or "").strip()
+                    model_badge = format_model_effort_badge(model_name, effort_name)
+                    transcript_path = str(entry.get("transcript_path") or "").strip()
+                    default_state = (
+                        (
+                            "ready"
+                            if (workgroup_name == "global" and agent_name == "coordinator")
+                            else "sleeping"
+                        )
+                        if inner_session.live
+                        else "retired"
+                    )
+                    member_metadata[workgroup_name, agent_name] = (
+                        member_state or default_state,
+                        model_badge,
+                        transcript_path,
+                    )
+
+            saved_pairs = await asyncio.to_thread(discover_saved_members, session_directory)
+            all_pairs = sorted(
+                set(saved_pairs) | set(member_metadata),
+                key=lambda pair: (int(workgroup_order(pair[0])), pair[0], agent_sort_key(pair[1])),
+            )
+            has_live_roster = inner_session.live and bool(member_metadata)
+            for workgroup_name, agent_name in all_pairs:
+                if workgroup_name == "global" and agent_name == "coordinator":
+                    fallback_state = "ready" if inner_session.live else "retired"
+                elif has_live_roster or not inner_session.live:
+                    fallback_state = "retired"
+                else:
+                    fallback_state = "sleeping"
+                member_state, model_badge, transcript_path = member_metadata.get(
+                    (workgroup_name, agent_name),
+                    (fallback_state, "", ""),
+                )
+                is_live_coordinator = (
+                    inner_session.live
+                    and workgroup_name == "global"
+                    and agent_name == "coordinator"
+                )
+                transcript_signature: object = (
+                    file_stat_signature(Path(transcript_path)) if transcript_path else None
+                )
+                if transcript_signature is None and not is_live_coordinator:
+                    saved_files = await asyncio.to_thread(
+                        list_saved_member_transcript_files,
+                        session_directory,
+                        workgroup_name,
+                        agent_name,
+                    )
+                    transcript_signature = tuple(
+                        file_stat_signature(path) for path in saved_files[-2:]
+                    )
+                member_signature = (
+                    inner_session.live,
+                    is_live_coordinator,
+                    member_state,
+                    model_badge,
+                    language,
+                    transcript_signature,
+                )
+                if (
+                    mounted_state.member_signatures.get((workgroup_name, agent_name))
+                    == member_signature
+                ):
+                    continue
+                pane_key = (
+                    f"forersi.inner.{inner_session.name}."
+                    f"{member_pane_key(workgroup_name, agent_name)}"
+                )
+                pane_tokens = {
+                    "forersi_inner_session": inner_session.name,
+                    "forersi_group": workgroup_name,
+                    "forersi_group_order": workgroup_order(workgroup_name),
+                    "forersi_member": agent_name,
+                    AGENT_STATE_METADATA_KEY: member_state,
+                }
+                try:
+                    if is_live_coordinator:
+                        existing_pane_id = mounted_state.live_coordinator_pane_id
+                        if existing_pane_id:
+                            await report_terminal_metadata(
+                                terminal_session,
+                                "pane",
+                                existing_pane_id,
+                                pane_tokens,
+                            )
+                        else:
+                            pane_location = await ensure_terminal_pane(
+                                terminal_session,
+                                key=pane_key,
+                                working_directory=working_directory,
+                                workspace_id=workspace_id,
+                                label=f"{inner_session.name}:{workgroup_name}/{agent_name}",
+                                command=[
+                                    sys.executable,
+                                    "-P",
+                                    "-m",
+                                    "forersi.ui.tui.work_progress.inner_coordinator_console",
+                                    str(session_directory),
+                                ],
+                                environment=console_environment,
+                                tokens=pane_tokens,
+                            )
+                            mounted_state.live_coordinator_pane_id = pane_location["pane_id"]
+                            mounted_state.pane_terminals[pane_key] = pane_location["terminal_id"]
+                        mounted_state.member_signatures[workgroup_name, agent_name] = (
+                            member_signature
+                        )
+                        continue
+
+                    if workgroup_name == "global" and agent_name == "coordinator":
+                        mounted_state.live_coordinator_pane_id = None
+                    live_headless = (
+                        inner_session.live
+                        and member_state == "running"
+                        and workgroup_name != "global"
+                    )
+                    rendered_transcript = await asyncio.to_thread(
+                        format_dormant_member_transcript,
+                        session_directory,
+                        workgroup_name,
+                        agent_name,
+                        model_label=model_badge,
+                        live_headless=live_headless,
+                    )
+                    pane_location = await ensure_terminal_pane(
+                        terminal_session,
+                        key=pane_key,
+                        working_directory=working_directory,
+                        workspace_id=workspace_id,
+                        label=f"{inner_session.name}:{workgroup_name}/{agent_name}",
+                        tokens=pane_tokens,
+                        dormant=True,
+                        dormant_text=rendered_transcript,
+                    )
+                    mounted_state.pane_terminals[pane_key] = pane_location["terminal_id"]
+                    mounted_state.member_signatures[workgroup_name, agent_name] = member_signature
+                except (OSError, subprocess.CalledProcessError) as error:
+                    logger.debug(
+                        "Skipping inner pane mount for {}/{}/{}: {}",
+                        inner_session.name,
+                        workgroup_name,
+                        agent_name,
+                        error,
+                    )
+            mounted_state.session_signature = combined_signature
 
 
 def resolve_node_inner_sessions(
@@ -746,3 +1059,14 @@ def read_observed_workflow_session(target_dir: Path) -> dict[str, Any] | None:
     with suppress(Exception):
         return WorkflowRunner.read_workflow_session(target_dir)
     return None
+
+
+def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
+    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
+    if path is None:
+        return None
+    try:
+        stat_result = path.stat()
+    except OSError:
+        return None
+    return (stat_result.st_mtime_ns, stat_result.st_size)

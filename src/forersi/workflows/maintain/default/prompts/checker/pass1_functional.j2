@@ -1,0 +1,21 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Blind Checker Pass 1/4 (Motivation, Full-Module Reads, Trajectory/Repo Discovery, Failure Branches & Symmetric Paths) for revision {{ revision }} (`{{ task_file }}`).
+- Maintenance mode: `{{ maintenance_mode | default("evolve") }}`
+- Review target: `{{ "session finish" if (is_finish is defined and is_finish) else (("candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "repository candidate") }}`
+{% if candidate is defined and candidate %}- Candidate worktree (primary audit target): `{{ candidate.code_workspace_path }}`
+{% if record_path is defined and record_path %}- Candidate record (untrusted claim to verify): `{{ record_path }}`
+{% endif %}{% endif %}{% if report_path is defined and report_path %}- Maintainer review report (untrusted deliverable under audit): `{{ report_path }}`
+{% endif %}- ForeRSI repository root: `{{ repository_root }}` (`allow_remote_pr_actions={{ (allow_remote_pr_actions | default(false)) | tojson }}`)
+{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger: `{{ operator_intent_path }}`
+{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcripts: `{{ coordinator_transcript_paths | tojson }}`
+{% endif %}{% if analysis_summary is defined and analysis_summary %}- Maintainer claim (untrusted — verify against raw files): {{ analysis_summary }}
+{% endif %}
+
+Do NOT trust `Maintainer`'s summary, `record.md`, `report_path`, or any `report.md`/`watchdog/` digest. Inspect the underlying primary files directly (treating any single spotted flaw as a canary to inspect untouched sibling modules and callers before recording `pass1_defects`):
+1. Read `{{ task_file }}`{% if operator_intent_path is defined and operator_intent_path %}, `{{ operator_intent_path }}`{% endif %}, any `--reference` or referenced `outputs/<session>` raw `runtime/harnesses/` (and `subworkflows/*/runtime/harnesses/`) transcripts, `lineage.sqlite3`, raw `artifacts/`, and evolved workspaces (confirming complementary verified wins and root-cause bottlenecks were synthesized rather than dropped), `git diff` / `git status`, and complete modified + caller/callee source modules inside `{{ candidate.code_workspace_path if (candidate is defined and candidate and candidate.code_workspace_path) else repository_root }}` (`complete_modules_read`, never diff-only or report-only; in `audit`/`review_pr` mode, inspect the underlying repo/PR/session files first and then check `{{ report_path | default("Maintainer's report") }}` against them).
+2. Grep repo-wide symbol/config/prompt references and trace concurrency, cancellation, quota-pause/resume, rollback, and teardown branches end to end.
+3. Verify every symmetric sibling path (`run`/`attach`/`standby`/`resume`/`--detach`/`export`/`import`/`.workflow-switch`, active/dormant views, root and subordinate interactive entry parity, location-independent persisted state and resilient head+tail/structural CLI parsing, horizontal/vertical controls, `pi`/`codex`/`claude`/`agy`, macOS/Linux/Windows, `StrictUndefined` `.j2` guards, and packaging manifests `MANIFEST.in` / `pyproject.toml` / `setup.py` / CI path filters). In `evolve` mode, record every candidate code/workflow/symmetric defect in `pass1_defects`; in read-only `audit` or `review_pr` mode, verify `Maintainer`'s report caught every real functional/symmetric defect without false claims or unauthorized worktree mutations, recording any missed or misreported findings in `pass1_defects`, then submit `{{ step_tool }}`.

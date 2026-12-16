@@ -55,6 +55,7 @@ AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)$")
 BUILTIN_ROLE_NAMES: dict[str, str] = {
     "coordinator": "Coordinator",
     "supervisor": "Supervisor",
+    "maintainer": "Maintainer",
     "auditor": "Auditor",
     "verifier": "Verifier",
     "curator": "Curator",
@@ -450,7 +451,7 @@ def workgroup_rank(workgroup_name: str) -> int:
     """Order `global` (`0`), oversight (`1`), lead/author (`2`), review (`3`), and evaluation (`4`) workgroups."""
     if workgroup_name == WorkflowConfig.GLOBAL_WORKGROUP_NAME:
         return 0
-    if workgroup_name in ("supervisors", "watchdogs", "auditors"):
+    if workgroup_name in ("supervisors", "maintainers", "watchdogs", "auditors"):
         return 1
     if workgroup_name in ("explorers", "curators", "verifiers"):
         return 2

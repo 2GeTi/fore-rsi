@@ -210,7 +210,9 @@ impl Tab {
         let terminal_id = TerminalId::alloc();
         let mut terminal = TerminalState::new(terminal_id.clone(), initial_cwd);
         terminal.dormant = true;
-        terminal.dormant_text = dormant_text;
+        if let Some(text) = dormant_text {
+            terminal.update_dormant_text(text);
+        }
         let mut panes = HashMap::new();
         panes.insert(root_id, PaneState::new(terminal_id));
         (

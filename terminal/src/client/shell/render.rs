@@ -4,7 +4,7 @@ use super::*;
 mod overlays;
 #[path = "../shell/sidebar.rs"]
 pub(in crate::client::shell) mod sidebar;
-#[path = "../shell/sidebar_fore_rsi.rs"]
+#[path = "../shell/sidebar_fore_rsi/mod.rs"]
 pub(in crate::client::shell) mod sidebar_fore_rsi;
 #[path = "../shell/tabs.rs"]
 mod tabs;

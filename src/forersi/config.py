@@ -73,7 +73,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (task-default, task-inference, rsi-default, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (task-default, task-inference, rsi-default, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
@@ -101,6 +101,8 @@ class WorkflowConfig:
     max_rounds_without_progress: Annotated[int, arg(prefix_name=False, metavar="N")] = 3
     # Allow opening up to 2x role slots while earlier members passively await queued or running downstream work.
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
+    # Automatically resume a quota-paused session once the provider's rolling quota reset window elapses.
+    auto_resume_on_quota_reset: Annotated[bool, arg(prefix_name=False)] = False
 
     def __post_init__(self) -> None:
         """Validate positive retry/progress thresholds and normalize comma-separated `--reference` names."""
@@ -156,13 +158,17 @@ class Config:
     # Start or resume a workflow, open Work progress for an existing session, or manage sessions.
     session_action: Positional[
         Annotated[
-            Literal["run", "resume", "list", "stop", "delete"] | None,
+            Literal["run", "resume", "list", "stop", "delete", "export", "import"] | None,
             arg(help_behavior_hint=""),
         ]
     ] = None
     # Session name shared by the workflow and terminal workspace.
     session: Annotated[
         str | None, arg(prefix_name=False, help_behavior_hint="(default: default)")
+    ] = None
+    # Portable `.forersi.tar.gz` archive file path used by `forersi export` and `forersi import`.
+    archive: Annotated[
+        Path | None, arg(name="archive", prefix_name=False, help_behavior_hint="")
     ] = None
     # Output directory storing per-session deliverables and runtime records (<output-dir>/<session>/).
     output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")

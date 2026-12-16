@@ -49,11 +49,6 @@ __all__ = [
 ]
 
 
-def member_pane_key(workgroup_name: str, agent_name: str) -> str:
-    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
-    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
-
-
 class AgentRuntime(ABC):
     """Manage one workflow member's native CLI conversation, MCP endpoint, and terminal pane.
 
@@ -729,7 +724,7 @@ class AgentRuntime(ABC):
         """
         async with self.pane_state_lock:
             self.current_pane_state = state
-            if state in {"sleeping", "paused", "retired", "failed"}:
+            if state in {"ready", "sleeping", "paused", "retired", "failed"}:
                 self.turn_in_progress = False
             if self.pane_id is None:
                 return
@@ -748,12 +743,17 @@ class AgentRuntime(ABC):
                     self.pane_id,
                     error,
                 )
-        if (
-            bool(self.workspace_id)
-            and state in {"sleeping", "paused", "retired", "failed"}
-            and not self.is_entry_pane
-        ):
-            get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
+        if bool(self.workspace_id) and state in {
+            "ready",
+            "sleeping",
+            "paused",
+            "retired",
+            "failed",
+        }:
+            if self.is_entry_pane:
+                get_pane_activation_manager(self.terminal_session_name).release_turn_permit(self)
+            elif state != "ready":
+                get_pane_activation_manager(self.terminal_session_name).notify_member_idle(self)
 
     def native_session_id(self) -> str | None:
         """Return this member's native CLI conversation, thread, or session identifier if bound."""
@@ -960,6 +960,11 @@ class AgentRuntime(ABC):
         group = workgroup_name.encode().hex()
         member = agent_name.encode().hex()
         return cls.harness_dir(workflow_directory) / f"member-{group}-{member}{suffix}"
+
+    @classmethod
+    def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
+        """Reconcile or archive host-local native CLI bindings after `workflow_directory` moves."""
+        _ = workflow_directory
 
     def get_agent_file_path(self, suffix: str) -> Path:
         """Return a collision-free path under `self.harness_directory` for `(workgroup, agent)`.
@@ -1321,3 +1326,8 @@ def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> b
             )
         return False
     return False
+
+
+def member_pane_key(workgroup_name: str, agent_name: str) -> str:
+    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
+    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"

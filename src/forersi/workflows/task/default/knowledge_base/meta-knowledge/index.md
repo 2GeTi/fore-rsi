@@ -20,7 +20,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ## Experimental Design and Fidelity
 
 - [Screen Hypotheses Progressively Without Double-Boot Overhead or Proxy Drift](evaluation/staged-screening-and-proxy-fidelity.md): Screen ideas with cheap standalone probes and single-boot post-warmup gates that abort losers early while promoting survivors directly into full valid evaluations, verifying that proxy gains hold on the true objective.
-- [Enforce Complete Workload Rulers, Isolate Host Noise, and Cut Non-Timed Turnaround](evaluation/ruler-completeness-noise-isolation-and-turnaround.md): Require full workload completion against survivorship bias, separate shared-host contention from code effects, leverage saved primary outputs for offline estimation, and streamline non-timed harness setup and warmup overhead.
+- [Enforce Complete Workload Parity, Isolate Host Noise, and Cut Non-Timed Turnaround](evaluation/evaluation-completeness-noise-isolation-and-turnaround.md): Require full workload completion against survivorship bias, separate shared-host contention from code effects, leverage saved primary outputs for offline estimation, and streamline non-timed harness setup and warmup overhead.
 
 ## Frontier Convergence and Synthesis
 

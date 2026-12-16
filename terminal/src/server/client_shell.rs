@@ -378,7 +378,10 @@ pub(super) fn render_pane_surface(
                                 .and_then(|ws| ws.tabs.get(target.tab_index))
                                 .and_then(|tab| tab.terminal_id(pane.id))
                                 .and_then(|id| app.state.terminals.get(id))
-                                .filter(|t| t.restore_error.is_none() && t.dormant_text.is_some())
+                                .filter(|t| {
+                                    t.restore_error.is_none()
+                                        && t.effective_dormant_text().is_some()
+                                })
                         } else {
                             None
                         };
@@ -404,7 +407,7 @@ pub(super) fn render_pane_surface(
                             .and_then(|runtime| runtime.scroll_metrics())
                             .or_else(|| {
                                 dormant_terminal.and_then(|terminal| {
-                                    let raw = terminal.dormant_text.as_deref()?;
+                                    let raw = terminal.effective_dormant_text()?;
                                     let (_, _, metrics) =
                                         crate::ui::dormant_pane_layout_and_metrics(
                                             raw,

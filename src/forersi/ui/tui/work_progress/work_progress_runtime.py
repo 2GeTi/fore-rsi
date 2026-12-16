@@ -119,11 +119,11 @@ async def prepare_progress_runtime(
 
 
 def installed_ui_package_mtime_ns() -> int:
-    """Return the latest `st_mtime_ns` across `forersi/__init__.py` and `ui/tui/work_progress/*.py`."""
+    """Return the latest `st_mtime_ns` across `forersi/__init__.py` and `ui/tui/work_progress/**/*.py`."""
     pkg_init = Path(forersi.__file__).resolve()
     ui_dir = pkg_init.parent / "ui" / "tui" / "work_progress"
     latest = 0
-    for candidate in (pkg_init, *(ui_dir.glob("*.py") if ui_dir.is_dir() else ())):
+    for candidate in (pkg_init, *(ui_dir.rglob("*.py") if ui_dir.is_dir() else ())):
         try:
             latest = max(latest, candidate.stat().st_mtime_ns)
         except OSError:

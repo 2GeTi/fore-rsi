@@ -66,6 +66,7 @@ if TYPE_CHECKING:
         TaskPoolWorkflow,
     )
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
+    from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
     from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
     from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
     from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
@@ -90,6 +91,7 @@ LAZY_EXPORTS = {
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
     "LeadCheckerCheckpoint": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow": "forersi.workflow_runtimes.lead_checker_workflow:LeadCheckerPoolWorkflow",
+    "ForersiMaintainWorkflow": "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow",
     "MemberUsage": "forersi.agent_runtimes.usage:MemberUsage",
     "ModelPricing": "forersi.agent_runtimes.pricing:ModelPricing",
     "PricingTier": "forersi.agent_runtimes.pricing:PricingTier",
@@ -133,6 +135,7 @@ __all__ = [
     "BaseCoordinatorAgent",
     "BaseWorkflow",
     "ExpectedToolCalls",
+    "ForersiMaintainWorkflow",
     "InboxMessage",
     "KnowledgeBase",
     "KnowledgeEntry",

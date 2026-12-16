@@ -30,6 +30,7 @@ from forersi.workflow_runtimes.workgroup import Workgroup
 from .tools import (
     ConclusionDecision,
     announce_exploration_focus,
+    find_unmerged_component_leaders,
     report_no_viable_direction,
     submit_exploration_item,
     submit_exploration_update,
@@ -241,6 +242,9 @@ class ExplorerAgent(BaseAgent):
             explorer_lane=explorer_lane,
             selecting_peers=selecting_peers,
             active_items=self.workflow.exploration_pool.active_items_summary(),
+            unmerged_component_leaders=find_unmerged_component_leaders(
+                self.workflow.exploration_pool
+            ),
             unadopted_reflection=self.unadopted_reflection,
         ):
             return self.current_exploration_item_id

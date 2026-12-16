@@ -10,6 +10,7 @@ from typing import ClassVar
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
 
 __all__ = [
@@ -40,6 +41,13 @@ class VerificationProbeDecision(BaseModel):
             "and must be invalidated in ExplorationPool."
         ),
     )
+    inspected_primary_paths: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Underlying candidate/parent source files, `workspace.patch`, `shared/` scripts, or raw "
+            "`artifacts/` outputs inspected directly (never `record.md` or `experiment_report.md` alone)."
+        ),
+    )
     probe_summary: RequiredText = Field(
         description=(
             "Concise factual report of diffs inspected, adversarial/parity probe commands executed in "
@@ -52,7 +60,16 @@ class VerificationProbeDecision(BaseModel):
 def validate_verification_probe(
     decision: VerificationProbeDecision,
 ) -> VerificationProbeDecision:
-    """Reject contradictory `passed=True` + `invalidate_measurements=True` probe verdicts."""
+    """Reject contradictory verdicts or report-only `inspected_primary_paths` submissions."""
     if decision.passed and decision.invalidate_measurements:
         raise ToolError("Cannot set `invalidate_measurements=True` when `passed=True`.")
-    return decision
+    cleaned_paths = [
+        path.strip() for path in decision.inspected_primary_paths if path and path.strip()
+    ]
+    if cleaned_paths and not filter_non_report_primary_paths(cleaned_paths):
+        raise ToolError(
+            "`inspected_primary_paths` lists only derived summary reports (`record.md`, "
+            "`experiment_report.md`, `report.md`, or `frontier_brief.md`); inspect underlying "
+            "candidate/parent source files, `shared/` scripts, or raw `artifacts/` outputs directly."
+        )
+    return decision.model_copy(update={"inspected_primary_paths": cleaned_paths})

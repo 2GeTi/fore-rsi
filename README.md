@@ -225,6 +225,7 @@ When workflow iteration uncovers broadly useful capabilities, humans and agents 
 | `task-default` | General-purpose task workflow (`Coordinator`, `Explorer`, `Experimenter`, paired with companion `Checker` and `Watchdog` subworkflows) for software engineering, algorithm design, and research tasks |
 | `task-inference` | Inference optimization task workflow tailored to a target model, accelerator, and workload across weights/drafters, kernels, scheduling, memory management, and communication |
 | `rsi-default` | Three-role RSI workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining task workflows into reusable workflow directories |
+| `forersi-maintain` | Three-role repository maintenance workflow (`Coordinator`, `Maintainer`, `Checker`, paired with standalone `.agents/skills/forersi-maintain/SKILL.md`) for consolidating discoveries into clean ForeRSI code or executing four-pass full-module PR reviews |
 | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Companion verification, trajectory supervision, and knowledge-curation workflows that run attached inside task sessions or standalone against `--reference` sessions |
 | `<dir>` or `<file.py>` | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Custom Workflows](docs/workflows.md) |
 

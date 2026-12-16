@@ -3,7 +3,12 @@
 
 """Role agents (`Coordinator`, `Supervisor`, `Checker`) for `RsiDefaultWorkflow`."""
 
-from .checker import CheckerAgent, WorkflowCheckDecision
+from .checker import (
+    CheckerAgent,
+    InnerEvidenceAndDynamicsAudit,
+    WorkflowCheckDecision,
+    WorkflowCodeAndCraftAudit,
+)
 from .coordinator import CoordinatorAgent
 from .supervisor import (
     SupervisionAction,
@@ -14,8 +19,10 @@ from .supervisor import (
 __all__ = [
     "CheckerAgent",
     "CoordinatorAgent",
+    "InnerEvidenceAndDynamicsAudit",
     "SupervisionAction",
     "SupervisionTurnDecision",
     "SupervisorAgent",
     "WorkflowCheckDecision",
+    "WorkflowCodeAndCraftAudit",
 ]

@@ -36,6 +36,7 @@ from forersi.utils.paths import resolve_project_path, write_private_text
 from forersi.utils.process import process_create_time
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 if TYPE_CHECKING:
@@ -186,6 +187,11 @@ async def resume_existing_workflow(
     with session_startup(name):
         config.output_dir = resolve_session_storage(name, config.output_dir)
         session_dir = WorkflowRunner.session_directory(config.output_dir, name)
+        rebase_relocated_session_directory(
+            session_dir,
+            output_dir=config.output_dir,
+            cache_dir=config.cache_dir,
+        )
         record = WorkflowRunner.session_record_path(config.output_dir, name)
         session = WorkflowRunner.read_workflow_session(session_dir)
         if session is None:
@@ -644,6 +650,7 @@ async def start_terminal_server_shielded(terminal: TuiRunner) -> None:
 def serialize_host_config(config: Config) -> str:
     """Encode a validated `Config` into JSON for direct handoff to the detached host subprocess."""
     raw = asdict(config)
+    raw["archive"] = str(config.archive) if config.archive is not None else None
     raw["output_dir"] = str(config.output_dir)
     raw["cache_dir"] = str(config.cache_dir)
     raw["workflow"]["task"] = (
@@ -675,6 +682,7 @@ def deserialize_host_config(payload: str) -> Config:
             max_attempts=int(wf["max_attempts"]),
             max_rounds_without_progress=int(wf["max_rounds_without_progress"]),
             elastic_slots=bool(wf.get("elastic_slots", False)),
+            auto_resume_on_quota_reset=bool(wf.get("auto_resume_on_quota_reset", False)),
         ),
         logging=LoggingConfig(
             level=lg["level"],

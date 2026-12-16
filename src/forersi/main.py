@@ -25,8 +25,9 @@ async def main(args: Sequence[str] | None = None) -> None:
     Called by `forersi.__main__.cli`.
 
     Execution flow:
-        parse_args --> session_action == "list"             --> print session inventory --> END
-                   +-> session_action in ("stop", "delete") --> lock session --> stop/delete --> END
+        parse_args --> session_action == "list"               --> print session inventory --> END
+                   +-> session_action in ("stop", "delete")   --> lock session --> stop/delete --> END
+                   +-> session_action in ("export", "import") --> export archive / import & rebase --> END
                    +-> session route (`--detach` skips TTY & nested-pane checks)
                            +-- session_action == "resume"   --> resume_existing_workflow(standby=False)
                            +-- saved workflow record exists --> resume_existing_workflow(standby=True)
@@ -64,6 +65,38 @@ async def main(args: Sequence[str] | None = None) -> None:
                 command = stop_session if config.session_action == "stop" else delete_session
                 await command(name, config.output_dir)
         except (ValueError, RuntimeError) as error:
+            raise SystemExit(f"forersi: {error}") from None
+        return
+    if config.session_action in ("export", "import"):
+        from forersi.workflow_runtimes.session_portability import (
+            export_session_archive,
+            import_session_archive,
+        )
+
+        setup_logging(config.logging)
+        try:
+            if config.session_action == "export":
+                archive_dest = await asyncio.to_thread(
+                    export_session_archive,
+                    name,
+                    config.output_dir,
+                    archive_path=config.archive,
+                )
+                print(f"exported session {name} -> {archive_dest}")
+            else:
+                assert config.archive is not None
+                imported_name, imported_dir = await asyncio.to_thread(
+                    import_session_archive,
+                    config.archive,
+                    config.output_dir,
+                    session_name=config.session,
+                    cache_dir=config.cache_dir,
+                )
+                print(
+                    f"imported session {imported_name} -> {imported_dir} "
+                    f"(continue with 'forersi resume --session {imported_name}')"
+                )
+        except (OSError, ValueError, RuntimeError) as error:
             raise SystemExit(f"forersi: {error}") from None
         return
 

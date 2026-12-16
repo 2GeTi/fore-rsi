@@ -46,7 +46,6 @@ from .detail_widgets import (
     strip_markdown_inline,
     summarize_lead_text,
 )
-from .exploration_graph import HORIZONTAL_WHEEL_CELLS
 from .i18n import COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
 from .node_tabs import render_experiments_view, render_proposal_view
 from .overview_tab import OVERVIEW_NOTE_CELLS, render_overview_view
@@ -169,6 +168,22 @@ class ProgressDetails(Vertical):
         """Reset scroll position of the currently active tab pane without animation."""
         pane_id, _ = TAB_PANES.get(self.tab, ("overview-pane", "overview-body"))
         self.query_one(f"#{pane_id}", VerticalScroll).scroll_home(animate=False)
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        """Keep unhandled scroll-up ticks over `#detail-bar` inside `#details`."""
+        event.stop()
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        """Keep unhandled scroll-down ticks over `#detail-bar` inside `#details`."""
+        event.stop()
+
+    def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
+        """Keep horizontal trackpad ticks over `#details` isolated from `#graphs`."""
+        event.stop()
+
+    def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
+        """Keep horizontal trackpad ticks over `#details` isolated from `#graphs`."""
+        event.stop()
 
     def update_pane_if_changed(
         self,
@@ -1098,26 +1113,15 @@ class ProgressDetails(Vertical):
 
 
 class DetailScroll(VerticalScroll):
-    """Vertical detail scroller routing modifier-held wheel ticks to upper-graph horizontal pan."""
+    """Vertical detail scroller keeping trackpad scroll ticks strictly isolated inside `#details`."""
 
-    @property
-    def app(self) -> WorkProgressApp:
-        """Return the owning `WorkProgressApp` instance."""
-        return cast("WorkProgressApp", super().app)
+    def on_mouse_scroll_left(self, event: events.MouseScrollLeft) -> None:
+        """Absorb diagonal horizontal trackpad ticks inside `#details` so `#graphs` never jitters."""
+        event.stop()
 
-    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
-        """Forward `Shift`/`Ctrl`/`Option` + wheel-up to horizontal panning on the active graph."""
-        if event.shift or event.ctrl or event.meta:
-            if self.app.pan_active_graph_horizontal(-HORIZONTAL_WHEEL_CELLS):
-                event.prevent_default()
-            event.stop()
-
-    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
-        """Forward `Shift`/`Ctrl`/`Option` + wheel-down to horizontal panning on the active graph."""
-        if event.shift or event.ctrl or event.meta:
-            if self.app.pan_active_graph_horizontal(HORIZONTAL_WHEEL_CELLS):
-                event.prevent_default()
-            event.stop()
+    def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
+        """Absorb diagonal horizontal trackpad ticks inside `#details` so `#graphs` never jitters."""
+        event.stop()
 
 
 CHANNEL_MESSAGE_HEADING_RE = re.compile(

@@ -372,6 +372,7 @@ class BaseAgent:
         )
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
+        self.foreground_turn_lock = asyncio.Lock()
         self.registered_step_models: dict[type[BaseModel], str] = {}
         self.active_step_validators: dict[type[BaseModel], StepModelValidator[Any]] = {}
         self.active_step_result: BaseModel | None = None
@@ -613,6 +614,25 @@ class BaseAgent:
         if limit <= 0:
             return False
 
+        async with self.foreground_turn_lock:
+            return await self.execute_locked_submission(
+                prompt,
+                expected,
+                limit=limit,
+                retry_prompt=retry_prompt,
+                is_step_complete=is_step_complete,
+            )
+
+    async def execute_locked_submission(
+        self,
+        prompt: str,
+        expected: ExpectedToolCalls,
+        *,
+        limit: int,
+        retry_prompt: str | None = None,
+        is_step_complete: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Run one serialized `request_submission` attempt loop while holding `foreground_turn_lock`."""
         if self.step_tool_calls is not None and self.step_tool_calls.outcome is not None:
             self.step_tool_calls = None
 
@@ -666,17 +686,18 @@ class BaseAgent:
                     ):
                         calls.outcome = "submitted"
                         self.model_verified = True
+                        target_idle = self.idle_state
                         if (
                             not self.base_workflow.shutting_down
                             and not await self.agent_runtime.is_healthy()
                         ):
                             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                                 if await self.agent_runtime.reconnect(
-                                    initial_state=AgentState.SLEEPING.value
+                                    initial_state=target_idle.value
                                 ):
-                                    self.state = AgentState.SLEEPING
+                                    self.state = target_idle
                         if self.state == AgentState.RUNNING:
-                            await self.set_state(AgentState.SLEEPING)
+                            await self.set_state(target_idle)
                         return True
                     # Disarm the interrupted turn without consuming a tool-validation attempt.
                     if (
@@ -737,6 +758,11 @@ class BaseAgent:
 
     async def run_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
         """Execute an unstructured turn without required tool submissions (such as `study_framework`)."""
+        async with self.foreground_turn_lock:
+            await self.execute_locked_unstructured_turn(prompt, step=step)
+
+    async def execute_locked_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
+        """Run one serialized unstructured turn while holding `foreground_turn_lock`."""
         active_prompt = prompt
         prompt_accepted = False
         transient_failures = 0
@@ -1003,7 +1029,7 @@ class BaseAgent:
             for deferred_notice in self.agent_runtime.drain_unconsumed_steers():
                 self.add_to_inbox(deferred_notice)
         if self.state == AgentState.RUNNING:
-            await self.set_state(AgentState.SLEEPING)
+            await self.set_state(self.idle_state)
 
     def require_tool_submission(self, tool_name: str, *, allow_multiple: bool = False) -> None:
         """Guard a role MCP tool so it succeeds only during the step that requested it."""
@@ -1020,6 +1046,13 @@ class BaseAgent:
     # ------------------------------------------------------------------
     # Agent lifecycle transitions (`set_state`, `reset_conversation`, `close`)
     # ------------------------------------------------------------------
+
+    @property
+    def idle_state(self) -> AgentState:
+        """Return post-turn resting state (`READY` for always-on Coordinator/entry, `SLEEPING` for workers)."""
+        if self.role_name == "Coordinator" or self.agent_runtime.is_entry_pane:
+            return AgentState.READY
+        return AgentState.SLEEPING
 
     async def set_state(self, state: AgentState) -> None:
         """Transition `self.state` and update the agent's status badge in the terminal sidebar."""

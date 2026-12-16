@@ -11,7 +11,7 @@ Aggregate token throughput and standalone P95 time to first token (TTFT) or P95 
 
 Inference benchmark reports often declare victory when raw `output tokens/s` increases by 20% while separate summary rows show `P95 TTFT <= 500 ms` and `P95 mean TPOT <= 30 ms`. In practice, three common measurement traps can make users experience worse service under that "faster" configuration: first, computing latency percentiles exclusively over `HTTP 200` completions silently drops timed-out or rejected requests from the denominator; second, different requests fail TTFT and decode-spacing targets, pushing joint failure rates twice as high as either marginal percentile suggests; and third, coalescing ten buffered tokens into one bursty network frame after a `300 ms` chunked-prefill stall preserves a `30 ms` average time per output token (TPOT) while visibly freezing the user's streaming UI.
 
-Diagnosing why an optimization failed or helped requires shifting the primary ruler from disconnected aggregate percentiles to per-request joint compliance over every attempted arrival, while preserving exact multi-cause violation tags on each non-compliant request.
+Diagnosing why an optimization failed or helped requires shifting the primary evaluation criterion from disconnected aggregate percentiles to per-request joint compliance over every attempted arrival, while preserving exact multi-cause violation tags on each non-compliant request.
 
 ## Principles and Analysis
 

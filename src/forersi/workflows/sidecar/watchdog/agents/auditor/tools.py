@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
 
@@ -29,6 +30,7 @@ from forersi.workflow_runtimes.knowledge_trees import (
     diff_knowledge_trees,
     initialize_empty_knowledge_tree,
 )
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
 
 if TYPE_CHECKING:
@@ -39,8 +41,16 @@ __all__ = [
     "QueuedExperimentCancellationSpec",
     "WatchdogAction",
     "WatchdogAuditDecision",
+    "WatchdogDeepIssueExcavation",
+    "WatchdogDynamicsDiagnosis",
+    "WatchdogEvidenceAudit",
     "commit_watchdog_audit",
+    "snapshot_target_knowledge",
     "stage_knowledge_intervention",
+    "valid_target_knowledge_compare_base",
+    "validate_watchdog_deep_issue_excavation",
+    "validate_watchdog_dynamics_diagnosis",
+    "validate_watchdog_evidence_audit",
 ]
 
 SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
@@ -79,18 +89,106 @@ class QueuedExperimentCancellationSpec(BaseModel):
     )
 
 
+class WatchdogEvidenceAudit(BaseModel):
+    """Step-1 primary evidence audit across raw transcripts, evaluation harnesses, and measurement parity."""
+
+    model_config = ConfigDict(extra="forbid")
+    tool_name: ClassVar[str] = "submit_watchdog_evidence_audit"
+
+    inspected_paths: list[str] = Field(
+        default_factory=list,
+        description="Primary transcripts, `artifacts/`, `shared/` harnesses, `operator_intent.md`, or `lineage.sqlite3` paths inspected.",
+    )
+    evaluation_complete_and_accurate: bool = Field(
+        description="True when `#0` and candidate evaluations satisfy 100% workload or deliverable completion parity without truncation or leakage."
+    )
+    inaccurate_node_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Exploration `#ID`s whose recorded `valid`/`reference` measurements or deliverable claims "
+            "violated completion parity, truncated early, or leaked target data."
+        ),
+    )
+    abandoned_fixable_failure_ids: list[str] = Field(
+        default_factory=list,
+        description="Exploration `#ID`s where fixable startup/script/environment failures were abandoned without repair and re-run.",
+    )
+    discovered_issues: list[str] = Field(
+        default_factory=list,
+        description="Every concrete evaluation, failure-handling, or operator-intent issue spotted in Step 1 (any entry triggers Step 3 deep excavation).",
+    )
+    evidence_summary: RequiredText = Field(
+        description="Factual summary of primary transcript, artifact, and evaluation-parity findings."
+    )
+
+
+class WatchdogDynamicsDiagnosis(BaseModel):
+    """Step-2 4-dimension research dynamics, synthesis, screening velocity, and resource/craft diagnosis."""
+
+    model_config = ConfigDict(extra="forbid")
+    tool_name: ClassVar[str] = "submit_watchdog_dynamics_diagnosis"
+
+    frontier_depth_and_plateau_diagnosis: RequiredText = Field(
+        description="Whether branches make substantive jumps toward the task's true ceiling or spin in shallow local or cosmetic micro-tweaks."
+    )
+    unmerged_component_synthesis_diagnosis: RequiredText = Field(
+        description="Whether distinct `mature` or `reference` leaders hold complementary wins that need immediate multi-parent synthesis."
+    )
+    screening_speed_and_relay_diagnosis: RequiredText = Field(
+        description="Whether fast `shared/` pre-screens and two-step `adopted_conditions=[]` foundation relays are eliminating long unscreened stalls."
+    )
+    resource_quota_and_craft_diagnosis: RequiredText = Field(
+        description="Execution-resource utilization (when configured) vs. role quotas, SSD headroom, duplicate queue items, `knowledge_base/` accuracy, and workspace/report code craft."
+    )
+    unmerged_leader_ids: list[str] = Field(
+        default_factory=list,
+        description="Distinct `mature` or `reference`-leading `#ID`s holding orthogonal unmerged wins.",
+    )
+    stagnating_in_shallow_tweaks: bool = Field(
+        default=False,
+        description="True when 3+ settled nodes cluster around minor variations without substantive frontier progress.",
+    )
+    discovered_issues: list[str] = Field(
+        default_factory=list,
+        description="Every concrete research-velocity, synthesis, resource, or code/report craft issue spotted in Step 2 (any entry triggers Step 3 deep excavation).",
+    )
+
+
+class WatchdogDeepIssueExcavation(BaseModel):
+    """Step-3 deep excavation across untouched roles, earlier nodes, and `knowledge_base/` triggered whenever ANY issue is spotted."""
+
+    model_config = ConfigDict(extra="forbid")
+    tool_name: ClassVar[str] = "submit_watchdog_deep_issue_excavation"
+
+    additional_inspected_paths: list[str] = Field(
+        default_factory=list,
+        description="Additional untouched role transcripts, earlier node records, `shared/` scripts, or `knowledge_base/` files inspected.",
+    )
+    earlier_missed_issues: list[str] = Field(
+        default_factory=list,
+        description="Sibling or earlier-node defects uncovered by treating the initial finding as a canary.",
+    )
+    deeper_root_cause: RequiredText = Field(
+        description="Underlying root cause explaining why the issue cluster, plateau, or unmerged gap occurred."
+    )
+    planned_actions: list[str] = Field(
+        default_factory=list,
+        description="Concrete peer `nudges`, `requested_directions`, `invalidate_measurements`, queue cancellations, quota updates, or `knowledge_base/` repairs to execute in Step 4.",
+    )
+
+
 class WatchdogAuditDecision(BaseModel):
-    """Submit this turn's watchdog oversight report, wakeup schedule, and optional intervention."""
+    """Step-4 final watchdog oversight report, wakeup schedule, and concrete action/intervention submission."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_watchdog_audit"
 
     action: WatchdogAction = Field(
         description=(
-            "`'observe'` for a 1-turn observational review pulse (plus optional peer `nudges`); "
-            "`'intervene'` whenever proposing staged `knowledge_base/` edits, measurement "
-            "invalidations, queued experiment cancellations, quota/resource rebalancing, or "
-            "stagnation `requested_directions` for blind `Checker` verification."
+            "`'observe'` to publish the review directly without waking `Checker` (including peer `nudges` "
+            "and companion `requested_directions`); `'intervene'` whenever proposing staged `knowledge_base/` "
+            "edits, measurement invalidations, queued experiment cancellations, or quota/resource rebalancing "
+            "that require blind `Checker` verification."
         )
     )
     summary: RequiredText = Field(
@@ -128,7 +226,7 @@ class WatchdogAuditDecision(BaseModel):
     )
     experiment_resource_units: dict[str, str] | None = Field(
         default=None,
-        description="Optional live `experiment_resources.units` map matching verified physical hardware.",
+        description="Optional live `experiment_resources.units` map matching verified execution resources.",
     )
     requested_directions: list[str] = Field(
         default_factory=list,
@@ -200,9 +298,9 @@ async def stage_knowledge_intervention(
         )
 
     existing_ids = [
-        int(it.exploration_id)
-        for it in pool.list()
-        if it.exploration_id is not None and it.exploration_id.isdigit()
+        int(pool_item.exploration_id)
+        for pool_item in pool.list()
+        if pool_item.exploration_id is not None and pool_item.exploration_id.isdigit()
     ]
     next_id = str((max(existing_ids) + 1) if existing_ids else 1)
     ws_dir = (workflow.workspaces_directory / f"{next_id}-{slug}").resolve()
@@ -233,6 +331,17 @@ async def stage_knowledge_intervention(
     }
 
 
+def valid_target_knowledge_compare_base(target_kb: Path) -> Path | None:
+    """Return `target_kb` when non-empty and structurally valid, else `None` so repairs can diff cleanly."""
+    if not target_kb.is_dir() or not any(target_kb.iterdir()):
+        return None
+    try:
+        validate_knowledge_tree(target_kb, source="builtin")
+    except ValueError:
+        return None
+    return target_kb
+
+
 def snapshot_target_knowledge(target_kb: Path, dest_kb: Path) -> None:
     """Copy `target_kb` into `dest_kb` if present and non-empty, else initialize empty indices."""
     has_entries = target_kb.is_dir() and any(target_kb.iterdir())
@@ -241,9 +350,150 @@ def snapshot_target_knowledge(target_kb: Path, dest_kb: Path) -> None:
         try:
             validate_knowledge_tree(dest_kb, source="session")
         except ValueError:
+            shutil.rmtree(dest_kb, ignore_errors=True)
             initialize_empty_knowledge_tree(dest_kb)
     else:
+        shutil.rmtree(dest_kb, ignore_errors=True)
         initialize_empty_knowledge_tree(dest_kb)
+
+
+def resolve_existing_watchdog_paths(
+    raw_paths: list[str],
+    *,
+    target_dir: Path | None = None,
+) -> list[str]:
+    """Return existing resolved disk paths from `raw_paths`."""
+    verified_paths: list[str] = []
+    for raw_path in raw_paths:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            continue
+        candidate_path = Path(cleaned).expanduser()
+        if not candidate_path.is_absolute() and target_dir is not None:
+            candidate_path = target_dir / candidate_path
+        if candidate_path.exists():
+            verified_paths.append(str(candidate_path.resolve()))
+    return verified_paths
+
+
+def normalize_watchdog_node_ids(raw_ids: list[str]) -> list[str]:
+    """Normalize exploration `#ID` strings into deduplicated bare IDs."""
+    normalized: list[str] = []
+    for raw_id in raw_ids:
+        cleaned = raw_id.strip().lstrip("#").strip()
+        if cleaned and cleaned not in normalized:
+            normalized.append(cleaned)
+    return normalized
+
+
+def validate_watchdog_evidence_audit(
+    auditor: AuditorAgent,
+    evidence: WatchdogEvidenceAudit,
+    *,
+    target_dir: Path,
+    has_target_records: bool,
+) -> WatchdogEvidenceAudit:
+    """Require Step 1 to inspect real target-session files and ensure parity flags match `inaccurate_node_ids`."""
+    _ = auditor
+    verified_paths = resolve_existing_watchdog_paths(
+        evidence.inspected_paths,
+        target_dir=target_dir,
+    )
+    if has_target_records and not verified_paths:
+        raise ToolError(
+            "Target session records exist on disk, but `inspected_paths` contains no existing files; "
+            "read primary transcripts, `artifacts/`, `shared/` harnesses, or `lineage.sqlite3` directly."
+        )
+    if verified_paths and not filter_non_report_primary_paths(verified_paths):
+        raise ToolError(
+            "`inspected_paths` lists only derived summary reports (`report.md`, `frontier_brief.md`, "
+            "`record.md`, `experiment_report.md`, or `watchdog/` digests). Inspect underlying "
+            "`runtime/harnesses/` transcripts, `lineage.sqlite3`, raw `artifacts/`, `shared/` "
+            "harnesses, or candidate workspaces directly."
+        )
+    inaccurate_ids = normalize_watchdog_node_ids(evidence.inaccurate_node_ids)
+    if inaccurate_ids and evidence.evaluation_complete_and_accurate:
+        raise ToolError(
+            "Set `evaluation_complete_and_accurate=False` whenever `inaccurate_node_ids` is non-empty."
+        )
+    abandoned_ids = normalize_watchdog_node_ids(evidence.abandoned_fixable_failure_ids)
+    cleaned_issues = [
+        issue.strip() for issue in evidence.discovered_issues if issue and issue.strip()
+    ]
+    return evidence.model_copy(
+        update={
+            "inspected_paths": verified_paths
+            or [path.strip() for path in evidence.inspected_paths if path and path.strip()],
+            "inaccurate_node_ids": inaccurate_ids,
+            "abandoned_fixable_failure_ids": abandoned_ids,
+            "discovered_issues": cleaned_issues,
+        }
+    )
+
+
+def validate_watchdog_dynamics_diagnosis(
+    auditor: AuditorAgent,
+    diagnosis: WatchdogDynamicsDiagnosis,
+) -> WatchdogDynamicsDiagnosis:
+    """Normalize Step-2 `unmerged_leader_ids` and `discovered_issues`."""
+    _ = auditor
+    return diagnosis.model_copy(
+        update={
+            "unmerged_leader_ids": normalize_watchdog_node_ids(diagnosis.unmerged_leader_ids),
+            "discovered_issues": [
+                issue.strip() for issue in diagnosis.discovered_issues if issue and issue.strip()
+            ],
+        }
+    )
+
+
+def validate_watchdog_deep_issue_excavation(
+    auditor: AuditorAgent,
+    excavation: WatchdogDeepIssueExcavation,
+    *,
+    target_dir: Path,
+    has_target_records: bool,
+) -> WatchdogDeepIssueExcavation:
+    """Require Step 3 to inspect untouched sibling records on disk and specify concrete Step-4 actions."""
+    _ = auditor
+    verified_paths = resolve_existing_watchdog_paths(
+        excavation.additional_inspected_paths,
+        target_dir=target_dir,
+    )
+    if has_target_records and not verified_paths:
+        raise ToolError(
+            "Step 3 deep excavation requires inspecting untouched role transcripts, earlier node records, "
+            "`shared/` scripts, or `knowledge_base/` files on disk; list existing paths in `additional_inspected_paths`."
+        )
+    if verified_paths and not filter_non_report_primary_paths(verified_paths):
+        raise ToolError(
+            "`additional_inspected_paths` lists only derived summary reports; inspect untouched "
+            "`runtime/harnesses/` transcripts, `shared/` scripts, raw `artifacts/`, candidate checkouts, "
+            "or `knowledge_base/` entries directly."
+        )
+    cleaned_actions = [
+        action.strip() for action in excavation.planned_actions if action and action.strip()
+    ]
+    if not cleaned_actions:
+        raise ToolError(
+            "List concrete `nudges`, `requested_directions`, or `intervene` repairs in `planned_actions`."
+        )
+    return excavation.model_copy(
+        update={
+            "additional_inspected_paths": verified_paths
+            or [
+                path.strip()
+                for path in excavation.additional_inspected_paths
+                if path and path.strip()
+            ],
+            "earlier_missed_issues": [
+                issue.strip()
+                for issue in excavation.earlier_missed_issues
+                if issue and issue.strip()
+            ],
+            "planned_actions": cleaned_actions,
+        }
+    )
 
 
 def commit_watchdog_audit(
@@ -275,49 +525,55 @@ def commit_watchdog_audit(
             )
         clean_nudges[target] = msg
 
-    clean_directions = [d.strip() for d in decision.requested_directions if d and d.strip()]
-    staged_cid = (decision.staged_knowledge_candidate_id or "").strip() or None
+    clean_directions = [
+        direction.strip()
+        for direction in decision.requested_directions
+        if direction and direction.strip()
+    ]
+    staged_candidate_id = (decision.staged_knowledge_candidate_id or "").strip() or None
     has_rebalance = bool(
         decision.role_quotas
         or decision.role_allocations
         or decision.experiment_resource_units is not None
     )
-    has_high_impact = bool(
-        staged_cid
+    has_destructive_mutation = bool(
+        staged_candidate_id
         or decision.invalidate_measurements
         or decision.cancel_queued_experiments
         or has_rebalance
-        or clean_directions
     )
+    has_any_intervention = bool(has_destructive_mutation or clean_directions)
 
-    if decision.action == "observe" and has_high_impact:
+    if decision.action == "observe" and has_destructive_mutation:
         raise ToolError(
-            "High-impact mutations (`staged_knowledge_candidate_id`, `invalidate_measurements`, "
-            "`cancel_queued_experiments`, quota/resource rebalancing, or `requested_directions`) "
-            "require `action='intervene'` so independent `Checker` verifies them before commit."
+            "State-mutating interventions (`staged_knowledge_candidate_id`, "
+            "`invalidate_measurements`, `cancel_queued_experiments`, or quota/resource "
+            "rebalancing) require `action='intervene'` so independent `Checker` verifies them "
+            "before commit. (`nudges` and `requested_directions` may be submitted directly on "
+            "`action='observe'`.)"
         )
-    if decision.action == "intervene" and not has_high_impact:
+    if decision.action == "intervene" and not has_any_intervention:
         raise ToolError(
             "`action='intervene'` requires at least one concrete intervention; use `action='observe'` "
-            "for observational pulses and peer `nudges`."
+            "for reviews, peer `nudges`, and `requested_directions`."
         )
 
-    if staged_cid is not None:
-        if staged_cid == BASELINE_ID:
+    if staged_candidate_id is not None:
+        if staged_candidate_id == BASELINE_ID:
             raise ToolError("Pass a derived staged batch `#1+` to `staged_knowledge_candidate_id`.")
         try:
-            cand = workflow.exploration_pool.get(staged_cid)
+            staged_candidate = workflow.exploration_pool.get(staged_candidate_id)
         except FileNotFoundError as error:
             raise ToolError(
-                f"Staged knowledge batch #{staged_cid} does not exist; create it via `stage_knowledge_intervention`."
+                f"Staged knowledge batch #{staged_candidate_id} does not exist; create it via `stage_knowledge_intervention`."
             ) from error
-        staged_kb = workflow.item_knowledge_dir(cand)
+        staged_kb = workflow.item_knowledge_dir(staged_candidate)
         if staged_kb is None or not staged_kb.is_dir():
-            raise ToolError(f"Staged batch #{staged_cid} has no `knowledge_base/` directory.")
+            raise ToolError(
+                f"Staged batch #{staged_candidate_id} has no `knowledge_base/` directory."
+            )
         target_kb = (target_dir / KNOWLEDGE_BASE_DIR_NAME).resolve()
-        compare_base: Path | None = (
-            target_kb if target_kb.is_dir() and any(target_kb.iterdir()) else None
-        )
+        compare_base = valid_target_knowledge_compare_base(target_kb)
         try:
             validate_knowledge_tree(staged_kb, source="session")
             diff = diff_knowledge_trees(compare_base, staged_kb)
@@ -325,7 +581,7 @@ def commit_watchdog_audit(
             raise ToolError(f"Staged `knowledge_base/` validation failed: {error}") from error
         if not diff.has_changes:
             raise ToolError(
-                f"Staged batch #{staged_cid} makes zero changes relative to `{target_kb}`; "
+                f"Staged batch #{staged_candidate_id} makes zero changes relative to `{target_kb}`; "
                 "edit the staged `knowledge_base/` or omit `staged_knowledge_candidate_id`."
             )
         auditor.last_validated_diff = diff
@@ -342,18 +598,80 @@ def commit_watchdog_audit(
     )
 
     normalized_invalidations: list[MeasurementInvalidationSpec] = []
-    for inv in decision.invalidate_measurements:
-        cid = inv.exploration_item_id.strip().lstrip("#").strip()
-        if not cid:
+    for invalidation in decision.invalidate_measurements:
+        item_id = invalidation.exploration_item_id.strip().lstrip("#").strip()
+        if not item_id:
             raise ToolError("`invalidate_measurements.exploration_item_id` must not be empty.")
         if target_pool is not None:
             try:
-                target_pool.get(cid)
+                target_pool.get(item_id)
             except FileNotFoundError as error:
                 raise ToolError(
-                    f"Exploration #{cid} does not exist in target ExplorationPool."
+                    f"Exploration #{item_id} does not exist in target ExplorationPool."
                 ) from error
-        normalized_invalidations.append(inv.model_copy(update={"exploration_item_id": cid}))
+        normalized_invalidations.append(
+            invalidation.model_copy(update={"exploration_item_id": item_id})
+        )
+
+    if auditor.current_evidence is not None and auditor.current_evidence.inaccurate_node_ids:
+        required_invalidation_ids: list[str] = []
+        for node_id in auditor.current_evidence.inaccurate_node_ids:
+            if target_pool is None:
+                required_invalidation_ids.append(node_id)
+                continue
+            try:
+                target_item = target_pool.get(node_id)
+            except FileNotFoundError:
+                continue
+            if any(
+                measurement.status in ("valid", "reference")
+                for measurement in target_item.measurements
+            ):
+                required_invalidation_ids.append(node_id)
+        invalidated_ids = {
+            invalidation.exploration_item_id for invalidation in normalized_invalidations
+        }
+        missing_invalidations = [
+            node_id for node_id in required_invalidation_ids if node_id not in invalidated_ids
+        ]
+        if required_invalidation_ids and (decision.action != "intervene" or missing_invalidations):
+            targets = missing_invalidations or required_invalidation_ids
+            raise ToolError(
+                "Step-1 `inaccurate_node_ids` identified distorted active measurements on "
+                f"{targets!r}; submit `action='intervene'` with "
+                f"`invalidate_measurements` covering {targets!r}."
+            )
+
+    if (
+        parent is not None
+        and decision.action == "observe"
+        and not clean_nudges
+        and not clean_directions
+    ):
+        has_actionable_findings = bool(
+            (
+                auditor.current_evidence is not None
+                and (
+                    auditor.current_evidence.inaccurate_node_ids
+                    or auditor.current_evidence.abandoned_fixable_failure_ids
+                    or auditor.current_evidence.discovered_issues
+                )
+            )
+            or (
+                auditor.current_diagnosis is not None
+                and (
+                    auditor.current_diagnosis.unmerged_leader_ids
+                    or auditor.current_diagnosis.stagnating_in_shallow_tweaks
+                    or auditor.current_diagnosis.discovered_issues
+                )
+            )
+        )
+        if has_actionable_findings:
+            raise ToolError(
+                "Steps 1–3 diagnosed concrete issues, unmerged leaders, or shallow-tweak stagnation, "
+                "so an empty `action='observe'` (zero `nudges` and zero `requested_directions`) is rejected; "
+                "supply targeted `nudges` / `requested_directions` or submit `action='intervene'`."
+            )
 
     if parent is None and (decision.cancel_queued_experiments or has_rebalance or clean_directions):
         raise ToolError(
@@ -364,19 +682,21 @@ def commit_watchdog_audit(
 
     normalized_cancels: list[QueuedExperimentCancellationSpec] = []
     for cancel in decision.cancel_queued_experiments:
-        cid = cancel.exploration_item_id.strip().lstrip("#").strip()
-        if not cid or cid == BASELINE_ID:
+        item_id = cancel.exploration_item_id.strip().lstrip("#").strip()
+        if not item_id or item_id == BASELINE_ID:
             raise ToolError("Cannot cancel baseline `#0` from the experiment queue.")
         if target_pool is not None:
             try:
-                item = target_pool.get(cid)
+                item = target_pool.get(item_id)
             except FileNotFoundError as error:
-                raise ToolError(f"Exploration #{cid} does not exist in ExplorationPool.") from error
+                raise ToolError(
+                    f"Exploration #{item_id} does not exist in ExplorationPool."
+                ) from error
             if item.status != "queued_for_experiment":
                 raise ToolError(
-                    f"Exploration #{cid} has status {item.status!r}; only unstarted `'queued_for_experiment'` items can be cancelled."
+                    f"Exploration #{item_id} has status {item.status!r}; only unstarted `'queued_for_experiment'` items can be cancelled."
                 )
-        normalized_cancels.append(cancel.model_copy(update={"exploration_item_id": cid}))
+        normalized_cancels.append(cancel.model_copy(update={"exploration_item_id": item_id}))
 
     if parent is not None and has_rebalance:
         validator = getattr(parent, "validate_watchdog_rebalance_inputs", None)
@@ -401,7 +721,7 @@ def commit_watchdog_audit(
     return decision.model_copy(
         update={
             "nudges": clean_nudges,
-            "staged_knowledge_candidate_id": staged_cid,
+            "staged_knowledge_candidate_id": staged_candidate_id,
             "invalidate_measurements": normalized_invalidations,
             "cancel_queued_experiments": normalized_cancels,
             "requested_directions": clean_directions,

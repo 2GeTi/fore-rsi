@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Enforce Complete Workload Rulers, Isolate Host Noise, and Cut Non-Timed Turnaround
+# Enforce Complete Workload Parity, Isolate Host Noise, and Cut Non-Timed Turnaround
 
 Trustworthy, high-velocity experimentation requires protecting measurement truth while actively removing non-measurement waiting time. Require full workload completion against baseline `#0` so truncated runs never masquerade as speedups, separate shared-host interference from candidate code effects, and compress non-timed startup, compile, load, and warmup overhead alongside offline estimation on saved artifacts.
 

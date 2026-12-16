@@ -175,7 +175,7 @@ def write_frontier_brief(
             ref_vs_base = entry.get("best_reference_vs_baseline")
             if is_zh:
                 dir_note = "越高越好" if entry["direction"] == "higher" else "越低越好"
-                base_note = f"{bval} {unit}（{bsrc}）".strip() if bval is not None else "待 #0 实测"
+                base_note = f"{bval} {unit}（{bsrc}）".strip() if bval is not None else "待 #0 实验"
                 ref_clause = ""
                 if ref_val is not None and ref_src is not None:
                     ref_delta = f"，较基线 {ref_vs_base}" if ref_vs_base else ""
@@ -193,7 +193,7 @@ def write_frontier_brief(
                         + ref_clause
                     )
                 else:
-                    best_note = "暂无有效实测" + ref_clause
+                    best_note = "暂无有效实验结果" + ref_clause
                 lines.append(
                     f"- `{entry['condition']} / {entry['metric']}`（{unit}，{dir_note}）："
                     f"初始基线 {base_note} | 当前最强 {best_note}"
@@ -903,7 +903,7 @@ def format_mature_brief_metrics(
     return (
         item.experiment_summary
         or item.analysis_summary
-        or ("无实测架构里程碑" if is_zh else "unmeasured milestone")
+        or ("非指标型里程碑" if is_zh else "unmeasured milestone")
     )
 
 

@@ -1,0 +1,20 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Blind Checker Pass 4/4 (Local Verification Gates, Remote-PR Authorization & Final Verdict) for revision {{ revision }} (`{{ task_file }}`).
+- Maintenance mode: `{{ maintenance_mode | default("evolve") }}`
+- Audit root: `{{ candidate.code_workspace_path if (candidate is defined and candidate and candidate.code_workspace_path) else repository_root }}`
+{% if pass1 is defined and pass1 %}- Pass-1 defect list (`premise={{ (pass1.premise_and_motivation_sound | default(true)) | tojson }}`, `symmetry={{ (pass1.symmetric_paths_verified | default(true)) | tojson }}`, `gates={{ (pass1.local_gates_verified | default(true)) | tojson }}`): `{{ (pass1.pass1_defects | default([])) | tojson }}`
+{% endif %}{% if pass2 is defined and pass2 %}- Pass-2 defect list (`history={{ (pass2.historical_invariants_preserved | default(true)) | tojson }}`, `directory={{ (pass2.blank_slate_and_directory_clean | default(true)) | tojson }}`, `task_agnostic={{ (pass2.optimization_task_agnostic | default(true)) | tojson }}`): `{{ (pass2.pass2_defects | default([])) | tojson }}`
+{% endif %}{% if pass3 is defined and pass3 %}- Pass-3 defect list (`code_style={{ (pass3.code_style_and_docstrings_clean | default(true)) | tojson }}`, `ui_docs={{ (pass3.ui_copy_and_bilingual_docs_clean | default(true)) | tojson }}`): `{{ (pass3.pass3_defects | default([])) | tojson }}`
+{% endif %}- Remote PR actions authorized: `{{ (allow_remote_pr_actions | default(false)) | tojson }}`
+{% if stop_conditions is defined and stop_conditions %}- Declared `stop_conditions`: `{{ stop_conditions | list | tojson }}`
+{% endif %}{% if confirmed_stop_condition is defined and confirmed_stop_condition %}- Proposed `confirmed_stop_condition`: `{{ confirmed_stop_condition }}`
+{% endif %}
+
+Re-anchor Pass 4 on principal-gatekeeper integrity and direct primary verification (never trusting `Maintainer`'s self-reported test claims) before calling `{{ tool }}(approved=..., reason=..., confirmed_stop_condition=...)`:
+1. Inspect `{{ candidate.code_workspace_path if (candidate is defined and candidate and candidate.code_workspace_path) else repository_root }}` directly (`git status --short --ignored`, `git log -n 3`, `craft_audit`, and targeted local verification checks) to confirm local verification gates (linters, 3-OS typechecks, Rust/native tests, `validate_knowledge_tree`, packaging, coarse-grained `scripts/verify_e2e.py`, and clean removal of temporary `dist/`/`build/`/`*.egg-info` directories) genuinely hold on disk (or, in read-only `audit` / `review_pr` mode, confirm the target remained strictly unmutated and `Maintainer`'s report matches the underlying files and check outputs).
+2. Confirm zero unauthorized `git push` or `gh pr` commands ran when `allow_remote_pr_actions` is `false` (and when authorized, confirm one or more bracket tags `[Tag] [Module]... Summary` without parenthesized `type(scope):` prefixes and zero `Co-Authored-By` attribution).
+3. Set `approved=false` with actionable, consolidated rework instructions across Passes 1–4 whenever ANY earlier pass failed an applicable gate or recorded any entry in `pass1_defects`, `pass2_defects`, or `pass3_defects`; set `approved=true` ONLY when every single pass is 100% defect-free.

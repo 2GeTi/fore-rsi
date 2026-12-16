@@ -1,0 +1,557 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Interactive steering console mounted on live subordinate `global/coordinator` sidebar panes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import ClassVar
+
+from rich.text import Text
+from textual import on
+from textual.app import App, ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Click
+from textual.widgets import Button, Input, Static
+
+from forersi.__main__ import configure_utf8_stdio
+from forersi.agent_runtimes.saved_transcript import (
+    normalize_transcript_model_label,
+    parse_dormant_transcript_blocks,
+    render_saved_member_transcript,
+)
+from forersi.config import UiLanguage, WorkflowConfig, read_ui_language, ui_language_path
+from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.task_pool_workflow import enqueue_coordinator_prompt
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+__all__ = [
+    "InnerCoordinatorConsole",
+    "TranscriptFoldRow",
+    "main",
+]
+
+
+class TranscriptFoldRow(Static):
+    """Clickable expandable/collapsible row for one prompt, reasoning block, or tool call."""
+
+    def __init__(
+        self,
+        fold_id: int,
+        summary_ansi: str,
+        detail_ansi_lines: list[str],
+        *,
+        expanded: bool,
+    ) -> None:
+        """Bind `fold_id`, summary text, detail lines, and initial `expanded` state."""
+        super().__init__("", classes="transcript-fold-row", markup=False)
+        self.fold_id = fold_id
+        self.summary_ansi = summary_ansi
+        self.detail_ansi_lines = detail_ansi_lines
+        self.expanded = expanded
+        self.refresh_row_content()
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Update `self.expanded` and re-render the fold summary and optional detail block."""
+        if self.expanded != expanded:
+            self.expanded = expanded
+            self.refresh_row_content()
+
+    def refresh_row_content(self) -> None:
+        """Render the `▸`/`▾` summary line plus indented detail lines when expanded."""
+        stripped_summary = (
+            self.summary_ansi[2:] if self.summary_ansi.startswith("  ") else self.summary_ansi
+        )
+        rendered = Text()
+        rendered.append(
+            "▾ " if self.expanded else "▸ ",
+            style="bold #0284c7" if self.expanded else "dim",
+        )
+        rendered.append_text(Text.from_ansi(stripped_summary))
+        if self.expanded and self.detail_ansi_lines:
+            for detail_line in self.detail_ansi_lines:
+                rendered.append("\n")
+                rendered.append_text(Text.from_ansi(detail_line))
+        self.update(rendered)
+
+    def on_click(self, event: Click) -> None:
+        """Toggle this fold row in place when clicked."""
+        event.stop()
+        app = self.app
+        if isinstance(app, InnerCoordinatorConsole):
+            app.toggle_fold(self.fold_id)
+
+
+class InnerCoordinatorConsole(App[None]):
+    """Live expandable transcript viewer and prompt composer for a subordinate `Coordinator`."""
+
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("end", "scroll_bottom", show=False),
+        Binding("ctrl+e", "toggle_all_folds", show=False),
+    ]
+
+    CSS = """
+    Screen {
+        background: $background;
+        color: $text;
+    }
+    #console-root {
+        height: 1fr;
+        width: 1fr;
+    }
+    #console-header-bar {
+        height: 2;
+        padding: 0 2;
+        border-bottom: solid #e2e8f0;
+        background: $background;
+        align-vertical: middle;
+    }
+    #console-header-title {
+        width: 1fr;
+        height: 1;
+        min-width: 0;
+        overflow: hidden;
+    }
+    #btn-toggle-folds,
+    #btn-toggle-folds:hover,
+    #btn-toggle-folds:focus,
+    #btn-toggle-folds.-active {
+        height: 1;
+        min-height: 1;
+        min-width: 10;
+        padding: 0 1;
+        border: none !important;
+        tint: transparent;
+        background: #f1f5f9 !important;
+        color: #334155 !important;
+        text-style: none;
+    }
+    #btn-toggle-folds:hover,
+    #btn-toggle-folds:focus {
+        background: #e2e8f0 !important;
+        color: #0f172a !important;
+    }
+    #transcript-scroll {
+        height: 1fr;
+        padding: 1 2;
+        scrollbar-size: 1 1;
+        scrollbar-background: $background;
+        scrollbar-background-hover: $background;
+        scrollbar-color: $text-muted;
+        scrollbar-color-hover: #2563eb;
+    }
+    .transcript-plain-block {
+        width: 1fr;
+        height: auto;
+        margin: 0;
+    }
+    .transcript-fold-row {
+        width: 1fr;
+        height: auto;
+        padding: 0;
+    }
+    .transcript-fold-row:hover {
+        background: #f8fafc;
+    }
+    #pending-echo-block {
+        width: 1fr;
+        height: auto;
+        margin-top: 1;
+    }
+    #composer-bar {
+        height: 3;
+        padding: 1 2 0 2;
+        border-top: solid #e2e8f0;
+        background: $background;
+        align-vertical: middle;
+    }
+    #composer-prompt-mark {
+        width: 2;
+        height: 1;
+        color: #2563eb;
+        text-style: bold;
+    }
+    #composer-input,
+    #composer-input:hover {
+        width: 1fr;
+        height: 1;
+        min-height: 1;
+        border: none !important;
+        padding: 0 1;
+        background: #f1f5f9 !important;
+        color: #0f172a !important;
+        text-style: none;
+    }
+    #composer-input:focus {
+        background: #eff6ff !important;
+        color: #1e3a8a !important;
+    }
+    #composer-input > .input--placeholder {
+        color: #64748b !important;
+    }
+    #composer-input > .input--cursor {
+        background: #2563eb !important;
+        color: #ffffff !important;
+    }
+    #btn-send-prompt,
+    #btn-send-prompt:hover,
+    #btn-send-prompt:focus,
+    #btn-send-prompt.-active {
+        height: 1;
+        min-height: 1;
+        min-width: 8;
+        margin-left: 1;
+        padding: 0 2;
+        border: none !important;
+        tint: transparent;
+        background: #2563eb !important;
+        color: #ffffff !important;
+        text-style: bold;
+    }
+    #btn-send-prompt:hover,
+    #btn-send-prompt:focus {
+        background: #1d4ed8 !important;
+    }
+    #btn-send-prompt:disabled {
+        background: #e2e8f0 !important;
+        color: #94a3b8 !important;
+    }
+    """
+
+    def __init__(self, session_directory: Path) -> None:
+        """Initialize the console bound to `session_directory`."""
+        super().__init__(ansi_color=True)
+        self.theme = "ansi-dark"
+        self.animation_level = "none"
+        self.session_directory = session_directory.resolve()
+        self.language: UiLanguage = read_ui_language(ui_language_path())
+        self.last_render_signature: tuple[object, ...] | None = None
+        self.last_rendered_body: str | None = None
+        self.expanded_fold_ids: set[int] = set()
+        self.known_fold_ids: set[int] = set()
+        self.pending_echoes: list[str] = []
+
+    @property
+    def is_zh(self) -> bool:
+        """Return whether the active UI language is Chinese (`zh`)."""
+        return self.language == "zh"
+
+    def compose(self) -> ComposeResult:
+        """Build the pinned header bar, scrollable foldable transcript, and prompt composer."""
+        is_zh = self.is_zh
+        placeholder = (
+            f"向 {self.session_directory.name} 协调者发送指令（回车发送）"
+            if is_zh
+            else f"Send instructions to {self.session_directory.name} Coordinator (Enter to send)"
+        )
+        with Vertical(id="console-root"):
+            with Horizontal(id="console-header-bar"):
+                yield Static("", id="console-header-title", markup=False)
+                yield Button(
+                    "展开详情" if is_zh else "Expand all",
+                    id="btn-toggle-folds",
+                )
+            with VerticalScroll(id="transcript-scroll"):
+                yield Vertical(id="transcript-blocks")
+                yield Static("", id="pending-echo-block", markup=False)
+            with Horizontal(id="composer-bar"):
+                yield Static("› ", id="composer-prompt-mark", markup=False)
+                yield Input(placeholder=placeholder, id="composer-input")
+                yield Button("发送" if is_zh else "Send", id="btn-send-prompt")
+
+    async def on_mount(self) -> None:
+        """Perform the initial transcript render, focus the composer, and poll disk updates."""
+        await self.refresh_transcript(initial=True)
+        self.query_one("#composer-input", Input).focus()
+        self.set_interval(0.8, self.refresh_transcript)
+
+    def read_coordinator_status(self) -> tuple[str, str, bool]:
+        """Return `(agent_state, model_badge, session_live)` for `<session>/global/coordinator`."""
+        workflow_record = WorkflowRunner.read_workflow_session(self.session_directory) or {}
+        session_live = workflow_record.get("state") == WorkflowState.RUNNING.value
+        states_path = self.session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "agent_states.json"
+        agent_state = "ready" if session_live else "paused"
+        model_badge = normalize_transcript_model_label(
+            str(workflow_record.get("entry_model") or "")
+        )
+        if states_path.is_file():
+            try:
+                parsed_states = json.loads(states_path.read_text(encoding="utf-8"))
+                members = (
+                    parsed_states.get("members", ()) if isinstance(parsed_states, dict) else ()
+                )
+                for member_entry in members:
+                    if (
+                        isinstance(member_entry, dict)
+                        and member_entry.get("workgroup") == "global"
+                        and member_entry.get("agent") == "coordinator"
+                    ):
+                        raw_state = str(member_entry.get("state") or "").strip().lower()
+                        if session_live:
+                            agent_state = "ready" if raw_state in ("", "sleeping") else raw_state
+                        else:
+                            agent_state = "paused"
+                        model_name = str(member_entry.get("model") or "").strip()
+                        effort_name = str(member_entry.get("effort") or "").strip()
+                        if model_name:
+                            model_badge = normalize_transcript_model_label(model_name, effort_name)
+                        break
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                pass
+        return agent_state, model_badge, session_live
+
+    def update_fold_button_label(self) -> None:
+        """Synchronize `#btn-toggle-folds` visibility and expand/collapse label."""
+        toggle_button = self.query_one("#btn-toggle-folds", Button)
+        toggle_button.display = bool(self.known_fold_ids)
+        all_open = bool(self.known_fold_ids) and len(self.expanded_fold_ids) >= len(
+            self.known_fold_ids
+        )
+        if self.is_zh:
+            toggle_button.label = "折叠详情" if all_open else "展开详情"
+        else:
+            toggle_button.label = "Collapse all" if all_open else "Expand all"
+
+    def toggle_fold(self, fold_id: int) -> None:
+        """Toggle a single `TranscriptFoldRow` in place without rebuilding the scroll container."""
+        if fold_id in self.expanded_fold_ids:
+            self.expanded_fold_ids.discard(fold_id)
+            now_open = False
+        else:
+            self.expanded_fold_ids.add(fold_id)
+            now_open = True
+        for row in self.query(TranscriptFoldRow):
+            if row.fold_id == fold_id:
+                row.set_expanded(now_open)
+        self.update_fold_button_label()
+
+    def action_toggle_all_folds(self) -> None:
+        """Expand all collapsed detail blocks, or collapse all when already expanded."""
+        if not self.known_fold_ids:
+            return
+        open_all = len(self.expanded_fold_ids) < len(self.known_fold_ids)
+        if open_all:
+            self.expanded_fold_ids = set(self.known_fold_ids)
+        else:
+            self.expanded_fold_ids.clear()
+        for row in self.query(TranscriptFoldRow):
+            row.set_expanded(open_all)
+        self.update_fold_button_label()
+
+    async def rebuild_transcript_blocks(self, rendered_body: str) -> None:
+        """Mount structured plain prose blocks and interactive `TranscriptFoldRow` widgets."""
+        blocks_container = self.query_one("#transcript-blocks", Vertical)
+        await blocks_container.remove_children()
+        self.known_fold_ids.clear()
+        if not rendered_body.strip():
+            is_zh = self.is_zh
+            empty_msg = "暂无协调者历史记录" if is_zh else "No saved Coordinator transcript yet"
+            await blocks_container.mount(
+                Static(Text(empty_msg, style="dim"), classes="transcript-plain-block", markup=False)
+            )
+            self.update_fold_button_label()
+            return
+
+        parsed_entries = parse_dormant_transcript_blocks(rendered_body)
+        widgets_to_mount: list[Static] = []
+        plain_buffer: list[str] = []
+
+        def flush_plain_buffer() -> None:
+            if not plain_buffer:
+                return
+            joined_plain = "\n".join(plain_buffer)
+            plain_buffer.clear()
+            widgets_to_mount.append(
+                Static(
+                    Text.from_ansi(joined_plain),
+                    classes="transcript-plain-block",
+                    markup=False,
+                )
+            )
+
+        for fold_id, summary_line, detail_lines in parsed_entries:
+            if fold_id is not None:
+                flush_plain_buffer()
+                self.known_fold_ids.add(fold_id)
+                widgets_to_mount.append(
+                    TranscriptFoldRow(
+                        fold_id,
+                        summary_line,
+                        detail_lines,
+                        expanded=fold_id in self.expanded_fold_ids,
+                    )
+                )
+            else:
+                plain_buffer.append(summary_line)
+        flush_plain_buffer()
+        if widgets_to_mount:
+            await blocks_container.mount(*widgets_to_mount)
+        self.update_fold_button_label()
+
+    async def refresh_transcript(self, *, initial: bool = False) -> None:
+        """Re-render the saved/live Coordinator transcript whenever disk state or language changes."""
+        self.language = read_ui_language(ui_language_path())
+        agent_state, model_badge, session_live = self.read_coordinator_status()
+        harnesses_directory = (
+            self.session_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.HARNESSES_DIR_NAME
+        )
+        file_mtimes: list[tuple[str, int, int]] = []
+        if harnesses_directory.is_dir():
+            for file_path in sorted(harnesses_directory.rglob("*")):
+                if file_path.is_file() and (
+                    "coordinator" in str(file_path) or file_path.suffix in {".jsonl", ".id"}
+                ):
+                    try:
+                        stat_result = file_path.stat()
+                        file_mtimes.append(
+                            (str(file_path), stat_result.st_mtime_ns, stat_result.st_size)
+                        )
+                    except OSError:
+                        continue
+        if (
+            agent_state == "ready"
+            and self.pending_echoes
+            and file_mtimes
+            and self.last_render_signature
+        ):
+            previous_mtimes = self.last_render_signature[4]
+            if tuple(file_mtimes) != previous_mtimes:
+                self.pending_echoes.clear()
+
+        render_signature: tuple[object, ...] = (
+            self.language,
+            agent_state,
+            model_badge,
+            session_live,
+            tuple(file_mtimes),
+            tuple(self.pending_echoes),
+        )
+        if render_signature == self.last_render_signature:
+            return
+        self.last_render_signature = render_signature
+
+        is_zh = self.is_zh
+        state_labels_zh = {
+            "ready": "就绪",
+            "running": "运行中",
+            "queued": "排队中",
+            "paused": "已暂停",
+            "retired": "已结束",
+            "failed": "失败",
+        }
+        state_display = state_labels_zh.get(agent_state, agent_state) if is_zh else agent_state
+        state_color = (
+            "#16a34a"
+            if agent_state == "ready"
+            else ("#0284c7" if agent_state == "running" else "#64748b")
+        )
+        header_text = Text(no_wrap=True)
+        header_text.append(f"{self.session_directory.name} / coordinator", style="bold #2563eb")
+        if model_badge:
+            header_text.append(f"  ·  {model_badge}", style="dim")
+        header_text.append("  ·  ", style="dim")
+        header_text.append(f"● {state_display}", style=f"bold {state_color}")
+        self.query_one("#console-header-title", Static).update(header_text)
+
+        send_button = self.query_one("#btn-send-prompt", Button)
+        prompt_input = self.query_one("#composer-input", Input)
+        send_button.label = "发送" if is_zh else "Send"
+        send_button.disabled = not session_live
+        prompt_input.disabled = not session_live
+
+        scroll_container = self.query_one("#transcript-scroll", VerticalScroll)
+        at_bottom = initial or (scroll_container.max_scroll_y - scroll_container.scroll_y <= 4)
+
+        rendered_body = await asyncio.to_thread(
+            render_saved_member_transcript,
+            self.session_directory,
+            "global",
+            "coordinator",
+        )
+        if rendered_body != self.last_rendered_body:
+            self.last_rendered_body = rendered_body
+            await self.rebuild_transcript_blocks(rendered_body)
+
+        pending_block = self.query_one("#pending-echo-block", Static)
+        if self.pending_echoes:
+            echo_text = Text()
+            for idx, pending_prompt in enumerate(self.pending_echoes):
+                if idx > 0:
+                    echo_text.append("\n\n")
+                echo_text.append(f"❯ {pending_prompt}\n", style="bold #2563eb")
+                echo_text.append(
+                    "  ● 已提交给协调者，正在处理…"
+                    if is_zh
+                    else "  ● Sent to Coordinator, running…",
+                    style="#0284c7",
+                )
+            pending_block.display = True
+            pending_block.update(echo_text)
+        else:
+            pending_block.display = False
+            pending_block.update("")
+
+        if at_bottom:
+            self.call_after_refresh(scroll_container.scroll_end, animate=False)
+
+    def action_scroll_bottom(self) -> None:
+        """Scroll the Coordinator transcript viewport to the latest message."""
+        self.query_one("#transcript-scroll", VerticalScroll).scroll_end(animate=False)
+
+    @on(Button.Pressed, "#btn-toggle-folds")
+    def on_toggle_folds_pressed(self) -> None:
+        """Handle clicks on the header `[展开详情]` / `[折叠详情]` toggle pill."""
+        self.action_toggle_all_folds()
+
+    @on(Input.Submitted, "#composer-input")
+    async def on_prompt_submitted(self) -> None:
+        """Submit the active prompt when the operator presses `Enter` in `#composer-input`."""
+        await self.submit_current_prompt()
+
+    @on(Button.Pressed, "#btn-send-prompt")
+    async def on_send_pressed(self) -> None:
+        """Submit the active prompt when the operator clicks `#btn-send-prompt`."""
+        await self.submit_current_prompt()
+
+    async def submit_current_prompt(self) -> None:
+        """Enqueue a non-empty operator instruction to `<session>/runtime/.coordinator-prompts.jsonl`."""
+        prompt_input = self.query_one("#composer-input", Input)
+        prompt_value = prompt_input.value.strip()
+        if not prompt_value:
+            return
+        queued = await asyncio.to_thread(
+            enqueue_coordinator_prompt,
+            self.session_directory,
+            prompt_value,
+        )
+        if queued:
+            prompt_input.value = ""
+            self.pending_echoes.append(prompt_value)
+            await self.refresh_transcript()
+            prompt_input.focus()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point launched inside a subordinate session's `global/coordinator` pane."""
+    configure_utf8_stdio()
+    cli_arguments = argv if argv is not None else sys.argv[1:]
+    if not cli_arguments:
+        sys.stderr.write(
+            "Usage: python -m forersi.ui.tui.work_progress.inner_coordinator_console <session_dir>\n"
+        )
+        return 2
+    target_directory = Path(cli_arguments[0]).expanduser().resolve()
+    InnerCoordinatorConsole(target_directory).run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

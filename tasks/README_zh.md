@@ -33,4 +33,4 @@ forersi --session sglang-throughput \
 
 | 任务 | 目标与验证 | 团队 |
 | --- | --- | --- |
-| [监督与改进 Task-Inference 推理工作流](rsi-default/rsi-inference_zh.md) | 基于内层会话真实运行记录改进 `src/forersi/workflows/task/inference`，交付经实测与独立盲审的 `--workflow <dir>` 工作流目录 | 1 Supervisor、1 跨模型家族 Checker |
+| [监督与改进 Task-Inference 推理工作流](rsi-default/rsi-inference_zh.md) | 基于内层会话真实运行记录改进 `src/forersi/workflows/task/inference`，交付经实验验证与独立盲审的 `--workflow <dir>` 工作流目录 | 1 Supervisor、1 跨模型家族 Checker |

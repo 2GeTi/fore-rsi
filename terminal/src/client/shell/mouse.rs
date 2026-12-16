@@ -87,7 +87,55 @@ impl ClientShellState {
             outcome.repaint = true;
             return true;
         }
-        if super::contains(self.hits.sidebar_budget, point) {
+        if super::contains(self.hits.fore_rsi_alert_resume, point) {
+            if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
+                self.overlay = None;
+            }
+            let uses_view_req = self
+                .snapshot
+                .as_deref()
+                .is_some_and(super::render::sidebar_fore_rsi::global_alert_uses_view_request);
+            if uses_view_req {
+                if let Some((_, root_dir)) = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(super::render::sidebar_fore_rsi::budget_button_target)
+                    .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
+                {
+                    if super::render::sidebar_fore_rsi::request_fore_rsi_resume_alert(&root_dir)
+                        .is_err()
+                    {
+                        self.set_endpoint_error(
+                            if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                                "无法触发工作流恢复运行"
+                            } else {
+                                "Cannot trigger workflow resume"
+                            },
+                        );
+                    }
+                }
+            } else if let Some(session_dir) = self
+                .snapshot
+                .as_deref()
+                .and_then(super::render::sidebar_fore_rsi::resumable_session_dir)
+                .map(std::borrow::Cow::into_owned)
+            {
+                if super::render::sidebar_fore_rsi::request_workflow_resume(&session_dir).is_err() {
+                    self.set_endpoint_error(
+                        if super::render::sidebar_fore_rsi::ui_language_is_chinese() {
+                            "无法触发工作流恢复运行"
+                        } else {
+                            "Cannot trigger workflow resume"
+                        },
+                    );
+                }
+            }
+            outcome.repaint = true;
+            return true;
+        }
+        if super::contains(self.hits.sidebar_budget, point)
+            || super::contains(self.hits.fore_rsi_alert_budget, point)
+        {
             if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
                 self.overlay = None;
             }
@@ -1929,11 +1977,27 @@ impl ClientShellState {
             if copied && self.config.copy_on_select {
                 self.request_selection_copy(outcome, true);
                 self.selection = None;
-            } else if self
+            } else if let Some(sel_pane_id) = self
                 .selection
                 .as_ref()
-                .is_some_and(crate::selection::Selection::is_just_click)
+                .filter(|sel| sel.is_just_click())
+                .map(|sel| sel.pane_id.clone())
             {
+                if mouse.modifiers.is_empty() {
+                    if let Some(hit) = self
+                        .hits
+                        .panes
+                        .iter()
+                        .find(|hit| {
+                            hit.pane_id == sel_pane_id
+                                && !hit.mouse_reporting
+                                && super::contains(hit.inner_rect, point)
+                        })
+                        .cloned()
+                    {
+                        self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
+                    }
+                }
                 self.selection = None;
             }
             if copied {

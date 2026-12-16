@@ -707,10 +707,11 @@ class ExperimenterAgent(BaseAgent):
         cleanup_tool = confirm_experiment_cleanup.__name__
         lines = [
             (
-                "Interrupted experiment(s) are holding shared resource leases in `cleanup_pending` state. "
-                "Do NOT touch active peer runs; for each item below, verify its prior processes/services "
-                "are stopped (terminating any stragglers and confirming GPUs/ports are clean), then call "
-                f"`{cleanup_tool}(exploration_id=..., evidence=...)` to release its held units:"
+                "Re-anchor on whole-session iteration velocity and clean resource hygiene: "
+                "interrupted experiment(s) are holding shared resource leases in `cleanup_pending` state. "
+                "Do NOT touch active peer runs; for each item below, verify its prior processes/locks "
+                "are stopped and cleaned up cleanly, then call "
+                f"`{cleanup_tool}(exploration_id=..., evidence=...)` immediately so free capacity returns to the team:"
             ),
             f"Runbook: `{self.workflow.runbook_path}`",
         ]

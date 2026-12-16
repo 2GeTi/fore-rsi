@@ -699,7 +699,7 @@ def time_weighted_unit_utilization(
 
 
 def watchdog_snapshot(subflow: ExperimentSubflow) -> dict[str, object]:
-    """Return running-experiment durations, leases, multi-unit utilization, and ruler anomalies."""
+    """Return running-experiment durations, leases, multi-unit utilization, and evaluation anomalies."""
     now = monotonic()
     running = []
     for item_id, entry in subflow.entries.items():

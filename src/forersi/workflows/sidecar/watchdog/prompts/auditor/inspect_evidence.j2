@@ -1,0 +1,20 @@
+{#
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+#}
+
+Watchdog Review #{{ review_number }} — Step 1/4 (Primary Evidence & Completion Parity Audit) for task revision {{ revision }} (`{{ task_file }}`).
+- Target session root: `{{ target_session_dir }}` (`attached_companion={{ (is_attached | default(true)) | tojson }}`)
+- Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
+{% if target_snapshot is defined and target_snapshot %}- Target session snapshot: `{{ target_snapshot | tojson }}`
+{% endif %}{% if live_queues is defined and live_queues %}- Live queue & streak telemetry: `{{ live_queues | tojson }}`
+{% endif %}{% if target_context is defined and target_context %}- Target session paths, recent nodes, usage, resets, & transcripts: `{{ target_context | tojson }}`
+{% endif %}{% if feedback is defined and feedback %}
+`Checker` or operator feedback:
+{{ feedback }}
+{% endif %}
+
+Do NOT rely on `report.md`, `frontier_brief.md`, `record.md`, `experiment_report.md`, or prior `watchdog/` summaries. Read underlying primary files on disk right now (`inspected_paths` must include raw primary files, never derived reports alone) to verify evaluation/deliverable accuracy and failure follow-through:
+1. Read `{{ task_file }}`, any `operator_intent_path` and `coordinator_transcript_paths`, raw `artifacts/`, `shared/` evaluation harnesses, `lineage.sqlite3`, candidate `workspaces/` / `workspace.patch`, and recent worker `runtime/harnesses/` transcripts.
+2. Confirm `#0` and candidate evaluations execute 100% of the target workload or deliverable criteria under identical rules without premature timeouts, mismatched baselines, validation/split leakage, missing test cases, or unverified UI/visual claims—listing any affected node IDs in `inaccurate_node_ids` (`evaluation_complete_and_accurate=false`).
+3. Identify any fixable script, startup, or environment failure abandoned without repair and re-run (`abandoned_fixable_failure_ids`), record every concrete problem spotted in `discovered_issues` (any entry triggers Step 3 deep excavation), and submit `{{ step_tool }}`.
