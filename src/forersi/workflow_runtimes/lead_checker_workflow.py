@@ -56,7 +56,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
-from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
+from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
 
 CHECKERS_WORKGROUP_NAME = "checkers"
 CHECKPOINT_FILENAME = "checkpoint.json"

@@ -361,7 +361,7 @@ async def verify_end_to_end(
         # Verify direct strongest-node `#0` continuation from a `retired` `valid`-measured node whose
         # live checkout was already reclaimed into `workspace.patch` (zero `#0` re-measurement).
         from forersi.workflow_runtimes.experiment_report import MetricTarget
-        from forersi.workflow_runtimes.workspace_provisioning import (
+        from forersi.workflow_runtimes.workspace_patches import (
             archive_retired_workspace,
         )
 
@@ -2383,6 +2383,7 @@ async def verify_submit_and_failure_reporting() -> None:
         submit_exploration_item,
         submit_exploration_update,
         submit_next_action,
+        switch_primary_parent,
     )
     from forersi.workflows.task.default.checkpoint import (
         ExplorerSlotCheckpoint,
@@ -2840,6 +2841,683 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(f"Unexpected unmeasured multi-stage progression state: {advanced}")
         wf.exploration_pool.update(cand_id, status="retired")
+
+        # Verify multi-parent primary-parent ordering, patch-base reconstruction, BFS ancestor
+        # fallback, `switch_primary_parent` (with `target_metrics` sync, ancestor pruning, and
+        # post-attempt guards), fallback prompt warning, and `frontier_brief.md` source tags.
+        from forersi.reporting.frontier_brief import write_frontier_brief
+        from forersi.workflow_runtimes.exploration_pool import (
+            ExplorationItem,
+            ExplorationPool,
+        )
+        from forersi.workflow_runtimes.workspace_patches import (
+            archive_retired_workspace,
+            provision_workspace_from_parent,
+            reclaim_retired_workspaces,
+        )
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            provision_workspace_checkout,
+        )
+        from forersi.workflows.sidecar.checker.agents.verifier.agent import (
+            resolve_parent_workspaces,
+        )
+
+        rev_num = wf.task.current_task.revision_number
+        ws_a = wf.workspaces_directory / "branch-a"
+        write_private_text(ws_a / "main.py", "print('A')\n")
+        write_private_text(ws_a / "a_only.py", "A = 1\n")
+        id_a = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Branch A Core",
+                description="Deep layout branch",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws_a),
+                status="mature",
+            ),
+            task_revision_number=rev_num,
+            record_entry="## Branch A\n",
+        )
+        ws_b = wf.workspaces_directory / "branch-b"
+        write_private_text(ws_b / "main.py", "print('B')\n")
+        write_private_text(ws_b / "b_only.py", "B = 2\n")
+        id_b = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Branch B Plugin",
+                description="Localized plugin branch",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws_b),
+                status="mature",
+            ),
+            task_revision_number=rev_num,
+            record_entry="## Branch B\n",
+        )
+        ws_p = wf.workspaces_directory / "branch-p"
+        write_private_text(ws_p / "main.py", "print(1)\n")
+        write_private_text(ws_p / "p_only.py", "P = 4\n")
+        id_p = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Branch P Archived",
+                description="Reclaimed branch with workspace.patch",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws_p),
+                status="mature",
+            ),
+            task_revision_number=rev_num,
+            record_entry="## Branch P\n",
+        )
+        archive_retired_workspace(
+            ws_p,
+            wf.exploration_pool.item_directory(id_p, "Branch P Archived") / "workspace.patch",
+            base_checkout=baseline_checkout,
+            base_parent_id="0",
+        )
+        shutil.rmtree(ws_p)
+        id_ms = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Shared Probe Milestone",
+                description="Non-code milestone under Branch A",
+                parent_exploration_ids=[id_a],
+                code_workspace_path=None,
+                status="mature",
+            ),
+            task_revision_number=rev_num,
+            record_entry="## Milestone\n",
+        )
+
+        # Single-parent child of a non-code milestone resolves to nearest ancestor `id_a`, not `#0`.
+        id_ms_child = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Milestone Child",
+                description="Inherits Branch A via milestone",
+                parent_exploration_ids=[id_ms],
+                status="exploring",
+            ),
+            task_revision_number=rev_num,
+            record_entry="## Child\n",
+            workspace_root=wf.workspaces_directory,
+        )
+        await subflow_after.ensure_candidate_workspace_provisioned(id_ms_child)
+        ms_child = wf.exploration_pool.get(id_ms_child)
+        if (
+            ms_child.provisioned_from_parent_id != id_a
+            or not (Path(ms_child.code_workspace_path or "") / "a_only.py").is_file()
+        ):
+            raise AssertionError(f"Expected milestone child to inherit #{id_a}, got {ms_child}")
+
+        # Reject non-code milestone placed first ahead of a code-bearing parent in a merge.
+        ex_agent.current_exploration_item_id = None
+        ex_agent.required_parent_exploration_id = None
+        write_private_text(record_draft_path, "## Merge\nCombine milestone + Branch A.\n")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(
+                step="select_direction", tools=frozenset({"submit_exploration_item"})
+            ),
+            attempt_number=1,
+        )
+        try:
+            await submit_exploration_item(
+                name="Invalid NonCode Primary",
+                description="Must reject code-less primary ahead of code parent",
+                parent_exploration_ids=[id_ms, id_a],
+                code_workspace_path=None,
+                explorer=ex_agent,
+            )
+            raise AssertionError("Expected non-code primary ahead of code parent to fail.")
+        except ToolError:
+            pass
+
+        # Allow continuation parent `id_a` second when `id_b` is chosen first, provision from `id_b`,
+        # then switch primary parent across live, patch-reconstructed, and ancestor bases.
+        ex_agent.spec_draft_path = None
+        ex_agent.required_parent_exploration_id = id_a
+        write_private_text(record_draft_path, "## Merge A+B\nStart from B.\n")
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(
+                step="select_direction", tools=frozenset({"submit_exploration_item"})
+            ),
+            attempt_number=1,
+        )
+        merge_sub = await submit_exploration_item(
+            name="Merge Core And Plugin",
+            description="Combine Branch A and Branch B",
+            parent_exploration_ids=[id_b, id_a, id_b],
+            code_workspace_path=None,
+            target_metrics=[
+                MetricTarget(
+                    condition="c16",
+                    metric="output_throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    expected_value=1150.0,
+                )
+            ],
+            explorer=ex_agent,
+        )
+        merge_id = merge_sub["exploration_id"]
+        merge_ws = Path(merge_sub["code_workspace_path"])
+        await subflow_after.ensure_candidate_workspace_provisioned(merge_id)
+        merge_item = wf.exploration_pool.get(merge_id)
+        if (
+            merge_item.parent_exploration_ids != [id_b, id_a]
+            or merge_item.provisioned_from_parent_id != id_b
+            or not (merge_ws / "b_only.py").is_file()
+        ):
+            raise AssertionError(f"Unexpected initial merge checkout state: {merge_item}")
+
+        ex_agent.current_exploration_item_id = merge_id
+        ex_agent.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await switch_primary_parent(
+            exploration_id=merge_id,
+            primary_parent_id=id_p,
+            reason="Reconstruct archived patch base #P.",
+            target_metrics=[
+                MetricTarget(
+                    condition="c16",
+                    metric="output_throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    expected_value=1280.0,
+                )
+            ],
+            explorer=ex_agent,
+        )
+        after_p = wf.exploration_pool.get(merge_id)
+        if (
+            after_p.parent_exploration_ids != [id_p, id_b, id_a]
+            or after_p.provisioned_from_parent_id != id_p
+            or after_p.target_metrics[0].expected_value != 1280.0
+            or not (merge_ws / "p_only.py").is_file()
+            or (merge_ws / "b_only.py").exists()
+        ):
+            raise AssertionError(f"Expected patch-reconstructed switch to #{id_p}, got {after_p}")
+
+        # Switch to common ancestor `#0`, then back to `id_a` (confirming subsumed `#0` is pruned).
+        await switch_primary_parent(
+            exploration_id=merge_id,
+            primary_parent_id="0",
+            reason="Rebuild cleanly from common ancestor #0.",
+            explorer=ex_agent,
+        )
+        await switch_primary_parent(
+            exploration_id=merge_id,
+            primary_parent_id=id_a,
+            reason="Branch A core layout preserves higher net gain.",
+            explorer=ex_agent,
+        )
+        after_a = wf.exploration_pool.get(merge_id)
+        merge_rec = wf.exploration_pool.exploration_record_path(
+            merge_id, name=after_a.name
+        ).read_text(encoding="utf-8")
+        if (
+            after_a.parent_exploration_ids != [id_a, id_p, id_b]
+            or after_a.provisioned_from_parent_id != id_a
+            or not (merge_ws / "a_only.py").is_file()
+            or f"Primary parent switched to `#{id_a}`" not in merge_rec
+        ):
+            raise AssertionError(f"Expected ancestor-pruned switch to #{id_a}, got {after_a}")
+
+        # Reject no-op switch, post-submission/rework states, and post-attempt switches.
+        try:
+            await switch_primary_parent(
+                exploration_id=merge_id,
+                primary_parent_id=id_a,
+                reason="Duplicate switch",
+                explorer=ex_agent,
+            )
+            raise AssertionError("Expected duplicate active primary-parent switch to fail.")
+        except ToolError:
+            pass
+        for guard_fields in (
+            {"experiment_spec": "Run fast slice"},
+            {"analysis_summary": "Awaiting checker rework"},
+        ):
+            wf.exploration_pool.update(merge_id, guard_fields)
+            try:
+                await switch_primary_parent(
+                    exploration_id=merge_id,
+                    primary_parent_id=id_b,
+                    reason="Rework switch must fail",
+                    explorer=ex_agent,
+                )
+                raise AssertionError(
+                    f"Expected `switch_primary_parent` to reject rework state {guard_fields}."
+                )
+            except ToolError:
+                pass
+            wf.exploration_pool.update(merge_id, {key: None for key in guard_fields})
+        attempt_file = (
+            wf.exploration_pool.item_directory(merge_id, after_a.name)
+            / "experiment_report.attempt-1.json"
+        )
+        write_private_text(attempt_file, "{}\n")
+        try:
+            await switch_primary_parent(
+                exploration_id=merge_id,
+                primary_parent_id=id_b,
+                reason="Post-attempt switch must fail",
+                explorer=ex_agent,
+            )
+            raise AssertionError("Expected post-attempt `switch_primary_parent` to fail.")
+        except ToolError:
+            pass
+        attempt_file.unlink()
+
+        # Verify single-parent retired continuation node preserves its continuation parent on switch,
+        # and sidecar-checker `resolve_parent_workspaces` surfaces fallback `provisioned_from_parent_id`.
+        id_ret_cont = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Retired Continuation Parent",
+                description="Completed retired branch for continuation",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(ws_a),
+                status="retired",
+                analysis_summary="Completed retired parent analysis.",
+            ),
+            task_revision_number=rev_num,
+            record_entry="## Retired continuation\n",
+        )
+        id_cont_child = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Continuation Child",
+                description="Continues retired parent",
+                parent_exploration_ids=[id_ret_cont],
+                status="exploring",
+            ),
+            task_revision_number=rev_num,
+            record_entry="## Continuation child\n",
+            workspace_root=wf.workspaces_directory,
+        )
+        await subflow_after.ensure_candidate_workspace_provisioned(id_cont_child)
+        ex_agent.current_exploration_item_id = id_cont_child
+        await switch_primary_parent(
+            exploration_id=id_cont_child,
+            primary_parent_id=id_b,
+            reason="Keep continuation lineage while starting from Branch B.",
+            explorer=ex_agent,
+        )
+        if wf.exploration_pool.get(id_cont_child).parent_exploration_ids != [id_b, id_ret_cont]:
+            raise AssertionError("Expected retired continuation parent to be preserved on switch.")
+        checker_parent_ids = [
+            parent_id for parent_id, _ in resolve_parent_workspaces(wf.exploration_pool, ms_child)
+        ]
+        if id_a not in checker_parent_ids:
+            raise AssertionError(
+                f"Expected sidecar-checker `resolve_parent_workspaces` to include fallback base #{id_a}, got {checker_parent_ids}"
+            )
+
+        # Verify local `git commit` inside a retired Git worktree is archived against its parent HEAD
+        # and reconstructs cleanly after reclamation.
+        git_repo_root = scratch / "git-commit-reclaim"
+        git_base_dir = git_repo_root / "0-git-base"
+        git_base_dir.mkdir(parents=True, exist_ok=True)
+        write_private_text(git_base_dir / "app.py", "VAL = 0\n")
+        for git_args in (
+            ["init", "-q"],
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.com"],
+            ["add", "-A"],
+            ["commit", "-q", "-m", "init"],
+        ):
+            subprocess.run(["git", "-C", str(git_base_dir), *git_args], check=True)
+        git_pool = ExplorationPool(git_repo_root / "session")
+        git_pool.add(
+            ExplorationItem(
+                name="Git Base",
+                description="Git baseline",
+                code_workspace_path=str(git_base_dir),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Git Base\n",
+        )
+        git_cand_dir = git_repo_root / "session" / "workspaces" / "1-committed"
+        provision_workspace_checkout(git_base_dir, git_cand_dir)
+        write_private_text(git_cand_dir / "app.py", "VAL = 42\n")
+        for git_args in (
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.com"],
+            ["add", "-A"],
+            ["commit", "-q", "-m", "local candidate commit"],
+        ):
+            subprocess.run(["git", "-C", str(git_cand_dir), *git_args], check=True)
+        git_cand_id = git_pool.add(
+            ExplorationItem(
+                name="Committed Retired Candidate",
+                description="Committed locally before retirement",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(git_cand_dir),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Committed\n",
+        )
+        reclaim_retired_workspaces(git_pool, git_repo_root / "session" / "workspaces")
+        rebuilt_dir = git_repo_root / "session" / "workspaces" / "2-rebuilt"
+        if (
+            git_cand_dir.exists()
+            or not provision_workspace_from_parent(git_pool, git_cand_id, rebuilt_dir)
+            or (rebuilt_dir / "app.py").read_text(encoding="utf-8") != "VAL = 42\n"
+        ):
+            raise AssertionError(
+                "Expected local git commit in retired worktree to survive patch reconstruction."
+            )
+
+        # Verify 2-hop retired chains (`#0 -> #1 -> #2`) reclaimed in a single pass remain
+        # reconstructible across Git local commits, Git zero-diff, and plain directories.
+        git_hop1_dir = git_repo_root / "session" / "workspaces" / "3-git-hop1"
+        provision_workspace_checkout(git_base_dir, git_hop1_dir)
+        write_private_text(git_hop1_dir / "app.py", "VAL = 10\n")
+        for git_args in (
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.com"],
+            ["add", "-A"],
+            ["commit", "-q", "-m", "hop1 commit"],
+        ):
+            subprocess.run(["git", "-C", str(git_hop1_dir), *git_args], check=True)
+        git_hop1_id = git_pool.add(
+            ExplorationItem(
+                name="Git Hop 1",
+                description="First retired hop",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(git_hop1_dir),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Hop 1\n",
+        )
+        git_hop2_dir = git_repo_root / "session" / "workspaces" / "4-git-hop2"
+        provision_workspace_checkout(git_hop1_dir, git_hop2_dir)
+        write_private_text(git_hop2_dir / "app.py", "VAL = 20\n")
+        for git_args in (
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.com"],
+            ["add", "-A"],
+            ["commit", "-q", "-m", "hop2 commit"],
+        ):
+            subprocess.run(["git", "-C", str(git_hop2_dir), *git_args], check=True)
+        git_hop2_id = git_pool.add(
+            ExplorationItem(
+                name="Git Hop 2",
+                description="Second retired hop reclaimed together with Hop 1",
+                parent_exploration_ids=[git_hop1_id],
+                provisioned_from_parent_id=git_hop1_id,
+                code_workspace_path=str(git_hop2_dir),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Hop 2\n",
+        )
+        git_zero1_dir = git_repo_root / "session" / "workspaces" / "5-git-zero1"
+        provision_workspace_checkout(git_base_dir, git_zero1_dir)
+        git_zero1_id = git_pool.add(
+            ExplorationItem(
+                name="Git Zero 1",
+                description="First retired zero-diff Git hop",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(git_zero1_dir),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Zero 1\n",
+        )
+        git_zero2_dir = git_repo_root / "session" / "workspaces" / "6-git-zero2"
+        provision_workspace_checkout(git_zero1_dir, git_zero2_dir)
+        git_zero2_id = git_pool.add(
+            ExplorationItem(
+                name="Git Zero 2",
+                description="Second retired zero-diff Git hop",
+                parent_exploration_ids=[git_zero1_id],
+                provisioned_from_parent_id=git_zero1_id,
+                code_workspace_path=str(git_zero2_dir),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Zero 2\n",
+        )
+        reclaim_retired_workspaces(git_pool, git_repo_root / "session" / "workspaces")
+        rebuilt_git_hop2 = git_repo_root / "session" / "workspaces" / "7-rebuilt-hop2"
+        rebuilt_git_zero2 = git_repo_root / "session" / "workspaces" / "8-rebuilt-zero2"
+        if (
+            git_hop1_dir.exists()
+            or git_hop2_dir.exists()
+            or not provision_workspace_from_parent(git_pool, git_hop2_id, rebuilt_git_hop2)
+            or (rebuilt_git_hop2 / "app.py").read_text(encoding="utf-8") != "VAL = 20\n"
+            or not provision_workspace_from_parent(git_pool, git_zero2_id, rebuilt_git_zero2)
+            or (rebuilt_git_zero2 / "app.py").read_text(encoding="utf-8") != "VAL = 0\n"
+        ):
+            raise AssertionError(
+                "Expected 2-hop retired Git commit and zero-diff chains to survive single-pass reclamation."
+            )
+
+        # Verify plain non-Git `#0` -> child running `git init` + `git commit` survives reclamation,
+        # and `switch_primary_parent` rejects same-turn calls once `submit_exploration_update` fired.
+        plain_to_git_root = scratch / "plain-to-git-reclaim"
+        plain_base_dir = plain_to_git_root / "0-plain-base"
+        write_private_text(plain_base_dir / "app.py", "VAL = 0\n")
+        plain_pool = ExplorationPool(plain_to_git_root / "session")
+        plain_pool.add(
+            ExplorationItem(
+                name="Plain Base",
+                description="Non-Git baseline",
+                code_workspace_path=str(plain_base_dir),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Plain Base\n",
+        )
+        git_init_child_dir = plain_to_git_root / "session" / "workspaces" / "1-git-init"
+        provision_workspace_checkout(plain_base_dir, git_init_child_dir)
+        write_private_text(git_init_child_dir / "app.py", "VAL = 99\n")
+        for git_args in (
+            ["init", "-q"],
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@example.com"],
+            ["add", "-A"],
+            ["commit", "-q", "-m", "child local git init"],
+        ):
+            subprocess.run(["git", "-C", str(git_init_child_dir), *git_args], check=True)
+        git_init_child_id = plain_pool.add(
+            ExplorationItem(
+                name="Git Init Child",
+                description="Initialized Git inside plain parent checkout",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(git_init_child_dir),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Git Init Child\n",
+        )
+        plain_hop1_dir = plain_to_git_root / "session" / "workspaces" / "3-plain-hop1"
+        provision_workspace_checkout(plain_base_dir, plain_hop1_dir)
+        write_private_text(plain_hop1_dir / "app.py", "VAL = 11\n")
+        plain_hop1_id = plain_pool.add(
+            ExplorationItem(
+                name="Plain Hop 1",
+                description="First retired plain hop",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(plain_hop1_dir),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Plain Hop 1\n",
+        )
+        plain_hop2_dir = plain_to_git_root / "session" / "workspaces" / "4-plain-hop2"
+        provision_workspace_checkout(plain_hop1_dir, plain_hop2_dir)
+        write_private_text(plain_hop2_dir / "app.py", "VAL = 22\n")
+        plain_hop2_id = plain_pool.add(
+            ExplorationItem(
+                name="Plain Hop 2",
+                description="Second retired plain hop reclaimed together with Hop 1",
+                parent_exploration_ids=[plain_hop1_id],
+                provisioned_from_parent_id=plain_hop1_id,
+                code_workspace_path=str(plain_hop2_dir),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Plain Hop 2\n",
+        )
+        reclaim_retired_workspaces(plain_pool, plain_to_git_root / "session" / "workspaces")
+        rebuilt_plain_child = plain_to_git_root / "session" / "workspaces" / "2-rebuilt-plain"
+        rebuilt_plain_hop2 = plain_to_git_root / "session" / "workspaces" / "5-rebuilt-plain-hop2"
+        if (
+            git_init_child_dir.exists()
+            or plain_hop1_dir.exists()
+            or plain_hop2_dir.exists()
+            or not provision_workspace_from_parent(
+                plain_pool, git_init_child_id, rebuilt_plain_child
+            )
+            or (rebuilt_plain_child / "app.py").read_text(encoding="utf-8") != "VAL = 99\n"
+            or not provision_workspace_from_parent(plain_pool, plain_hop2_id, rebuilt_plain_hop2)
+            or (rebuilt_plain_hop2 / "app.py").read_text(encoding="utf-8") != "VAL = 22\n"
+        ):
+            raise AssertionError(
+                "Expected child `git init` + 2-hop plain retired chain to survive reclamation."
+            )
+
+        # Verify parent-relative modified diffs without trailing EOF newlines, zero-diff reclaimed
+        # checkouts, and symlink destination rejection before `.resolve()`.
+        no_nl_base = plain_to_git_root / "no-nl-base"
+        write_private_text(no_nl_base / "first_edit.py", "line1\nline2\nline3")
+        write_private_text(no_nl_base / "append_edit.py", "a1\na2")
+        write_private_text(no_nl_base / "eof_only.py", "only1\nonly2")
+        write_private_text(no_nl_base / "crlf_same.py", "same1\nsame2\n")
+        no_nl_pool = ExplorationPool(plain_to_git_root / "no-nl-session")
+        no_nl_pool.add(
+            ExplorationItem(
+                name="No Newline Base",
+                description="Base with missing EOF newlines",
+                code_workspace_path=str(no_nl_base),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Base\n",
+        )
+        no_nl_child = plain_to_git_root / "no-nl-session" / "workspaces" / "1-no-nl-child"
+        provision_workspace_checkout(no_nl_base, no_nl_child)
+        (no_nl_child / "first_edit.py").write_bytes(b"LINE1\nline2\nline3")
+        (no_nl_child / "append_edit.py").write_bytes(b"a1\na2\na3\n")
+        (no_nl_child / "eof_only.py").write_bytes(b"only1\nonly2\n")
+        (no_nl_child / "crlf_same.py").write_bytes(b"same1\r\nsame2\r\n")
+        no_nl_child_id = no_nl_pool.add(
+            ExplorationItem(
+                name="No Newline Child",
+                description="Edits files lacking trailing newlines",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(no_nl_child),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Child\n",
+        )
+        zero_diff_child = plain_to_git_root / "no-nl-session" / "workspaces" / "2-zero-diff"
+        provision_workspace_checkout(no_nl_base, zero_diff_child)
+        zero_diff_id = no_nl_pool.add(
+            ExplorationItem(
+                name="Zero Diff Flag Branch",
+                description="Identical files to #0",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(zero_diff_child),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Zero Diff\n",
+        )
+        reclaim_retired_workspaces(no_nl_pool, plain_to_git_root / "no-nl-session" / "workspaces")
+        rebuilt_no_nl = plain_to_git_root / "no-nl-session" / "workspaces" / "3-rebuilt-no-nl"
+        rebuilt_zero_diff = plain_to_git_root / "no-nl-session" / "workspaces" / "4-rebuilt-zero"
+        symlink_target = plain_to_git_root / "protected-target"
+        write_private_text(symlink_target / "keep.txt", "protected\n")
+        symlink_dest = plain_to_git_root / "symlink-dest"
+        os.symlink(symlink_target, symlink_dest)
+        from forersi.workflow_runtimes.workspace_patches import (
+            replace_provisioned_workspace_from_parent,
+        )
+
+        if (
+            not provision_workspace_from_parent(no_nl_pool, no_nl_child_id, rebuilt_no_nl)
+            or (rebuilt_no_nl / "first_edit.py").read_bytes() != b"LINE1\nline2\nline3"
+            or (rebuilt_no_nl / "append_edit.py").read_bytes() != b"a1\na2\na3\n"
+            or (rebuilt_no_nl / "eof_only.py").read_bytes() != b"only1\nonly2\n"
+            or not provision_workspace_from_parent(no_nl_pool, zero_diff_id, rebuilt_zero_diff)
+            or (rebuilt_zero_diff / "first_edit.py").read_bytes() != b"line1\nline2\nline3"
+            or provision_workspace_checkout(no_nl_base, symlink_dest, overwrite_non_empty=True)
+            or provision_workspace_from_parent(
+                no_nl_pool, "0", symlink_dest, overwrite_non_empty=True
+            )
+            or replace_provisioned_workspace_from_parent(no_nl_pool, "0", symlink_dest)
+            or (symlink_target / "keep.txt").read_text(encoding="utf-8") != "protected\n"
+        ):
+            raise AssertionError(
+                "Expected EOF-newline patch replay, zero-diff reclamation, and symlink-dest guard to pass."
+            )
+
+        assert ex_agent.step_tool_calls is not None
+        ex_agent.step_tool_calls.successful_tools.add("submit_exploration_update")
+        try:
+            await switch_primary_parent(
+                exploration_id=id_cont_child,
+                primary_parent_id=id_a,
+                reason="Must reject same-turn switch after submit_exploration_update.",
+                explorer=ex_agent,
+            )
+            raise AssertionError(
+                "Expected `switch_primary_parent` to reject call after `submit_exploration_update`."
+            )
+        except ToolError:
+            pass
+        finally:
+            ex_agent.step_tool_calls.successful_tools.discard("submit_exploration_update")
+
+        rendered_merge_prompt = wf.render_role_prompt(
+            "explorer/exploration.j2",
+            {
+                "task_file": wf.task.current_task.revision_file_path,
+                "feedback": None,
+                "exploration_item": after_a,
+                "exploration_record_path": wf.exploration_pool.exploration_record_path(
+                    merge_id, name=after_a.name
+                ),
+                "primary_parent_id": id_a,
+                "provisioned_from_parent_id": "0",
+                "primary_parent_fallback": True,
+                "ancestor_ids": ["0", id_a, id_b, id_p],
+                "shared_cache": wf.shared_cache,
+                "comparison_catalog": wf.exploration_pool.comparison_catalog(),
+                "record_draft_path": record_draft_path,
+                "spec_draft_path": spec_draft_path,
+                "tool": "submit_exploration_update",
+            },
+        )
+        merge_brief = write_frontier_brief(
+            wf.exploration_pool,
+            "Verify primary parent synthesis reference",
+        ).read_text(encoding="utf-8")
+        if (
+            f"WARNING: Requested primary parent `#{id_a}` had no usable checkout"
+            not in rendered_merge_prompt
+            or "1280.0" not in rendered_merge_prompt
+            or "switch_primary_parent" not in rendered_merge_prompt
+            or "live checkout" not in merge_brief
+            or "patch only" not in merge_brief
+            or f"`#{merge_id}` (#{id_a} #{id_p} #{id_b}, `exploring`)" not in merge_brief
+        ):
+            raise AssertionError(
+                f"Expected fallback warning, target_metrics, and brief tags:\n{rendered_merge_prompt}\n---\n{merge_brief}"
+            )
+        ex_agent.required_parent_exploration_id = None
+        ex_agent.current_exploration_item_id = None
+        ex_agent.step_tool_calls = None
+
         ex_agent.last_unexpected_tool_error = "submit_exploration_item: AttributeError: boom"
         failure_desc = wf.describe_unhandled_failure(
             ExceptionGroup("subflows", [RuntimeError("explorer-1 did not register the baseline")])
@@ -5364,7 +6042,7 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"Expected hardware utilization & model yield in Watchdog snapshot: snap={snap_wd}"
             )
         from forersi.reporting.frontier_brief import write_frontier_brief
-        from forersi.workflows.task.default.workspaces import reclaim_retired_workspaces
+        from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
 
         leader_ws = wf.workspaces_directory / f"{anom_a}-cliff-a"
         leader_ws.mkdir(parents=True, exist_ok=True)
@@ -9022,7 +9700,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             create_maintenance_candidate,
         )
         from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
-        from forersi.workflows.task.default.agents.explorer.tools import (
+        from forersi.workflows.task.default.agents.explorer.lineage import (
             find_unmerged_component_leaders,
         )
 
@@ -10705,11 +11383,17 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 outer_wf.session_directory / "runtime" / ".client-kitty",
                 "1\n",
             )
+            ev_app.user_selected_graph_tab = True
             ev_app.active_graph_mode = "charts"
-            ev_app.charts_view.display = True
+            ev_app.sync_upper_graph_visibility(
+                has_graph_nodes=True,
+                has_team_nodes=True,
+                has_chart_nodes=True,
+            )
             await pilot.pause()
             dummy_png = outer_wf.session_directory / "runtime" / "dummy.png"
             dummy_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            ev_app.charts_view.publish_overlay([(dummy_png, 1, 2, 80, 999)])
             ev_app.begin_split_drag()
             ev_app.charts_view.publish_overlay([(dummy_png, 1, 2, 80, 999)])
             overlay_json_path = outer_wf.session_directory / "runtime" / ".charts-overlay.json"
@@ -13452,7 +14136,7 @@ def build_e2e_workflow_class() -> type:
                 raise AssertionError(
                     f"Expected `#0 (reference)` fallback in catalog, got: {catalog_sources}"
                 )
-            from forersi.workflows.task.default.workspaces import (
+            from forersi.workflow_runtimes.workspace_patches import (
                 archive_retired_workspace,
                 reclaim_retired_workspaces,
             )

@@ -6,13 +6,15 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Implement item {{ exploration_item.exploration_id }}, **{{ exploration_item.name }}**, under `{{ task_file }}`.
 
 {{ exploration_item.description }}
-Parents: {{ exploration_item.parent_exploration_ids | tojson }}{% if parent_workspaces is defined and parent_workspaces %} ({% for pid, pws in parent_workspaces %}`#{{ pid }}`: `{{ pws }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %} | Ancestors: {{ ancestor_ids | tojson }}
-Writable workspace: `{{ exploration_item.code_workspace_path }}` | Working record (read-only): `{{ exploration_record_path }}`
+Parents: {{ exploration_item.parent_exploration_ids | tojson }}{% if parent_workspaces is defined and parent_workspaces %} ({% for pid, pws in parent_workspaces %}`#{{ pid }}`: `{{ pws }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %} | Ancestors: {{ ancestor_ids | tojson }}{% if provisioned_from_parent_id is defined and provisioned_from_parent_id %} | Provisioned workspace base: `#{{ provisioned_from_parent_id }}`{% endif %}
+{% if primary_parent_fallback is defined and primary_parent_fallback %}WARNING: Requested primary parent `#{{ primary_parent_id }}` had no usable checkout; `{{ exploration_item.code_workspace_path }}` fell back to `#{{ provisioned_from_parent_id }}`. Verify whether your merge plan still holds, or call `switch_primary_parent` to switch to an available base before editing.
+{% endif %}Writable workspace: `{{ exploration_item.code_workspace_path }}` | Working record (read-only): `{{ exploration_record_path }}`
 Frontier brief: `{{ frontier_brief_path }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}` | Shared directory: `{{ shared_directory }}` | Pool: `{{ pool_directory }}`
 {% block extra_context_paths %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
 {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
 {% endif %}{% if exploration_item.prior_stage_durations %}Completed stage durations (s): {{ exploration_item.prior_stage_durations | tojson }}
 {% endif %}{% if comparison_catalog %}Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}
+{% endif %}{% if exploration_item.target_metrics %}Pre-run target metrics (expected outcomes): {{ exploration_item.model_dump(mode="json")["target_metrics"] | tojson }}
 {% endif %}{% if (pace_telemetry is defined and pace_telemetry) or (node_spend is defined and node_spend) %}{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}{% endif %}{% if pace_telemetry is defined and pace_telemetry and node_spend is defined and node_spend %} | {% endif %}{% if node_spend is defined and node_spend %}Current node usage: {{ node_spend | tojson }}{% endif %}
 {% endif %}
 {% if exploration_item.exploration_id == "0" %}
@@ -24,7 +26,7 @@ Address feedback on this item ({{ feedback }}): treat this correction as a signa
 {% elif exploration_item.prior_stage_durations %}
 Continue stage {{ exploration_item.prior_stage_durations | length + 1 }} on this node after completed stage(s) (`{{ exploration_item.prior_stage_durations | tojson }}`s): read `{{ exploration_record_path }}`, advance the implementation or evaluation tier in `{{ exploration_item.code_workspace_path }}`, and verify locally.
 {% else %}
-Implement and locally verify your changes inside `{{ exploration_item.code_workspace_path }}` (pre-provisioned from your primary parent checkout).
+Implement and locally verify your changes inside `{{ exploration_item.code_workspace_path }}`{% if provisioned_from_parent_id is defined and provisioned_from_parent_id %} (pre-provisioned from `#{{ provisioned_from_parent_id }}`){% else %} (pre-provisioned from your primary parent checkout){% endif %}.{% if exploration_item.parent_exploration_ids | length > 1 %} Before editing, verify the provisioned base matches your intended primary parent; if hands-on inspection reveals a clearly better starting base before submission, call `switch_primary_parent(exploration_id={{ exploration_item.exploration_id | tojson }}, primary_parent_id=..., reason=..., target_metrics=...)` rather than forcing brittle workarounds.{% endif %}
 {% endif %}
 {% if exploration_item.exploration_id != "0" %}
 Re-anchor your implementation and submission on whole-task first-author ownership, fast screening velocity, and clean inheritable code/deliverable craft:

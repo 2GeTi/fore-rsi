@@ -18,10 +18,8 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.workspace_provisioning import (
-    archive_retired_workspace,
-    remove_provisioned_workspace,
-)
+from forersi.workflow_runtimes.workspace_patches import archive_retired_workspace
+from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
 
 from ..agents.checker import CheckerAgent, MaintenanceCheckDecision
 from ..agents.maintainer import MaintainerAgent, MaintenanceTurnDecision

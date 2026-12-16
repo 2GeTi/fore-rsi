@@ -22,9 +22,9 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.workspace_provisioning import frontier_leader_exploration_ids
 
 from ..agents.experimenter import ExperimenterAgent
-from ..workspaces import frontier_leader_exploration_ids
 from .experiment_tracking import UnitWarmState
 
 if TYPE_CHECKING:

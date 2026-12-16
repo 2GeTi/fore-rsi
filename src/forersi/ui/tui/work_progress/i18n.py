@@ -814,6 +814,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cannot read file": "无法读取文件",
     "Loading report…": "正在读取报告…",
     "Parents": "父节点",
+    "base #{parent_id}": "起点 #{parent_id}",
+    "fallback base #{parent_id}": "回退起点 #{parent_id}",
     "running": "运行中",
     "Outcome": "实验结论",
     "Experiment details": "实验记录",

@@ -15,6 +15,7 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 
 from .tools import VerificationProbeDecision, validate_verification_probe
 
@@ -154,17 +155,26 @@ def resolve_parent_workspaces(
     pool: ExplorationPool,
     item: ExplorationItem,
 ) -> list[tuple[str, str]]:
-    """Return all `(parent_id, workspace_or_patch_path)` pairs for `item.parent_exploration_ids`."""
+    """Return `(parent_id, workspace_or_patch_path)` pairs for all declared parents and any provisioned fallback base."""
+    parent_ids = list(
+        dict.fromkeys(
+            [
+                *item.parent_exploration_ids,
+                *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else []),
+            ]
+        )
+    )
     resolved: list[tuple[str, str]] = []
-    for pid in dict.fromkeys(item.parent_exploration_ids):
+    for parent_id in parent_ids:
         try:
-            parent = pool.get(pid)
+            parent_item = pool.get(parent_id)
         except FileNotFoundError:
             continue
-        if parent.code_workspace_path and Path(parent.code_workspace_path).is_dir():
-            resolved.append((pid, str(Path(parent.code_workspace_path).resolve())))
+        if is_populated_checkout_directory(parent_item.code_workspace_path):
+            assert parent_item.code_workspace_path is not None
+            resolved.append((parent_id, str(Path(parent_item.code_workspace_path).resolve())))
         else:
-            patch_path = pool.item_directory(pid, parent.name) / "workspace.patch"
+            patch_path = pool.item_directory(parent_id, parent_item.name) / "workspace.patch"
             if patch_path.is_file():
-                resolved.append((pid, str(patch_path.resolve())))
+                resolved.append((parent_id, str(patch_path.resolve())))
     return resolved

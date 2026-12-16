@@ -288,6 +288,19 @@ def render_node_header_block(
                 seen_participants.add(key)
     if item.parent_exploration_ids:
         parent_ids = " ".join("#" + parent_id for parent_id in item.parent_exploration_ids)
+        if item.provisioned_from_parent_id and (
+            item.provisioned_from_parent_id != item.parent_exploration_ids[0]
+            or len(item.parent_exploration_ids) > 1
+        ):
+            if item.provisioned_from_parent_id != item.parent_exploration_ids[0]:
+                base_label = app.tr("fallback base #{parent_id}").format(
+                    parent_id=item.provisioned_from_parent_id
+                )
+            else:
+                base_label = app.tr("base #{parent_id}").format(
+                    parent_id=item.provisioned_from_parent_id
+                )
+            parent_ids = f"{parent_ids} ({base_label})"
         subtitle_parts.append(f"{app.tr('Parents')} {parent_ids}")
     if timing := format_experiment_timing(details, item):
         subtitle_parts.append(f"{app.tr('Duration')} {timing}")

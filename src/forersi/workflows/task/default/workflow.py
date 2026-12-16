@@ -62,7 +62,7 @@ from forersi.workflow_runtimes.task import (
 )
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-from forersi.workflow_runtimes.workspace_provisioning import reclaim_retired_workspaces
+from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
 from forersi.workflows.sidecar.checker import (
     PROMPTS_DIR as SIDECAR_CHECKER_PROMPTS_DIR,
 )

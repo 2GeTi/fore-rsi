@@ -57,9 +57,11 @@ from forersi.workflow_runtimes.shared_docs import (
     SharedDocs,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workspace_patches import (
     apply_archived_workspace_patch,
-    can_apply_archived_workspace_patch,
+    resolve_parent_checkout_source,
+)
+from forersi.workflow_runtimes.workspace_provisioning import (
     commit_dirty_git_checkout,
     provision_workspace_checkout,
     remove_provisioned_workspace,
@@ -287,41 +289,36 @@ def plan_reference_adoption(
                 "can be adopted into the new pool."
             )
         item_dir = ref_pool.item_directory(old_id, item.name)
-        src_ws = Path(item.code_workspace_path).resolve() if item.code_workspace_path else None
-        if (
-            src_ws is not None
-            and src_ws.is_dir()
-            and any(p.name != ".git" for p in src_ws.iterdir())
-        ):
-            resolved_sources[old_id] = (src_ws, None)
+        resolved_source = resolve_parent_checkout_source(ref_pool, old_id)
+        if resolved_source is not None:
+            resolved_sources[old_id] = resolved_source
             continue
 
         patch_candidate = item_dir / "workspace.patch"
-        anc_ids = ancestors_map.get(old_id, frozenset()) | {BASELINE_ID}
-        candidate_bases = [
-            Path(anc.code_workspace_path).resolve()
-            for anc in reversed(ref_items)
-            if anc.exploration_id in anc_ids
-            and anc.code_workspace_path
-            and Path(anc.code_workspace_path).is_dir()
-        ]
-        if not item.code_workspace_path and not patch_candidate.is_file() and candidate_bases:
-            resolved_sources[old_id] = (candidate_bases[0], None)
-            continue
-        reconstruct_base = next(
-            (
-                base
-                for base in candidate_bases
-                if can_apply_archived_workspace_patch(base, patch_candidate)
-            ),
-            None,
-        )
-        if reconstruct_base is None:
-            raise ValueError(
-                f"Reference node #{old_id} checkout is missing and cannot be reconstructed cleanly "
-                f"from `{patch_candidate}`."
+        if not item.code_workspace_path and not patch_candidate.is_file():
+            anc_ids = ancestors_map.get(old_id, frozenset()) | {BASELINE_ID}
+            fallback_source = next(
+                (
+                    resolved_ancestor_source
+                    for anc in reversed(ref_items)
+                    if anc.exploration_id in anc_ids
+                    and anc.exploration_id is not None
+                    and (
+                        resolved_ancestor_source := resolve_parent_checkout_source(
+                            ref_pool, anc.exploration_id
+                        )
+                    )
+                    is not None
+                ),
+                None,
             )
-        resolved_sources[old_id] = (reconstruct_base, patch_candidate)
+            if fallback_source is not None:
+                resolved_sources[old_id] = fallback_source
+                continue
+        raise ValueError(
+            f"Reference node #{old_id} checkout is missing and cannot be reconstructed cleanly "
+            f"from `{patch_candidate}`."
+        )
 
     # Stage 3: Assign sequential IDs (`0`, `1`, ..., `K`) in pool/topological order and project
     # `parent_exploration_ids` onto the nearest selected ancestors so skipped intermediate nodes
@@ -356,6 +353,24 @@ def plan_reference_adoption(
             ]
             if not nearest_old:
                 nearest_old = [ordered_old_ids[0]]
+            elif len(nearest_old) > 1 and item.parent_exploration_ids:
+                prior_rank = {anc: pos for pos, anc in enumerate(prior_ids)}
+                declared_parents = list(dict.fromkeys(item.parent_exploration_ids))
+                order_by_anc = {
+                    anc: (
+                        next(
+                            (
+                                parent_pos
+                                for parent_pos, pid in enumerate(declared_parents)
+                                if anc == pid or anc in ancestors_map.get(pid, frozenset())
+                            ),
+                            len(declared_parents),
+                        ),
+                        prior_rank[anc],
+                    )
+                    for anc in nearest_old
+                }
+                nearest_old.sort(key=order_by_anc.__getitem__)
             projected_parents = [new_id_map[anc] for anc in nearest_old]
 
         planned_nodes.append(

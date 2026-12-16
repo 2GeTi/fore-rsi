@@ -26,18 +26,18 @@ from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.base_agent import AgentTransientTurnError
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_patches import (
+    provision_workspace_from_parent,
+    reclaim_retired_workspaces,
+)
 from forersi.workflow_runtimes.workspace_provisioning import (
-    provision_workspace_checkout,
+    frontier_leader_exploration_ids,
+    inside_directory,
+    same_directory,
 )
 
 from ..checkpoint import EXPLORERS_WORKGROUP_NAME, ExperimentQueueHint
-from ..workspaces import (
-    frontier_leader_exploration_ids,
-    inside_directory,
-    reclaim_retired_workspaces,
-    release_empty_checkout,
-    same_directory,
-)
+from ..workspaces import release_empty_checkout
 from .baseline_lifecycle import (
     broadcast_baseline_notice,
     broadcast_mature_node_notice,
@@ -1241,7 +1241,16 @@ class ExplorationSubflow(ExplorerPoolBase):
             self.workflow.save_checkpoint()
 
     async def ensure_candidate_workspace_provisioned(self, exploration_item_id: str) -> None:
-        """Populate an empty candidate `code_workspace_path` from its primary parent checkout."""
+        """Populate an empty candidate `code_workspace_path` from its primary parent checkout.
+
+        Provisioning flow:
+            validate managed `dest` under `workspaces_directory`
+                +-- already non-empty --> stamp `provisioned_from_parent_id` if reusing a parent path
+                +-- empty             --> BFS `parent_exploration_ids` (+ `#0` fallback) via
+                                          `provision_workspace_from_parent` (live checkout or `workspace.patch`)
+                                      --> record actual `provisioned_from_parent_id` in `ExplorationPool`
+                                          and log an explicit fallback note if it differs from `parents[0]`
+        """
         pool = self.workflow.exploration_pool
         item = pool.get(exploration_item_id)
         if not item.code_workspace_path:
@@ -1256,43 +1265,65 @@ class ExplorationSubflow(ExplorerPoolBase):
         ):
             return
         if dest.exists() and any(dest.iterdir()):
+            if item.provisioned_from_parent_id is None:
+                for parent_id in dict.fromkeys(item.parent_exploration_ids):
+                    with suppress(FileNotFoundError, KeyError):
+                        parent_item = pool.get(parent_id)
+                        if parent_item.code_workspace_path and same_directory(
+                            Path(parent_item.code_workspace_path).resolve(), resolved_dest
+                        ):
+                            pool.update(exploration_item_id, provisioned_from_parent_id=parent_id)
+                            break
             return
 
-        queue: deque[str] = deque(item.parent_exploration_ids or [BASELINE_ID])
+        ordered_parents = list(dict.fromkeys(item.parent_exploration_ids or [BASELINE_ID]))
+        requested_primary = item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+        queue: deque[str] = deque(ordered_parents)
         visited: set[str] = set()
-        source_checkout: Path | None = None
+        provisioned_parent_id: str | None = None
         while queue:
-            pid = queue.popleft()
-            if pid in visited:
+            parent_id = queue.popleft()
+            if parent_id in visited:
                 continue
-            visited.add(pid)
-            try:
-                parent_item = pool.get(pid)
-            except FileNotFoundError:
-                continue
-            if parent_item.code_workspace_path:
-                cand = Path(parent_item.code_workspace_path)
-                if (
-                    cand.is_dir()
-                    and not cand.is_symlink()
-                    and not same_directory(cand.resolve(), resolved_dest)
-                    and any(cand.iterdir())
-                ):
-                    source_checkout = cand.resolve()
-                    break
-            for anc_id in parent_item.parent_exploration_ids:
-                if anc_id not in visited:
-                    queue.append(anc_id)
-        if source_checkout is None and BASELINE_ID not in visited:
-            with suppress(FileNotFoundError):
-                base_item = pool.get(BASELINE_ID)
-                if base_item.code_workspace_path:
-                    cand = Path(base_item.code_workspace_path)
-                    if cand.is_dir() and not cand.is_symlink() and any(cand.iterdir()):
-                        source_checkout = cand.resolve()
-        if source_checkout is None:
+            visited.add(parent_id)
+            if await asyncio.to_thread(
+                provision_workspace_from_parent, pool, parent_id, resolved_dest
+            ):
+                provisioned_parent_id = parent_id
+                break
+            with suppress(FileNotFoundError, KeyError):
+                parent_item = pool.get(parent_id)
+                for ancestor_id in parent_item.parent_exploration_ids:
+                    if ancestor_id not in visited:
+                        queue.append(ancestor_id)
+        if (
+            provisioned_parent_id is None
+            and BASELINE_ID not in visited
+            and await asyncio.to_thread(
+                provision_workspace_from_parent, pool, BASELINE_ID, resolved_dest
+            )
+        ):
+            provisioned_parent_id = BASELINE_ID
+        if provisioned_parent_id is None:
             return
-        await asyncio.to_thread(provision_workspace_checkout, source_checkout, resolved_dest)
+
+        fallback_note: str | None = None
+        if requested_primary is not None and provisioned_parent_id != requested_primary:
+            logger.warning(
+                "Candidate #{} workspace fell back from primary parent #{} to #{} (primary checkout unavailable).",
+                exploration_item_id,
+                requested_primary,
+                provisioned_parent_id,
+            )
+            fallback_note = (
+                f"\n**Workspace provisioning fallback:** Primary parent `#{requested_primary}` "
+                f"had no usable checkout; workspace was provisioned from `#{provisioned_parent_id}` instead.\n"
+            )
+        pool.update(
+            exploration_item_id,
+            provisioned_from_parent_id=provisioned_parent_id,
+            record_entry=fallback_note,
+        )
 
     # ------------------------------------------------------------------
     # Round outcome helpers and candidate workspace lifecycle

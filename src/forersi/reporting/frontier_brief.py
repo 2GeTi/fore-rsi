@@ -32,6 +32,7 @@ from forersi.workflow_runtimes.knowledge_base import (
 )
 from forersi.workflow_runtimes.shared_docs import PER_ITEM_WRAPPER_RE, SharedDocs
 from forersi.workflow_runtimes.task import read_task_budgets
+from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 
 from . import (
     BASELINE_ID,
@@ -314,7 +315,8 @@ def write_frontier_brief(
                 / EXPLORATION_RECORD_FILENAME
             )
             ws_label = ""
-            if item.code_workspace_path:
+            if is_populated_checkout_directory(item.code_workspace_path):
+                assert item.code_workspace_path is not None
                 ws_path = Path(item.code_workspace_path)
                 rel_ws = (
                     ws_path.relative_to(directory).as_posix()
@@ -322,6 +324,10 @@ def write_frontier_brief(
                     else ws_path.as_posix()
                 )
                 ws_label = f" | code: `{rel_ws}`"
+            else:
+                patch_path = pool.item_directory(eid, item.name) / "workspace.patch"
+                if patch_path.is_file():
+                    ws_label = f" | patch: `{patch_path.relative_to(directory).as_posix()}`"
             parent_lbl = f"{'父节点' if is_zh else 'parents'}: {parents}"
             lines.append(
                 f"- `#{eid}` {item.name} ({parent_lbl}){badge_str} — "
@@ -342,7 +348,10 @@ def write_frontier_brief(
             )
             owner = item.explorer_name or item.workgroup_name or "unassigned"
             lookahead_note = ""
-            if item.prior_stage_evaluations and item.code_workspace_path:
+            if item.prior_stage_evaluations and is_populated_checkout_directory(
+                item.code_workspace_path
+            ):
+                assert item.code_workspace_path is not None
                 latest_stage = item.prior_stage_evaluations[-1]
                 measured_stage_vals = [
                     f"{m.condition}/{m.metric}={m.value:g} {m.unit}".strip()
@@ -403,7 +412,8 @@ def write_frontier_brief(
                     / EXPLORATION_RECORD_FILENAME
                 )
                 code_hint = ""
-                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                if is_populated_checkout_directory(item.code_workspace_path):
+                    assert item.code_workspace_path is not None
                     ws_p = Path(item.code_workspace_path)
                     rel_ws = (
                         ws_p.relative_to(directory).as_posix()
@@ -445,6 +455,7 @@ def write_frontier_brief(
         leader_ids=valid_leader_ids,
         reference_leader_ids=reference_leader_ids,
         ancestors_by_id=ancestors_by_id,
+        pool=pool,
         is_zh=is_zh,
     )
     if synthesis_lines:
@@ -914,6 +925,7 @@ def render_synthesis_reference_lines(
     leader_ids: AbstractSet[str] = frozenset(),
     reference_leader_ids: AbstractSet[str] = frozenset(),
     ancestors_by_id: dict[str, frozenset[str]],
+    pool: ExplorationPool | None = None,
     is_zh: bool,
 ) -> list[str]:
     """Render advisory unmerged `mature` leaves and prior multi-parent synthesis outcomes.
@@ -961,21 +973,34 @@ def render_synthesis_reference_lines(
     if len(unmerged_leaves) < 2 and not unpromoted_ref_leaders and not synthesis_attempts:
         return []
 
+    def leaf_source_tag(leaf: ExplorationItem) -> str:
+        parts: list[str] = []
+        if is_foundation_milestone(leaf):
+            parts.append("里程碑" if is_zh else "milestone")
+        if is_populated_checkout_directory(leaf.code_workspace_path):
+            parts.append("代码可用" if is_zh else "live checkout")
+        elif pool is not None and leaf.exploration_id is not None:
+            patch_path = pool.item_directory(leaf.exploration_id, leaf.name) / "workspace.patch"
+            if patch_path.is_file():
+                parts.append("仅补丁" if is_zh else "patch only")
+            elif not is_foundation_milestone(leaf):
+                parts.append("无独立代码" if is_zh else "no checkout")
+        return f", {', '.join(parts)}" if parts else ""
+
     out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
     if len(unmerged_leaves) >= 2:
         leaf_tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name}"
-            f"{', 里程碑' if is_zh and is_foundation_milestone(it) else (', milestone' if not is_zh and is_foundation_milestone(it) else '')})"
-            for it in unmerged_leaves
+            f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)})" for it in unmerged_leaves
         )
         if is_zh:
             out.append(
-                f"- 尚未合流的独立成熟分支：{leaf_tags} —— 若机制互补且便于集成可考虑合流；若路线互斥或不便合并无需强求。"
+                f"- 尚未合流的独立成熟分支：{leaf_tags} —— 若机制互补且便于集成可考虑合流（将选定的开发起点排在 `parent_exploration_ids` 第一位）；若路线互斥或不便合并无需强求。"
             )
         else:
             out.append(
                 f"- Independent unmerged mature branches: {leaf_tags} — consider synthesizing when "
-                "complementary and clean to integrate; skip when mutually exclusive or awkward to merge."
+                "complementary and clean to integrate (place the chosen starting checkout base first "
+                "in `parent_exploration_ids`); skip when mutually exclusive or awkward to merge."
             )
     if unpromoted_ref_leaders:
         ref_tags = ", ".join(f"`#{it.exploration_id}` ({it.name})" for it in unpromoted_ref_leaders)
@@ -990,13 +1015,22 @@ def render_synthesis_reference_lines(
             )
     if synthesis_attempts:
         out.append(
-            "- 已记录的多父合流尝试（含无净提升结案的组合，避免重复重测同一父集）："
+            "- 已记录的多父合流尝试（首位为主父起点；含无净提升结案的组合，避免重复重测同一父集）："
             if is_zh
-            else "- Recorded multi-parent synthesis attempts (including retired no-gain sets; avoid re-testing identical parent sets):"
+            else "- Recorded multi-parent synthesis attempts (first parent = primary base; including retired no-gain sets; avoid re-testing identical parent sets):"
         )
         for item in synthesis_attempts[-MAX_FRONTIER_RECENT_SETTLED:]:
             eid = item.exploration_id or ""
-            parents = " ".join(f"#{p}" for p in item.parent_exploration_ids)
+            dedup_parents = list(dict.fromkeys(item.parent_exploration_ids))
+            primary = dedup_parents[0]
+            parents = " ".join(f"#{p}" for p in dedup_parents)
+            fallback_tag = ""
+            if item.provisioned_from_parent_id and item.provisioned_from_parent_id != primary:
+                fallback_tag = (
+                    f", 实际起点 #{item.provisioned_from_parent_id}"
+                    if is_zh
+                    else f", actual base #{item.provisioned_from_parent_id}"
+                )
             note = (
                 item.experiment_summary
                 or item.analysis_summary
@@ -1004,7 +1038,7 @@ def render_synthesis_reference_lines(
                 or item.description
             )
             out.append(
-                f"  - `#{eid}` ({parents}, `{item.status}`) — {compact_report_cell(note, max_chars=140)}"
+                f"  - `#{eid}` ({parents}, `{item.status}`{fallback_tag}) — {compact_report_cell(note, max_chars=140)}"
             )
     out.append("")
     return out

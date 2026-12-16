@@ -771,20 +771,35 @@ def read_lineage_workspace_topology(
     by_id: dict[str, tuple[str, list[str], Path]] = {}
     try:
         with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
+            columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(explorations)").fetchall()
+            }
+            has_provisioned_column = "provisioned_from_parent_id" in columns
+            select_columns = (
+                "exploration_id, status, parent_exploration_ids, provisioned_from_parent_id, code_workspace_path"
+                if has_provisioned_column
+                else "exploration_id, status, parent_exploration_ids, NULL, code_workspace_path"
+            )
             rows = connection.execute(
-                "SELECT exploration_id, status, parent_exploration_ids, code_workspace_path "
+                f"SELECT {select_columns} "
                 "FROM explorations WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
             ).fetchall()
-        for raw_id, raw_status, raw_parents, raw_workspace in rows:
+        for raw_id, raw_status, raw_parents, raw_provisioned_parent, raw_workspace in rows:
             workspace_path = Path(str(raw_workspace))
             if not workspace_path.is_dir():
                 continue
             parent_ids: list[str] = []
+            if isinstance(raw_provisioned_parent, str) and raw_provisioned_parent.strip():
+                parent_ids.append(raw_provisioned_parent.strip())
             if isinstance(raw_parents, str) and raw_parents.strip():
                 with suppress(json.JSONDecodeError):
                     parsed_parents = json.loads(raw_parents)
                     if isinstance(parsed_parents, list):
-                        parent_ids = [str(pid) for pid in parsed_parents if str(pid)]
+                        for parent_id in parsed_parents:
+                            cleaned_parent_id = str(parent_id).strip()
+                            if cleaned_parent_id and cleaned_parent_id not in parent_ids:
+                                parent_ids.append(cleaned_parent_id)
             by_id[str(raw_id)] = (str(raw_status or ""), parent_ids, workspace_path.resolve())
     except sqlite3.Error:
         return {}

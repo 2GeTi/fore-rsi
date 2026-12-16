@@ -6,11 +6,12 @@
 Explorers write long Markdown bodies (`record`, `experiment_spec`) directly to assigned `.md`
 files on disk and pass lightweight structured metadata as typed MCP tool parameters so multi-KB
 prose and code blocks never require JSON string escaping. MCP tool docstrings are presented
-directly to the Explorer LLM; candidate workspace claim and reclamation policies live in
-`workflows.task.default.workspaces`.
+directly to the Explorer LLM; candidate workspace claim guards live in
+`workflows.task.default.workspaces` and patch archival/reclamation lives in
+`forersi.workflow_runtimes.workspace_patches`.
 """
 
-from collections.abc import Mapping
+import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,10 +29,17 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
-    ExplorationPool,
     ExplorationSubmission,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
+from forersi.workflow_runtimes.workspace_patches import (
+    replace_provisioned_workspace_from_parent,
+    resolve_parent_checkout_source,
+)
+from forersi.workflow_runtimes.workspace_provisioning import (
+    is_populated_checkout_directory,
+    same_directory,
+)
 
 from ...checkpoint import EvaluationMode
 from ...reference_adoption import (
@@ -41,30 +49,29 @@ from ...reference_adoption import (
 )
 from ...workspaces import (
     check_workspace_claim,
-    frontier_leader_exploration_ids,
     release_empty_checkout,
     require_populated_checkout,
-    same_directory,
+)
+from .lineage import (
+    compute_switched_parent_ids,
+    ensure_exclusive_managed_workspace,
+    validate_candidate_parent_ids,
+    validate_primary_parent_checkout,
 )
 
 if TYPE_CHECKING:
     from .agent import ExplorerAgent
 
 __all__ = [
-    "MAX_MARKDOWN_DRAFT_BYTES",
     "ConclusionDecision",
     "NextAction",
-    "ParentNote",
     "announce_exploration_focus",
-    "find_unmerged_component_leaders",
-    "is_screen_verified_lookahead",
-    "read_markdown_draft",
     "report_no_viable_direction",
     "submit_exploration_item",
     "submit_exploration_update",
     "submit_next_action",
     "submit_reference_adoption",
-    "validate_required_units",
+    "switch_primary_parent",
 ]
 
 
@@ -117,9 +124,12 @@ async def submit_exploration_item(
 
     Write the proposal/baseline Markdown directly to your assigned `record` `.md` file (and for
     `#0`, write the baseline `experiment_spec` Markdown to your assigned `spec` `.md` file when a
-    baseline benchmark applies), then pass `name` (concise plain-language phrase without cryptic
-    abbreviations, <= 32 Chinese or <= 64 English chars), `description` (2-3 plain-language bullets),
-    `parent_exploration_ids`, `code_workspace_path` (absolute path for `#0`, or `null` to
+    baseline benchmark applies), then pass `name` (short everyday action title of `6-16` Chinese
+    chars or `3-8` English words using Arabic digits, without coined compound pileups or cryptic
+    abbreviations), `description` (2-3 short everyday sentences without internal symbol dumps),
+    `parent_exploration_ids` (ordered direct parent IDs where `parent_exploration_ids[0]` is the
+    primary parent whose checkout initializes the candidate workspace—for multi-parent merges, place
+    the chosen starting base first), `code_workspace_path` (absolute path for `#0`, or `null` to
     auto-allocate `<session>/workspaces/<id>-<name>`), `required_units` (minimum units required by
     one candidate instance—`1` for single-device deliverables; `Experimenter` dynamically claims
     extra idle units when parallelizing conditions), and `target_metrics`. Returns the registered
@@ -145,6 +155,7 @@ async def submit_exploration_item(
             required_units=required_units,
             target_metrics=list(target_metrics or ()),
         )
+        item.parent_exploration_ids = list(dict.fromkeys(item.parent_exploration_ids))
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
 
@@ -165,6 +176,7 @@ async def submit_exploration_item(
         checkout = Path(item.code_workspace_path).resolve()
 
     # Stage 1: Validate parent lineage and workspace exclusivity (baseline `#0` vs candidate branch).
+    reused_parent_id: str | None = None
     if exploration_pool.is_empty():
         if checkout is None:
             raise ToolError("Supply an absolute code_workspace_path for baseline #0.")
@@ -187,50 +199,42 @@ async def submit_exploration_item(
             if existing_item.exploration_id is not None
         }
         if required_parent_id is not None and required_parent_id not in item.parent_exploration_ids:
-            req_item = items_by_id.get(required_parent_id)
-            if req_item is None or req_item.status != "mature":
+            required_item = items_by_id.get(required_parent_id)
+            if required_item is None or required_item.status != "mature":
                 raise ToolError(
                     f"Include the completed item {required_parent_id} as a direct parent, "
                     "or call `report_no_viable_direction` to release that retired continuation."
                 )
-        leader_ids = frontier_leader_exploration_ids(exploration_pool)
-        settled_trunk_ids = {
-            eid
-            for eid, existing_item in items_by_id.items()
-            if eid == BASELINE_ID
-            or existing_item.status == "mature"
-            or (existing_item.status == "retired" and eid in leader_ids)
-        }
-        for parent_id in item.parent_exploration_ids:
-            parent = items_by_id.get(parent_id)
-            if parent is None:
-                raise ToolError(f"Parent {parent_id!r} is not in this exploration pool.")
-            # Parallel branches may fork from `#0`, `mature` nodes, preserved metric-leading
-            # (`best_source`) nodes, or multi-layer screen-verified in-flight lookahead subtrees.
-            if parent_id in settled_trunk_ids or is_screen_verified_lookahead(
-                parent_id, items_by_id, settled_trunk_ids
-            ):
-                continue
-            # Allow continuations to build on a retired parent that completed analysis or experiments.
-            if (
-                parent_id == required_parent_id
-                and parent.status == "retired"
-                and (parent.analysis_summary or parent.experiment_result)
-            ):
-                continue
-            if parent_id == required_parent_id:
-                raise ToolError(
-                    f"Continuation parent {parent_id!r} must be mature or a completed retired item."
-                )
-            raise ToolError(
-                f"Parent {parent_id!r} is not mature, a current metric-leading node, or a "
-                "screen-verified in-flight lookahead branch rooted on `#0`/`mature`/metric-leading "
-                "ancestors. Run at least one fast screening stage on an in-flight parent before "
-                "opening deeper child layers from it."
-            )
+        validate_candidate_parent_ids(
+            exploration_pool,
+            item.parent_exploration_ids,
+            items_by_id=items_by_id,
+            required_parent_id=required_parent_id,
+        )
         if checkout is not None:
             check_workspace_claim(
                 checkout, existing_items, required_parent_id, explorer.workspaces_directory
+            )
+            if (
+                required_parent_id is not None
+                and (required_parent := items_by_id.get(required_parent_id)) is not None
+                and required_parent.code_workspace_path
+                and same_directory(checkout, Path(required_parent.code_workspace_path).resolve())
+            ):
+                if item.parent_exploration_ids[0] != required_parent_id:
+                    raise ToolError(
+                        f"Reusing retired parent #{required_parent_id}'s checkout in place requires "
+                        f"placing #{required_parent_id} first in `parent_exploration_ids`; pass "
+                        f"`code_workspace_path=null` to clone a fresh workspace from "
+                        f"#{item.parent_exploration_ids[0]}."
+                    )
+                reused_parent_id = required_parent_id
+        if reused_parent_id is None:
+            await validate_primary_parent_checkout(
+                exploration_pool,
+                item.parent_exploration_ids,
+                items_by_id=items_by_id,
+                exclude_workspace=checkout,
             )
         normalized_name = " ".join(item.name.split()).casefold()
         for existing_item in existing_items:
@@ -258,6 +262,7 @@ async def submit_exploration_item(
         item.model_dump()
         | {
             "code_workspace_path": str(checkout) if checkout is not None else None,
+            "provisioned_from_parent_id": reused_parent_id,
             "workgroup_name": explorer.workgroup.workgroup_name,
             "explorer_name": explorer.agent_name,
             "explorer_model": explorer.agent_runtime.agent_config.model,
@@ -552,6 +557,197 @@ async def submit_exploration_update(
     return {"exploration_id": exploration_item_id}
 
 
+async def switch_primary_parent(
+    exploration_id: RequiredText,
+    primary_parent_id: RequiredText,
+    reason: RequiredText,
+    target_metrics: list[MetricTarget] | None = None,
+    *,
+    explorer: "ExplorerAgent",
+) -> dict[str, object]:
+    """Switch the active item's primary parent (`parent_exploration_ids[0]`) and reprovision its checkout.
+
+    Available only during an active initial `exploration` step before any submission, experiment,
+    or rework has occurred. Places `primary_parent_id` first (preserving non-subsumed secondary and
+    continuation parents), atomically swaps the managed workspace with rollback on failure,
+    optionally updates `target_metrics`, records `reason` in `record.md`, and returns the updated
+    lineage and workspace path (re-enter with `cd` in shell sessions after switching).
+
+    Switch flow:
+        verify active pre-submission `exploration` step & exclusive managed checkout
+            --> validate `primary_parent_id` eligibility, acyclicity, & direction hook
+            --> replace managed checkout via `replace_provisioned_workspace_from_parent`
+            --> update `parent_exploration_ids`, `provisioned_from_parent_id`, optional `target_metrics`, & `record.md`
+            --> refresh `frontier_brief.md` & report
+    """
+    if explorer.workflow.task.should_stop:
+        raise ToolError("The task has stopped; primary parent cannot be switched.")
+    calls = explorer.active_step_calls
+    if calls is None or calls.expected.step != "exploration" or calls.has_expected_tool_calls():
+        raise ToolError(
+            "`switch_primary_parent` can only be called during the active `exploration` step before `submit_exploration_update`."
+        )
+    item_id = explorer.current_exploration_item_id
+    requested_id = exploration_id.strip().lstrip("#")
+    if item_id is None or requested_id != item_id:
+        raise ToolError(
+            f"Primary parent switch must target active exploration {item_id!r}, not {exploration_id!r}."
+        )
+    if item_id == BASELINE_ID:
+        raise ToolError("Baseline #0 has no parent checkout to switch.")
+
+    pool = explorer.workflow.exploration_pool
+    item = pool.get(item_id)
+    if item.status != "exploring":
+        raise ToolError(
+            f"Only an active `exploring` node can switch its primary parent (status={item.status!r})."
+        )
+    if (
+        item.cleanup_pending
+        or item.experiment_result is not None
+        or item.experiment_spec is not None
+        or bool(item.experiment_commands)
+        or item.analysis_summary is not None
+        or item.measurements
+        or item.prior_stage_durations
+        or item.prior_stage_evaluations
+        or pool.archived_attempt_count(item_id, name=item.name) > 0
+    ):
+        raise ToolError(
+            f"Cannot switch primary parent on #{item_id} after implementation submission, rework, "
+            "or experiments have been recorded; open a fresh exploration node on the preferred base."
+        )
+
+    existing_items = pool.list()
+    items_by_id = {
+        existing_item.exploration_id: existing_item
+        for existing_item in existing_items
+        if existing_item.exploration_id is not None
+    }
+    checkout = ensure_exclusive_managed_workspace(
+        item.code_workspace_path,
+        explorer.workspaces_directory,
+        item_id=item_id,
+        existing_items=existing_items,
+    )
+
+    new_primary_id = primary_parent_id.strip().lstrip("#")
+    if not new_primary_id:
+        raise ToolError("Provide a non-empty `primary_parent_id`.")
+    if new_primary_id == item_id:
+        raise ToolError(f"Exploration #{item_id} cannot use itself as its primary parent.")
+    settled_trunk_ids = validate_candidate_parent_ids(
+        pool,
+        [new_primary_id],
+        items_by_id=items_by_id,
+        allowed_existing_parent_ids=item.parent_exploration_ids,
+    )
+    if item_id in pool.ancestor_ids(new_primary_id):
+        raise ToolError(
+            f"Switching primary parent to #{new_primary_id} would introduce a cycle with #{item_id}."
+        )
+    if (
+        item.parent_exploration_ids
+        and item.parent_exploration_ids[0] == new_primary_id
+        and item.provisioned_from_parent_id == new_primary_id
+    ):
+        raise ToolError(
+            f"Parent #{new_primary_id} is already the active provisioned primary parent for #{item_id}."
+        )
+    if (
+        await asyncio.to_thread(
+            resolve_parent_checkout_source,
+            pool,
+            new_primary_id,
+            exclude_workspace=checkout,
+        )
+        is None
+    ):
+        raise ToolError(
+            f"Parent #{new_primary_id} has no live checkout and cannot be reconstructed cleanly from "
+            "`workspace.patch`; choose a parent with an available checkout."
+        )
+
+    clean_reason = reason.strip()
+    if not clean_reason:
+        raise ToolError("Provide a concise non-empty `reason` for switching the primary parent.")
+    validated_targets: list[MetricTarget] | None = None
+    if target_metrics is not None:
+        try:
+            validated_targets = [MetricTarget.model_validate(target) for target in target_metrics]
+        except ValidationError as error:
+            raise ToolError(str(error)) from error
+
+    new_parents = compute_switched_parent_ids(
+        pool,
+        existing_parents=item.parent_exploration_ids,
+        new_primary_id=new_primary_id,
+        items_by_id=items_by_id,
+        settled_trunk_ids=settled_trunk_ids,
+    )
+    record_path = pool.exploration_record_path(item_id, name=item.name)
+    record_text = record_path.read_text(encoding="utf-8") if record_path.is_file() else ""
+    try:
+        updated_submission = ExplorationSubmission(
+            name=item.name,
+            description=item.description,
+            parent_exploration_ids=new_parents,
+            code_workspace_path=item.code_workspace_path,
+            experiment_spec=item.experiment_spec,
+            required_units=item.required_units,
+            target_metrics=validated_targets
+            if validated_targets is not None
+            else list(item.target_metrics),
+        )
+        explorer.workflow.validate_direction_submission(updated_submission, record_text)
+    except (ValidationError, ValueError) as error:
+        raise ToolError(str(error)) from error
+
+    if not await asyncio.to_thread(
+        replace_provisioned_workspace_from_parent,
+        pool,
+        new_primary_id,
+        checkout,
+    ):
+        raise ToolError(
+            f"Failed to reprovision workspace {checkout} from primary parent #{new_primary_id} "
+            "(previous workspace left intact; ensure no process holds open handles inside it)."
+        )
+
+    prior_parents = (
+        ", ".join(f"#{parent_id}" for parent_id in item.parent_exploration_ids) or "none"
+    )
+    updated_parents = ", ".join(f"#{parent_id}" for parent_id in new_parents)
+    update_fields: dict[str, object] = {
+        "parent_exploration_ids": new_parents,
+        "provisioned_from_parent_id": new_primary_id,
+    }
+    if validated_targets is not None:
+        update_fields["target_metrics"] = validated_targets
+    try:
+        pool.update(
+            item_id,
+            update_fields,
+            record_entry=(
+                f"\n**Primary parent switched to `#{new_primary_id}`** "
+                f"(parents: {prior_parents} -> {updated_parents}): {clean_reason}\n"
+            ),
+        )
+    except (OSError, ValidationError, ValueError) as error:
+        raise ToolError(str(error)) from error
+
+    await explorer.workflow.refresh_frontier_brief()
+    explorer.workflow.request_report_refresh()
+    return {
+        "exploration_id": item_id,
+        "primary_parent_id": new_primary_id,
+        "parent_exploration_ids": new_parents,
+        "provisioned_from_parent_id": new_primary_id,
+        "code_workspace_path": str(checkout),
+        "note": f"Workspace replaced at {checkout}; run `cd {checkout}` before further shell commands.",
+    }
+
+
 async def submit_next_action(
     exploration_id: RequiredText,
     action: NextAction,
@@ -615,11 +811,7 @@ async def submit_next_action(
             )
         elif item_id != BASELINE_ID and publish:
             checkout = Path(item.code_workspace_path) if item.code_workspace_path else None
-            has_populated_checkout = bool(
-                checkout is not None
-                and checkout.is_dir()
-                and any(path.name != ".git" for path in checkout.iterdir())
-            )
+            has_populated_checkout = is_populated_checkout_directory(checkout)
             if adopted_conditions and not has_populated_checkout:
                 raise ValueError(
                     f"Workspace {checkout} is empty; populate the candidate source checkout before adopting conditions ({adopted_conditions})."
@@ -666,150 +858,8 @@ async def submit_next_action(
 
 
 # ------------------------------------------------------------------
-# Lookahead lineage, Markdown draft, and resource-unit validation helpers
+# Markdown draft and resource-unit validation helpers
 # ------------------------------------------------------------------
-
-
-def is_screen_verified_lookahead(
-    item_id: str,
-    items_by_id: Mapping[str, ExplorationItem],
-    settled_trunk_ids: frozenset[str] | set[str],
-    *,
-    visiting: frozenset[str] = frozenset(),
-) -> bool:
-    """Return True when `item_id` is an active screen-measured branch rooted on `settled_trunk_ids`."""
-    if item_id in settled_trunk_ids:
-        return True
-    if item_id in visiting:
-        return False
-    candidate = items_by_id.get(item_id)
-    if (
-        candidate is None
-        or candidate.status not in ACTIVE_EXPLORATION_STATUSES
-        or not candidate.code_workspace_path
-        or not Path(candidate.code_workspace_path).is_dir()
-        or not candidate.prior_stage_evaluations
-        or not candidate.parent_exploration_ids
-    ):
-        return False
-    latest_stage = candidate.prior_stage_evaluations[-1]
-    if not any(m.status != "failed" and m.value is not None for m in latest_stage.measurements):
-        return False
-    next_visiting = visiting | {item_id}
-    return all(
-        is_screen_verified_lookahead(
-            parent_id,
-            items_by_id,
-            settled_trunk_ids,
-            visiting=next_visiting,
-        )
-        for parent_id in candidate.parent_exploration_ids
-    )
-
-
-def find_unmerged_component_leaders(
-    exploration_pool: ExplorationPool,
-) -> list[dict[str, object]]:
-    """Return `mature` per-metric leaders not yet combined into the primary `valid` leader trunk."""
-    catalog = exploration_pool.comparison_catalog()
-    if not catalog:
-        return []
-    items = exploration_pool.list()
-    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
-    raw_primary = str(catalog[0].get("best_source") or "").lstrip("#").strip()
-    primary_id = raw_primary if raw_primary in items_by_id else BASELINE_ID
-    primary_covered = (
-        {primary_id, *exploration_pool.ancestor_ids(primary_id)}
-        if primary_id in items_by_id and primary_id != BASELINE_ID
-        else {BASELINE_ID}
-    )
-
-    leaders_by_id: dict[str, dict[str, object]] = {}
-    for row in catalog:
-        for src_key, val_key, gain_key, m_status in (
-            ("best_source", "best_value", "best_vs_baseline", "valid"),
-            (
-                "best_reference_source",
-                "best_reference_value",
-                "best_reference_vs_baseline",
-                "reference",
-            ),
-        ):
-            raw_src = str(row.get(src_key) or "").lstrip("#").strip()
-            if not raw_src or raw_src == BASELINE_ID or raw_src in primary_covered:
-                continue
-            cand = items_by_id.get(raw_src)
-            if cand is None or cand.status != "mature":
-                continue
-            entry = leaders_by_id.setdefault(
-                raw_src,
-                {
-                    "exploration_id": raw_src,
-                    "name": cand.name,
-                    "leading_metrics": [],
-                },
-            )
-            metric_list = entry["leading_metrics"]
-            if isinstance(metric_list, list):
-                metric_list.append(
-                    {
-                        "condition": row.get("condition"),
-                        "metric": row.get("metric"),
-                        "status": m_status,
-                        "value": row.get(val_key),
-                        "vs_baseline": row.get(gain_key),
-                    }
-                )
-
-    candidate_ids = set(leaders_by_id)
-    if primary_id != BASELINE_ID and items_by_id[primary_id].status == "mature":
-        candidate_ids.add(primary_id)
-    has_reference_only_leader = len(leaders_by_id) == 1 and any(
-        isinstance(m, dict) and m.get("status") == "reference"
-        for row in leaders_by_id.values()
-        if isinstance(row_metrics := row.get("leading_metrics"), list)
-        for m in row_metrics
-    )
-    if len(candidate_ids) < 2 and not has_reference_only_leader:
-        return []
-
-    for active in items:
-        if active.status in ACTIVE_EXPLORATION_STATUSES:
-            active_ancestors = {
-                *active.parent_exploration_ids,
-                *(
-                    exploration_pool.ancestor_ids(active.exploration_id)
-                    if active.exploration_id
-                    else ()
-                ),
-            }
-            if candidate_ids.issubset(active_ancestors):
-                return []
-
-    if (
-        primary_id != BASELINE_ID
-        and primary_id not in leaders_by_id
-        and items_by_id[primary_id].status == "mature"
-        and leaders_by_id
-    ):
-        primary_item = items_by_id[primary_id]
-        return [
-            {
-                "exploration_id": primary_id,
-                "name": primary_item.name,
-                "leading_metrics": [
-                    {
-                        "condition": catalog[0].get("condition"),
-                        "metric": catalog[0].get("metric"),
-                        "status": "valid",
-                        "value": catalog[0].get("best_value"),
-                        "vs_baseline": catalog[0].get("best_vs_baseline"),
-                    }
-                ],
-            },
-            *leaders_by_id.values(),
-        ]
-    return list(leaders_by_id.values())
 
 
 def read_markdown_draft(path: Path | None, *, required: bool, label: str) -> str | None:

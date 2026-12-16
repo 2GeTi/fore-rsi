@@ -1037,12 +1037,13 @@ def hide_charts_overlay(root_session_directory: Path, *, previous: str = "") -> 
         root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
     )
     payload = '{"visible": false, "charts": []}'
-    if previous == payload:
+    if previous == payload and overlay_path.is_file():
         return payload
     if previous or overlay_path.is_file():
         with suppress(OSError):
             write_private_text(overlay_path, payload + "\n")
-    return payload
+            return payload
+    return ""
 
 
 def open_file_in_system_viewer(path: Path) -> None:

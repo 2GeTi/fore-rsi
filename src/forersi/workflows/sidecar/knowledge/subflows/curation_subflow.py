@@ -21,7 +21,7 @@ from forersi.workflow_runtimes.knowledge_trees import (
     diff_knowledge_trees,
     mirror_knowledge_tree,
 )
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workspace_patches import (
     archive_retired_workspace,
     reclaim_retired_workspaces,
 )

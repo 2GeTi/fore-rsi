@@ -26,16 +26,18 @@ from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 
+from .lineage import find_unmerged_component_leaders
 from .tools import (
     ConclusionDecision,
     announce_exploration_focus,
-    find_unmerged_component_leaders,
     report_no_viable_direction,
     submit_exploration_item,
     submit_exploration_update,
     submit_next_action,
     submit_reference_adoption,
+    switch_primary_parent,
 )
 
 if TYPE_CHECKING:
@@ -82,6 +84,7 @@ class ExplorerAgent(BaseAgent):
             announce_exploration_focus,
             submit_exploration_item,
             report_no_viable_direction,
+            switch_primary_parent,
             submit_exploration_update,
             submit_next_action,
         ]
@@ -338,26 +341,51 @@ class ExplorerAgent(BaseAgent):
             prior_retries = exploration_pool.archived_attempt_count(
                 exploration_item_id, name=exploration_item.name
             )
-            primary_parent_ws: str | None = None
+            primary_parent_id = (
+                exploration_item.parent_exploration_ids[0]
+                if exploration_item.parent_exploration_ids
+                else None
+            )
+            provisioned_from_parent_id = exploration_item.provisioned_from_parent_id
+            primary_parent_fallback = bool(
+                primary_parent_id is not None
+                and provisioned_from_parent_id is not None
+                and provisioned_from_parent_id != primary_parent_id
+            )
+            expected_primary_parent_id = provisioned_from_parent_id or primary_parent_id
+            primary_parent_workspace: str | None = None
             parent_workspaces: list[tuple[str, str]] = []
-            for pid in dict.fromkeys(exploration_item.parent_exploration_ids):
+            parent_lookup_ids = list(
+                dict.fromkeys(
+                    [
+                        *exploration_item.parent_exploration_ids,
+                        *([provisioned_from_parent_id] if provisioned_from_parent_id else []),
+                    ]
+                )
+            )
+            for parent_id in parent_lookup_ids:
                 with suppress(FileNotFoundError):
-                    p_item = exploration_pool.get(pid)
-                    if p_item.code_workspace_path:
-                        if primary_parent_ws is None:
-                            primary_parent_ws = p_item.code_workspace_path
-                        parent_workspaces.append((pid, p_item.code_workspace_path))
+                    parent_item = exploration_pool.get(parent_id)
+                    if is_populated_checkout_directory(parent_item.code_workspace_path):
+                        assert parent_item.code_workspace_path is not None
+                        if parent_id == expected_primary_parent_id:
+                            primary_parent_workspace = parent_item.code_workspace_path
+                        parent_workspaces.append((parent_id, parent_item.code_workspace_path))
                     else:
-                        patch_file = (
-                            exploration_pool.item_directory(pid, p_item.name) / "workspace.patch"
+                        patch_path = (
+                            exploration_pool.item_directory(parent_id, parent_item.name)
+                            / "workspace.patch"
                         )
-                        if patch_file.is_file():
-                            parent_workspaces.append((pid, str(patch_file.resolve())))
+                        if patch_path.is_file():
+                            parent_workspaces.append((parent_id, str(patch_path.resolve())))
             report_md = item_dir / EXPERIMENT_REPORT_MARKDOWN_FILENAME
             context.update(
                 exploration_item=exploration_item,
                 exploration_record_path=record_path,
-                parent_workspace_path=primary_parent_ws,
+                primary_parent_id=primary_parent_id,
+                provisioned_from_parent_id=provisioned_from_parent_id,
+                primary_parent_fallback=primary_parent_fallback,
+                parent_workspace_path=primary_parent_workspace,
                 parent_workspaces=parent_workspaces,
                 experiment_report_markdown_path=report_md.resolve()
                 if report_md.is_file()

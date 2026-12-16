@@ -222,6 +222,10 @@ class ExperimenterAgent(BaseAgent):
         """
         if not assignments and not menu_item_ids:
             return None
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            frontier_leader_exploration_ids,
+        )
+
         from ...subflows.experiment_leases import (
             describe_member_runs,
             describe_member_warm_state,
@@ -233,7 +237,6 @@ class ExperimenterAgent(BaseAgent):
             retired_non_leader_ancestors,
             unit_warm_level,
         )
-        from ...workspaces import frontier_leader_exploration_ids
 
         team = self.workflow.experiments
         self.turn_settled_ids = set()

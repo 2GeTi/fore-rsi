@@ -12,22 +12,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.workspace_provisioning import (
-    archive_retired_workspace,
-    frontier_leader_exploration_ids,
     inside_directory,
-    reclaim_retired_workspaces,
+    is_populated_checkout_directory,
     same_directory,
 )
 
 __all__ = [
-    "archive_retired_workspace",
     "check_workspace_claim",
-    "frontier_leader_exploration_ids",
-    "inside_directory",
-    "reclaim_retired_workspaces",
     "release_empty_checkout",
     "require_populated_checkout",
-    "same_directory",
 ]
 
 
@@ -103,7 +96,7 @@ def check_workspace_claim(
 
 def require_populated_checkout(checkout: Path) -> None:
     """Raise `ToolError` unless `checkout` is a directory containing at least one entry besides `.git`."""
-    if not checkout.is_dir() or not any(path.name != ".git" for path in checkout.iterdir()):
+    if not is_populated_checkout_directory(checkout):
         raise ToolError(f"Prepare the source files in {checkout} before submitting.")
 
 

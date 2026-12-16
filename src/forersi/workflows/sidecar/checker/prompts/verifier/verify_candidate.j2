@@ -7,7 +7,8 @@ Run Step-1 isolated verification on candidate `#{{ candidate.exploration_id }}` 
 - Claimed action: `publish={{ publish | tojson }}`, `is_finish={{ is_finish | tojson }}`
 - Target session root: `{{ target_session_dir }}` (ExplorationPool DB: `{{ exploration_database }}`)
 - Candidate checkout (read-only): `{{ candidate.code_workspace_path or "(none)" }}`
-{% if parent_workspaces %}- Parent checkouts/patches (diff against every parent): {% for pid, ppath in parent_workspaces %}`#{{ pid }}`=`{{ ppath }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% if candidate.provisioned_from_parent_id %}- Provisioned workspace base: `#{{ candidate.provisioned_from_parent_id }}`{% if candidate.parent_exploration_ids and candidate.provisioned_from_parent_id != candidate.parent_exploration_ids[0] %} (fallback from primary `#{{ candidate.parent_exploration_ids[0] }}`){% endif %}
+{% endif %}{% if parent_workspaces %}- Parent checkouts/patches (diff against every parent): {% for parent_id, parent_path in parent_workspaces %}`#{{ parent_id }}`=`{{ parent_path }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if verification_workspace %}- Isolated verification workspace (run probes here): `{{ verification_workspace }}`
 {% endif %}- Candidate record (untrusted author claim): `{{ record_path }}`
 {% if artifacts_dir %}- Raw experiment artifacts (primary ground truth): `{{ artifacts_dir }}`

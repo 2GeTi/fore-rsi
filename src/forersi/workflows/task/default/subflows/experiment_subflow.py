@@ -438,7 +438,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         resources_released: bool = True,
     ) -> dict[str, object]:
         """Return or retire a queued, claimed, or pre-measurement crashed candidate cleanly."""
-        from ..workspaces import reclaim_retired_workspaces
+        from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
 
         if (stop_reason := self.workflow.task.stop_reason) is not None:
             raise ValueError(stop_reason)
@@ -1708,7 +1708,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         Refuses to cancel baseline `#0`, active/running hardware jobs, or interrupted runs holding a
         `resume_pin`, returning `False` cleanly whenever the item has already launched or settled.
         """
-        from ..workspaces import reclaim_retired_workspaces
+        from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
 
         clean_id = exploration_item_id.strip()
         clean_reason = reason.strip()

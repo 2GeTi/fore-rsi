@@ -351,7 +351,7 @@ class BaseWorkflow(ABC):
         from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
         from forersi.workflow_runtimes.task import Task
         from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
-        from forersi.workflow_runtimes.workspace_provisioning import (
+        from forersi.workflow_runtimes.workspace_patches import (
             reclaim_retired_workspaces,
         )
 

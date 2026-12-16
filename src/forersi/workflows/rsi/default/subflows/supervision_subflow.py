@@ -17,7 +17,7 @@ from forersi.workflow_runtimes.base_agent import (
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.session_monitor import SessionSnapshot
-from forersi.workflow_runtimes.workspace_provisioning import (
+from forersi.workflow_runtimes.workspace_patches import (
     archive_retired_workspace,
     reclaim_retired_workspaces,
 )

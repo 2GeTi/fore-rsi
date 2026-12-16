@@ -87,6 +87,7 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "description",
         "status",
         "parent_exploration_ids",
+        "provisioned_from_parent_id",
         "code_workspace_path",
         "experiment_spec",
         "experiment_result",
@@ -121,6 +122,7 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
     }
 )
 ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
+    "provisioned_from_parent_id": "TEXT",
     "explorer_model": "TEXT",
     "checker_model": "TEXT",
     "experimenter_model": "TEXT",
@@ -138,6 +140,7 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     evaluation_step=:evaluation_step,
     prior_stage_evaluations=:prior_stage_evaluations,
     task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
+    provisioned_from_parent_id=:provisioned_from_parent_id,
     code_workspace_path=:code_workspace_path, experiment_spec=:experiment_spec,
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
     prior_stage_durations=:prior_stage_durations,
@@ -216,7 +219,10 @@ class ExplorationSubmission(BaseModel):
     )
     parent_exploration_ids: list[RequiredText] = Field(
         default_factory=list,
-        description="IDs of the direct parents. The initial baseline has no parents.",
+        description=(
+            "Ordered direct parent IDs where `parent_exploration_ids[0]` is the primary parent "
+            "whose checkout initializes the candidate workspace. The initial baseline has no parents."
+        ),
     )
     code_workspace_path: RequiredText | None = Field(
         default=None,
@@ -263,6 +269,10 @@ class ExplorationItem(ExplorationSubmission):
     reused_from: SingleLineText | None = Field(
         default=None,
         description="Source `<session> #<id>` when adopted from a `--reference` session.",
+    )
+    provisioned_from_parent_id: SingleLineText | None = Field(
+        default=None,
+        description="Actual parent or ancestor exploration ID whose checkout materialized this node's starting workspace.",
     )
     started_at_seconds: FiniteFloat | None = Field(
         default=None,
@@ -577,7 +587,7 @@ class ExplorationPool:
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
                     cleanup_pending, reused_from, started_at_seconds, measured_at_seconds,
                     completed_at_seconds, evaluation_step, prior_stage_evaluations,
-                    parent_exploration_ids, code_workspace_path, experiment_spec,
+                    parent_exploration_ids, provisioned_from_parent_id, code_workspace_path, experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
                     prior_stage_unit_durations, experiment_duration_seconds,
                     experiment_unit_seconds, required_units, target_metrics, experiment_result,
@@ -587,7 +597,7 @@ class ExplorationPool:
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :started_at_seconds, :measured_at_seconds,
                            :completed_at_seconds, :evaluation_step, :prior_stage_evaluations,
-                           :parent_exploration_ids, :code_workspace_path, :experiment_spec,
+                           :parent_exploration_ids, :provisioned_from_parent_id, :code_workspace_path, :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
                            :prior_stage_unit_durations, :experiment_duration_seconds,
                            :experiment_unit_seconds, :required_units, :target_metrics, :experiment_result,
@@ -1656,6 +1666,7 @@ class ExplorationPool:
                 description TEXT NOT NULL,
                 status TEXT NOT NULL,
                 parent_exploration_ids TEXT NOT NULL,
+                provisioned_from_parent_id TEXT,
                 code_workspace_path TEXT,
                 experiment_spec TEXT,
                 experiment_result TEXT,
@@ -1810,6 +1821,18 @@ def format_compact_duration(seconds: int) -> str:
 def progress_markdown(item: ExplorationItem) -> str:
     """Render `item`'s human-readable `progress.md` summary placed alongside `record.md`."""
     parents = ", ".join(f"#{parent}" for parent in item.parent_exploration_ids) or "None"
+    primary_parent_id = item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+    provisioned_note = ""
+    if item.provisioned_from_parent_id:
+        if primary_parent_id is not None and item.provisioned_from_parent_id != primary_parent_id:
+            provisioned_note = (
+                f" (workspace provisioned from `#{item.provisioned_from_parent_id}`; "
+                f"fallback from primary `#{primary_parent_id}`)"
+            )
+        elif len(item.parent_exploration_ids) > 1:
+            provisioned_note = (
+                f" (workspace provisioned from primary `#{item.provisioned_from_parent_id}`)"
+            )
     checkout = f"`{item.code_workspace_path}`" if item.code_workspace_path else "Not assigned"
     node_dur = item.node_duration_seconds()
     node_duration_line = (
@@ -1851,7 +1874,7 @@ def progress_markdown(item: ExplorationItem) -> str:
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
         f"- Status: `{status}`\n{reused}{wf_line}{owners_line}"
-        f"- Parents: {parents}\n- Recorded checkout: {checkout}\n{node_duration_line}{timing_line}{summary}\n"
+        f"- Parents: {parents}{provisioned_note}\n- Recorded checkout: {checkout}\n{node_duration_line}{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
     sections = [header]
@@ -1913,6 +1936,7 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             ensure_ascii=False,
         ),
         "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
+        "provisioned_from_parent_id": item.provisioned_from_parent_id,
         "code_workspace_path": item.code_workspace_path,
         "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
