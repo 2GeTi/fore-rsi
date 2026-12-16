@@ -100,7 +100,7 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             config.detach = True
             idx += 1
             continue
-        if normalized not in ("--session", "--output-dir", "--cache-dir", "--archive"):
+        if normalized not in ("--session", "--ssh", "--output-dir", "--cache-dir", "--archive"):
             return None
         if has_eq:
             if not inline_value:
@@ -114,6 +114,8 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
             idx += 2
         if normalized == "--session":
             config.session = value
+        elif normalized == "--ssh":
+            config.ssh = value
         elif normalized == "--archive":
             config.archive = Path(value)
         elif normalized == "--output-dir":

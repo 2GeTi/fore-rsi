@@ -166,6 +166,8 @@ class Config:
     session: Annotated[
         str | None, arg(prefix_name=False, help_behavior_hint="(default: default)")
     ] = None
+    # Remote SSH host (`[user@]host` or SSH config alias) streamed as data deltas and rendered locally.
+    ssh: Annotated[str | None, arg(name="ssh", prefix_name=False, help_behavior_hint="")] = None
     # Portable `.forersi.tar.gz` archive file path used by `forersi export` and `forersi import`.
     archive: Annotated[
         Path | None, arg(name="archive", prefix_name=False, help_behavior_hint="")

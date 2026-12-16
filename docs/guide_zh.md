@@ -225,7 +225,7 @@ forersi --session sglang-next \
 
 ### 终端工作区与工作进展页
 
-点击侧栏顶部的 `工作进展`，或在 Shell 中执行 `forersi --session NAME` 即可打开会话界面；执行 `forersi resume --session NAME` 则直接从断点恢复运行。
+点击侧栏顶部的 `工作进展`，或在 Shell 中执行 `forersi --session NAME` 即可打开会话界面（查看远程服务器会话时可在本机执行 `forersi --ssh user@host --session NAME` 增量拉取数据并在本地渲染）；执行 `forersi resume --session NAME` 则直接从断点恢复运行。
 
 侧栏把会话中的所有窗格按角色池分组管理（任务工作流分为 `全局`、`探索池`、`实验池`，并在 `子工作流` 下挂载 `sidecar-checker` 与 `sidecar-watchdog` 伴随子工作流；RSI 工作流分为 `全局`、`监督池`、`审查池`，并在下方挂载可展开切换的下辖 `任务会话` 树）。后台和待命窗格直接只读呈现保存的会话记录（支持鼠标拖选复制），仅在按需进入交互时唤醒 CLI。左侧栏底部上方显示当前状态（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成`、`✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行`、`■ 终止` 按钮；底栏可一键切换 `EN/中文`，或点击 `后台运行`（快捷键 `Ctrl+B` 后按 `q`）退回 Shell。
 

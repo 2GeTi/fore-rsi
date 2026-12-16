@@ -12,10 +12,11 @@ Reference for `forersi` commands, options, exit codes, and session files. For ta
 ## Synopsis
 
 ```text
+forersi [SESSION_OPTIONS] [--ssh HOST] [LOGGING_OPTIONS]
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
-forersi [LOGGING_OPTIONS] [--output-dir PATH] list
-forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
+forersi [SESSION_OPTIONS] [--ssh HOST] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] list
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] [--archive PATH] export --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] [--cache-dir PATH] [--session NAME] import --archive PATH
@@ -148,6 +149,25 @@ forersi resume --session sglang-throughput
 - `import` validates archive paths, extracts into `<output-dir>/<session>/` (or `--session NEW_NAME` when renaming on import), rebases saved task/workflow/cache/subworkflow/SQLite workspace paths and Git worktree metadata to the destination host, rotates unreachable source-host CLI thread IDs into `.history-ids` while preserving full transcripts and token usage, and registers the session in `sessions.sqlite3`.
 - Copying `<output-dir>/<session>/` directly across machines via `rsync` or `scp` also triggers the same automatic path, SQLite workspace, and Git metadata rebasing on the next `forersi --session NAME`, `forersi resume --session NAME`, or `--reference NAME` invocation (`forersi list` inspects sessions read-only without mutating files on disk).
 
+### Remote server monitoring with `--ssh`
+
+Monitor and control a session running on a remote SSH host while rendering the full `Work progress` workspace locally on your machine:
+
+```bash
+# List sessions registered on a remote GPU server
+forersi list --ssh user@gpu-server
+
+# Stream compact session deltas over SSH and render Work progress locally
+forersi --ssh user@gpu-server --session sglang-throughput
+
+# Resume or stop a remote session from your local machine
+forersi resume --ssh user@gpu-server --detach --session sglang-throughput
+forersi stop --ssh user@gpu-server --session sglang-throughput
+```
+
+- Uses a single persistent `ssh` stdio stream without opening server ports or installing extra daemons, transferring compressed JSON/Markdown deltas, atomic SQLite snapshots of `explorations/lineage.sqlite3`, and tail-bounded agent transcripts into `<user-state-dir>/remote_sessions/`.
+- Renders `Work progress`, interactive 2D graphs, high-DPI Matplotlib PNG charts, and saved member transcripts natively on your local terminal, and forwards local `Pause`, `Terminate`, `Resume`, and budget updates back to the remote session. Detaching or closing the local viewer leaves the remote server workflow running.
+
 ## Options
 
 ### General and session options
@@ -157,6 +177,7 @@ forersi resume --session sglang-throughput
 | `-h`, `--help` | — | Print CLI usage and exit with code `0` |
 | `--version` | — | Print `forersi <version>` to `stdout` and exit with code `0` |
 | `--session STR` | `default` (required for `stop`, `delete`, and `export`; rejected by `list`) | Session identifier shared by the workflow record and ForeRSI terminal workspace; must be a single directory name |
+| `--ssh HOST` | — | Remote SSH target (`[user@]host` or SSH config alias) whose session data is streamed incrementally and rendered locally (supported by default view, `list`, `resume`, and `stop`) |
 | `--archive PATH` | `./<session>.forersi.tar.gz` on `export` (required for `import`) | Portable `.tar.gz` bundle path read by `forersi import` or written by `forersi export` |
 | `--output-dir PATH` | `./outputs` | Root directory for per-session deliverables and runtime state (`<output-dir>/<session>/`) and unbound `list` scans. Relative paths resolve from the current Git repository root (or working directory outside Git). Once created, each session name stays bound to its original output directory for the current user |
 | `--cache-dir PATH` | `./cache` | Shared reusable cache root across branches and sessions (`repos/`, `build/`, `envs/`, `workflows/<workflow>/`). Accepted on new runs, `resume`, and `import`; preserved when deleting a session |

@@ -83,6 +83,26 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         print("forersi: import requires --archive PATH.", file=sys.stderr)
         raise SystemExit(2)
 
+    if config.ssh is not None:
+        cleaned_ssh = config.ssh.strip()
+        if not cleaned_ssh or cleaned_ssh.startswith("-"):
+            print("forersi: --ssh requires a valid host target.", file=sys.stderr)
+            raise SystemExit(2)
+        config.ssh = cleaned_ssh
+        if config.session_action in {"run", "delete", "export", "import"}:
+            print(
+                f"forersi: {config.session_action} does not accept --ssh.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if run_options:
+            options_list = ", ".join(sorted(run_options))
+            print(f"forersi: --ssh does not accept {options_list}.", file=sys.stderr)
+            raise SystemExit(2)
+        if config.detach and config.session_action != "resume":
+            print("forersi: --ssh only accepts --detach with 'resume'.", file=sys.stderr)
+            raise SystemExit(2)
+
     if config.session is not None and (
         config.session in {"", ".", ".."} or Path(config.session).name != config.session
     ):

@@ -99,11 +99,14 @@ def render_progress_charts(
     meta: ChartSessionMeta | None = None,
     x_axis: ChartXAxis = "auto",
     write_svg: bool = True,
+    animate: bool = True,
+    dpi: int = 240,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.{png,svg}` and `<stem>-search.{png,svg}` into `directory`.
 
-    Called by `reporting.task_report.render_comparisons` and `ProgressChartsView`. Supports
-    `x_axis="auto"` (`step` milestones + `time` search when timestamps exist) and explicit
+    Called by `reporting.task_report.render_comparisons` (`animate=True`, `dpi=240`) and
+    `ProgressChartsView` (`animate=False` single-frame static PNG for terminal Kitty overlays).
+    Supports `x_axis="auto"` (`step` milestones + `time` search when timestamps exist) and explicit
     `time`, `step`, `cost`, `calls`, `tokens`, and `compute` X-axes.
     """
     effective_meta = meta or infer_fallback_meta(title, observations)
@@ -128,6 +131,8 @@ def render_progress_charts(
         baseline=baseline,
         meta=effective_meta,
         write_svg=write_svg,
+        animate=animate,
+        dpi=dpi,
     )
 
 
@@ -178,8 +183,10 @@ def render_chart_pair(
     baseline: MeasuredBaseline | None,
     meta: ChartSessionMeta,
     write_svg: bool = True,
+    animate: bool = True,
+    dpi: int = 240,
 ) -> tuple[str, str]:
-    """Render or serve from LRU cache one `(milestones, search)` animated APNG + SVG pair."""
+    """Render or serve from LRU cache one `(milestones, search)` PNG/APNG + optional SVG pair."""
     milestones_path = directory / milestones_name
     search_path = directory / search_name
     milestones_svg_path = milestones_path.with_suffix(".svg")
@@ -188,22 +195,29 @@ def render_chart_pair(
     base_sig = build_chart_series_key(
         title, direction, observations, baseline_index, baseline, meta
     )
-    time_cap = round(meta.active_seconds) if meta.active_seconds is not None else None
+    if meta.active_seconds is None:
+        time_cap = None
+    elif animate:
+        time_cap = round(meta.active_seconds)
+    else:
+        time_cap = round(meta.active_seconds / 60.0) * 60
+    turns_cap = meta.total_turns if (animate or "calls" in (milestones_axis, search_axis)) else 0
+    mode_tag = f"{'kinetic' if animate else 'static'}-{dpi}-{'svg' if write_svg else 'nosvg'}"
     milestones_key = (
-        "milestones-kinetic-v15",
+        f"milestones-{mode_tag}-v16",
         milestones_axis,
         base_sig,
         meta.total_explorations,
-        meta.total_turns,
-        time_cap,
+        turns_cap,
+        time_cap if milestones_axis == "time" else None,
     )
     search_key = (
-        "search-kinetic-v15",
+        f"search-{mode_tag}-v16",
         search_axis,
         base_sig,
         meta.total_explorations,
-        meta.total_turns,
-        time_cap,
+        turns_cap,
+        time_cap if search_axis == "time" else None,
     )
     cached_milestones = lookup_cached_chart_bundle(milestones_key)
     cached_search = lookup_cached_chart_bundle(search_key)
@@ -255,6 +269,9 @@ def render_chart_pair(
                 scale,
                 meta,
                 x_axis=milestones_axis,
+                animate=animate,
+                write_svg=write_svg,
+                dpi=dpi,
             )
             store_cached_chart_bundle(milestones_key, m_bundle)
         write_chart_bundle(
@@ -276,6 +293,9 @@ def render_chart_pair(
                 scale,
                 meta,
                 x_axis=search_axis,
+                animate=animate,
+                write_svg=write_svg,
+                dpi=dpi,
             )
             store_cached_chart_bundle(search_key, s_bundle)
         write_chart_bundle(
@@ -328,14 +348,17 @@ def render_milestones_chart(
     meta: ChartSessionMeta,
     *,
     x_axis: ResolvedXAxis = "step",
+    animate: bool = True,
+    write_svg: bool = True,
+    dpi: int = 240,
 ) -> tuple[bytes, bytes]:
-    """Render an animated APNG + animated vector SVG milestone progression curve."""
+    """Render an animated APNG (or single-frame static PNG) + optional SVG milestone curve."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
     from matplotlib.ticker import FuncFormatter, MaxNLocator
 
-    figure = Figure(figsize=(8.6, 4.8), dpi=240, facecolor=PAPER_BG)
+    figure = Figure(figsize=(8.6, 4.8), dpi=dpi, facecolor=PAPER_BG)
     canvas = FigureCanvasAgg(figure)
     axis = figure.add_axes((0.105, 0.145, 0.855, 0.720))
     axis.set_facecolor(PAPER_BG)
@@ -655,6 +678,8 @@ def render_milestones_chart(
         frontier_data_pts=curve_data_pts,
         peak_data_pt=(xs[peak_idx], ys[peak_idx]),
         callout_delays=callout_delays,
+        animate=animate,
+        write_svg=write_svg,
     )
 
 
@@ -673,14 +698,17 @@ def render_search_chart(
     meta: ChartSessionMeta,
     *,
     x_axis: ResolvedXAxis = "step",
+    animate: bool = True,
+    write_svg: bool = True,
+    dpi: int = 240,
 ) -> tuple[bytes, bytes]:
-    """Render an animated APNG + animated vector SVG Pareto search trajectory figure."""
+    """Render an animated APNG (or single-frame static PNG) + optional SVG search trajectory figure."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
     from matplotlib.ticker import FuncFormatter, MaxNLocator
 
-    figure = Figure(figsize=(8.6, 4.8), dpi=240, facecolor=PAPER_BG)
+    figure = Figure(figsize=(8.6, 4.8), dpi=dpi, facecolor=PAPER_BG)
     canvas = FigureCanvasAgg(figure)
     axis = figure.add_axes((0.105, 0.145, 0.855, 0.720))
     axis.set_facecolor(PAPER_BG)
@@ -1064,6 +1092,8 @@ def render_search_chart(
         frontier_data_pts=step_poly_pts,
         peak_data_pt=peak_data_pt,
         callout_delays=callout_delays,
+        animate=animate,
+        write_svg=write_svg,
     )
 
 
@@ -1111,8 +1141,21 @@ def finalize_kinetic_bundle(
     frontier_data_pts: Sequence[tuple[float, float]],
     peak_data_pt: tuple[float, float] | None,
     callout_delays: dict[str, float],
+    animate: bool = True,
+    write_svg: bool = True,
 ) -> tuple[bytes, bytes]:
-    """Render final poster buffer, enrich vector SVG animations, and encode delta APNG."""
+    """Render final poster buffer, enrich vector SVG animations, and encode APNG or single-frame PNG."""
+    if not animate:
+        png_buf = io.BytesIO()
+        canvas.print_png(png_buf)
+        svg_bytes = b""
+        if write_svg:
+            svg_buf = io.StringIO()
+            figure.savefig(svg_buf, format="svg")
+            svg_bytes = svg_buf.getvalue().encode("utf-8")
+        figure.clear()
+        return png_buf.getvalue(), svg_bytes
+
     canvas.draw()
     rgba_final = np.asarray(canvas.buffer_rgba()).copy()
     fig_h = float(figure.bbox.height)

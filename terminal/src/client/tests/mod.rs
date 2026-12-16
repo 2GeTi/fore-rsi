@@ -480,7 +480,7 @@ fn write_host_terminal_appearance_query_emits_mode_2031_query() {
 #[test]
 fn write_host_terminal_theme_query_emits_osc_queries() {
     let mut output = Vec::new();
-    write_host_terminal_theme_query(&mut output).unwrap();
+    write_host_terminal_theme_query_for_session(&mut output, false).unwrap();
     assert_eq!(
         output,
         crate::terminal_theme::host_terminal_theme_query_sequence(
@@ -493,6 +493,13 @@ fn write_host_terminal_theme_query_emits_osc_queries() {
             .windows(crate::terminal_theme::HOST_COLOR_SCHEME_QUERY_SEQUENCE.len())
             .any(|window| window
                 == crate::terminal_theme::HOST_COLOR_SCHEME_QUERY_SEQUENCE.as_bytes())
+    );
+
+    let mut ssh_output = Vec::new();
+    write_host_terminal_theme_query_for_session(&mut ssh_output, true).unwrap();
+    assert_eq!(
+        ssh_output,
+        crate::terminal_theme::HOST_COLOR_QUERY_SEQUENCE.as_bytes()
     );
 }
 

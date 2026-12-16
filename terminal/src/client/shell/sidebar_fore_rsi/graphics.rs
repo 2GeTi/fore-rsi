@@ -81,13 +81,15 @@ struct CachedOverlaySpec {
 thread_local! {
     static LAST_KITTY_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
         const { std::cell::RefCell::new(None) };
+    static LAST_SSH_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
+        const { std::cell::RefCell::new(None) };
     static CACHED_OVERLAY_JSON: std::cell::RefCell<Option<CachedOverlaySpec>> =
         const { std::cell::RefCell::new(None) };
     static CACHED_CHART_PNGS: std::cell::RefCell<std::collections::HashMap<String, CachedChartPng>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Sync `.client-kitty` capability marker and return active `Work progress` chart PNG placements.
+/// Sync `.client-kitty` / `.client-ssh` capability markers and return active `Work progress` chart PNG placements.
 pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     snapshot: Option<&ClientShellSnapshot>,
     pane_surface: Rect,
@@ -99,6 +101,17 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     let Some(root_dir) = root_session_dir_for(snap) else {
         return Vec::new();
     };
+    let ssh_active = crate::client::terminal_setup::is_ssh_session();
+    LAST_SSH_SIGNAL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let desired = (root_dir.as_ref().to_owned(), ssh_active);
+        if guard.as_ref() != Some(&desired) {
+            let payload = if ssh_active { b"1\n" } else { b"0\n" };
+            if write_runtime_request(root_dir.as_ref(), ".client-ssh", payload).is_ok() {
+                *guard = Some(desired);
+            }
+        }
+    });
     LAST_KITTY_SIGNAL.with(|slot| {
         let mut guard = slot.borrow_mut();
         let desired = (root_dir.as_ref().to_owned(), kitty_active);

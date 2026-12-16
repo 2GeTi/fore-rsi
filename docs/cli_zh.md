@@ -12,10 +12,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ## 命令语法
 
 ```text
+forersi [SESSION_OPTIONS] [--ssh HOST] [LOGGING_OPTIONS]
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
-forersi [LOGGING_OPTIONS] [--output-dir PATH] list
-forersi [LOGGING_OPTIONS] [--output-dir PATH] stop --session NAME
+forersi [SESSION_OPTIONS] [--ssh HOST] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] list
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] stop --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] [--archive PATH] export --session NAME
 forersi [LOGGING_OPTIONS] [--output-dir PATH] [--cache-dir PATH] [--session NAME] import --archive PATH
@@ -146,6 +147,25 @@ forersi resume --session sglang-throughput
 - `import` 会校验归档路径安全性，解压至 `<output-dir>/<session>/`（可通过 `--session NEW_NAME` 在导入时重命名），自动将任务、工作流、缓存、子工作流、SQLite 工作区路径与 Git worktree 元数据重定位到目标机器，将源机器独有的原生 CLI 会话句柄归入 `.history-ids`（完整保留对话记录与 Token 账本），并写入 `sessions.sqlite3`。
 - 直接用 `rsync` 或 `scp` 将 `<output-dir>/<session>/` 目录复制到新机器时，首次执行 `forersi --session NAME`、`forersi resume --session NAME` 或 `--reference NAME` 也会自动完成上述路径、SQLite 工作区与 Git 元数据重定位（`forersi list` 保持纯只读扫描，不改写磁盘文件）。
 
+### 使用 `--ssh` 本地渲染查看远程服务器会话
+
+工作流在远程服务器上运行时，可在本机通过 `--ssh` 只同步结构化增量数据并在本机原生终端渲染 `Work progress` 界面：
+
+```bash
+# 列出远程服务器上的全部会话
+forersi list --ssh user@gpu-server
+
+# 通过 SSH 增量同步远程会话数据并在本机渲染完整界面
+forersi --ssh user@gpu-server --session sglang-throughput
+
+# 从本机恢复或停止远程会话
+forersi resume --ssh user@gpu-server --detach --session sglang-throughput
+forersi stop --ssh user@gpu-server --session sglang-throughput
+```
+
+- 仅复用单条持久化 `ssh` 标准输入输出通道（无需在服务器开放额外端口或配置后台服务），按需增量同步压缩后的状态记录、`explorations/lineage.sqlite3` 原子在线快照及尾部截断的成员对话记录至本机 `<user-state-dir>/remote_sessions/`。
+- `Work progress` 二维图谱、高清 Matplotlib 图表及历史对话窗格均在本机原生终端本地渲染，同时将本机侧栏触发的 `暂停`、`终止`、`恢复运行` 与预算修订反向同步回远程服务器；关闭本机查看窗口不会中断远程服务器上正在执行的工作流。
+
 ## 参数说明
 
 ### 通用与会话参数
@@ -155,6 +175,7 @@ forersi resume --session sglang-throughput
 | `-h`, `--help` | — | 打印帮助信息并以退出码 `0` 退出 |
 | `--version` | — | 向 `stdout` 输出 `forersi <version>` 并以退出码 `0` 退出 |
 | `--session STR` | `default`（`stop`、`delete` 与 `export` 必填，`list` 禁用） | 工作流与终端共用的单层会话名称 |
+| `--ssh HOST` | — | 远程 SSH 主机（`[user@]host` 或 SSH 配置别名），增量同步远程会话数据并在本机渲染界面（支持默认查看、`list`、`resume` 与 `stop`） |
 | `--archive PATH` | `export` 默认 `./<session>.forersi.tar.gz`（`import` 必填） | `forersi export` 导出或 `forersi import` 导入的 `.tar.gz` 会话归档路径 |
 | `--output-dir PATH` | `./outputs` | 会话产物根目录（`<output-dir>/<session>/`）及 `list` 的默认扫描目录。相对路径优先按当前 Git 仓库根目录解析（非 Git 目录按当前工作目录）。会话创建后，该名称在当前用户下固定绑定首次解析出的产物路径 |
 | `--cache-dir PATH` | `./cache` | 跨分支、跨会话复用的共享缓存根目录（`repos/`、`build/`、`envs/`、`workflows/<workflow>/`）；支持新建会话、`resume` 与 `import`，删除单个会话时保留 |

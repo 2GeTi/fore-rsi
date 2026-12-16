@@ -222,13 +222,24 @@ pub(super) fn write_host_terminal_appearance_query(mut writer: impl io::Write) -
     writer.flush()
 }
 
+pub(super) fn should_query_host_palette(ssh_session: bool) -> bool {
+    !ssh_session && crate::platform::should_query_host_terminal_palette()
+}
+
 pub(super) fn query_host_terminal_theme() {
     let _ = write_host_terminal_theme_query(io::stdout());
 }
 
-pub(super) fn write_host_terminal_theme_query(mut writer: impl io::Write) -> io::Result<()> {
+pub(super) fn write_host_terminal_theme_query(writer: impl io::Write) -> io::Result<()> {
+    write_host_terminal_theme_query_for_session(writer, super::terminal_setup::is_ssh_session())
+}
+
+pub(super) fn write_host_terminal_theme_query_for_session(
+    mut writer: impl io::Write,
+    ssh_session: bool,
+) -> io::Result<()> {
     let query = crate::terminal_theme::host_terminal_theme_query_sequence(
-        crate::platform::should_query_host_terminal_palette(),
+        should_query_host_palette(ssh_session),
     );
     writer.write_all(query.as_bytes())?;
     writer.flush()

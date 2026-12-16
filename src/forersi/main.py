@@ -25,9 +25,10 @@ async def main(args: Sequence[str] | None = None) -> None:
     Called by `forersi.__main__.cli`.
 
     Execution flow:
-        parse_args --> session_action == "list"               --> print session inventory --> END
-                   +-> session_action in ("stop", "delete")   --> lock session --> stop/delete --> END
-                   +-> session_action in ("export", "import") --> export archive / import & rebase --> END
+        parse_args --> config.ssh is set                       --> stream remote deltas & render locally --> END
+                   +-> session_action == "list"                --> print session inventory --> END
+                   +-> session_action in ("stop", "delete")    --> lock session --> stop/delete --> END
+                   +-> session_action in ("export", "import")  --> export archive / import & rebase --> END
                    +-> session route (`--detach` skips TTY & nested-pane checks)
                            +-- session_action == "resume"   --> resume_existing_workflow(standby=False)
                            +-- saved workflow record exists --> resume_existing_workflow(standby=True)
@@ -39,11 +40,68 @@ async def main(args: Sequence[str] | None = None) -> None:
     """
     arguments = args if args is not None else sys.argv[1:]
     config = parse_args(arguments)
-    config.output_dir = resolve_project_path(config.output_dir)
-    config.cache_dir = resolve_project_path(config.cache_dir)
     name = config.session if config.session is not None else Config.DEFAULT_SESSION_NAME
 
     from forersi.logging import setup_logging
+
+    if config.ssh is not None:
+        from forersi.sessions.remote_sync import (
+            control_remote_ssh_session,
+            extract_explicit_remote_output_dir,
+            list_remote_ssh_sessions,
+            view_remote_ssh_session,
+        )
+        from forersi.ui.tui.tui_runner import (
+            maybe_handoff_to_gpu_terminal,
+            nested_forersi_blocked,
+        )
+
+        explicit_remote_out = extract_explicit_remote_output_dir(arguments)
+        try:
+            if config.session_action == "list":
+                setup_logging(config.logging)
+                await list_remote_ssh_sessions(
+                    config.ssh,
+                    explicit_output_dir=explicit_remote_out,
+                )
+                return
+            if config.session_action == "stop":
+                setup_logging(config.logging)
+                await control_remote_ssh_session(
+                    config.ssh,
+                    name,
+                    action="stop",
+                    explicit_output_dir=explicit_remote_out,
+                )
+                return
+            if config.session_action == "resume" and config.detach:
+                setup_logging(config.logging)
+                await control_remote_ssh_session(
+                    config.ssh,
+                    name,
+                    action="resume",
+                    explicit_output_dir=explicit_remote_out,
+                )
+                return
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                usage_error("Viewing a remote ForeRSI session requires an interactive terminal.")
+            if nested_forersi_blocked():
+                raise SystemExit("forersi: Nested ForeRSI sessions are disabled by default.")
+            if handed_off := maybe_handoff_to_gpu_terminal(name, tuple(arguments)):
+                print(handed_off)
+                return
+            setup_logging(config.logging)
+            await view_remote_ssh_session(
+                config,
+                explicit_output_dir=explicit_remote_out,
+                resume_remote=(config.session_action == "resume"),
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            raise SystemExit(f"forersi: {error}") from None
+        return
+
+    config.output_dir = resolve_project_path(config.output_dir)
+    config.cache_dir = resolve_project_path(config.cache_dir)
     from forersi.sessions.manager import (
         delete_session,
         list_sessions,

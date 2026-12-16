@@ -94,7 +94,7 @@ from .agent_team_graph import (
 )
 from .brand_logo import EmptyBrandState
 from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
-from .charts_view import ProgressChartsView, hide_charts_overlay
+from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
     HORIZONTAL_WHEEL_CELLS,
@@ -443,6 +443,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.last_mouseup_was_drag = False
         self.deferred_refresh_after_drag = False
         self.viewer_active = True
+        self.ssh_pty_viewer_active = client_ssh_active(self.root_session_directory)
         self.presence_poll_tick = 0
         self._disable_tooltips = True
 
@@ -815,8 +816,17 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.set_viewer_active(attached and pane_visible)
 
     async def poll_ui_controls(self) -> None:
-        """Coalesce language sync and sidebar request-file checks into one low-CPU timer tick."""
+        """Coalesce language sync, SSH client mode, and sidebar request-file checks into one tick."""
         self.sync_language()
+        ssh_now = client_ssh_active(self.root_session_directory)
+        if ssh_now != self.ssh_pty_viewer_active:
+            self.ssh_pty_viewer_active = ssh_now
+            if hasattr(self, "graph"):
+                self.graph.sync_animation_timer()
+            if hasattr(self, "team_graph"):
+                self.team_graph.sync_animation_timer()
+            if self.charts_view.display:
+                self.charts_view.refresh()
         await self.watch_sidebar_view_request()
         await self.watch_sidebar_resume_request()
         await self.watch_sidebar_stop_request()

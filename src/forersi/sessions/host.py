@@ -669,6 +669,7 @@ def deserialize_host_config(payload: str) -> Config:
     return Config(
         session_action=raw.get("session_action"),
         session=raw.get("session"),
+        ssh=raw.get("ssh"),
         output_dir=Path(raw["output_dir"]),
         cache_dir=Path(raw["cache_dir"]),
         detach=bool(raw.get("detach", False)),

@@ -1097,10 +1097,15 @@ class AgentTeamGraph(CanvasPanScrollView):
     # ------------------------------------------------------------------
 
     def sync_animation_timer(self) -> None:
-        """Run the 14.3 FPS animation timer only while viewed by an active terminal client."""
+        """Run the 14.3 FPS animation timer only while viewed locally by an active terminal client."""
         if self.anim_timer is None:
             return
-        if self.active_nodes and self.display and getattr(self.app, "viewer_active", True):
+        if (
+            self.active_nodes
+            and self.display
+            and getattr(self.app, "viewer_active", True)
+            and not getattr(self.app, "ssh_pty_viewer_active", False)
+        ):
             self.anim_timer.resume()
         else:
             self.anim_timer.pause()
@@ -1146,6 +1151,7 @@ class AgentTeamGraph(CanvasPanScrollView):
             not self.active_nodes
             or not self.display
             or not getattr(self.app, "viewer_active", True)
+            or getattr(self.app, "ssh_pty_viewer_active", False)
         ):
             if self.anim_timer is not None:
                 self.anim_timer.pause()

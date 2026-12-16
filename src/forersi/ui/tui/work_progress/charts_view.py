@@ -14,6 +14,7 @@ PNG files via 1-click hyperlinks in `Overview`.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -71,16 +72,21 @@ if TYPE_CHECKING:
 __all__ = [
     "CHARTS_OVERLAY_FILENAME",
     "CLIENT_KITTY_FILENAME",
+    "CLIENT_SSH_FILENAME",
     "ChartKind",
     "ProgressChartsView",
+    "client_ssh_active",
     "hide_charts_overlay",
 ]
 
 ChartKind = Literal["milestones", "search"]
 
 CLIENT_KITTY_FILENAME = ".client-kitty"
+CLIENT_SSH_FILENAME = ".client-ssh"
 CHARTS_OVERLAY_FILENAME = ".charts-overlay.json"
 CHART_CACHE_DIRNAME = ".chart_cache"
+LOCAL_INLINE_CHART_DPI = 200
+SSH_INLINE_CHART_DPI = 144
 
 CHART_KIND_OPTIONS: tuple[tuple[ChartKind, str], ...] = (
     ("milestones", "Milestones"),
@@ -342,6 +348,108 @@ class ProgressChartsView(Static):
         except OSError:
             return False
 
+    def inline_chart_dpi(self) -> int:
+        """Choose compact DPI when streaming inline Base64 over an SSH PTY, full DPI locally."""
+        return (
+            SSH_INLINE_CHART_DPI
+            if client_ssh_active(self.progress_app.root_session_directory)
+            else LOCAL_INLINE_CHART_DPI
+        )
+
+    def build_inline_cache_signature(
+        self,
+        key: ComparisonKey,
+        axis: ResolvedXAxis,
+        observations: Sequence[Observation],
+        baseline: MeasuredBaseline | None,
+        meta: ChartSessionMeta,
+        *,
+        dpi: int,
+    ) -> str:
+        """Hash only plotted chart values so heartbeat/token file mtimes never trigger re-uploads."""
+        series_rows = [
+            (
+                obs.exploration_id,
+                obs.index,
+                obs.adopted,
+                obs.stage,
+                obs.evaluation_step,
+                obs.measurement.status,
+                None if obs.measurement.value is None else round(float(obs.measurement.value), 8),
+                None
+                if obs.measured_at_seconds is None
+                else round(float(obs.measured_at_seconds), 1),
+            )
+            for obs in observations
+        ]
+        axis_meta: object
+        if axis == "cost":
+            axis_meta = round(meta.total_cost_usd, 3)
+        elif axis == "tokens":
+            axis_meta = int(meta.total_tokens // 5000)
+        elif axis == "calls":
+            axis_meta = meta.total_turns
+        elif axis == "compute":
+            axis_meta = int(meta.experiment_unit_seconds // 10)
+        else:
+            axis_meta = None
+        payload = {
+            "v": 2,
+            "key": list(key),
+            "axis": axis,
+            "dpi": dpi,
+            "zh": meta.is_zh,
+            "baseline": None if baseline is None else round(float(baseline.value), 8),
+            "refs": [[lbl, round(float(val), 8)] for lbl, val in meta.reference_lines],
+            "total_explorations": meta.total_explorations,
+            "axis_meta": axis_meta,
+            "rows": series_rows,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()[:24]
+
+    def resolve_inline_png_pair(
+        self,
+        key: ComparisonKey,
+        axis: ResolvedXAxis,
+        observations: Sequence[Observation],
+        baseline: MeasuredBaseline | None,
+        meta: ChartSessionMeta,
+    ) -> tuple[Path | None, Path | None, bool]:
+        """Return `(milestones_png, search_png, needs_render)` from `.chart_cache/` static PNGs.
+
+        Preserves existing `.chart_cache/*.png` files while `needs_render` is `True` so background
+        chart updates swap in place without flickering or deleting active Kitty overlays.
+        """
+        source_dir, _, _, comparable, _ = self.chart_data_source()
+        stems = comparison_asset_stems(list(comparable))
+        stem = stems.get(key)
+        if not stem:
+            return (None, None, False)
+        cache_dir = source_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHART_CACHE_DIRNAME
+        m_png = cache_dir / f"{stem}-{axis}-milestones.png"
+        s_png = cache_dir / f"{stem}-{axis}-search.png"
+        sig_file = cache_dir / f"{stem}-{axis}.sig"
+        have_m = m_png.is_file() and m_png.stat().st_size > 0
+        have_s = s_png.is_file() and s_png.stat().st_size > 0
+        expected_sig = self.build_inline_cache_signature(
+            key,
+            axis,
+            observations,
+            baseline,
+            meta,
+            dpi=self.inline_chart_dpi(),
+        )
+        sig_matches = False
+        if have_m and have_s and sig_file.is_file():
+            with suppress(OSError):
+                sig_matches = sig_file.read_text(encoding="utf-8").strip() == expected_sig
+        return (
+            m_png if have_m else None,
+            s_png if have_s else None,
+            not (have_m and have_s and sig_matches),
+        )
+
     def find_existing_png_pair(
         self,
         key: ComparisonKey,
@@ -450,6 +558,7 @@ class ProgressChartsView(Static):
             None,
         )
         baseline_idx = 0 if base_item is not None else None
+        dpi = self.inline_chart_dpi()
         meta = self.build_meta(key, compact_unit=False)
         m_name, s_name = render_progress_charts(
             cache_dir,
@@ -462,7 +571,20 @@ class ProgressChartsView(Static):
             meta=meta,
             x_axis=axis,
             write_svg=False,
+            animate=False,
+            dpi=dpi,
         )
+        display_meta = self.build_meta(key, compact_unit=True)
+        signature = self.build_inline_cache_signature(
+            key,
+            axis,
+            observations,
+            baseline,
+            display_meta,
+            dpi=dpi,
+        )
+        with suppress(OSError):
+            write_private_text(cache_dir / f"{stem}-{axis}.sig", signature + "\n")
         return (cache_dir / m_name, cache_dir / s_name)
 
     def schedule_background_png_render(self, key: ComparisonKey, axis: ResolvedXAxis) -> None:
@@ -580,7 +702,6 @@ class ProgressChartsView(Static):
         observations = list(comparable.get(key, ()))
         baseline = baselines.get(key)
         meta = self.build_meta(key, compact_unit=True)
-        has_time = has_meaningful_time_axis(observations, baseline, meta)
         active_axis = self.effective_axis(observations, baseline, meta)
         toolbar = self.build_toolbar_line(width, active_axis)
         if raw_h < 5:
@@ -589,17 +710,18 @@ class ProgressChartsView(Static):
 
         avail_h = raw_h - 1
         resizing_split = bool(getattr(app, "resizing_split", False))
-        milestones_png, search_png = (
-            (None, None)
-            if resizing_split
-            else self.find_existing_png_pair(
+        if resizing_split:
+            milestones_png, search_png, needs_render = (None, None, False)
+        else:
+            milestones_png, search_png, needs_render = self.resolve_inline_png_pair(
                 key,
                 active_axis,
-                has_time=has_time,
+                observations,
+                baseline,
+                meta,
             )
-        )
         active_png = milestones_png if self.chart_kind == "milestones" else search_png
-        if active_png is None and not resizing_split:
+        if (needs_render or active_png is None) and not resizing_split:
             self.schedule_background_png_render(key, active_axis)
 
         layout_settled = (
@@ -885,6 +1007,28 @@ def wrap_chart_card(
         lines.append(Text.assemble(("│", "dim"), fitted, ("│", "dim"), no_wrap=True))
     lines.append(Text("╰" + ("─" * inner_w) + "╯", style="dim", no_wrap=True))
     return lines
+
+
+def client_ssh_active(root_session_directory: Path) -> bool:
+    """Return `True` when the attached terminal client runs directly inside an SSH PTY.
+
+    Prefers `forersi-terminal`'s live `.client-ssh` marker (`"1"` for SSH PTY client, `"0"` for
+    local client) so reattaching to a `--detach` server reflects the active client rather than the
+    daemon's launch shell, falling back to `SSH_CONNECTION`/`SSH_TTY`/`SSH_CLIENT` before first frame.
+    """
+    marker = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_SSH_FILENAME
+    try:
+        if marker.is_file():
+            raw = marker.read_text(encoding="utf-8").strip()
+            if raw in ("0", "1"):
+                return raw == "1"
+    except OSError:
+        pass
+    return bool(
+        os.environ.get("SSH_CONNECTION")
+        or os.environ.get("SSH_TTY")
+        or os.environ.get("SSH_CLIENT")
+    )
 
 
 def hide_charts_overlay(root_session_directory: Path, *, previous: str = "") -> str:

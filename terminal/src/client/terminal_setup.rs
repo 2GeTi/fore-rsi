@@ -604,8 +604,14 @@ fn enable_windows_virtual_terminal_input_inner() -> WindowsVirtualTerminalInputS
     }
 }
 
-pub(super) fn is_ssh_session() -> bool {
-    std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some()
+pub(crate) fn is_ssh_session() -> bool {
+    is_ssh_environment(|name| std::env::var_os(name))
+}
+
+fn is_ssh_environment(mut get_var: impl FnMut(&str) -> Option<std::ffi::OsString>) -> bool {
+    get_var("SSH_CONNECTION").is_some()
+        || get_var("SSH_TTY").is_some()
+        || get_var("SSH_CLIENT").is_some()
 }
 
 #[cfg(any(windows, test))]
@@ -664,6 +670,26 @@ fn windows_uses_vt_mouse_reporting() -> bool {
     is_ssh_session() || crate::platform::windows_virtual_terminal_input_active()
 }
 
+#[cfg(any(not(windows), test))]
+const SSH_BUTTON_MOUSE_REPORTING_ENABLE_SEQUENCE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+
+#[cfg(any(not(windows), test))]
+fn write_ssh_button_mouse_reporting<W: io::Write>(
+    writer: &mut W,
+    enabled: bool,
+    sgr_pixels: bool,
+) -> io::Result<()> {
+    crate::terminal_modes::clear_host_mouse_reporting(writer)?;
+    if enabled {
+        writer.write_all(SSH_BUTTON_MOUSE_REPORTING_ENABLE_SEQUENCE)?;
+        if sgr_pixels {
+            writer.write_all(b"\x1b[?1016h")?;
+        }
+        writer.flush()?;
+    }
+    Ok(())
+}
+
 pub(super) fn set_mouse_capture(enabled: bool, sgr_pixels: bool) -> io::Result<()> {
     #[cfg(windows)]
     if windows_uses_vt_mouse_reporting() {
@@ -684,6 +710,10 @@ pub(super) fn set_mouse_capture(enabled: bool, sgr_pixels: bool) -> io::Result<(
             disable_windows_native_mouse_capture()
         }
     });
+    #[cfg(not(windows))]
+    if is_ssh_session() {
+        return write_ssh_button_mouse_reporting(&mut io::stdout(), enabled, sgr_pixels);
+    }
     #[cfg(not(windows))]
     crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
     #[cfg(not(windows))]
@@ -1381,5 +1411,25 @@ mod tests {
             output,
             b"\x1b[?1006l\x1b[?1016l\x1b[?1015l\x1b[?1005l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?9l"
         );
+    }
+
+    #[test]
+    fn ssh_button_mouse_reporting_omits_any_event_motion_mode() {
+        assert!(is_ssh_environment(|key| {
+            (key == "SSH_CLIENT").then(|| std::ffi::OsString::from("10.0.0.1 54321 22"))
+        }));
+        assert!(!is_ssh_environment(|_| None));
+
+        let mut output = Vec::new();
+        write_ssh_button_mouse_reporting(&mut output, true, false).unwrap();
+        let rendered = std::str::from_utf8(&output).unwrap();
+        assert!(rendered.ends_with("\x1b[?1000h\x1b[?1002h\x1b[?1006h"));
+        assert!(!rendered.contains("\x1b[?1003h"));
+
+        let mut pixel_output = Vec::new();
+        write_ssh_button_mouse_reporting(&mut pixel_output, true, true).unwrap();
+        let pixel_rendered = std::str::from_utf8(&pixel_output).unwrap();
+        assert!(pixel_rendered.ends_with("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1016h"));
+        assert!(!pixel_rendered.contains("\x1b[?1003h"));
     }
 }
