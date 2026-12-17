@@ -26,6 +26,7 @@ from textwrap import indent
 from typing import Literal
 from urllib.parse import quote
 
+from loguru import logger
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -634,7 +635,6 @@ class ExplorationPool:
         *,
         record_entry: str | None = None,
         parent_entries: Mapping[str, str] | None = None,
-        notify: bool = True,
         **fields: object,
     ) -> ExplorationItem:
         """Update an exploration node, refresh `progress.md`, and append optional item/parent records.
@@ -647,11 +647,11 @@ class ExplorationPool:
                 --> stamp evaluation completion / node settlement timing --> UPDATE `explorations` row
                 --> rename item directory if `name` changed --> rewrite `progress.md` if changed
                 --> append `record_entry` and attributed follow-ups on ancestor items
-                --> COMMIT (or truncate/restore files via `ExitStack`) --> fire `on_update` if requested
+                --> COMMIT (or truncate/restore files via `ExitStack`) --> fire `on_update`
         """
         if not (changes or fields or record_entry or parent_entries):
             return self.get(exploration_id)
-        with self.write_transaction(notify=notify) as (database, undo):
+        with self.write_transaction() as (database, undo):
             # Stage 1: Merge requested field updates and validate invariants against the current row.
             item = self.fetch_item(database, exploration_id)
             merged_changes: dict[str, object] = {**(changes or {}), **fields}
@@ -1577,7 +1577,9 @@ class ExplorationPool:
             self.cached_token = None
             self.cached_catalog = None
         if notify and self.on_update is not None:
-            self.on_update()
+            # A report hook runs after COMMIT. Its failure must never trigger a caller's rollback.
+            with logger.catch(message="Exploration committed but update notification failed"):
+                self.on_update()
 
     def refresh_snapshot_cache(self, *, require_db: bool) -> tuple[ExplorationItem, ...]:
         """Refresh `cached_all_items` and `cached_items_by_id` when the SQLite/WAL commit token changes."""

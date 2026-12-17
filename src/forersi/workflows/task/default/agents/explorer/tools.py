@@ -32,10 +32,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationSubmission,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
-from forersi.workflow_runtimes.workspace_patches import (
-    replace_provisioned_workspace_from_parent,
-    resolve_parent_checkout_source,
-)
+from forersi.workflow_runtimes.workspace_patches import WorkspaceReplacement
 from forersi.workflow_runtimes.workspace_provisioning import (
     is_populated_checkout_directory,
     same_directory,
@@ -415,7 +412,7 @@ async def submit_exploration_update(
     still-queued weaker branches when compute slots are scarce.
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
-    if explorer.switching_primary_parent:
+    if explorer.primary_parent_lock.locked():
         raise ToolError("Wait for the primary parent switch before submitting work.")
     exploration_item_id = explorer.current_exploration_item_id
     assert exploration_item_id is not None
@@ -578,9 +575,9 @@ async def switch_primary_parent(
     Switch flow:
         verify active pre-submission `exploration` step & exclusive managed checkout
             --> validate `primary_parent_id` eligibility, acyclicity, & direction hook
-            --> replace managed checkout via `replace_provisioned_workspace_from_parent`
+            --> stage the new checkout under the Explorer lock, retaining the previous tree
             --> update `parent_exploration_ids`, `provisioned_from_parent_id`, optional `target_metrics`, & `record.md`
-            --> refresh `frontier_brief.md` & report
+            --> discard the backup on commit or restore it on failure --> refresh `frontier_brief.md`
     """
     if explorer.workflow.task.should_stop:
         raise ToolError("The task has stopped; primary parent cannot be switched.")
@@ -656,19 +653,6 @@ async def switch_primary_parent(
         raise ToolError(
             f"Parent #{new_primary_id} is already the active provisioned primary parent for #{item_id}."
         )
-    if (
-        await asyncio.to_thread(
-            resolve_parent_checkout_source,
-            pool,
-            new_primary_id,
-            exclude_workspace=checkout,
-        )
-        is None
-    ):
-        raise ToolError(
-            f"Parent #{new_primary_id} has no live checkout and cannot be reconstructed cleanly from "
-            "`workspace.patch`; choose a parent with an available checkout."
-        )
 
     clean_reason = reason.strip()
     if not clean_reason:
@@ -720,9 +704,10 @@ async def switch_primary_parent(
 
     def check_selection() -> None:
         """Reject stale switches both before replacing files and immediately before commit."""
+        if cancelled:
+            raise asyncio.CancelledError
         if (
-            cancelled
-            or explorer.workflow.task.should_stop
+            explorer.workflow.task.should_stop
             or explorer.active_step_calls is not calls
             or calls.has_expected_tool_calls()
             or explorer.current_exploration_item_id != item_id
@@ -730,63 +715,47 @@ async def switch_primary_parent(
         ):
             raise ToolError("The implementation changed during the switch. Recheck this node.")
 
-    async def commit_lineage() -> None:
-        """Commit on the event loop while the worker still holds the original checkout."""
-        check_selection()
-        pool.update(
-            item_id,
-            update_fields,
-            notify=False,  # Notify only after the checkout and lineage are both committed.
-            record_entry=(
-                f"\n**Primary parent switched to `#{new_primary_id}`** "
-                f"(parents: {prior_parents} -> {updated_parents}): {clean_reason}\n"
-            ),
-        )
-
-    if explorer.switching_primary_parent:
-        raise ToolError("A primary parent switch is already in progress.")
-    check_selection()
-    loop = asyncio.get_running_loop()
-    explorer.switching_primary_parent = True
-    try:
-        replacement = asyncio.create_task(
-            asyncio.to_thread(
-                replace_provisioned_workspace_from_parent,
-                pool,
-                new_primary_id,
-                checkout,
-                commit=lambda: asyncio.run_coroutine_threadsafe(commit_lineage(), loop).result(),
+    async def replace_and_commit() -> None:
+        """Keep the checkout reserved through both filesystem phases, even if the tool is cancelled."""
+        if explorer.primary_parent_lock.locked():
+            raise ToolError("A primary parent switch is already in progress.")
+        async with explorer.primary_parent_lock:
+            check_selection()
+            replacement = await asyncio.to_thread(
+                WorkspaceReplacement.prepare, pool, new_primary_id, checkout
             )
-        )
-        try:
-            # Waiting for completion leaves the worker alive if the caller is cancelled.
-            await asyncio.wait({replacement})
-            replaced = replacement.result()
-        except asyncio.CancelledError:
-            # A worker thread cannot be cancelled. Keep the checkout reserved until it unwinds.
-            import anyio
+            if replacement is None:
+                raise ToolError(
+                    f"Failed to reprovision workspace {checkout} from primary parent #{new_primary_id}. "
+                    "Check the parent checkout or archived patch and close any open workspace handles."
+                )
+            try:
+                check_selection()
+                pool.update(
+                    item_id,
+                    update_fields,
+                    record_entry=(
+                        f"\n**Primary parent switched to `#{new_primary_id}`** "
+                        f"(parents: {prior_parents} -> {updated_parents}): {clean_reason}\n"
+                    ),
+                )
+            except BaseException:
+                await asyncio.to_thread(replacement.restore)
+                raise
+            await asyncio.to_thread(replacement.discard)
+            await explorer.workflow.refresh_frontier_brief()
 
-            cancelled = True
-            with anyio.CancelScope(shield=True):
-                cleanup = asyncio.gather(replacement, return_exceptions=True)
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        continue
-            raise
+    # A thread cannot be stopped midway through a worktree move. Shield the lock owner,
+    # veto an uncommitted switch on cancellation and let a committed one finish publishing.
+    switch = asyncio.create_task(replace_and_commit())
+    try:
+        await asyncio.shield(switch)
+    except asyncio.CancelledError:
+        cancelled = True
+        await asyncio.shield(asyncio.gather(switch, return_exceptions=True))
+        raise
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
-    finally:
-        explorer.switching_primary_parent = False
-    if not replaced:
-        raise ToolError(
-            f"Failed to reprovision workspace {checkout} from primary parent #{new_primary_id} "
-            "(previous workspace left intact; ensure no process holds open handles inside it)."
-        )
-
-    await explorer.workflow.refresh_frontier_brief()
-    explorer.workflow.request_report_refresh()
     return {
         "exploration_id": item_id,
         "primary_parent_id": new_primary_id,

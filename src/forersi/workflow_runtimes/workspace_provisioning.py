@@ -173,17 +173,22 @@ def read_git_worktree_admin_dir(checkout: Path, common_dir: Path) -> Path | None
     return None
 
 
-def repair_git_worktree(common_dir: Path, checkout: Path) -> None:
-    """Re-link a restored Git worktree at `checkout` with its repository under `common_dir`'s lock."""
-    with acquire_git_worktree_lock(common_dir), suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(
-            ["git", "-C", str(common_dir), "worktree", "repair", str(checkout)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+def repair_git_worktree(common_dir: Path, checkout: Path, *, move_from: Path | None = None) -> None:
+    """Re-link a restored worktree without allowing a prune between rename and repair."""
+    with acquire_git_worktree_lock(common_dir):
+        if move_from is not None:
+            move_from.rename(checkout)
+        try:
+            subprocess.run(
+                ["git", "-C", str(common_dir), "worktree", "repair", str(checkout)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                check=True,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+        except subprocess.SubprocessError as error:
+            raise OSError(f"Git could not repair the restored worktree at {checkout}.") from error
 
 
 @contextmanager

@@ -2851,6 +2851,7 @@ async def verify_submit_and_failure_reporting() -> None:
             ExplorationPool,
         )
         from forersi.workflow_runtimes.workspace_patches import (
+            WorkspaceReplacement,
             archive_retired_workspace,
             provision_workspace_from_parent,
             reclaim_retired_workspaces,
@@ -3061,18 +3062,51 @@ async def verify_submit_and_failure_reporting() -> None:
             reason="Rebuild cleanly from common ancestor #0.",
             explorer=ex_agent,
         )
-        await switch_primary_parent(
-            exploration_id=merge_id,
-            primary_parent_id=id_a,
-            reason="Branch A core layout preserves higher net gain.",
-            explorer=ex_agent,
-        )
+        # Hold publication at a real lock so cancellation lands after COMMIT but before the brief.
+        async with wf.report_lock, ex_agent.agent_runtime.message_lock:
+            wf.report_requested.clear()
+            switch_to_a = asyncio.create_task(
+                switch_primary_parent(
+                    exploration_id=merge_id,
+                    primary_parent_id=id_a,
+                    reason="Branch A core layout preserves higher net gain.",
+                    explorer=ex_agent,
+                )
+            )
+            await asyncio.wait_for(wf.report_requested.wait(), timeout=15.0)
+            switch_to_a.cancel()
+
+            # A missing submission can retry within the same step. Hold native delivery so an
+            # early retry would arm its next attempt without ever sending a real prompt.
+            previous_attempt = ex_agent.active_step_calls
+            assert previous_attempt is not None
+            if ex_agent.tool_submission_status(max_attempts=2) != "not_submitted":
+                raise AssertionError("Expected another implementation attempt.")
+            retry = asyncio.create_task(
+                ex_agent.send_message("Retry", expected_tool_calls=previous_attempt.expected)
+            )
+            try:
+                await asyncio.sleep(0)
+                if retry.done() or ex_agent.step_tool_calls is not previous_attempt:
+                    raise AssertionError("A retry started before the parent switch settled.")
+            finally:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
+        try:
+            await switch_to_a
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("A cancelled switch did not propagate cancellation.")
+        ex_agent.step_tool_calls = StepToolCalls(previous_attempt.expected, attempt_number=2)
         after_a = wf.exploration_pool.get(merge_id)
         merge_rec = wf.exploration_pool.exploration_record_path(
             merge_id, name=after_a.name
         ).read_text(encoding="utf-8")
         if (
             after_a.parent_exploration_ids != [id_a, id_p, id_b]
+            or ex_agent.primary_parent_lock.locked()
+            or f"#{id_a} #{id_p} #{id_b}" not in wf.frontier_brief_path.read_text(encoding="utf-8")
             or after_a.provisioned_from_parent_id != id_a
             or not (merge_ws / "a_only.py").is_file()
             or f"Primary parent switched to `#{id_a}`" not in merge_rec
@@ -3174,8 +3208,10 @@ async def verify_submit_and_failure_reporting() -> None:
         git_base_dir = git_repo_root / "0-git-base"
         git_base_dir.mkdir(parents=True, exist_ok=True)
         write_private_text(git_base_dir / "app.py", "VAL = 0\n")
+        (git_base_dir / "tracked.txt").write_bytes(b"unchanged\r\noriginal\r\n")
         for git_args in (
             ["init", "-q"],
+            ["config", "core.autocrlf", "false"],
             ["config", "user.name", "Test"],
             ["config", "user.email", "test@example.com"],
             ["add", "-A"],
@@ -3196,6 +3232,8 @@ async def verify_submit_and_failure_reporting() -> None:
         git_cand_dir = git_repo_root / "session" / "workspaces" / "1-committed"
         provision_workspace_checkout(git_base_dir, git_cand_dir)
         write_private_text(git_cand_dir / "app.py", "VAL = 42\n")
+        tracked_bytes = b"unchanged\r\nedited   \r\n"
+        (git_cand_dir / "tracked.txt").write_bytes(tracked_bytes)
         for git_args in (
             ["config", "user.name", "Test"],
             ["config", "user.email", "test@example.com"],
@@ -3221,10 +3259,30 @@ async def verify_submit_and_failure_reporting() -> None:
             git_cand_dir.exists()
             or not provision_workspace_from_parent(git_pool, git_cand_id, rebuilt_dir)
             or (rebuilt_dir / "app.py").read_text(encoding="utf-8") != "VAL = 42\n"
+            or (rebuilt_dir / "tracked.txt").read_bytes() != tracked_bytes
         ):
             raise AssertionError(
                 "Expected local git commit in retired worktree to survive patch reconstruction."
             )
+
+        # Force Git to reject the reverse move and check both sides of the worktree link.
+        git_pointer = (rebuilt_dir / ".git").read_bytes()
+        replacement = WorkspaceReplacement.prepare(git_pool, "0", rebuilt_dir)
+        if replacement is None or replacement.backup is None:
+            raise AssertionError("Expected a pending replacement of the linked worktree.")
+        git_command = ["git", "-C", str(git_base_dir), "worktree"]
+        subprocess.run([*git_command, "lock", str(replacement.backup)], check=True)
+        replacement.restore()
+        registered = subprocess.check_output([*git_command, "list", "--porcelain", "-z"])
+        if (
+            (rebuilt_dir / ".git").read_bytes() != git_pointer
+            or (rebuilt_dir / "tracked.txt").read_bytes() != tracked_bytes
+            or replacement.backup.exists()
+            or f"worktree {rebuilt_dir.resolve().as_posix()}".encode()
+            not in registered.split(b"\x00")
+        ):
+            raise AssertionError("Git rollback lost the checkout, its edits or its registration.")
+        subprocess.run([*git_command, "unlock", str(rebuilt_dir)], check=True)
 
         # Verify 2-hop retired chains (`#0 -> #1 -> #2`) reclaimed in a single pass remain
         # reconstructible across Git local commits, Git zero-diff, and plain directories.
@@ -3427,6 +3485,7 @@ async def verify_submit_and_failure_reporting() -> None:
         (no_nl_child / "append_edit.py").write_bytes(b"a1\na2\na3\n")
         (no_nl_child / "eof_only.py").write_bytes(b"only1\nonly2\n")
         (no_nl_child / "crlf_same.py").write_bytes(b"same1\r\nsame2\r\n")
+        (no_nl_child / "added.txt").write_bytes(b"new\r\nno trailing newline")
         no_nl_child_id = no_nl_pool.add(
             ExplorationItem(
                 name="No Newline Child",
@@ -3460,22 +3519,21 @@ async def verify_submit_and_failure_reporting() -> None:
         write_private_text(symlink_target / "keep.txt", "protected\n")
         symlink_dest = plain_to_git_root / "symlink-dest"
         os.symlink(symlink_target, symlink_dest)
-        from forersi.workflow_runtimes.workspace_patches import (
-            replace_provisioned_workspace_from_parent,
-        )
 
         if (
             not provision_workspace_from_parent(no_nl_pool, no_nl_child_id, rebuilt_no_nl)
             or (rebuilt_no_nl / "first_edit.py").read_bytes() != b"LINE1\nline2\nline3"
             or (rebuilt_no_nl / "append_edit.py").read_bytes() != b"a1\na2\na3\n"
             or (rebuilt_no_nl / "eof_only.py").read_bytes() != b"only1\nonly2\n"
+            or (rebuilt_no_nl / "crlf_same.py").read_bytes() != b"same1\r\nsame2\r\n"
+            or (rebuilt_no_nl / "added.txt").read_bytes() != b"new\r\nno trailing newline"
             or not provision_workspace_from_parent(no_nl_pool, zero_diff_id, rebuilt_zero_diff)
             or (rebuilt_zero_diff / "first_edit.py").read_bytes() != original_bytes
             or provision_workspace_checkout(no_nl_base, symlink_dest, overwrite_non_empty=True)
             or provision_workspace_from_parent(
                 no_nl_pool, "0", symlink_dest, overwrite_non_empty=True
             )
-            or replace_provisioned_workspace_from_parent(no_nl_pool, "0", symlink_dest)
+            or WorkspaceReplacement.prepare(no_nl_pool, "0", symlink_dest) is not None
             or (symlink_target / "keep.txt").read_text(encoding="utf-8") != "protected\n"
         ):
             raise AssertionError(

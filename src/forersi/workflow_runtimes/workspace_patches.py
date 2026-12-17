@@ -11,15 +11,16 @@ import shutil
 import subprocess
 import tempfile
 from collections import deque
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_bytes
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -47,11 +48,11 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import SharedCache
 
 __all__ = [
+    "WorkspaceReplacement",
     "apply_archived_workspace_patch",
     "archive_retired_workspace",
     "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
-    "replace_provisioned_workspace_from_parent",
     "resolve_parent_checkout_source",
 ]
 
@@ -88,125 +89,111 @@ class ArchivedPatchMetadata:
 # ------------------------------------------------------------------
 
 
-def replace_provisioned_workspace_from_parent(
-    pool: ExplorationPool,
-    parent_id: str,
-    dest_workspace: Path,
-    *,
-    commit: Callable[[], None] | None = None,
-) -> bool:
-    """Replace `dest_workspace` with a clean checkout of `parent_id`, restoring the old tree on failure.
+@dataclass(frozen=True)
+class WorkspaceReplacement:
+    """Hold the prior checkout until its replacement and corresponding lineage have committed."""
 
-    Called by `switch_primary_parent` so failed provisioning, OS file-lock conflicts, or Git
-    worktrees with initialized submodules never leave an active candidate without its workspace.
-
-    Keep the backup until the caller has committed the corresponding lineage update.
-
-    Replacement flow:
-        check `dest_workspace`
-            +-- absent              --> `provision_workspace_from_parent`
-            +-- linked git worktree --> locked `git worktree move dest backup`
-            |       +-- failed (e.g. submodules) --> backup worktree admin dir & `dest.rename(backup)`
-            |       --> `provision_workspace_from_parent(dest)`
-            |           +-- ok   --> remove `backup`/admin backup & prune worktrees
-            |           +-- fail --> clean `dest`, restore admin dir + move/rename `backup` back & repair
-            +-- plain / standalone  --> `dest.rename(backup)`
-                                        --> `provision_workspace_from_parent(dest)`
-                                            +-- ok   --> remove `backup`
-                                            +-- fail --> clean `dest`, rename `backup` back --> False
-    """
-    if dest_workspace.is_symlink():
-        return False
-    resolved_dest = dest_workspace.resolve()
-    if not resolved_dest.exists():
-        committed = False
-        try:
-            if not provision_workspace_from_parent(pool, parent_id, resolved_dest):
-                return False
-            if commit:
-                commit()
-            committed = True
-            return True
-        finally:
-            if not committed and resolved_dest.exists():
-                remove_provisioned_workspace(resolved_dest)
-
-    suffix = uuid4().hex[:8]
-    backup_workspace = resolved_dest.with_name(f".{resolved_dest.name}.switch-backup-{suffix}")
-    old_common_dir = (
-        resolve_git_common_dir(resolved_dest) if (resolved_dest / ".git").is_file() else None
-    )
-    moved_via_git = False
-    old_admin_dir: Path | None = None
+    checkout: Path
+    backup: Path | None = None
+    common_dir: Path | None = None
+    admin_dir: Path | None = None
     admin_backup: Path | None = None
 
-    if old_common_dir is not None and move_git_worktree(
-        old_common_dir, resolved_dest, backup_workspace
-    ):
-        moved_via_git = True
-    else:
-        if old_common_dir is not None:
-            old_admin_dir = read_git_worktree_admin_dir(resolved_dest, old_common_dir)
-            if old_admin_dir is not None:
-                admin_backup = resolved_dest.with_name(
-                    f".{resolved_dest.name}.switch-admin-{suffix}"
-                )
-                try:
-                    shutil.copytree(old_admin_dir, admin_backup)
-                except OSError:
-                    remove_directory_tree(admin_backup, ignore_errors=True)
-                    return False
+    @classmethod
+    def prepare(
+        cls, pool: ExplorationPool, parent_id: str, dest_workspace: Path
+    ) -> WorkspaceReplacement | None:
+        """Install a new checkout and return the pending replacement for the caller to settle.
+
+        Replacement flow:
+            resolve the parent --> move aside the old checkout --> provision the new tree
+                +-- failure --> restore the old tree and Git metadata
+                +-- success --> retain the backup until discard() or restore()
+        """
+        if dest_workspace.is_symlink():
+            return None
+        checkout = dest_workspace.resolve()
+        source = resolve_parent_checkout_source(pool, parent_id, exclude_workspace=checkout)
+        if source is None or (checkout.exists() and not checkout.is_dir()):
+            return None
+        replacement = cls.move_aside(checkout)
+        if replacement is None:
+            return None
+        ready = False
         try:
-            resolved_dest.rename(backup_workspace)
-        except OSError:
-            if admin_backup is not None:
+            ready = provision_resolved_checkout(source, checkout)
+            return replacement if ready else None
+        finally:
+            if not ready:
+                replacement.restore()
+
+    def discard(self) -> None:
+        """Release the previous tree after the caller has committed the replacement."""
+        if self.backup is not None:
+            remove_directory_tree(self.backup, ignore_errors=True)
+        if self.admin_backup is not None:
+            remove_directory_tree(self.admin_backup, ignore_errors=True)
+        if self.common_dir is not None:
+            prune_git_common_dir(self.common_dir)
+
+    def restore(self) -> None:
+        """Roll back a failed switch, retaining recovery files if the OS refuses restoration."""
+        if self.checkout.exists():
+            remove_provisioned_workspace(self.checkout)
+        if self.checkout.exists():
+            raise OSError(f"Cannot clear {self.checkout} for rollback. Backup: {self.backup}")
+        if self.backup is None:
+            return
+        if self.common_dir is None:
+            self.backup.rename(self.checkout)
+        elif self.admin_dir is not None and self.admin_backup is not None:
+            # The saved registration still points at the original name. Do not let a
+            # concurrent prune see that registration until its checkout is back in place.
+            with acquire_git_worktree_lock(self.common_dir):
+                if self.admin_dir.exists():
+                    remove_directory_tree(self.admin_dir)
+                shutil.copytree(self.admin_backup, self.admin_dir)
+                self.backup.rename(self.checkout)
+            remove_directory_tree(self.admin_backup, ignore_errors=True)
+        elif not move_git_worktree(self.common_dir, self.backup, self.checkout):
+            # A locked worktree can still be renamed at the filesystem level.
+            repair_git_worktree(self.common_dir, self.checkout, move_from=self.backup)
+
+    @classmethod
+    def move_aside(cls, checkout: Path) -> WorkspaceReplacement | None:
+        """Save a linked Git worktree, standalone checkout, plain directory or absent destination."""
+        if not checkout.exists():
+            return cls(checkout)
+        suffix = uuid4().hex[:8]
+        backup = checkout.with_name(f".{checkout.name}.switch-backup-{suffix}")
+        if not (checkout / ".git").is_file():
+            try:
+                checkout.rename(backup)
+            except OSError:
+                return None
+            return cls(checkout, backup)
+
+        common_dir = resolve_git_common_dir(checkout)
+        if common_dir is None:
+            return None
+        if move_git_worktree(common_dir, checkout, backup):
+            return cls(checkout, backup, common_dir)
+
+        # Worktrees with submodules may require a filesystem rename. Preserve their admin
+        # directory before Git can reuse its name for the replacement checkout.
+        with acquire_git_worktree_lock(common_dir):
+            admin_dir = read_git_worktree_admin_dir(checkout, common_dir)
+            if admin_dir is None:
+                return None
+            admin_backup = checkout.with_name(f".{checkout.name}.switch-admin-{suffix}")
+            try:
+                shutil.copytree(admin_dir, admin_backup)
+                checkout.rename(backup)
+            except OSError:
                 remove_directory_tree(admin_backup, ignore_errors=True)
-            return False
-        if old_common_dir is not None and old_admin_dir is not None:
-            with acquire_git_worktree_lock(old_common_dir):
-                remove_directory_tree(old_admin_dir, ignore_errors=True)
-
-    failure = None
-    try:
-        replaced = provision_workspace_from_parent(pool, parent_id, resolved_dest)
-        if replaced and commit:
-            commit()
-    except BaseException as error:
-        failure = error
-        replaced = False
-    if replaced:
-        remove_directory_tree(backup_workspace, ignore_errors=True)
-        if admin_backup is not None:
-            remove_directory_tree(admin_backup, ignore_errors=True)
-        if old_common_dir is not None:
-            prune_git_common_dir(old_common_dir)
-        return True
-
-    if resolved_dest.exists():
-        remove_provisioned_workspace(resolved_dest)
-    if moved_via_git and old_common_dir is not None:
-        move_git_worktree(old_common_dir, backup_workspace, resolved_dest)
-    else:
-        if (
-            old_common_dir is not None
-            and old_admin_dir is not None
-            and admin_backup is not None
-            and admin_backup.is_dir()
-        ):
-            with acquire_git_worktree_lock(old_common_dir):
-                if old_admin_dir.exists():
-                    remove_directory_tree(old_admin_dir, ignore_errors=True)
-                with suppress(OSError):
-                    shutil.copytree(admin_backup, old_admin_dir)
-        with suppress(OSError):
-            backup_workspace.rename(resolved_dest)
-        if old_common_dir is not None and resolved_dest.is_dir():
-            repair_git_worktree(old_common_dir, resolved_dest)
-    if admin_backup is not None:
-        remove_directory_tree(admin_backup, ignore_errors=True)
-    if failure is not None:
-        raise failure
-    return False
+                return None
+            remove_directory_tree(admin_dir, ignore_errors=True)
+        return cls(checkout, backup, common_dir, admin_dir, admin_backup)
 
 
 def provision_workspace_from_parent(
@@ -218,9 +205,8 @@ def provision_workspace_from_parent(
 ) -> bool:
     """Materialize `dest_workspace` from `parent_id`'s live checkout or reconstructed `workspace.patch`.
 
-    Called by `ExplorationSubflow.ensure_candidate_workspace_provisioned` and
-    `replace_provisioned_workspace_from_parent`. Cleans up `dest_workspace` if applying an archived
-    patch fails.
+    Called by `ExplorationSubflow.ensure_candidate_workspace_provisioned` when the candidate
+    has no existing work to retain.
     """
     if dest_workspace.is_symlink():
         return False
@@ -228,6 +214,15 @@ def provision_workspace_from_parent(
     source = resolve_parent_checkout_source(pool, parent_id, exclude_workspace=resolved_dest)
     if source is None:
         return False
+    return provision_resolved_checkout(
+        source, resolved_dest, overwrite_non_empty=overwrite_non_empty
+    )
+
+
+def provision_resolved_checkout(
+    source: tuple[Path, Path | None], resolved_dest: Path, *, overwrite_non_empty: bool = False
+) -> bool:
+    """Copy a resolved parent and remove any incomplete checkout if patch replay fails."""
     source_checkout, patch_path = source
     if not provision_workspace_checkout(
         source_checkout,
@@ -487,8 +482,7 @@ def archive_retired_workspace(
         checkout_is_populated = is_populated_checkout_directory(checkout)
         checkout_root = checkout.resolve()
         status_header = ""
-        diff_blocks: list[str] = []
-        budget_bytes = 0
+        diff_blocks: list[bytes] = []
         untracked_rel_paths: list[str] = []
 
         resolved_base = (
@@ -557,15 +551,14 @@ def archive_retired_workspace(
                         "core.quotepath=false",
                         "-C",
                         str(checkout_root),
+                        "-c",
+                        "core.autocrlf=false",
                         "diff",
                         diff_target,
                         "--no-ext-diff",
                     ],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     timeout=10,
                     check=False,
                     creationflags=BACKGROUND_PROCESS_FLAGS,
@@ -586,10 +579,9 @@ def archive_retired_workspace(
                     check=False,
                     creationflags=BACKGROUND_PROCESS_FLAGS,
                 )
-                if diff_proc.stdout.strip():
-                    tracked_diff = diff_proc.stdout.rstrip() + "\n"
-                    diff_blocks.append(tracked_diff)
-                    budget_bytes += len(tracked_diff.encode("utf-8"))
+                # Diff payloads contain file bytes, including CRs and trailing spaces in the last hunk.
+                if diff_proc.stdout:
+                    diff_blocks.extend(split_git_diff_blocks(diff_proc.stdout))
                 if ls_proc.returncode == 0 and ls_proc.stdout:
                     for raw_entry in ls_proc.stdout.split(b"\x00"):
                         if not raw_entry:
@@ -638,7 +630,6 @@ def archive_retired_workspace(
                         header_parts.append(f"# git diff --name-status\n{committed_status}")
                     if header_parts:
                         status_header = "\n".join(header_parts) + "\n"
-                        budget_bytes += len(status_header.encode("utf-8"))
                 elif (
                     checkout_is_populated
                     and valid_base_checkout is not None
@@ -648,7 +639,6 @@ def archive_retired_workspace(
                     and ls_proc.returncode == 0
                 ):
                     status_header = f"# base-git-head: {diff_base_head}\n# clean-checkout: true\n"
-                    budget_bytes += len(status_header.encode("utf-8"))
 
         if (not (checkout_root / ".git").exists() or use_parent_dir_diff) and (
             valid_base_checkout is not None
@@ -656,7 +646,6 @@ def archive_retired_workspace(
             base_files = set(list_workspace_relative_paths(valid_base_checkout))
             current_files = set(list_workspace_relative_paths(checkout_root))
             status_lines: list[str] = []
-            parent_diffs: list[str] = []
             skipped_diff_entry = False
             for rel_str in sorted(base_files | current_files):
                 in_base = rel_str in base_files
@@ -666,11 +655,8 @@ def archive_retired_workspace(
                     if old_entry is None:
                         skipped_diff_entry = True
                         continue
-                    old_text, old_exec = old_entry
                     status_lines.append(f"D  {rel_str}")
-                    parent_diffs.append(
-                        format_deleted_file_diff(rel_str, old_text, executable=old_exec)
-                    )
+                    diff_blocks.append(format_workspace_file_diff(rel_str, old_entry, None))
                 elif not in_base and in_current:
                     status_lines.append(f"A  {rel_str}")
                     untracked_rel_paths.append(rel_str)
@@ -700,58 +686,37 @@ def archive_retired_workspace(
                     if old_entry is None or new_entry is None:
                         skipped_diff_entry = True
                         continue
-                    old_text, old_exec = old_entry
-                    new_text, new_exec = new_entry
-                    old_norm = old_text.replace("\r\n", "\n")
-                    new_norm = new_text.replace("\r\n", "\n")
-                    if old_norm == new_norm and old_exec == new_exec:
-                        continue
                     status_lines.append(f"M  {rel_str}")
-                    parent_diffs.append(
-                        format_modified_file_diff(
-                            rel_str,
-                            old_norm,
-                            new_norm,
-                            old_executable=old_exec,
-                            new_executable=new_exec,
-                        )
-                    )
+                    diff_blocks.append(format_workspace_file_diff(rel_str, old_entry, new_entry))
             if status_lines:
                 base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
                 status_header = (
                     f"{base_prefix}# workspace diff vs parent\n" + "\n".join(status_lines) + "\n"
                 )
-                budget_bytes += len(status_header.encode("utf-8"))
             elif (
                 checkout_is_populated
                 and not skipped_diff_entry
-                and not parent_diffs
+                and not diff_blocks
                 and not untracked_rel_paths
             ):
                 base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
                 status_header = f"{base_prefix}# clean-checkout: true\n"
-                budget_bytes += len(status_header.encode("utf-8"))
-            if parent_diffs:
-                joined_parent = "".join(parent_diffs)
-                diff_blocks.append(joined_parent)
-                budget_bytes += len(joined_parent.encode("utf-8"))
         elif not (checkout_root / ".git").exists():
             untracked_rel_paths.extend(list_workspace_relative_paths(checkout_root))
 
-        truncation_marker = "\n# [truncated]\n"
-        reserved_bytes = (1 if status_header else 0) + len(truncation_marker.encode("utf-8"))
+        # Bound the archive at file boundaries. A truncated patch is only a human-readable record.
+        truncation_marker = b"\n# [truncated]\n"
+        header = status_header.encode("utf-8")
+        reserved_bytes = (1 if header else 0) + len(truncation_marker)
+        budget_bytes = len(header)
         truncated_early = False
-        if tracked_blocks := list(diff_blocks):
-            diff_blocks.clear()
-            budget_bytes = len(status_header.encode("utf-8")) if status_header else 0
-            for full_tracked in tracked_blocks:
-                for file_patch in split_git_diff_blocks(full_tracked):
-                    entry_bytes = len(file_patch.encode("utf-8"))
-                    if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
-                        truncated_early = True
-                        continue
-                    diff_blocks.append(file_patch)
-                    budget_bytes += entry_bytes
+        included_blocks: list[bytes] = []
+        for file_patch in diff_blocks:
+            if budget_bytes + len(file_patch) + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+                truncated_early = True
+                continue
+            included_blocks.append(file_patch)
+            budget_bytes += len(file_patch)
         for rel_str in untracked_rel_paths:
             if budget_bytes + reserved_bytes >= MAX_ARCHIVED_DIFF_BYTES:
                 truncated_early = True
@@ -768,33 +733,24 @@ def archive_retired_workspace(
             entry_data = read_utf8_archive_file(checkout_root, rel_str)
             if entry_data is None:
                 continue
-            text, executable = entry_data
-            patch_entry = format_untracked_file_diff(rel_str, text, executable=executable)
-            entry_bytes = len(patch_entry.encode("utf-8"))
-            if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+            patch_entry = format_workspace_file_diff(rel_str, None, entry_data)
+            if budget_bytes + len(patch_entry) + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
                 truncated_early = True
                 continue
-            diff_blocks.append(patch_entry)
-            budget_bytes += entry_bytes
+            included_blocks.append(patch_entry)
+            budget_bytes += len(patch_entry)
 
-        if status_header and diff_blocks:
-            combined = f"{status_header}\n{''.join(diff_blocks)}"
-        elif diff_blocks:
-            combined = "".join(diff_blocks)
-        elif status_header:
-            combined = status_header
-        else:
+        if not header and not included_blocks:
             return
-
-        encoded = combined.encode("utf-8")
-        if len(encoded) > MAX_ARCHIVED_DIFF_BYTES:
-            limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker.encode("utf-8"))
-            combined = (
-                encoded[:limit].decode("utf-8", errors="ignore").rstrip("\n") + truncation_marker
-            )
-        elif truncated_early:
-            combined = combined.rstrip("\n") + truncation_marker
-        write_private_text(patch_file, combined, newline="\n")
+        separator = b"\n" if header and included_blocks else b""
+        combined = header + separator + b"".join(included_blocks)
+        if len(combined) > MAX_ARCHIVED_DIFF_BYTES:
+            limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker)
+            combined = combined[:limit].decode("utf-8", errors="ignore").encode("utf-8")
+            truncated_early = True
+        if truncated_early:
+            combined = combined.rstrip(b"\n") + truncation_marker
+        write_private_bytes(patch_file, combined)
 
 
 def apply_archived_workspace_patch(
@@ -945,30 +901,6 @@ def resolve_reclaim_base_checkout(
     return None, None
 
 
-def run_archived_patch(
-    checkout: Path, diff_body: str, *, check_only: bool = False
-) -> subprocess.CompletedProcess[bytes]:
-    """Pass the exact same UTF-8 diff to Git for checks and replay, avoiding Windows stdin translation."""
-    command = ["git", "-C", str(checkout)]
-    env = None
-    if not (checkout / ".git").exists():
-        # Plain-tree archives normalize line endings. Ignore machine-specific checkout settings.
-        command.extend(["-c", "core.autocrlf=input"])
-        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(checkout.parent.resolve())}
-    command.append("apply")
-    if check_only:
-        command.append("--check")
-    return subprocess.run(
-        [*command, "--whitespace=nowarn", "-"],
-        input=diff_body.encode("utf-8"),
-        capture_output=True,
-        env=env,
-        timeout=15 if check_only else 30,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
-
-
 def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) -> bool:
     """Return True if `patch_file` applies cleanly (`git apply --check`) onto `base_checkout`."""
     if not is_populated_checkout_directory(base_checkout):
@@ -998,7 +930,7 @@ def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) ->
     return can_apply_patch_to_git_head(resolved, diff_body)
 
 
-def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: str) -> bool:
+def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: bytes) -> bool:
     """Return True if `diff_body` applies cleanly onto a temporary detached worktree at `HEAD`."""
     common_dir = resolve_git_common_dir(repo_checkout)
     if common_dir is None:
@@ -1032,6 +964,34 @@ def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: str) -> bool:
         return False
     finally:
         remove_provisioned_workspace(temp_worktree, repo_checkout)
+
+
+def run_archived_patch(
+    checkout: Path, diff_body: bytes, *, check_only: bool = False
+) -> subprocess.CompletedProcess[bytes]:
+    """Check and replay the same bytes, independent of the host's checkout newline defaults."""
+    env = None
+    if not (checkout / ".git").exists():
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(checkout.parent.resolve())}
+    arguments = ["apply", "--whitespace=nowarn"]
+    if check_only:
+        arguments.append("--check")
+
+    def apply(autocrlf: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", str(checkout), "-c", f"core.autocrlf={autocrlf}", *arguments, "-"],
+            input=diff_body,
+            capture_output=True,
+            env=env,
+            timeout=15 if check_only else 30,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+
+    result = apply("false")
+    # A Windows checkout of an LF blob (or a legacy LF-normalized archive) can have CRLF
+    # on disk. Only retry a failed match, normalizing the base without rewriting additions.
+    return result if result.returncode == 0 else apply("input")
 
 
 def reset_git_checkout_to_head(checkout: Path) -> None:
@@ -1092,23 +1052,22 @@ def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
     )
 
 
-def extract_archived_patch_diff(patch_file: Path) -> str | None:
-    """Extract the untruncated `diff --git ...` body from an archived `workspace.patch` file."""
+def extract_archived_patch_diff(patch_file: Path) -> bytes | None:
+    """Extract untruncated diff bytes without applying universal newline translation."""
     if not patch_file.is_file() or patch_file.is_symlink():
         return None
     try:
-        raw = patch_file.read_text(encoding="utf-8")
+        raw = patch_file.read_bytes()
     except OSError:
         return None
-    if not raw or "\n# [truncated]" in raw or raw.rstrip().endswith("# [truncated]"):
+    if b"\n# [truncated]" in raw:
         return None
-    if raw.startswith("diff --git "):
-        return raw if raw.endswith("\n") else f"{raw}\n"
-    diff_start = raw.find("\ndiff --git ")
-    if diff_start < 0:
-        return None
-    diff_body = raw[diff_start + 1 :]
-    return diff_body if diff_body.endswith("\n") else f"{diff_body}\n"
+    if not raw.startswith(b"diff --git "):
+        diff_start = raw.find(b"\ndiff --git ")
+        if diff_start < 0:
+            return None
+        raw = raw[diff_start + 1 :]
+    return raw if raw.endswith(b"\n") else raw + b"\n"
 
 
 # ------------------------------------------------------------------
@@ -1208,13 +1167,11 @@ def read_utf8_archive_file(root: Path, rel_str: str) -> tuple[str, bool] | None:
     return text, (os.name != "nt" and bool(file_stat.st_mode & 0o111))
 
 
-def split_git_diff_blocks(tracked_diff: str) -> list[str]:
+def split_git_diff_blocks(tracked_diff: bytes) -> list[bytes]:
     """Split `git diff` output into complete per-file unified diff blocks."""
-    if not tracked_diff:
-        return []
-    blocks: list[str] = []
+    blocks: list[bytes] = []
     start = 0
-    marker = "\ndiff --git "
+    marker = b"\ndiff --git "
     while (pos := tracked_diff.find(marker, start)) != -1:
         blocks.append(tracked_diff[start : pos + 1])
         start = pos + 1
@@ -1222,87 +1179,37 @@ def split_git_diff_blocks(tracked_diff: str) -> list[str]:
     return blocks
 
 
-def format_untracked_file_diff(rel_posix: str, text: str, *, executable: bool = False) -> str:
-    """Format a `git apply`-compatible unified new-file diff for `rel_posix`."""
-    mode = "100755" if executable else "100644"
-    a_path = format_git_patch_path("a", rel_posix)
-    b_path = format_git_patch_path("b", rel_posix)
-    header = f"diff --git {a_path} {b_path}\nnew file mode {mode}\n"
-    normalized = text.replace("\r\n", "\n")
-    if not normalized:
-        return header
-    has_trailing_newline = normalized.endswith("\n")
-    lines = normalized[:-1].split("\n") if has_trailing_newline else normalized.split("\n")
-    count_spec = "1" if len(lines) == 1 else f"1,{len(lines)}"
-    body = "".join(f"+{line}\n" for line in lines)
-    if not has_trailing_newline:
-        body += "\\ No newline at end of file\n"
-    return f"{header}--- /dev/null\n+++ {b_path}\n@@ -0,0 +{count_spec} @@\n{body}"
-
-
-def format_deleted_file_diff(rel_posix: str, text: str, *, executable: bool = False) -> str:
-    """Format a `git apply`-compatible unified deleted-file diff for `rel_posix`."""
-    mode = "100755" if executable else "100644"
-    a_path = format_git_patch_path("a", rel_posix)
-    b_path = format_git_patch_path("b", rel_posix)
-    header = f"diff --git {a_path} {b_path}\ndeleted file mode {mode}\n"
-    normalized = text.replace("\r\n", "\n")
-    if not normalized:
-        return header
-    has_trailing_newline = normalized.endswith("\n")
-    lines = normalized[:-1].split("\n") if has_trailing_newline else normalized.split("\n")
-    count_spec = "1" if len(lines) == 1 else f"1,{len(lines)}"
-    body = "".join(f"-{line}\n" for line in lines)
-    if not has_trailing_newline:
-        body += "\\ No newline at end of file\n"
-    return f"{header}--- {a_path}\n+++ /dev/null\n@@ -{count_spec} +0,0 @@\n{body}"
-
-
-def format_modified_file_diff(
-    rel_posix: str,
-    old_text: str,
-    new_text: str,
-    *,
-    old_executable: bool = False,
-    new_executable: bool = False,
-) -> str:
-    """Format a `git apply`-compatible unified modified-file diff for `rel_posix`."""
+def format_workspace_file_diff(
+    rel_posix: str, before: tuple[str, bool] | None, after: tuple[str, bool] | None
+) -> bytes:
+    """Format an added, removed or modified UTF-8 file, preserving line endings and mode."""
     a_path = format_git_patch_path("a", rel_posix)
     b_path = format_git_patch_path("b", rel_posix)
     header = f"diff --git {a_path} {b_path}\n"
-    if old_executable != new_executable:
-        old_mode = "100755" if old_executable else "100644"
-        new_mode = "100755" if new_executable else "100644"
+    old_text, old_executable = before or ("", False)
+    new_text, new_executable = after or ("", False)
+    old_mode = "100755" if old_executable else "100644"
+    new_mode = "100755" if new_executable else "100644"
+    if before is None:
+        header += f"new file mode {new_mode}\n"
+        a_path = "/dev/null"
+    elif after is None:
+        header += f"deleted file mode {old_mode}\n"
+        b_path = "/dev/null"
+    elif old_mode != new_mode:
         header += f"old mode {old_mode}\nnew mode {new_mode}\n"
-    old_norm = old_text.replace("\r\n", "\n")
-    new_norm = new_text.replace("\r\n", "\n")
-    if old_norm == new_norm:
-        return header
-    hunks = list(
-        difflib.unified_diff(
-            split_normalized_diff_lines(old_norm),
-            split_normalized_diff_lines(new_norm),
-            fromfile=a_path,
-            tofile=b_path,
-            lineterm="\n",
-        )
+
+    # Split strictly on LF. A CR belongs to the file payload, including in a CRLF line.
+    hunks = difflib.unified_diff(
+        StringIO(old_text, newline="\n").readlines(),
+        StringIO(new_text, newline="\n").readlines(),
+        fromfile=a_path,
+        tofile=b_path,
     )
-    if not hunks:
-        return header
-    adjusted = [
+    body = "".join(
         line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in hunks
-    ]
-    return header + "".join(adjusted)
-
-
-def split_normalized_diff_lines(normalized: str) -> list[str]:
-    """Split LF-normalized text strictly on `'\\n'`, keeping `'\\n'` only on terminated lines."""
-    if not normalized:
-        return []
-    parts = normalized.split("\n")
-    if parts[-1] == "":
-        return [f"{part}\n" for part in parts[:-1]]
-    return [*[f"{part}\n" for part in parts[:-1]], parts[-1]]
+    )
+    return (header + body).encode("utf-8")
 
 
 def format_git_patch_path(prefix: str, rel_posix: str) -> str:

@@ -10,10 +10,13 @@ external research, and probe findings compound over the session, reading `fronti
 `shared/`, and `knowledge_base/` via native file tools and submitting typed metadata via MCP tools.
 """
 
+import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from forersi.agent_runtimes.base_runtime import MessageDeliveryMode
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     register_agent_tool,
@@ -72,7 +75,7 @@ class ExplorerAgent(BaseAgent):
         self.workspaces_directory = workflow.workspaces_directory
         self.drafts_directory = workflow.workflow_runtime_directory / "drafts"
         self.current_exploration_item_id: str | None = None
-        self.switching_primary_parent = False
+        self.primary_parent_lock = asyncio.Lock()
         self.required_parent_exploration_id: str | None = None
         self.reported_no_viable_direction = False
         self.record_draft_path: Path | None = None
@@ -262,15 +265,51 @@ class ExplorerAgent(BaseAgent):
             self.workflow.exploration_pool.ancestor_ids(exploration_item_id),
             key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
         )
-        return await self.request_step(
-            "exploration",
-            submit_exploration_update,
-            record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-record.md",
-            spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
-            feedback=feedback,
-            exploration_item_id=exploration_item_id,
-            ancestor_ids=ancestors,
+        try:
+            return await self.request_step(
+                "exploration",
+                submit_exploration_update,
+                record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-record.md",
+                spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
+                feedback=feedback,
+                exploration_item_id=exploration_item_id,
+                ancestor_ids=ancestors,
+            )
+        finally:
+            # A tool request may still be provisioning a checkout after its native turn exits.
+            # Disarm it before the subflow can retire, reclaim or reassign this item.
+            await self.drain_primary_parent_switch()
+
+    async def send_message(
+        self,
+        message: str,
+        mode: MessageDeliveryMode = "queue",
+        *,
+        expected_tool_calls: ExpectedToolCalls | None = None,
+        completion_check: Callable[[], bool] | None = None,
+    ) -> None:
+        """Wait for the previous checkout to settle before a retry can edit it with native tools."""
+        if mode == "queue" and self.primary_parent_lock.locked():
+            await self.drain_primary_parent_switch()
+        await super().send_message(
+            message,
+            mode,
+            expected_tool_calls=expected_tool_calls,
+            completion_check=completion_check,
         )
+
+    async def close(self) -> None:
+        """Finish any pending checkout rollback before failover releases this Explorer."""
+        await self.drain_primary_parent_switch()
+        await super().close()
+
+    async def drain_primary_parent_switch(self) -> None:
+        """Disarm a late tool call and wait until its workspace has been committed or restored."""
+        # Settled attempts carry the retry count used by BaseAgent.send_message.
+        if self.active_step_calls is not None:
+            self.step_tool_calls = None
+        async with self.primary_parent_lock:
+            pass
 
     async def conclude_exploration(
         self, exploration_item_id: str, feedback: str | None
