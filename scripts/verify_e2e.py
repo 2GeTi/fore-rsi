@@ -1969,6 +1969,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
     verify_windows_launcher_resolution()
+    verify_atomic_replace_retry()
 
     quota_err, quota_delay = classify_turn_error(
         "explorers/explorer-1", RuntimeError("Error: credit balance is too low (HTTP 402)")
@@ -20621,6 +20622,121 @@ def verify_windows_launcher_resolution() -> None:
                     os.environ.pop("CODEX_INSTALL_DIR", None)
                 else:
                     os.environ["CODEX_INSTALL_DIR"] = prev_install
+
+
+def verify_atomic_replace_retry() -> None:
+    """Verify atomic replacement survives concurrent Windows read handles and cleans up staging files."""
+    from forersi.agent_runtimes.antigravity.native_status import atomic_write_json, persist_id_file
+    from forersi.sessions.remote_responder import write_atomic_remote_bytes
+    from forersi.utils.paths import replace_path, write_private_bytes, write_private_text
+
+    with tempfile.TemporaryDirectory(prefix="frsi-atomic-replace-") as tmp:
+        root = Path(tmp).resolve()
+        cases = (
+            (
+                root / "checkpoint.json",
+                lambda path: write_private_text(path, '{"round": 1}\n', newline="\n"),
+                b'{"round": 1}\n',
+            ),
+            (
+                root / "snapshot.bin",
+                lambda path: write_private_bytes(path, b"updated"),
+                b"updated",
+            ),
+            (
+                root / "status.json",
+                lambda path: atomic_write_json(path, {"state": "idle"}),
+                b'{"state": "idle"}',
+            ),
+            (root / "member.id", lambda path: persist_id_file(path, "conv-1"), b"conv-1\n"),
+            (
+                root / "remote.json",
+                lambda path: write_atomic_remote_bytes(path, b'{"rev": 1}\n'),
+                b'{"rev": 1}\n',
+            ),
+        )
+        # Hold a real OS read handle (`WinError 5` on Windows) while each atomic writer overwrites.
+        for target_path, writer_call, expected_bytes in cases:
+            target_path.write_bytes(b"seed")
+            opened = threading.Event()
+
+            def hold_reader(path: Path = target_path, ready: threading.Event = opened) -> None:
+                with path.open("rb"):
+                    ready.set()
+                    time.sleep(0.08)
+
+            holder = threading.Thread(target=hold_reader, daemon=True)
+            holder.start()
+            if not opened.wait(timeout=5.0):
+                raise AssertionError(f"Reader thread failed to open {target_path}.")
+            try:
+                writer_call(target_path)
+            finally:
+                holder.join(timeout=5.0)
+            actual = target_path.read_bytes()
+            if target_path.name == "member.id":
+                actual = actual.replace(b"\r\n", b"\n")
+            if actual != expected_bytes:
+                raise AssertionError(f"Atomic writer mismatch for {target_path.name}: {actual!r}")
+
+        # Stress real concurrent JSON reads against repeated atomic checkpoint rewrites.
+        text_target = cases[0][0]
+        stop_reading = threading.Event()
+        read_errors: list[BaseException] = []
+
+        def read_loop() -> None:
+            while not stop_reading.is_set():
+                try:
+                    parsed = json.loads(text_target.read_text(encoding="utf-8"))
+                    if not isinstance(parsed, dict) or "round" not in parsed:
+                        raise AssertionError(f"Corrupt concurrent JSON snapshot: {parsed!r}")
+                except PermissionError:
+                    continue
+                except BaseException as exc:
+                    read_errors.append(exc)
+                    return
+
+        reader = threading.Thread(target=read_loop, daemon=True)
+        reader.start()
+        try:
+            for iteration in range(2, 42):
+                write_private_text(
+                    text_target, json.dumps({"round": iteration}) + "\n", newline="\n"
+                )
+        finally:
+            stop_reading.set()
+            reader.join(timeout=5.0)
+        if read_errors:
+            raise AssertionError(f"Concurrent JSON reader failed: {read_errors[0]!r}")
+
+        # Verify direct `replace_path` and clean staging teardown on non-empty directory errors.
+        direct_source, direct_dest = root / "direct.tmp", root / "direct.txt"
+        direct_source.write_text("ok", encoding="utf-8")
+        replace_path(direct_source, direct_dest)
+        if direct_dest.read_text(encoding="utf-8") != "ok" or direct_source.exists():
+            raise AssertionError("Direct `replace_path` did not move source onto destination.")
+
+        non_empty_dir = root / "occupied-dir"
+        non_empty_dir.mkdir()
+        (non_empty_dir / "keep.txt").write_text("keep", encoding="utf-8")
+        mismatch_started = time.monotonic()
+        try:
+            write_private_text(non_empty_dir, "should-fail")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected `write_private_text` onto non-empty directory to fail.")
+        if time.monotonic() - mismatch_started >= 0.5:
+            raise AssertionError(
+                "Expected file-over-directory replacement to fast-fail without sleeping."
+            )
+
+        expected_entries = {path.name for path, _, _ in cases} | {"direct.txt", "occupied-dir"}
+        remaining = {entry.name for entry in root.iterdir()}
+        if remaining != expected_entries:
+            raise AssertionError(
+                f"Leftover staging files after atomic replace checks: {sorted(remaining - expected_entries)}"
+            )
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

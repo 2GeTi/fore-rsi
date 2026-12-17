@@ -99,20 +99,26 @@ async def prepare_progress_runtime(
             f"sys.path[:] = [entry for entry in sys.path if entry not in {editable_roots!r}]\n"
         )
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with NamedTemporaryFile(dir=target.parent, delete_on_close=False) as staged:
-        with ZipFile(staged, "w") as archive:
-            for source, arcname in sources:
-                archive.write(source, arcname)
-            archive.writestr(
-                "__main__.py",
-                bootstrap
-                + (
-                    "from forersi.ui.tui.work_progress.work_progress_runner import run_embedded_page\n"
-                    "run_embedded_page()\n"
-                ),
-            )
-        staged.close()
-        Path(staged.name).replace(target)
+    staged_path: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=target.parent, delete=False) as staged:
+            staged_path = Path(staged.name)
+            with ZipFile(staged, "w") as archive:
+                for source, arcname in sources:
+                    archive.write(source, arcname)
+                archive.writestr(
+                    "__main__.py",
+                    bootstrap
+                    + (
+                        "from forersi.ui.tui.work_progress.work_progress_runner import run_embedded_page\n"
+                        "run_embedded_page()\n"
+                    ),
+                )
+        staged_path.replace(target)
+    finally:
+        if staged_path is not None:
+            with suppress(OSError):
+                staged_path.unlink(missing_ok=True)
     if editable:
         write_archive_stamp(stamp_path, target, len(sources), max_source_mtime_ns)
     return target

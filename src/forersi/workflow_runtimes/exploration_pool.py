@@ -47,7 +47,7 @@ from forersi.reporting import (
     group_measurements,
     improvement_percent,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import replace_path, write_private_text
 from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
@@ -723,8 +723,8 @@ class ExplorationPool:
             previous = self.item_directory(exploration_id, item.name)
             directory = self.item_directory(exploration_id, updated.name)
             if directory != previous:
-                previous.rename(directory)
-                undo.callback(directory.rename, previous)
+                replace_path(previous, directory)
+                undo.callback(replace_path, directory, previous)
             progress = directory / PROGRESS_FILENAME
             before, after = progress_markdown(item), progress_markdown(updated)
             if before != after:
@@ -890,12 +890,12 @@ class ExplorationPool:
                     attempt += 1
                 if report_file.exists():
                     archived = directory / f"experiment_report.attempt-{attempt}.json"
-                    report_file.rename(archived)
-                    undo.callback(archived.rename, report_file)
+                    replace_path(report_file, archived)
+                    undo.callback(replace_path, archived, report_file)
                 if report_md.exists():
                     archived_md = directory / f"experiment_report.attempt-{attempt}.md"
-                    report_md.rename(archived_md)
-                    undo.callback(archived_md.rename, report_md)
+                    replace_path(report_md, archived_md)
+                    undo.callback(replace_path, archived_md, report_md)
 
             progress = directory / PROGRESS_FILENAME
             before, after = progress_markdown(item), progress_markdown(updated)
@@ -1012,13 +1012,13 @@ class ExplorationPool:
                     suffix += 1
                 if report_file.exists():
                     archived = directory / f"{archived_stem}.json"
-                    report_file.rename(archived)
-                    undo.callback(archived.rename, report_file)
+                    replace_path(report_file, archived)
+                    undo.callback(replace_path, archived, report_file)
                     archived_name = archived.name
                 if report_md.exists():
                     archived_md = directory / f"{archived_stem}.md"
-                    report_md.rename(archived_md)
-                    undo.callback(archived_md.rename, report_md)
+                    replace_path(report_md, archived_md)
+                    undo.callback(replace_path, archived_md, report_md)
                     if archived_name is None:
                         archived_name = archived_md.name
 

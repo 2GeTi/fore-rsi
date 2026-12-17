@@ -47,7 +47,7 @@ from forersi.agent_runtimes.installation import find_installed_cli, get_or_insta
 from forersi.agent_runtimes.pricing import int_field
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
 from forersi.config import AgentConfig, ReasoningEffort
-from forersi.utils.paths import stage_runtime_asset, write_private_text
+from forersi.utils.paths import replace_path, stage_runtime_asset, write_private_text
 from forersi.utils.terminal import terminal_executable
 
 __all__ = [
@@ -364,7 +364,7 @@ class PiAgentRuntime(AgentRuntime):
             record = self.session_directory / "session.jsonl"
             if record.is_file():
                 archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
-                record.replace(archive_path)
+                await asyncio.to_thread(replace_path, record, archive_path)
                 archived = True
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()

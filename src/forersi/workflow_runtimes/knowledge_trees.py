@@ -14,7 +14,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 from forersi.workflow_runtimes.knowledge_base import (
     IGNORED_KNOWLEDGE_ASSET_NAMES,
     INDEX_FILENAME,
@@ -155,12 +155,12 @@ def mirror_knowledge_tree(source_kb_dir: Path, target_kb_dir: Path) -> Path:
     validate_knowledge_tree(staging, source="builtin")
     had_existing = dst.exists()
     if had_existing:
-        dst.rename(backup)
+        replace_path(dst, backup)
     try:
-        staging.rename(dst)
+        replace_path(staging, dst)
     except BaseException:
         if had_existing and backup.exists() and not dst.exists():
-            backup.rename(dst)
+            replace_path(backup, dst)
         raise
     finally:
         if staging.exists():

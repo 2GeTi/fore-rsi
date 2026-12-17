@@ -20,6 +20,7 @@ import queue
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,9 @@ TRANSCRIPT_TAIL_BYTE_CAP = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
+# Standalone remote SSH script (stdin) cannot import `forersi.utils.paths`.
+WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
+WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 0.25, 0.3)
 REMOTE_SUBPROCESS_CREATIONFLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 )
@@ -1305,14 +1309,40 @@ def read_json_dictionary(json_path: Path) -> dict[str, object]:
 def write_atomic_remote_bytes(destination: Path, data: bytes) -> None:
     """Write `data` to `destination` via a private sibling staging file and atomic `os.replace`."""
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging_path = destination.parent / f".{destination.name}.tmp-{os.getpid()}"
+    staging_path: Path | None = None
     try:
-        staging_path.write_bytes(data)
-        os.replace(staging_path, destination)
-    except BaseException:
-        with suppress(OSError):
-            staging_path.unlink(missing_ok=True)
-        raise
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            dir=str(destination.parent),
+            delete=False,
+        ) as temporary:
+            staging_path = Path(temporary.name)
+            temporary.write(data)
+        for retry_delay in (*WINDOWS_REPLACE_RETRY_DELAYS_SECONDS, None):
+            try:
+                os.replace(staging_path, destination)
+                break
+            except OSError as error:
+                if (
+                    os.name != "nt"
+                    or getattr(error, "winerror", None) not in WINDOWS_TRANSIENT_REPLACE_WINERRORS
+                    or retry_delay is None
+                ):
+                    raise
+                try:
+                    is_type_mismatch = stat.S_ISDIR(staging_path.stat().st_mode) != stat.S_ISDIR(
+                        destination.stat().st_mode
+                    )
+                except OSError:
+                    is_type_mismatch = False
+                if is_type_mismatch:
+                    raise
+                time.sleep(retry_delay)
+    finally:
+        if staging_path is not None:
+            with suppress(OSError):
+                staging_path.unlink(missing_ok=True)
 
 
 def emit_protocol_frame(payload: Mapping[str, object]) -> None:

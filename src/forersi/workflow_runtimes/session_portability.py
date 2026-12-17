@@ -30,7 +30,7 @@ from loguru import logger
 
 from forersi.agent_runtimes import HARNESS_STORAGE_DIRS, get_agent_runtime_class
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.run_state import WorkflowState
 
@@ -75,7 +75,7 @@ def export_session_archive(
         resolve `<output_dir>/<session_name>/runtime/workflow.json`
             --> `snapshot_portable_session_assets` (`source_task.md`, `portable_workflow/`)
             --> stream filtered `.tar.gz` into sibling temporary file (omitting locks & markers)
-            --> atomic `os.replace` onto `destination_archive`
+            --> atomic `replace_path` onto `destination_archive`
     """
     # Break import cycle with `sessions.manager` -> `workflow_runtimes.workflow_runner`.
     from forersi.sessions.manager import resolve_session_storage
@@ -133,7 +133,7 @@ def export_session_archive(
     try:
         with tarfile.open(temp_archive_path, mode="w:gz") as archive:
             archive.add(session_directory, arcname=session_name, filter=filter_archive_member)
-        os.replace(temp_archive_path, destination_archive)
+        replace_path(temp_archive_path, destination_archive)
     except BaseException:
         with suppress(OSError):
             temp_archive_path.unlink(missing_ok=True)
@@ -154,7 +154,7 @@ def import_session_archive(
         validate `.tar.gz` entries (single root folder, zero traversal/symlinks)
             --> acquire `session_startup(target_name)` & check existing disk/SQLite bindings
             --> extract into temporary staging directory & verify `runtime/workflow.json`
-            --> atomic `os.replace` onto `<output_dir>/<target_name>`
+            --> atomic `replace_path` onto `<output_dir>/<target_name>`
             --> `rebase_relocated_session_directory(..., force=True)` + `bind_session_storage`
     """
     # Break import cycle with `sessions.manager` -> `workflow_runtimes.workflow_runner`.
@@ -247,7 +247,7 @@ def import_session_archive(
                     raise ValueError(
                         f"Archive {source_archive} does not contain runtime/{WorkflowConfig.SESSION_RECORD_NAME}."
                     )
-                os.replace(staged_session, target_directory)
+                replace_path(staged_session, target_directory)
             finally:
                 remove_directory_tree(staging_parent, ignore_errors=True)
 

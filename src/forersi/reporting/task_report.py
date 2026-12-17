@@ -23,7 +23,7 @@ from forersi.agent_runtimes.usage import (
     format_usd,
     session_overhead_usage,
 )
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import replace_path, write_private_text
 from forersi.utils.prompt_renderer import render_prompt
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.exploration_pool import (
@@ -110,7 +110,7 @@ def write_task_report(
             --> [groups] open TemporaryDirectory inside `report_assets/`
                 --> render_comparisons(): write PNG charts
             --> render Jinja template `task_report.md.j2` in memory
-            --> os.replace() every staged PNG into `report_assets/` (same filesystem)
+            --> replace_path() every staged PNG into `report_assets/` (same filesystem)
             --> write_private_text(`report.md`) & `write_frontier_brief()`
     """
     directory = pool.directory.parent
@@ -192,7 +192,7 @@ def write_task_report(
     assets_directory = directory / REPORT_ASSETS_DIRECTORY
     if needs_assets:
         assets_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Stage temporary assets inside `assets_directory` so `Path.replace` stays on one filesystem
+    # Stage temporary assets inside `assets_directory` so `replace_path` stays on one filesystem
     # and never leaves partial files or broken Markdown image links if rendering fails.
     with (
         TemporaryDirectory(prefix=".task-report-", dir=assets_directory)
@@ -260,7 +260,7 @@ def write_task_report(
         if staging is not None:
             for asset in staging.iterdir():
                 active_files.add(asset.name)
-                asset.replace(assets_directory / asset.name)
+                replace_path(asset, assets_directory / asset.name)
         write_private_text(report_path, contents.rstrip() + "\n")
         if assets_directory.is_dir():
             for existing in assets_directory.iterdir():

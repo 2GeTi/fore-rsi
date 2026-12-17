@@ -42,7 +42,7 @@ from forersi.agent_runtimes.saved_transcript import (
 from forersi.config import WorkflowConfig, read_ui_language, ui_language_path, user_state_dir
 from forersi.sessions.manager import unbind_session_storage
 from forersi.sessions.remote_responder import REMOTE_PROTOCOL_PREFIX
-from forersi.utils.paths import remove_directory_tree, write_private_bytes
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.terminal import ensure_terminal_pane, report_terminal_metadata
 from forersi.workflow_runtimes.quota_recovery import is_quota_auto_resume_enabled
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -806,7 +806,7 @@ def apply_sqlite_snapshot(destination: Path, raw_sqlite_bytes: bytes) -> None:
         temp_path = Path(handle.name)
     try:
         if not destination.is_file():
-            os.replace(temp_path, destination)
+            replace_path(temp_path, destination)
             return
         with (
             closing(sqlite3.connect(temp_path, timeout=10.0)) as source_connection,
