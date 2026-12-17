@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import deque
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,11 +92,15 @@ def replace_provisioned_workspace_from_parent(
     pool: ExplorationPool,
     parent_id: str,
     dest_workspace: Path,
+    *,
+    commit: Callable[[], None] | None = None,
 ) -> bool:
     """Replace `dest_workspace` with a clean checkout of `parent_id`, restoring the old tree on failure.
 
     Called by `switch_primary_parent` so failed provisioning, OS file-lock conflicts, or Git
     worktrees with initialized submodules never leave an active candidate without its workspace.
+
+    Keep the backup until the caller has committed the corresponding lineage update.
 
     Replacement flow:
         check `dest_workspace`
@@ -115,7 +119,17 @@ def replace_provisioned_workspace_from_parent(
         return False
     resolved_dest = dest_workspace.resolve()
     if not resolved_dest.exists():
-        return provision_workspace_from_parent(pool, parent_id, resolved_dest)
+        committed = False
+        try:
+            if not provision_workspace_from_parent(pool, parent_id, resolved_dest):
+                return False
+            if commit:
+                commit()
+            committed = True
+            return True
+        finally:
+            if not committed and resolved_dest.exists():
+                remove_provisioned_workspace(resolved_dest)
 
     suffix = uuid4().hex[:8]
     backup_workspace = resolved_dest.with_name(f".{resolved_dest.name}.switch-backup-{suffix}")
@@ -152,7 +166,15 @@ def replace_provisioned_workspace_from_parent(
             with acquire_git_worktree_lock(old_common_dir):
                 remove_directory_tree(old_admin_dir, ignore_errors=True)
 
-    if provision_workspace_from_parent(pool, parent_id, resolved_dest):
+    failure = None
+    try:
+        replaced = provision_workspace_from_parent(pool, parent_id, resolved_dest)
+        if replaced and commit:
+            commit()
+    except BaseException as error:
+        failure = error
+        replaced = False
+    if replaced:
         remove_directory_tree(backup_workspace, ignore_errors=True)
         if admin_backup is not None:
             remove_directory_tree(admin_backup, ignore_errors=True)
@@ -182,6 +204,8 @@ def replace_provisioned_workspace_from_parent(
             repair_git_worktree(old_common_dir, resolved_dest)
     if admin_backup is not None:
         remove_directory_tree(admin_backup, ignore_errors=True)
+    if failure is not None:
+        raise failure
     return False
 
 
@@ -802,22 +826,7 @@ def apply_archived_workspace_patch(
     if has_git and patch_metadata.is_git_head_diff:
         with suppress(OSError, subprocess.SubprocessError):
             reset_git_checkout_to_head(resolved)
-    env = (
-        None
-        if has_git
-        else {**os.environ, "GIT_CEILING_DIRECTORIES": str(resolved.parent.resolve())}
-    )
-    proc = subprocess.run(
-        ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
-        input=diff_body,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=30,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
+    proc = run_archived_patch(resolved, diff_body)
     if (
         proc.returncode != 0
         and has_git
@@ -826,18 +835,9 @@ def apply_archived_workspace_patch(
     ):
         with suppress(OSError, subprocess.SubprocessError):
             reset_git_checkout_to_head(resolved)
-            proc = subprocess.run(
-                ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
-                input=diff_body,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
+            proc = run_archived_patch(resolved, diff_body)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
         raise ValueError(f"Failed to reconstruct checkout from {patch_file}: {detail}")
     if commit_message:
         commit_dirty_git_checkout(resolved, commit_message)
@@ -945,6 +945,30 @@ def resolve_reclaim_base_checkout(
     return None, None
 
 
+def run_archived_patch(
+    checkout: Path, diff_body: str, *, check_only: bool = False
+) -> subprocess.CompletedProcess[bytes]:
+    """Pass the exact same UTF-8 diff to Git for checks and replay, avoiding Windows stdin translation."""
+    command = ["git", "-C", str(checkout)]
+    env = None
+    if not (checkout / ".git").exists():
+        # Plain-tree archives normalize line endings. Ignore machine-specific checkout settings.
+        command.extend(["-c", "core.autocrlf=input"])
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(checkout.parent.resolve())}
+    command.append("apply")
+    if check_only:
+        command.append("--check")
+    return subprocess.run(
+        [*command, "--whitespace=nowarn", "-"],
+        input=diff_body.encode("utf-8"),
+        capture_output=True,
+        env=env,
+        timeout=15 if check_only else 30,
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+
+
 def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) -> bool:
     """Return True if `patch_file` applies cleanly (`git apply --check`) onto `base_checkout`."""
     if not is_populated_checkout_directory(base_checkout):
@@ -963,23 +987,8 @@ def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) ->
         return False
     if has_git and patch_metadata.is_git_head_diff and is_git_working_tree_dirty(resolved):
         return can_apply_patch_to_git_head(resolved, diff_body)
-    env = (
-        None
-        if has_git
-        else {**os.environ, "GIT_CEILING_DIRECTORIES": str(resolved.parent.resolve())}
-    )
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(resolved), "apply", "--check", "--whitespace=nowarn", "-"],
-            input=diff_body,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        proc = run_archived_patch(resolved, diff_body, check_only=True)
     except (OSError, subprocess.SubprocessError):
         return False
     if proc.returncode == 0:
@@ -1017,16 +1026,7 @@ def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: str) -> bool:
             )
         if add_proc.returncode != 0:
             return False
-        check_proc = subprocess.run(
-            ["git", "-C", str(temp_worktree), "apply", "--check", "--whitespace=nowarn", "-"],
-            input=diff_body,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        check_proc = run_archived_patch(temp_worktree, diff_body, check_only=True)
         return check_proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

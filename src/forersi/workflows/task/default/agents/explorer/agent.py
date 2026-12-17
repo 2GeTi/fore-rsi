@@ -72,6 +72,7 @@ class ExplorerAgent(BaseAgent):
         self.workspaces_directory = workflow.workspaces_directory
         self.drafts_directory = workflow.workflow_runtime_directory / "drafts"
         self.current_exploration_item_id: str | None = None
+        self.switching_primary_parent = False
         self.required_parent_exploration_id: str | None = None
         self.reported_no_viable_direction = False
         self.record_draft_path: Path | None = None

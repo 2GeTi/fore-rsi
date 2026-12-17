@@ -3009,6 +3009,26 @@ async def verify_submit_and_failure_reporting() -> None:
             ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
             attempt_number=1,
         )
+        # Fail the record append after a real checkout replacement and verify both sides roll back.
+        merge_record = Path(merge_sub["exploration_record_path"])
+        saved_record = merge_record.read_bytes()
+        merge_record.unlink()
+        try:
+            await switch_primary_parent(
+                merge_id, id_p, "Reconstruct archived base", explorer=ex_agent
+            )
+        except ToolError:
+            pass
+        else:
+            raise AssertionError("Primary parent switch committed without a node record.")
+        finally:
+            merge_record.write_bytes(saved_record)
+        if (
+            wf.exploration_pool.get(merge_id) != merge_item
+            or not (merge_ws / "b_only.py").is_file()
+            or (merge_ws / "p_only.py").exists()
+        ):
+            raise AssertionError("Failed switch left checkout and lineage inconsistent.")
         await switch_primary_parent(
             exploration_id=merge_id,
             primary_parent_id=id_p,
@@ -3388,7 +3408,8 @@ async def verify_submit_and_failure_reporting() -> None:
         write_private_text(no_nl_base / "first_edit.py", "line1\nline2\nline3")
         write_private_text(no_nl_base / "append_edit.py", "a1\na2")
         write_private_text(no_nl_base / "eof_only.py", "only1\nonly2")
-        write_private_text(no_nl_base / "crlf_same.py", "same1\nsame2\n")
+        write_private_text(no_nl_base / "crlf_same.py", "same1\nsame2\n", newline="\n")
+        original_bytes = (no_nl_base / "first_edit.py").read_bytes()
         no_nl_pool = ExplorationPool(plain_to_git_root / "no-nl-session")
         no_nl_pool.add(
             ExplorationItem(
@@ -3449,7 +3470,7 @@ async def verify_submit_and_failure_reporting() -> None:
             or (rebuilt_no_nl / "append_edit.py").read_bytes() != b"a1\na2\na3\n"
             or (rebuilt_no_nl / "eof_only.py").read_bytes() != b"only1\nonly2\n"
             or not provision_workspace_from_parent(no_nl_pool, zero_diff_id, rebuilt_zero_diff)
-            or (rebuilt_zero_diff / "first_edit.py").read_bytes() != b"line1\nline2\nline3"
+            or (rebuilt_zero_diff / "first_edit.py").read_bytes() != original_bytes
             or provision_workspace_checkout(no_nl_base, symlink_dest, overwrite_non_empty=True)
             or provision_workspace_from_parent(
                 no_nl_pool, "0", symlink_dest, overwrite_non_empty=True

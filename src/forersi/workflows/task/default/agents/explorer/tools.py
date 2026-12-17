@@ -415,6 +415,8 @@ async def submit_exploration_update(
     still-queued weaker branches when compute slots are scarce.
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
+    if explorer.switching_primary_parent:
+        raise ToolError("Wait for the primary parent switch before submitting work.")
     exploration_item_id = explorer.current_exploration_item_id
     assert exploration_item_id is not None
     exploration_pool = explorer.workflow.exploration_pool
@@ -703,17 +705,6 @@ async def switch_primary_parent(
     except (ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
 
-    if not await asyncio.to_thread(
-        replace_provisioned_workspace_from_parent,
-        pool,
-        new_primary_id,
-        checkout,
-    ):
-        raise ToolError(
-            f"Failed to reprovision workspace {checkout} from primary parent #{new_primary_id} "
-            "(previous workspace left intact; ensure no process holds open handles inside it)."
-        )
-
     prior_parents = (
         ", ".join(f"#{parent_id}" for parent_id in item.parent_exploration_ids) or "none"
     )
@@ -724,17 +715,75 @@ async def switch_primary_parent(
     }
     if validated_targets is not None:
         update_fields["target_metrics"] = validated_targets
-    try:
+
+    cancelled = False
+
+    def check_selection() -> None:
+        """Reject stale switches both before replacing files and immediately before commit."""
+        if (
+            cancelled
+            or explorer.workflow.task.should_stop
+            or explorer.active_step_calls is not calls
+            or calls.has_expected_tool_calls()
+            or explorer.current_exploration_item_id != item_id
+            or pool.get(item_id) != item
+        ):
+            raise ToolError("The implementation changed during the switch. Recheck this node.")
+
+    async def commit_lineage() -> None:
+        """Commit on the event loop while the worker still holds the original checkout."""
+        check_selection()
         pool.update(
             item_id,
             update_fields,
+            notify=False,  # Notify only after the checkout and lineage are both committed.
             record_entry=(
                 f"\n**Primary parent switched to `#{new_primary_id}`** "
                 f"(parents: {prior_parents} -> {updated_parents}): {clean_reason}\n"
             ),
         )
+
+    if explorer.switching_primary_parent:
+        raise ToolError("A primary parent switch is already in progress.")
+    check_selection()
+    loop = asyncio.get_running_loop()
+    explorer.switching_primary_parent = True
+    try:
+        replacement = asyncio.create_task(
+            asyncio.to_thread(
+                replace_provisioned_workspace_from_parent,
+                pool,
+                new_primary_id,
+                checkout,
+                commit=lambda: asyncio.run_coroutine_threadsafe(commit_lineage(), loop).result(),
+            )
+        )
+        try:
+            # Waiting for completion leaves the worker alive if the caller is cancelled.
+            await asyncio.wait({replacement})
+            replaced = replacement.result()
+        except asyncio.CancelledError:
+            # A worker thread cannot be cancelled. Keep the checkout reserved until it unwinds.
+            import anyio
+
+            cancelled = True
+            with anyio.CancelScope(shield=True):
+                cleanup = asyncio.gather(replacement, return_exceptions=True)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+            raise
     except (OSError, ValidationError, ValueError) as error:
         raise ToolError(str(error)) from error
+    finally:
+        explorer.switching_primary_parent = False
+    if not replaced:
+        raise ToolError(
+            f"Failed to reprovision workspace {checkout} from primary parent #{new_primary_id} "
+            "(previous workspace left intact; ensure no process holds open handles inside it)."
+        )
 
     await explorer.workflow.refresh_frontier_brief()
     explorer.workflow.request_report_refresh()
