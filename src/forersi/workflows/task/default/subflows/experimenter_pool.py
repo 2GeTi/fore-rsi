@@ -57,6 +57,7 @@ from .experiment_tracking import (
     EXTERNAL_CAPACITY_BACKOFF_SECONDS,
     MIN_OVERRUN_CHECK_SECONDS,
     PID_POLL_INTERVAL_SECONDS,
+    PID_STALL_CHECK_INTERVAL_SECONDS,
     ExperimentEntry,
     MemberCapacityMode,
     UnitWarmState,
@@ -463,8 +464,13 @@ class ExperimenterPoolBase:
 
     async def watch_running_experiments(self) -> None:
         """Poll tracked local PIDs, reminder timers, and external-capacity backoff deadlines."""
+        next_reconciliation = monotonic() + PID_STALL_CHECK_INTERVAL_SECONDS
         while not self.workflow.task.should_stop:
             self.tracking_changed.clear()
+            now = monotonic()
+            if now >= next_reconciliation:
+                self.dispatch_requested.set()
+                next_reconciliation = now + PID_STALL_CHECK_INTERVAL_SECONDS
             running_entries = [
                 entry
                 for entry in self.entries.values()
@@ -484,24 +490,19 @@ class ExperimenterPoolBase:
                 )
                 else 0.0
             )
-            if not running_entries and not backoff_entries and cleanup_retry_at <= 0.0:
-                await self.tracking_changed.wait()
-                continue
-
-            now = monotonic()
-            next_wakeup: float | None = None
+            next_wakeup = next_reconciliation
             if cleanup_retry_at > 0.0:
                 if now >= cleanup_retry_at:
                     self.last_cleanup_attempt_at = 0.0
                     self.dispatch_requested.set()
                 else:
-                    next_wakeup = cleanup_retry_at
+                    next_wakeup = min(next_wakeup, cleanup_retry_at)
             for b_entry in backoff_entries:
                 if now >= b_entry.retry_not_before:
                     b_entry.retry_not_before = 0.0
                     b_entry.deferred_by.clear()
                     self.dispatch_requested.set()
-                elif next_wakeup is None or b_entry.retry_not_before < next_wakeup:
+                elif b_entry.retry_not_before < next_wakeup:
                     next_wakeup = b_entry.retry_not_before
             for entry in running_entries:
                 run = entry.running
@@ -531,12 +532,8 @@ class ExperimenterPoolBase:
                     if (run.pid is not None and not run.pid_exited) or not run.report_ready_woken:
                         wake_at = min(wake_at, now + PID_POLL_INTERVAL_SECONDS)
 
-                if next_wakeup is None or wake_at < next_wakeup:
-                    next_wakeup = wake_at
+                next_wakeup = min(next_wakeup, wake_at)
 
-            if next_wakeup is None:
-                await self.tracking_changed.wait()
-                continue
             delay = max(0.2, next_wakeup - monotonic())
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.tracking_changed.wait(), timeout=delay)
@@ -575,6 +572,29 @@ class ExperimenterPoolBase:
         total_units = len(self.resource_units)
         now = monotonic()
         pinned_batches: dict[ExperimenterAgent, list[str]] = {}
+
+        # Keep cleanup from starving behind an endless stream of new measurements.
+        cleanup_ids = self.pool_cleanup_pending_ids()
+        if (
+            cleanup_ids
+            and not self.cleanup_in_progress
+            and (
+                self.last_cleanup_attempt_at <= 0.0
+                or now - self.last_cleanup_attempt_at >= EXTERNAL_CAPACITY_BACKOFF_SECONDS
+            )
+        ):
+            oldest = min((self.entries[cid] for cid in cleanup_ids), key=lambda e: e.cleanup_since)
+            reclaimer = min(
+                idle_for_cleanup,
+                key=lambda m: (m in retiring_set, m.agent_name == oldest.last_reclaimer),
+            )
+            for cid in cleanup_ids:
+                self.entries[cid].last_reclaimer = reclaimer.agent_name
+            self.cleanup_in_progress = True
+            self.busy_members.add(reclaimer)
+            if reclaimer in available_members:
+                available_members.remove(reclaimer)
+            tasks.create_task(self.reclaim_member_cleanup_holds(reclaimer, cleanup_ids))
 
         # Stage 1: Settle mandatory non-choice head items (`#0` baseline & `resume_pin` recoveries).
         mandatory_ids = [
@@ -722,23 +742,6 @@ class ExperimenterPoolBase:
                             )
                         )
                     woke_menu = True
-
-        unassigned_members = [m for m in idle_for_cleanup if m not in self.busy_members]
-        cleanup_ids = self.pool_cleanup_pending_ids()
-        if (
-            cleanup_ids
-            and unassigned_members
-            and not self.cleanup_in_progress
-            and (
-                self.last_cleanup_attempt_at <= 0.0
-                or (now - self.last_cleanup_attempt_at) >= EXTERNAL_CAPACITY_BACKOFF_SECONDS
-            )
-        ):
-            reclaimer = unassigned_members[0]
-            if hasattr(reclaimer, "reclaim_cleanup_holds"):
-                self.cleanup_in_progress = True
-                self.busy_members.add(reclaimer)
-                tasks.create_task(self.reclaim_member_cleanup_holds(reclaimer, cleanup_ids))
 
         # Stage 3: When all hardware units are busy (`not woke_menu`), wake 1 idle Experimenter to
         # prune noise, fast-bounce defects, and pre-rank `>= 2` unassessed candidates in background.

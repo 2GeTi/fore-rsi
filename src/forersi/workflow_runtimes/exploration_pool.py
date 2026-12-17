@@ -825,8 +825,13 @@ class ExplorationPool:
                     frontier.extend(parent_item.parent_exploration_ids)
             return ancestors
 
-    def list(self, task_revision_number: int | None = None) -> list[ExplorationItem]:
-        """Return all exploration items in numeric-then-lexical ID order, or `[]` if no DB exists yet.
+    def list(
+        self,
+        task_revision_number: int | None = None,
+        *,
+        statuses: Collection[ExplorationItemStatus] | None = None,
+    ) -> list[ExplorationItem]:
+        """Return matching exploration items in numeric-then-lexical ID order, or `[]` if no DB exists yet.
 
         Consumed by `TaskDefaultWorkflow.finalize_progress`, `write_task_report`, and
         `submit_exploration_item` workspace-claim checks.
@@ -836,12 +841,14 @@ class ExplorationPool:
                 items = self.refresh_snapshot_cache(require_db=False)
             except FileNotFoundError:
                 return []
-            if task_revision_number is None:
-                return [item.model_copy(deep=True) for item in items]
             return [
                 item.model_copy(deep=True)
                 for item in items
-                if item.task_revision_number == task_revision_number
+                if (
+                    task_revision_number is None
+                    or item.task_revision_number == task_revision_number
+                )
+                and (statuses is None or item.status in statuses)
             ]
 
     def is_empty(self) -> bool:

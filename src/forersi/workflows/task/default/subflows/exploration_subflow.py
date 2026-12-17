@@ -18,13 +18,14 @@ import asyncio
 from collections import deque
 from contextlib import suppress
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.base_agent import AgentTransientTurnError
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES, ExplorationPool
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_patches import (
     provision_workspace_from_parent,
@@ -44,6 +45,7 @@ from .baseline_lifecycle import (
     initialize_explorers,
     settle_baseline,
 )
+from .experiment_recovery import reconcile_experiment_ownership
 from .explorer_pool import (
     ConclusionOutcome,
     ExplorerPoolBase,
@@ -184,7 +186,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                         and not self.requested_directions
                         and quota != 0
                     ):
-                        break
+                        # A lost completion watcher must not let the last slot finish the session.
+                        reconcile_experiment_ownership(self.workflow.experiments, monotonic())
+                        if not self.in_flight_experiments:
+                            break
                     await self.wait_for_signal(state_changed, quota_changed)
 
             if not self.workflow.task.should_stop and (paused := self.paused_errors()):
@@ -224,7 +229,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                 )
                 return
             finally:
-                self.in_flight_experiments.pop(item_id, None)
+                if self.in_flight_experiments.get(item_id) is asyncio.current_task():
+                    self.in_flight_experiments.pop(item_id, None)
                 if not self.workflow.shutting_down:
                     self.wake_dispatcher()
 
@@ -510,50 +516,13 @@ class ExplorationSubflow(ExplorerPoolBase):
                         self.workflow.save_checkpoint()
                         self.wake_dispatcher()
                     case NoViableDirectionFound(search_state=search_state):
+                        # Reconciliation also sees work queued while this turn was in progress.
                         slot.reset_round_counters()
-                        has_conclusions = (
-                            self.next_claimable_conclusion_id(
-                                slot.explorer_name, excluded_ids=set()
-                            )
-                            is not None
-                        )
-                        has_fast_fix = (
-                            self.next_claimable_implementation_id(
-                                slot.explorer_name,
-                                excluded_ids=set(),
-                                fast_fix_only=True,
-                            )
-                            is not None
-                        )
-                        can_open = self.can_start_new_direction()
-                        has_deferred_impl = (
-                            can_open
-                            and self.next_claimable_implementation_id(
-                                slot.explorer_name,
-                                excluded_ids=set(),
-                                fast_fix_only=False,
-                            )
-                            is not None
-                        )
-                        if (
-                            has_conclusions
-                            or has_fast_fix
-                            or (
-                                can_open
-                                and (has_deferred_impl or self.has_claimable_round_assignment())
-                            )
-                        ):
-                            slot.begin_round(self.claim_next_round_assignment())
-                            self.workflow.save_checkpoint()
-                        elif can_open and search_state != self.current_search_state():
-                            slot.begin_round(NewExplorationRound())
-                            self.workflow.save_checkpoint()
-                        else:
-                            slot.idle_search_state = search_state
-                            slot.begin_round(NewExplorationRound())
-                            await self.park_slot_waiting(slot)
-                            self.workflow.save_checkpoint()
-                            return
+                        slot.begin_round()
+                        slot.idle_search_state = search_state
+                        await self.park_slot_waiting(slot)
+                        self.workflow.save_checkpoint()
+                        return
                     case "task_stopped":
                         slot.reset_round_counters()
                         self.workflow.save_checkpoint()
@@ -814,15 +783,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             slot.suggested_direction = None
             if explorer.reported_no_viable_direction:
                 has_in_flight = any(
-                    it.exploration_id != BASELINE_ID
-                    and it.status
-                    in {
-                        "exploring",
-                        "pending_confirmation",
-                        "approved",
-                        "queued_for_experiment",
-                        "experimenting",
-                    }
+                    it.exploration_id != BASELINE_ID and it.status in ACTIVE_EXPLORATION_STATUSES
                     for it in self.workflow.exploration_pool.list()
                 )
                 if not has_in_flight:
@@ -902,6 +863,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         )
         if completion is None:
             return "task_stopped"
+        self.register_in_flight_experiment(exploration_item_id, completion)
 
         # Park candidate authors in `awaiting_experiment_id` (`SLEEPING` in `dormant_agents`,
         # releasing their active working quota slot while preserving their dedicated per-branch
@@ -917,7 +879,6 @@ class ExplorationSubflow(ExplorerPoolBase):
             next_round = self.next_unconstrained_round()
             slot.begin_round(next_round)
         workflow.save_checkpoint()
-        self.register_in_flight_experiment(exploration_item_id, completion)
         return next_round
 
     async def conclude_item(

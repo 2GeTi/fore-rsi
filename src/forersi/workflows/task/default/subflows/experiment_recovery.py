@@ -41,6 +41,7 @@ from .experiment_leases import (
 from .experiment_tracking import (
     EXTERNAL_CAPACITY_BACKOFF_SECONDS,
     MIN_CHECK_INTERVAL_SECONDS,
+    PROCESS_TREE_STALL_SECONDS,
     ExperimentEntry,
     RunningExperiment,
     derive_resource_units,
@@ -54,6 +55,7 @@ __all__ = [
     "adopt_interrupted_runs",
     "discard_experimenter_member",
     "failover_exhausted_experimenter",
+    "reconcile_experiment_ownership",
     "record_fast_shutdown_interruption",
     "recover_transient_experimenter",
     "requeue_saved_experiment",
@@ -96,6 +98,171 @@ def restore_from_checkpoint(
         ),
     )
     subflow.saved_experimenter_names = deque(ordered_names)
+
+
+def reconcile_experiment_ownership(subflow: ExperimentSubflow, now: float) -> None:
+    """Restore missing completion watchers and recover abandoned team measurements.
+
+    SQLite experimenting --> missing owner or missed check without a live PID
+        +-- validated report and no live PID --> normal settlement
+        +-- otherwise --> hold leases for independent cleanup verification
+    """
+    workflow = subflow.workflow
+    revision = workflow.task.current_task
+    if workflow.shutting_down or workflow.task.should_stop or revision is None:
+        return
+    roles = workflow.effective_team_roles(revision.task_submission.agent_team.roles)
+    if not roles.get(ExperimenterAgent.role_name):
+        return
+
+    for item in subflow.exploration_pool.list(statuses=("queued_for_experiment", "experimenting")):
+        item_id = item.exploration_id
+        if item_id is None:
+            continue
+        entry = subflow.entries.get(item_id)
+        if entry is None:
+            if item.status == "queued_for_experiment" or (
+                item.cleanup_pending and item.experiment_result is not None
+            ):
+                completion = requeue_saved_experiment(subflow, item_id)
+                workflow.exploration.register_in_flight_experiment(item_id, completion)
+                continue
+            # Treat a missing dispatch record as an interrupted launch, never as queued work.
+            entry = ExperimentEntry(
+                item_id, asyncio.get_running_loop().create_future(), phase="launching"
+            )
+            subflow.entries[item_id] = entry
+            watcher = None
+        elif entry.mode != "team":
+            continue
+        else:
+            watcher = workflow.exploration.in_flight_experiments.get(item_id)
+
+        if entry.completion.done():
+            entry.completion = asyncio.get_running_loop().create_future()
+            watcher = None
+        if watcher is None or watcher.done() or watcher.cancelling():
+            workflow.exploration.register_in_flight_experiment(item_id, entry.completion)
+
+        if entry.phase == "cleanup_pending":
+            if (
+                not entry.cleanup_escalated
+                and now >= entry.cleanup_since + PROCESS_TREE_STALL_SECONDS
+            ):
+                entry.cleanup_escalated = True
+                workflow.request_watchdog_review(
+                    f"Experiment #{item_id} cleanup_pending for at least {PROCESS_TREE_STALL_SECONDS:g}s. "
+                    f"Verify cleanup of {entry.leased_units} before reuse."
+                )
+            continue
+        if not entry.is_active_assignment:
+            continue
+        reason = check_experiment_progress(subflow, entry, now)
+        if reason is None:
+            continue
+
+        run = entry.running
+        if run is not None and run.is_pid_alive():
+            reason += f" PID {run.pid} may still be running. {run.note}"
+            report = None
+        else:
+            try:
+                report = subflow.read_experiment_report(item_id)
+            except (OSError, ValueError):
+                report = None
+        if report is None:
+            report = ExperimentReport(
+                f"{reason} Verify process and resource cleanup before releasing the lease.",
+                "Experiment interrupted (cleanup unconfirmed)",
+                resources_released=False,
+            )
+        logger.warning("Recovering experiment #{}: {}", item_id, reason)
+        subflow.finish_measurement(item_id, report)
+        subflow.dispatch_requested.set()
+        workflow.save_checkpoint()
+
+
+def check_experiment_progress(
+    subflow: ExperimentSubflow, entry: ExperimentEntry, now: float
+) -> str | None:
+    """Request an independent check for a stall. Return a reason only for interrupted runs."""
+    owner = entry.owner
+    if (
+        owner is None
+        or owner not in subflow.members
+        or owner.state in (AgentState.RETIRED, AgentState.FAILED)
+    ):
+        return "Experiment assignment lost its owner."
+
+    # A status check can span a PID exit, the next launch and report submission.
+    if owner in subflow.busy_members:
+        return None
+
+    run = entry.running
+    if run is None:
+        if entry.started_at is None or now < entry.started_at + PROCESS_TREE_STALL_SECONDS:
+            return None
+    elif run.is_pid_alive() or now < run.next_check_at + PROCESS_TREE_STALL_SECONDS:
+        if run.stall_wake_count >= 2:
+            review_stalled_run(subflow, entry, owner, run, now)
+        return None
+    elif run.pid is None:
+        # A remote job can still produce artifacts during an overdue check.
+        artifacts, estimate = subflow.item_artifacts_and_estimate(entry.exploration_id)
+        run.refresh_pid(now, artifacts_dir=artifacts, estimated_seconds=estimate)
+        if not run.stall_wake_count and now < run.last_activity_at + PROCESS_TREE_STALL_SECONDS:
+            return None
+    return "Experimenter missed the scheduled check and no live local PID was found."
+
+
+def review_stalled_run(
+    subflow: ExperimentSubflow,
+    entry: ExperimentEntry,
+    owner: ExperimenterAgent,
+    run: RunningExperiment,
+    now: float,
+) -> None:
+    """Escalate once per uninterrupted stall and transfer exclusive leases at a turn boundary."""
+    if run.stalled_owner is None:
+        run.stalled_owner = owner.agent_name
+        subflow.workflow.request_watchdog_review(
+            f"Experiment #{entry.exploration_id} on {owner.agent_name} stalled twice. "
+            f"Inspect PID {run.pid}, artifacts and units {entry.leased_units}."
+        )
+    if owner.agent_name != run.stalled_owner:
+        return
+    leases = set(entry.leased_units)
+    if any(
+        other is not entry and not leases.isdisjoint(other.claimed_units(subflow.resource_units))
+        for other in subflow.entries.values()
+    ):
+        return
+    retiring = subflow.planned_retiring_members()
+    for peer in subflow.members:
+        if (
+            peer is owner
+            or peer in retiring
+            or peer in subflow.busy_members
+            or peer.state in (AgentState.RETIRED, AgentState.FAILED)
+        ):
+            continue
+        subflow.exploration_pool.update(
+            entry.exploration_id,
+            experimenter_name=peer.agent_name,
+            experimenter_model=peer.agent_runtime.agent_config.model,
+        )
+        entry.owner = peer
+        if not subflow.member_running_ids(owner):
+            subflow.member_capacity.pop(owner, None)
+        run.next_check_at = now
+        run.wake_reason = "stall_takeover"
+        for unit in entry.leased_units:
+            if warm := subflow.unit_warm_states.get(unit):
+                warm.owner = peer
+        subflow.tracking_changed.set()
+        subflow.dispatch_requested.set()
+        subflow.workflow.save_checkpoint()
+        break
 
 
 def requeue_saved_experiment(
@@ -143,6 +310,10 @@ def requeue_saved_experiment(
                     if unit in subflow.resource_units
                 )
             entry.hold_for_cleanup(locked)
+            if item.measured_at_seconds is not None:
+                entry.cleanup_since -= max(
+                    0, subflow.workflow.task.elapsed_seconds - item.measured_at_seconds
+                )
         subflow.entries[exploration_item_id] = entry
         subflow.dispatch_requested.set()
         return completion
