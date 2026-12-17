@@ -41,6 +41,10 @@ from forersi.workflow_runtimes.exploration_pool import (
     format_seconds,
     read_submission,
 )
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+    is_populated_checkout_directory,
+)
 
 from ..agents.experimenter import ExperimenterAgent
 from ..checkpoint import (
@@ -1396,12 +1400,29 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "queued_items": queued_experiment_summaries(self, member),
         }
 
+    async def compute_item_workspace_fingerprint(self, exploration_item_id: str) -> str | None:
+        """Compute `exploration_item_id`'s workspace fingerprint off the event loop via `asyncio.to_thread`."""
+        try:
+            item = self.exploration_pool.get(exploration_item_id)
+        except (FileNotFoundError, KeyError):
+            return None
+        if not item.code_workspace_path:
+            return None
+        checkout = Path(item.code_workspace_path)
+        if item.submitted_workspace_fingerprint is None and not is_populated_checkout_directory(
+            checkout
+        ):
+            return None
+        return await asyncio.to_thread(compute_workspace_fingerprint, checkout)
+
     def finish_measurement(
         self,
         exploration_item_id: str,
         report: ExperimentReport,
         *,
         cleanup_evidence: str | None = None,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
     ) -> None:
         """Persist `report` into `ExplorationPool`, return released leases to the shared pool, and resolve Futures.
 
@@ -1470,6 +1491,32 @@ class ExperimentSubflow(ExperimenterPoolBase):
             "experiment_commands": final_commands,
             "estimated_seconds": final_estimate,
         }
+        if report.resources_released and item.code_workspace_path:
+            checkout_path = Path(item.code_workspace_path)
+            if item.submitted_workspace_fingerprint is None and not is_populated_checkout_directory(
+                checkout_path
+            ):
+                measured_fp = None
+            else:
+                measured_fp = (
+                    measured_workspace_fingerprint
+                    if fingerprint_checked
+                    else compute_workspace_fingerprint(checkout_path)
+                )
+            if measured_fp is not None:
+                drifted = (
+                    item.submitted_workspace_fingerprint is not None
+                    and measured_fp != item.submitted_workspace_fingerprint
+                )
+                if drifted:
+                    duration_fields["verified_workspace_fingerprint"] = None
+                    record += (
+                        f"\n**Workspace drift warning:** Checkout fingerprint changed between "
+                        f"submission (`{item.submitted_workspace_fingerprint}`) and measurement "
+                        f"completion (`{measured_fp}`); re-measure the clean checkout before publishing.\n"
+                    )
+                elif any(m.status != "failed" for m in report.measurements):
+                    duration_fields["verified_workspace_fingerprint"] = measured_fp
         if measured_seconds is not None:
             leased_count = max(item.required_units, len(held_units))
             duration_fields["experiment_duration_seconds"] = measured_seconds
@@ -1589,15 +1636,29 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self,
         member: ExperimenterAgent,
         exploration_id: str | None = None,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
     ) -> str:
         """Validate `<item>/experiment_report.json` and commit measurement completion (`submit_experiment_report`)."""
         target_id = self.resolve_owned_experiment_id(member, exploration_id)
         report = self.read_experiment_report(target_id)
-        self.finish_measurement(target_id, report)
+        self.finish_measurement(
+            target_id,
+            report,
+            measured_workspace_fingerprint=measured_workspace_fingerprint,
+            fingerprint_checked=fingerprint_checked,
+        )
         member.turn_settled_ids.add(target_id)
         return target_id
 
-    def record_external_report(self, exploration_item_id: str) -> None:
+    def record_external_report(
+        self,
+        exploration_item_id: str,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
+    ) -> None:
         """Accept an operator-written `experiment_report.json` (`relay_experiment_result` MCP tool)."""
         entry = self.entries.get(exploration_item_id)
         if entry is None or entry.mode != "external":
@@ -1609,9 +1670,21 @@ class ExperimentSubflow(ExperimenterPoolBase):
             raise ValueError(
                 "Confirm that the operator released the resources before relaying the report."
             )
-        self.finish_measurement(exploration_item_id, report)
+        self.finish_measurement(
+            exploration_item_id,
+            report,
+            measured_workspace_fingerprint=measured_workspace_fingerprint,
+            fingerprint_checked=fingerprint_checked,
+        )
 
-    def confirm_cleanup(self, exploration_item_id: str, evidence: str) -> None:
+    def confirm_cleanup(
+        self,
+        exploration_item_id: str,
+        evidence: str,
+        *,
+        measured_workspace_fingerprint: str | None = None,
+        fingerprint_checked: bool = False,
+    ) -> None:
         """Release a `cleanup_pending` experiment hold (`confirm_experiment_cleanup` MCP tool)."""
         entry = self.entries.get(exploration_item_id)
         if entry is not None:
@@ -1623,7 +1696,13 @@ class ExperimentSubflow(ExperimenterPoolBase):
                     resources_released=True,
                     measurements=item.measurements,
                 )
-                self.finish_measurement(exploration_item_id, report, cleanup_evidence=evidence)
+                self.finish_measurement(
+                    exploration_item_id,
+                    report,
+                    cleanup_evidence=evidence,
+                    measured_workspace_fingerprint=measured_workspace_fingerprint,
+                    fingerprint_checked=fingerprint_checked,
+                )
                 self.workflow.save_checkpoint()
                 return
         raise ValueError(

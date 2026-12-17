@@ -253,7 +253,10 @@ async def run_readonly_publication_audit(
     from forersi.workflow_runtimes.task import TaskRevision
 
     from ..agents.checker.tools import PublicationCheck
-    from ..agents.verifier.agent import resolve_parent_workspaces
+    from ..agents.verifier.agent import (
+        describe_workspace_verification,
+        resolve_parent_workspaces,
+    )
 
     assert isinstance(target_revision, TaskRevision)
     await checker.agent_runtime.reset_conversation()
@@ -276,6 +279,9 @@ async def run_readonly_publication_audit(
                 "record_path": record_path,
                 "artifacts_dir": artifacts_dir if artifacts_dir.is_dir() else None,
                 "parent_workspaces": resolve_parent_workspaces(target_pool, item),
+                "workspace_verification": await asyncio.to_thread(
+                    describe_workspace_verification, item
+                ),
                 "comparison_catalog": target_pool.comparison_catalog(),
             }
         ],
@@ -314,6 +320,7 @@ async def run_readonly_publication_audit(
             target_revision=target_revision,
             active_specs=(spec,),
             submission=submission,
+            enforce_workspace_fingerprint=False,
         ),
         retry_prompt=f"Complete your audit and submit via `{PublicationCheck.tool_name}`.",
     )

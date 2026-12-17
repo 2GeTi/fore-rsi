@@ -87,8 +87,11 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
         "description",
         "status",
         "parent_exploration_ids",
+        "required_parent_exploration_id",
         "provisioned_from_parent_id",
         "code_workspace_path",
+        "submitted_workspace_fingerprint",
+        "verified_workspace_fingerprint",
         "experiment_spec",
         "experiment_result",
         "branch_stop_reason",
@@ -122,6 +125,7 @@ EXPECTED_EXPLORATION_COLUMNS = frozenset(
     }
 )
 ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
+    "required_parent_exploration_id": "TEXT",
     "provisioned_from_parent_id": "TEXT",
     "explorer_model": "TEXT",
     "checker_model": "TEXT",
@@ -129,6 +133,8 @@ ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
     "workflow_source": "TEXT",
     "prior_stage_unit_durations": "TEXT NOT NULL DEFAULT '[]'",
     "experiment_unit_seconds": "INTEGER",
+    "submitted_workspace_fingerprint": "TEXT",
+    "verified_workspace_fingerprint": "TEXT",
 }
 UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     name=:name, description=:description, status=:status,
@@ -140,8 +146,12 @@ UPDATE_EXPLORATION_SQL = """UPDATE explorations SET
     evaluation_step=:evaluation_step,
     prior_stage_evaluations=:prior_stage_evaluations,
     task_revision_number=:task_revision_number, parent_exploration_ids=:parent_exploration_ids,
+    required_parent_exploration_id=:required_parent_exploration_id,
     provisioned_from_parent_id=:provisioned_from_parent_id,
-    code_workspace_path=:code_workspace_path, experiment_spec=:experiment_spec,
+    code_workspace_path=:code_workspace_path,
+    submitted_workspace_fingerprint=:submitted_workspace_fingerprint,
+    verified_workspace_fingerprint=:verified_workspace_fingerprint,
+    experiment_spec=:experiment_spec,
     experiment_commands=:experiment_commands, estimated_seconds=:estimated_seconds,
     prior_stage_durations=:prior_stage_durations,
     prior_stage_unit_durations=:prior_stage_unit_durations,
@@ -270,6 +280,10 @@ class ExplorationItem(ExplorationSubmission):
         default=None,
         description="Source `<session> #<id>` when adopted from a `--reference` session.",
     )
+    required_parent_exploration_id: SingleLineText | None = Field(
+        default=None,
+        description="Assigned continuation parent ID that must remain in `parent_exploration_ids` across updates and retries.",
+    )
     provisioned_from_parent_id: SingleLineText | None = Field(
         default=None,
         description="Actual parent or ancestor exploration ID whose checkout materialized this node's starting workspace.",
@@ -340,6 +354,23 @@ class ExplorationItem(ExplorationSubmission):
     experimenter_name: SingleLineText | None = None
     experimenter_model: SingleLineText | None = None
     workflow_source: SingleLineText | None = None
+    submitted_workspace_fingerprint: SingleLineText | None = Field(
+        default=None,
+        description="Deterministic content fingerprint captured when implementation was submitted.",
+    )
+    verified_workspace_fingerprint: SingleLineText | None = Field(
+        default=None,
+        description="Deterministic content fingerprint captured when the latest measurement settled.",
+    )
+
+    def drifted_during_measurement(self) -> bool:
+        """Return True when settled measurements lack a verified fingerprint after a submitted tree."""
+        return (
+            self.verified_workspace_fingerprint is None
+            and self.submitted_workspace_fingerprint is not None
+            and not self.cleanup_pending
+            and any(m.status in ("valid", "reference") for m in self.measurements)
+        )
 
     @property
     def adoptable_conditions(self) -> list[str]:
@@ -587,7 +618,10 @@ class ExplorationPool:
                    (exploration_id, task_revision_number, name, description, status, branch_stop_reason,
                     cleanup_pending, reused_from, started_at_seconds, measured_at_seconds,
                     completed_at_seconds, evaluation_step, prior_stage_evaluations,
-                    parent_exploration_ids, provisioned_from_parent_id, code_workspace_path, experiment_spec,
+                    parent_exploration_ids, required_parent_exploration_id,
+                    provisioned_from_parent_id, code_workspace_path,
+                    submitted_workspace_fingerprint, verified_workspace_fingerprint,
+                    experiment_spec,
                     experiment_commands, estimated_seconds, prior_stage_durations,
                     prior_stage_unit_durations, experiment_duration_seconds,
                     experiment_unit_seconds, required_units, target_metrics, experiment_result,
@@ -597,7 +631,10 @@ class ExplorationPool:
                    VALUES (:exploration_id, :task_revision_number, :name, :description, :status, :branch_stop_reason,
                            :cleanup_pending, :reused_from, :started_at_seconds, :measured_at_seconds,
                            :completed_at_seconds, :evaluation_step, :prior_stage_evaluations,
-                           :parent_exploration_ids, :provisioned_from_parent_id, :code_workspace_path, :experiment_spec,
+                           :parent_exploration_ids, :required_parent_exploration_id,
+                           :provisioned_from_parent_id, :code_workspace_path,
+                           :submitted_workspace_fingerprint, :verified_workspace_fingerprint,
+                           :experiment_spec,
                            :experiment_commands, :estimated_seconds, :prior_stage_durations,
                            :prior_stage_unit_durations, :experiment_duration_seconds,
                            :experiment_unit_seconds, :required_units, :target_metrics, :experiment_result,
@@ -834,6 +871,9 @@ class ExplorationPool:
         record_entry: str,
         required_units: int | None = None,
         target_metrics: builtins.list[MetricTarget] | None = None,
+        parent_exploration_ids: builtins.list[str] | None = None,
+        submitted_workspace_fingerprint: str | None = None,
+        parent_entries: Mapping[str, str] | None = None,
     ) -> ExplorationItem:
         """Archive an item's failed `experiment_report.json` and reset its state for a measurement retry.
 
@@ -842,9 +882,11 @@ class ExplorationPool:
 
         Write flow (atomic across SQLite and item files):
             BEGIN IMMEDIATE --> verify `not cleanup_pending` & unfinalized
+                --> validate any updated `parent_exploration_ids` & `parent_entries`
                 --> clear prior commands/estimate/report/measurements & set `status="exploring"`
                 --> rename existing `experiment_report.json` to `experiment_report.attempt-<k>.json`
-                --> rewrite `progress.md` & append `record_entry` --> COMMIT --> fire `on_update`
+                --> rewrite `progress.md`, append `record_entry`, & append ancestor notes
+                --> COMMIT --> fire `on_update`
         """
         with self.write_transaction() as (database, undo):
             item = self.fetch_item(database, exploration_id)
@@ -869,14 +911,29 @@ class ExplorationPool:
                 "measurements": [],
                 "analysis_summary": None,
                 "adopted_conditions": [],
+                "submitted_workspace_fingerprint": submitted_workspace_fingerprint,
+                "verified_workspace_fingerprint": None,
             }
             if required_units is not None:
                 changes["required_units"] = required_units
             if target_metrics is not None:
                 changes["target_metrics"] = target_metrics
+            if parent_exploration_ids is not None:
+                changes["parent_exploration_ids"] = parent_exploration_ids
             updated = ExplorationItem.model_validate(
                 {**item.model_dump(), **changes, "exploration_id": exploration_id}
             )
+            if updated.parent_exploration_ids != item.parent_exploration_ids:
+                validate_parent_links(database, exploration_id, updated.parent_exploration_ids)
+            parents = {}
+            if parent_entries:
+                ancestors = ancestor_ids_for_parents(database, updated.parent_exploration_ids)
+                for parent_id, entry in parent_entries.items():
+                    if parent_id not in ancestors:
+                        raise ValueError(
+                            f"Exploration {parent_id!r} is not an ancestor of {exploration_id!r}."
+                        )
+                    parents[parent_id] = self.fetch_item(database, parent_id), entry
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
 
             directory = self.item_directory(exploration_id, updated.name)
@@ -904,6 +961,14 @@ class ExplorationPool:
                 undo.callback(write_private_text, progress, before)
             if record_entry:
                 self.append_record_file(directory / EXPLORATION_RECORD_FILENAME, record_entry, undo)
+            for parent_id, (parent, entry) in parents.items():
+                parent_directory = self.item_directory(parent_id, parent.name)
+                link = f"../{quote(directory.name)}/{EXPLORATION_RECORD_FILENAME}"
+                self.append_record_file(
+                    parent_directory / EXPLORATION_RECORD_FILENAME,
+                    (f"\n**Follow-up from [exploration #{exploration_id}]({link}):**\n\n{entry}\n"),
+                    undo,
+                )
         return updated
 
     def advance_experiment_stage(self, exploration_id: str) -> ExplorationItem:
@@ -990,6 +1055,8 @@ class ExplorationPool:
                 "measurements": [],
                 "analysis_summary": None,
                 "adopted_conditions": [],
+                "submitted_workspace_fingerprint": None,
+                "verified_workspace_fingerprint": None,
             }
             updated = ExplorationItem.model_validate(
                 {**item.model_dump(), **changes, "exploration_id": exploration_id}
@@ -1153,6 +1220,11 @@ class ExplorationPool:
                     new_stop_reason = (
                         f"Demoted after all valid measurements were invalidated: {clean_reason}"
                     )
+            remaining_verified_fp = (
+                item.verified_workspace_fingerprint
+                if any(m.status in ("valid", "reference") for m in new_measurements)
+                else None
+            )
             updated = ExplorationItem.model_validate(
                 {
                     **item.model_dump(),
@@ -1162,6 +1234,7 @@ class ExplorationPool:
                     "measurements": new_measurements,
                     "prior_stage_evaluations": new_prior_evals,
                     "adopted_conditions": remaining_adopted,
+                    "verified_workspace_fingerprint": remaining_verified_fp,
                 }
             )
             database.execute(UPDATE_EXPLORATION_SQL, row_values(updated))
@@ -1666,8 +1739,11 @@ class ExplorationPool:
                 description TEXT NOT NULL,
                 status TEXT NOT NULL,
                 parent_exploration_ids TEXT NOT NULL,
+                required_parent_exploration_id TEXT,
                 provisioned_from_parent_id TEXT,
                 code_workspace_path TEXT,
+                submitted_workspace_fingerprint TEXT,
+                verified_workspace_fingerprint TEXT,
                 experiment_spec TEXT,
                 experiment_result TEXT,
                 branch_stop_reason TEXT,
@@ -1834,6 +1910,19 @@ def progress_markdown(item: ExplorationItem) -> str:
                 f" (workspace provisioned from primary `#{item.provisioned_from_parent_id}`)"
             )
     checkout = f"`{item.code_workspace_path}`" if item.code_workspace_path else "Not assigned"
+    fp_line = ""
+    if item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint:
+        if item.drifted_during_measurement():
+            fp_line = (
+                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}` "
+                "(drifted during measurement; re-measure required)\n"
+            )
+        elif item.verified_workspace_fingerprint:
+            fp_line = f"- Workspace fingerprint: verified `{item.verified_workspace_fingerprint}`\n"
+        else:
+            fp_line = (
+                f"- Workspace fingerprint: submitted `{item.submitted_workspace_fingerprint}`\n"
+            )
     node_dur = item.node_duration_seconds()
     node_duration_line = (
         f"- Node duration: {format_seconds(node_dur)}\n"
@@ -1874,7 +1963,7 @@ def progress_markdown(item: ExplorationItem) -> str:
     header = (
         f"# Exploration {item.exploration_id}: {item.name}\n\n{item.description}\n\n"
         f"- Status: `{status}`\n{reused}{wf_line}{owners_line}"
-        f"- Parents: {parents}{provisioned_note}\n- Recorded checkout: {checkout}\n{node_duration_line}{timing_line}{summary}\n"
+        f"- Parents: {parents}{provisioned_note}\n- Recorded checkout: {checkout}\n{fp_line}{node_duration_line}{timing_line}{summary}\n"
         f"[Detailed exploration record]({EXPLORATION_RECORD_FILENAME})\n"
     )
     sections = [header]
@@ -1936,8 +2025,11 @@ def row_values(item: ExplorationItem) -> dict[str, object]:
             ensure_ascii=False,
         ),
         "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
+        "required_parent_exploration_id": item.required_parent_exploration_id,
         "provisioned_from_parent_id": item.provisioned_from_parent_id,
         "code_workspace_path": item.code_workspace_path,
+        "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,
+        "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
         "experiment_spec": item.experiment_spec,
         "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
         "estimated_seconds": item.estimated_seconds,

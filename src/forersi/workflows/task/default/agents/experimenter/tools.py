@@ -294,7 +294,15 @@ async def confirm_experiment_cleanup(
     verification `evidence` to return those units to the shared free pool.
     """
     try:
-        experimenter.workflow.experiments.confirm_cleanup(exploration_id, evidence)
+        measured_fp = await experimenter.workflow.experiments.compute_item_workspace_fingerprint(
+            exploration_id
+        )
+        experimenter.workflow.experiments.confirm_cleanup(
+            exploration_id,
+            evidence,
+            measured_workspace_fingerprint=measured_fp,
+            fingerprint_checked=True,
+        )
     except ValueError as error:
         raise ToolError(str(error)) from error
     return {"exploration_id": exploration_id}
@@ -319,8 +327,17 @@ async def submit_experiment_report(
     if in_step:
         experimenter.require_tool_submission(submit_experiment_report.__name__, allow_multiple=True)
     try:
-        item_id = experimenter.workflow.experiments.record_member_report(
+        target_id = experimenter.workflow.experiments.resolve_owned_experiment_id(
             experimenter, exploration_id
+        )
+        measured_fp = await experimenter.workflow.experiments.compute_item_workspace_fingerprint(
+            target_id
+        )
+        item_id = experimenter.workflow.experiments.record_member_report(
+            experimenter,
+            target_id,
+            measured_workspace_fingerprint=measured_fp,
+            fingerprint_checked=True,
         )
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error

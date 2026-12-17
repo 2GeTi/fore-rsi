@@ -214,44 +214,47 @@ class ExplorerAgent(BaseAgent):
         self.current_exploration_item_id = None
         self.required_parent_exploration_id = required_parent_exploration_id
         self.reported_no_viable_direction = False
-        prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
-        selecting_peers = (
-            self.workflow.exploration.selecting_peer_names(exclude=self)
-            if hasattr(self.workflow, "exploration")
-            else []
-        )
-        explorer_lane: str | None = None
-        if hasattr(self.workflow, "exploration"):
-            slot_names = sorted(
-                {self.agent_name, *self.workflow.exploration.slots.keys()},
-                key=lambda name: (
-                    (0, int(name.rsplit("-", 1)[-1]))
-                    if "-" in name and name.rsplit("-", 1)[-1].isdecimal()
-                    else (1, name)
-                ),
+        try:
+            prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
+            selecting_peers = (
+                self.workflow.exploration.selecting_peer_names(exclude=self)
+                if hasattr(self.workflow, "exploration")
+                else []
             )
-            quota = self.workflow.exploration.explorer_pool_quota()
-            lane_total = max(len(slot_names), quota if isinstance(quota, int) else 0)
-            if lane_total > 1 and self.agent_name in slot_names:
-                explorer_lane = f"{slot_names.index(self.agent_name) + 1}/{lane_total}"
-        if await self.request_step(
-            "select_direction",
-            submit_exploration_item,
-            report_no_viable_direction,
-            record_draft_path=self.drafts_directory / f"{prefix}-record.md",
-            exploration_item_id=required_parent_exploration_id,
-            feedback=feedback,
-            explorer_name=self.agent_name,
-            explorer_lane=explorer_lane,
-            selecting_peers=selecting_peers,
-            active_items=self.workflow.exploration_pool.active_items_summary(),
-            unmerged_component_leaders=find_unmerged_component_leaders(
-                self.workflow.exploration_pool
-            ),
-            unadopted_reflection=self.unadopted_reflection,
-        ):
-            return self.current_exploration_item_id
-        return None
+            explorer_lane: str | None = None
+            if hasattr(self.workflow, "exploration"):
+                slot_names = sorted(
+                    {self.agent_name, *self.workflow.exploration.slots.keys()},
+                    key=lambda name: (
+                        (0, int(name.rsplit("-", 1)[-1]))
+                        if "-" in name and name.rsplit("-", 1)[-1].isdecimal()
+                        else (1, name)
+                    ),
+                )
+                quota = self.workflow.exploration.explorer_pool_quota()
+                lane_total = max(len(slot_names), quota if isinstance(quota, int) else 0)
+                if lane_total > 1 and self.agent_name in slot_names:
+                    explorer_lane = f"{slot_names.index(self.agent_name) + 1}/{lane_total}"
+            if await self.request_step(
+                "select_direction",
+                submit_exploration_item,
+                report_no_viable_direction,
+                record_draft_path=self.drafts_directory / f"{prefix}-record.md",
+                exploration_item_id=required_parent_exploration_id,
+                feedback=feedback,
+                explorer_name=self.agent_name,
+                explorer_lane=explorer_lane,
+                selecting_peers=selecting_peers,
+                active_items=self.workflow.exploration_pool.active_items_summary(),
+                unmerged_component_leaders=find_unmerged_component_leaders(
+                    self.workflow.exploration_pool
+                ),
+                unadopted_reflection=self.unadopted_reflection,
+            ):
+                return self.current_exploration_item_id
+            return None
+        finally:
+            self.required_parent_exploration_id = None
 
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
         """Implement or revise `exploration_item_id` and submit its `.md` notes + optional spec."""

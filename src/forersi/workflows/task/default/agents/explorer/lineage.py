@@ -30,6 +30,7 @@ __all__ = [
     "compute_switched_parent_ids",
     "ensure_exclusive_managed_workspace",
     "find_unmerged_component_leaders",
+    "resolve_ancestors_with_parents",
     "validate_candidate_parent_ids",
     "validate_primary_parent_checkout",
 ]
@@ -37,46 +38,115 @@ __all__ = [
 
 def validate_candidate_parent_ids(
     pool: ExplorationPool,
-    parent_ids: Sequence[str],
+    raw_parent_ids: Sequence[str],
     *,
     items_by_id: Mapping[str, ExplorationItem],
     required_parent_id: str | None = None,
-    allowed_existing_parent_ids: Collection[str] = (),
-) -> set[str]:
-    """Verify every parent ID in `parent_ids` is an eligible trunk, lookahead, or continuation node.
+    self_item_id: str | None = None,
+    allowed_existing_parent_ids: Sequence[str] = (),
+    preserve_primary_parent: bool = False,
+) -> tuple[list[str], set[str]]:
+    """Normalize and verify `raw_parent_ids` across registration, base switching, and submission.
 
-    Called by both `submit_exploration_item` and `switch_primary_parent` so parent-lineage rules
-    stay identical across initial registration and mid-exploration base switches. Returns the
-    resolved `settled_trunk_ids` set for downstream callers.
+    Called by `submit_exploration_item`, `switch_primary_parent`, and `submit_exploration_update`
+    so parent-lineage rules stay identical across the lifecycle: enforces non-empty deduplicated
+    IDs, optional primary-parent preservation, continuation requirements, secondary cherry-picking
+    from completed retired nodes, and cycle checks. Returns `(normalized_parents, settled_trunk_ids)`.
     """
+    parents = list(
+        dict.fromkeys(pid.strip().lstrip("#").strip() for pid in raw_parent_ids if pid.strip())
+    )
+    if not parents:
+        raise ToolError(
+            "Choose at least one parent for the proposed direction, such as the baseline."
+        )
+    if self_item_id is not None and self_item_id in parents:
+        raise ToolError(f"Exploration #{self_item_id} cannot list itself as a parent.")
+
+    existing_parent_list = list(allowed_existing_parent_ids)
+    if preserve_primary_parent and existing_parent_list and parents[0] != existing_parent_list[0]:
+        raise ToolError(
+            f"Keep the provisioned primary parent #{existing_parent_list[0]} first in "
+            "`parent_exploration_ids`; only secondary integrated sources may be added or removed "
+            "during submission."
+        )
+
+    if required_parent_id is not None and required_parent_id not in parents:
+        required_item = items_by_id.get(required_parent_id)
+        if required_item is None or required_item.status != "mature":
+            raise ToolError(
+                f"Include the completed item {required_parent_id} as a direct parent, "
+                "or call `report_no_viable_direction` to release that retired continuation."
+            )
+
     settled_trunk_ids = settled_trunk_exploration_ids(pool, items_by_id)
-    for parent_id in parent_ids:
+    existing_parent_set = set(existing_parent_list)
+    for idx, parent_id in enumerate(parents):
         parent_item = items_by_id.get(parent_id)
         if parent_item is None:
             raise ToolError(f"Parent {parent_id!r} is not in this exploration pool.")
         if (
-            parent_id in allowed_existing_parent_ids
+            parent_id in existing_parent_set
             or parent_id in settled_trunk_ids
             or is_screen_verified_lookahead(parent_id, items_by_id, settled_trunk_ids)
         ):
             continue
-        if (
-            parent_id == required_parent_id
-            and parent_item.status == "retired"
-            and (parent_item.analysis_summary or parent_item.experiment_result)
-        ):
+        has_completed_retired_artifacts = parent_item.status == "retired" and bool(
+            parent_item.analysis_summary
+            or parent_item.experiment_result
+            or is_populated_checkout_directory(parent_item.code_workspace_path)
+            or (pool.item_directory(parent_id, parent_item.name) / "workspace.patch").is_file()
+        )
+        if parent_id == required_parent_id and has_completed_retired_artifacts:
             continue
         if parent_id == required_parent_id:
             raise ToolError(
                 f"Continuation parent {parent_id!r} must be mature or a completed retired item."
             )
+        # Allow completed retired nodes as secondary cherry-pick sources once anchored on a valid
+        # primary parent at `parents[0]`.
+        if idx > 0 and has_completed_retired_artifacts:
+            continue
         raise ToolError(
             f"Parent {parent_id!r} is not mature, a current metric-leading node, or a "
             "screen-verified in-flight lookahead branch rooted on `#0`/`mature`/metric-leading "
             "ancestors. Run at least one fast screening stage on an in-flight parent before "
             "opening deeper child layers from it."
         )
-    return settled_trunk_ids
+
+    if self_item_id is not None and self_item_id in resolve_ancestors_with_parents(
+        pool, parents, items_by_id=items_by_id
+    ):
+        raise ToolError(
+            f"Exploration #{self_item_id} cannot list a descendant in `parent_exploration_ids` "
+            f"({parents})."
+        )
+    return parents, settled_trunk_ids
+
+
+def resolve_ancestors_with_parents(
+    pool: ExplorationPool,
+    parents: Sequence[str],
+    *,
+    items_by_id: Mapping[str, ExplorationItem] | None = None,
+) -> set[str]:
+    """Return direct and transitive ancestor IDs reachable from `parents` in `pool`."""
+    lookup = (
+        items_by_id
+        if items_by_id is not None
+        else {it.exploration_id: it for it in pool.list() if it.exploration_id is not None}
+    )
+    ancestors: set[str] = set()
+    frontier = list(parents)
+    while frontier:
+        current = frontier.pop()
+        if current in ancestors:
+            continue
+        ancestors.add(current)
+        parent_item = lookup.get(current)
+        if parent_item is not None:
+            frontier.extend(parent_item.parent_exploration_ids)
+    return ancestors
 
 
 async def validate_primary_parent_checkout(
@@ -183,26 +253,32 @@ def compute_switched_parent_ids(
     new_primary_id: str,
     items_by_id: Mapping[str, ExplorationItem],
     settled_trunk_ids: Collection[str],
+    required_parent_id: str | None = None,
 ) -> list[str]:
     """Build the reordered parent list placing `new_primary_id` first while preserving continuation lineage.
 
-    For single-parent nodes whose sole parent is a retired continuation parent (not in
-    `settled_trunk_ids`), retains that parent as a secondary parent unless subsumed by
-    `new_primary_id`'s ancestors so continuation invariants cannot be bypassed. For other
-    single-parent nodes, replaces the sole parent cleanly; for multi-parent nodes, retains all
-    non-subsumed secondary parents.
+    For single-parent nodes whose sole parent is an assigned non-mature continuation parent (or a
+    legacy un-tagged retired non-trunk continuation parent), retains that parent as a secondary
+    parent unless subsumed by `new_primary_id`'s ancestors so continuation invariants cannot be
+    bypassed. For other single-parent nodes, replaces the sole parent cleanly; for multi-parent
+    nodes, retains all non-subsumed secondary parents.
     """
     dedup_existing = list(dict.fromkeys(existing_parents))
     if len(dedup_existing) <= 1:
         if len(dedup_existing) == 1 and dedup_existing[0] != new_primary_id:
             sole_parent_id = dedup_existing[0]
             sole_parent = items_by_id.get(sole_parent_id)
-            if (
-                sole_parent is not None
+            is_required_continuation = (
+                required_parent_id == sole_parent_id
+                and sole_parent is not None
+                and sole_parent.status != "mature"
+            ) or (
+                required_parent_id is None
+                and sole_parent is not None
                 and sole_parent.status == "retired"
                 and sole_parent_id not in settled_trunk_ids
-                and sole_parent_id not in pool.ancestor_ids(new_primary_id)
-            ):
+            )
+            if is_required_continuation and sole_parent_id not in pool.ancestor_ids(new_primary_id):
                 return [new_primary_id, sole_parent_id]
         return [new_primary_id]
 

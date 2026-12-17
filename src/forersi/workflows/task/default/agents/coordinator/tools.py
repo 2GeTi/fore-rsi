@@ -175,7 +175,12 @@ async def relay_experiment_result(
     """
     # Validates `<item>/experiment_report.json` and resolves the waiting Explorer's Future.
     try:
-        workflow.experiments.record_external_report(exploration_id)
+        measured_fp = await workflow.experiments.compute_item_workspace_fingerprint(exploration_id)
+        workflow.experiments.record_external_report(
+            exploration_id,
+            measured_workspace_fingerprint=measured_fp,
+            fingerprint_checked=True,
+        )
     except (OSError, ValueError) as error:
         raise ToolError(str(error)) from error
     return {"exploration_id": exploration_id}
@@ -194,7 +199,13 @@ async def confirm_experiment_cleanup(
     """
     # Clears `cleanup_pending` on an interrupted team experiment and unblocks its Explorer & Experimenter.
     try:
-        workflow.experiments.confirm_cleanup(exploration_id, evidence)
+        measured_fp = await workflow.experiments.compute_item_workspace_fingerprint(exploration_id)
+        workflow.experiments.confirm_cleanup(
+            exploration_id,
+            evidence,
+            measured_workspace_fingerprint=measured_fp,
+            fingerprint_checked=True,
+        )
     except ValueError as error:
         raise ToolError(str(error)) from error
     return {"exploration_id": exploration_id}

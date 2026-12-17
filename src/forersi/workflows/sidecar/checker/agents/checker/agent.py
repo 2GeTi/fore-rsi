@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,8 +17,11 @@ from forersi.workflow_runtimes.base_workflow import ReferenceSession
 from forersi.workflow_runtimes.exploration_pool import ExplorationPool
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+)
 
-from ..verifier.agent import resolve_parent_workspaces
+from ..verifier.agent import describe_workspace_verification, resolve_parent_workspaces
 from .tools import (
     ConclusionValidator,
     PublicationCandidateSpec,
@@ -25,6 +29,7 @@ from .tools import (
     ReferenceCheckDecision,
     TaskStopConfirmation,
     commit_publication_check,
+    normalize_item_id,
     validate_publication_check,
 )
 
@@ -167,6 +172,9 @@ class CheckerAgent(BaseAgent):
                         "record_path": record_path,
                         "artifacts_dir": artifacts_dir if artifacts_dir.is_dir() else None,
                         "parent_workspaces": resolve_parent_workspaces(target_pool, item),
+                        "workspace_verification": await asyncio.to_thread(
+                            describe_workspace_verification, item
+                        ),
                         "comparison_catalog": target_pool.comparison_catalog(),
                     }
                 )
@@ -202,17 +210,47 @@ class CheckerAgent(BaseAgent):
                     self.workflow.render_role_prompt("checker/check_publication.j2", context),
                 ]
             )
-            checked = await self.ask(
-                prompt,
-                PublicationCheck,
-                step="check_publication",
-                validate=lambda submission: validate_publication_check(
+            spec_by_id = {spec.item_id: spec for spec in specs}
+
+            async def validate_batch(submission: PublicationCheck) -> PublicationCheck:
+                current_fingerprints: dict[str, str | None] = {}
+                for verdict in submission.verdicts:
+                    cid = normalize_item_id(verdict.exploration_item_id)
+                    spec = spec_by_id.get(cid)
+                    if (
+                        spec is None
+                        or not verdict.approved
+                        or spec.is_baseline
+                        or not (spec.publish or spec.is_finish)
+                    ):
+                        continue
+                    item = target_pool.get(cid)
+                    if (
+                        item.code_workspace_path
+                        and (
+                            item.verified_workspace_fingerprint is not None
+                            or item.submitted_workspace_fingerprint is not None
+                        )
+                        and Path(item.code_workspace_path).is_dir()
+                    ):
+                        current_fingerprints[cid] = await asyncio.to_thread(
+                            compute_workspace_fingerprint,
+                            Path(item.code_workspace_path),
+                        )
+                return validate_publication_check(
                     target_pool=target_pool,
                     target_revision=revision,
                     active_specs=specs,
                     submission=submission,
                     validate_conclusion_fn=validate_conclusion_fn,
-                ),
+                    current_fingerprints=current_fingerprints,
+                )
+
+            checked = await self.ask(
+                prompt,
+                PublicationCheck,
+                step="check_publication",
+                validate=validate_batch,
                 retry_prompt=(
                     f"Complete your independent audit for all batch items and submit via `{PublicationCheck.tool_name}`."
                 ),

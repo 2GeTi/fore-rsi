@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, ClassVar
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -15,6 +16,10 @@ from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflow_runtimes.workspace_provisioning import (
+    compute_workspace_fingerprint,
+    validate_deliverable_workspace_fingerprint,
+)
 
 __all__ = [
     "ConclusionValidator",
@@ -149,6 +154,8 @@ def validate_publication_check(
     active_specs: Sequence[PublicationCandidateSpec],
     submission: PublicationCheck,
     validate_conclusion_fn: ConclusionValidator | None = None,
+    enforce_workspace_fingerprint: bool = True,
+    current_fingerprints: Mapping[str, str | None] | None = None,
 ) -> PublicationCheck:
     """Deterministically validate `PublicationCheck` coverage, condition parity, and stop contracts."""
     spec_by_id = {spec.item_id: spec for spec in active_specs}
@@ -197,6 +204,29 @@ def validate_publication_check(
                     f"outside `adoptable_conditions` ({sorted(adoptable)!r}; pass `[]` for "
                     "a verified component/architectural or evaluation-turnaround foundation milestone)."
                 )
+
+        if (
+            enforce_workspace_fingerprint
+            and verdict.approved
+            and not spec.is_baseline
+            and (spec.publish or spec.is_finish)
+        ):
+            checkout_path = Path(item.code_workspace_path) if item.code_workspace_path else None
+            has_expected_fp = (
+                item.verified_workspace_fingerprint is not None
+                or item.submitted_workspace_fingerprint is not None
+            )
+            current_fp: str | None = None
+            if has_expected_fp and checkout_path is not None and checkout_path.is_dir():
+                current_fp = (
+                    current_fingerprints[cid]
+                    if current_fingerprints is not None and cid in current_fingerprints
+                    else compute_workspace_fingerprint(checkout_path)
+                )
+            try:
+                validate_deliverable_workspace_fingerprint(item, checkout_path, current_fp)
+            except ValueError as error:
+                raise ToolError(f"Cannot approve exploration #{cid}: {error}") from error
 
         if validate_conclusion_fn is not None:
             try:

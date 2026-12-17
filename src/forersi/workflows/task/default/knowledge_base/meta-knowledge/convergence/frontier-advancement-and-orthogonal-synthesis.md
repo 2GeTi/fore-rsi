@@ -27,10 +27,10 @@ Parallel workgroups should orthogonalize by hypothesis, operating regime, or coh
 
 ## Practice
 
-1. Before proposing a new direction, inspect `report.md` (all nodes, parent lineages, and side-by-side measurements) and read the records and diffs of current `mature` branches to see which branch leads overall and whether compatible `mature` improvements remain unmerged.
-2. When unmerged orthogonal `mature` nodes exist, prioritize a frontier synthesis proposal: name all contributing `mature` parents in `parent_exploration_ids`, inspect their code diffs for overlapping files, invariants, or configuration interactions, merge them cleanly into a fresh isolated workspace without mutating any parent checkout, and run local pre-flight checks before requesting evaluation.
-3. Evaluate a synthesis node against both `#0` and its strongest parent across the target conditions so the report distinguishes genuine compounding from neutral overlap or negative interference.
-4. If a synthesis underperforms its strongest parent, diagnose the interaction rather than discarding the combination blindly—often a single shared threshold, buffer size, or schedule budget needs recalibration once both mechanisms run together.
+1. Before proposing a multi-parent synthesis, inspect each parent's code diff, `record.md`, and raw experiment artifacts to confirm what each branch contributes and how overlapping interfaces or configurations will be reconciled.
+2. Merge compatible branches cleanly into a fresh isolated workspace without mutating any parent checkout, reconcile `parent_exploration_ids` before evaluation to match every actually integrated source (adding cherry-picked completed retired sources or omitting dropped secondary parents while keeping the provisioned primary parent first), and document per-source decisions in `record.md`.
+3. Verify progressively before full evaluation: confirm entrypoints, configs, and runtime trigger evidence (logs/counters) show each active integrated mechanism actually executes, and compare the merged checkout against `#0`, every contributing parent, and the current frontier.
+4. If integrated code never triggers at runtime, separate workload-coverage gaps from merge/guard conflicts before concluding the mechanism is ineffective; if a triggered synthesis underperforms its strongest parent, recalibrate shared thresholds or budgets rather than discarding it blindly, and keep the measured checkout untouched after evaluation so deliverable fingerprint parity holds.
 
 ## Boundaries and Exceptions
 

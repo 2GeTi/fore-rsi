@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -13,19 +14,24 @@ import threading
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import remove_directory_tree
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 
 __all__ = [
     "acquire_git_worktree_lock",
     "commit_dirty_git_checkout",
+    "compute_workspace_fingerprint",
     "frontier_leader_exploration_ids",
     "inside_directory",
     "is_git_commit_ancestor",
     "is_git_working_tree_dirty",
+    "is_ignored_fingerprint_rel_path",
     "is_populated_checkout_directory",
     "move_git_worktree",
     "provision_workspace_checkout",
@@ -38,6 +44,7 @@ __all__ = [
     "resolve_git_head",
     "safe_regular_checkout_file",
     "same_directory",
+    "validate_deliverable_workspace_fingerprint",
 ]
 
 IGNORED_OVERLAY_PARTS = frozenset(
@@ -49,6 +56,49 @@ IGNORED_OVERLAY_PARTS = frozenset(
         ".ruff_cache",
     }
 )
+MAX_FINGERPRINT_FILE_BYTES = 16 * 1024 * 1024
+LARGE_FILE_SAMPLE_BYTES = 64 * 1024
+MAX_FINGERPRINT_FILES = 10_000
+FINGERPRINT_IGNORED_SUFFIXES = (
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".o",
+    ".a",
+    ".dll",
+    ".pyd",
+    ".dylib",
+    ".exe",
+    ".cubin",
+    ".ptx",
+)
+FINGERPRINT_SKIPPED_DIRS = frozenset(
+    {
+        ".git",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "venv",
+        "node_modules",
+        "build",
+        "dist",
+        ".cache",
+        ".torch_inductor",
+        ".triton",
+        "target",
+    }
+)
+
+
+class BytesHasher(Protocol):
+    """Minimal incremental digest interface satisfied by `hashlib.sha256()` objects."""
+
+    def update(self, data: bytes, /) -> None:
+        """Feed `data` bytes into the running digest."""
+        ...
+
 
 GIT_WORKTREE_GUARD = threading.Lock()
 GIT_WORKTREE_LOCKS: dict[str, threading.Lock] = {}
@@ -396,8 +446,76 @@ def same_directory(left: Path, right: Path) -> bool:
         return False
 
 
+def compute_workspace_fingerprint(checkout: Path) -> str | None:
+    """Return a deterministic content fingerprint for `checkout` (`git:<head>[+<sha>]` or `tree:<sha>`).
+
+    Called via `asyncio.to_thread` from Explorer, Experimenter, Verifier, and Checker boundaries to
+    verify that a delivered checkout matches its submitted or measured code state while ignoring
+    compiled/cache artifacts and `.gitignore`d outputs.
+    """
+    if checkout.is_symlink() or not checkout.is_dir():
+        return None
+    resolved = checkout.resolve()
+    if (resolved / ".git").exists():
+        head_rev = resolve_git_head(resolved)
+        if head_rev is not None:
+            return compute_git_workspace_fingerprint(resolved, head_rev)
+    return compute_tree_workspace_fingerprint(resolved)
+
+
+def validate_deliverable_workspace_fingerprint(
+    item: ExplorationItem,
+    checkout: Path | None,
+    current_fp: str | None,
+) -> None:
+    """Reject publication when `checkout` drifted during measurement, vanished, or diverged."""
+    if item.drifted_during_measurement():
+        raise ValueError(
+            f"Deliverable checkout `{checkout or '(none)'}` lacks a verified measurement "
+            "fingerprint because the workspace drifted during evaluation. Re-measure on the "
+            "clean checkout before publishing."
+        )
+    expected_fp = item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint
+    if expected_fp is None:
+        return
+    fp_kind = (
+        "verified measurement" if item.verified_workspace_fingerprint is not None else "submitted"
+    )
+    if checkout is None or not checkout.is_dir():
+        raise ValueError(
+            f"Deliverable checkout `{checkout or '(none)'}` is missing after {fp_kind} "
+            f"(`{expected_fp}`). Restore the expected tree or re-measure before publishing."
+        )
+    if current_fp is None:
+        raise ValueError(
+            f"Deliverable checkout `{checkout}` could not be fingerprinted against its {fp_kind} "
+            f"fingerprint (`{expected_fp}`). Restore a valid checkout or re-measure before publishing."
+        )
+    if current_fp != expected_fp:
+        raise ValueError(
+            f"Deliverable checkout `{checkout}` (`{current_fp}`) drifted from its {fp_kind} "
+            f"fingerprint (`{expected_fp}`). Restore the expected tree or re-measure before publishing."
+        )
+
+
+def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> bool:
+    """Return True if `rel_str` is unsafe, or (when `untracked`) an ignored build/runtime artifact."""
+    if not rel_str:
+        return True
+    parts = rel_str.split("/")
+    if any(part in ("", ".", "..", ".git") for part in parts):
+        return True
+    if not untracked:
+        return False
+    if rel_str.lower().endswith(FINGERPRINT_IGNORED_SUFFIXES):
+        return True
+    return any(
+        part in FINGERPRINT_SKIPPED_DIRS or part.lower().endswith(".egg-info") for part in parts
+    )
+
+
 # ------------------------------------------------------------------
-# Git worktree overlay, CoW cloning, and path-containment helpers
+# Git worktree overlay, CoW cloning, fingerprinting, and path helpers
 # ------------------------------------------------------------------
 
 
@@ -682,3 +800,120 @@ def safe_checkout_entry(root: Path, rel_str: str) -> Path | None:
     except OSError:
         return None
     return candidate
+
+
+def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | None:
+    """Hash Git `head_rev` plus non-ignored dirty, deleted, and untracked entries under `resolved`."""
+    try:
+        status_proc = subprocess.run(
+            ["git", "-C", str(resolved), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    dirty_paths: set[str] = set()
+    tokens = status_proc.stdout.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2].decode("ascii", errors="replace")
+        is_untracked = xy == "??"
+        rel_posix = Path(entry[3:].decode("utf-8", errors="surrogateescape")).as_posix()
+        if not is_ignored_fingerprint_rel_path(rel_posix, untracked=is_untracked):
+            dirty_paths.add(rel_posix)
+        if ("R" in xy or "C" in xy) and idx < len(tokens):
+            orig_posix = Path(tokens[idx].decode("utf-8", errors="surrogateescape")).as_posix()
+            idx += 1
+            if not is_ignored_fingerprint_rel_path(orig_posix, untracked=False):
+                dirty_paths.add(orig_posix)
+
+    if not dirty_paths:
+        return f"git:{head_rev[:12]}"
+    if len(dirty_paths) > MAX_FINGERPRINT_FILES:
+        return None
+
+    hasher = hashlib.sha256()
+    hasher.update(head_rev.encode("ascii"))
+    hasher.update(b"\x00")
+    for rel_posix in sorted(dirty_paths):
+        hash_workspace_entry(hasher, resolved, rel_posix)
+    return f"git:{head_rev[:12]}+{hasher.hexdigest()[:16]}"
+
+
+def compute_tree_workspace_fingerprint(resolved: Path) -> str | None:
+    """Hash non-ignored regular files under a non-Git workspace directory `resolved`."""
+    rel_paths: list[str] = []
+    with suppress(OSError):
+        for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
+            current_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if name not in FINGERPRINT_SKIPPED_DIRS
+                and not name.lower().endswith(".egg-info")
+                and not (current_dir / name).is_symlink()
+            )
+            for filename in sorted(filenames):
+                candidate = current_dir / filename
+                if candidate.is_symlink():
+                    continue
+                rel = candidate.relative_to(resolved).as_posix()
+                if is_ignored_fingerprint_rel_path(rel):
+                    continue
+                rel_paths.append(rel)
+                if len(rel_paths) > MAX_FINGERPRINT_FILES:
+                    return None
+    hasher = hashlib.sha256()
+    for rel_posix in sorted(rel_paths):
+        hash_workspace_entry(hasher, resolved, rel_posix)
+    return f"tree:{hasher.hexdigest()[:16]}"
+
+
+def hash_workspace_entry(hasher: BytesHasher, root: Path, rel_posix: str) -> None:
+    """Feed one normalized `(path, kind, mode, content-or-stat)` record into `hasher`."""
+    hasher.update(rel_posix.encode("utf-8", errors="surrogateescape"))
+    hasher.update(b"\x00")
+    entry = safe_checkout_entry(root, rel_posix)
+    if entry is None or (not entry.exists() and not entry.is_symlink()):
+        hasher.update(b"D\x00")
+        return
+    if entry.is_symlink():
+        hasher.update(b"L\x00")
+        with suppress(OSError):
+            hasher.update(os.readlink(entry).encode("utf-8", errors="surrogateescape"))
+        hasher.update(b"\x00")
+        return
+    if not entry.is_file():
+        hasher.update(b"O\x00")
+        return
+    try:
+        st = entry.stat()
+        executable = b"1" if (os.name != "nt" and bool(st.st_mode & 0o111)) else b"0"
+        if st.st_size > MAX_FINGERPRINT_FILE_BYTES:
+            hasher.update(b"B")
+            hasher.update(executable)
+            hasher.update(f":{st.st_size}\x00".encode("ascii"))
+            with entry.open("rb") as stream:
+                hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
+                hasher.update(b"\x00")
+                stream.seek(-LARGE_FILE_SAMPLE_BYTES, os.SEEK_END)
+                hasher.update(stream.read(LARGE_FILE_SAMPLE_BYTES))
+            hasher.update(b"\x00")
+            return
+        hasher.update(b"F")
+        hasher.update(executable)
+        hasher.update(b"\x00")
+        with entry.open("rb") as stream:
+            while chunk := stream.read(65536):
+                hasher.update(chunk)
+        hasher.update(b"\x00")
+    except OSError:
+        hasher.update(b"E\x00")

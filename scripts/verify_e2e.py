@@ -87,6 +87,7 @@ async def verify_end_to_end(
     verify_cli_and_fault_contracts(expect_version=expect_version)
     await verify_agy_post_error_retry_state_machine()
     await verify_submit_and_failure_reporting()
+    await verify_multi_parent_merge_and_fingerprint_gates()
     await verify_multi_gpu_experimenter_dispatch()
     await verify_scalable_pool_usage_and_reporting()
     await verify_checker_pool_and_subagents()
@@ -4478,6 +4479,1183 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(
                 f"Explicit `Terminate` did not finalize budget-stopped session: {final_stop!r}"
+            )
+
+
+async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
+    """Verify secondary parent reconciliation, cycle/primary-parent guards, and workspace fingerprint parity."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    import forersi
+    from forersi.config import AgentConfig, WorkflowConfig
+    from forersi.reporting.frontier_brief import write_frontier_brief
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
+    from forersi.workflow_runtimes.experiment_report import (
+        ExperimentMetricResult,
+        ExperimentReportSubmission,
+    )
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflow_runtimes.workspace_provisioning import (
+        compute_workspace_fingerprint,
+    )
+    from forersi.workflows.sidecar.checker.agents.checker.tools import (
+        PublicationCandidateSpec,
+        PublicationCheck,
+        PublicationVerdict,
+        validate_publication_check,
+    )
+    from forersi.workflows.task.default.agents.explorer.agent import ExplorerAgent
+    from forersi.workflows.task.default.agents.explorer.tools import (
+        ParentNote,
+        submit_exploration_item,
+        submit_exploration_update,
+        submit_next_action,
+    )
+    from forersi.workflows.task.default.subflows.experiment_subflow import (
+        ExperimentSubflow,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="forersi-merge-e2e-") as tmp:
+        scratch = Path(tmp).resolve()
+        session_dir = scratch / "session"
+        wf = forersi.TaskDefaultWorkflow(
+            WorkflowConfig(workflow_name="task-default"),
+            session_dir,
+            cache_directory=scratch / "cache",
+        )
+        task_sub = TaskSubmission(
+            goal="Verify multi-parent provenance reconciliation and deliverable fingerprint parity.",
+            constraints=TaskConstraints(
+                common_constraints={},
+                resources=Resource(
+                    deployment_resources={"gpu": "1xA100"},
+                    experiment_resources=ExperimentResources(units={"gpu0": "A100-80GB"}),
+                ),
+                stop_conditions=[],
+                time_budget=None,
+            ),
+            agent_team=AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
+            environment_variables={},
+            task_comments=[],
+        )
+        revision = wf.task.publish_task(task_sub)
+        wf.experiments = ExperimentSubflow(wf, "w1")
+
+        # Seed Git baseline #0 (verifies `git:` fingerprinting + `.gitignore` / build-dir exclusions),
+        # two mature leaves (#1, #2), and one completed retired cherry-pick source (#3).
+        base_ws = session_dir / "workspaces" / "0-baseline"
+        write_private_text(base_ws / ".gitignore", "ignored.log\n")
+        write_private_text(base_ws / "engine.py", "BASE = 1\n")
+        subprocess.run(["git", "init", "-q", str(base_ws)], check=True)
+        subprocess.run(
+            ["git", "-C", str(base_ws), "add", "-A"],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-C",
+                str(base_ws),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "init",
+            ],
+            check=True,
+        )
+        git_fp_clean = compute_workspace_fingerprint(base_ws)
+        write_private_text(base_ws / "ignored.log", "ephemeral\n")
+        write_private_text(base_ws / "target" / "debug.bin", "artifact\n")
+        if (
+            git_fp_clean is None
+            or not git_fp_clean.startswith("git:")
+            or compute_workspace_fingerprint(base_ws) != git_fp_clean
+        ):
+            raise AssertionError(
+                f"Expected stable `git:` fingerprint ignoring `.gitignore` and `target/`, got {git_fp_clean!r}"
+            )
+        write_private_text(base_ws / "engine.py", "BASE = 2\n")
+        git_fp_dirty = compute_workspace_fingerprint(base_ws)
+        if git_fp_dirty is None or git_fp_dirty == git_fp_clean or "+" not in git_fp_dirty:
+            raise AssertionError(
+                f"Expected dirty `git:<head>+<sha>` fingerprint, got {git_fp_dirty!r}"
+            )
+        write_private_text(base_ws / "engine.py", "BASE = 1\n")
+
+        parent_a_ws = session_dir / "workspaces" / "1-prefill"
+        write_private_text(parent_a_ws / "engine.py", "BASE = 1\nPREFILL = True\n")
+        parent_b_ws = session_dir / "workspaces" / "2-sched"
+        write_private_text(parent_b_ws / "engine.py", "BASE = 1\nSCHED = True\n")
+        retired_r_ws = session_dir / "workspaces" / "3-decode-patch"
+        write_private_text(retired_r_ws / "engine.py", "BASE = 1\nDECODE = True\n")
+
+        base_m = ExperimentMetricResult(
+            condition="c16",
+            metric="throughput",
+            unit="tok/s",
+            direction="higher",
+            status="valid",
+            value=100.0,
+            evidence=str(base_ws / "engine.py"),
+        )
+        wf.exploration_pool.add(
+            ExplorationItem(
+                name="Baseline",
+                description="Baseline #0",
+                status="mature",
+                code_workspace_path=str(base_ws),
+                measurements=[base_m],
+            ),
+            task_revision_number=revision.revision_number,
+        )
+        parent_a_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Prefill Opt",
+                description="Prefill optimization",
+                parent_exploration_ids=["0"],
+                status="mature",
+                code_workspace_path=str(parent_a_ws),
+                adopted_conditions=["c16"],
+                measurements=[base_m.model_copy(update={"value": 120.0})],
+            ),
+            task_revision_number=revision.revision_number,
+        )
+        parent_b_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Scheduler Opt",
+                description="Conflicting scheduler policy",
+                parent_exploration_ids=["0"],
+                status="mature",
+                code_workspace_path=str(parent_b_ws),
+                adopted_conditions=["c16"],
+                measurements=[base_m.model_copy(update={"value": 115.0})],
+            ),
+            task_revision_number=revision.revision_number,
+        )
+        retired_r_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Decode Kernel",
+                description="Retired decode optimization with reusable kernel",
+                parent_exploration_ids=["0"],
+                status="retired",
+                code_workspace_path=str(retired_r_ws),
+                analysis_summary="Decode kernel works alone but regressed prefill.",
+            ),
+            task_revision_number=revision.revision_number,
+        )
+
+        wg = wf.workgroups.ensure("explorers")
+        explorer = ExplorerAgent(
+            "explorer-1", wg, AgentConfig(harness="pi", model="gpt-5.4"), workflow=wf
+        )
+        draft_rec = scratch / "record.md"
+        draft_spec = scratch / "spec.md"
+        explorer.record_draft_path = draft_rec
+        explorer.spec_draft_path = draft_spec
+
+        # Register multi-parent merge #4 initially with [parent_a_id, parent_b_id].
+        write_private_text(draft_rec, "## Plan\nCombine #1 prefill with compatible gains.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(
+                step="select_direction", tools=frozenset({"submit_exploration_item"})
+            ),
+            attempt_number=1,
+        )
+        merged_reg = await submit_exploration_item(
+            name="Unified Trunk",
+            description="Merge #1 prefill with compatible decode improvements.",
+            parent_exploration_ids=[parent_a_id, parent_b_id],
+            code_workspace_path=None,
+            explorer=explorer,
+        )
+        merge_id = merged_reg["exploration_id"]
+        merge_ws = Path(merged_reg["code_workspace_path"])
+        write_private_text(merge_ws / "engine.py", "BASE = 1\nPREFILL = True\nDECODE = True\n")
+        # Add a completed retired descendant #5 of #4 to verify transitive cycle rejection.
+        descendant_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Descendant Probe",
+                description="Child of #4",
+                parent_exploration_ids=[merge_id],
+                status="retired",
+                analysis_summary="Retired child of #4.",
+            ),
+            task_revision_number=revision.revision_number,
+        )
+        probe_log = (
+            wf.exploration_pool.item_directory(merge_id, "Unified Trunk")
+            / "artifacts"
+            / "probe.log"
+        )
+        write_private_text(probe_log, "prefill_hits=32\ndecode_hits=32\n")
+        write_private_text(
+            draft_rec, "## Implementation\nIntegrated #1 and cherry-picked #3; dropped #2.\n"
+        )
+        write_private_text(draft_spec, "Measure c16 throughput and confirm decode_hits > 0.\n")
+
+        # 1. Primary parent swap and transitive cycle must both fail.
+        for bad_parents, expected_msg in (
+            ([parent_b_id, retired_r_id], f"primary parent #{parent_a_id}"),
+            ([parent_a_id, descendant_id], "descendant"),
+        ):
+            explorer.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(
+                    step="exploration", tools=frozenset({"submit_exploration_update"})
+                ),
+                attempt_number=1,
+            )
+            try:
+                await submit_exploration_update(
+                    exploration_id=merge_id,
+                    has_experiment=True,
+                    parent_exploration_ids=bad_parents,
+                    explorer=explorer,
+                )
+                raise AssertionError(f"Expected parent reconciliation to reject {bad_parents!r}.")
+            except ToolError as err:
+                if expected_msg not in str(err):
+                    raise AssertionError(f"Expected {expected_msg!r} in error, got: {err}") from err
+
+        # 2. Reconcile parents to [#1, #3] (dropping #2, cherry-picking retired #3) + note on #3.
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=merge_id,
+            has_experiment=True,
+            parent_exploration_ids=[parent_a_id, retired_r_id],
+            parent_notes=[
+                ParentNote(
+                    exploration_id=retired_r_id,
+                    note="Decode kernel triggered cleanly when paired with #1 prefill.",
+                    evidence="artifacts/probe.log",
+                )
+            ],
+            explorer=explorer,
+        )
+        submitted_item = wf.exploration_pool.get(merge_id)
+        expected_fp = compute_workspace_fingerprint(merge_ws)
+        if (
+            submitted_item.parent_exploration_ids != [parent_a_id, retired_r_id]
+            or submitted_item.submitted_workspace_fingerprint != expected_fp
+            or expected_fp is None
+            or not expected_fp.startswith("tree:")
+        ):
+            raise AssertionError(
+                f"Expected reconciled parents [#1, #3] and tree fingerprint {expected_fp!r}, got {submitted_item!r}"
+            )
+        # Ignored compiled artifacts must not perturb `tree:` fingerprint.
+        write_private_text(merge_ws / "__pycache__" / "engine.cpython-313.pyc", "bytecode")
+        write_private_text(merge_ws / "target" / "cache.bin", "build-cache")
+        if compute_workspace_fingerprint(merge_ws) != expected_fp:
+            raise AssertionError("Build/cache artifacts unexpectedly changed tree fingerprint.")
+
+        # 3. Deferred cleanup stamping: pending cleanup with temp file must NOT lock stale fp;
+        #    confirm_cleanup after removing temp file stamps the clean verified fingerprint.
+        wf.experiments.queue_exploration_item_for_experiment(merge_id)
+        report_md = wf.exploration_pool.item_file(
+            merge_id, "experiment_report.md", name="Unified Trunk"
+        )
+        write_private_text(report_md, "Measured 135 tok/s; decode_hits=32.\n")
+        temp_pid = merge_ws / "run.pid"
+        write_private_text(temp_pid, "9999\n")
+        pending_report = ExperimentReportSubmission(
+            exploration_id=merge_id,
+            experiment_commands=[f"python {merge_ws / 'engine.py'}"],
+            estimated_seconds=10,
+            experiment_summary="135 tok/s (+35%)",
+            resources_released=False,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="reference",
+                    value=135.0,
+                    evidence="artifacts/probe.log",
+                )
+            ],
+        ).report_for(merge_id, report_markdown_path=report_md)
+        wf.experiments.finish_measurement(merge_id, pending_report)
+        if wf.exploration_pool.get(merge_id).verified_workspace_fingerprint is not None:
+            raise AssertionError(
+                "Pending-cleanup measurement should not stamp verified fingerprint early."
+            )
+        temp_pid.unlink()
+        wf.experiments.confirm_cleanup(merge_id, "Stopped worker and removed run.pid")
+        measured_item = wf.exploration_pool.get(merge_id)
+        if measured_item.verified_workspace_fingerprint != expected_fp:
+            raise AssertionError(
+                f"Expected verified_workspace_fingerprint={expected_fp!r} after cleanup, "
+                f"got {measured_item.verified_workspace_fingerprint!r}"
+            )
+
+        # 4. Post-measurement drift must block publish (even on `reference`-only milestones!) and
+        #    live Checker approval, while standalone read-only audit (`enforce_workspace_fingerprint=False`) allows review.
+        write_private_text(merge_ws / "engine.py", "BASE = 1\nPREFILL = True\nDECODE = False\n")
+        write_private_text(draft_rec, "Verified +35% over #0 and +12.5% over #1.")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id=merge_id,
+                action="start_new_round",
+                analysis_summary="Combined #1 and #3 to reach 135 tok/s.",
+                adopted_conditions=[],
+                publish=True,
+                explorer=explorer,
+            )
+            raise AssertionError("Expected `submit_next_action` to block post-measurement drift.")
+        except ToolError as err:
+            if "drifted from its verified measurement fingerprint" not in str(err):
+                raise AssertionError(f"Expected fingerprint drift error, got: {err}") from err
+
+        drifted_spec = (
+            PublicationCandidateSpec(
+                item_id=merge_id,
+                publish=True,
+                is_finish=False,
+                conclusion="drifted",
+            ),
+        )
+        drifted_check = PublicationCheck(
+            verdicts=[
+                PublicationVerdict(
+                    exploration_item_id=merge_id,
+                    approved=True,
+                    made_progress=True,
+                    adopted_conditions=[],
+                    reason="looks good",
+                )
+            ]
+        )
+        try:
+            validate_publication_check(
+                target_pool=wf.exploration_pool,
+                target_revision=revision,
+                active_specs=drifted_spec,
+                submission=drifted_check,
+            )
+            raise AssertionError(
+                "Expected live `validate_publication_check` to block drifted deliverable."
+            )
+        except ToolError as err:
+            if "drifted from its verified measurement fingerprint" not in str(err):
+                raise AssertionError(f"Expected Checker drift error, got: {err}") from err
+        # Read-only standalone audit mode must not hard-fail on historical checkout drift.
+        validate_publication_check(
+            target_pool=wf.exploration_pool,
+            target_revision=revision,
+            active_specs=drifted_spec,
+            submission=drifted_check,
+            enforce_workspace_fingerprint=False,
+        )
+
+        # Vanished verified checkout must also block Checker approval.
+        from forersi.workflows.sidecar.checker.agents.verifier.agent import (
+            describe_workspace_verification,
+        )
+
+        if describe_workspace_verification(wf.exploration_pool.get("0")) is not None:
+            raise AssertionError(
+                "Expected un-fingerprinted #0 to skip workspace verification payload."
+            )
+        # Emptying a verified checkout with `publish=True, adopted_conditions=[]` must NOT clear
+        # `code_workspace_path` or bypass fingerprint checks, and `current_fp=None` must also fail.
+        moved_ws = scratch / "moved-merge-ws"
+        merge_ws.rename(moved_ws)
+        try:
+            explorer.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(
+                    step="conclude_exploration", tools=frozenset({"submit_next_action"})
+                ),
+                attempt_number=1,
+            )
+            try:
+                await submit_next_action(
+                    exploration_id=merge_id,
+                    action="start_new_round",
+                    analysis_summary="Missing checkout must not clear workspace.",
+                    adopted_conditions=[],
+                    publish=True,
+                    explorer=explorer,
+                )
+                raise AssertionError(
+                    "Expected `submit_next_action` to block missing verified checkout even with adopted_conditions=[]."
+                )
+            except ToolError as err:
+                if "is missing after verified measurement" not in str(err):
+                    raise AssertionError(f"Expected missing checkout error, got: {err}") from err
+            if wf.exploration_pool.get(merge_id).code_workspace_path is None:
+                raise AssertionError(
+                    "Missing verified checkout must not clear `code_workspace_path` in SQLite."
+                )
+            try:
+                validate_publication_check(
+                    target_pool=wf.exploration_pool,
+                    target_revision=revision,
+                    active_specs=drifted_spec,
+                    submission=drifted_check,
+                )
+                raise AssertionError(
+                    "Expected `validate_publication_check` to block vanished verified checkout."
+                )
+            except ToolError as err:
+                if "is missing after verified measurement" not in str(err):
+                    raise AssertionError(f"Expected missing checkout error, got: {err}") from err
+        finally:
+            moved_ws.rename(merge_ws)
+        try:
+            validate_publication_check(
+                target_pool=wf.exploration_pool,
+                target_revision=revision,
+                active_specs=drifted_spec,
+                submission=drifted_check,
+                current_fingerprints={merge_id: None},
+            )
+            raise AssertionError("Expected `current_fp=None` with recorded fingerprint to fail.")
+        except ToolError as err:
+            if "could not be fingerprinted" not in str(err):
+                raise AssertionError(f"Expected un-fingerprintable error, got: {err}") from err
+
+        # 5. Restore verified tree -> publish + Checker approval pass, and frontier_brief keeps dropped #2 unmerged.
+        write_private_text(merge_ws / "engine.py", "BASE = 1\nPREFILL = True\nDECODE = True\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        await submit_next_action(
+            exploration_id=merge_id,
+            action="start_new_round",
+            analysis_summary="Combined #1 prefill and #3 decode to reach 135 tok/s.",
+            adopted_conditions=[],
+            publish=True,
+            explorer=explorer,
+        )
+        validate_publication_check(
+            target_pool=wf.exploration_pool,
+            target_revision=revision,
+            active_specs=drifted_spec,
+            submission=drifted_check,
+        )
+        wf.exploration_pool.update(merge_id, status="mature")
+        brief_path = write_frontier_brief(wf.exploration_pool, task_sub.goal)
+        brief_text = brief_path.read_text(encoding="utf-8")
+        progress_text = wf.exploration_pool.item_file(
+            merge_id, "progress.md", name="Unified Trunk"
+        ).read_text(encoding="utf-8")
+        if (
+            f"`#{parent_b_id}` (Scheduler Opt" not in brief_text
+            or f"merged into #{merge_id}"
+            in brief_text.split(f"#{parent_b_id} Scheduler Opt")[1].splitlines()[0]
+            or f"verified `{expected_fp}`" not in progress_text
+        ):
+            raise AssertionError(
+                f"Unexpected frontier_brief or progress output:\n{brief_text}\n---\n{progress_text}"
+            )
+
+        # 6. Verify mid-run drift does not stamp `verified_workspace_fingerprint` and stays blocked,
+        # and verify `task-inference` inherits the multi-parent pre-merge plan guidance.
+        explorer.current_exploration_item_id = None
+        write_private_text(draft_rec, "## Plan\nMid-run drift check.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(
+                step="select_direction", tools=frozenset({"submit_exploration_item"})
+            ),
+            attempt_number=1,
+        )
+        mid_reg = await submit_exploration_item(
+            name="Mid Drift Check",
+            description="Verify mid-run edits cannot be blessed as verified.",
+            parent_exploration_ids=[parent_a_id],
+            code_workspace_path=None,
+            explorer=explorer,
+        )
+        mid_id = mid_reg["exploration_id"]
+        mid_ws = Path(mid_reg["code_workspace_path"])
+        write_private_text(mid_ws / "engine.py", "VERSION = 1\n")
+        write_private_text(draft_rec, "Submitted version 1.\n")
+        write_private_text(draft_spec, "Measure c16 throughput.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=mid_id, has_experiment=True, explorer=explorer
+        )
+        wf.experiments.queue_exploration_item_for_experiment(mid_id)
+        write_private_text(mid_ws / "engine.py", "VERSION = 2\n")
+        mid_report_md = wf.exploration_pool.item_file(
+            mid_id, "experiment_report.md", name="Mid Drift Check"
+        )
+        write_private_text(mid_report_md, "Measured 130 tok/s.\n")
+        mid_report_obj = ExperimentReportSubmission(
+            exploration_id=mid_id,
+            experiment_commands=[f"python {mid_ws / 'engine.py'}"],
+            estimated_seconds=5,
+            experiment_summary="130 tok/s",
+            resources_released=True,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    value=130.0,
+                    evidence=str(mid_ws / "engine.py"),
+                )
+            ],
+        ).report_for(mid_id, report_markdown_path=mid_report_md)
+        wf.experiments.finish_measurement(mid_id, mid_report_obj)
+        mid_item = wf.exploration_pool.get(mid_id)
+        mid_record = wf.exploration_pool.exploration_record_path(
+            mid_id, name="Mid Drift Check"
+        ).read_text(encoding="utf-8")
+        if (
+            mid_item.verified_workspace_fingerprint is not None
+            or "Workspace drift warning" not in mid_record
+        ):
+            raise AssertionError(
+                f"Expected mid-run drift to withhold verified fingerprint and log warning: {mid_item!r}"
+            )
+        write_private_text(draft_rec, "Try publishing mid-run drifted checkout.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id=mid_id,
+                action="start_new_round",
+                analysis_summary="Mid-run drifted run.",
+                adopted_conditions=["c16"],
+                publish=True,
+                explorer=explorer,
+            )
+            raise AssertionError("Expected mid-run drifted checkout to be blocked on publish.")
+        except ToolError as err:
+            if "lacks a verified measurement fingerprint" not in str(err):
+                raise AssertionError(
+                    f"Expected missing verified fingerprint error, got: {err}"
+                ) from err
+
+        # Even reverting back to VERSION = 1 after mid-run drift must stay blocked in Explorer and Checker.
+        write_private_text(mid_ws / "engine.py", "VERSION = 1\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id=mid_id,
+                action="start_new_round",
+                analysis_summary="Reverted after mid-run drift.",
+                adopted_conditions=["c16"],
+                publish=True,
+                explorer=explorer,
+            )
+            raise AssertionError("Expected reverted mid-run drifted checkout to stay blocked.")
+        except ToolError as err:
+            if "lacks a verified measurement fingerprint" not in str(err):
+                raise AssertionError(
+                    f"Expected missing verified fingerprint error, got: {err}"
+                ) from err
+        try:
+            validate_publication_check(
+                target_pool=wf.exploration_pool,
+                target_revision=revision,
+                active_specs=(
+                    PublicationCandidateSpec(
+                        item_id=mid_id,
+                        publish=True,
+                        is_finish=False,
+                        conclusion="reverted",
+                    ),
+                ),
+                submission=PublicationCheck(
+                    verdicts=[
+                        PublicationVerdict(
+                            exploration_item_id=mid_id,
+                            approved=True,
+                            made_progress=True,
+                            adopted_conditions=["c16"],
+                            reason="looks good",
+                        )
+                    ]
+                ),
+            )
+            raise AssertionError("Expected Checker to block reverted mid-run drifted checkout.")
+        except ToolError as err:
+            if "lacks a verified measurement fingerprint" not in str(err):
+                raise AssertionError(
+                    f"Expected Checker missing verified fingerprint error, got: {err}"
+                ) from err
+
+        # 7. Verify review-hardened edge cases: empty retired checkout rejection, required continuation
+        # parent retention + `validate_direction_submission` on update, reference-only mid-run drift +
+        # revert blocking, mtime-invariant large-file fingerprinting, and off-thread fingerprint helpers.
+        empty_retired_ws = session_dir / "workspaces" / "empty-retired"
+        empty_retired_ws.mkdir(parents=True, exist_ok=True)
+        empty_retired_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Empty Retired Proposal",
+                description="Retired before writing any code",
+                parent_exploration_ids=["0"],
+                status="retired",
+                code_workspace_path=str(empty_retired_ws),
+            ),
+            task_revision_number=revision.revision_number,
+        )
+        explorer.current_exploration_item_id = None
+        explorer.required_parent_exploration_id = retired_r_id
+        write_private_text(draft_rec, "## Plan\nContinue from retired #3 on #1.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(
+                step="select_direction", tools=frozenset({"submit_exploration_item"})
+            ),
+            attempt_number=1,
+        )
+        cont_reg = await submit_exploration_item(
+            name="Continuation Merge",
+            description="Build on #1 and required retired parent #3.",
+            parent_exploration_ids=[parent_a_id, retired_r_id],
+            code_workspace_path=None,
+            explorer=explorer,
+        )
+        cont_id = cont_reg["exploration_id"]
+        cont_ws = Path(cont_reg["code_workspace_path"])
+        # Simulate restart / `propose_direction` finally reset: in-memory attribute is cleared,
+        # yet persisted `ExplorationItem.required_parent_exploration_id` must still enforce retention.
+        explorer.required_parent_exploration_id = None
+        if wf.exploration_pool.get(cont_id).required_parent_exploration_id != retired_r_id:
+            raise AssertionError("Expected `required_parent_exploration_id` to persist on item.")
+        write_private_text(cont_ws / "engine.py", "VERSION = 1\n")
+        write_private_text(draft_rec, "Update continuation parents.\n")
+        write_private_text(draft_spec, "Run reference screen.\n")
+        for bad_parents, expected_msg in (
+            ([parent_a_id], f"completed item {retired_r_id}"),
+            ([parent_a_id, retired_r_id, empty_retired_id], "not mature"),
+        ):
+            explorer.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(
+                    step="exploration", tools=frozenset({"submit_exploration_update"})
+                ),
+                attempt_number=1,
+            )
+            try:
+                await submit_exploration_update(
+                    exploration_id=cont_id,
+                    has_experiment=True,
+                    parent_exploration_ids=bad_parents,
+                    explorer=explorer,
+                )
+                raise AssertionError(f"Expected continuation update to reject {bad_parents!r}.")
+            except ToolError as err:
+                if expected_msg not in str(err):
+                    raise AssertionError(f"Expected {expected_msg!r} in error, got: {err}") from err
+
+        direction_hook_calls: list[list[str]] = []
+        orig_validate_direction = wf.validate_direction_submission
+
+        def check_direction_hook(submission: Any, record_markdown: str) -> None:
+            del record_markdown
+            direction_hook_calls.append(list(submission.parent_exploration_ids))
+            if parent_b_id in submission.parent_exploration_ids:
+                raise ValueError("Custom workflow rejected parent_b on update.")
+
+        wf.validate_direction_submission = check_direction_hook  # type: ignore[method-assign]
+        try:
+            explorer.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(
+                    step="exploration", tools=frozenset({"submit_exploration_update"})
+                ),
+                attempt_number=1,
+            )
+            try:
+                await submit_exploration_update(
+                    exploration_id=cont_id,
+                    has_experiment=True,
+                    parent_exploration_ids=[parent_a_id, retired_r_id, parent_b_id],
+                    explorer=explorer,
+                )
+                raise AssertionError(
+                    "Expected `validate_direction_submission` hook to reject update."
+                )
+            except ToolError as err:
+                if "Custom workflow rejected parent_b" not in str(err):
+                    raise AssertionError(f"Expected custom hook error, got: {err}") from err
+            if direction_hook_calls != [[parent_a_id, retired_r_id, parent_b_id]]:
+                raise AssertionError(
+                    f"Expected direction validation hook on parents_changed, got {direction_hook_calls}"
+                )
+        finally:
+            wf.validate_direction_submission = orig_validate_direction  # type: ignore[method-assign]
+            explorer.required_parent_exploration_id = None
+
+        # Reference-only mid-run drift + revert to VERSION = 1 must also stay blocked in Explorer and Checker.
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=cont_id, has_experiment=True, explorer=explorer
+        )
+        wf.experiments.queue_exploration_item_for_experiment(cont_id)
+        write_private_text(cont_ws / "engine.py", "VERSION = 2\n")
+        cont_report_md = wf.exploration_pool.item_file(
+            cont_id, "experiment_report.md", name="Continuation Merge"
+        )
+        write_private_text(cont_report_md, "Reference screen 125 tok/s.\n")
+        cont_report_obj = ExperimentReportSubmission(
+            exploration_id=cont_id,
+            experiment_commands=[f"python {cont_ws / 'engine.py'}"],
+            estimated_seconds=5,
+            experiment_summary="125 tok/s reference",
+            resources_released=True,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="reference",
+                    value=125.0,
+                    evidence=str(cont_ws / "engine.py"),
+                )
+            ],
+        ).report_for(cont_id, report_markdown_path=cont_report_md)
+        off_thread_fp = await wf.experiments.compute_item_workspace_fingerprint(cont_id)
+        wf.experiments.finish_measurement(
+            cont_id,
+            cont_report_obj,
+            measured_workspace_fingerprint=off_thread_fp,
+            fingerprint_checked=True,
+        )
+        write_private_text(cont_ws / "engine.py", "VERSION = 1\n")
+        write_private_text(draft_rec, "Try publishing reverted reference-only drifted checkout.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        try:
+            await submit_next_action(
+                exploration_id=cont_id,
+                action="start_new_round",
+                analysis_summary="Reverted reference screen after drift.",
+                adopted_conditions=[],
+                publish=True,
+                explorer=explorer,
+            )
+            raise AssertionError("Expected reverted reference-only mid-run drift to stay blocked.")
+        except ToolError as err:
+            if "lacks a verified measurement fingerprint" not in str(err):
+                raise AssertionError(
+                    f"Expected missing verified fingerprint error, got: {err}"
+                ) from err
+        try:
+            validate_publication_check(
+                target_pool=wf.exploration_pool,
+                target_revision=revision,
+                active_specs=(
+                    PublicationCandidateSpec(
+                        item_id=cont_id,
+                        publish=True,
+                        is_finish=False,
+                        conclusion="reverted reference",
+                    ),
+                ),
+                submission=PublicationCheck(
+                    verdicts=[
+                        PublicationVerdict(
+                            exploration_item_id=cont_id,
+                            approved=True,
+                            made_progress=True,
+                            adopted_conditions=[],
+                            reason="looks good",
+                        )
+                    ]
+                ),
+                current_fingerprints={cont_id: compute_workspace_fingerprint(cont_ws)},
+            )
+            raise AssertionError(
+                "Expected Checker to block reverted reference-only mid-run drifted checkout."
+            )
+        except ToolError as err:
+            if "lacks a verified measurement fingerprint" not in str(err):
+                raise AssertionError(
+                    f"Expected Checker missing verified fingerprint error, got: {err}"
+                ) from err
+
+        # Verifier payload and `progress.md` must both surface mid-run drift accurately even after revert.
+        cont_after_revert = wf.exploration_pool.get(cont_id)
+        cont_verif = describe_workspace_verification(cont_after_revert)
+        cont_progress = wf.exploration_pool.item_file(
+            cont_id, "progress.md", name="Continuation Merge"
+        ).read_text(encoding="utf-8")
+        if (
+            cont_verif is None
+            or cont_verif.get("drift_during_measurement") is not True
+            or "drifted during measurement" not in cont_progress
+        ):
+            raise AssertionError(
+                f"Expected mid-run drift flag in Verifier and progress.md: {cont_verif!r}\n{cont_progress}"
+            )
+
+        # Tracked Git modifications under `src/dist/` and tracked `.ptx` must NOT be skipped by
+        # untracked build-artifact filters; and `repair_relocated_git_workspaces` must refresh `git:`
+        # fingerprints when materializing dangling linked worktrees during `forersi import`.
+        from forersi.workflow_runtimes.session_portability import (
+            repair_relocated_git_workspaces,
+        )
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            validate_deliverable_workspace_fingerprint,
+        )
+
+        write_private_text(base_ws / "src" / "dist" / "helper.py", "X = 1\n")
+        write_private_text(base_ws / "kernel.ptx", "// ptx v1\n")
+        subprocess.run(["git", "-C", str(base_ws), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-C",
+                str(base_ws),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "track dist and ptx",
+            ],
+            check=True,
+        )
+        fp_tracked_clean = compute_workspace_fingerprint(base_ws)
+        write_private_text(base_ws / "src" / "dist" / "helper.py", "X = 2\n")
+        fp_tracked_dist = compute_workspace_fingerprint(base_ws)
+        write_private_text(base_ws / "src" / "dist" / "helper.py", "X = 1\n")
+        write_private_text(base_ws / "kernel.ptx", "// ptx v2\n")
+        fp_tracked_ptx = compute_workspace_fingerprint(base_ws)
+        if (
+            fp_tracked_clean is None
+            or fp_tracked_dist == fp_tracked_clean
+            or fp_tracked_ptx == fp_tracked_clean
+        ):
+            raise AssertionError(
+                f"Expected tracked src/dist and .ptx edits to change git fingerprint: "
+                f"clean={fp_tracked_clean!r}, dist={fp_tracked_dist!r}, ptx={fp_tracked_ptx!r}"
+            )
+
+        reloc_session = scratch / "reloc-session"
+        reloc_wf = forersi.TaskDefaultWorkflow(
+            WorkflowConfig(workflow_name="task-default"),
+            reloc_session,
+            cache_directory=scratch / "cache",
+        )
+        reloc_rev = reloc_wf.task.publish_task(task_sub)
+        # In-session linked worktree (`workspaces/0-base/.git/worktrees/child1`) must relink
+        # cleanly preserving original HEAD SHA without materializing a new commit.
+        reloc_base = reloc_session / "workspaces" / "0-base"
+        write_private_text(reloc_base / "engine.py", "BASE = 1\n")
+        subprocess.run(["git", "init", "-q", str(reloc_base)], check=True)
+        subprocess.run(["git", "-C", str(reloc_base), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-C",
+                str(reloc_base),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "init",
+            ],
+            check=True,
+        )
+        reloc_wt = reloc_session / "workspaces" / "2-insession-wt"
+        subprocess.run(
+            ["git", "-C", str(reloc_base), "worktree", "add", "-q", "--detach", str(reloc_wt)],
+            check=True,
+        )
+        wt_orig_fp = compute_workspace_fingerprint(reloc_wt)
+        write_private_text(
+            reloc_wt / ".git",
+            f"gitdir: /old-host/outputs/reloc-session/workspaces/0-base/.git/worktrees/{reloc_wt.name}\n",
+        )
+        # External dangling worktree must exclude untracked build artifacts before snapshot commit
+        # and handle literal pathspec characters like `[id]` safely via `--literal-pathspecs`.
+        reloc_ws = reloc_session / "workspaces" / "1-relocated"
+        write_private_text(reloc_ws / "engine.py", "RELOC = 1\n")
+        write_private_text(reloc_ws / "app" / "[id]" / "page.tsx", "export default 1;\n")
+        write_private_text(reloc_ws / "__pycache__" / "tmp.pyc", "bytecode")
+        write_private_text(reloc_ws / "target" / "cache.bin", "artifact")
+        write_private_text(reloc_ws / ".git", "gitdir: /nonexistent/source/host/.git/worktrees/1\n")
+        reloc_id = reloc_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Relocated Node",
+                description="Imported dangling Git worktree",
+                parent_exploration_ids=[],
+                status="mature",
+                code_workspace_path=str(reloc_ws),
+                submitted_workspace_fingerprint="git:deadbeef1234",
+                verified_workspace_fingerprint="git:deadbeef1234",
+            ),
+            task_revision_number=reloc_rev.revision_number,
+        )
+        reloc_wt_id = reloc_wf.exploration_pool.add(
+            ExplorationItem(
+                name="In-Session Worktree",
+                description="Imported in-session linked worktree",
+                parent_exploration_ids=[],
+                status="mature",
+                code_workspace_path=str(reloc_wt),
+                submitted_workspace_fingerprint=wt_orig_fp,
+                verified_workspace_fingerprint=wt_orig_fp,
+            ),
+            task_revision_number=reloc_rev.revision_number,
+        )
+        repair_relocated_git_workspaces(reloc_session, cache_dir=scratch / "cache")
+        reloc_item = reloc_wf.exploration_pool.get(reloc_id)
+        reloc_live_fp = compute_workspace_fingerprint(reloc_ws)
+        tracked_reloc_files = subprocess.run(
+            ["git", "-C", str(reloc_ws), "ls-files"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout.splitlines()
+        reloc_wt_item = reloc_wf.exploration_pool.get(reloc_wt_id)
+        if (
+            reloc_live_fp is None
+            or not reloc_live_fp.startswith("git:")
+            or reloc_item.verified_workspace_fingerprint != reloc_live_fp
+            or reloc_item.submitted_workspace_fingerprint != reloc_live_fp
+            or sorted(tracked_reloc_files) != ["app/[id]/page.tsx", "engine.py"]
+            or compute_workspace_fingerprint(reloc_wt) != wt_orig_fp
+            or reloc_wt_item.verified_workspace_fingerprint != wt_orig_fp
+        ):
+            raise AssertionError(
+                f"Unexpected relocated worktree repair: fp={reloc_live_fp!r}, "
+                f"tracked={tracked_reloc_files!r}, wt_fp={compute_workspace_fingerprint(reloc_wt)!r}"
+            )
+        validate_deliverable_workspace_fingerprint(reloc_item, reloc_ws, reloc_live_fp)
+
+        # Same-host import isolation: when source session checkouts still exist on disk, importing
+        # under a new session directory must bind in-session worktrees to the imported copy and
+        # materialize worktrees whose external admin dir is still owned by the live source session.
+        imported_session = scratch / "imported-same-host"
+        shutil.copytree(
+            reloc_session / "workspaces" / "0-base", imported_session / "workspaces" / "0-base"
+        )
+        shutil.copytree(
+            reloc_session / "workspaces" / "2-insession-wt",
+            imported_session / "workspaces" / "2-insession-wt",
+        )
+        src_admin_backptr = (
+            reloc_base / ".git" / "worktrees" / reloc_wt.name / "gitdir"
+        ).read_text(encoding="utf-8")
+        # Also simulate an imported worktree pointing at a live external worktree admin dir owned by `reloc_wt`.
+        ext_copy_ws = imported_session / "workspaces" / "3-ext-owned"
+        write_private_text(ext_copy_ws / "engine.py", "EXT = 1\n")
+        live_ext_admin = (reloc_base / ".git" / "worktrees" / reloc_wt.name).resolve()
+        ext_admin_alias = scratch / "external-repo" / ".git" / "worktrees" / "wt-live"
+        shutil.copytree(live_ext_admin, ext_admin_alias)
+        write_private_text(ext_copy_ws / ".git", f"gitdir: {ext_admin_alias}\n")
+        repair_relocated_git_workspaces(imported_session, cache_dir=scratch / "cache")
+        imp_wt_ptr = (imported_session / "workspaces" / "2-insession-wt" / ".git").read_text(
+            encoding="utf-8"
+        )
+        src_admin_backptr_after = (
+            reloc_base / ".git" / "worktrees" / reloc_wt.name / "gitdir"
+        ).read_text(encoding="utf-8")
+        ext_admin_backptr_after = (ext_admin_alias / "gitdir").read_text(encoding="utf-8")
+        if (
+            str(imported_session.resolve()) not in imp_wt_ptr
+            or src_admin_backptr_after != src_admin_backptr
+            or str(reloc_wt.resolve()) not in ext_admin_backptr_after
+            or not (ext_copy_ws / ".git").is_dir()
+        ):
+            raise AssertionError(
+                f"Same-host import mutated source worktree pointers: imp_wt={imp_wt_ptr!r}, "
+                f"src_after={src_admin_backptr_after!r}, ext_after={ext_admin_backptr_after!r}"
+            )
+
+        # Empty non-code milestone measured in `ExperimentSubflow` must NOT stamp a verified
+        # empty-tree fingerprint, keeping `release_empty_checkout` clean on `publish=True`.
+        empty_ms_ws = session_dir / "workspaces" / "empty-noncode-ms"
+        empty_ms_ws.mkdir(parents=True, exist_ok=True)
+        empty_ms_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Shared Probe Harness",
+                description="Non-code shared harness milestone",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                code_workspace_path=str(empty_ms_ws),
+            ),
+            task_revision_number=revision.revision_number,
+        )
+        explorer.current_exploration_item_id = empty_ms_id
+        write_private_text(draft_rec, "Prepared shared/probe.py without code checkout edits.\n")
+        write_private_text(draft_spec, "Run shared/probe.py.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="exploration", tools=frozenset({"submit_exploration_update"})),
+            attempt_number=1,
+        )
+        await submit_exploration_update(
+            exploration_id=empty_ms_id, has_experiment=True, explorer=explorer
+        )
+        wf.experiments.queue_exploration_item_for_experiment(empty_ms_id)
+        empty_ms_rep = wf.exploration_pool.item_file(
+            empty_ms_id, "experiment_report.md", name="Shared Probe Harness"
+        )
+        write_private_text(empty_ms_rep, "Probe harness verified.\n")
+        empty_ms_report = ExperimentReportSubmission(
+            exploration_id=empty_ms_id,
+            experiment_commands=["python shared/probe.py"],
+            estimated_seconds=2,
+            experiment_summary="Shared probe ready",
+            resources_released=True,
+            measurements=[
+                ExperimentMetricResult(
+                    condition="c16",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="reference",
+                    value=100.0,
+                    evidence=str(empty_ms_rep),
+                )
+            ],
+        ).report_for(empty_ms_id, report_markdown_path=empty_ms_rep)
+        empty_ms_fp = await wf.experiments.compute_item_workspace_fingerprint(empty_ms_id)
+        wf.experiments.finish_measurement(
+            empty_ms_id,
+            empty_ms_report,
+            measured_workspace_fingerprint=empty_ms_fp,
+            fingerprint_checked=True,
+        )
+        if (
+            empty_ms_fp is not None
+            or wf.exploration_pool.get(empty_ms_id).verified_workspace_fingerprint is not None
+        ):
+            raise AssertionError(
+                "Empty non-code milestone must not stamp `verified_workspace_fingerprint`."
+            )
+        explorer.current_exploration_item_id = empty_ms_id
+        write_private_text(draft_rec, "Shared probe harness milestone.\n")
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(step="conclude_exploration", tools=frozenset({"submit_next_action"})),
+            attempt_number=1,
+        )
+        await submit_next_action(
+            exploration_id=empty_ms_id,
+            action="start_new_round",
+            analysis_summary="Shipped shared probe harness.",
+            adopted_conditions=[],
+            publish=True,
+            explorer=explorer,
+        )
+        if wf.exploration_pool.get(empty_ms_id).code_workspace_path is not None:
+            raise AssertionError(
+                "Expected empty non-code milestone to release its empty workspace on publish."
+            )
+
+        # `compute_switched_parent_ids` must retain a retired frontier-leader continuation parent
+        # when `required_parent_id` matches, and cleanly replace a non-continuation retired leader.
+        from forersi.workflows.task.default.agents.explorer.lineage import (
+            compute_switched_parent_ids,
+        )
+
+        pool_lookup = {
+            it.exploration_id: it
+            for it in wf.exploration_pool.list()
+            if it.exploration_id is not None
+        }
+        kept_cont = compute_switched_parent_ids(
+            wf.exploration_pool,
+            existing_parents=[retired_r_id],
+            new_primary_id=parent_a_id,
+            items_by_id=pool_lookup,
+            settled_trunk_ids={"0", parent_a_id, retired_r_id},
+            required_parent_id=retired_r_id,
+        )
+        replaced_non_cont = compute_switched_parent_ids(
+            wf.exploration_pool,
+            existing_parents=[retired_r_id],
+            new_primary_id=parent_a_id,
+            items_by_id=pool_lookup,
+            settled_trunk_ids={"0", parent_a_id, retired_r_id},
+            required_parent_id=None,
+        )
+        if kept_cont != [parent_a_id, retired_r_id] or replaced_non_cont != [parent_a_id]:
+            raise AssertionError(
+                f"Unexpected switched parents: kept={kept_cont!r}, replaced={replaced_non_cont!r}"
+            )
+
+        # Large-file (>16 MiB) fingerprint must be content-based (mtime-invariant, sensitive to tail edits).
+        big_ws = scratch / "large-file-ws"
+        big_ws.mkdir(parents=True, exist_ok=True)
+        big_file = big_ws / "weights.bin"
+        with big_file.open("wb") as stream:
+            stream.write(b"HEAD")
+            stream.seek(16 * 1024 * 1024 + 1024)
+            stream.write(b"TAIL1")
+        big_fp_1 = compute_workspace_fingerprint(big_ws)
+        st_before = big_file.stat()
+        os.utime(big_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 5_000_000_000))
+        big_fp_touched = compute_workspace_fingerprint(big_ws)
+        with big_file.open("r+b") as stream:
+            stream.seek(-5, os.SEEK_END)
+            stream.write(b"TAIL2")
+        big_fp_edited = compute_workspace_fingerprint(big_ws)
+        if big_fp_1 is None or big_fp_touched != big_fp_1 or big_fp_edited == big_fp_1:
+            raise AssertionError(
+                f"Expected mtime-invariant content-based large-file fingerprint: "
+                f"fp1={big_fp_1!r}, touched={big_fp_touched!r}, edited={big_fp_edited!r}"
+            )
+
+        inf_wf = forersi.TaskInferenceWorkflow(
+            WorkflowConfig(workflow_name="task-inference"),
+            scratch / "inf-session",
+            cache_directory=scratch / "cache",
+        )
+        inf_select = inf_wf.render_role_prompt(
+            "explorer/select_direction.j2",
+            {
+                "task_file": scratch / "task.md",
+                "workspaces_directory": scratch / "inf-session" / "workspaces",
+                "comparison_catalog": [],
+                "record_draft_path": draft_rec,
+                "tool": "submit_exploration_item",
+                "feedback": None,
+            },
+        )
+        if "On multi-parent merges" not in inf_select:
+            raise AssertionError(
+                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan:\n{inf_select}"
             )
 
 
