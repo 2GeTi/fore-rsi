@@ -20,13 +20,12 @@ from typing import Literal, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 
 from forersi.config import Config, user_state_dir
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
     "PaneLocation",
     "call_terminal_rpc",
     "can_subscribe_terminal_events",
-    "close_terminal_rpc_session",
     "ensure_terminal_pane",
     "report_terminal_metadata",
     "run_terminal",
@@ -73,7 +72,7 @@ class TerminalRpcConnection:
         )
         self.writer.write(payload.encode("utf-8") + b"\n")
         await self.writer.drain()
-        raw_line = await self.reader.readline()
+        raw_line = await read_stream_line(self.reader)
         if not raw_line:
             raise ConnectionResetError("Terminal control socket closed before replying.")
         parsed = json.loads(raw_line)
@@ -101,11 +100,6 @@ class TerminalRpcConnection:
 RPC_POOLS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, deque[TerminalRpcConnection]]] = (
     WeakKeyDictionary()
 )
-
-
-def socket_path_fits_unix_limit(socket_path: Path) -> bool:
-    """Return True when `socket_path`'s UTF-8 byte length fits POSIX `sun_path` limits."""
-    return len(os.fsencode(socket_path)) < 100
 
 
 async def call_terminal_rpc(
@@ -191,7 +185,7 @@ async def subscribe_terminal_events(
             {"subscriptions": [dict(entry) for entry in subscriptions]},
         )
         while True:
-            raw_line = await reader.readline()
+            raw_line = await read_stream_line(reader)
             if not raw_line:
                 break
             parsed = json.loads(raw_line)
@@ -199,15 +193,6 @@ async def subscribe_terminal_events(
                 yield parsed
     finally:
         await conn.close()
-
-
-async def close_terminal_rpc_session(session: str) -> None:
-    """Close and evict any pooled persistent RPC sockets cached for `session`."""
-    loop = asyncio.get_running_loop()
-    loop_pools = RPC_POOLS.get(loop)
-    pool = loop_pools.pop(session, None) if loop_pools is not None else None
-    if pool:
-        await asyncio.gather(*(conn.close() for conn in pool), return_exceptions=True)
 
 
 async def terminal_session_snapshot(session: str) -> dict[str, object] | None:
@@ -391,6 +376,49 @@ async def report_terminal_metadata(
     await run_terminal(arguments, session, capture_output=True)
 
 
+def terminal_command(arguments: list[str], session: str | None = None) -> list[str]:
+    """Build the full argv list invoking `terminal_executable()` (optionally scoped to `session`).
+
+    Called by `run_terminal()` and `TuiRunner.run()`.
+    """
+    command = [str(terminal_executable())]
+    if session is not None:
+        command.extend(["--session", session])
+    command.extend(arguments)
+    return command
+
+
+@cache
+def terminal_executable() -> Path:
+    """Locate the bundled `libexec/forersi/<terminal>` binary inside the installed distribution.
+
+    Also used by `AgentRuntime.tool_stdio_server()` and `PiAgentRuntime.build_launch_command()` to
+    locate companion scripts (`tool_stdio.py`, `herdr-agent-state.ts`) installed in `libexec/forersi/`.
+    """
+    package = distribution("forersi")
+    for record in package.files or ():
+        if record.parts[-3:] == ("libexec", "forersi", Config.TERMINAL_EXECUTABLE_NAME):
+            installed = Path(str(package.locate_file(record)))
+            return installed.parent.resolve() / installed.name
+    raise FileNotFoundError(
+        "The ForeRSI installation does not include its terminal executable. Reinstall ForeRSI."
+    )
+
+
+async def close_terminal_rpc_session(session: str) -> None:
+    """Close and evict any pooled persistent RPC sockets cached for `session`."""
+    loop = asyncio.get_running_loop()
+    loop_pools = RPC_POOLS.get(loop)
+    pool = loop_pools.pop(session, None) if loop_pools is not None else None
+    if pool:
+        await asyncio.gather(*(conn.close() for conn in pool), return_exceptions=True)
+
+
+def socket_path_fits_unix_limit(socket_path: Path) -> bool:
+    """Return True when `socket_path`'s UTF-8 byte length fits POSIX `sun_path` limits."""
+    return len(os.fsencode(socket_path)) < 100
+
+
 def clip_dormant_text_for_argv(
     dormant_text: str,
     max_chars: int = ARGV_DORMANT_TEXT_CHAR_CAP,
@@ -442,32 +470,3 @@ async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnect
         await conn.close()
         raise
     return conn
-
-
-def terminal_command(arguments: list[str], session: str | None = None) -> list[str]:
-    """Build the full argv list invoking `terminal_executable()` (optionally scoped to `session`).
-
-    Called by `run_terminal()` and `TuiRunner.run()`.
-    """
-    command = [str(terminal_executable())]
-    if session is not None:
-        command.extend(["--session", session])
-    command.extend(arguments)
-    return command
-
-
-@cache
-def terminal_executable() -> Path:
-    """Locate the bundled `libexec/forersi/<terminal>` binary inside the installed distribution.
-
-    Also used by `AgentRuntime.tool_stdio_server()` and `PiAgentRuntime.build_launch_command()` to
-    locate companion scripts (`tool_stdio.py`, `herdr-agent-state.ts`) installed in `libexec/forersi/`.
-    """
-    package = distribution("forersi")
-    for record in package.files or ():
-        if record.parts[-3:] == ("libexec", "forersi", Config.TERMINAL_EXECUTABLE_NAME):
-            installed = Path(str(package.locate_file(record)))
-            return installed.parent.resolve() / installed.name
-    raise FileNotFoundError(
-        "The ForeRSI installation does not include its terminal executable. Reinstall ForeRSI."
-    )

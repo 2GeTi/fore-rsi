@@ -103,9 +103,10 @@ async def view_remote_ssh_session(
     """Stream remote session deltas over SSH and open a 100% local `TuiRunner` workspace.
 
     Execution flow:
-        RemoteSessionMirror.start() --> bind temporary mirror in `sessions.sqlite3`
-            --> start local `TuiRunner` & `WorkProgressApp` + `mount_saved_member_panes`
-            --> run background `mirror.run_sync_loop()` alongside foreground `terminal.run()`
+        print initial SSH sync status --> RemoteSessionMirror.start()
+            --> bind temporary mirror in `sessions.sqlite3` & start local `TuiRunner` + `WorkProgressApp`
+            --> run background `mirror.run_sync_loop()` (initial & incremental member pane hydration + deltas)
+                alongside foreground `terminal.run()`
             --> on local exit: close SSH stream, stop mirror terminal, unbind index & prune old caches
     """
     assert config.ssh is not None
@@ -120,6 +121,11 @@ async def view_remote_ssh_session(
     storage_bound = False
     try:
         with session_startup(mirror.local_session_name):
+            print(
+                f"Syncing {remote_name} from {config.ssh}...",
+                file=sys.stderr,
+                flush=True,
+            )
             await mirror.start(resume_remote=resume_remote)
             await reset_stopped_terminal_session(mirror.local_session_name)
             bind_session_storage(mirror.local_session_name, mirror.mirror_output_dir)
@@ -128,7 +134,6 @@ async def view_remote_ssh_session(
             workspace_id = await terminal.prepare()
             mirror.mounted_workspace_id = workspace_id
             mirror.entry_archive_path = terminal.progress_archive
-            await mirror.synchronize_member_panes()
         sync_task = asyncio.create_task(mirror.run_sync_loop())
         await terminal.run(progress=True, live=False)
     finally:

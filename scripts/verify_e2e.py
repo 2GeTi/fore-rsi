@@ -29747,7 +29747,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         read_next_protocol_frame,
                         remote_python_shell_command,
                     )
-                    from forersi.utils.process import process_create_time
+                    from forersi.utils.process import process_create_time, read_stream_line
                     from forersi.workflow_runtimes import WorkflowRunner
                     from forersi.workflow_runtimes.task_pool_workflow import (
                         enqueue_coordinator_prompt,
@@ -29797,9 +29797,42 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         )
                     shutil.rmtree(port_root / "src", ignore_errors=True)
 
+                    limited_stream = asyncio.StreamReader(limit=4096)
+                    overlong_first = b"A" * 90_000 + b"\n"
+                    pipelined_second = b'{"pipelined":true}\n'
+                    limited_stream.feed_data(overlong_first + pipelined_second)
+                    limited_stream.feed_eof()
+                    parsed_first = await read_stream_line(limited_stream)
+                    parsed_second = await read_stream_line(limited_stream)
+                    parsed_eof = await read_stream_line(limited_stream)
+                    if (
+                        parsed_first != overlong_first
+                        or parsed_second != pipelined_second
+                        or parsed_eof != b""
+                    ):
+                        raise AssertionError(
+                            "Expected `read_stream_line` to read over-limit frames without dropping pipelined lines."
+                        )
+
+                    import base64 as std_b64
+
                     custom_meta = imp_dir / "custom_notes" / "summary.json"
                     write_private_text(custom_meta, '{"custom": true}\n')
-                    agy_transcript = (
+                    large_alpha_payload = std_b64.b85encode(os.urandom(520_000)).decode("ascii")
+                    large_beta_payload = std_b64.b85encode(os.urandom(520_000)).decode("ascii")
+                    write_private_text(
+                        imp_dir / "custom_notes" / "large_alpha.json",
+                        json.dumps({"blob": large_alpha_payload}) + "\n",
+                    )
+                    write_private_text(
+                        imp_dir / "custom_notes" / "large_beta.json",
+                        json.dumps({"blob": large_beta_payload}) + "\n",
+                    )
+                    write_private_text(
+                        imp_dir / "custom_notes" / "ignored_archive.tar.xz",
+                        "compressed-archive-excluded\n",
+                    )
+                    agy_system_root = (
                         imp_dir
                         / "runtime"
                         / "harnesses"
@@ -29808,10 +29841,21 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         / "coordinator"
                         / "uuid-1"
                         / ".system_generated"
-                        / "logs"
-                        / "transcript.jsonl"
                     )
+                    agy_transcript = agy_system_root / "logs" / "transcript.jsonl"
                     write_private_text(agy_transcript, '{"role":"assistant","text":"ok"}\n')
+                    write_private_text(
+                        agy_system_root / "steps" / "1" / "output.txt",
+                        "internal-step-scratch-excluded\n",
+                    )
+                    write_private_text(
+                        agy_system_root / "tasks" / "task-1.log",
+                        "internal-task-log-excluded\n",
+                    )
+                    write_private_text(
+                        agy_system_root / "logs" / "chunks" / "transcript" / "00000000.jsonl",
+                        '{"chunk":0}\n',
+                    )
                     fake_codex_home = port_root / "remote_codex_home"
                     codex_thread_id = "0196e2e0-0000-7000-8000-00000000c0de"
                     codex_active_id = "0196e2e0-0000-7000-8000-00000000ac71"
@@ -30156,13 +30200,24 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             raise AssertionError(
                                 "Expected `RemoteSessionMirror` initial SQLite snapshot to match source items."
                             )
-                        if not (
-                            mirror.mirror_directory / "custom_notes" / "summary.json"
-                        ).is_file():
+                        if (
+                            not (
+                                mirror.mirror_directory / "custom_notes" / "summary.json"
+                            ).is_file()
+                            or not (
+                                mirror.mirror_directory / "custom_notes" / "large_alpha.json"
+                            ).is_file()
+                            or not (
+                                mirror.mirror_directory / "custom_notes" / "large_beta.json"
+                            ).is_file()
+                            or (
+                                mirror.mirror_directory / "custom_notes" / "ignored_archive.tar.xz"
+                            ).exists()
+                        ):
                             raise AssertionError(
-                                "Expected `RemoteSessionMirror` exclusion filter to sync custom non-heavy metadata directories."
+                                "Expected multi-frame `RemoteSessionMirror` `initial=True` batch to retain all >64 KiB frames across >1 MiB initial snapshot while excluding binary archives."
                             )
-                        if not (
+                        mirrored_agy_system = (
                             mirror.mirror_directory
                             / "runtime"
                             / "harnesses"
@@ -30171,11 +30226,15 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             / "coordinator"
                             / "uuid-1"
                             / ".system_generated"
-                            / "logs"
-                            / "transcript.jsonl"
-                        ).is_file():
+                        )
+                        if (
+                            not (mirrored_agy_system / "logs" / "transcript.jsonl").is_file()
+                            or (mirrored_agy_system / "steps").exists()
+                            or (mirrored_agy_system / "tasks").exists()
+                            or (mirrored_agy_system / "logs" / "chunks").exists()
+                        ):
                             raise AssertionError(
-                                "Expected `RemoteSessionMirror` to sync Antigravity `.system_generated/logs/transcript.jsonl` transcripts."
+                                "Expected `RemoteSessionMirror` to sync Antigravity `.system_generated/logs/transcript.jsonl` while pruning `.system_generated/{steps,tasks,logs/chunks}`."
                             )
                         if (
                             mirror.mirror_directory / "workspaces" / "heavy-node" / "weights.bin"
@@ -30239,8 +30298,28 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             raise AssertionError(
                                 f"Expected `collect_session_usage` on `--ssh` mirror to read merged pre/post-import Codex parent & subagent rollouts: {mirrored_usage.members!r}"
                             )
-                        import base64 as std_b64
                         import zlib as std_zlib
+
+                        partial_note_blob = std_b64.b64encode(
+                            std_zlib.compress(b'{"part": 1}\n')
+                        ).decode("ascii")
+                        partial_changed = mirror.apply_delta_frame(
+                            {
+                                "updates": {"custom_notes/part1.json": partial_note_blob},
+                                "removed": [],
+                                "batch_complete": False,
+                            },
+                            initial=False,
+                        )
+                        if (
+                            partial_changed
+                            or not mirror.batch_in_progress
+                            or (mirror.mirror_directory / "custom_notes" / "part1.json").exists()
+                        ):
+                            raise AssertionError(
+                                "Expected `apply_delta_frame(batch_complete=False)` to stage updates in memory without writing partial files to disk."
+                            )
+                        await mirror.forward_local_controls()
 
                         incremental_subwf_blob = std_b64.b64encode(
                             std_zlib.compress(
@@ -30260,13 +30339,27 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 ).encode("utf-8")
                             )
                         ).decode("ascii")
-                        mirror.apply_delta_frame(
+                        completed_changed = mirror.apply_delta_frame(
                             {
                                 "updates": {"runtime/subworkflows.json": incremental_subwf_blob},
                                 "removed": [],
+                                "batch_complete": True,
                             },
                             initial=False,
                         )
+                        if (
+                            mirror.batch_in_progress
+                            or not {
+                                "custom_notes/part1.json",
+                                "runtime/subworkflows.json",
+                            }.issubset(completed_changed)
+                            or not (
+                                mirror.mirror_directory / "custom_notes" / "part1.json"
+                            ).is_file()
+                        ):
+                            raise AssertionError(
+                                f"Expected final `batch_complete=True` frame to materialize and flush union of batch paths: {completed_changed!r}"
+                            )
                         mirrored_bindings = read_subworkflow_bindings(mirror.mirror_directory)
                         raw_subwf_record = json.loads(
                             (mirror.mirror_directory / "runtime" / "subworkflows.json").read_text(
@@ -30379,7 +30472,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                 read_next_protocol_frame(
                                     mirror.process, ssh_target="tester@gpu-host"
                                 ),
-                                timeout=10.0,
+                                timeout=20.0,
                             )
                             if (
                                 finish_frame.get("type") == "ack"

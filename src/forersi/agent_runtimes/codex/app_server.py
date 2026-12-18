@@ -23,7 +23,7 @@ from websockets.exceptions import WebSocketException
 from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.config import AgentConfig
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 
 __all__ = [
     "CodexAppServer",
@@ -66,6 +66,7 @@ class CodexAppServer:
 
     TOKEN_ENV = "FORERSI_CODEX_REMOTE_TOKEN"
     TERMINATE_TIMEOUT_SECONDS = 5.0
+    STDERR_STREAM_LIMIT_BYTES = 16 * 1024 * 1024
 
     def __init__(
         self,
@@ -154,6 +155,7 @@ class CodexAppServer:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            limit=self.STDERR_STREAM_LIMIT_BYTES,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         # Port 0 lets the OS assign a free port atomically; read the bound port from stderr, then
@@ -169,7 +171,7 @@ class CodexAppServer:
                     raise CodexAppServerError(
                         f"Codex app-server exited before binding: {detail}"
                     ) from error
-                port = int(await stderr.readline())
+                port = int(await read_stream_line(stderr))
                 self.url = f"ws://127.0.0.1:{port}"
                 self.diagnostics = asyncio.create_task(self.read_diagnostics(stderr))
                 self.connection = await connect(
@@ -702,7 +704,7 @@ class CodexAppServer:
     @staticmethod
     async def read_diagnostics(stream: asyncio.StreamReader) -> None:
         """Forward `codex app-server` stderr lines to `logger.debug` until EOF."""
-        async for line in stream:
+        while line := await read_stream_line(stream):
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
 
 

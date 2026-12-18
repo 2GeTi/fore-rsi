@@ -58,6 +58,7 @@ if os.name == "nt":
 REMOTE_PROTOCOL_PREFIX = "FORERSI_SYNC:"
 TRANSCRIPT_TAIL_BYTE_CAP = 524_288
 MAX_SYNCED_FILE_BYTES = 2_097_152
+MAX_DELTA_FRAME_ENCODED_BYTES = 1_048_576
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 CODEX_MISSING_ROLLOUT_RECHECK_SECONDS = 5.0
 # Standalone remote SSH script (stdin) cannot import `forersi.utils.paths`.
@@ -124,8 +125,29 @@ EXCLUDED_SUFFIXES: tuple[str, ...] = (
     ".pdf",
     ".mp4",
     ".zip",
-    ".tar.gz",
+    ".tar",
+    ".tgz",
+    ".gz",
+    ".xz",
+    ".bz2",
+    ".zst",
+    ".7z",
     ".whl",
+    ".parquet",
+    ".feather",
+    ".arrow",
+    ".npy",
+    ".npz",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".safetensors",
+    ".onnx",
+    ".bin",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".exe",
 )
 TEXT_TRANSCRIPT_SUFFIXES: tuple[str, ...] = (".jsonl", ".log", ".txt", ".md")
 
@@ -139,8 +161,8 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
             +-- mode in ("stop", "resume_detach")  --> invoke remote `forersi` CLI --> emit result --> END
             +-- mode in ("stream", "resume_and_stream")
                     --> optional detached `resume` when stopped
-                    --> emit initial `delta` snapshot (`lineage.sqlite3` online backup + metadata)
-                    --> loop: drain stdin control queue (`ack`) + emit incremental `delta` / `keepalive`
+                    --> emit bounded initial `delta` batch (`lineage.sqlite3` backup + metadata)
+                    --> loop: drain stdin control queue (`ack`) + emit batched `delta` / `keepalive`
     """
     argument_token = encoded_argument if encoded_argument is not None else sys.argv[1]
     request_config = json.loads(base64.b64decode(argument_token).decode("utf-8"))
@@ -232,15 +254,7 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     initial_updates, initial_removed = collect_session_delta(
         session_directory, known_signatures, codex_rollout_cache
     )
-    emit_protocol_frame(
-        {
-            "type": "delta",
-            "initial": True,
-            "remote_dir": str(session_directory),
-            "updates": initial_updates,
-            "removed": initial_removed,
-        }
-    )
+    emit_delta_frames(initial_updates, initial_removed, initial=True)
     last_heartbeat_at = time.monotonic()
 
     while True:
@@ -264,13 +278,58 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
             session_directory, known_signatures, codex_rollout_cache
         )
         if updates or removed:
-            emit_protocol_frame(
-                {"type": "delta", "initial": False, "updates": updates, "removed": removed}
-            )
+            emit_delta_frames(updates, removed, initial=False)
             last_heartbeat_at = time.monotonic()
         elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
             emit_protocol_frame({"type": "keepalive"})
             last_heartbeat_at = time.monotonic()
+
+
+def emit_delta_frames(
+    updates: Mapping[str, str],
+    removed: Sequence[str],
+    *,
+    initial: bool,
+) -> None:
+    """Split `updates` and `removed` into bounded `delta` frames tagged with `batch_complete`."""
+    removed_list = list(removed)
+    if not updates:
+        emit_protocol_frame(
+            {
+                "type": "delta",
+                "initial": initial,
+                "batch_complete": True,
+                "updates": {},
+                "removed": removed_list,
+            }
+        )
+        return
+
+    update_batches: list[dict[str, str]] = []
+    current_batch: dict[str, str] = {}
+    current_encoded_bytes = 0
+    for relative_posix, encoded_blob in updates.items():
+        entry_bytes = len(relative_posix) + len(encoded_blob) + 8
+        if current_batch and current_encoded_bytes + entry_bytes > MAX_DELTA_FRAME_ENCODED_BYTES:
+            update_batches.append(current_batch)
+            current_batch = {}
+            current_encoded_bytes = 0
+        current_batch[relative_posix] = encoded_blob
+        current_encoded_bytes += entry_bytes
+    if current_batch:
+        update_batches.append(current_batch)
+
+    total_batches = len(update_batches)
+    for batch_index, batch_updates in enumerate(update_batches):
+        emit_protocol_frame(
+            {
+                "type": "delta",
+                "initial": initial,
+                "batch_complete": batch_index == total_batches - 1,
+                "updates": batch_updates,
+                "removed": removed_list if batch_index == 0 else [],
+            }
+        )
 
 
 def drain_pending_commands(
@@ -305,13 +364,18 @@ def collect_session_delta(
     )
 
     for walk_root, directory_names, file_names in os.walk(session_directory):
-        if Path(walk_root).name == "workflow_archive":
+        walk_path = Path(walk_root)
+        relative_root = walk_path.relative_to(session_directory)
+        if walk_path.name == "workflow_archive":
+            directory_names[:] = []
+        elif walk_path.name == ".system_generated":
+            directory_names[:] = ["logs"] if "logs" in directory_names else []
+        elif relative_root.parts[-2:] == (".system_generated", "logs"):
             directory_names[:] = []
         else:
             directory_names[:] = [
                 name for name in sorted(directory_names) if is_syncable_directory_name(name)
             ]
-        relative_root = Path(walk_root).relative_to(session_directory)
         for file_name in sorted(file_names):
             relative_path = (relative_root / file_name) if relative_root.parts else Path(file_name)
             if not should_sync_relative_path(relative_path.parts):
@@ -795,6 +859,13 @@ def should_sync_relative_path(relative_parts: Sequence[str]) -> bool:
     file_name = relative_parts[-1]
     if "workflow_archive" in relative_parts[:-1]:
         return relative_parts[-2] == "workflow_archive" and file_name == "history.jsonl"
+    if ".system_generated" in relative_parts:
+        marker_index = relative_parts.index(".system_generated")
+        return tuple(relative_parts[marker_index:]) == (
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+        )
     if (
         len(relative_parts) >= 4
         and relative_parts[-3:-1] == ("harnesses", "codex")
