@@ -1344,6 +1344,29 @@
     });
   }
 
+  const wxDialog = document.getElementById("wechat-modal");
+  const wxClose = document.getElementById("wx-close");
+  function closeWechatModal() {
+    if (!wxDialog) return;
+    if (typeof wxDialog.close === "function") wxDialog.close();
+    else wxDialog.removeAttribute("open");
+  }
+  document.querySelectorAll("[data-wechat-open]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (!wxDialog) return;
+      if (typeof wxDialog.showModal === "function" && !wxDialog.open) wxDialog.showModal();
+      else wxDialog.setAttribute("open", "open");
+    });
+  });
+  if (wxClose && wxDialog) {
+    wxClose.addEventListener("click", closeWechatModal);
+  }
+  if (wxDialog) {
+    wxDialog.addEventListener("click", function (ev) {
+      if (ev.target === wxDialog) closeWechatModal();
+    });
+  }
+
   // Native Vector Walkthrough Chapter & Scrub Controls
   (function () {
     const toggleBtn = document.getElementById("video-toggle");

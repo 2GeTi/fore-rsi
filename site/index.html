@@ -813,6 +813,7 @@ $ forersi resume --session ./copied-run
             <div class="launch-actions">
               <a href="./docs/tasks/" id="cta-cpu-link" class="btn-cta-primary" data-i18n="ctaBtn1">Explore Example Tasks →</a>
               <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-cta-secondary" data-i18n="ctaBtn3">Star on GitHub</a>
+              <button type="button" class="btn-cta-secondary" data-wechat-open data-i18n="ctaWechat">WeChat Group</button>
             </div>
           </div>
 
@@ -869,6 +870,28 @@ $ forersi resume --session ./copied-run
     </div>
   </dialog>
 
+  <!-- WeChat Community Group Dialog -->
+  <dialog class="mech-dialog wechat-dialog" id="wechat-modal" aria-labelledby="wx-title">
+    <div class="md-inner">
+      <div class="md-head">
+        <div>
+          <span class="traj-kicker mono" data-i18n="wxKicker">COMMUNITY</span>
+          <h3 id="wx-title" data-i18n="wxTitle">ForeRSI WeChat Group</h3>
+        </div>
+        <button type="button" class="md-close" id="wx-close" aria-label="Close">✕</button>
+      </div>
+      <div class="wx-qr-frame">
+        <img src="assets/wechat-group.png" alt="ForeRSI WeChat community group QR code" class="wx-qr-img" width="584" height="894" loading="lazy">
+      </div>
+      <p class="wx-note" data-i18n="wxNote">
+        Scan in WeChat to join the community group. Current QR expires Dec 25, 2026; ask in GitHub Discussions for the latest invite if expired.
+      </p>
+      <div class="md-foot">
+        <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" class="btn-cta-secondary btn-sm" data-i18n="wxDiscussions">GitHub Discussions →</a>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Grounded Multi-Column Open-Source Footer -->
   <footer class="footer">
     <div class="frame-inner footer-grid">
@@ -901,6 +924,7 @@ $ forersi resume --session ./copied-run
         <h4 data-i18n="footColProj">Project</h4>
         <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" data-i18n="footDiscussions">Discussions</a>
+        <button type="button" class="footer-link-btn" data-wechat-open data-i18n="footWechat">WeChat Group</button>
         <a href="https://github.com/shiweijiezero/fore-rsi/issues" target="_blank" rel="noopener" data-i18n="footIssues">Issues</a>
         <a href="https://github.com/shiweijiezero/fore-rsi/blob/main/CHANGELOG.md" target="_blank" rel="noopener" data-i18n="footChangelog">Changelog</a>
         <a href="./docs/contributing/" id="foot-contrib" data-i18n="footContrib">Contributing</a>

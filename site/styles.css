@@ -337,6 +337,7 @@ html[lang="zh-CN"] .hero-title {
   height: 38px;
   padding: 0 18px;
   border-radius: 8px;
+  font-family: inherit;
   font-size: 13.8px;
   font-weight: 600;
   text-decoration: none;
@@ -2202,10 +2203,9 @@ html[lang="zh-CN"] .hero-title {
 
 .launch-actions {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-  flex-shrink: 0;
 }
 
 .cite-card {
@@ -2311,6 +2311,33 @@ html[lang="zh-CN"] .hero-title {
   background: var(--surface);
   border-color: var(--line-strong);
   color: var(--ink);
+}
+
+.wechat-dialog {
+  max-width: 396px;
+}
+
+.wx-qr-frame {
+  display: flex;
+  justify-content: center;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #ffffff;
+}
+
+.wx-qr-img {
+  display: block;
+  width: 224px;
+  max-width: 100%;
+  height: auto;
+}
+
+.wx-note {
+  margin: 14px 0 16px;
+  font-size: 13.4px;
+  line-height: 1.58;
+  color: var(--ink-2);
 }
 
 .md-legend span[hidden] {
@@ -2448,14 +2475,23 @@ html[lang="zh-CN"] .hero-title {
   color: var(--ink);
 }
 
-.footer-col a {
+.footer-col a,
+.footer-col .footer-link-btn {
+  font-family: inherit;
   font-size: 13.4px;
+  line-height: 1.45;
   color: var(--ink-2);
   text-decoration: none;
+  text-align: left;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
   transition: color 0.14s;
 }
 
-.footer-col a:hover {
+.footer-col a:hover,
+.footer-col .footer-link-btn:hover {
   color: var(--brand);
 }
 
@@ -2727,7 +2763,8 @@ html[lang="zh-CN"] .hero-title {
     width: 100%;
     flex-wrap: wrap;
   }
-  .footer-col a {
+  .footer-col a,
+  .footer-col .footer-link-btn {
     min-height: 28px;
     display: inline-flex;
     align-items: center;
