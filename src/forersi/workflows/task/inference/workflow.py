@@ -31,10 +31,11 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
     Specialization architecture:
         Coordinator      --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
                              targets into versioned `TaskSubmission`s
-        Explorer-1       --> reuse `shared/target_profile.md` from `--reference` when compatible, or
-                             inspect model `config.json` & engine hot paths once --> `target_profile.md`
+        Explorers        --> reuse `shared/target_profile.md` from `--reference` when compatible, or
+                             on cold start run `#0` baseline setup in parallel with peer `target_profile.md`
+                             (when Explorer quota >= 2) inspecting model `config.json` & engine hot paths once
         Experimenter     --> reuse `shared/experiment_runbook.md` when compatible, or inspect live chip
-                             SKU, interconnect (`topo`), NUMA, & caches once --> `experiment_runbook.md`
+                             SKU, interconnect (`topo`), NUMA, & caches in parallel --> `experiment_runbook.md`
         Workgroups       --> maintain continuous warm conversations, consult `knowledge_base` +
                              `target_profile.md` + `experiment_runbook.md` on demand
                              --> screen kernels/slices fast (`reference`) --> verify warm-server parity (`valid`)

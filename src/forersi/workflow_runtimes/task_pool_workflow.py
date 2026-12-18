@@ -416,12 +416,11 @@ class TaskPoolWorkflow(BaseWorkflow):
         blocked_harnesses: set[str] = set(self.agent_scheduler.exhausted_harnesses)
         blocked_harnesses.update(self.task.exhausted_harness_budgets())
         if constraints is not None:
-            for raw_harness_key, harness_budget in constraints.harness_budgets.items():
-                normalized_harness_key = canonical_harness_name(raw_harness_key)
+            for harness_key, harness_budget in constraints.normalized_harness_budgets().items():
                 if harness_budget.token_budget == 0 or (
                     harness_budget.cost_budget is not None and harness_budget.cost_budget <= 0.0
                 ):
-                    blocked_harnesses.add(normalized_harness_key)
+                    blocked_harnesses.add(harness_key)
 
         default_harness = canonical_harness_name(self.default_agent_config.harness)
         for role_name, allocs in normalized.items():
@@ -824,6 +823,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             total_tokens=summary.total.total_tokens,
             cost_usd=summary.total.cost_usd,
             by_harness=summary.by_harness,
+            priced_tokens=summary.total.priced_tokens,
+            unpriced_tokens=summary.total.unpriced_tokens,
         )
         for hk, reason in self.task.exhausted_harness_budgets().items():
             if hk not in self.agent_scheduler.exhausted_harnesses:
@@ -1239,6 +1240,8 @@ async def commit_coordinator_task_submission(
         total_tokens=usage_summary.total.total_tokens,
         cost_usd=usage_summary.total.cost_usd,
         by_harness=usage_summary.by_harness,
+        priced_tokens=usage_summary.total.priced_tokens,
+        unpriced_tokens=usage_summary.total.unpriced_tokens,
     )
     if task_submission.constraints.cost_budget is not None and (
         unpriced := find_unpriced_budget_models(workflow, effective_roles, usage_summary)

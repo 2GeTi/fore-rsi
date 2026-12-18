@@ -125,7 +125,12 @@ def reconcile_experiment_ownership(
     """
     workflow = subflow.workflow
     revision = workflow.task.current_task
-    if workflow.shutting_down or workflow.task.should_stop or revision is None:
+    if (
+        workflow.shutting_down
+        or workflow.task.should_stop
+        or workflow.stop_requested.is_set()
+        or revision is None
+    ):
         return
     roles = workflow.effective_team_roles(revision.task_submission.agent_team.roles)
     if not roles.get(ExperimenterAgent.role_name):
@@ -210,7 +215,12 @@ async def reconcile_experiment_ownership_async(subflow: ExperimentSubflow, now: 
     """Async variant of `reconcile_experiment_ownership` that offloads PID probes and workspace fingerprints."""
     workflow = subflow.workflow
     revision = workflow.task.current_task
-    if workflow.shutting_down or workflow.task.should_stop or revision is None:
+    if (
+        workflow.shutting_down
+        or workflow.task.should_stop
+        or workflow.stop_requested.is_set()
+        or revision is None
+    ):
         return
     roles = workflow.effective_team_roles(revision.task_submission.agent_team.roles)
     if not roles.get(ExperimenterAgent.role_name):
@@ -239,19 +249,16 @@ async def reconcile_experiment_ownership_async(subflow: ExperimentSubflow, now: 
             or entry.owner.state in (AgentState.RETIRED, AgentState.FAILED)
         )
         run = entry.running
-        overdue = (
-            entry.owner not in subflow.busy_members
-            and (
-                (
-                    run is None
-                    and entry.started_at is not None
-                    and now >= entry.started_at + PROCESS_TREE_STALL_SECONDS
-                )
-                or (
-                    run is not None
-                    and not run.is_pid_alive()
-                    and now >= run.next_check_at + PROCESS_TREE_STALL_SECONDS
-                )
+        overdue = entry.owner not in subflow.busy_members and (
+            (
+                run is None
+                and entry.started_at is not None
+                and now >= entry.started_at + PROCESS_TREE_STALL_SECONDS
+            )
+            or (
+                run is not None
+                and not run.is_pid_alive()
+                and now >= run.next_check_at + PROCESS_TREE_STALL_SECONDS
             )
         )
         if owner_lost or overdue:

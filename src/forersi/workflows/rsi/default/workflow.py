@@ -30,6 +30,7 @@ from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
     collect_session_usage,
+    normalize_harness_usage_map,
     read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
@@ -455,17 +456,16 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             if matched_candidate_id is not None and not self.checkpoint.active_inner_session:
                 self.checkpoint.active_inner_session = canonical_ref
 
-    def managed_inner_usage_totals(self) -> tuple[int, float, dict[str, TokenUsage]]:
-        """Sum token, USD spend, and per-harness usage across detached inner sessions."""
+    def managed_inner_usage_totals(self) -> tuple[TokenUsage, dict[str, TokenUsage]]:
+        """Sum total and per-harness `TokenUsage` across detached inner sessions."""
         if not self.checkpoint.managed_inner_sessions:
-            return 0, 0.0, {}
+            return TokenUsage(), {}
         subworkflow_directories = {
             binding.directory.resolve()
             for binding in discover_session_subworkflows(self.session_directory)
         }
         seen_directories: set[Path] = set()
-        extra_tokens = 0
-        extra_cost = 0.0
+        extra_total = TokenUsage()
         extra_by_harness: dict[str, TokenUsage] = {}
         output_root = self.session_directory.parent.resolve()
         for session_ref in self.checkpoint.managed_inner_sessions:
@@ -487,42 +487,45 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     and saved_usage.total.total_tokens > live_usage.total.total_tokens
                     else live_usage
                 )
-                extra_tokens += chosen_usage.total.total_tokens
-                extra_cost += chosen_usage.total.cost_usd
-                for harness_key, harness_usage in chosen_usage.by_harness.items():
+                extra_total = extra_total.add(chosen_usage.total)
+                for harness_key, harness_usage in normalize_harness_usage_map(
+                    chosen_usage.by_harness
+                ).items():
                     extra_by_harness[harness_key] = extra_by_harness.get(
                         harness_key, TokenUsage()
                     ).add(harness_usage)
-        return extra_tokens, extra_cost, extra_by_harness
+        return extra_total, extra_by_harness
 
     def combined_spend_telemetry(self) -> dict[str, object]:
         """Return outer, managed-inner, and combined token/cost/turn telemetry for prompts."""
         outer_usage = self.cached_usage_summary or self.collect_usage()
-        inner_tokens, inner_cost, _ = self.managed_inner_usage_totals()
+        inner_total, _ = self.managed_inner_usage_totals()
         return {
             "outer_active_seconds": round(self.task.elapsed_seconds, 1),
             "outer_turns": outer_usage.total.turns,
             "outer_tokens": outer_usage.total.total_tokens,
             "outer_cost_usd": round(outer_usage.total.cost_usd, 4),
-            "managed_inner_tokens": inner_tokens,
-            "managed_inner_cost_usd": round(inner_cost, 4),
-            "combined_tokens": outer_usage.total.total_tokens + inner_tokens,
-            "combined_cost_usd": round(outer_usage.total.cost_usd + inner_cost, 4),
+            "managed_inner_tokens": inner_total.total_tokens,
+            "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
+            "combined_tokens": outer_usage.total.total_tokens + inner_total.total_tokens,
+            "combined_cost_usd": round(outer_usage.total.cost_usd + inner_total.cost_usd, 4),
         }
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Enforce outer `token_budget` and `cost_budget` against outer plus managed inner spend."""
         if not self.shutting_down:
-            inner_tokens, inner_cost, inner_by_harness = self.managed_inner_usage_totals()
-            merged_by_harness = dict(summary.by_harness)
+            inner_total, inner_by_harness = self.managed_inner_usage_totals()
+            merged_by_harness = normalize_harness_usage_map(summary.by_harness)
             for harness_key, harness_usage in inner_by_harness.items():
                 merged_by_harness[harness_key] = merged_by_harness.get(
                     harness_key, TokenUsage()
                 ).add(harness_usage)
             self.task.record_usage(
-                total_tokens=summary.total.total_tokens + inner_tokens,
-                cost_usd=summary.total.cost_usd + inner_cost,
+                total_tokens=summary.total.total_tokens + inner_total.total_tokens,
+                cost_usd=summary.total.cost_usd + inner_total.cost_usd,
                 by_harness=merged_by_harness,
+                priced_tokens=summary.total.priced_tokens + inner_total.priced_tokens,
+                unpriced_tokens=summary.total.unpriced_tokens + inner_total.unpriced_tokens,
             )
             for harness_key, reason in self.task.exhausted_harness_budgets().items():
                 if harness_key not in self.agent_scheduler.exhausted_harnesses:

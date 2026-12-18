@@ -145,6 +145,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.prepared_team_revision: TaskRevision | None = None
         self.retiring_in_flight: set[ExperimenterAgent] = set()
         self.starting_groups: set[asyncio.Task[object]] = set()
+        self.running = False
         self.runbook_study_attempted = False
         self.runbook_study_in_progress = False
         self.runbook_challenged = False
@@ -161,6 +162,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.calibration_history: list[dict[str, object]] = []
         self.challenged_retirement_ids: set[str] = set()
         self.background_io_tasks: set[asyncio.Task[object]] = set()
+        self.draining_background_io = False
         self.last_low_utilization_alert_at = 0.0
         self.dispatch_requested = asyncio.Event()
         self.tracking_changed = asyncio.Event()
@@ -178,11 +180,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 --> publish waiting-queue blocker to `ExplorationPool` --> await `dispatch_requested`
         """
         preparation: asyncio.Task[None] | None = None
+        self.running = True
         try:
             async with asyncio.TaskGroup() as tasks:
                 watcher = tasks.create_task(self.watch_running_experiments())
                 try:
-                    while not self.workflow.task.should_stop:
+                    while not self.is_stopping():
                         self.dispatch_requested.clear()
                         # Restore missing resource holds before offering capacity to another worker.
                         await reconcile_experiment_ownership_async(self, monotonic())
@@ -261,16 +264,23 @@ class ExperimentSubflow(ExperimenterPoolBase):
                         self.exploration_pool.set_experiment_blocker(
                             blocker, set(self.unassigned_waiting_ids)
                         )
-                        await self.dispatch_requested.wait()
+                        if self.is_stopping():
+                            break
+                        await self.workflow.wait_for_first_signal(
+                            self.dispatch_requested.wait(),
+                            self.workflow.stop_requested.wait(),
+                        )
                 finally:
                     watcher.cancel()
         finally:
+            self.running = False
             if self.background_io_tasks:
-                for bg_task in tuple(self.background_io_tasks):
-                    if not bg_task.done():
-                        bg_task.cancel()
-                await asyncio.gather(*tuple(self.background_io_tasks), return_exceptions=True)
-                self.background_io_tasks.clear()
+                self.draining_background_io = True
+                try:
+                    await asyncio.gather(*tuple(self.background_io_tasks), return_exceptions=True)
+                finally:
+                    self.draining_background_io = False
+                    self.background_io_tasks.clear()
             self.exploration_pool.set_experiment_blocker(None, set())
             if self.workflow.is_resumable_shutdown:
                 changed = False
@@ -283,6 +293,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
                         changed = True
                 if changed:
                     self.workflow.save_checkpoint()
+            if hasattr(self.workflow, "exploration"):
+                self.workflow.exploration.wake_dispatcher()
 
     # ------------------------------------------------------------------
     # MCP lease, menu claim/return, and capacity controls
@@ -605,7 +617,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         if (
             clean_id in self.challenged_retirement_ids
             or self.workflow.checker_sidecar is None
-            or self.workflow.task.should_stop
+            or self.is_stopping()
         ):
             return None
         self.challenged_retirement_ids.add(clean_id)
@@ -928,7 +940,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
             `Experimenter` role present --> `ExperimentEntry(mode='team', phase='queued')`
             `Experimenter` role omitted --> `ExperimentEntry(mode='external', phase='queued')`
         """
-        if self.workflow.task.should_stop:
+        if self.is_stopping():
             return None
         self.challenged_retirement_ids.discard(exploration_item_id)
         exploration_item = self.exploration_pool.get(exploration_item_id)
@@ -1196,7 +1208,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
         try:
-            if not self.workflow.task.should_stop:
+            if not self.is_stopping():
                 failure_reason = await member.check_experiments(due_ids)
                 self.consecutive_team_failures = 0
                 if self.pending_team_revision is None:
@@ -1243,7 +1255,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
     ) -> None:
         """Dispatch an idle Experimenter to verify and release `cleanup_pending` resource holds."""
         try:
-            if not self.workflow.task.should_stop:
+            if not self.is_stopping():
                 await member.reclaim_cleanup_holds(cleanup_ids)
                 self.consecutive_team_failures = 0
                 if self.pending_team_revision is None:
@@ -1663,7 +1675,11 @@ class ExperimentSubflow(ExperimenterPoolBase):
             return
 
         async def run_reclaim() -> None:
+            if self.workflow.shutting_down or self.draining_background_io:
+                return
             async with self.reclaim_lock:
+                if self.workflow.shutting_down or self.draining_background_io:
+                    return
                 try:
                     await asyncio.to_thread(
                         reclaim_retired_workspaces,

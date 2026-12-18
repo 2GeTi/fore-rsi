@@ -11,7 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from forersi.agent_runtimes.usage import SessionUsageSummary, collect_session_usage
+from forersi.agent_runtimes.usage import (
+    SessionUsageSummary,
+    collect_session_usage,
+    normalize_harness_usage_map,
+)
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.workflow_runtimes.quota_recovery import (
     is_quota_auto_resume_enabled,
@@ -301,31 +305,23 @@ async def extend_paused_session_budget(
 
         updated_harness_budgets: dict[str, HarnessBudget] = {}
         mutated_harness_budget = False
-        for raw_harness_key, harness_budget in constraints.harness_budgets.items():
-            normalized_key = normalize_budget_harness_key(raw_harness_key)
-            harness_usage = target_usage.by_harness.get(normalized_key)
+        normalized_usage_by_harness = normalize_harness_usage_map(target_usage.by_harness)
+        for normalized_key, spec in constraints.normalized_harness_budgets().items():
+            harness_usage = normalized_usage_by_harness.get(normalized_key)
             used_cost = harness_usage.cost_usd if harness_usage is not None else 0.0
             used_tokens = harness_usage.total_tokens if harness_usage is not None else 0
-            harness_updates: dict[str, object] = {}
-            if harness_budget.cost_budget is not None and used_cost >= harness_budget.cost_budget:
-                harness_updates["cost_budget"] = round(
-                    max(harness_budget.cost_budget, used_cost) + 200.0,
-                    2,
-                )
-            if (
-                harness_budget.token_budget is not None
-                and used_tokens >= harness_budget.token_budget
-            ):
-                harness_updates["token_budget"] = (
-                    max(harness_budget.token_budget, used_tokens) + 500_000_000
-                )
-            if harness_updates:
+            new_cost = spec.cost_budget
+            new_tokens = spec.token_budget
+            if new_cost is not None and used_cost >= new_cost:
                 mutated_harness_budget = True
-                updated_harness_budgets[raw_harness_key] = harness_budget.model_copy(
-                    update=harness_updates
-                )
-            else:
-                updated_harness_budgets[raw_harness_key] = harness_budget
+                new_cost = round(max(new_cost, used_cost) + 200.0, 2)
+            if new_tokens is not None and used_tokens >= new_tokens:
+                mutated_harness_budget = True
+                new_tokens = max(new_tokens, used_tokens) + 500_000_000
+            updated_harness_budgets[normalized_key] = HarnessBudget(
+                token_budget=new_tokens,
+                cost_budget=new_cost,
+            )
         if mutated_harness_budget:
             constraint_updates["harness_budgets"] = updated_harness_budgets
         if not constraint_updates:
@@ -344,6 +340,8 @@ async def extend_paused_session_budget(
         total_tokens=target_usage.total.total_tokens,
         cost_usd=target_usage.total.cost_usd,
         by_harness=target_usage.by_harness,
+        priced_tokens=target_usage.total.priced_tokens,
+        unpriced_tokens=target_usage.total.unpriced_tokens,
     )
     try:
         task_store.publish_task(
@@ -458,9 +456,10 @@ def compute_exhausted_budget_axes(
         cost_exhausted = True
     if budgets.token_budget is not None and total_tokens >= budgets.token_budget:
         token_exhausted = True
+    normalized_usage_by_harness = normalize_harness_usage_map(usage.by_harness)
     for raw_harness_key, harness_cap in budgets.harness_budgets.items():
         normalized_key = normalize_budget_harness_key(raw_harness_key)
-        harness_usage = usage.by_harness.get(normalized_key)
+        harness_usage = normalized_usage_by_harness.get(normalized_key)
         used_cost = harness_usage.cost_usd if harness_usage is not None else 0.0
         used_tokens = harness_usage.total_tokens if harness_usage is not None else 0
         if harness_cap.cost_budget is not None and used_cost >= harness_cap.cost_budget:

@@ -31,6 +31,7 @@ from forersi.agent_runtimes.usage import (
     TokenUsage,
     format_token_count,
     format_usd,
+    normalize_harness_usage_map,
     read_saved_session_usage,
 )
 from forersi.config import AgentConfig, WorkflowConfig
@@ -43,6 +44,8 @@ from forersi.workflow_runtimes.task_state import (
     HarnessBudgetSpec,
     TaskBudgets,
     TaskStop,
+    compute_cost_budget_remaining,
+    merge_harness_budget_spec,
     normalize_budget_harness_key,
     parse_task_budgets,
     read_task_budgets,
@@ -165,6 +168,22 @@ class TaskConstraints(BaseModel):
             "consumed unexpectedly)."
         ),
     )
+
+    def normalized_harness_budgets(self) -> dict[str, HarnessBudgetSpec]:
+        """Return `{canonical_harness: HarnessBudgetSpec}`, conservatively merging colliding aliases."""
+        merged: dict[str, HarnessBudgetSpec] = {}
+        for raw_harness, spec in self.harness_budgets.items():
+            if spec.token_budget is None and spec.cost_budget is None:
+                continue
+            harness_key = normalize_budget_harness_key(raw_harness)
+            merged[harness_key] = merge_harness_budget_spec(
+                merged.get(harness_key),
+                HarnessBudgetSpec(
+                    token_budget=spec.token_budget,
+                    cost_budget=float(spec.cost_budget) if spec.cost_budget is not None else None,
+                ),
+            )
+        return merged
 
 
 class AgentTeam(BaseModel):
@@ -292,6 +311,8 @@ class Task:
         self.submissions_closed = False
         self.base_elapsed_seconds = 0.0
         self.used_tokens = 0
+        self.used_priced_tokens = 0
+        self.used_unpriced_tokens = 0
         self.used_cost_usd = 0.0
         self.by_harness_usage: dict[str, TokenUsage] = {}
         self.active_since: float | None = None
@@ -438,21 +459,34 @@ class Task:
         total_tokens: int,
         cost_usd: float,
         by_harness: Mapping[str, TokenUsage] | None = None,
+        priced_tokens: int = 0,
+        unpriced_tokens: int = 0,
     ) -> None:
         """Sync cumulative session token count, USD spend, and per-harness usage without latching stop."""
         self.used_tokens = max(self.used_tokens, int(total_tokens))
         self.used_cost_usd = max(self.used_cost_usd, float(cost_usd))
         if by_harness is not None:
             merged: dict[str, TokenUsage] = dict(self.by_harness_usage)
-            for raw_h, h_usage in by_harness.items():
-                hk = normalize_budget_harness_key(raw_h)
-                prior = merged.get(hk)
-                if prior is None or (h_usage.total_tokens, h_usage.cost_usd) >= (
-                    prior.total_tokens,
-                    prior.cost_usd,
-                ):
-                    merged[hk] = h_usage
+            for harness_key, harness_usage in normalize_harness_usage_map(by_harness).items():
+                prior = merged.get(harness_key)
+                merged[harness_key] = (
+                    harness_usage if prior is None else prior.merge_max(harness_usage)
+                )
             self.by_harness_usage = merged
+        harness_priced = sum(
+            harness_usage.priced_tokens for harness_usage in self.by_harness_usage.values()
+        )
+        harness_unpriced = sum(
+            harness_usage.unpriced_tokens for harness_usage in self.by_harness_usage.values()
+        )
+        self.used_priced_tokens = min(
+            self.used_tokens,
+            max(self.used_priced_tokens, int(priced_tokens), harness_priced),
+        )
+        self.used_unpriced_tokens = min(
+            max(self.used_unpriced_tokens, int(unpriced_tokens), harness_unpriced),
+            max(0, self.used_tokens - self.used_priced_tokens),
+        )
 
     def record_usage(
         self,
@@ -460,13 +494,21 @@ class Task:
         total_tokens: int,
         cost_usd: float,
         by_harness: Mapping[str, TokenUsage] | None = None,
+        priced_tokens: int = 0,
+        unpriced_tokens: int = 0,
     ) -> TaskStop | None:
         """Update cumulative session token/USD usage and latch a `budget` stop if exceeded.
 
         Called on the event loop thread by `TaskDefaultWorkflow.on_usage_updated` after each settled
         turn or live report refresh so `wait_for_stop()` wakes immediately when a cap is reached.
         """
-        self.sync_usage(total_tokens=total_tokens, cost_usd=cost_usd, by_harness=by_harness)
+        self.sync_usage(
+            total_tokens=total_tokens,
+            cost_usd=cost_usd,
+            by_harness=by_harness,
+            priced_tokens=priced_tokens,
+            unpriced_tokens=unpriced_tokens,
+        )
         return self.stop_decision
 
     def exhausted_harness_budgets(self) -> dict[str, str]:
@@ -475,19 +517,21 @@ class Task:
         if revision is None or not revision.task_submission.constraints.harness_budgets:
             return {}
         out: dict[str, str] = {}
-        for raw_h, spec in revision.task_submission.constraints.harness_budgets.items():
-            hk = normalize_budget_harness_key(raw_h)
-            usage = self.by_harness_usage.get(hk)
+        for (
+            harness_key,
+            spec,
+        ) in revision.task_submission.constraints.normalized_harness_budgets().items():
+            usage = self.by_harness_usage.get(harness_key)
             if usage is None:
                 continue
             if spec.cost_budget is not None and usage.cost_usd >= spec.cost_budget:
-                out[hk] = (
-                    f"{raw_h} cost budget reached "
+                out[harness_key] = (
+                    f"{harness_key} cost budget reached "
                     f"({format_usd(usage.cost_usd)} / {format_usd(spec.cost_budget)})"
                 )
             elif spec.token_budget is not None and usage.total_tokens >= spec.token_budget:
-                out[hk] = (
-                    f"{raw_h} token budget reached "
+                out[harness_key] = (
+                    f"{harness_key} token budget reached "
                     f"({format_token_count(usage.total_tokens)} / {format_token_count(spec.token_budget)} tokens)"
                 )
         return out
@@ -593,16 +637,81 @@ class Task:
             return None
         return monotonic() + (budget - self.elapsed_seconds)
 
+    def effective_usage_snapshot(
+        self,
+        summary: SessionUsageSummary | None = None,
+    ) -> tuple[TokenUsage, dict[str, TokenUsage], bool]:
+        """Return `(effective_total, effective_by_harness, partial_cost)` merged monotonically with `summary`."""
+        effective_by_harness: dict[str, TokenUsage] = dict(self.by_harness_usage)
+        if summary is not None:
+            for harness_key, harness_usage in normalize_harness_usage_map(
+                summary.by_harness
+            ).items():
+                prior = effective_by_harness.get(harness_key)
+                effective_by_harness[harness_key] = (
+                    harness_usage if prior is None else prior.merge_max(harness_usage)
+                )
+        summary_total = summary.total if summary is not None else None
+        used_tokens = max(
+            summary_total.total_tokens if summary_total is not None else 0,
+            self.used_tokens,
+        )
+        harness_priced = sum(
+            harness_usage.priced_tokens for harness_usage in effective_by_harness.values()
+        )
+        harness_unpriced = sum(
+            harness_usage.unpriced_tokens for harness_usage in effective_by_harness.values()
+        )
+        used_priced = min(
+            used_tokens,
+            max(
+                summary_total.priced_tokens if summary_total is not None else 0,
+                self.used_priced_tokens,
+                harness_priced,
+            ),
+        )
+        used_unpriced = min(
+            max(
+                summary_total.unpriced_tokens if summary_total is not None else 0,
+                self.used_unpriced_tokens,
+                harness_unpriced,
+            ),
+            max(0, used_tokens - used_priced),
+        )
+        used_cost_usd = max(
+            summary_total.cost_usd if summary_total is not None and summary_total.has_cost else 0.0,
+            self.used_cost_usd,
+        )
+        effective_total = TokenUsage(
+            turns=summary_total.turns if summary_total is not None else 0,
+            input_tokens=used_tokens,
+            cost_usd=used_cost_usd,
+            priced_tokens=used_priced,
+            unpriced_tokens=used_unpriced,
+        )
+        partial_cost = (
+            bool(summary and summary.unpriced_models)
+            or used_unpriced > 0
+            or any(
+                harness_usage.unpriced_tokens > 0 for harness_usage in effective_by_harness.values()
+            )
+        )
+        return effective_total, effective_by_harness, partial_cost
+
     def budget_status(self) -> dict[str, object] | None:
         """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
 
-        Consumed by strategic oversight roles (`sidecar-watchdog` `AuditorAgent`) without exposing countdown fields
-        to frontline workers; returns `None` before revision 1 is published or without budget caps.
+        Consumed by strategic oversight roles (`sidecar-watchdog` `AuditorAgent`) using raw numeric
+        seconds/tokens/USD fields; returns `None` before revision 1 is published or without budget caps.
         """
         revision = self.current_task
         if revision is None:
             return None
         constraints = revision.task_submission.constraints
+        effective_total, effective_by_harness, partial_cost = self.effective_usage_snapshot()
+        has_cost = effective_total.has_cost or any(
+            harness_usage.has_cost for harness_usage in effective_by_harness.values()
+        )
         status: dict[str, object] = {}
         if (time_budget := constraints.time_budget) is not None:
             elapsed = self.elapsed_seconds
@@ -610,15 +719,59 @@ class Task:
             status["time_budget_seconds"] = round(time_budget)
             status["remaining_seconds"] = round(max(0.0, time_budget - elapsed))
         if constraints.token_budget is not None:
-            status["used_tokens"] = self.used_tokens
+            status["used_tokens"] = effective_total.total_tokens
             status["token_budget"] = constraints.token_budget
-            status["remaining_tokens"] = max(0, constraints.token_budget - self.used_tokens)
-        if constraints.cost_budget is not None:
-            status["used_cost_usd"] = round(self.used_cost_usd, 2)
-            status["cost_budget_usd"] = round(constraints.cost_budget, 2)
-            status["remaining_cost_usd"] = round(
-                max(0.0, constraints.cost_budget - self.used_cost_usd), 2
+            status["remaining_tokens"] = max(
+                0, constraints.token_budget - effective_total.total_tokens
             )
+        if constraints.cost_budget is not None:
+            cost_remaining = compute_cost_budget_remaining(
+                float(constraints.cost_budget),
+                used_tokens=effective_total.total_tokens,
+                used_cost_usd=effective_total.cost_usd,
+                has_cost=has_cost,
+                partial_cost=partial_cost,
+            )
+            status["cost_budget_usd"] = round(cost_remaining.budget_usd, 2)
+            if cost_remaining.used_usd is not None and cost_remaining.remaining_usd is not None:
+                status["used_cost_usd"] = round(cost_remaining.used_usd, 2)
+                status["remaining_cost_usd"] = round(cost_remaining.remaining_usd, 2)
+                if cost_remaining.partial:
+                    status["partial_cost"] = True
+        normalized_harnesses = constraints.normalized_harness_budgets()
+        if normalized_harnesses:
+            harness_status: dict[str, dict[str, object]] = {}
+            for harness_key, spec in normalized_harnesses.items():
+                harness_usage = effective_by_harness.get(harness_key)
+                harness_entry: dict[str, object] = {}
+                if spec.token_budget is not None:
+                    harness_used_tokens = (
+                        harness_usage.total_tokens if harness_usage is not None else 0
+                    )
+                    harness_entry["used_tokens"] = harness_used_tokens
+                    harness_entry["token_budget"] = spec.token_budget
+                    harness_entry["remaining_tokens"] = max(
+                        0, spec.token_budget - harness_used_tokens
+                    )
+                if spec.cost_budget is not None:
+                    harness_cost = compute_cost_budget_remaining(
+                        spec.cost_budget,
+                        used_tokens=harness_usage.total_tokens if harness_usage is not None else 0,
+                        used_cost_usd=harness_usage.cost_usd if harness_usage is not None else 0.0,
+                        has_cost=harness_usage is not None and harness_usage.has_cost,
+                        partial_cost=harness_usage is not None
+                        and harness_usage.unpriced_tokens > 0,
+                    )
+                    harness_entry["cost_budget_usd"] = round(harness_cost.budget_usd, 2)
+                    if harness_cost.used_usd is not None and harness_cost.remaining_usd is not None:
+                        harness_entry["used_cost_usd"] = round(harness_cost.used_usd, 2)
+                        harness_entry["remaining_cost_usd"] = round(harness_cost.remaining_usd, 2)
+                        if harness_cost.partial:
+                            harness_entry["partial_cost"] = True
+                if harness_entry:
+                    harness_status[harness_key] = harness_entry
+            if harness_status:
+                status["harness_budgets"] = harness_status
         return status or None
 
     @property
@@ -695,9 +848,13 @@ class Task:
         self.recorded_stop = read_task_stop(self.session_directory)
         saved_usage = read_saved_session_usage(self.session_directory)
         if saved_usage is not None:
-            self.used_tokens = saved_usage.total.total_tokens
-            self.used_cost_usd = saved_usage.total.cost_usd
-            self.by_harness_usage = dict(saved_usage.by_harness)
+            self.sync_usage(
+                total_tokens=saved_usage.total.total_tokens,
+                cost_usd=saved_usage.total.cost_usd,
+                by_harness=saved_usage.by_harness,
+                priced_tokens=saved_usage.total.priced_tokens,
+                unpriced_tokens=saved_usage.total.unpriced_tokens,
+            )
         elapsed_path = self.directory / TASK_ELAPSED_FILENAME
         if elapsed_path.is_file():
             data = json.loads(elapsed_path.read_text(encoding="utf-8"))

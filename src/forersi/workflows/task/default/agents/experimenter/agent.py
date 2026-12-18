@@ -156,11 +156,13 @@ class ExperimenterAgent(BaseAgent):
         Called once by `ExperimentSubflow.start_experimenter` when `shared/experiment_runbook.md`
         is absent or freshly inherited from an earlier `--reference` session.
         """
+        baseline_registered = False
         baseline_workspace: str | None = None
         baseline_spec: str | None = None
         baseline_commands: list[str] = []
         with suppress(FileNotFoundError, KeyError):
             base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            baseline_registered = True
             baseline_workspace = base_item.code_workspace_path
             baseline_spec = base_item.experiment_spec
             baseline_commands = list(base_item.experiment_commands)
@@ -180,6 +182,7 @@ class ExperimenterAgent(BaseAgent):
                         "runbook_path": self.workflow.runbook_path,
                         "shared_cache": self.workflow.shared_cache,
                         "refresh_existing": self.workflow.has_experiment_runbook(),
+                        "baseline_registered": baseline_registered,
                         "baseline_workspace_path": baseline_workspace,
                         "baseline_experiment_spec": baseline_spec,
                         "baseline_experiment_commands": baseline_commands,
@@ -189,14 +192,18 @@ class ExperimenterAgent(BaseAgent):
             ]
         )
         await self.run_unstructured_turn(prompt, step="study_framework")
-        if not self.workflow.has_experiment_runbook() and not self.workflow.task.should_stop:
+        if (
+            not self.workflow.has_experiment_runbook()
+            and not self.workflow.task.should_stop
+            and not self.workflow.stop_requested.is_set()
+        ):
             await self.run_unstructured_turn(
                 f"Write the distilled shared experiment runbook directly to `{self.workflow.runbook_path}` "
                 "now so resident Experimenters can consult it on demand.",
                 step="study_framework",
             )
-        self.workflow.request_report_refresh()
-        self.workflow.maybe_request_foundation_watchdog_review()
+        if not self.workflow.task.should_stop and not self.workflow.stop_requested.is_set():
+            self.workflow.request_report_refresh()
 
     async def run_experiments(
         self,

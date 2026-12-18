@@ -189,10 +189,12 @@ class AuditorAgent(BaseAgent):
         self.current_inspection = None
         self.current_excavation = None
 
+        parent = self.workflow.attached_parent
         target_context = (
             build_monitored_session_context(
                 target_session_dir.parent,
                 str(target_session_dir),
+                live_task=getattr(parent, "task", None) if parent is not None else None,
             )
             or {}
         )
@@ -210,7 +212,6 @@ class AuditorAgent(BaseAgent):
             or target_context.get("nodes_summary")
             or (target_session_dir / "explorations" / "lineage.sqlite3").is_file()
         )
-        parent = self.workflow.attached_parent
         target_task_file = self.workflow.resolve_target_task_file(target_session_dir, revision)
         live_queues: dict[str, object] = {}
         if parent is not None:

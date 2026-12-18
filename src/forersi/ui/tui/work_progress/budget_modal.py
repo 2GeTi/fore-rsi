@@ -622,11 +622,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             submission = (
                 self.latest_revision.task_submission if self.latest_revision is not None else None
             )
-            normalized_harness_budgets: dict[str, HarnessBudget] = (
-                {
-                    normalize_budget_harness_key(raw_key): budget
-                    for raw_key, budget in submission.constraints.harness_budgets.items()
-                }
+            normalized_harness_budgets = (
+                submission.constraints.normalized_harness_budgets()
                 if submission is not None
                 else {}
             )
@@ -1542,6 +1539,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 total_tokens=fresh_usage.total.total_tokens,
                 cost_usd=fresh_usage.total.cost_usd,
                 by_harness=fresh_usage.by_harness,
+                priced_tokens=fresh_usage.total.priced_tokens,
+                unpriced_tokens=fresh_usage.total.unpriced_tokens,
             )
             revision = fresh_task.publish_task(updated_submission, allow_clear_stop=True)
             self.sync_session_record_flags()

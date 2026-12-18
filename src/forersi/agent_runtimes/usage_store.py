@@ -34,6 +34,7 @@ from forersi.agent_runtimes.pricing import (
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import replace_path
 from forersi.workflow_runtimes.session_location import owns_native_harness_storage
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 type LedgerRecordApplier = Callable[["IncrementalFileLedger", dict[str, object]], None]
 
@@ -56,6 +57,7 @@ __all__ = [
     "lookup_cached_member",
     "merge_codex_rollout_files",
     "mirror_transcript_file",
+    "normalize_harness_usage_map",
     "parse_usage_map",
     "sort_usage_map",
     "stat_sig",
@@ -254,6 +256,40 @@ class TokenUsage:
             cost_usd=max(0.0, self.cost_usd - earlier.cost_usd),
             priced_tokens=max(0, self.priced_tokens - earlier.priced_tokens),
             unpriced_tokens=max(0, self.unpriced_tokens - earlier.unpriced_tokens),
+        )
+
+    def merge_max(self, other: TokenUsage) -> TokenUsage:
+        """Return the monotonic maximum of `self` and `other`, allowing unpriced->priced reclassification."""
+        self_rank = (
+            self.total_tokens,
+            self.priced_tokens,
+            self.cost_usd,
+            self.output_tokens + self.cache_read_tokens + self.cache_write_tokens,
+            self.turns,
+        )
+        other_rank = (
+            other.total_tokens,
+            other.priced_tokens,
+            other.cost_usd,
+            other.output_tokens + other.cache_read_tokens + other.cache_write_tokens,
+            other.turns,
+        )
+        primary = other if other_rank > self_rank else self
+        merged_total = primary.total_tokens
+        merged_priced = min(merged_total, max(self.priced_tokens, other.priced_tokens))
+        merged_unpriced = min(
+            max(self.unpriced_tokens, other.unpriced_tokens),
+            max(0, merged_total - merged_priced),
+        )
+        return TokenUsage(
+            turns=max(self.turns, other.turns),
+            input_tokens=primary.input_tokens,
+            cache_read_tokens=primary.cache_read_tokens,
+            cache_write_tokens=primary.cache_write_tokens,
+            output_tokens=primary.output_tokens,
+            cost_usd=max(self.cost_usd, other.cost_usd),
+            priced_tokens=merged_priced,
+            unpriced_tokens=merged_unpriced,
         )
 
     def split(self, parts: int) -> list[TokenUsage]:
@@ -985,6 +1021,17 @@ def parse_usage_map(raw: object) -> dict[str, TokenUsage]:
 def sort_usage_map(mapping: Mapping[str, TokenUsage]) -> dict[str, TokenUsage]:
     """Return `mapping` ordered by descending total tokens, then key."""
     return dict(sorted(mapping.items(), key=lambda pair: (-pair[1].total_tokens, pair[0])))
+
+
+def normalize_harness_usage_map(by_harness: Mapping[str, TokenUsage]) -> dict[str, TokenUsage]:
+    """Sum `by_harness` entries under canonical keys (`agy` -> `antigravity`, `claude_code` -> `claude`)."""
+    aggregated: dict[str, TokenUsage] = defaultdict(TokenUsage)
+    for raw_key, usage in by_harness.items():
+        if raw_key.startswith("ephemeral:"):
+            continue
+        canonical = normalize_budget_harness_key(raw_key)
+        aggregated[canonical] = aggregated[canonical].add(usage)
+    return sort_usage_map(aggregated)
 
 
 def can_use_claude_transcript_link(link_path: Path, *, claude_dir: Path) -> bool:
