@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import difflib
 import os
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -19,8 +18,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from loguru import logger
+
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -65,9 +66,8 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
     provision_workspace_checkout_readonly,
     prune_git_common_dir,
-    read_git_worktree_admin_dir,
+    remove_git_worktree,
     remove_provisioned_workspace,
-    repair_git_worktree,
     resolve_git_common_dir,
     resolve_git_head,
     safe_regular_checkout_file,
@@ -127,80 +127,50 @@ def replace_provisioned_workspace_from_parent(
     """Replace `dest_workspace` with a clean checkout of `parent_id`, restoring the old tree on failure.
 
     Called by `switch_primary_parent` so failed provisioning, OS file-lock conflicts, or Git
-    worktrees with initialized submodules never leave an active candidate without its workspace.
+    worktrees with initialized submodules never leave an active candidate without its workspace
+    or vacate `<common_dir>/worktrees/<name>` while sibling sessions share `common_dir`.
     """
     if dest_workspace.is_symlink():
         return False
-    resolved_dest = dest_workspace.resolve()
-    if not resolved_dest.exists():
-        return provision_workspace_from_parent(pool, parent_id, resolved_dest)
+    checkout = dest_workspace.resolve()
+    if not checkout.exists():
+        return provision_workspace_from_parent(pool, parent_id, checkout)
 
-    suffix = uuid4().hex[:8]
-    backup_workspace = resolved_dest.with_name(f".{resolved_dest.name}.switch-backup-{suffix}")
-    admin_backup_candidate = resolved_dest.with_name(f".{resolved_dest.name}.switch-admin-{suffix}")
-    old_common_dir = (
-        resolve_git_common_dir(resolved_dest) if (resolved_dest / ".git").is_file() else None
-    )
-    moved_via_git = False
-    old_admin_dir: Path | None = None
-    admin_backup: Path | None = None
-
-    with track_active_switch_temp_paths(backup_workspace, admin_backup_candidate):
-        if old_common_dir is not None and move_git_worktree(
-            old_common_dir, resolved_dest, backup_workspace
-        ):
-            moved_via_git = True
-        else:
-            if old_common_dir is not None:
-                old_admin_dir = read_git_worktree_admin_dir(resolved_dest, old_common_dir)
-                if old_admin_dir is not None:
-                    admin_backup = admin_backup_candidate
-                    try:
-                        shutil.copytree(old_admin_dir, admin_backup)
-                    except OSError:
-                        remove_directory_tree(admin_backup, ignore_errors=True)
-                        return False
-            try:
-                resolved_dest.rename(backup_workspace)
-            except OSError:
-                if admin_backup is not None:
-                    remove_directory_tree(admin_backup, ignore_errors=True)
+    backup = checkout.with_name(f".{checkout.name}.switch-backup-{uuid4().hex[:8]}")
+    common_dir: Path | None = None
+    with track_active_switch_temp_paths(backup):
+        if (checkout / ".git").is_file():
+            common_dir = resolve_git_common_dir(checkout)
+            if common_dir is None or not move_git_worktree(common_dir, checkout, backup):
                 return False
-            if old_common_dir is not None and old_admin_dir is not None:
-                with acquire_git_worktree_lock(old_common_dir):
-                    remove_directory_tree(old_admin_dir, ignore_errors=True)
-
-        if provision_workspace_from_parent(pool, parent_id, resolved_dest):
-            remove_directory_tree(backup_workspace, ignore_errors=True)
-            if admin_backup is not None:
-                remove_directory_tree(admin_backup, ignore_errors=True)
-            if old_common_dir is not None:
-                prune_git_common_dir(old_common_dir)
-            return True
-
-        if resolved_dest.exists():
-            remove_provisioned_workspace(resolved_dest)
-        if moved_via_git and old_common_dir is not None:
-            move_git_worktree(old_common_dir, backup_workspace, resolved_dest)
         else:
-            if (
-                old_common_dir is not None
-                and old_admin_dir is not None
-                and admin_backup is not None
-                and admin_backup.is_dir()
-            ):
-                with acquire_git_worktree_lock(old_common_dir):
-                    if old_admin_dir.exists():
-                        remove_directory_tree(old_admin_dir, ignore_errors=True)
+            try:
+                replace_path(checkout, backup)
+            except OSError:
+                return False
+
+        ready = False
+        try:
+            ready = provision_workspace_from_parent(pool, parent_id, checkout)
+        finally:
+            if not ready:
+                if checkout.exists():
+                    remove_provisioned_workspace(checkout)
+                if common_dir is None:
                     with suppress(OSError):
-                        shutil.copytree(admin_backup, old_admin_dir)
-            with suppress(OSError):
-                backup_workspace.rename(resolved_dest)
-            if old_common_dir is not None and resolved_dest.is_dir():
-                repair_git_worktree(old_common_dir, resolved_dest)
-        if admin_backup is not None:
-            remove_directory_tree(admin_backup, ignore_errors=True)
-        return False
+                        replace_path(backup, checkout)
+                elif not move_git_worktree(common_dir, backup, checkout):
+                    logger.warning("Could not restore worktree {} from {}", checkout, backup)
+                    with suppress(OSError):
+                        replace_path(backup, checkout)
+
+        if not ready:
+            return False
+        if common_dir is None:
+            remove_directory_tree(backup, ignore_errors=True)
+        else:
+            remove_git_worktree(common_dir, backup)
+        return True
 
 
 def provision_workspace_from_parent(
@@ -1365,7 +1335,9 @@ def sweep_orphaned_switch_temp_dirs(workspaces_root: Path) -> set[Path]:
             if (resolved / ".git").is_file():
                 common_dir = resolve_git_common_dir(resolved)
                 if common_dir is not None:
+                    remove_git_worktree(common_dir, resolved)
                     affected_common_dirs.add(common_dir)
+                    continue
             remove_directory_tree(resolved, ignore_errors=True)
     return affected_common_dirs
 

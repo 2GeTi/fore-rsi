@@ -3542,6 +3542,8 @@ async def verify_submit_and_failure_reporting() -> None:
                 f"Expected sidecar-checker `resolve_parent_workspaces` to include fallback base #{id_a}, got {checker_parent_ids}"
             )
 
+        verify_same_name_worktree_switch(scratch / "switch")
+
         # Verify local `git commit` inside a retired Git worktree is archived against its parent HEAD
         # and reconstructs cleanly after reclamation.
         git_repo_root = scratch / "git-commit-reclaim"
@@ -6620,6 +6622,145 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
         if "On multi-parent merges" not in inf_select:
             raise AssertionError(
                 f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan:\n{inf_select}"
+            )
+
+
+def verify_same_name_worktree_switch(root: Path) -> None:
+    """Create a second candidate during both successful checkout and failed patch replay.
+
+    Git checkout hook --> register and stage a sibling in the original repository
+                      --> replay patch --> verify rollback or disposal through Git
+    """
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.workspace_patches import (
+        replace_provisioned_workspace_from_parent,
+    )
+    from forersi.workflow_runtimes.workspace_provisioning import (
+        move_git_worktree,
+        resolve_git_common_dir,
+    )
+
+    def git(directory: Path, *arguments: str) -> bytes:
+        return subprocess.check_output(["git", "-C", str(directory), *arguments])
+
+    original = root / "original"
+    parent = root / "parent"
+    candidate = root / "first" / "candidate"
+    sibling = root / "second" / "candidate"
+    for repository in (original, parent):
+        repository.mkdir(parents=True)
+        git(repository, "init", "-q")
+        git(repository, "config", "core.autocrlf", "false")
+        (repository / "value").write_bytes(repository.name.encode())
+        git(repository, "add", "value")
+        git(repository, "config", "user.name", "Test")
+        git(repository, "config", "user.email", "test@example.com")
+        git(repository, "commit", "-qm", "base")
+
+    git(original, "worktree", "add", "-q", "--detach", str(candidate))
+    git(candidate, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(parent))
+    (candidate / "value").write_bytes(b"first index\n")
+    git(candidate, "add", "value")
+    (candidate / "value").write_bytes(b"first edits\n")
+    pointer = (candidate / ".git").read_bytes()
+    admin = Path(git(candidate, "rev-parse", "--absolute-git-dir").decode().strip())
+    index = git(candidate, "ls-files", "--stage")
+    module_head = git(candidate / "parent", "rev-parse", "HEAD")
+
+    # Verify cross-directory move with a relative `.git` forward pointer (`worktree.useRelativePaths`).
+    rel_forward = (
+        f"gitdir: {admin.relative_to(candidate.resolve(), walk_up=True).as_posix()}\n".encode()
+    )
+    (candidate / ".git").write_bytes(rel_forward)
+    common = resolve_git_common_dir(candidate)
+    nested_moved = root / "moved" / "deep" / "candidate"
+    nested_moved.parent.mkdir(parents=True, exist_ok=True)
+    if (
+        common is None
+        or not move_git_worktree(common, candidate, nested_moved)
+        or Path(git(nested_moved, "rev-parse", "--absolute-git-dir").decode().strip()) != admin
+        or not move_git_worktree(common, nested_moved, candidate)
+        or (candidate / ".git").read_bytes() != rel_forward
+    ):
+        raise AssertionError(
+            "Cross-directory relative-pointer `move_git_worktree` round-trip failed."
+        )
+    (candidate / ".git").write_bytes(pointer)
+
+    # A nested repository selects Git checkout even on hosts with copy-on-write support.
+    git(parent, "init", "-q", "nested")
+    hook = parent / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(
+        b"#!/bin/sh\nset -e\nunset $(git rev-parse --local-env-vars)\n"
+        b"git -C ../../original worktree prune --expire now\n"
+        b"git -C ../../original worktree add -q --detach ../second/candidate\n"
+        b"echo 'second index' > ../../second/candidate/value\n"
+        b"git -C ../../second/candidate add value\n"
+        b"echo 'second edits' > ../../second/candidate/value\n"
+        b"echo conflict > added\n"
+    )
+    hook.chmod(0o755)
+    pool = ExplorationPool(root / "session")
+    base = pool.add(
+        ExplorationItem(
+            name="Base",
+            description="New repository",
+            code_workspace_path=str(parent),
+            status="mature",
+        ),
+        task_revision_number=1,
+        record_entry="Base",
+    )
+    archived = pool.add(
+        ExplorationItem(
+            name="Archived",
+            description="Add a file",
+            parent_exploration_ids=[base],
+            status="retired",
+        ),
+        task_revision_number=1,
+        record_entry="Archived",
+    )
+    patch = pool.item_directory(archived, "Archived") / "workspace.patch"
+    patch.write_bytes(
+        f"# base-parent-id: {base}\ndiff --git a/added b/added\nnew file mode 100644\n"
+        "--- /dev/null\n+++ b/added\n@@ -0,0 +1 @@\n+new\n".encode()
+    )
+    for locked, target in ((False, archived), (True, archived), (True, base)):
+        if locked and target == archived:
+            git(original, "worktree", "lock", "--reason", "keep edits", str(candidate))
+        switched = replace_provisioned_workspace_from_parent(pool, target, candidate)
+        registered = git(original, "worktree", "list", "--porcelain", "-z").split(b"\0")
+        if (
+            switched != (target == base)
+            or any(candidate.parent.glob(".candidate.switch-*"))
+            or f"worktree {sibling.resolve().as_posix()}".encode() not in registered
+            or git(sibling, "show", ":value").strip() != b"second index"
+            or (sibling / "value").read_bytes().strip() != b"second edits"
+        ):
+            raise AssertionError(
+                f"Parent switch to {target} damaged the sibling or left a backup: {registered}"
+            )
+        if not switched:
+            if (
+                (candidate / ".git").read_bytes() != pointer
+                or git(candidate, "ls-files", "--stage") != index
+                or (candidate / "value").read_bytes() != b"first edits\n"
+                or git(candidate / "parent", "rev-parse", "HEAD") != module_head
+                or f"worktree {candidate.resolve().as_posix()}".encode() not in registered
+                or (admin / "locked").exists() != locked
+                or (locked and b"locked keep edits" not in registered)
+            ):
+                raise AssertionError(
+                    "Rollback lost the original checkout, index, submodule or lock."
+                )
+            git(original, "worktree", "remove", "--force", str(sibling))
+        elif admin.exists() or git(candidate, "rev-parse", "HEAD") != git(
+            parent, "rev-parse", "HEAD"
+        ):
+            raise AssertionError(
+                "Successful switch retained the old registration or lost the new parent."
             )
 
 

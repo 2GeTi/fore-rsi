@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Protocol
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import remove_directory_tree
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 if TYPE_CHECKING:
@@ -42,9 +42,8 @@ __all__ = [
     "provision_workspace_checkout_readonly",
     "prune_git_common_dir",
     "prune_git_worktrees",
-    "read_git_worktree_admin_dir",
+    "remove_git_worktree",
     "remove_provisioned_workspace",
-    "repair_git_worktree",
     "resolve_git_common_dir",
     "resolve_git_head",
     "safe_checkout_entry",
@@ -241,12 +240,19 @@ def prune_git_common_dir(common_dir: Path) -> None:
         )
 
 
-def move_git_worktree(common_dir: Path, src: Path, dest: Path) -> bool:
-    """Move a linked Git worktree from `src` to `dest` under `common_dir`'s worktree lock."""
+def move_git_worktree(common_dir: Path, source: Path, destination: Path) -> bool:
+    """Move a linked Git worktree aside or restore it without vacating its `<common_dir>/worktrees/<name>` slot.
+
+    git worktree move --> success
+        +-- locked or contains submodules --> hold temporary lock --> `replace_path(source, destination)`
+            --> update `gitdir` backlink (and relative `.git` pointer if parent changed), undoing rename on error
+    """
     with acquire_git_worktree_lock(common_dir):
+        if destination.exists():
+            return False
         try:
-            proc = subprocess.run(
-                ["git", "-C", str(common_dir), "worktree", "move", str(src), str(dest)],
+            result = subprocess.run(
+                ["git", "-C", str(common_dir), "worktree", "move", str(source), str(destination)],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=30,
@@ -255,7 +261,107 @@ def move_git_worktree(common_dir: Path, src: Path, dest: Path) -> bool:
             )
         except (OSError, subprocess.SubprocessError):
             return False
-        return proc.returncode == 0
+        if result.returncode == 0:
+            return True
+
+        admin_dir = read_git_worktree_admin_dir(source, common_dir)
+        if admin_dir is None:
+            return False
+        backlink = admin_dir / "gitdir"
+        lock = admin_dir / "locked"
+        source_git = source / ".git"
+        try:
+            previous = Path(backlink.read_text(encoding="utf-8").rstrip("\r\n"))
+            if (admin_dir / previous).resolve() != source_git.resolve():
+                return False
+            source_git_bytes = source_git.read_bytes()
+            forward_raw = source_git_bytes.decode("utf-8", errors="replace").strip()
+            forward_target = (
+                forward_raw.split(":", 1)[1].strip()
+                if forward_raw.lower().startswith("gitdir:")
+                else ""
+            )
+            resolved_source = source.resolve()
+            resolved_dest_parent = destination.parent.resolve()
+            resolved_dest = resolved_dest_parent / destination.name
+            updated_forward: str | None = None
+            if (
+                forward_target
+                and not Path(forward_target).is_absolute()
+                and resolved_dest_parent != resolved_source.parent
+            ):
+                rel_admin = admin_dir.relative_to(resolved_dest, walk_up=True)
+                updated_forward = f"gitdir: {rel_admin.as_posix()}\n"
+            target = (resolved_dest if previous.is_absolute() else destination) / ".git"
+            if not previous.is_absolute():
+                target = (resolved_dest / ".git").relative_to(admin_dir, walk_up=True)
+            temporary_lock = not lock.exists()
+            if temporary_lock:
+                lock.touch(exist_ok=False)
+        except (OSError, ValueError):
+            return False
+        try:
+            replace_path(source, destination)
+        except OSError:
+            return False
+        else:
+            dest_git = destination / ".git"
+            try:
+                if updated_forward is not None:
+                    write_private_text(dest_git, updated_forward, newline="\n")
+                write_private_text(backlink, f"{target.as_posix()}\n", newline="\n")
+            except OSError:
+                with suppress(OSError):
+                    if updated_forward is not None:
+                        dest_git.write_bytes(source_git_bytes)
+                    replace_path(destination, source)
+                return False
+            return True
+        finally:
+            if temporary_lock:
+                try:
+                    lock.unlink(missing_ok=True)
+                except OSError as error:
+                    logger.warning("Could not remove temporary worktree lock {}: {}", lock, error)
+
+
+def remove_git_worktree(common_dir: Path, backup: Path) -> None:
+    """Remove a displaced linked Git worktree (including locked backups) under `common_dir`'s lock."""
+    with acquire_git_worktree_lock(common_dir):
+        admin_dir = read_git_worktree_admin_dir(backup, common_dir)
+        try:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(common_dir),
+                    "worktree",
+                    "remove",
+                    "--force",
+                    "--force",
+                    str(backup),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=True,
+                creationflags=BACKGROUND_PROCESS_FLAGS,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            logger.warning("Could not remove worktree {} via git, falling back: {}", backup, error)
+            remove_directory_tree(backup, ignore_errors=True)
+            if admin_dir is not None:
+                with suppress(OSError):
+                    (admin_dir / "locked").unlink(missing_ok=True)
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(common_dir), "worktree", "prune"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                )
 
 
 def read_git_worktree_admin_dir(checkout: Path, common_dir: Path) -> Path | None:
@@ -272,22 +378,9 @@ def read_git_worktree_admin_dir(checkout: Path, common_dir: Path) -> Path | None
             return None
         admin_dir = (checkout / target_raw).resolve()
         worktrees_root = (common_dir / "worktrees").resolve()
-        if admin_dir.is_dir() and inside_directory(admin_dir, worktrees_root):
+        if admin_dir.is_dir() and admin_dir.parent == worktrees_root:
             return admin_dir
     return None
-
-
-def repair_git_worktree(common_dir: Path, checkout: Path) -> None:
-    """Re-link a restored Git worktree at `checkout` with its repository under `common_dir`'s lock."""
-    with acquire_git_worktree_lock(common_dir), suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(
-            ["git", "-C", str(common_dir), "worktree", "repair", str(checkout)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
 
 
 @contextmanager
