@@ -102,6 +102,9 @@ async def run_attached_watchdog_sidecar(
             / WorkflowConfig.RUNTIME_DIR_NAME
             / WorkflowConfig.SESSION_RECORD_NAME
         )
+        mark_running = getattr(parent, "mark_watchdog_sidecar_running", None)
+        if callable(mark_running):
+            mark_running(True)
         run_task = asyncio.create_task(
             parent.run_subworkflow(
                 SidecarWatchdogWorkflow,
@@ -128,6 +131,8 @@ async def run_attached_watchdog_sidecar(
                 await run_task
             elif run_task in done:
                 await run_task
+                if callable(mark_running):
+                    mark_running(False)
                 if not parent.shutting_down and not parent.task.should_stop:
                     quota_event = parent.agent_scheduler.quota_changed
                     await parent.wait_for_first_signal(
@@ -136,6 +141,8 @@ async def run_attached_watchdog_sidecar(
                         parent.task.wait_for_stop(),
                     )
         finally:
+            if callable(mark_running):
+                mark_running(False)
             if not stop_watcher.done():
                 stop_watcher.cancel()
             if not run_task.done():

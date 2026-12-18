@@ -288,6 +288,10 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
                 self.task.publish_task(new_submission)
             self.synced_parent_revision = parent_revision.revision_number
 
+        # Mirror parent exhaustion AFTER any `role_quota_update` (and even when `revision_number`
+        # did not advance) so Watchdog never retries models already depleted on parent or Checker.
+        await self.agent_scheduler.sync_exhaustion_from(parent.agent_scheduler)
+
     async def ensure_auditor_member(self, workspace_id: str) -> AuditorAgent:
         """Ensure one live quota-eligible `AuditorAgent` in `auditors`."""
         return cast("AuditorAgent", await self.ensure_lead_member(workspace_id))

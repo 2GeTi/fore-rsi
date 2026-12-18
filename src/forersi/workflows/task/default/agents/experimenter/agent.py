@@ -319,10 +319,6 @@ class ExperimenterAgent(BaseAgent):
             if entry is None or not entry.is_team_waiting:
                 continue
             cand_item = all_items_by_id.get(candidate_id) or exploration_pool.get(candidate_id)
-            ancestors = sorted(
-                exploration_pool.ancestor_ids(candidate_id),
-                key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
-            )
             retired_ancs = retired_non_leader_ancestors(
                 exploration_pool,
                 candidate_id,
@@ -351,7 +347,6 @@ class ExperimenterAgent(BaseAgent):
                     sort_key,
                     {
                         "exploration_item": cand_item,
-                        "ancestor_ids": ancestors,
                         "retired_ancestors": retired_ancs,
                         "exploration_record_path": exploration_pool.exploration_record_path(
                             candidate_id, name=cand_item.name
@@ -428,7 +423,7 @@ class ExperimenterAgent(BaseAgent):
                         "wave_peers": list(wave_peers),
                         "artifacts_directory": primary["artifacts_directory"],
                         "exploration_item": primary["exploration_item"],
-                        "ancestor_ids": primary["ancestor_ids"],
+                        "ancestor_ids": primary.get("ancestor_ids", []),
                         "exploration_record_path": primary["exploration_record_path"],
                         "report_path": primary["report_path"],
                         "report_markdown_path": primary["report_markdown_path"],
@@ -622,7 +617,12 @@ class ExperimenterAgent(BaseAgent):
         for item_id in due_ids:
             entry = team.entries.get(item_id)
             run = entry.running if entry is not None and entry.phase == "running" else None
-            if run is None or (not run.pid_exited and now < run.next_check_at):
+            backed_off = (
+                entry is not None
+                and entry.retry_not_before > 0.0
+                and now < entry.retry_not_before
+            )
+            if run is None or backed_off or (not run.pid_exited and now < run.next_check_at):
                 self.turn_settled_ids.add(item_id)
         all_runs = describe_member_runs(team, self)
         due_set = {item_id for item_id in due_ids if item_id not in self.turn_settled_ids}
@@ -646,7 +646,8 @@ class ExperimenterAgent(BaseAgent):
                 "free_units": list(free_units(team)),
                 "allocations": resource_assignments(team),
                 "queued_experiments": queued_experiment_summaries(team, self),
-                "comparison_catalog": self.workflow.exploration_pool.comparison_catalog(),
+                # Omit full pool catalog on routine status polls (keep empty tuple for StrictUndefined).
+                "comparison_catalog": (),
                 "tool": report_tool,
                 "track_tool": track_tool,
                 "return_tool": return_tool,
@@ -841,9 +842,9 @@ def build_experimenter_calibration_ledger(
     *,
     limit: int = 8,
 ) -> list[dict[str, object]]:
-    """Return recent `(predicted_pct vs actual_pct)` calibration rows to curb estimate inflation."""
+    """Return recent `(predicted_pct vs actual_vs_frontier_pct)` calibration rows to curb estimate inflation."""
     team = workflow.experiments
     history = getattr(team, "calibration_history", ())
-    if history:
-        return list(history[-limit:])
-    return []
+    if not history:
+        return []
+    return [dict(entry) for entry in history[-limit:]]

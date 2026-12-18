@@ -99,6 +99,7 @@ async def verify_end_to_end(
     await verify_runtime_io_compaction_and_context_scaling()
     await verify_budget_account_quota()
     await verify_checker_pool_and_subagents()
+    await verify_layer1_scheduling_oversight_and_checker_pool()
     await verify_directory_workflow_and_live_switching()
 
     session_name = "e2e-session"
@@ -8492,10 +8493,11 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         )
         shared_entries_by_key = {e.key: e for e in sd.list_entries()}
         shared_keys = list(shared_entries_by_key)
-        prompt_sel, prompt_omitted = sd.prompt_entries(limit=8)
+        prompt_sel, prompt_omitted = sd.prompt_entries(limit=9)
         prompt_keys = {e.key for e in prompt_sel}
         if (
             "shared/target_profile.md" not in shared_keys
+            or "shared/decision_ledger.md" not in prompt_keys
             or "shared/run_item13_valid.sh" in shared_keys
             or "shared/state/host_leases.json" in shared_keys
             or "shared/tools/fast_kernel_probe.cu" not in shared_keys
@@ -16733,9 +16735,15 @@ def build_e2e_workflow_class() -> type:
                 or scanned.agent_name_counters.get("experimenter") != 2
                 or scanned.agent_name_counters.get("checker") != 2
                 or scanned.agent_name_counters.get("watchdog") != 3
-                or scanned.experimenter_pool_agents != ["experimenter-2"]
+                or scanned.experimenter_pool_agents != []
             ):
                 raise AssertionError(f"Multi-harness checkpoint scan failed: {scanned}")
+            (self.workflow_runtime_directory / "checkpoint.json").unlink()
+            scanned_without_ckpt = load_checkpoint(self.session_directory)
+            if scanned_without_ckpt.experimenter_pool_agents != ["experimenter-2"]:
+                raise AssertionError(
+                    f"Missing-checkpoint harness scan did not recover experimenter roster: {scanned_without_ckpt}"
+                )
 
             self.task = task
             self.stop_requested = asyncio.Event()
@@ -18867,6 +18875,11 @@ async def verify_checker_pool_and_subagents() -> None:
                 )
             )
             await wf.checker_sidecar.sync_with_parent()
+            sidecar_group = sidecar_wf.workgroups.ensure(sidecar_wf.checker_workgroup_name)
+            if len(sidecar_group.agents) != 1:
+                raise AssertionError(
+                    f"Expected scale-down to retire removed Claude Checker (leaving 1 agent), got {list(sidecar_group.agents)}"
+                )
             sole_checker = await wf.checker_sidecar.acquire_checker_member(
                 sidecar_wf, prefer_exclude_family="anthropic"
             )
@@ -18875,6 +18888,14 @@ async def verify_checker_pool_and_subagents() -> None:
             if sole_checker.agent_runtime.agent_config.model != "gpt-5.4":
                 raise AssertionError(
                     f"Expected `gpt-5.4` sole Checker after scale-down, got {sole_checker.agent_runtime.agent_config.model!r}"
+                )
+            sole_checker_same = await wf.checker_sidecar.acquire_checker_member(
+                sidecar_wf, prefer_exclude_family="openai"
+            )
+            await wf.checker_sidecar.release_checker_member(sole_checker_same)
+            if sole_checker_same.agent_runtime.agent_config.model != "gpt-5.4":
+                raise AssertionError(
+                    f"Expected removed Claude Checker never to be re-leased on openai exclusion, got {sole_checker_same.agent_runtime.agent_config.model!r}"
                 )
 
             # Verify deterministic `validate_publication_check` batch coverage & invariant checks.
@@ -20458,6 +20479,10 @@ async def verify_checker_pool_and_subagents() -> None:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 super().__init__(*args, **kwargs)
                 bind_noop_runtime(self)
+
+            async def challenge_member(self, *args: Any, **kwargs: Any) -> Any:
+                del args, kwargs
+                return None
 
             async def review_publication_batch(
                 self,
@@ -33105,6 +33130,2050 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
                 )
         finally:
             ExplorationPool.read_progress = orig_read_progress  # type: ignore[method-assign]
+
+
+
+async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
+    """Verify Layer-1 Socratic challenges, Experimenter resilience/calibration, family-pooled Checker, and hygiene."""
+    from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+    from forersi import TaskDefaultWorkflow, WorkflowConfig
+    from forersi.config import AgentConfig
+    from forersi.reporting.frontier_brief import write_frontier_brief
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.base_agent import (
+        AgentQuotaExhaustedError,
+        AgentState,
+        AgentTransientTurnError,
+    )
+    from forersi.workflow_runtimes.checker_challenge import (
+        SocraticChallengeDecision,
+        validate_socratic_challenge,
+    )
+    from forersi.workflow_runtimes.experiment_report import (
+        ExperimentMetricResult,
+        ExperimentReport,
+        MetricTarget,
+    )
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
+    from forersi.workflows.sidecar.checker.agents.checker import (
+        CheckerAgent as SidecarCheckerAgent,
+    )
+    from forersi.workflows.sidecar.checker.agents.checker import (
+        PublicationCandidateSpec,
+        PublicationCheck,
+        PublicationVerdict,
+    )
+    from forersi.workflows.sidecar.checker.agents.checker.agent import (
+        filter_relevant_conversation_records,
+        select_relevant_pool_items,
+    )
+    from forersi.workflows.sidecar.checker.agents.checker.tools import (
+        commit_publication_check,
+        validate_publication_check,
+    )
+    from forersi.workflows.task.default.agents.experimenter import ExperimenterAgent
+    from forersi.workflows.task.default.agents.experimenter.agent import (
+        build_experimenter_calibration_ledger,
+    )
+    from forersi.workflows.task.default.agents.experimenter.tools import return_queued_experiment
+    from forersi.workflows.task.default.agents.explorer import ExplorerAgent
+    from forersi.workflows.task.default.agents.explorer.tools import ConclusionDecision
+    from forersi.workflows.task.default.checkpoint import (
+        ExperimentQueueHint,
+        ExplorerSlotCheckpoint,
+        TaskDefaultWorkflowCheckpoint,
+        load_checkpoint,
+        save_checkpoint,
+    )
+    from forersi.workflows.task.default.subflows.experiment_recovery import (
+        recover_transient_experimenter,
+    )
+    from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
+    from forersi.workflows.task.default.subflows.exploration_subflow import (
+        ExplorationSubflow,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="forersi-layer1-scheduling-") as tmp:
+        root = Path(tmp).resolve()
+        sess = root / "session"
+        cache = root / "cache"
+
+        # 1. `validate_socratic_challenge` blocks derived-report-only citations when raw primary files exist.
+        report_only_path = root / "report.md"
+        record_only_path = root / "record.md"
+        primary_source_path = root / "kernel.py"
+        write_private_text(report_only_path, "# Derived report\n")
+        write_private_text(record_only_path, "# Candidate record\n")
+        write_private_text(primary_source_path, "def fused_kernel(): return 1\n")
+
+        lazy_rejected = False
+        try:
+            validate_socratic_challenge(
+                SocraticChallengeDecision(
+                    inspected_paths=[str(report_only_path), str(record_only_path)],
+                    questions=["Did you check the baseline?"],
+                    focus_summary="Read only derived reports.",
+                ),
+                provided_paths=[primary_source_path, report_only_path, record_only_path],
+            )
+        except McpToolError:
+            lazy_rejected = True
+        if not lazy_rejected:
+            raise AssertionError(
+                "Expected `validate_socratic_challenge` to reject report.md/record.md-only citations."
+            )
+        accepted_challenge = validate_socratic_challenge(
+            SocraticChallengeDecision(
+                inspected_paths=[str(primary_source_path), str(record_only_path)],
+                questions=["Why was the fast path skipped on small batches?"],
+                focus_summary="Checked primary kernel source.",
+            ),
+            provided_paths=[primary_source_path, record_only_path],
+        )
+        if str(primary_source_path.resolve()) not in accepted_challenge.inspected_paths:
+            raise AssertionError(
+                f"Expected primary path preserved by `validate_socratic_challenge`: {accepted_challenge}"
+            )
+
+        # 2. Build a TaskDefaultWorkflow with dual-family Explorer + Checker + Experimenter + Watchdog.
+        wf = TaskDefaultWorkflow(WorkflowConfig(), sess, cache_directory=cache)
+        roles = {
+            "Explorer": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+            ],
+            "Experimenter": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+            ],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+            ],
+            "Watchdog": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+            ],
+        }
+        wf.task.publish_task(
+            TaskSubmission(
+                goal="Optimize fused transformer block throughput",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={"gpu0": "A100"}),
+                    ),
+                    stop_conditions=[],
+                    time_budget=None,
+                ),
+                agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=600, team_comments=[]),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        async with wf.agent_scheduler.role_quota_update(roles):
+            pass
+        wf.exploration = ExplorationSubflow(wf, "w1")
+        wf.experiments = ExperimentSubflow(wf, "w1")
+        wf.experiments.resource_units = {"gpu0": "A100"}
+        wf.exploration.baseline_initialized = True
+        wf.exploration.baseline_settled = True
+        write_private_text(wf.target_profile_path, "# Target Profile\n\nSynthetic roofline.\n")
+
+        base_ws = wf.workspaces_directory / "0-base"
+        write_private_text(base_ws / "engine.py", "VERSION = 0\n")
+        wf.exploration_pool.add(
+            ExplorationItem(
+                name="Baseline",
+                description="Base measurement",
+                code_workspace_path=str(base_ws),
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="canonical",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=100.0,
+                        evidence=str(base_ws / "engine.py"),
+                    )
+                ],
+            ),
+            task_revision_number=1,
+        )
+        frontier_ws = wf.workspaces_directory / "1-frontier"
+        write_private_text(frontier_ws / "engine.py", "VERSION = 1\n")
+        frontier_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Frontier V1",
+                description="2x speedup over baseline",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(frontier_ws),
+                status="mature",
+                adopted_conditions=["canonical"],
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="canonical",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=200.0,
+                        evidence=str(frontier_ws / "engine.py"),
+                    )
+                ],
+            ),
+            task_revision_number=1,
+        )
+        assert frontier_id == "1"
+
+        # 3. High-spend (>=1200s) zero-measurement AND failed-measurement self-retirement triggers
+        #    Mode-A Socratic challenge using durable `item.started_at_seconds` even when
+        #    `slot.round_started_at` was cleared, passing real primary paths.
+        exp_wg = wf.exploration.ensure_workgroup()
+        ex_claude = ExplorerAgent(
+            "explorer-1",
+            exp_wg,
+            AgentConfig(harness="claude", model="claude-opus-4-6", effort="high"),
+            workflow=wf,
+        )
+        ex_codex = ExplorerAgent(
+            "explorer-2",
+            exp_wg,
+            AgentConfig(harness="codex", model="gpt-5.4", effort="high"),
+            workflow=wf,
+        )
+        exp_wg.agents[ex_claude.agent_name] = ex_claude
+        exp_wg.agents[ex_codex.agent_name] = ex_codex
+        wf.agent_scheduler.active_agents[ex_claude] = (
+            ExplorerAgent,
+            ("claude", "claude-opus-4-6", "high"),
+        )
+        wf.agent_scheduler.active_agents[ex_codex] = (
+            ExplorerAgent,
+            ("codex", "gpt-5.4", "high"),
+        )
+
+        challenge_calls: list[dict[str, object]] = []
+
+        async def stub_challenge_member(
+            target_agent: Any,
+            *,
+            target_member: str,
+            trigger_reason: str,
+            transcript_paths: Any = (),
+            artifact_paths: Any = (),
+            topics: Any = ("eval", "oversight"),
+            node_ids: Any = (),
+        ) -> str | None:
+            del target_agent, transcript_paths
+            challenge_calls.append(
+                {
+                    "target_member": target_member,
+                    "trigger_reason": trigger_reason,
+                    "artifact_paths": [str(p) for p in artifact_paths],
+                    "topics": tuple(topics),
+                    "node_ids": tuple(node_ids),
+                }
+            )
+            return "[checker-1 Socratic check]\n1. Did you inspect the raw stderr trace before retiring?"
+
+        assert wf.checker_sidecar is not None
+        orig_challenge_member = wf.checker_sidecar.challenge_member
+        wf.checker_sidecar.challenge_member = stub_challenge_member  # type: ignore[method-assign]
+
+        wf.task.base_elapsed_seconds = 1600.0
+        for label, failed_meas in (
+            ("ZeroMeas-HighSpend", []),
+            (
+                "FailedMeas-HighSpend",
+                [
+                    ExperimentMetricResult(
+                        condition="canonical",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="failed",
+                        value=None,
+                        evidence=str(frontier_ws / "engine.py"),
+                    )
+                ],
+            ),
+        ):
+            cand_ws = wf.workspaces_directory / f"ws-{label}"
+            write_private_text(cand_ws / "opt.py", "OPT = True\n")
+            cid = wf.exploration_pool.add(
+                ExplorationItem(
+                    name=label,
+                    description="High-spend probe",
+                    parent_exploration_ids=[frontier_id],
+                    code_workspace_path=str(cand_ws),
+                    explorer_name=ex_claude.agent_name,
+                    started_at_seconds=100.0,
+                    status="exploring",
+                    measurements=failed_meas,
+                ),
+                task_revision_number=1,
+            )
+            assert cid is not None
+            cand_art = wf.exploration_pool.item_directory(cid, label) / "artifacts"
+            write_private_text(cand_art / "stdout.log", "stderr: kernel mismatch\n")
+            slot = wf.exploration.slot(ex_claude.agent_name)
+            slot.explorer = ex_claude
+            slot.round_started_at = None  # Cleared by `submit_exploration_item`!
+            seen_feedbacks: list[str | None] = []
+
+            async def retire_conclude(
+                eid: str,
+                fb: str | None,
+                *,
+                bucket: list[str | None] = seen_feedbacks,
+            ) -> ConclusionDecision:
+                del eid
+                bucket.append(fb)
+                return ConclusionDecision(
+                    action="start_new_round",
+                    summary="Retiring after Socratic check.",
+                    publish=False,
+                )
+
+            ex_claude.conclude_exploration = retire_conclude  # type: ignore[method-assign]
+            challenge_calls.clear()
+            await wf.exploration.conclude_item(slot, cid)
+            if (
+                len(challenge_calls) != 1
+                or len(seen_feedbacks) != 2
+                or not seen_feedbacks[1]
+                or "Socratic check" not in seen_feedbacks[1]
+                or str(cand_ws) not in challenge_calls[0]["artifact_paths"]  # type: ignore[operator]
+                or str(cand_art.resolve()) not in challenge_calls[0]["artifact_paths"]  # type: ignore[operator]
+            ):
+                raise AssertionError(
+                    f"Expected high-spend {label} abandonment to trigger Socratic challenge with primary paths: "
+                    f"calls={challenge_calls}, feedbacks={seen_feedbacks}"
+                )
+            record_text = wf.exploration_pool.exploration_record_path(cid, name=label).read_text(
+                encoding="utf-8"
+            )
+            if "**" in record_text or "—" in record_text:
+                raise AssertionError(
+                    f"Expected plain record marker without bold/em-dash on #{cid}: {record_text!r}"
+                )
+
+        # Verify Layer-1 retirement appended to `shared/decision_ledger.md`.
+        ledger_path = decision_ledger_file_path(wf.session_directory)
+        ledger_text = ledger_path.read_text(encoding="utf-8") if ledger_path.is_file() else ""
+        if "ZeroMeas-HighSpend" not in ledger_text or "FailedMeas-HighSpend" not in ledger_text:
+            raise AssertionError(
+                f"Expected Layer-1 retirements logged in shared/decision_ledger.md: {ledger_text!r}"
+            )
+
+        # 4. Stuck Explorer (`rounds_without_progress >= 3`) AND repeated in-node retries (`prior_retries >= 2`)
+        #    trigger fault-isolated Mode-A Socratic challenges (`topics=("eval", "oversight")`).
+        stagnant_slot = wf.exploration.slot(ex_claude.agent_name)
+        stagnant_slot.explorer = ex_claude
+        stagnant_slot.rounds_without_progress = 3
+        stagnant_slot.last_stagnation_challenge_streak = 0
+        challenge_calls.clear()
+        stagnant_note = await wf.exploration.maybe_challenge_stagnant_explorer(stagnant_slot)
+        if (
+            not stagnant_note
+            or len(challenge_calls) != 1
+            or challenge_calls[0]["topics"] != ("eval", "oversight")
+        ):
+            raise AssertionError(
+                f"Expected stagnant Explorer Socratic challenge: note={stagnant_note!r}, calls={challenge_calls}"
+            )
+
+        retry_ws = wf.workspaces_directory / "retry-cand"
+        write_private_text(retry_ws / "opt.py", "RETRY = 1\n")
+        retry_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Retry Candidate",
+                description="Testing repeated in-node retries",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(retry_ws),
+                explorer_name=ex_claude.agent_name,
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert retry_id is not None
+        retry_item_dir = wf.exploration_pool.item_directory(retry_id, "Retry Candidate")
+        write_private_text(retry_item_dir / "experiment_report.attempt-1.json", "{}\n")
+        write_private_text(retry_item_dir / "experiment_report.attempt-2.json", "{}\n")
+        stagnant_slot.last_retry_challenge_key = None
+        challenge_calls.clear()
+        retry_note = await wf.exploration.maybe_challenge_repeated_retries(stagnant_slot, retry_id)
+        if (
+            not retry_note
+            or len(challenge_calls) != 1
+            or challenge_calls[0]["node_ids"] != (retry_id,)
+        ):
+            raise AssertionError(
+                f"Expected repeated-retry Socratic challenge on prior_retries >= 2: note={retry_note!r}, calls={challenge_calls}"
+            )
+
+        # 5. Checker rejection escalation: under `max_attempts=3`, rejection #2 escalates to Watchdog + Socratic
+        #    review AND rejection #3 does NOT silently abort a valid candidate (succeeds on attempt #4).
+        reject_ws = wf.workspaces_directory / "reject-cand"
+        write_private_text(reject_ws / "opt.py", "OPT = 2\n")
+        reject_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Eventually Valid Candidate",
+                description="Needs 3 Checker rework rounds before passing",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(reject_ws),
+                explorer_name=ex_claude.agent_name,
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert reject_id is not None
+        wf.consume_watchdog_wake_reasons()
+        challenge_calls.clear()
+        review_calls = 0
+
+        async def stub_review_pub(
+            explorer_arg: Any,
+            item_id_arg: str,
+            conclusion_arg: str,
+            *,
+            publish: bool,
+            is_finish: bool = False,
+        ) -> tuple[dict[str, Any] | None, bool]:
+            nonlocal review_calls
+            del explorer_arg, item_id_arg, conclusion_arg, publish, is_finish
+            review_calls += 1
+            if review_calls <= 3:
+                return (
+                    {
+                        "approved": False,
+                        "made_progress": False,
+                        "reason": f"Missing parity check round {review_calls}.",
+                    },
+                    False,
+                )
+            return (
+                {
+                    "approved": True,
+                    "made_progress": True,
+                    "reason": "Verified clean parity on round 4.",
+                },
+                False,
+            )
+
+        orig_review_pub = wf.checker_sidecar.review_publication
+        wf.checker_sidecar.review_publication = stub_review_pub  # type: ignore[method-assign]
+        conclude_attempt_feedbacks: list[str | None] = []
+
+        async def publish_conclude(eid: str, fb: str | None) -> ConclusionDecision:
+            del eid
+            conclude_attempt_feedbacks.append(fb)
+            return ConclusionDecision(
+                action="start_new_round",
+                summary="Publishing verified candidate.",
+                publish=True,
+            )
+
+        ex_claude.conclude_exploration = publish_conclude  # type: ignore[method-assign]
+        stagnant_slot.finish_review_attempts = 0
+        stagnant_slot.stage = "conclude"
+        wf.config.max_attempts = 3
+        try:
+            await wf.exploration.conclude_item(stagnant_slot, reject_id)
+        finally:
+            wf.checker_sidecar.review_publication = orig_review_pub  # type: ignore[method-assign]
+        wd_escalation = wf.consume_watchdog_wake_reasons()
+        if (
+            wf.exploration_pool.get(reject_id).status != "mature"
+            or review_calls != 4
+            or not any("rejected 2 times" in reason for reason in wd_escalation)
+            or not challenge_calls
+            or "Eventually Valid Candidate" not in ledger_path.read_text(encoding="utf-8")
+        ):
+            raise AssertionError(
+                f"Expected rejection escalation at #2 and survival past #3 to mature: "
+                f"status={wf.exploration_pool.get(reject_id).status!r}, reviews={review_calls}, "
+                f"wd={wd_escalation}, challenges={challenge_calls}"
+            )
+
+        # 6. Experimenter unilateral `retire`/`supersede` Socratic challenge + Wave-0 runbook challenge +
+        #    exponential backoff (`15s -> 30s -> 60s -> 120s`) + frontier-denominator calibration.
+        exp_team = wf.experiments
+        exp_team_wg = exp_team.ensure_experimenter_workgroup()
+        exp_member = ExperimenterAgent(
+            "experimenter-1",
+            exp_team_wg,
+            AgentConfig(harness="codex", model="gpt-5.4"),
+            workflow=wf,
+        )
+        exp_team.members = [exp_member]
+
+        # 6a. Wave-0 runbook Socratic challenge runs once while Wave-1 remains gated (`can_start_new_direction() == False`
+        #     even after `experiment_runbook.md` is written to disk!).
+        write_private_text(wf.runbook_path, "# Runbook\n- Run bench.sh\n")
+        exp_team.runbook_study_in_progress = True
+        wave1_blocked_during_challenge = not wf.exploration.can_start_new_direction()
+        runbook_followups: list[str] = []
+
+        async def stub_unstructured_turn(prompt: str, *, step: str) -> None:
+            runbook_followups.append(f"{step}:{prompt}")
+
+        exp_member.run_unstructured_turn = stub_unstructured_turn  # type: ignore[method-assign]
+        challenge_calls.clear()
+        try:
+            await exp_team.maybe_challenge_wave0_runbook(exp_member)
+            await exp_team.maybe_challenge_wave0_runbook(exp_member)
+        finally:
+            exp_team.runbook_study_in_progress = False
+        if (
+            not wave1_blocked_during_challenge
+            or not wf.exploration.can_start_new_direction()
+            or len(challenge_calls) != 1
+            or len(runbook_followups) != 1
+        ):
+            raise AssertionError(
+                f"Expected Wave-1 gated during Wave-0 runbook challenge and exactly 1 challenge + follow-up: "
+                f"blocked={wave1_blocked_during_challenge}, calls={challenge_calls}, followups={runbook_followups}"
+            )
+
+        # 6b. Experimenter unilateral `return_queued_experiment(disposition='retire')` triggers Socratic
+        #     challenge on first call (preventing premature kill) and succeeds on second call.
+        retire_cand_ws = wf.workspaces_directory / "exp-retire-cand"
+        write_private_text(retire_cand_ws / "opt.py", "X = 1\n")
+        retire_cand_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Experimenter Retire Target",
+                description="Candidate queued for triage",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(retire_cand_ws),
+                experiment_spec="bash bench.sh",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert retire_cand_id is not None
+        exp_team.queue_exploration_item_for_experiment(retire_cand_id)
+        challenge_calls.clear()
+        challenged_once = False
+        try:
+            await return_queued_experiment(
+                exploration_id=retire_cand_id,
+                reason="Looks similar to #1",
+                disposition="supersede",
+                experimenter=exp_member,
+            )
+        except McpToolError as tool_err:
+            challenged_once = "Socratic check" in str(tool_err)
+        if not challenged_once or wf.exploration_pool.get(retire_cand_id).status == "retired":
+            raise AssertionError(
+                "Expected Experimenter unilateral supersede to trigger Socratic challenge before killing branch."
+            )
+        second_return = await return_queued_experiment(
+            exploration_id=retire_cand_id,
+            reason="Verified diff is strictly identical to #1",
+            disposition="supersede",
+            experimenter=exp_member,
+        )
+        if (
+            second_return.get("status") != "retired"
+            or len(challenge_calls) != 1
+            or wf.exploration_pool.get(retire_cand_id).status != "retired"
+        ):
+            raise AssertionError(
+                f"Expected second call after verification to retire without re-challenging: {second_return}"
+            )
+        # Drain any background workspace reclamation tasks cleanly.
+        if exp_team.background_io_tasks:
+            await asyncio.gather(*tuple(exp_team.background_io_tasks), return_exceptions=True)
+
+        # 6c. Experimenter transient startup error backs off exponentially (`15s -> 30s -> 60s -> 120s`)
+        #     instead of dying in 0ms, and resets count on recovery.
+        exp_team.consecutive_team_failures = 0
+        exp_team.team_recovery_not_before = 0.0
+        observed_backoffs: list[float] = []
+        for idx in range(1, 5):
+            exp_team.consecutive_team_failures = idx
+            observed_backoffs.append(exp_team.next_team_recovery_backoff())
+        if observed_backoffs != [15.0, 30.0, 60.0, 120.0]:
+            raise AssertionError(
+                f"Expected exponential backoff schedule [15, 30, 60, 120], got {observed_backoffs}"
+            )
+        exp_team.consecutive_team_failures = 0
+        exp_team.team_recovery_not_before = 0.0
+        rev_now = wf.task.current_task
+        assert rev_now is not None
+        exp_team.pending_team_revision = rev_now
+        orig_resize = exp_team.resize_team
+
+        async def fail_resize(revision_arg: Any, size_arg: int) -> None:
+            del revision_arg, size_arg
+            raise AgentTransientTurnError("transient 503 blip")
+
+        exp_team.resize_team = fail_resize  # type: ignore[method-assign]
+        try:
+            await exp_team.prepare_experiment_team(rev_now)
+        finally:
+            exp_team.resize_team = orig_resize  # type: ignore[method-assign]
+        if (
+            exp_team.consecutive_team_failures != 1
+            or exp_team.team_recovery_not_before <= time.monotonic() + 10.0
+            or exp_team.should_run_team_preparation(rev_now)
+            or wf.shutting_down
+        ):
+            raise AssertionError(
+                f"Expected transient startup failure to back off (~15s) instead of 0ms retry loop: "
+                f"failures={exp_team.consecutive_team_failures}, not_before={exp_team.team_recovery_not_before}"
+            )
+        # Also verify `recover_transient_experimenter` sets exponential backoff on FAILED member.
+        failing_exp = ExperimenterAgent(
+            "experimenter-9",
+            exp_team_wg,
+            AgentConfig(harness="codex", model="gpt-5.4"),
+            workflow=wf,
+        )
+        failing_exp.state = AgentState.FAILED
+
+        async def noop_close_exp(*args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        failing_exp.agent_runtime.close = noop_close_exp  # type: ignore[method-assign]
+        exp_team.members.append(failing_exp)
+        await recover_transient_experimenter(
+            exp_team, failing_exp, AgentTransientTurnError("transient CLI crash")
+        )
+        if (
+            exp_team.consecutive_team_failures != 2
+            or exp_team.team_recovery_not_before <= time.monotonic() + 25.0
+        ):
+            raise AssertionError(
+                f"Expected 2nd transient failure to back off 30s, got failures={exp_team.consecutive_team_failures}"
+            )
+        # Verify clean subprocess startup (`prepare_experiment_team`) does NOT reset
+        # `consecutive_team_failures` before a real LLM turn succeeds, so crash-after-start
+        # loops continue escalating backoff and terminate at `max_attempts`.
+        exp_team.team_recovery_not_before = 0.0
+        exp_team.pending_team_revision = rev_now
+
+        async def noop_resize(*args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        exp_team.resize_team = noop_resize  # type: ignore[method-assign]
+        try:
+            await exp_team.prepare_experiment_team(rev_now)
+        finally:
+            exp_team.resize_team = orig_resize  # type: ignore[method-assign]
+        if exp_team.consecutive_team_failures != 2 or exp_team.team_recovery_not_before != 0.0:
+            raise AssertionError(
+                f"Expected `prepare_experiment_team` to keep consecutive_team_failures=2 until an LLM turn succeeds: "
+                f"failures={exp_team.consecutive_team_failures}, not_before={exp_team.team_recovery_not_before}"
+            )
+        failing_exp_3 = ExperimenterAgent(
+            "experimenter-10",
+            exp_team_wg,
+            AgentConfig(harness="codex", model="gpt-5.4"),
+            workflow=wf,
+        )
+        failing_exp_3.state = AgentState.FAILED
+        failing_exp_3.agent_runtime.close = noop_close_exp  # type: ignore[method-assign]
+        exp_team.members.append(failing_exp_3)
+        saved_max_attempts = wf.config.max_attempts
+        wf.config.max_attempts = 2
+        hit_max_attempts = False
+        try:
+            await recover_transient_experimenter(
+                exp_team, failing_exp_3, AgentTransientTurnError("repeated crash after restart")
+            )
+        except AgentTransientTurnError:
+            hit_max_attempts = True
+        finally:
+            wf.config.max_attempts = saved_max_attempts
+            wf.shutting_down = False
+            if failing_exp_3 in exp_team.members:
+                exp_team.members.remove(failing_exp_3)
+        if not hit_max_attempts:
+            raise AssertionError(
+                "Expected repeated crash-after-restart to hit `max_attempts` instead of looping forever at 15s."
+            )
+        # Re-establish active backoff on `exp_team` to verify `publish_explorer_slots()` preserves it!
+        exp_team.team_recovery_not_before = time.monotonic() + 30.0
+        saved_not_before = exp_team.team_recovery_not_before
+        wf.agent_scheduler.exhausted_models.add(("codex", "gpt-5.4"))
+        try:
+            wf.exploration.publish_explorer_slots()
+        finally:
+            wf.agent_scheduler.exhausted_models.discard(("codex", "gpt-5.4"))
+        if exp_team.team_recovery_not_before < saved_not_before:
+            raise AssertionError(
+                f"Expected `publish_explorer_slots` to preserve active Experimenter backoff: "
+                f"before={saved_not_before}, after={exp_team.team_recovery_not_before}"
+            )
+        exp_team.consecutive_team_failures = 0
+        exp_team.team_recovery_not_before = 0.0
+
+        # Verify `recover_transient_experimenter` on a healthy session with `phase="running"` &
+        # `pid_exited=True` backs off `due_running_ids` instead of spinning in a 0ms retry loop!
+        exited_ws = wf.workspaces_directory / "exited-backoff-cand"
+        write_private_text(exited_ws / "run.py", "print(1)\n")
+        exited_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Exited PID Backoff Candidate",
+                description="Verify exited-PID transient check backs off",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(exited_ws),
+                experiment_spec="bash bench.sh",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert exited_id is not None
+        exp_team.queue_exploration_item_for_experiment(exited_id)
+        exp_team.entries[exited_id].assign_launch(exp_member, ("gpu0",), time.monotonic())
+        exp_team.track_member_experiment(
+            exp_member,
+            exited_id,
+            "running",
+            "host=local gpu0",
+            experiment_commands=["bash bench.sh"],
+            estimated_seconds=10,
+            pid=os.getpid(),
+        )
+        exited_entry = exp_team.entries[exited_id]
+        assert exited_entry.running is not None
+        exited_entry.running.pid_exited = True
+        await recover_transient_experimenter(
+            exp_team, exp_member, AgentTransientTurnError("transient 502 during check_experiments")
+        )
+        due_while_backed_off = exp_team.due_running_ids(exp_member, refresh_pids=False)
+        exited_entry.retry_not_before = time.monotonic() - 1.0
+        due_after_backoff = exp_team.due_running_ids(exp_member, refresh_pids=False)
+        exp_team.entries.pop(exited_id, None)
+        exp_team.consecutive_team_failures = 0
+        exp_team.team_recovery_not_before = 0.0
+        if due_while_backed_off != () or due_after_backoff != (exited_id,):
+            raise AssertionError(
+                f"Expected exited-PID running entry to honor exponential backoff: "
+                f"during={due_while_backed_off}, after={due_after_backoff}"
+            )
+
+        # Verify a healthy Experimenter hitting `AgentTransientTurnError` in `select_and_measure_menu`
+        # after `assess_queued_experiment` backs off via `member_retry_not_before` (zero 0ms re-dispatch!).
+        menu_ws = wf.workspaces_directory / "menu-backoff-cand"
+        write_private_text(menu_ws / "run.py", "print(2)\n")
+        menu_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Menu Backoff Candidate",
+                description="Verify healthy-member menu transient turn backs off",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(menu_ws),
+                experiment_spec="bash bench.sh",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert menu_id is not None
+        exp_team.pending_team_revision = None
+        exp_team.queue_exploration_item_for_experiment(menu_id)
+        exp_team.member_retry_not_before.clear()
+        orig_run_exps = exp_member.run_experiments
+        transient_raised = False
+
+        async def assess_then_transient(*r_args: Any, **r_kwargs: Any) -> str | None:
+            nonlocal transient_raised
+            del r_args, r_kwargs
+            exp_team.assess_member_queued_experiment(exp_member, menu_id, 5.0, "Valid gain")
+            transient_raised = True
+            raise AgentTransientTurnError("transient 503 mid-menu after assess")
+
+        exp_member.run_experiments = assess_then_transient  # type: ignore[method-assign]
+        try:
+            await exp_team.select_and_measure_menu(exp_member, (menu_id,))
+        finally:
+            exp_member.run_experiments = orig_run_exps  # type: ignore[method-assign]
+        if not transient_raised:
+            raise AssertionError("Expected select_and_measure_menu to invoke run_experiments.")
+        member_backoff_at = exp_team.member_retry_not_before.get(exp_member, 0.0)
+        redispatched_during_backoff = False
+
+        async def spy_select_menu(*s_args: Any, **s_kwargs: Any) -> None:
+            nonlocal redispatched_during_backoff
+            del s_args, s_kwargs
+            redispatched_during_backoff = True
+
+        orig_select_menu = exp_team.select_and_measure_menu
+        exp_team.select_and_measure_menu = spy_select_menu  # type: ignore[method-assign]
+        try:
+            async with asyncio.TaskGroup() as backoff_tg:
+                exp_team.dispatch_to_idle_experimenters(backoff_tg, refresh_pids=False)
+        finally:
+            exp_team.select_and_measure_menu = orig_select_menu  # type: ignore[method-assign]
+        exp_team.entries.pop(menu_id, None)
+        exp_team.member_retry_not_before.clear()
+        exp_team.consecutive_team_failures = 0
+        exp_team.team_recovery_not_before = 0.0
+        if member_backoff_at <= time.monotonic() + 10.0 or redispatched_during_backoff:
+            raise AssertionError(
+                f"Expected healthy member hitting transient error in select_and_measure_menu to back off ~15s: "
+                f"backoff_at={member_backoff_at}, redispatched={redispatched_during_backoff}"
+            )
+
+        # 6d. Experimenter calibration computes `actual_vs_frontier_pct` against snapshotted
+        #     `assessed_frontier_value` (`200.0`, NOT `#0` baseline `100.0`!).
+        cal_ws = wf.workspaces_directory / "cal-cand"
+        write_private_text(cal_ws / "opt.py", "CAL = 1\n")
+        cal_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Calibrated Candidate",
+                description="Expected +10% over 200 tok/s frontier",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(cal_ws),
+                experiment_spec="bash bench.sh",
+                target_metrics=[
+                    MetricTarget(
+                        condition="canonical",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                    )
+                ],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert cal_id is not None
+        exp_team.queue_exploration_item_for_experiment(cal_id)
+        exp_team.assess_member_queued_experiment(
+            exp_member,
+            cal_id,
+            10.0,
+            "Removes 10% decode overhead over #1",
+        )
+        cal_hint = exp_team.entries[cal_id].hint
+        if (
+            cal_hint.assessed_frontier_value != 200.0
+            or cal_hint.assessed_condition != "canonical"
+            or cal_hint.assessed_metric != "throughput"
+        ):
+            raise AssertionError(f"Expected snapshotted frontier value 200.0, got {cal_hint!r}")
+        # Old checkpoint compatibility (missing new optional fields).
+        legacy_hint = ExperimentQueueHint.model_validate(
+            {"priority": "high", "assessed_gain_pct": 5.0}
+        )
+        if legacy_hint.assessed_frontier_value is not None:
+            raise AssertionError(f"Expected legacy hint compat, got {legacy_hint!r}")
+        exp_team.calibration_history.clear()
+        exp_team.finish_measurement(
+            cal_id,
+            ExperimentReport(
+                text="Measured 220 tok/s",
+                summary="220 tok/s",
+                resources_released=True,
+                experiment_commands=["bash bench.sh"],
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="canonical",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=220.0,
+                        evidence=str(cal_ws / "opt.py"),
+                    )
+                ],
+            ),
+        )
+        cal_row = exp_team.calibration_history[-1]
+        ledger_rows = build_experimenter_calibration_ledger(wf)
+        if (
+            cal_row.get("actual_vs_frontier_pct") != 10.0
+            or cal_row.get("error_pct") != 0.0
+            or ledger_rows[-1].get("actual_vs_frontier_pct") != 10.0
+            or "actual_vs_baseline_pct" in ledger_rows[-1]
+        ):
+            raise AssertionError(
+                f"Expected calibration vs frontier 200.0 (+10.0%, error 0.0%) without legacy alias shim, got row={cal_row!r}, ledger={ledger_rows!r}"
+            )
+        # Verify legacy checkpoint calibration rows normalize once in `restore_from_checkpoint`
+        # and `run_experiment.j2` labels calibration against the snapshotted frontier.
+        from forersi.workflows.task.default.subflows.experiment_recovery import (
+            restore_from_checkpoint as restore_exp_checkpoint,
+        )
+
+        legacy_ckpt = TaskDefaultWorkflowCheckpoint(
+            experiment_calibration_history=[
+                {
+                    "exploration_id": "99",
+                    "predicted_pct": 8.0,
+                    "actual_vs_baseline_pct": 6.0,
+                    "error_pct": 2.0,
+                    "assessor": "experimenter-1",
+                }
+            ]
+        )
+        saved_cal_history = list(exp_team.calibration_history)
+        try:
+            restore_exp_checkpoint(exp_team, legacy_ckpt)
+            restored_cal = build_experimenter_calibration_ledger(wf)
+            if (
+                not restored_cal
+                or restored_cal[-1].get("actual_vs_frontier_pct") != 6.0
+                or "actual_vs_baseline_pct" in restored_cal[-1]
+            ):
+                raise AssertionError(
+                    f"Expected legacy `actual_vs_baseline_pct` normalized to `actual_vs_frontier_pct` on restore: {restored_cal!r}"
+                )
+        finally:
+            exp_team.calibration_history = saved_cal_history
+
+        # Verify multi-metric guardrail + target calibration snapshots ALL matching metrics so
+        # holding a guardrail (`accuracy` at 0.0%) while improving `throughput` by +25% records
+        # `actual_vs_frontier_pct == 25.0` (not `0.0%`).
+        wf.exploration_pool.update(
+            frontier_id,
+            measurements=[
+                *wf.exploration_pool.get(frontier_id).measurements,
+                ExperimentMetricResult(
+                    condition="canonical",
+                    metric="accuracy",
+                    unit="ratio",
+                    direction="higher",
+                    status="valid",
+                    value=0.90,
+                    evidence=str(frontier_ws / "engine.py"),
+                ),
+            ],
+        )
+        guard_ws = wf.workspaces_directory / "cal-guard-cand"
+        write_private_text(guard_ws / "opt.py", "GUARD = 1\n")
+        guard_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Multi-Metric Guardrail Candidate",
+                description="Hold accuracy at 0.90 while lifting throughput +25%",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(guard_ws),
+                experiment_spec="bash bench.sh",
+                target_metrics=[
+                    MetricTarget(
+                        condition="canonical",
+                        metric="accuracy",
+                        unit="ratio",
+                        direction="higher",
+                    ),
+                    MetricTarget(
+                        condition="canonical",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                    ),
+                ],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert guard_id is not None
+        exp_team.queue_exploration_item_for_experiment(guard_id)
+        exp_team.assess_member_queued_experiment(
+            exp_member,
+            guard_id,
+            25.0,
+            "Preserves accuracy while lifting throughput +25% over frontier",
+        )
+        guard_hint = exp_team.entries[guard_id].hint
+        if len(guard_hint.assessed_frontier_values) != 2:
+            raise AssertionError(
+                f"Expected multi-metric frontier map with 2 entries, got {guard_hint.assessed_frontier_values!r}"
+            )
+        exp_team.finish_measurement(
+            guard_id,
+            ExperimentReport(
+                text="Accuracy 0.90, throughput 275 tok/s",
+                summary="0.90 acc, 275 tok/s",
+                resources_released=True,
+                experiment_commands=["bash bench.sh"],
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="canonical",
+                        metric="accuracy",
+                        unit="ratio",
+                        direction="higher",
+                        status="valid",
+                        value=0.90,
+                        evidence=str(guard_ws / "opt.py"),
+                    ),
+                    ExperimentMetricResult(
+                        condition="canonical",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=275.0,
+                        evidence=str(guard_ws / "opt.py"),
+                    ),
+                ],
+            ),
+        )
+        guard_cal = exp_team.calibration_history[-1]
+        rendered_exp_prompt = wf.render_role_prompt(
+            "experimenter/run_experiment.j2",
+            {
+                "task_file": wf.task.current_revision_file,
+                "runbook_path": wf.runbook_path,
+                "shared_cache": wf.shared_cache,
+                "menu_mode": True,
+                "triage_only": False,
+                "menu_entries": [],
+                "calibration_ledger": build_experimenter_calibration_ledger(wf),
+                "inventory": {"gpu0": "A100"},
+                "free_units": ["gpu0"],
+                "allocations": {},
+                "active_experiments": [],
+                "peer_active_experiments": [],
+                "queued_experiments": [],
+                "comparison_catalog": (),
+                "tool": "submit_experiment_report",
+                "track_tool": "track_experiment",
+                "claim_tool": "claim_experiment",
+                "return_tool": "return_queued_experiment",
+                "assess_tool": "assess_queued_experiment",
+            },
+        )
+        if (
+            guard_cal.get("actual_vs_frontier_pct") != 25.0
+            or guard_cal.get("error_pct") != 0.0
+            or "vs snapshotted frontier" not in rendered_exp_prompt
+            or "vs `#0`" in rendered_exp_prompt.split("### Pending Candidate Menu", 1)[0]
+            or "actual `25.0%`" not in rendered_exp_prompt
+        ):
+            raise AssertionError(
+                f"Expected multi-metric calibration +25.0% and updated frontier label in run_experiment.j2: "
+                f"cal={guard_cal!r}"
+            )
+
+        # 7. Family-pooled `AttachedCheckerSidecar` runs cross-family reviews CONCURRENTLY without
+        #    killing/respawning Checker panes, releases `llm_step_gate` during blind review, keeps
+        #    `check_publication.j2` O(1) with 150 nodes, and reports fast-approval telemetry to Watchdog.
+        wf.checker_sidecar.challenge_member = orig_challenge_member  # type: ignore[method-assign]
+        sidecar_wf = await wf.checker_sidecar.ensure_started()
+
+        barrier_entered = asyncio.Event()
+        both_in_flight = asyncio.Event()
+        in_flight_checkers: set[str] = set()
+        checker_close_calls = 0
+        checker_spawn_count = 0
+
+        class ConcurrentHeadlessChecker(SidecarCheckerAgent):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self.started_runtime = False
+
+                async def yielding_start(*s_args: Any, **s_kwargs: Any) -> None:
+                    del s_args, s_kwargs
+                    # Yield across event loop ticks to prove no concurrent review can double-lease
+                    # a half-started Checker before `agent_runtime.start()` completes.
+                    await asyncio.sleep(0.05)
+                    self.started_runtime = True
+
+                async def count_close(*s_args: Any, **s_kwargs: Any) -> None:
+                    nonlocal checker_close_calls
+                    del s_args, s_kwargs
+                    checker_close_calls += 1
+
+                async def noop_reset() -> None:
+                    if not self.started_runtime:
+                        raise AssertionError(
+                            f"Half-started Checker {self.agent_name} was leased before start() completed!"
+                        )
+                    return None
+
+                self.agent_runtime.start = yielding_start  # type: ignore[method-assign]
+                self.agent_runtime.close = count_close  # type: ignore[method-assign]
+                self.agent_runtime.reset_conversation = noop_reset  # type: ignore[method-assign]
+
+            async def review_publication_batch(
+                self,
+                *,
+                target_session_dir: Path,
+                target_pool: Any,
+                revision: Any,
+                specs: Any,
+                verification_workspaces: Any = None,
+                conversation_records: Any = None,
+                validate_conclusion_fn: Any = None,
+            ) -> Any:
+                if not self.started_runtime:
+                    raise AssertionError(
+                        f"Half-started Checker {self.agent_name} invoked review before start() finished!"
+                    )
+                del target_session_dir, verification_workspaces, conversation_records
+                in_flight_checkers.add(f"{self.agent_name}:{self.agent_runtime.agent_config.model}")
+                if len(in_flight_checkers) == 1:
+                    barrier_entered.set()
+                    await asyncio.wait_for(both_in_flight.wait(), timeout=5.0)
+                else:
+                    both_in_flight.set()
+                verdicts = [
+                    PublicationVerdict(
+                        exploration_item_id=spec.item_id,
+                        approved=True,
+                        made_progress=True,
+                        adopted_conditions=[],
+                        reason="Verified clean in parallel.",
+                    )
+                    for spec in specs
+                ]
+                validated = validate_publication_check(
+                    target_pool=target_pool,
+                    target_revision=revision,
+                    active_specs=specs,
+                    submission=PublicationCheck(verdicts=verdicts),
+                    validate_conclusion_fn=validate_conclusion_fn,
+                )
+                model_name, _ = self.agent_runtime.model_selection()
+                return commit_publication_check(
+                    target_pool=target_pool,
+                    active_specs=specs,
+                    checker_name=self.agent_name,
+                    checker_model=model_name,
+                    submission=validated,
+                )
+
+        orig_sc_create = sidecar_wf.agent_scheduler.create_agent
+
+        async def create_concurrent_checker(**kwargs: Any) -> Any:
+            nonlocal checker_spawn_count
+            target_cls = kwargs.get("agent_class")
+            if target_cls is SidecarCheckerAgent:
+                checker_spawn_count += 1
+                sidecar_wf.agent_scheduler.quotas[ConcurrentHeadlessChecker] = (
+                    sidecar_wf.agent_scheduler.quotas[SidecarCheckerAgent]
+                )
+                created = await orig_sc_create(
+                    **{**kwargs, "agent_class": ConcurrentHeadlessChecker}
+                )
+                slot = sidecar_wf.agent_scheduler.active_agents.pop(created)
+                sidecar_wf.agent_scheduler.active_agents[created] = (SidecarCheckerAgent, slot[1])
+                sidecar_wf.agent_scheduler.quotas.pop(ConcurrentHeadlessChecker, None)
+                return created
+            return await orig_sc_create(**kwargs)
+
+        sidecar_wf.agent_scheduler.create_agent = create_concurrent_checker  # type: ignore[method-assign]
+        ws_par_a = wf.workspaces_directory / "par-a"
+        ws_par_b = wf.workspaces_directory / "par-b"
+        write_private_text(ws_par_a / "a.py", "A = 1\n")
+        write_private_text(ws_par_b / "b.py", "B = 1\n")
+        par_a = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Parallel Claude Branch",
+                description="Authored by Claude",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(ws_par_a),
+                explorer_name=ex_claude.agent_name,
+                explorer_model="claude-opus-4-6",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        par_b = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Parallel Codex Branch",
+                description="Authored by Codex",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(ws_par_b),
+                explorer_name=ex_codex.agent_name,
+                explorer_model="gpt-5.4",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert par_a is not None and par_b is not None
+
+        # Verify `llm_step_gate` is RELEASED during `review_publication_or_finish` AND both
+        # cross-family solo `publish=True` reviews execute concurrently with zero pane kills!
+        gate_states_during_review: list[bool] = []
+        slot_a = wf.exploration.slot(ex_claude.agent_name)
+        slot_b = wf.exploration.slot(ex_codex.agent_name)
+        slot_a.explorer = ex_claude
+        slot_b.explorer = ex_codex
+
+        async def conclude_pub(eid: str, fb: str | None) -> ConclusionDecision:
+            del eid, fb
+            return ConclusionDecision(
+                action="start_new_round",
+                summary="Promote parallel verified branch.",
+                publish=True,
+            )
+
+        ex_claude.conclude_exploration = conclude_pub  # type: ignore[method-assign]
+        ex_codex.conclude_exploration = conclude_pub  # type: ignore[method-assign]
+
+        async def observe_gate_when_in_flight() -> None:
+            await asyncio.wait_for(barrier_entered.wait(), timeout=5.0)
+            gate_states_during_review.extend([slot_a.active_llm_step, slot_b.active_llm_step])
+
+        observer_task = asyncio.create_task(observe_gate_when_in_flight())
+        await asyncio.gather(
+            wf.exploration.conclude_item(slot_a, par_a),
+            wf.exploration.conclude_item(slot_b, par_b),
+            observer_task,
+        )
+        if (
+            not both_in_flight.is_set()
+            or len(in_flight_checkers) != 2
+            or checker_close_calls != 0
+            or checker_spawn_count != 2
+            or any(gate_states_during_review)
+            or wf.exploration_pool.get(par_a).checker_model != "gpt-5.4"
+            or wf.exploration_pool.get(par_b).checker_model != "claude-opus-4-6"
+        ):
+            raise AssertionError(
+                f"Expected concurrent cross-family pooled Checkers without pane kills and released llm_step_gate: "
+                f"in_flight={in_flight_checkers}, closes={checker_close_calls}, spawns={checker_spawn_count}, "
+                f"gate_states={gate_states_during_review}, models=({wf.exploration_pool.get(par_a).checker_model}, "
+                f"{wf.exploration_pool.get(par_b).checker_model})"
+            )
+
+        # Verify subsequent alternating reviews reuse the 2 warm Checkers (0 new spawns, 0 closes)
+        # AND fast-approval telemetry notifies Watchdog on streak >= 3 with 0 extra Checker turns!
+        wf.consume_watchdog_wake_reasons()
+        in_flight_checkers.clear()
+        both_in_flight.set()
+        ws_par_c = wf.workspaces_directory / "par-c"
+        write_private_text(ws_par_c / "c.py", "C = 1\n")
+        par_c = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Third Fast Promotion",
+                description="Triggers fast-approval telemetry",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(ws_par_c),
+                explorer_name=ex_claude.agent_name,
+                explorer_model="claude-opus-4-6",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert par_c is not None
+        await wf.checker_sidecar.review_publication(ex_claude, par_c, "Fast pass", publish=True)
+        fast_wd_reasons = wf.consume_watchdog_wake_reasons()
+        durations_file = sidecar_wf.session_directory / "runtime" / "review_durations.jsonl"
+        if (
+            checker_spawn_count != 2
+            or checker_close_calls != 0
+            or not durations_file.is_file()
+            or not any("Checker review telemetry" in r for r in fast_wd_reasons)
+        ):
+            raise AssertionError(
+                f"Expected warm Checker reuse, review_durations.jsonl, and Watchdog telemetry without extra turns: "
+                f"spawns={checker_spawn_count}, closes={checker_close_calls}, wd={fast_wd_reasons}"
+            )
+
+        # Verify single-family `quota="unlimited"` reuses an idle Checker across sequential same-family
+        # reviews (0 unbounded spawns) while scaling up when two same-family reviews run concurrently.
+        orig_sc_quotas = dict(sidecar_wf.agent_scheduler.quotas[SidecarCheckerAgent])
+        sidecar_wf.agent_scheduler.quotas[SidecarCheckerAgent] = {
+            ("codex", "gpt-5.4", "high"): "unlimited"
+        }
+        await wf.checker_sidecar.prune_idle_pool(sidecar_wf)
+        spawns_before_single_fam = checker_spawn_count
+        seq_c1 = await wf.checker_sidecar.acquire_checker_member(
+            sidecar_wf, prefer_exclude_family="openai"
+        )
+        await wf.checker_sidecar.release_checker_member(seq_c1)
+        seq_c2 = await wf.checker_sidecar.acquire_checker_member(
+            sidecar_wf, prefer_exclude_family="openai"
+        )
+        await wf.checker_sidecar.release_checker_member(seq_c2)
+        if seq_c1 is not seq_c2 or checker_spawn_count != spawns_before_single_fam:
+            raise AssertionError(
+                f"Expected sequential single-family reviews on quota='unlimited' to reuse idle Checker: "
+                f"c1={seq_c1.agent_name}, c2={seq_c2.agent_name}, spawns={checker_spawn_count - spawns_before_single_fam}"
+            )
+        # Concurrent acquire on single-family `unlimited` scales up to a 2nd Checker without deadlock.
+        conc_c1 = await wf.checker_sidecar.acquire_checker_member(
+            sidecar_wf, prefer_exclude_family="openai"
+        )
+        conc_c2 = await wf.checker_sidecar.acquire_checker_member(
+            sidecar_wf, prefer_exclude_family="openai"
+        )
+        await wf.checker_sidecar.release_checker_member(conc_c1)
+        await wf.checker_sidecar.release_checker_member(conc_c2)
+        if conc_c1 is conc_c2:
+            raise AssertionError("Expected concurrent single-family reviews to scale up 2nd Checker.")
+        sidecar_wf.agent_scheduler.quotas[SidecarCheckerAgent] = orig_sc_quotas
+        await wf.checker_sidecar.prune_idle_pool(sidecar_wf)
+
+        # Verify `check_publication.j2` stays O(1) even with 150 retired nodes & 150 retired transcripts!
+        for idx in range(150):
+            wf.exploration_pool.add(
+                ExplorationItem(
+                    name=f"Retired Noise Node {idx}",
+                    description="Historical retired experiment",
+                    parent_exploration_ids=["0"],
+                    explorer_name=f"explorer-{idx + 10}",
+                    status="retired",
+                ),
+                task_revision_number=1,
+            )
+        write_frontier_brief(wf.exploration_pool, "Improve decode throughput")
+        spec_c = PublicationCandidateSpec(item_id=par_c, publish=True)
+        bounded_items, total_items = select_relevant_pool_items(wf.exploration_pool, (spec_c,))
+        fake_conv_records: dict[str, tuple[str, tuple[Path, ...]]] = {
+            f"explorers/explorer-{idx + 10}": ("retired", (primary_source_path,))
+            for idx in range(150)
+        }
+        fake_conv_records["explorers/explorer-1"] = ("sleeping", (primary_source_path,))
+        filtered_convs = filter_relevant_conversation_records(
+            fake_conv_records,
+            (wf.exploration_pool.get(par_c),),
+        )
+        rendered_pub = sidecar_wf.render_role_prompt(
+            "checker/check_publication.j2",
+            {
+                "revision": 1,
+                "task_file": wf.task.current_revision_file,
+                "target_session_dir": wf.session_directory,
+                "exploration_database": wf.exploration_pool.database_path,
+                "frontier_brief_path": wf.session_directory / "explorations" / "frontier_brief.md",
+                "candidates": [
+                    {
+                        "spec": spec_c,
+                        "item": wf.exploration_pool.get(par_c),
+                        "record_path": wf.exploration_pool.exploration_record_path(par_c),
+                        "artifacts_dir": None,
+                        "verification_workspace": None,
+                        "parent_workspaces": [],
+                        "workspace_verification": None,
+                        "comparison_catalog": [],
+                    }
+                ],
+                "stop_conditions": (),
+                "has_finish_claim": False,
+                "target_profile_path": None,
+                "runbook_path": None,
+                "operator_intent_path": None,
+                "principle_paths": [],
+                "conversation_records": filtered_convs,
+                "pool_items": bounded_items,
+                "total_pool_item_count": total_items,
+                "tool": PublicationCheck.tool_name,
+            },
+        )
+        if (
+            total_items < 150
+            or len(bounded_items) >= 25
+            or list(filtered_convs.keys()) != ["explorers/explorer-1"]
+            or "Retired Noise Node 42" in rendered_pub
+            or "frontier_brief.md" not in rendered_pub
+            or "Secondary deliverable only" not in rendered_pub
+        ):
+            raise AssertionError(
+                f"Expected O(1) check_publication.j2 with 150 pool nodes: "
+                f"bounded={len(bounded_items)}/{total_items}, convs={list(filtered_convs)}"
+            )
+
+        # 8. `is_pair_exhausted` catches `exhausted_harnesses` across scheduler and Experimenter pool.
+        wf.agent_scheduler.active_agents[exp_member] = (
+            ExperimenterAgent,
+            ("codex", "gpt-5.4", "high"),
+        )
+        if not wf.agent_scheduler.can_keep_slot_agent(exp_member):
+            raise AssertionError(
+                "Expected healthy codex Experimenter to pass `can_keep_slot_agent`."
+            )
+        wf.agent_scheduler.exhausted_harnesses["codex"] = "Daily codex budget reached"
+        if (
+            wf.agent_scheduler.can_keep_slot_agent(exp_member)
+            or exp_member not in exp_team.planned_retiring_members()
+        ):
+            raise AssertionError(
+                "Expected `exhausted_harnesses` to fail `can_keep_slot_agent` and mark Experimenter retiring."
+            )
+        # Verify Checker quota exhaustion synced back to `parent.agent_scheduler` transfers
+        # parent's depleted standby (`quota=0`) quotas onto healthy fallbacks so parent does not
+        # crash with `has_healthy_role_quota(ExperimenterAgent) == False`.
+        orig_parent_exp_quotas = dict(wf.agent_scheduler.quotas[ExperimenterAgent])
+        orig_parent_ex_quotas = dict(wf.agent_scheduler.quotas[ExplorerAgent])
+        wf.agent_scheduler.quotas[ExperimenterAgent] = {
+            ("codex", "gpt-5.4", "high"): 1,
+            ("claude", "claude-opus-4-6", "high"): 0,
+        }
+        wf.agent_scheduler.quotas[ExplorerAgent] = {
+            ("codex", "gpt-5.4", "high"): 1,
+            ("claude", "claude-opus-4-6", "high"): 0,
+        }
+        # Verify concurrent `AgentQuotaExhaustedError` failover under `spawn_lock` wakes waiting
+        # reviews cleanly without deadlocking in `create_agent`, AND transfers parent standbys!
+        orig_sc_quotas_failover = dict(sidecar_wf.agent_scheduler.quotas[SidecarCheckerAgent])
+        sidecar_wf.agent_scheduler.quotas[SidecarCheckerAgent] = {("codex", "gpt-5.4", "high"): 1}
+        await wf.checker_sidecar.prune_idle_pool(sidecar_wf)
+        waiter_started = asyncio.Event()
+        holder_entered = asyncio.Event()
+
+        async def exhausting_turn(active_ck: Any) -> str:
+            holder_entered.set()
+            await asyncio.wait_for(waiter_started.wait(), timeout=2.0)
+            await asyncio.sleep(0.03)
+            active_ck.state = AgentState.FAILED
+            raise AgentQuotaExhaustedError("codex exhausted mid-review", agent=active_ck)
+
+        async def waiting_turn(active_ck: Any) -> str:
+            del active_ck
+            return "unexpected"
+
+        holder_task = asyncio.create_task(
+            wf.checker_sidecar.run_distinct_checker_turn(
+                sidecar_wf,
+                prefer_exclude_family="anthropic",
+                invoke=exhausting_turn,
+            )
+        )
+        await asyncio.wait_for(holder_entered.wait(), timeout=2.0)
+        waiter_started.set()
+        waiter_task = asyncio.create_task(
+            wf.checker_sidecar.run_distinct_checker_turn(
+                sidecar_wf,
+                prefer_exclude_family="anthropic",
+                invoke=waiting_turn,
+            )
+        )
+        async with asyncio.timeout(3.0):
+            concurrent_results = await asyncio.gather(
+                holder_task, waiter_task, return_exceptions=True
+            )
+        if not all(isinstance(res, AgentQuotaExhaustedError) for res in concurrent_results):
+            raise AssertionError(
+                f"Expected concurrent quota-exhausted Checker turns to both fail fast without deadlock: {concurrent_results!r}"
+            )
+        if (
+            not wf.agent_scheduler.has_healthy_role_quota(ExperimenterAgent)
+            or wf.agent_scheduler.quotas[ExperimenterAgent].get(
+                ("claude", "claude-opus-4-6", "high")
+            )
+            != 1
+            or wf.exploration.explorer_pool_quota() < 1
+        ):
+            raise AssertionError(
+                f"Expected Checker exhaustion sync to transfer parent standby quotas onto healthy claude fallback: "
+                f"exp={wf.agent_scheduler.quotas[ExperimenterAgent]!r}, "
+                f"ex={wf.agent_scheduler.quotas[ExplorerAgent]!r}"
+            )
+        wf.agent_scheduler.exhausted_models.discard(("codex", "gpt-5.4"))
+        wf.agent_scheduler.exhausted_reasons.pop(("codex", "gpt-5.4"), None)
+        sidecar_wf.agent_scheduler.exhausted_models.discard(("codex", "gpt-5.4"))
+        sidecar_wf.agent_scheduler.exhausted_reasons.pop(("codex", "gpt-5.4"), None)
+        wf.agent_scheduler.quotas[ExperimenterAgent] = orig_parent_exp_quotas
+        wf.agent_scheduler.quotas[ExplorerAgent] = orig_parent_ex_quotas
+        sidecar_wf.agent_scheduler.quotas[SidecarCheckerAgent] = orig_sc_quotas_failover
+
+        wf.agent_scheduler.exhausted_harnesses["claude"] = "Daily claude budget reached"
+        await wf.checker_sidecar.sync_with_parent()
+        checker_failed_fast = False
+        try:
+            async with asyncio.timeout(2.0):
+                ck_fail = await wf.checker_sidecar.acquire_checker_member(
+                    sidecar_wf, prefer_exclude_family="anthropic"
+                )
+                await wf.checker_sidecar.release_checker_member(ck_fail)
+        except AgentQuotaExhaustedError:
+            checker_failed_fast = True
+        if not checker_failed_fast:
+            raise AssertionError(
+                "Expected `acquire_checker_member` to fail fast with AgentQuotaExhaustedError when all Checkers exhaust."
+            )
+        # Verify revision advance + `role_quota_update` in `sync_with_parent` does NOT wipe
+        # active parent `exhausted_harnesses` / `exhausted_models`.
+        assert wf.task.current_task is not None
+        rev2 = wf.task.publish_task(wf.task.current_task.task_submission)
+        await wf.checker_sidecar.sync_with_parent(rev2)
+        if (
+            "claude" not in sidecar_wf.agent_scheduler.exhausted_harnesses
+            or "codex" not in sidecar_wf.agent_scheduler.exhausted_harnesses
+        ):
+            raise AssertionError(
+                f"Expected revision sync not to wipe active parent exhaustion: "
+                f"sidecar_harnesses={sidecar_wf.agent_scheduler.exhausted_harnesses!r}"
+            )
+        wf.agent_scheduler.exhausted_harnesses.pop("codex", None)
+        wf.agent_scheduler.exhausted_harnesses.pop("claude", None)
+        sidecar_wf.agent_scheduler.exhausted_harnesses.pop("codex", None)
+        sidecar_wf.agent_scheduler.exhausted_harnesses.pop("claude", None)
+        # Verify cold-start `ensure_started()` retains pre-existing parent exhaustion even after
+        # `SidecarCheckerWorkflow.run_workflow()` calls `apply_saved_task_quotas()` / `role_quota_update()`.
+        cold_sess = root / "cold-exhaustion-session"
+        cold_wf = TaskDefaultWorkflow(WorkflowConfig(), cold_sess, cache_directory=cache)
+        cold_wf.task.publish_task(rev2.task_submission)
+        cold_wf.agent_scheduler.exhausted_harnesses["claude"] = "Cold-start 5h limit"
+        cold_wf.checker_sidecar = cold_wf.build_checker_sidecar("w1")
+        try:
+            cold_sub = await cold_wf.checker_sidecar.ensure_started()
+            if "claude" not in cold_sub.agent_scheduler.exhausted_harnesses:
+                raise AssertionError(
+                    f"Expected cold-start `sidecar-checker` to preserve parent `exhausted_harnesses`: "
+                    f"{cold_sub.agent_scheduler.exhausted_harnesses!r}"
+                )
+        finally:
+            await cold_wf.checker_sidecar.close()
+        wf.agent_scheduler.active_agents.pop(exp_member, None)
+
+        # 9. `load_checkpoint` does NOT resurrect retired ghost slots when `checkpoint.json` exists,
+        #    while still raising `agent_name_counters` floors and recovering rosters when absent.
+        ghost_sess = root / "ghost-ckpt-session"
+        from forersi.agent_runtimes.usage_store import encode_member_stem
+
+        harness_dir = ghost_sess / "runtime" / "harnesses" / "codex"
+        harness_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(1, 6):
+            write_private_text(
+                harness_dir / f"{encode_member_stem('explorers', f'explorer-{idx}')}.jsonl",
+                "{}\n",
+            )
+        for idx in range(1, 4):
+            write_private_text(
+                harness_dir
+                / f"{encode_member_stem('experimenters', f'experimenter-{idx}')}.jsonl",
+                "{}\n",
+            )
+        save_checkpoint(
+            ghost_sess,
+            TaskDefaultWorkflowCheckpoint(
+                explorer_pool_slots=[ExplorerSlotCheckpoint(explorer_name="explorer-5")],
+                experimenter_pool_agents=["experimenter-3"],
+            ),
+        )
+        reloaded = load_checkpoint(ghost_sess)
+        if (
+            [s.explorer_name for s in reloaded.explorer_pool_slots] != ["explorer-5"]
+            or reloaded.experimenter_pool_agents != ["experimenter-3"]
+            or reloaded.agent_name_counters.get("explorer") != 5
+            or reloaded.agent_name_counters.get("experimenter") != 3
+        ):
+            raise AssertionError(
+                f"Expected `load_checkpoint` with checkpoint.json not to resurrect retired ghost slots: {reloaded}"
+            )
+        (ghost_sess / "runtime" / "workflow" / "checkpoint.json").unlink()
+        recovered_no_ckpt = load_checkpoint(ghost_sess)
+        if (
+            len(recovered_no_ckpt.explorer_pool_slots) != 5
+            or len(recovered_no_ckpt.experimenter_pool_agents) != 3
+        ):
+            raise AssertionError(
+                f"Expected `load_checkpoint` without checkpoint.json to recover rosters from disk: {recovered_no_ckpt}"
+            )
+
+        # 10. Event-driven pre-idle-exit Watchdog lifecycle:
+        #     (a) resumes when Watchdog injects `requested_directions` even when `rebalance_hook`
+        #         pulses `quota_changed` before delivery,
+        #     (b) `urgent=True` bypasses `min_cooldown` in `wait_for_next_watchdog_trigger()`,
+        #     (c) sidecar exit on quota exhaustion unblocks immediately (no 600s hang).
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            run_watchdog_sidecar_subflow,
+            wait_for_next_watchdog_trigger,
+        )
+        from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+
+        wf.consume_watchdog_wake_reasons()
+        wf.exploration.watchdog_idle_reviewed_state = None
+        slot_a.idle_search_state = wf.exploration.current_search_state()
+        slot_b.idle_search_state = wf.exploration.current_search_state()
+        wf.mark_watchdog_sidecar_running(True)
+
+        async def simulate_watchdog_injection() -> None:
+            await asyncio.wait_for(wf.watchdog_urgent_wake.wait(), timeout=5.0)
+            wf.consume_watchdog_wake_reasons()
+            wf.record_watchdog_audit_started()
+            wf.agent_scheduler.quota_changed.set()
+            wf.agent_scheduler.quota_changed = asyncio.Event()
+            await asyncio.sleep(0.05)
+            wf.exploration.request_direction("Explore FP8 KV-cache layout")
+            wf.record_watchdog_audit_completed()
+
+        wd_sim = asyncio.create_task(simulate_watchdog_injection())
+        try:
+            should_continue = await asyncio.wait_for(
+                wf.exploration.wait_for_watchdog_before_idle_exit(), timeout=5.0
+            )
+        finally:
+            await wd_sim
+        woken_directions = [
+            *wf.exploration.requested_directions,
+            *(
+                slot.suggested_direction
+                for slot in wf.exploration.slots.values()
+                if slot.suggested_direction is not None
+            ),
+        ]
+        if (
+            not should_continue
+            or "Explore FP8 KV-cache layout" not in woken_directions
+            or slot_a.idle_search_state is not None
+        ):
+            raise AssertionError(
+                f"Expected event-driven Watchdog wake before idle_search exit to inject direction and wake slot: "
+                f"continue={should_continue}, directions={woken_directions}, idle={slot_a.idle_search_state}"
+            )
+
+        # 10b. Verify `urgent=True` immediately interrupts `min_cooldown` in `wait_for_next_watchdog_trigger`.
+        wd_sub_wf = SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            root / "wd-lifecycle-sidecar",
+            cache_directory=cache,
+        )
+        wd_sub_wf.attached_parent = wf
+        assert wf.task.current_task is not None
+        wd_sub_wf.task.publish_task(wf.task.current_task.task_submission)
+        async with wd_sub_wf.agent_scheduler.role_quota_update(
+            {
+                "Auditor": [
+                    AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0),
+                ],
+                "Checker": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+                ],
+            }
+        ):
+            pass
+        wf.consume_watchdog_wake_reasons()
+        cooldown_trigger_task = asyncio.create_task(
+            wait_for_next_watchdog_trigger(
+                wd_sub_wf,
+                target_dir=wf.session_directory,
+                last_review_monotonic=time.monotonic(),
+                last_audited_signature=(),
+            )
+        )
+        await asyncio.sleep(0.05)
+        if cooldown_trigger_task.done():
+            raise AssertionError("Expected Watchdog trigger waiter to stay in min_cooldown before urgent wake.")
+        wf.request_watchdog_review("Urgent pre-idle-exit check", urgent=True)
+        urgent_reasons = await asyncio.wait_for(cooldown_trigger_task, timeout=2.0)
+        if "Urgent pre-idle-exit check" not in urgent_reasons:
+            raise AssertionError(
+                f"Expected urgent wake to bypass min_cooldown immediately, got {urgent_reasons!r}"
+            )
+
+        # 10c. Verify sidecar exit (e.g. quota exhaustion) unblocks `wait_for_watchdog_before_idle_exit`
+        #      immediately instead of hanging for 600s.
+        wf.exploration.requested_directions.clear()
+        slot_a.suggested_direction = None
+        slot_a.idle_search_state = wf.exploration.current_search_state()
+        slot_b.idle_search_state = wf.exploration.current_search_state()
+        wf.exploration.watchdog_idle_reviewed_state = None
+        wf.mark_watchdog_sidecar_running(True)
+
+        async def simulate_watchdog_quota_exit() -> None:
+            await asyncio.wait_for(wf.watchdog_urgent_wake.wait(), timeout=2.0)
+            wf.consume_watchdog_wake_reasons()
+            await asyncio.sleep(0.03)
+            wf.mark_watchdog_sidecar_running(False)
+
+        wd_exit_sim = asyncio.create_task(simulate_watchdog_quota_exit())
+        exit_started = time.monotonic()
+        try:
+            continued_after_exit = await asyncio.wait_for(
+                wf.exploration.wait_for_watchdog_before_idle_exit(), timeout=2.0
+            )
+        finally:
+            await wd_exit_sim
+        if continued_after_exit or time.monotonic() - exit_started > 1.5:
+            raise AssertionError(
+                f"Expected sidecar exit to unblock pre-idle-exit wait immediately: continued={continued_after_exit}"
+            )
+
+        # 11. `ExplorerAgent.request_step` cleans draft files unconditionally on exception/non-submission,
+        #     `explore_item` passes direct parent IDs (not transitive ancestors), and `check_experiments`
+        #     omits `comparison_catalog` on routine polls.
+        captured_draft_paths: list[Path] = []
+        captured_explore_prompts: list[str] = []
+
+        async def fail_request_submission(prompt: str, *args: Any, **kwargs: Any) -> bool:
+            del args, kwargs
+            captured_explore_prompts.append(prompt)
+            for draft_path in (ex_claude.record_draft_path, ex_claude.spec_draft_path):
+                if draft_path is not None:
+                    write_private_text(draft_path, "temp draft\n")
+                    captured_draft_paths.append(draft_path)
+            raise RuntimeError("simulated turn failure")
+
+        orig_req_sub = ex_claude.request_submission
+        ex_claude.request_submission = fail_request_submission  # type: ignore[method-assign]
+        try:
+            with suppress(RuntimeError):
+                await ex_claude.explore_item(par_c, None)
+        finally:
+            ex_claude.request_submission = orig_req_sub  # type: ignore[method-assign]
+        if (
+            len(captured_draft_paths) != 2
+            or any(path.exists() for path in captured_draft_paths)
+            or not captured_explore_prompts
+            or f'Parents: ["{frontier_id}"]' not in captured_explore_prompts[0]
+            or "Ancestors:" in captured_explore_prompts[0]
+        ):
+            raise AssertionError(
+                f"Expected `explore_item`/`request_step` to render Parents without redundant Ancestors and clean drafts on error: "
+                f"drafts={captured_draft_paths}, prompts={captured_explore_prompts!r}"
+            )
+
+        # Verify `check_experiments` omits `comparison_catalog` on routine status polls.
+        check_ws = wf.workspaces_directory / "check-poll-cand"
+        write_private_text(check_ws / "run.py", "print(1)\n")
+        check_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Check Poll Candidate",
+                description="Active run for status poll check",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(check_ws),
+                experiment_spec="bash bench.sh",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        assert check_id is not None
+        exp_team.queue_exploration_item_for_experiment(check_id)
+        exp_team.entries[check_id].assign_launch(exp_member, ("gpu0",), time.monotonic())
+        exp_team.track_member_experiment(
+            exp_member,
+            check_id,
+            "running",
+            "host=local gpu0",
+            experiment_commands=["bash bench.sh"],
+            estimated_seconds=120,
+            pid=os.getpid(),
+        )
+        run_obj = exp_team.entries[check_id].running
+        assert run_obj is not None
+        run_obj.next_check_at = time.monotonic() - 1.0
+        captured_check_prompts: list[str] = []
+
+        async def noop_wait_op() -> None:
+            return None
+
+        async def capture_check_submission(
+            prompt: str,
+            expected: Any,
+            *,
+            max_attempts: int = 1,
+            retry_prompt: str | None = None,
+            is_step_complete: Any = None,
+        ) -> bool:
+            del expected, max_attempts, retry_prompt, is_step_complete
+            captured_check_prompts.append(prompt)
+            exp_member.turn_settled_ids.add(check_id)
+            return True
+
+        exp_member.agent_runtime.wait_for_operator_turn = noop_wait_op  # type: ignore[method-assign]
+        exp_member.request_submission = capture_check_submission  # type: ignore[method-assign]
+        await exp_member.check_experiments((check_id,))
+        if not captured_check_prompts or "Metric progress" in captured_check_prompts[0]:
+            raise AssertionError(
+                f"Expected routine `check_experiments` poll to omit full comparison_catalog: {captured_check_prompts!r}"
+            )
+
+        # 12. Verify `drive_item` / `conclude_item` keeps `replace_reconfigured_slot_member` and
+        #     `ensure_slot_explorer` inside `llm_step_gate(slot)` so:
+        #     (a) `Explorer` `quota == 0` pause preserves `slot.explorer`'s warm session intact, and
+        #     (b) mid-review Explorer reconfiguration refreshes `slot.explorer` before retry.
+        pause_ws = wf.workspaces_directory / "pause-preserve-cand"
+        write_private_text(pause_ws / "run.py", "print(2)\n")
+        pause_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Pause Preserve Candidate",
+                description="Verify quota=0 pause preserves warm explorer across conclude transition",
+                parent_exploration_ids=[frontier_id],
+                code_workspace_path=str(pause_ws),
+                status="exploring",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="canonical",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=250.0,
+                        evidence=str(pause_ws / "run.py"),
+                    )
+                ],
+            ),
+            task_revision_number=2,
+        )
+        assert pause_id is not None
+        slot_a.explorer = ex_claude
+        slot_a.stage = "conclude"
+        slot_a.item_id = pause_id
+        slot_a.finish_review_attempts = 0
+        ex_claude_closed = False
+
+        async def track_ex_close(*args: Any, **kwargs: Any) -> None:
+            nonlocal ex_claude_closed
+            del args, kwargs
+            ex_claude_closed = True
+
+        ex_claude_conclude_calls = 0
+        ex_replacement_conclude_calls = 0
+
+        async def conclude_pause_publish(item_id: str, fb: str | None = None) -> ConclusionDecision:
+            nonlocal ex_claude_conclude_calls
+            del item_id, fb
+            ex_claude_conclude_calls += 1
+            return ConclusionDecision(
+                action="start_new_round",
+                summary="Promote after pause and reconfig test.",
+                publish=True,
+            )
+
+        ex_replacement = ExplorerAgent(
+            "explorer-reconfig",
+            exp_wg,
+            AgentConfig(harness="codex", model="gpt-5.4", effort="high"),
+            workflow=wf,
+        )
+
+        async def conclude_replacement_retire(
+            item_id: str, fb: str | None = None
+        ) -> ConclusionDecision:
+            nonlocal ex_replacement_conclude_calls
+            del item_id, fb
+            ex_replacement_conclude_calls += 1
+            return ConclusionDecision(
+                action="start_new_round",
+                summary="Retired on refreshed explorer after rejection.",
+                publish=False,
+            )
+
+        orig_ex_close = ex_claude.agent_runtime.close
+        orig_ex_conclude = ex_claude.conclude_exploration
+        orig_review_pub = wf.exploration.review_publication_or_finish
+        orig_ensure_slot = wf.exploration.ensure_slot_explorer
+        ex_claude.agent_runtime.close = track_ex_close  # type: ignore[method-assign]
+        ex_claude.conclude_exploration = conclude_pause_publish  # type: ignore[method-assign]
+        ex_replacement.conclude_exploration = conclude_replacement_retire  # type: ignore[method-assign]
+        orig_ex_quotas_pause = dict(wf.agent_scheduler.quotas[ExplorerAgent])
+
+        async def reject_and_reconfigure(
+            slot: Any, item_id: str, conclusion: str, **kwargs: Any
+        ) -> Any:
+            del slot, item_id, conclusion, kwargs
+            # Simulate mid-review model exhaustion on claude Explorer allocation.
+            wf.agent_scheduler.exhausted_models.add(("claude", "claude-opus-4-6"))
+            wf.agent_scheduler.quotas[ExplorerAgent] = {("codex", "gpt-5.4", "high"): 1}
+            wf.agent_scheduler.quota_changed.set()
+            wf.agent_scheduler.quota_changed = asyncio.Event()
+            return ("rejected", "Needs refreshed member retry.")
+
+        async def ensure_refreshed_explorer(
+            slot: Any, *, allow_over_quota: bool = False
+        ) -> ExplorerAgent | None:
+            del allow_over_quota
+            if slot.explorer is None:
+                slot.explorer = ex_replacement
+                exp_wg.agents[ex_replacement.agent_name] = ex_replacement
+                wf.agent_scheduler.active_agents[ex_replacement] = (
+                    ExplorerAgent,
+                    ("codex", "gpt-5.4", "high"),
+                )
+            return slot.explorer
+
+        wf.exploration.review_publication_or_finish = reject_and_reconfigure  # type: ignore[method-assign]
+        wf.exploration.ensure_slot_explorer = ensure_refreshed_explorer  # type: ignore[method-assign]
+        try:
+            # Pause all Explorers (`quota == 0`) BEFORE entering `drive_item`.
+            wf.agent_scheduler.quotas[ExplorerAgent] = {
+                ("claude", "claude-opus-4-6", "high"): 0,
+                ("codex", "gpt-5.4", "high"): 0,
+            }
+            paused_drive = asyncio.create_task(wf.exploration.drive_item(slot_a, pause_id))
+            await asyncio.sleep(0.06)
+            if (
+                paused_drive.done()
+                or slot_a.explorer is not ex_claude
+                or ex_claude_closed
+                or ex_claude_conclude_calls != 0
+            ):
+                raise AssertionError(
+                    f"Expected `Explorer` quota=0 pause to hold `drive_item` at `llm_step_gate` without closing warm explorer: "
+                    f"done={paused_drive.done()}, explorer={slot_a.explorer}, closed={ex_claude_closed}, calls={ex_claude_conclude_calls}"
+                )
+            # Resume Explorer quota; first conclude runs on warm `ex_claude`, Checker rejects and
+            # removes claude quota mid-review, and retry refreshes `slot_a.explorer` to `ex_replacement`.
+            wf.agent_scheduler.quotas[ExplorerAgent] = dict(orig_ex_quotas_pause)
+            wf.agent_scheduler.quota_changed.set()
+            wf.agent_scheduler.quota_changed = asyncio.Event()
+            wf.exploration.wake_dispatcher()
+            await asyncio.wait_for(paused_drive, timeout=5.0)
+            if (
+                ex_claude_conclude_calls != 1
+                or ex_replacement_conclude_calls != 1
+                or slot_a.explorer is not ex_replacement
+            ):
+                raise AssertionError(
+                    f"Expected warm resume on ex_claude then refresh onto ex_replacement after mid-review reconfig: "
+                    f"claude_calls={ex_claude_conclude_calls}, repl_calls={ex_replacement_conclude_calls}, "
+                    f"explorer={slot_a.explorer}"
+                )
+        finally:
+            wf.agent_scheduler.exhausted_models.discard(("claude", "claude-opus-4-6"))
+            wf.agent_scheduler.quotas[ExplorerAgent] = dict(orig_ex_quotas_pause)
+            ex_claude.agent_runtime.close = orig_ex_close  # type: ignore[method-assign]
+            ex_claude.conclude_exploration = orig_ex_conclude  # type: ignore[method-assign]
+            wf.exploration.review_publication_or_finish = orig_review_pub  # type: ignore[method-assign]
+            wf.exploration.ensure_slot_explorer = orig_ensure_slot  # type: ignore[method-assign]
+            wf.agent_scheduler.active_agents.pop(ex_replacement, None)
+            exp_wg.agents.pop(ex_replacement.agent_name, None)
+            slot_a.explorer = ex_claude
+            wf.agent_scheduler.active_agents[ex_claude] = (
+                ExplorerAgent,
+                ("claude", "claude-opus-4-6", "high"),
+            )
+
+        captured_explore_ctx: dict[str, object] = {}
+
+        async def capture_request_step(
+            step: str,
+            tool: Any,
+            *alternatives: Any,
+            record_draft_path: Path,
+            spec_draft_path: Path | None = None,
+            exploration_item_id: str | None = None,
+            is_step_complete: Any = None,
+            **ctx: object,
+        ) -> bool:
+            del (
+                step,
+                tool,
+                alternatives,
+                record_draft_path,
+                spec_draft_path,
+                exploration_item_id,
+                is_step_complete,
+            )
+            captured_explore_ctx.update(ctx)
+            return True
+
+        orig_req_step = ex_claude.request_step
+        ex_claude.request_step = capture_request_step  # type: ignore[method-assign]
+        try:
+            await ex_claude.explore_item(par_c, None)
+        finally:
+            ex_claude.request_step = orig_req_step  # type: ignore[method-assign]
+        if "ancestor_ids" in captured_explore_ctx:
+            raise AssertionError(
+                f"Expected `explore_item` to omit redundant `ancestor_ids` kwarg, got {captured_explore_ctx.get('ancestor_ids')!r}"
+            )
+
+        # 13. Wave-0 runbook challenge follow-up propagates `AgentQuotaExhaustedError` and
+        #     `SidecarWatchdogWorkflow` syncs exhaustion bidirectionally with `parent.agent_scheduler`.
+        exp_team.runbook_challenged = False
+        orig_member_unstructured = exp_member.run_unstructured_turn
+        saved_exp_member_state = exp_member.state
+
+        async def stub_wave0_challenge(*_args: Any, **_kwargs: Any) -> str:
+            return "[checker-1 Socratic check] Verify lock cleanup on SIGTERM."
+
+        async def fail_wave0_quota(*_args: Any, **_kwargs: Any) -> None:
+            exp_member.state = AgentState.FAILED
+            raise AgentQuotaExhaustedError(
+                "Experimenter exhausted on Wave-0 follow-up", agent=exp_member
+            )
+
+        wf.checker_sidecar.challenge_member = stub_wave0_challenge  # type: ignore[method-assign]
+        exp_member.run_unstructured_turn = fail_wave0_quota  # type: ignore[method-assign]
+        wave0_quota_propagated = False
+        try:
+            await exp_team.maybe_challenge_wave0_runbook(exp_member)
+        except AgentQuotaExhaustedError:
+            wave0_quota_propagated = True
+        finally:
+            exp_member.run_unstructured_turn = orig_member_unstructured  # type: ignore[method-assign]
+            exp_member.state = saved_exp_member_state
+            wf.checker_sidecar.challenge_member = orig_challenge_member  # type: ignore[method-assign]
+        if not wave0_quota_propagated:
+            raise AssertionError(
+                "Expected `maybe_challenge_wave0_runbook` to propagate Experimenter `AgentQuotaExhaustedError` for failover."
+            )
+
+        # 13b. Bidirectional attached Watchdog exhaustion sync:
+        #      Parent -> Watchdog (even without revision advance) and Watchdog -> Parent (with standby transfer).
+        from forersi.workflows.sidecar.watchdog.agents.auditor import (
+            AuditorAgent as SidecarAuditorAgent,
+        )
+
+        assert wf.task.current_task is not None
+        wf.agent_scheduler.exhausted_models.add(("claude", "claude-opus-4-6"))
+        wf.agent_scheduler.exhausted_reasons[("claude", "claude-opus-4-6")] = "Parent claude limit"
+        wd_sub_wf.synced_parent_revision = wf.task.current_task.revision_number
+        await wd_sub_wf.sync_from_attached_parent()
+        if (
+            ("claude", "claude-opus-4-6") not in wd_sub_wf.agent_scheduler.exhausted_models
+            or wd_sub_wf.agent_scheduler.quotas[SidecarAuditorAgent].get(
+                ("codex", "gpt-5.4", "high")
+            )
+            != 1
+        ):
+            raise AssertionError(
+                f"Expected `SidecarWatchdogWorkflow.sync_from_attached_parent` to mirror parent exhaustion and transfer standbys: "
+                f"exhausted={wd_sub_wf.agent_scheduler.exhausted_models!r}, quotas={wd_sub_wf.agent_scheduler.quotas!r}"
+            )
+        wf.agent_scheduler.exhausted_models.discard(("claude", "claude-opus-4-6"))
+        wf.agent_scheduler.exhausted_reasons.pop(("claude", "claude-opus-4-6"), None)
+        wd_sub_wf.agent_scheduler.exhausted_models.discard(("claude", "claude-opus-4-6"))
+        wd_sub_wf.agent_scheduler.exhausted_reasons.pop(("claude", "claude-opus-4-6"), None)
+
+        # Watchdog -> Parent sync when Watchdog discovers quota exhaustion in `run_watchdog_sidecar_subflow`.
+
+        orig_parent_exp_q2 = dict(wf.agent_scheduler.quotas[ExperimenterAgent])
+        wf.agent_scheduler.quotas[ExperimenterAgent] = {
+            ("codex", "gpt-5.4", "high"): 1,
+            ("claude", "claude-opus-4-6", "high"): 0,
+        }
+        wd_sub_wf.agent_scheduler.quotas[SidecarAuditorAgent] = {("codex", "gpt-5.4", "high"): 1}
+        wd_aud_wg = wd_sub_wf.workgroups.ensure("auditors")
+        fake_wd_auditor = SidecarAuditorAgent(
+            "auditor-1",
+            wd_aud_wg,
+            AgentConfig(harness="codex", model="gpt-5.4", effort="high"),
+            workflow=wd_sub_wf,
+        )
+
+        async def fail_wd_auditor_quota(*_args: Any, **_kwargs: Any) -> Any:
+            raise AgentQuotaExhaustedError("Watchdog codex depleted", agent=fake_wd_auditor)
+
+        async def return_fake_auditor(_ws_id: str) -> Any:
+            return fake_wd_auditor
+
+        fake_wd_auditor.run_audit_turn = fail_wd_auditor_quota  # type: ignore[method-assign]
+        wd_sub_wf.ensure_auditor_member = return_fake_auditor  # type: ignore[method-assign]
+        wd_sub_wf.checkpoint.pending_wake_reasons.append("quota_sync_probe")
+        try:
+            await run_watchdog_sidecar_subflow(wd_sub_wf, "w1")
+            if (
+                ("codex", "gpt-5.4") not in wf.agent_scheduler.exhausted_models
+                or wf.agent_scheduler.quotas[ExperimenterAgent].get(
+                    ("claude", "claude-opus-4-6", "high")
+                )
+                != 1
+                or wf.watchdog_sidecar_running
+            ):
+                raise AssertionError(
+                    f"Expected Watchdog quota exhaustion to propagate to parent, transfer standbys, and clear watchdog_sidecar_running: "
+                    f"exhausted={wf.agent_scheduler.exhausted_models!r}, exp_q={wf.agent_scheduler.quotas[ExperimenterAgent]!r}, "
+                    f"running={wf.watchdog_sidecar_running}"
+                )
+        finally:
+            wf.agent_scheduler.exhausted_models.discard(("codex", "gpt-5.4"))
+            wf.agent_scheduler.exhausted_reasons.pop(("codex", "gpt-5.4"), None)
+            wf.agent_scheduler.quotas[ExperimenterAgent] = orig_parent_exp_q2
+
+        await wf.checker_sidecar.close()
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

@@ -76,161 +76,185 @@ async def run_watchdog_sidecar_subflow(
     clear_watchdog_staging(workflow.session_directory)
     last_audited_signature = initialize_parent_watchdog_state(workflow.attached_parent)
 
-    while not workflow.shutting_down and not workflow.task.should_stop:
-        parent = workflow.attached_parent
-        if parent is not None and (parent.shutting_down or parent.task.should_stop):
-            return
+    attached_parent = workflow.attached_parent
+    mark_running = (
+        getattr(attached_parent, "mark_watchdog_sidecar_running", None)
+        if attached_parent is not None
+        else None
+    )
+    if callable(mark_running):
+        mark_running(True)
+    try:
+        if attached_parent is not None:
+            await workflow.agent_scheduler.sync_exhaustion_from(attached_parent.agent_scheduler)
 
-        target_dir = workflow.resolve_target_session_dir()
-        if target_dir is None:
-            workflow.report_outcome = "Attach a target session via `--reference <session>` to run standalone `sidecar-watchdog`."
-            return
-
-        if immediate_reasons:
-            wake_reasons = immediate_reasons
-            immediate_reasons = ()
-        elif workflow.checkpoint.pending_wake_reasons:
-            wake_reasons = tuple(dict.fromkeys(workflow.checkpoint.pending_wake_reasons))
-            workflow.checkpoint.pending_wake_reasons.clear()
-        elif workflow.checkpoint.pending_cycle_state:
-            wake_reasons = ("resuming interrupted watchdog review",)
-        else:
-            wake_reasons = await wait_for_next_watchdog_trigger(
-                workflow,
-                target_dir=target_dir,
-                last_review_monotonic=last_review_monotonic,
-                last_audited_signature=last_audited_signature,
-            )
-            if not wake_reasons or workflow.shutting_down or workflow.task.should_stop:
-                return
+        while not workflow.shutting_down and not workflow.task.should_stop:
+            parent = workflow.attached_parent
             if parent is not None and (parent.shutting_down or parent.task.should_stop):
                 return
 
-        revision = workflow.task.current_task
-        if revision is None:
-            return
-        if parent is not None:
-            await workflow.sync_from_attached_parent()
-
-        queued = tuple(workflow.checkpoint.pending_wake_reasons)
-        if queued:
-            wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
-            workflow.checkpoint.pending_wake_reasons.clear()
-        feedback = workflow.checkpoint.pending_feedback
-        workflow.checkpoint.pending_feedback = None
-        workflow.operator_interrupt.clear()
-
-        target_snapshot = capture_session_snapshot(target_dir.parent, target_dir.name)
-        notify_parent_watchdog_started(parent)
-        cycle_completed = False
-        review_number_for_cleanup: int | None = None
-        try:
-            auditor = await workflow.ensure_auditor_member(workspace_id)
-            (
-                decision,
-                draft_report_path,
-                target_context,
-                staging,
-                staged_diff,
-            ) = await auditor.run_audit_turn(
-                revision,
-                target_session_dir=target_dir,
-                wake_reasons=wake_reasons,
-                target_snapshot=target_snapshot,
-                feedback=feedback,
-            )
-            review_number_for_cleanup = auditor.review_number
-            transient_failures = 0
-            immediate_reasons = await execute_watchdog_decision(
-                workflow,
-                revision=workflow.task.current_task or revision,
-                auditor=auditor,
-                target_dir=target_dir,
-                draft_report_path=draft_report_path,
-                decision=decision,
-                staging=staging,
-                staged_diff=staged_diff,
-                target_context=target_context,
-                workspace_id=workspace_id,
-            )
-            workflow.checkpoint.review_number = max(
-                workflow.checkpoint.review_number,
-                auditor.review_number,
-            )
-            workflow.checkpoint.pending_cycle_state.clear()
-            if immediate_reasons:
-                for reason in immediate_reasons:
-                    if reason not in workflow.checkpoint.pending_wake_reasons:
-                        workflow.checkpoint.pending_wake_reasons.append(reason)
-                workflow.save_checkpoint()
-                cycle_completed = True
-            else:
-                if decision.next_review_after_seconds is not None:
-                    workflow.checkpoint.next_review_after_seconds = (
-                        decision.next_review_after_seconds
-                    )
-                workflow.checkpoint.wake_after_settled_nodes = decision.wake_after_settled_nodes
-                workflow.save_checkpoint()
-                cycle_completed = True
-                last_review_monotonic = monotonic()
-                if parent is not None:
-                    last_audited_signature = notify_parent_watchdog_completed(parent, decision)
-        except AgentTransientTurnError as transient_error:
-            transient_failures += 1
-            if transient_failures >= workflow.config.max_attempts:
-                raise
-            logger.warning(
-                "Watchdog sidecar turn interrupted by transient error ({}/{}); retrying in 15s: {}",
-                transient_failures,
-                workflow.config.max_attempts,
-                transient_error,
-            )
-            await asyncio.sleep(15.0)
-            immediate_reasons = wake_reasons
-            continue
-        except AgentQuotaExhaustedError as quota_error:
-            exhausted_role = (
-                CheckerAgent if isinstance(quota_error.agent, CheckerAgent) else AuditorAgent
-            )
-            if await workflow.failover_exhausted_agent(
-                quota_error,
-                required_roles=(exhausted_role,),
-            ):
-                immediate_reasons = ("quota_failover_retry",)
-                continue
-            if parent is not None:
-                logger.warning(
-                    "Watchdog sidecar paused after model quota exhaustion (exploration continues): {}",
-                    quota_error,
-                )
-                workflow.report_outcome = str(quota_error)
+            target_dir = workflow.resolve_target_session_dir()
+            if target_dir is None:
+                workflow.report_outcome = "Attach a target session via `--reference <session>` to run standalone `sidecar-watchdog`."
                 return
-            workflow.stop_reason = str(quota_error)
-            workflow.operator_pause_reason = workflow.stop_reason
-            workflow.report_outcome = workflow.stop_reason
-            return
-        finally:
-            clear_watchdog_staging(
-                workflow.session_directory,
-                review_number=review_number_for_cleanup,
-            )
-            if not cycle_completed:
-                if feedback:
-                    workflow.checkpoint.pending_feedback = (
-                        "\n\n".join(
-                            part
-                            for part in (feedback, workflow.checkpoint.pending_feedback)
-                            if part
-                        )
-                        or None
-                    )
-                for reason in wake_reasons or ("resuming interrupted watchdog review",):
-                    if reason not in workflow.checkpoint.pending_wake_reasons:
-                        workflow.checkpoint.pending_wake_reasons.append(reason)
-                workflow.save_checkpoint()
 
-        workflow.save_checkpoint()
-        workflow.request_report_refresh()
+            if immediate_reasons:
+                wake_reasons = immediate_reasons
+                immediate_reasons = ()
+            elif workflow.checkpoint.pending_wake_reasons:
+                wake_reasons = tuple(dict.fromkeys(workflow.checkpoint.pending_wake_reasons))
+                workflow.checkpoint.pending_wake_reasons.clear()
+            elif workflow.checkpoint.pending_cycle_state:
+                wake_reasons = ("resuming interrupted watchdog review",)
+            else:
+                wake_reasons = await wait_for_next_watchdog_trigger(
+                    workflow,
+                    target_dir=target_dir,
+                    last_review_monotonic=last_review_monotonic,
+                    last_audited_signature=last_audited_signature,
+                )
+                if not wake_reasons or workflow.shutting_down or workflow.task.should_stop:
+                    return
+                if parent is not None and (parent.shutting_down or parent.task.should_stop):
+                    return
+
+            revision = workflow.task.current_task
+            if revision is None:
+                return
+            if parent is not None:
+                await workflow.sync_from_attached_parent()
+
+            queued = tuple(workflow.checkpoint.pending_wake_reasons)
+            if queued:
+                wake_reasons = tuple(dict.fromkeys((*wake_reasons, *queued)))
+                workflow.checkpoint.pending_wake_reasons.clear()
+            feedback = workflow.checkpoint.pending_feedback
+            workflow.checkpoint.pending_feedback = None
+            workflow.operator_interrupt.clear()
+
+            target_snapshot = capture_session_snapshot(target_dir.parent, target_dir.name)
+            notify_parent_watchdog_started(parent)
+            cycle_completed = False
+            review_number_for_cleanup: int | None = None
+            try:
+                auditor = await workflow.ensure_auditor_member(workspace_id)
+                (
+                    decision,
+                    draft_report_path,
+                    target_context,
+                    staging,
+                    staged_diff,
+                ) = await auditor.run_audit_turn(
+                    revision,
+                    target_session_dir=target_dir,
+                    wake_reasons=wake_reasons,
+                    target_snapshot=target_snapshot,
+                    feedback=feedback,
+                )
+                review_number_for_cleanup = auditor.review_number
+                transient_failures = 0
+                immediate_reasons = await execute_watchdog_decision(
+                    workflow,
+                    revision=workflow.task.current_task or revision,
+                    auditor=auditor,
+                    target_dir=target_dir,
+                    draft_report_path=draft_report_path,
+                    decision=decision,
+                    staging=staging,
+                    staged_diff=staged_diff,
+                    target_context=target_context,
+                    workspace_id=workspace_id,
+                )
+                workflow.checkpoint.review_number = max(
+                    workflow.checkpoint.review_number,
+                    auditor.review_number,
+                )
+                workflow.checkpoint.pending_cycle_state.clear()
+                if immediate_reasons:
+                    for reason in immediate_reasons:
+                        if reason not in workflow.checkpoint.pending_wake_reasons:
+                            workflow.checkpoint.pending_wake_reasons.append(reason)
+                    workflow.save_checkpoint()
+                    cycle_completed = True
+                else:
+                    if decision.next_review_after_seconds is not None:
+                        workflow.checkpoint.next_review_after_seconds = (
+                            decision.next_review_after_seconds
+                        )
+                    workflow.checkpoint.wake_after_settled_nodes = (
+                        decision.wake_after_settled_nodes
+                    )
+                    workflow.save_checkpoint()
+                    cycle_completed = True
+                    last_review_monotonic = monotonic()
+                    if parent is not None:
+                        last_audited_signature = notify_parent_watchdog_completed(parent, decision)
+            except AgentTransientTurnError as transient_error:
+                transient_failures += 1
+                if transient_failures >= workflow.config.max_attempts:
+                    raise
+                logger.warning(
+                    "Watchdog sidecar turn interrupted by transient error ({}/{}); retrying in 15s: {}",
+                    transient_failures,
+                    workflow.config.max_attempts,
+                    transient_error,
+                )
+                await asyncio.sleep(15.0)
+                immediate_reasons = wake_reasons
+                continue
+            except AgentQuotaExhaustedError as quota_error:
+                exhausted_role = (
+                    CheckerAgent if isinstance(quota_error.agent, CheckerAgent) else AuditorAgent
+                )
+                recovered = await workflow.failover_exhausted_agent(
+                    quota_error,
+                    required_roles=(exhausted_role,),
+                )
+                if parent is not None:
+                    await parent.agent_scheduler.sync_exhaustion_from(
+                        workflow.agent_scheduler,
+                        extra_agent=quota_error.agent,
+                        extra_reason=str(quota_error),
+                    )
+                if recovered:
+                    immediate_reasons = ("quota_failover_retry",)
+                    continue
+                if parent is not None:
+                    logger.warning(
+                        "Watchdog sidecar paused after model quota exhaustion (exploration continues): {}",
+                        quota_error,
+                    )
+                    workflow.report_outcome = str(quota_error)
+                    return
+                workflow.stop_reason = str(quota_error)
+                workflow.operator_pause_reason = workflow.stop_reason
+                workflow.report_outcome = workflow.stop_reason
+                return
+            finally:
+                clear_watchdog_staging(
+                    workflow.session_directory,
+                    review_number=review_number_for_cleanup,
+                )
+                if not cycle_completed:
+                    if feedback:
+                        workflow.checkpoint.pending_feedback = (
+                            "\n\n".join(
+                                part
+                                for part in (feedback, workflow.checkpoint.pending_feedback)
+                                if part
+                            )
+                            or None
+                        )
+                    for reason in wake_reasons or ("resuming interrupted watchdog review",):
+                        if reason not in workflow.checkpoint.pending_wake_reasons:
+                            workflow.checkpoint.pending_wake_reasons.append(reason)
+                    workflow.save_checkpoint()
+
+            workflow.save_checkpoint()
+            workflow.request_report_refresh()
+    finally:
+        if callable(mark_running):
+            mark_running(False)
 
 
 async def execute_watchdog_decision(
@@ -542,16 +566,24 @@ async def wait_for_next_watchdog_trigger(
             if last_review_monotonic is not None
             else min(MIN_WATCHDOG_COOLDOWN_SECONDS, scheduled_wait / 3.0),
         )
-        if last_review_monotonic is not None and not workflow.operator_interrupt.is_set():
+        parent_urgent_wake = getattr(parent, "watchdog_urgent_wake", None)
+        if (
+            last_review_monotonic is not None
+            and not workflow.operator_interrupt.is_set()
+            and not (isinstance(parent_urgent_wake, asyncio.Event) and parent_urgent_wake.is_set())
+        ):
             elapsed_since = monotonic() - last_review_monotonic
             if elapsed_since < min_cooldown:
-                await workflow.wait_for_first_signal(
+                cooldown_waitables = [
                     asyncio.sleep(min_cooldown - elapsed_since),
                     parent.stop_requested.wait(),
                     parent.task.wait_for_stop(),
                     workflow.operator_interrupt.wait(),
                     workflow.stop_requested.wait(),
-                )
+                ]
+                if isinstance(parent_urgent_wake, asyncio.Event):
+                    cooldown_waitables.append(parent_urgent_wake.wait())
+                await workflow.wait_for_first_signal(*cooldown_waitables)
         if parent.shutting_down or parent.task.should_stop or workflow.shutting_down:
             return ()
         if workflow.operator_interrupt.is_set():

@@ -668,6 +668,53 @@ class AgentScheduler:
                 self.on_capacity_change()
             return self.has_healthy_role_quota(type(agent))
 
+    async def sync_exhaustion_from(
+        self,
+        source: "AgentScheduler",
+        *,
+        extra_agent: BaseAgent | None = None,
+        extra_reason: str | None = None,
+    ) -> bool:
+        """Merge depleted models, harnesses, and reasons from `source` and transfer standbys.
+
+        Reads immutable snapshots from `source` before acquiring `self.scheduler_condition` so
+        bidirectional sync between parent and attached sidecar schedulers can never deadlock.
+        Returns True when any exhaustion set, reason, or role quota changed.
+        """
+        src_models = set(source.exhausted_models)
+        src_harnesses = dict(source.exhausted_harnesses)
+        src_reasons = dict(source.exhausted_reasons)
+        if extra_agent is not None:
+            cfg = extra_agent.agent_runtime.agent_config
+            extra_pair = (canonical_harness_name(cfg.harness), cfg.model)
+            src_models.add(extra_pair)
+            if extra_reason and extra_reason.strip():
+                src_reasons[extra_pair] = extra_reason.strip()
+        if not src_models and not src_harnesses and not src_reasons:
+            return False
+
+        async with self.scheduler_condition:
+            prior_models = set(self.exhausted_models)
+            prior_harnesses = dict(self.exhausted_harnesses)
+            prior_reasons = dict(self.exhausted_reasons)
+            self.exhausted_models.update(src_models)
+            self.exhausted_harnesses.update(src_harnesses)
+            self.exhausted_reasons.update(src_reasons)
+            quotas_mutated = self.transfer_depleted_role_quotas()
+            changed = (
+                self.exhausted_models != prior_models
+                or self.exhausted_harnesses != prior_harnesses
+                or self.exhausted_reasons != prior_reasons
+                or quotas_mutated
+            )
+            if changed:
+                self.quota_changed.set()
+                self.quota_changed = asyncio.Event()
+            self.scheduler_condition.notify_all()
+            if changed and self.on_capacity_change is not None:
+                self.on_capacity_change()
+            return changed
+
     def latest_quota_exhaustion_detail(self) -> str:
         """Return the latest recorded quota exhaustion detail (including `Resets in ...` when present)."""
         for detail in reversed(list(self.exhausted_reasons.values())):
@@ -768,7 +815,7 @@ class AgentScheduler:
         if slot is None:
             return False
         role, settings = slot
-        if (settings[0], settings[1]) in self.exhausted_models:
+        if self.is_pair_exhausted(settings[0], settings[1]):
             return False
         if not self.has_healthy_role_quota(role):
             return False

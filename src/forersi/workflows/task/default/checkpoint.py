@@ -77,6 +77,10 @@ class ExperimentQueueHint(BaseModel):
     assessed_rationale: str | None = None
     assessed_by: str | None = None
     assessed_dedupe_key: str | None = None
+    assessed_frontier_value: float | None = None
+    assessed_condition: str | None = None
+    assessed_metric: str | None = None
+    assessed_frontier_values: dict[str, float] = Field(default_factory=dict)
     deferred: bool = False
 
     @property
@@ -177,14 +181,19 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
     """Load `<session>/runtime/workflow/checkpoint.json` and reconcile sequence floors across pools.
 
     Called by `TaskDefaultWorkflow` when resuming or opening an existing session in standby mode.
+    When `checkpoint.json` already exists on disk, harness directory scanning only raises
+    `agent_name_counters` floors (and backfills missing `coordinator_name`) without resurrecting
+    retired historical `explorer-*` or `experimenter-*` slots back into active rosters. When
+    `checkpoint.json` is absent, harness scanning also reconstructs pool rosters.
 
     Recovery flow:
         read `checkpoint.json` (or initialize default)
             --> scan `<session>/runtime/harnesses/<backend>/member-*`
-            --> reconcile `agent_name_counters`, `coordinator_name`, & pool rosters
+            --> raise `agent_name_counters` floors (+ recover rosters only when `checkpoint.json` absent)
     """
     path = checkpoint_file_path(session_directory)
-    if path.is_file():
+    has_checkpoint_file = path.is_file()
+    if has_checkpoint_file:
         checkpoint = TaskDefaultWorkflowCheckpoint.model_validate_json(
             path.read_text(encoding="utf-8")
         )
@@ -217,19 +226,22 @@ def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
             and checkpoint.coordinator_name is None
         ):
             checkpoint.coordinator_name = agent_name
-        elif (
-            workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
-            and agent_name.startswith("experimenter-")
-            and agent_name not in checkpoint.experimenter_pool_agents
-        ):
-            checkpoint.experimenter_pool_agents.append(agent_name)
-        elif (
-            workgroup_name == EXPLORERS_WORKGROUP_NAME
-            and agent_name.startswith("explorer-")
-            and agent_name not in known_explorers
-        ):
-            known_explorers.add(agent_name)
-            checkpoint.explorer_pool_slots.append(ExplorerSlotCheckpoint(explorer_name=agent_name))
+        elif not has_checkpoint_file:
+            if (
+                workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
+                and agent_name.startswith("experimenter-")
+                and agent_name not in checkpoint.experimenter_pool_agents
+            ):
+                checkpoint.experimenter_pool_agents.append(agent_name)
+            elif (
+                workgroup_name == EXPLORERS_WORKGROUP_NAME
+                and agent_name.startswith("explorer-")
+                and agent_name not in known_explorers
+            ):
+                known_explorers.add(agent_name)
+                checkpoint.explorer_pool_slots.append(
+                    ExplorerSlotCheckpoint(explorer_name=agent_name)
+                )
 
     if not checkpoint.watchdog_foundation_audited and has_watchdog_reports(session_directory):
         checkpoint.watchdog_foundation_audited = True

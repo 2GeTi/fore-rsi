@@ -173,6 +173,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.coordinator: CoordinatorAgent | None = None
         self.cached_compute_totals: tuple[int, int, int] = (-1, 0, 0)
         self.watchdog_wake = asyncio.Event()
+        self.watchdog_urgent_wake = asyncio.Event()
+        self.watchdog_lifecycle_changed = asyncio.Event()
+        self.watchdog_sidecar_running = False
+        self.watchdog_review_seq = 0
+        self.watchdog_wake_pickup_seq = 0
+        self.watchdog_wake_pickup_review_seq = 0
         self.watchdog_wake_reasons: list[str] = []
         self.watchdog_next_interval_seconds: float | None = None
         self.watchdog_wake_settled_target: int | None = None
@@ -752,12 +758,27 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             await asyncio.gather(self.overlay_resync_task, return_exceptions=True)
         self.overlay_resync_task = None
 
-    def request_watchdog_review(self, reason: str) -> None:
-        """Signal `run_watchdog_subflow` to run an early anomaly-driven review once cooldown elapses."""
+    def pulse_watchdog_lifecycle(self) -> None:
+        """Broadcast Watchdog pickup, completion, or sidecar-exit transitions to event-driven waiters."""
+        self.watchdog_lifecycle_changed.set()
+        self.watchdog_lifecycle_changed = asyncio.Event()
+
+    def mark_watchdog_sidecar_running(self, running: bool) -> None:
+        """Record whether the attached `sidecar-watchdog` task is actively running and notify waiters."""
+        if self.watchdog_sidecar_running == running:
+            return
+        self.watchdog_sidecar_running = running
+        self.pulse_watchdog_lifecycle()
+
+    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
+        """Signal `run_watchdog_subflow` to run an anomaly review (`urgent=True` bypasses cooldown)."""
         cleaned = reason.strip()
         if cleaned and cleaned not in self.watchdog_wake_reasons:
             self.watchdog_wake_reasons.append(cleaned)
         self.watchdog_wake.set()
+        if urgent:
+            self.watchdog_urgent_wake.set()
+        self.pulse_watchdog_lifecycle()
 
     def maybe_request_foundation_watchdog_review(self) -> None:
         """Wake Watchdog once initial `target_profile.md`, runbook, and Wave-1 candidates exist."""
@@ -800,10 +821,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return records
 
     def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
-        """Drain and return pending anomaly wake reasons while clearing `self.watchdog_wake`."""
+        """Drain pending wake reasons, clear wake flags, and advance monotonic pickup counters."""
         self.watchdog_wake.clear()
+        self.watchdog_urgent_wake.clear()
         reasons = tuple(self.watchdog_wake_reasons)
         self.watchdog_wake_reasons.clear()
+        if reasons:
+            self.watchdog_wake_pickup_seq += 1
+            self.watchdog_wake_pickup_review_seq = self.watchdog_review_seq
+            self.pulse_watchdog_lifecycle()
         return reasons
 
     def configure_watchdog_wakeup(
@@ -854,6 +880,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if hasattr(self, "exploration"):
             self.exploration.settled_since_watchdog = 0
         self.save_checkpoint()
+        self.pulse_watchdog_lifecycle()
 
     def record_watchdog_audit_completed(
         self,
@@ -861,13 +888,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         next_review_after_seconds: int | None = None,
         wake_after_settled_nodes: int | None = None,
     ) -> None:
-        """Record Watchdog completion timestamps and next wakeup schedule cleanly."""
+        """Record Watchdog completion timestamps, sequence counter, and next wakeup schedule cleanly."""
         self.watchdog_foundation_audited = True
+        self.watchdog_review_seq += 1
         self.watchdog_last_review_elapsed_seconds = self.task.elapsed_seconds
         self.configure_watchdog_wakeup(
             next_review_after_seconds=next_review_after_seconds,
             wake_after_settled_nodes=wake_after_settled_nodes,
         )
+        self.pulse_watchdog_lifecycle()
 
     @staticmethod
     def same_task_requirements(

@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from forersi.config import AgentConfig
+from forersi.reporting import BASELINE_ID
+from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
@@ -20,11 +22,16 @@ from forersi.workflow_runtimes.checker_challenge import (
     build_challenge_prompt_context,
     validate_socratic_challenge,
 )
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
+    ExplorationItem,
+    ExplorationPool,
+)
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
+    frontier_leader_exploration_ids,
     is_populated_checkout_directory,
 )
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
@@ -46,8 +53,14 @@ if TYPE_CHECKING:
 __all__ = [
     "CheckerAgent",
     "describe_workspace_verification",
+    "filter_relevant_conversation_records",
     "resolve_parent_workspaces",
+    "select_relevant_pool_items",
 ]
+
+MAX_RELEVANT_ACTIVE_SIBLINGS = 16
+MAX_RELEVANT_FALLBACK_CONVERSATIONS = 8
+MAX_TRANSCRIPTS_PER_MEMBER = 4
 
 
 class CheckerAgent(BaseAgent):
@@ -139,6 +152,12 @@ class CheckerAgent(BaseAgent):
             transcript_paths=transcript_paths,
             artifact_paths=artifact_paths,
         )
+        provided_paths: list[Path | str] = [
+            *transcript_paths,
+            *artifact_paths,
+            *((revision.revision_file_path,) if revision.revision_file_path.is_file() else ()),
+            *operator_intent_paths,
+        ]
         prompt = self.workflow.render_role_prompt(SOCRATIC_CHALLENGE_TEMPLATE, context)
         return await self.ask(
             prompt,
@@ -147,6 +166,7 @@ class CheckerAgent(BaseAgent):
             validate=lambda item: validate_socratic_challenge(
                 item,
                 base_directory=target_session_dir,
+                provided_paths=provided_paths,
             ),
             retry_prompt=(
                 f"Read the listed primary files and submit 0 to 3 sharp questions via "
@@ -275,6 +295,9 @@ class CheckerAgent(BaseAgent):
             target_shared = (target_session_dir / "shared").resolve()
             target_profile = target_shared / "target_profile.md"
             runbook_path = target_shared / "experiment_runbook.md"
+            frontier_brief = (
+                target_session_dir / "explorations" / FRONTIER_BRIEF_FILENAME
+            ).resolve()
             intent_candidates = (
                 (target_shared / "operator_intent.md").resolve(),
                 (self.workflow.session_directory / "shared" / "operator_intent.md").resolve(),
@@ -283,11 +306,24 @@ class CheckerAgent(BaseAgent):
             principle_paths = [
                 str(path) for path in resolve_principle_paths(("eval", "ui_copy", "code_style"))
             ]
+            candidate_items = [
+                entry["item"]
+                for entry in candidates_ctx
+                if isinstance(entry["item"], ExplorationItem)
+            ]
+            relevant_pool_items, total_pool_item_count = select_relevant_pool_items(
+                target_pool, specs
+            )
+            relevant_conversations = filter_relevant_conversation_records(
+                conversation_records,
+                candidate_items,
+            )
             context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
                 "target_session_dir": target_session_dir.resolve(),
                 "exploration_database": target_pool.database_path.resolve(),
+                "frontier_brief_path": frontier_brief if frontier_brief.is_file() else None,
                 "candidates": candidates_ctx,
                 "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
                 "has_finish_claim": any(spec.is_finish for spec in specs),
@@ -301,8 +337,9 @@ class CheckerAgent(BaseAgent):
                     else None
                 ),
                 "principle_paths": principle_paths,
-                "conversation_records": dict(conversation_records or {}),
-                "pool_items": target_pool.list(),
+                "conversation_records": relevant_conversations,
+                "pool_items": relevant_pool_items,
+                "total_pool_item_count": total_pool_item_count,
                 "tool": PublicationCheck.tool_name,
             }
             prompt = merge_prompts(
@@ -470,3 +507,83 @@ def resolve_parent_workspaces(
             if patch_path.is_file():
                 resolved.append((parent_id, str(patch_path.resolve())))
     return resolved
+
+
+def select_relevant_pool_items(
+    pool: ExplorationPool,
+    specs: Sequence[PublicationCandidateSpec],
+) -> tuple[list[ExplorationItem], int]:
+    """Return bounded `O(1)` relevant pool nodes (`#0`, candidates, direct parents, frontier leaders, active siblings)."""
+    all_items = pool.list()
+    total_count = len(all_items)
+    if not all_items:
+        return [], 0
+    items_by_id = {
+        item.exploration_id: item for item in all_items if item.exploration_id is not None
+    }
+    relevant_ids: set[str] = set()
+    if BASELINE_ID in items_by_id:
+        relevant_ids.add(BASELINE_ID)
+    for spec in specs:
+        relevant_ids.add(spec.item_id)
+        candidate = items_by_id.get(spec.item_id)
+        if candidate is None:
+            continue
+        relevant_ids.update(candidate.parent_exploration_ids)
+        if candidate.provisioned_from_parent_id:
+            relevant_ids.add(candidate.provisioned_from_parent_id)
+    relevant_ids.update(frontier_leader_exploration_ids(pool))
+
+    active_siblings = [
+        item.exploration_id
+        for item in reversed(all_items)
+        if item.exploration_id is not None
+        and item.exploration_id not in relevant_ids
+        and item.status in ACTIVE_EXPLORATION_STATUSES
+    ][:MAX_RELEVANT_ACTIVE_SIBLINGS]
+    relevant_ids.update(active_siblings)
+
+    bounded = [item for item in all_items if item.exploration_id in relevant_ids]
+    return bounded, total_count
+
+
+def filter_relevant_conversation_records(
+    conversation_records: Mapping[str, tuple[str, Sequence[Path]]] | None,
+    candidate_items: Sequence[ExplorationItem],
+) -> dict[str, tuple[str, tuple[Path, ...]]]:
+    """Keep only active author and Experimenter transcript paths relevant to `candidate_items`."""
+    if not conversation_records:
+        return {}
+    target_names: set[str] = set()
+    for item in candidate_items:
+        if item.explorer_name:
+            target_names.add(item.explorer_name.strip())
+        if item.experimenter_name:
+            target_names.add(item.experimenter_name.strip())
+
+    def trim_paths(raw_paths: Sequence[Path]) -> tuple[Path, ...]:
+        existing = [path for path in raw_paths if isinstance(path, Path) and path.is_file()]
+        selected = existing if existing else [path for path in raw_paths if isinstance(path, Path)]
+        return tuple(selected[-MAX_TRANSCRIPTS_PER_MEMBER:])
+
+    matched: dict[str, tuple[str, tuple[Path, ...]]] = {}
+    if target_names:
+        for member_key, (state, raw_paths) in conversation_records.items():
+            short_name = member_key.rsplit("/", 1)[-1]
+            if member_key in target_names or short_name in target_names:
+                trimmed = trim_paths(raw_paths)
+                if trimmed:
+                    matched[member_key] = (state, trimmed)
+        if matched:
+            return matched
+
+    fallback: dict[str, tuple[str, tuple[Path, ...]]] = {}
+    for member_key, (state, raw_paths) in conversation_records.items():
+        if state == "retired":
+            continue
+        trimmed = trim_paths(raw_paths)
+        if trimmed:
+            fallback[member_key] = (state, trimmed)
+            if len(fallback) >= MAX_RELEVANT_FALLBACK_CONVERSATIONS:
+                break
+    return fallback

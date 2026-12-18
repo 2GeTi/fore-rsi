@@ -131,10 +131,10 @@ async def submit_exploration_item(
     chars or `3-8` English words using Arabic digits, without coined compound pileups or cryptic
     abbreviations), `description` (2-3 short everyday sentences without internal symbol dumps),
     `parent_exploration_ids` (ordered direct parent IDs where `parent_exploration_ids[0]` is the
-    primary parent whose checkout initializes the candidate workspace—for multi-parent merges, place
+    primary parent whose checkout initializes the candidate workspace; for multi-parent merges, place
     the chosen starting base first), `code_workspace_path` (absolute path for `#0`, or `null` to
     auto-allocate `<session>/workspaces/<id>-<name>`), `required_units` (minimum units required by
-    one candidate instance—`1` for single-device deliverables; `Experimenter` dynamically claims
+    one candidate instance: `1` for single-device deliverables; `Experimenter` dynamically claims
     extra idle units when parallelizing conditions), and `target_metrics`. For candidate branches
     (`#1+`), immediately CoW-provisions the isolated workspace from `parent_exploration_ids[0]` and
     returns `exploration_id`, `code_workspace_path`, `exploration_record_path`, and (during unified
@@ -641,9 +641,9 @@ async def submit_exploration_update(
         if parents_changed:
             old_p = ", ".join(f"#{pid}" for pid in exploration_item.parent_exploration_ids)
             new_p = ", ".join(f"#{pid}" for pid in effective_parents)
-            record += f"\n**Reconciled parents:** {old_p} -> {new_p}\n"
+            record += f"\nReconciled parents: {old_p} -> {new_p}\n"
         for parent_id, entry in parent_entries.items():
-            record += f"\n**Finding about parent #{parent_id}:**\n\n{entry}\n"
+            record += f"\nFinding about parent #{parent_id}:\n\n{entry}\n"
         if exploration_item.experiment_result is not None:
             if not experiment_spec:
                 raise ValueError(
@@ -879,7 +879,7 @@ async def switch_primary_parent(
             item_id,
             update_fields,
             record_entry=(
-                f"\n**Primary parent switched to `#{new_primary_id}`** "
+                f"\nPrimary parent switched to `#{new_primary_id}` "
                 f"(parents: {prior_parents} -> {updated_parents}): {clean_reason}\n"
             ),
         )
@@ -913,8 +913,8 @@ async def submit_next_action(
     assigned `conclusion` `.md` file before calling this tool; pass a 1-2 sentence plain-language
     `analysis_summary`, `adopted_conditions` (`valid`-measured conditions where this node improves
     target metrics over `#0` and the frontier, or `[]` when banking any verified non-metric
-    milestone—such as `shared/` evaluation/diagnostic infrastructure, a verified conceptual or
-    theoretical paradigm, or a clean component/architectural foundation—without overwriting
+    milestone (such as `shared/` evaluation/diagnostic infrastructure, a verified conceptual or
+    theoretical paradigm, or a clean component/architectural foundation) without overwriting
     `best_value`), `publish` (`true` to promote any verified, durable milestone into `mature` via
     batch Checker review, `false` to self-retire), and `action`.
     """
@@ -1003,7 +1003,7 @@ async def submit_next_action(
             publish=publish,
             conclusion_markdown=conclusion_record,
         )
-        record = f"\n**Next action — {action}:** {analysis_summary}\n"
+        record = f"\nNext action ({action}): {analysis_summary}\n"
         if conclusion_record:
             record += f"\n{conclusion_record}\n"
         update_fields: dict[str, object] = {

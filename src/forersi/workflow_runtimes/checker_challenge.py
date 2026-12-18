@@ -19,6 +19,7 @@ from typing import ClassVar
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
+from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
 
 __all__ = [
@@ -102,8 +103,9 @@ def validate_socratic_challenge(
     *,
     base_directory: Path | None = None,
     max_questions: int = MAX_CHALLENGE_QUESTIONS,
+    provided_paths: Sequence[Path | str] | None = None,
 ) -> SocraticChallengeDecision:
-    """Validate bounded question count (`0..max_questions`) and real inspected file paths."""
+    """Validate bounded question count (`0..max_questions`) and real non-report primary inspected paths."""
     cleaned_questions = [item.strip() for item in decision.questions if item and item.strip()]
     if len(cleaned_questions) > max_questions:
         raise ToolError(
@@ -124,6 +126,21 @@ def validate_socratic_challenge(
         raise ToolError(
             "Inspect at least one real primary file on disk (transcript, task file, diff, or "
             "artifact) and list its path in `inspected_paths` before submitting."
+        )
+    require_non_report = True
+    if provided_paths is not None:
+        existing_provided = normalize_existing_paths(
+            provided_paths,
+            base_directory=base_directory,
+        )
+        if existing_provided and not filter_non_report_primary_paths(existing_provided):
+            require_non_report = False
+    if require_non_report and not filter_non_report_primary_paths(verified_paths):
+        raise ToolError(
+            "Inspect at least one raw primary source on disk (transcript, task specification, "
+            "source file, diff, or raw artifact, not only derived summaries like report.md, "
+            "record.md, frontier_brief.md, or experiment_report.md) and list its path in "
+            "`inspected_paths` before submitting."
         )
     return decision.model_copy(
         update={
@@ -151,7 +168,11 @@ def format_challenge_injection(
     return "\n".join(lines)
 
 
-def normalize_existing_paths(raw_paths: Sequence[Path | str]) -> list[str]:
+def normalize_existing_paths(
+    raw_paths: Sequence[Path | str],
+    *,
+    base_directory: Path | None = None,
+) -> list[str]:
     """Return deduplicated resolved strings for paths that currently exist on disk."""
     resolved_paths: list[str] = []
     seen: set[str] = set()
@@ -160,6 +181,8 @@ def normalize_existing_paths(raw_paths: Sequence[Path | str]) -> list[str]:
         if not raw_text:
             continue
         candidate = Path(raw_text).expanduser()
+        if not candidate.is_absolute() and base_directory is not None:
+            candidate = base_directory / candidate
         if candidate.exists():
             normalized = str(candidate.resolve())
             if normalized not in seen:

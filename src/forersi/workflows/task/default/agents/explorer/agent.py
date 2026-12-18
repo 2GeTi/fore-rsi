@@ -276,10 +276,6 @@ class ExplorerAgent(BaseAgent):
         self.current_exploration_item_id = exploration_item_id
         self.submitted_evaluation_mode = None
         self.turn_submitted_update_id = None
-        ancestors = sorted(
-            self.workflow.exploration_pool.ancestor_ids(exploration_item_id),
-            key=lambda key: (0, int(key)) if key.isdecimal() else (1, key),
-        )
         return await self.request_step(
             "exploration",
             submit_exploration_update,
@@ -287,7 +283,6 @@ class ExplorerAgent(BaseAgent):
             spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
             feedback=feedback,
             exploration_item_id=exploration_item_id,
-            ancestor_ids=ancestors,
         )
 
     async def conclude_exploration(
@@ -330,7 +325,7 @@ class ExplorerAgent(BaseAgent):
         Step execution flow:
             clear stale `.md` draft(s) --> render prompt with task, cache, pool item & `.md` paths
                 --> `request_submission` (keeps `.md` draft files intact across validation retries)
-                --> unlink consumed `.md` draft(s) on success & clear draft pointers on exit
+                --> unlink `.md` draft(s) and clear draft pointers on exit (success, non-submission, or error)
         """
         name = tool.__name__
         self.drafts_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -461,7 +456,6 @@ class ExplorerAgent(BaseAgent):
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.record_draft_path = record_draft_path
         self.spec_draft_path = spec_draft_path
-        submitted = False
         retry_note: str
         if not alternatives:
             retry_note = (
@@ -482,23 +476,21 @@ class ExplorerAgent(BaseAgent):
                 f"and call one of: {choice_list}."
             )
         try:
-            submitted = await self.request_submission(
+            return await self.request_submission(
                 prompt,
                 expected,
                 retry_prompt=retry_note,
                 is_step_complete=is_step_complete,
             )
-            return submitted
         finally:
             active_record_draft = self.record_draft_path
             active_spec_draft = self.spec_draft_path
             self.record_draft_path = None
             self.spec_draft_path = None
-            if submitted:
-                record_draft_path.unlink(missing_ok=True)
-                if spec_draft_path is not None:
-                    spec_draft_path.unlink(missing_ok=True)
-                if active_record_draft is not None and active_record_draft != record_draft_path:
-                    active_record_draft.unlink(missing_ok=True)
-                if active_spec_draft is not None and active_spec_draft != spec_draft_path:
-                    active_spec_draft.unlink(missing_ok=True)
+            record_draft_path.unlink(missing_ok=True)
+            if spec_draft_path is not None:
+                spec_draft_path.unlink(missing_ok=True)
+            if active_record_draft is not None and active_record_draft != record_draft_path:
+                active_record_draft.unlink(missing_ok=True)
+            if active_spec_draft is not None and active_spec_draft != spec_draft_path:
+                active_spec_draft.unlink(missing_ok=True)

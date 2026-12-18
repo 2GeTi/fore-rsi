@@ -6,7 +6,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 Implement item {{ exploration_item.exploration_id }}, {{ exploration_item.name }}, under `{{ task_file }}`.
 
 {{ exploration_item.description }}
-Parents: {{ exploration_item.parent_exploration_ids | tojson }}{% if parent_workspaces is defined and parent_workspaces %} ({% for pid, pws in parent_workspaces %}`#{{ pid }}`: `{{ pws }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %} | Ancestors: {{ ancestor_ids | tojson }}{% if provisioned_from_parent_id is defined and provisioned_from_parent_id %} | Provisioned workspace base: `#{{ provisioned_from_parent_id }}`{% endif %}
+Parents: {{ exploration_item.parent_exploration_ids | tojson }}{% if parent_workspaces is defined and parent_workspaces %} ({% for pid, pws in parent_workspaces %}`#{{ pid }}`: `{{ pws }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}{% if provisioned_from_parent_id is defined and provisioned_from_parent_id %} | Provisioned workspace base: `#{{ provisioned_from_parent_id }}`{% endif %}
 {% if primary_parent_fallback is defined and primary_parent_fallback %}WARNING: Requested primary parent `#{{ primary_parent_id }}` had no usable checkout; `{{ exploration_item.code_workspace_path }}` fell back to `#{{ provisioned_from_parent_id }}`. Verify whether your merge plan still holds, or call `switch_primary_parent` before editing.
 {% endif %}Writable workspace: `{{ exploration_item.code_workspace_path }}` | Working record (read-only): `{{ exploration_record_path }}`
 Frontier brief: `{{ frontier_brief_path }}` | Target profile: `{{ target_profile_path }}` | Runbook: `{{ runbook_path }}` | Shared directory: `{{ shared_directory }}` | Pool: `{{ pool_directory }}`

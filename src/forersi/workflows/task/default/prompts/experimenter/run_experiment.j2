@@ -32,8 +32,8 @@ Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations
 {% endif %}{% if queued_experiments %}Other queued items: {{ queued_experiments | tojson }}
 {% endif %}{% if comparison_catalog %}Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}
 {% endif %}{% if is_menu and calibration_ledger is defined and calibration_ledger %}
-Recent Experimenter calibration (predicted% vs actual% vs `#0`; use this to avoid systematic overestimation):
-{% for cal in calibration_ledger %}- `#{{ cal.exploration_id }}` ({{ cal.assessor }}): predicted `{{ cal.predicted_pct }}%` vs actual `{{ cal.actual_vs_baseline_pct if cal.actual_vs_baseline_pct is not none else "unmeasured" }}%`{% if cal.error_pct is not none %} (error `{{ cal.error_pct }}%`){% endif %}
+Recent Experimenter calibration (predicted% vs actual% vs snapshotted frontier; use this to avoid systematic overestimation):
+{% for cal in calibration_ledger %}- `#{{ cal.exploration_id }}` ({{ cal.assessor }}): predicted `{{ cal.predicted_pct }}%` vs actual `{{ cal.actual_vs_frontier_pct if cal.actual_vs_frontier_pct is not none else "unmeasured" }}%`{% if cal.error_pct is not none %} (error `{{ cal.error_pct }}%`){% endif %}
 {% endfor %}{% endif %}
 {% if is_menu %}
 ### Pending Candidate Menu (ordered strictly by Experimenter `assessed` gain; Explorer self-claims are deliberately withheld to prevent anchoring)

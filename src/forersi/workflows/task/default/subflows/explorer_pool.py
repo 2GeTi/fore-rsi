@@ -133,6 +133,8 @@ class ExplorerSlot:
     working_focus: str | None = None
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
+    last_stagnation_challenge_streak: int = 0
+    last_retry_challenge_key: tuple[str, int] | None = None
     consecutive_aborted_rounds: int = 0
     transient_recoveries: int = 0
     paused_error: AgentTransientTurnError | None = None
@@ -162,6 +164,7 @@ class ExplorerSlot:
         self.continuation_candidate_measurements_snapshot = None
         self.continuation_candidate_adopted_conditions = None
         self.working_focus = None
+        self.last_retry_challenge_key = None
 
     def enter_implement(
         self,
@@ -222,6 +225,7 @@ class ExplorerSlot:
         self.finish_review_attempts = 0
         self.consecutive_aborted_rounds = 0
         self.round_started_at = None
+        self.last_retry_challenge_key = None
 
     def clear_pause(self) -> None:
         """Clear transient pause error state on this slot."""
@@ -411,7 +415,7 @@ class ExplorerPoolBase:
         exp_subflow = getattr(self.workflow, "experiments", None)
         if exp_subflow is None:
             return True
-        if self.workflow.needs_runbook_study() and exp_subflow.runbook_study_in_progress:
+        if exp_subflow.runbook_study_in_progress:
             return False
         waiting = len(exp_subflow.unassigned_waiting_ids)
         if waiting == 0:
@@ -1041,16 +1045,13 @@ class ExplorerPoolBase:
 
     async def wait_for_signal(
         self,
-        state_changed: asyncio.Event,
-        extra_event: asyncio.Event,
-        *,
+        *events: asyncio.Event,
         timeout: float | None = None,
     ) -> None:
-        """Wait until `state_changed`, `extra_event`, or optional `timeout` fires."""
-        waiters = (
-            asyncio.create_task(state_changed.wait()),
-            asyncio.create_task(extra_event.wait()),
-        )
+        """Wait until any `events` fire or optional `timeout` elapses."""
+        if not events:
+            return
+        waiters = tuple(asyncio.create_task(event.wait()) for event in events)
         try:
             await asyncio.wait(
                 waiters,
@@ -1855,7 +1856,9 @@ class ExplorerPoolBase:
             len(explorers), self.explorer_pool_quota()
         )
         self.wake_dispatcher()
-        if scheduler.exhausted_models and hasattr(self.workflow, "experiments"):
+        if (scheduler.exhausted_models or scheduler.exhausted_harnesses) and hasattr(
+            self.workflow, "experiments"
+        ):
             self.workflow.experiments.schedule_team_recovery()
             self.workflow.experiments.dispatch_requested.set()
 

@@ -39,7 +39,6 @@ from .experiment_leases import (
     reusable_member_units,
 )
 from .experiment_tracking import (
-    EXTERNAL_CAPACITY_BACKOFF_SECONDS,
     MIN_CHECK_INTERVAL_SECONDS,
     PROCESS_TREE_STALL_SECONDS,
     ExperimentEntry,
@@ -53,9 +52,11 @@ if TYPE_CHECKING:
 
 __all__ = [
     "adopt_interrupted_runs",
+    "adopt_interrupted_runs_async",
     "discard_experimenter_member",
     "failover_exhausted_experimenter",
     "reconcile_experiment_ownership",
+    "reconcile_experiment_ownership_async",
     "record_fast_shutdown_interruption",
     "recover_transient_experimenter",
     "requeue_saved_experiment",
@@ -83,9 +84,15 @@ def restore_from_checkpoint(
         item_id: hint.model_copy(deep=True)
         for item_id, hint in checkpoint.experiment_queue_hints.items()
     }
-    subflow.calibration_history = [
-        dict(entry) for entry in checkpoint.experiment_calibration_history[-12:]
-    ]
+    normalized_calibration: list[dict[str, object]] = []
+    for entry in checkpoint.experiment_calibration_history[-12:]:
+        row = dict(entry)
+        if "actual_vs_frontier_pct" not in row and "actual_vs_baseline_pct" in row:
+            row["actual_vs_frontier_pct"] = row.pop("actual_vs_baseline_pct")
+        else:
+            row.pop("actual_vs_baseline_pct", None)
+        normalized_calibration.append(row)
+    subflow.calibration_history = normalized_calibration
     priority_owners = {
         entry.owner for entry in checkpoint.interrupted_runs.values() if entry.owner is not None
     }
@@ -103,7 +110,13 @@ def restore_from_checkpoint(
     subflow.saved_experimenter_names = deque(ordered_names)
 
 
-def reconcile_experiment_ownership(subflow: ExperimentSubflow, now: float) -> None:
+def reconcile_experiment_ownership(
+    subflow: ExperimentSubflow,
+    now: float,
+    *,
+    precomputed_fingerprints: dict[str, str | None] | None = None,
+    refresh_pids: bool = True,
+) -> None:
     """Restore missing completion watchers and recover abandoned team measurements.
 
     SQLite experimenting --> missing owner or missed check without a live PID
@@ -160,7 +173,7 @@ def reconcile_experiment_ownership(subflow: ExperimentSubflow, now: float) -> No
             continue
         if not entry.is_active_assignment:
             continue
-        reason = check_experiment_progress(subflow, entry, now)
+        reason = check_experiment_progress(subflow, entry, now, refresh_pids=refresh_pids)
         if reason is None:
             continue
 
@@ -180,13 +193,83 @@ def reconcile_experiment_ownership(subflow: ExperimentSubflow, now: float) -> No
                 resources_released=False,
             )
         logger.warning("Recovering experiment #{}: {}", item_id, reason)
-        subflow.finish_measurement(item_id, report)
+        if precomputed_fingerprints is not None and item_id in precomputed_fingerprints:
+            subflow.finish_measurement(
+                item_id,
+                report,
+                measured_workspace_fingerprint=precomputed_fingerprints[item_id],
+                fingerprint_checked=True,
+            )
+        else:
+            subflow.finish_measurement(item_id, report)
         subflow.dispatch_requested.set()
         workflow.save_checkpoint()
 
 
+async def reconcile_experiment_ownership_async(subflow: ExperimentSubflow, now: float) -> None:
+    """Async variant of `reconcile_experiment_ownership` that offloads PID probes and workspace fingerprints."""
+    workflow = subflow.workflow
+    revision = workflow.task.current_task
+    if workflow.shutting_down or workflow.task.should_stop or revision is None:
+        return
+    roles = workflow.effective_team_roles(revision.task_submission.agent_team.roles)
+    if not roles.get(ExperimenterAgent.role_name):
+        return
+    await subflow.refresh_active_run_pids_async(now)
+    precomputed: dict[str, str | None] = {}
+    for item in subflow.exploration_pool.list(statuses=("experimenting",)):
+        item_id = item.exploration_id
+        if item_id is None:
+            continue
+        entry = subflow.entries.get(item_id)
+        if entry is not None and (entry.mode != "team" or not entry.is_active_assignment):
+            continue
+        report_path = subflow.exploration_pool.item_file(
+            item_id, EXPERIMENT_REPORT_FILENAME, name=item.name
+        )
+        if not report_path.is_file():
+            continue
+        if entry is None:
+            if not (item.cleanup_pending and item.experiment_result is not None):
+                precomputed[item_id] = await subflow.compute_item_workspace_fingerprint(item_id)
+            continue
+        owner_lost = (
+            entry.owner is None
+            or entry.owner not in subflow.members
+            or entry.owner.state in (AgentState.RETIRED, AgentState.FAILED)
+        )
+        run = entry.running
+        overdue = (
+            entry.owner not in subflow.busy_members
+            and (
+                (
+                    run is None
+                    and entry.started_at is not None
+                    and now >= entry.started_at + PROCESS_TREE_STALL_SECONDS
+                )
+                or (
+                    run is not None
+                    and not run.is_pid_alive()
+                    and now >= run.next_check_at + PROCESS_TREE_STALL_SECONDS
+                )
+            )
+        )
+        if owner_lost or overdue:
+            precomputed[item_id] = await subflow.compute_item_workspace_fingerprint(item_id)
+    reconcile_experiment_ownership(
+        subflow,
+        now,
+        precomputed_fingerprints=precomputed or None,
+        refresh_pids=False,
+    )
+
+
 def check_experiment_progress(
-    subflow: ExperimentSubflow, entry: ExperimentEntry, now: float
+    subflow: ExperimentSubflow,
+    entry: ExperimentEntry,
+    now: float,
+    *,
+    refresh_pids: bool = True,
 ) -> str | None:
     """Request an independent check for a stall. Return a reason only for interrupted runs."""
     owner = entry.owner
@@ -211,8 +294,9 @@ def check_experiment_progress(
         return None
     elif run.pid is None:
         # A remote job can still produce artifacts during an overdue check.
-        artifacts, estimate = subflow.item_artifacts_and_estimate(entry.exploration_id)
-        run.refresh_pid(now, artifacts_dir=artifacts, estimated_seconds=estimate)
+        if refresh_pids:
+            artifacts, estimate = subflow.item_artifacts_and_estimate(entry.exploration_id)
+            run.refresh_pid(now, artifacts_dir=artifacts, estimated_seconds=estimate)
         if not run.stall_wake_count and now < run.last_activity_at + PROCESS_TREE_STALL_SECONDS:
             return None
     return "Experimenter missed the scheduled check and no live local PID was found."
@@ -405,7 +489,11 @@ def requeue_saved_experiment(
     return completion
 
 
-def adopt_interrupted_runs(subflow: ExperimentSubflow) -> None:
+def adopt_interrupted_runs(
+    subflow: ExperimentSubflow,
+    *,
+    precomputed_fingerprints: dict[str, str | None] | None = None,
+) -> None:
     """Bind resume-pinned entries to live Experimenters, re-attach live PIDs, and pin leases.
 
     Called by `prepare_experiment_team` after `resize_team` so active processes and cleanup
@@ -579,7 +667,15 @@ def adopt_interrupted_runs(subflow: ExperimentSubflow) -> None:
                         claimed_units.update(valid_units)
                 entry.owner = owner
                 entry.resume_pin = None
-                subflow.finish_measurement(item_id, disk_report)
+                if precomputed_fingerprints is not None and item_id in precomputed_fingerprints:
+                    subflow.finish_measurement(
+                        item_id,
+                        disk_report,
+                        measured_workspace_fingerprint=precomputed_fingerprints[item_id],
+                        fingerprint_checked=True,
+                    )
+                else:
+                    subflow.finish_measurement(item_id, disk_report)
                 continue
 
         saved.owner = owner.get_full_name()
@@ -594,6 +690,25 @@ def adopt_interrupted_runs(subflow: ExperimentSubflow) -> None:
                 ),
                 branch_stop_reason=None,
             )
+
+
+async def adopt_interrupted_runs_async(subflow: ExperimentSubflow) -> None:
+    """Async variant of `adopt_interrupted_runs` that precomputes recovered report fingerprints off-thread."""
+    precomputed: dict[str, str | None] = {}
+    for entry in subflow.entries.values():
+        if entry.mode != "team" or entry.resume_pin is None:
+            continue
+        item = subflow.exploration_pool.get(entry.exploration_id)
+        report_file = subflow.exploration_pool.item_file(
+            entry.exploration_id,
+            EXPERIMENT_REPORT_FILENAME,
+            name=item.name,
+        )
+        if report_file.is_file():
+            precomputed[entry.exploration_id] = await subflow.compute_item_workspace_fingerprint(
+                entry.exploration_id
+            )
+    adopt_interrupted_runs(subflow, precomputed_fingerprints=precomputed or None)
 
 
 def record_fast_shutdown_interruption(
@@ -648,6 +763,7 @@ async def discard_experimenter_member(
     """Detach `member` from `ExperimentSubflow` state and close its workgroup pane cleanly."""
     subflow.busy_members.discard(member)
     subflow.member_capacity.pop(member, None)
+    subflow.member_retry_not_before.pop(member, None)
     detach_member_warm_ownership(subflow, member)
     clear_member_deferrals(subflow, member)
     if member in subflow.members:
@@ -684,7 +800,7 @@ async def failover_exhausted_experimenter(
             entry.resume_pin.owner = None
 
     await discard_experimenter_member(subflow, member, clear_saved_name=True)
-    subflow.schedule_team_recovery()
+    subflow.schedule_team_recovery(clear_backoff=True)
     subflow.workflow.save_checkpoint()
     subflow.dispatch_requested.set()
     logger.warning(
@@ -699,19 +815,25 @@ async def recover_transient_experimenter(
     member: ExperimenterAgent,
     error: AgentTransientTurnError,
 ) -> None:
-    """Keep a healthy Experimenter and its active PIDs in place across transient turn errors."""
+    """Keep a healthy Experimenter and its active PIDs in place across transient turn errors with exponential backoff."""
     if subflow.consecutive_team_failures >= subflow.workflow.config.max_attempts:
         subflow.workflow.shutting_down = True
         raise error
     subflow.consecutive_team_failures += 1
-    backoff_until = monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS
+    backoff_seconds = subflow.next_team_recovery_backoff()
+    backoff_until = monotonic() + backoff_seconds
 
     if member.state != AgentState.FAILED:
+        subflow.member_retry_not_before[member] = max(
+            subflow.member_retry_not_before.get(member, 0.0),
+            backoff_until,
+        )
         for item_id, entry in tuple(subflow.entries.items()):
             if not entry.is_active_assignment or entry.owner is not member:
                 continue
             if entry.phase == "running" and entry.running is not None:
                 entry.running.next_check_at = max(entry.running.next_check_at, backoff_until)
+                entry.retry_not_before = max(entry.retry_not_before, backoff_until)
             else:
                 record_fast_shutdown_interruption(subflow, item_id, fallback_owner=member)
                 entry.retry_not_before = max(entry.retry_not_before, backoff_until)
@@ -719,10 +841,12 @@ async def recover_transient_experimenter(
         subflow.workflow.save_checkpoint()
         subflow.dispatch_requested.set()
         logger.warning(
-            "Transient runtime failure on {} (recovery {}/{}); keeping warm session and active runs in place: {}",
+            "Transient runtime failure on {} (recovery {}/{}; backing off {:.0f}s); "
+            "keeping warm session and active runs in place: {}",
             member.get_full_name(),
             subflow.consecutive_team_failures,
             subflow.workflow.config.max_attempts,
+            backoff_seconds,
             error,
         )
         return
@@ -730,19 +854,22 @@ async def recover_transient_experimenter(
     for item_id, entry in tuple(subflow.entries.items()):
         if entry.is_active_assignment and entry.owner is member:
             record_fast_shutdown_interruption(subflow, item_id, fallback_owner=member)
+            entry.retry_not_before = max(entry.retry_not_before, backoff_until)
 
     saved_name = member.agent_name
     await discard_experimenter_member(subflow, member)
     if saved_name not in subflow.saved_experimenter_names:
         subflow.saved_experimenter_names.appendleft(saved_name)
-    subflow.schedule_team_recovery()
+    subflow.schedule_team_recovery(backoff_seconds=backoff_seconds)
     subflow.workflow.save_checkpoint()
     subflow.dispatch_requested.set()
     logger.warning(
-        "Transient runtime failure on {} (recovery {}/{}); preserving active runs and reopening saved session: {}",
+        "Transient runtime failure on {} (recovery {}/{}; backing off {:.0f}s); "
+        "preserving active runs and reopening saved session: {}",
         member.get_full_name(),
         subflow.consecutive_team_failures,
         subflow.workflow.config.max_attempts,
+        backoff_seconds,
         error,
     )
 

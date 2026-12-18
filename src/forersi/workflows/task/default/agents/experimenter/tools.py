@@ -44,8 +44,8 @@ async def assess_queued_experiment(
     """Record or update your independent pre-experiment expected frontier gain (`%`) for a queued candidate.
 
     Inspect the candidate's actual workspace code/diff, `record.md` offline probe outputs, and
-    `target_profile.md` bottleneck shares—never trusting an Explorer's unverified self-claim
-    blindly—then record your estimated percentage improvement (`> 0` when expected either to
+    `target_profile.md` bottleneck shares (never trusting an Explorer's unverified self-claim
+    blindly), then record your estimated percentage improvement (`> 0` when expected either to
     advance the measured frontier directly OR to land a verified higher-ceiling architectural,
     component, or turnaround stepping stone that unlocks larger compounding gains via in-node
     refinement or sibling synthesis; `<= 0` when trapped in a low-ceiling tweak or dominated with
@@ -119,6 +119,25 @@ async def return_queued_experiment(
     if in_step:
         experimenter.require_tool_submission(return_queued_experiment.__name__, allow_multiple=True)
     try:
+        challenge_note = (
+            await experimenter.workflow.experiments.maybe_challenge_unilateral_retirement(
+                experimenter,
+                exploration_id,
+                reason,
+                retire=retire,
+                resources_released=resources_released,
+                disposition=disposition,
+            )
+        )
+        if challenge_note:
+            clean_id = exploration_id.strip().lstrip("#")
+            effective_disposition = disposition or ("retire" if retire else "bounce")
+            raise ToolError(
+                f"{challenge_note}\n\n"
+                f"Verify these premise questions against primary code and artifacts before closing #{clean_id}. "
+                f"If the branch should still be {effective_disposition}d after verification, call "
+                f"`return_queued_experiment` again; otherwise claim or assess it."
+            )
         result = experimenter.workflow.experiments.return_member_queued_experiment(
             experimenter,
             exploration_id,
@@ -152,7 +171,7 @@ async def set_experiment_resources(
     Units in the shared free pool (`free_resources`) can be claimed directly in a single call
     without messaging teammates; units leased by another Experimenter or awaiting cleanup cannot
     be claimed until released. Pass `exploration_id` explicitly whenever multiple unsettled
-    experiments are active on your session. `resource_ids` cannot be empty—to defer an unstarted
+    experiments are active on your session. `resource_ids` cannot be empty; to defer an unstarted
     item and return its leased units to the shared pool, call
     `track_experiment(..., state="waiting_for_capacity")`.
     """
@@ -180,7 +199,7 @@ async def set_experiment_capacity(
     backpressure immediately reflect actual hardware capacity.
 
     Dedicated free units in `free_resources` wake idle Experimenters automatically once your
-    foreground turn settles—you do NOT need to call this tool to claim queued work onto free pool
+    foreground turn settles; you do NOT need to call this tool to claim queued work onto free pool
     units, and `accept_additional=False` (with `pause_member=False`) never blocks free-unit waves.
     Call `set_experiment_capacity(accept_additional=True, reason=...)` when an active background run
     leaves sufficient headroom on your already-leased unit(s) to multiplex 1 concurrent 1-unit item

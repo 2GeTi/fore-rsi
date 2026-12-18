@@ -129,8 +129,9 @@ async def initialize_explorers(subflow: ExplorationSubflow) -> None:
                         cfg = slot.explorer.agent_runtime.agent_config
                         if (
                             slot.explorer.state == AgentState.FAILED
-                            or (canonical_harness_name(cfg.harness), cfg.model)
-                            in workflow.agent_scheduler.exhausted_models
+                            or workflow.agent_scheduler.is_pair_exhausted(
+                                canonical_harness_name(cfg.harness), cfg.model
+                            )
                         ):
                             await subflow.discard_slot_member(slot)
                     workflow.save_checkpoint()
