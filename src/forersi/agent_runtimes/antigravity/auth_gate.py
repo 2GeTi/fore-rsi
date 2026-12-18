@@ -18,7 +18,6 @@ lightweight `agy models` probe (which never opens a browser):
 from __future__ import annotations
 
 import asyncio
-import errno
 import json
 import os
 import re
@@ -26,7 +25,7 @@ import time
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import Literal
 from weakref import WeakKeyDictionary
 
 from loguru import logger
@@ -36,7 +35,7 @@ from forersi.agent_runtimes.authentication import (
     run_auth_probe,
 )
 from forersi.config import user_state_dir
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
 
 __all__ = [
     "AGY_AUTH_POLL_INTERVAL_SECONDS",
@@ -45,6 +44,7 @@ __all__ = [
     "AGY_AUTH_WAIT_TIMEOUT_SECONDS",
     "AGY_HEADLESS_AUTH_LOCK_FILENAME",
     "AGY_HEADLESS_AUTH_STATE_FILENAME",
+    "agy_probe_environment",
     "ensure_agy_headless_auth",
     "has_fresh_agy_auth_stamp",
     "has_unauthenticated_agy_auth_stamp",
@@ -200,20 +200,24 @@ def is_agy_models_table_output(returncode: int, stdout: str, stderr: str) -> boo
     return False
 
 
+def agy_probe_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """Keep inherited IDE servers and workflow hooks out of standalone account queries."""
+    return {
+        key: value
+        for key, value in environment.items()
+        if not key.startswith(("ANTIGRAVITY_", "FORERSI_AGY_"))
+    }
+
+
 async def probe_agy_account_status(
     executable: Path,
     environment: Mapping[str, str],
 ) -> Literal["ok", "unauthenticated", "timeout"]:
     """Run `agy models` non-interactively and distinguish sign-in status from RPC timeouts."""
-    clean_env = {
-        key: value
-        for key, value in environment.items()
-        if not key.startswith("ANTIGRAVITY_") and not key.startswith("FORERSI_AGY_")
-    }
     try:
         returncode, stdout, stderr = await run_auth_probe(
             [str(executable), "models"],
-            environment=clean_env,
+            environment=agy_probe_environment(environment),
             timeout_seconds=AGY_AUTH_PROBE_TIMEOUT_SECONDS,
         )
     except TimeoutError:
@@ -288,41 +292,6 @@ async def acquire_agy_auth_singleflight(
                 unlock_file(handle)
             with suppress(OSError):
                 handle.close()
-
-
-def try_lock_file_nonblocking(handle: BinaryIO) -> bool:
-    """Attempt a non-blocking exclusive OS lock on `handle`, returning `False` when contended."""
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-        else:
-            import fcntl
-
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError as error:
-        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-            return False
-        if os.name == "nt":
-            return False
-        raise
-
-
-def unlock_file(handle: BinaryIO) -> None:
-    """Release an exclusive OS lock previously acquired by `try_lock_file_nonblocking`."""
-    with suppress(OSError):
-        if os.name == "nt":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-        else:
-            import fcntl
-
-            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 async def sleep_until_next_poll(

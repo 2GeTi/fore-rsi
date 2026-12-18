@@ -9,6 +9,7 @@ import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, cast
 
 from forersi.agent_runtimes import canonical_harness_name
@@ -17,6 +18,7 @@ from forersi.agent_runtimes.account_profiles import (
     auto_snapshot_current_profile,
     inspect_local_harness_account,
 )
+from forersi.agent_runtimes.quota_monitor import AccountQuota
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
@@ -24,6 +26,7 @@ from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .agent_team_graph import QuotaNoticeSnapshot
+from .detail_widgets import display_cell_len
 from .i18n import COLOR_AMBER, COLOR_GREEN, PauseDiagnostic, display_harness_badge
 
 COLOR_SLATE = "#64748b"
@@ -35,6 +38,7 @@ __all__ = [
     "HarnessAccountStatus",
     "build_interactive_login_script",
     "count_active_role_slots",
+    "format_account_quota",
     "format_allocation_spec",
     "format_duration_input",
     "format_token_input",
@@ -552,6 +556,48 @@ def mask_email_short(email: str) -> str:
     keep_length = max(8, 33 - len(domain_part) - 2)
     prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
     return f"{prefix}@{domain_part}"
+
+
+def format_account_quota(quota: AccountQuota, *, is_zh: bool) -> str:
+    """Align local timestamps and native units under each account, including CJK labels."""
+    checked = datetime.fromtimestamp(quota.checked).strftime("%H:%M")
+    rows = []
+    for row in quota.readings:
+        pool = row.pool
+        if pool in ("codex", "claude"):
+            pool = ""
+        elif pool.startswith(("gemini-", "3p-")):
+            pool = "Gemini" if pool.startswith("gemini-") else "Claude/GPT"
+        duration = ""
+        if minutes := row.minutes:
+            if minutes % 1440 == 0:
+                duration = f"{minutes // 1440}天" if is_zh else f"{minutes // 1440}d"
+            elif minutes % 60 == 0:
+                duration = f"{minutes // 60}小时" if is_zh else f"{minutes // 60}h"
+            else:
+                duration = f"{minutes}分钟" if is_zh else f"{minutes}m"
+        if row.unit == "%":
+            amount = f"{row.remaining:g}%"
+        else:
+            balance_text = f"{row.remaining:,.8f}".rstrip("0").rstrip(".")
+            amount = f"{balance_text} {row.unit}"
+        balance = f"剩余 {amount}" if is_zh else f"{amount} left"
+        reset = ""
+        if row.resets_at:
+            stamp = datetime.fromtimestamp(row.resets_at).strftime("%m-%d %H:%M")
+            reset = f"{stamp} 重置" if is_zh else f"reset {stamp}"
+        rows.append(
+            (pool, duration, balance, reset, f"查询于 {checked}" if is_zh else f"checked {checked}")
+        )
+    widths = [max(map(display_cell_len, column)) for column in zip(*rows, strict=True)]
+    return "\n".join(
+        "  ".join(
+            cell + " " * (width - display_cell_len(cell))
+            for cell, width in zip(row, widths, strict=True)
+            if width
+        )
+        for row in rows
+    )
 
 
 def format_signed_in_badge(

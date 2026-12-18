@@ -3,6 +3,7 @@
 
 """Git-root path resolution and atomic owner-only (`0700`) UTF-8 file writes."""
 
+import errno
 import os
 import shutil
 import stat
@@ -11,6 +12,7 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import BinaryIO
 
 __all__ = [
     "prune_covered_directories",
@@ -18,6 +20,8 @@ __all__ = [
     "replace_path",
     "resolve_project_path",
     "stage_runtime_asset",
+    "try_lock_file_nonblocking",
+    "unlock_file",
     "write_private_bytes",
     "write_private_text",
 ]
@@ -236,3 +240,38 @@ def remove_directory_tree(path: Path, *, ignore_errors: bool = False) -> None:
     except OSError:
         if not ignore_errors:
             raise
+
+
+def try_lock_file_nonblocking(handle: BinaryIO) -> bool:
+    """Attempt a non-blocking exclusive OS lock on `handle`, returning `False` when contended."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            return False
+        if os.name == "nt":
+            return False
+        raise
+
+
+def unlock_file(handle: BinaryIO) -> None:
+    """Release an exclusive OS lock previously acquired by `try_lock_file_nonblocking`."""
+    with suppress(OSError):
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_UN)

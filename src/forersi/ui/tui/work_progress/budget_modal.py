@@ -16,13 +16,14 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from time import time
 from typing import ClassVar
 
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, ItemGrid, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
@@ -33,11 +34,13 @@ from forersi.agent_runtimes.account_profiles import (
     SavedAccountProfile,
     activate_account_profile,
     auto_snapshot_current_profile,
+    claude_account_path,
     list_account_profiles,
     read_json_dict,
     save_current_account_profile,
 )
 from forersi.agent_runtimes.installation import find_installed_cli
+from forersi.agent_runtimes.quota_monitor import refresh_account
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
@@ -46,6 +49,7 @@ from forersi.agent_runtimes.usage import (
     format_usd,
 )
 from forersi.config import (
+    AgentConfig,
     UiLanguage,
     WorkflowConfig,
     user_state_dir,
@@ -73,6 +77,7 @@ from .budget_specs import (
     HarnessAccountStatus,
     build_interactive_login_script,
     count_active_role_slots,
+    format_account_quota,
     format_allocation_spec,
     format_duration_input,
     format_token_input,
@@ -96,6 +101,7 @@ __all__ = [
     "BudgetHarnessModal",
     "BudgetModalOutcome",
     "HarnessAccountStatus",
+    "SavedProfileButton",
     "format_allocation_spec",
     "mask_email_short",
     "parse_duration_input",
@@ -186,10 +192,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         align-vertical: middle;
     }
     .profile-row {
-        height: 1;
+        height: auto;
         margin-bottom: 1;
-        padding-left: 23;
-        align-vertical: middle;
     }
     .account-provider {
         width: 22;
@@ -225,6 +229,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         height: 1;
         content-align: left middle;
     }
+    .account-quota {
+        display: none;
+        margin: 0 0 1 2;
+    }
+
     #per-backend-caps-box {
         height: auto;
         margin-bottom: 1;
@@ -453,10 +462,6 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             )
             for harness_key in ALL_HARNESS_KEYS
         }
-        self.saved_profiles: dict[str, tuple[SavedAccountProfile, ...]] = {
-            harness_key: list_account_profiles(harness_key)
-            for harness_key in FILE_PROFILE_HARNESSES
-        }
 
     def current_paused_quota_harnesses(self) -> set[str]:
         """Return the set of normalized harness keys currently paused on rolling quota."""
@@ -476,8 +481,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
 
     def read_default_harness(self) -> str:
         """Read the session's primary `harness` key from `runtime/workflow.json`."""
-        workflow_record = WorkflowRunner.read_workflow_session(self.session_directory) or {}
-        return str(workflow_record.get("harness") or "agy")
+        workflow_record = read_json_dict(
+            WorkflowRunner.runtime_directory(self.session_directory)
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        return str(workflow_record.get("harness") or AgentConfig.harness)
 
     def alternate_session_target(self) -> Path | None:
         """Return the active child session (when on outer RSI) or root session (when on child)."""
@@ -503,6 +511,58 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 style="dim",
             )
         return status_text
+
+    def on_mount(self) -> None:
+        """Consult the quota cache only when this panel is opened."""
+        self.query_subscription_quota()
+
+    def query_subscription_quota(self, *, force: bool = False) -> None:
+        """Include signed-in alternatives even before the first task revision."""
+        for harness in ALL_HARNESS_KEYS:
+            self.query_account_quota(harness, force=force)
+
+    def query_account_quota(self, harness: str, *, force: bool) -> None:
+        """A profile change supersedes only this account's in-flight request."""
+        status = self.account_statuses[harness]
+        if not status.cli_installed or not status.signed_in:
+            self.clear_account_quota(harness)
+            return
+        self.run_worker(
+            self.show_account_quota(harness, time() if force else 0),
+            group=f"account-quota-{harness}",
+            exclusive=True,
+        )
+
+    def clear_account_quota(self, harness: str) -> None:
+        """Cancel old queries and clear the row when a login disappears."""
+        self.workers.cancel_group(self, f"account-quota-{harness}")
+        self.query_one(f"#quota-{harness}", Static).display = False
+
+    async def show_account_quota(self, harness: str, requested: float) -> None:
+        """Show the account's own readings, without changing the task's usage or limits."""
+        label = self.query_one(f"#quota-{harness}", Static)
+        label.display = False
+
+        def checking() -> None:
+            label.update("正在查询额度…" if self.is_zh else "Checking quota…")
+            label.display = True
+
+        try:
+            quota = await refresh_account(
+                self.session_directory,
+                harness,
+                root_session_directory=self.root_session_directory,
+                requested=requested,
+                on_checking=checking,
+            )
+            if quota is None:
+                label.display = False
+                return
+            text = format_account_quota(quota, is_zh=self.is_zh)
+        except (OSError, ValueError, OverflowError):
+            text = ""
+        label.update(Text(text or ("额度未知" if self.is_zh else "Quota unknown")))
+        label.display = True
 
     def caps_toggle_label(self) -> str:
         """Return the localized label for the collapsible per-backend cap section toggle."""
@@ -631,17 +691,9 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                         yield logout_button
                         yield logout_spacer
 
-                    profiles = self.saved_profiles.get(harness_key, ())
-                    inactive_profiles = [profile for profile in profiles if not profile.is_active]
-                    if inactive_profiles:
-                        with Horizontal(classes="profile-row"):
-                            yield Static(Text("已存订阅：" if is_zh else "Saved:", style="dim"))
-                            for profile in inactive_profiles[:4]:
-                                yield Button(
-                                    f"⇄ {mask_email_short(profile.label)}",
-                                    id=f"btn-useprof-{harness_key}--{profile.profile_id}",
-                                    classes="quick-btn",
-                                )
+                    yield Static(id=f"quota-{harness_key}", classes="account-quota")
+                    if harness_key in FILE_PROFILE_HARNESSES:
+                        yield SavedProfileRow(harness_key, is_zh=is_zh)
 
                 if submission is not None:
                     caps_box = Vertical(id="per-backend-caps-box")
@@ -891,7 +943,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 )
             return
         if button_id == "btn-refresh-auth":
-            self.refresh_account_statuses()
+            await self.refresh_account_statuses()
+            self.query_subscription_quota(force=True)
             return
         if button_id == "btn-toggle-backend-caps":
             self.caps_expanded = not self.caps_expanded
@@ -904,39 +957,31 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         if button_id.startswith("btn-saveprof-"):
             harness_key = button_id.removeprefix("btn-saveprof-")
             saved_profile = await asyncio.to_thread(save_current_account_profile, harness_key)
-            self.saved_profiles[harness_key] = await asyncio.to_thread(
-                list_account_profiles,
-                harness_key,
-            )
+            await self.query_one(f"#profiles-{harness_key}", SavedProfileRow).reload_profiles()
             if saved_profile is not None:
                 notice_text = (
                     f"已保存 {saved_profile.label} 订阅快照"
                     if self.is_zh
                     else f"Saved profile {saved_profile.label}"
                 )
-                self.app.notify(notice_text, timeout=4.0)
+                self.app.notify(notice_text, timeout=4.0, markup=False)
             return
-        if button_id.startswith("btn-useprof-"):
-            remainder = button_id.removeprefix("btn-useprof-")
-            harness_key, _, profile_id = remainder.partition("--")
-            if harness_key and profile_id:
-                activated = await asyncio.to_thread(
-                    activate_account_profile,
-                    harness_key,
-                    profile_id,
+        if isinstance(event.button, SavedProfileButton):
+            profile = event.button.profile
+            harness_key = profile.harness
+            activated = await asyncio.to_thread(
+                activate_account_profile, harness_key, profile.profile_id
+            )
+            if activated:
+                self.clear_account_quota(harness_key)
+                await self.refresh_account_statuses()
+                self.query_account_quota(harness_key, force=True)
+                notice_text = (
+                    f"已切换 {display_harness_badge(harness_key)} 订阅账号 ({profile.label})"
+                    if self.is_zh
+                    else f"Switched {display_harness_badge(harness_key)} account to {profile.label}"
                 )
-                if activated:
-                    self.saved_profiles[harness_key] = await asyncio.to_thread(
-                        list_account_profiles,
-                        harness_key,
-                    )
-                    self.refresh_account_statuses()
-                    notice_text = (
-                        f"已切换 {display_harness_badge(harness_key)} 订阅账号 ({profile_id})"
-                        if self.is_zh
-                        else f"Switched {display_harness_badge(harness_key)} account to {profile_id}"
-                    )
-                    self.app.notify(notice_text, timeout=4.0)
+                self.app.notify(notice_text, timeout=4.0, markup=False)
             return
         if button_id.startswith("btn-login-"):
             harness_key = button_id.removeprefix("btn-login-")
@@ -1124,12 +1169,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 input_widget.value = f"agy/gemini-4-neon@high x {total_slots}"
             self.query_one(f"#role-count-{role_index}", Static).update(str(total_slots))
 
-    def refresh_account_statuses(self) -> None:
+    async def refresh_account_statuses(self) -> None:
         """Re-probe local CLI auth status in place without closing the modal."""
         is_zh = self.is_zh
         paused_harnesses = self.current_paused_quota_harnesses()
         for harness_key in ALL_HARNESS_KEYS:
-            account_status = probe_harness_account_status(
+            account_status = await asyncio.to_thread(
+                probe_harness_account_status,
                 harness_key,
                 is_zh=is_zh,
                 quota_notice=next(
@@ -1156,6 +1202,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 self.query_one(
                     f"#btn-saveprof-{harness_key}", Button
                 ).display = account_status.signed_in
+        for row in self.query(SavedProfileRow):
+            await row.reload_profiles()
 
     async def logout_harness(self, harness_key: str) -> None:
         """Sign out local OAuth/session credentials for `harness_key` and refresh the modal row."""
@@ -1174,11 +1222,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     with suppress(OSError):
                         credential_path.unlink(missing_ok=True)
             elif normalized_harness == "codex":
+                from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+
                 auto_snapshot_current_profile("codex", home=home)
-                executable = find_installed_cli(
-                    "codex",
-                    home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
-                )
+                executable = CodexAgentRuntime.find_executable()
                 if executable is not None:
                     with suppress(OSError, subprocess.SubprocessError):
                         subprocess.run(
@@ -1205,12 +1252,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             timeout=5,
                             check=False,
                         )
-                config_directory = os.environ.get("CLAUDE_CONFIG_DIR")
-                claude_config_path = (
-                    Path(config_directory).expanduser() / ".claude.json"
-                    if config_directory
-                    else (home / ".claude.json")
-                )
+                claude_config_path = claude_account_path(home)
                 claude_data = read_json_dict(claude_config_path)
                 if "oauthAccount" in claude_data:
                     claude_data.pop("oauthAccount", None)
@@ -1230,7 +1272,8 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 (state_directory / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
 
         await asyncio.to_thread(run_logout_io)
-        self.refresh_account_statuses()
+        self.clear_account_quota(normalized_harness)
+        await self.refresh_account_statuses()
 
     async def launch_harness_login(self, harness_key: str) -> None:
         """Open and focus an interactive sign-in / account-switch terminal pane for `harness_key`."""
@@ -1626,3 +1669,44 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 )
             except (OSError, ValueError):
                 continue
+
+
+class SavedProfileButton(Button):
+    """Keep the selected profile independent of Textual identifiers and label markup."""
+
+    def __init__(self, profile: SavedAccountProfile) -> None:
+        label = Text(f"⇄ {mask_email_short(profile.label)}")
+        super().__init__(label, classes="quick-btn")
+        self.column_width = label.cell_len + 3  # Horizontal padding and left margin.
+        self.profile = profile
+
+
+class SavedProfileRow(Horizontal):
+    """Update saved account choices without replacing unsaved form inputs."""
+
+    def __init__(self, harness: str, *, is_zh: bool) -> None:
+        super().__init__(id=f"profiles-{harness}", classes="profile-row")
+        self.harness = harness
+        self.is_zh = is_zh
+        self.profiles = list_account_profiles(harness)
+
+    def compose(self) -> ComposeResult:
+        """Display up to four alternative accounts, wrapping on narrow terminals."""
+        inactive = [profile for profile in self.profiles if not profile.is_active]
+        self.display = bool(inactive)
+        if inactive:
+            yield Static(
+                Text("已存订阅：" if self.is_zh else "Saved:", style="dim"),
+                classes="account-provider",
+            )
+            buttons = [SavedProfileButton(profile) for profile in inactive[:4]]
+            width = max(24, max(button.column_width for button in buttons))
+            with ItemGrid(min_column_width=width):
+                yield from buttons
+
+    async def reload_profiles(self) -> None:
+        """Rebuild only this row when the active account or available choices change."""
+        profiles = await asyncio.to_thread(list_account_profiles, self.harness)
+        if profiles != self.profiles:
+            self.profiles = profiles
+            await self.recompose()

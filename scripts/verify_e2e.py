@@ -94,6 +94,7 @@ async def verify_end_to_end(
     await verify_multi_gpu_experimenter_dispatch()
     await verify_experiment_recovery()
     await verify_scalable_pool_usage_and_reporting()
+    await verify_budget_account_quota()
     await verify_checker_pool_and_subagents()
     await verify_directory_workflow_and_live_switching()
 
@@ -15836,6 +15837,191 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
 
 
+async def verify_budget_account_quota() -> None:
+    """Exercise native reports, the budget panel's private cache and concurrent viewers."""
+    from forersi.agent_runtimes.account_profiles import account_key, inspect_local_harness_account
+    from forersi.agent_runtimes.pi.quota import parse_balances, pi_balance_keys
+    from forersi.agent_runtimes.quota_monitor import (
+        AccountQuota,
+        QuotaReading,
+        parse_account_windows,
+        refresh_account,
+    )
+    from forersi.config import user_state_dir
+    from forersi.ui.tui.work_progress.budget_specs import format_account_quota
+    from forersi.utils.paths import try_lock_file_nonblocking, unlock_file, write_private_text
+
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp).resolve()
+        record = home / "runtime" / "workflow.json"
+        session = {"state": "running", "session_name": home.name, "working_directory": str(home)}
+        write_private_text(record, json.dumps(session))
+        previous = {
+            name: os.environ.get(name)
+            for name in (
+                "CODEX_HOME",
+                "CODEX_INSTALL_DIR",
+                "XDG_STATE_HOME",
+                "PATH",
+                "PI_CODING_AGENT_DIR",
+                "DEEPSEEK_API_KEY",
+                "MOONSHOT_API_KEY",
+                "DEEPSEEK_BASE_URL",
+                "MOONSHOT_BASE_URL",
+            )
+        }
+        os.environ["CODEX_HOME"] = os.environ["XDG_STATE_HOME"] = str(home)
+        try:
+            # Keep CLI discovery deterministic without starting a live provider process.
+            os.environ["PATH"] = str(home)
+            install = home / "codex-bin"
+            install.mkdir()
+            os.environ["CODEX_INSTALL_DIR"] = str(install)
+            (install / ("codex.exe" if os.name == "nt" else "codex")).touch(mode=0o755)
+            write_private_text(
+                home / "auth.json", json.dumps({"tokens": {"access_token": "test-login"}})
+            )
+            rows = parse_account_windows(
+                "codex",
+                {
+                    "rateLimits": {
+                        "secondary": {
+                            "windowDurationMins": 10080,
+                            "usedPercent": 28,
+                            "resetsAt": True,
+                        }
+                    }
+                },
+            )
+            cache = user_state_dir() / "subscription_quota" / "codex.json"
+            initial = AccountQuota(
+                account=account_key("codex"), checked=time.time() - 1, readings=rows
+            )
+            write_private_text(cache, initial.model_dump_json())
+            checking = asyncio.Event()
+            cached = await refresh_account(home, "codex", on_checking=checking.set)
+            if (
+                cached != initial
+                or checking.is_set()
+                or "7天  剩余 72%" not in format_account_quota(cached, is_zh=True)
+            ):
+                raise AssertionError("Opening the panel did not reuse the cached weekly window.")
+
+            # A second viewer holds the writer lock while a manual refresh arrives.
+            with cache.with_suffix(".lock").open("a+b") as handle:
+                if not try_lock_file_nonblocking(handle):
+                    raise AssertionError("Unexpected contention on the isolated quota cache.")
+                try:
+                    refresh = asyncio.create_task(
+                        refresh_account(
+                            home, "codex", requested=time.time(), on_checking=checking.set
+                        )
+                    )
+                    await asyncio.wait_for(checking.wait(), 5)
+                    await asyncio.sleep(0.2)
+                    if refresh.done():
+                        raise AssertionError("Manual refresh returned stale data while locked.")
+                    fresh = initial.model_copy(update={"checked": time.time(), "readings": []})
+                    write_private_text(cache, fresh.model_dump_json())
+                finally:
+                    unlock_file(handle)
+            if await asyncio.wait_for(refresh, 5) != fresh:
+                raise AssertionError("Manual refresh missed the other viewer's new result.")
+            for state in ("failed", "interrupted"):
+                write_private_text(record, json.dumps({**session, "state": state}))
+                if await refresh_account(home, "codex") != fresh:
+                    raise AssertionError(f"Missing quota before resuming a {state} session.")
+            child = home / "subworkflows" / "child"
+            child_record = child / "runtime" / "workflow.json"
+            child_session = {**session, "state": "completed", "session_name": child.name}
+            write_private_text(child_record, json.dumps(child_session))
+            if await refresh_account(child, "codex", root_session_directory=home) != fresh:
+                raise AssertionError("An active local root lost its quota in a completed child.")
+            write_private_text(
+                child_record, json.dumps({**child_session, "remote_ssh_target": "test"})
+            )
+            if await refresh_account(child, "codex", root_session_directory=home) is not None:
+                raise AssertionError("A mirrored child displayed local account quota.")
+            write_private_text(record, json.dumps({**session, "state": "completed"}))
+            if await refresh_account(home, "codex") is not None:
+                raise AssertionError("An archived session displayed the local account.")
+
+            profile = home / "pi"
+            os.environ["PI_CODING_AGENT_DIR"] = str(profile)
+            os.environ["DEEPSEEK_API_KEY"] = "ambient"
+            os.environ["MOONSHOT_API_KEY"] = "regional"
+            os.environ.pop("DEEPSEEK_BASE_URL", None)
+            os.environ.pop("MOONSHOT_BASE_URL", None)
+            if pi_balance_keys().get("deepseek") != "ambient":
+                raise AssertionError("A fresh Pi profile ignored the environment key.")
+            (profile / "bin").mkdir(parents=True)
+            (profile / "bin" / ("pi.cmd" if os.name == "nt" else "pi")).touch(mode=0o755)
+            if not inspect_local_harness_account("pi").cli_installed:
+                raise AssertionError("Pi was not discovered in the active profile's bin directory.")
+            write_private_text(
+                profile / "auth.json",
+                json.dumps(
+                    {
+                        "deepseek": {"type": "api_key", "env": {"DEEPSEEK_API_KEY": "saved"}},
+                        "moonshotai-cn": {"type": "api_key", "key": "$MOONSHOT_API_KEY"},
+                    }
+                ),
+            )
+            keys = pi_balance_keys()
+            if (
+                keys.get("deepseek") != "saved"
+                or keys.get("moonshotai-cn") != "regional"
+                or "moonshotai" in keys
+            ):
+                raise AssertionError("Pi chose the wrong credential or Moonshot region.")
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+    buckets = [
+        {
+            "id": "gemini-weekly",
+            "window": "weekly",
+            "remaining_fraction": 0.25,
+            "reset_time": "2099-01-01",
+        }
+    ]
+    agy = parse_account_windows(
+        "antigravity",
+        {"status": "SUCCESS", "command": {"data": {"groups": [{"buckets": buckets}]}}},
+    )
+    limits = [
+        {"kind": "session", "percent": 90, "resets_at": "2099-01-01T10:00:00"},
+        {"kind": "weekly_all", "percent": 101, "resets_at": 4102444800},
+    ]
+    claude = parse_account_windows("claude", {"usage_report": {"rate_limits": {"limits": limits}}})
+    if [(row.remaining, row.resets_at) for row in agy + claude] != [
+        (25, None),
+        (10, None),
+        (0, 4102444800),
+    ]:
+        raise AssertionError("Unexpected remaining percentage or reset time after overage.")
+    small = QuotaReading(pool="openrouter", remaining=100 - 99.9999512, unit="USD")
+    if "0.0000488 USD" not in format_account_quota(
+        initial.model_copy(update={"readings": [small]}), is_zh=False
+    ):
+        raise AssertionError("A small balance was rounded away or rendered in scientific notation.")
+    balances = parse_balances(
+        "deepseek", {"balance_infos": [{"total_balance": "2.17", "currency": "CNY"}]}
+    )
+    balances += parse_balances("openrouter", {"data": {"limit_remaining": 0}})
+    balances += parse_balances("moonshotai", {"data": {"available_balance": 1.25}})
+    if balances != [
+        ("deepseek", 2.17, "CNY"),
+        ("openrouter/key", 0, "USD"),
+        ("moonshotai", 1.25, "USD"),
+    ]:
+        raise AssertionError("Public API balances lost a zero limit or changed currency.")
+
+
 async def verify_scalable_pool_usage_and_reporting() -> None:
     """Verify SQLite WAL + RAM cache coherence, multi-transcript usage, chart caching, and frontier briefs."""
     from forersi.agent_runtimes.usage import (
@@ -22824,7 +23010,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError("Expected `BudgetHarnessModal` to render Buttons and Inputs.")
         modal_inputs[-1].focus()
         await pilot.pause()
-        from forersi.ui.tui.work_progress.budget_modal import mask_email_short
+        from forersi.ui.tui.work_progress.budget_modal import SavedProfileButton, mask_email_short
 
         if (
             mask_email_short("samminicholl3@gmail.com") != "samminicholl3@gmail.com"
@@ -22932,12 +23118,18 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             codex_auth = big_home / ".codex" / "auth.json"
             codex_auth.parent.mkdir(parents=True, exist_ok=True)
             prev_state_env = os.environ.get("XDG_STATE_HOME")
+            previous_codex_home = os.environ.get("CODEX_HOME")
             os.environ["XDG_STATE_HOME"] = str(port_root / "state")
+            os.environ["CODEX_HOME"] = str(codex_auth.parent)
             try:
                 codex_auth.write_text('{"OPENAI_API_KEY": "sk-acct-one"}\n', encoding="utf-8")
-                p1 = save_current_account_profile("codex", custom_label="sub-one", home=big_home)
+                p1 = save_current_account_profile(
+                    "codex", custom_label="a-long-profile-address@example.org", home=big_home
+                )
                 codex_auth.write_text('{"OPENAI_API_KEY": "sk-acct-two"}\n', encoding="utf-8")
-                p2 = save_current_account_profile("codex", custom_label="sub-two", home=big_home)
+                p2 = save_current_account_profile(
+                    "codex", custom_label="a.long.profile.address@example.org", home=big_home
+                )
                 listed = list_account_profiles("codex", home=big_home)
                 if p1 is None or p2 is None or len(listed) != 2:
                     raise AssertionError(
@@ -22947,7 +23139,26 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     raise AssertionError("Expected `activate_account_profile` to succeed.")
                 if "sk-acct-one" not in codex_auth.read_text(encoding="utf-8"):
                     raise AssertionError("Expected `activate_account_profile` to swap credentials.")
+                await pilot.press("b")
+                await pilot.pause()
+                switch_button = app.screen.query_one(SavedProfileButton)
+                if p2.label not in str(switch_button.label):
+                    raise AssertionError("Expected the saved email to appear literally.")
+                await pilot.click(switch_button)
+                await pilot.pause()
+                if "sk-acct-two" not in codex_auth.read_text(encoding="utf-8"):
+                    raise AssertionError("The saved email button activated the wrong account.")
+                if app.screen.query_one(SavedProfileButton).profile.profile_id != p1.profile_id:
+                    raise AssertionError(
+                        "Expected the previous account to be selectable immediately."
+                    )
+                await pilot.press("escape")
+                await pilot.pause()
             finally:
+                if previous_codex_home is None:
+                    os.environ.pop("CODEX_HOME", None)
+                else:
+                    os.environ["CODEX_HOME"] = previous_codex_home
                 if prev_state_env is None:
                     os.environ.pop("XDG_STATE_HOME", None)
                 else:
@@ -31105,7 +31316,20 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
             "MPLBACKEND": "Agg",
             "MPLCONFIGDIR": str(mpl),
         }
-        env.pop("PYTHONPATH", None)
+        # Account discovery must never query a developer's providers from the test UI.
+        for name in tuple(env):
+            if name.endswith("_API_KEY") or name in {
+                "PYTHONPATH",
+                "PI_CODING_AGENT_DIR",
+                "CODEX_HOME",
+                "CLAUDE_CONFIG_DIR",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "FORERSI_CLAUDE_EXECUTABLE",
+                "ANTHROPIC_OAUTH_TOKEN",
+                "ANTHROPIC_AUTH_TOKEN",
+                "COPILOT_GITHUB_TOKEN",
+            }:
+                del env[name]
         try:
             returncode = subprocess.run(
                 [sys.executable, "-P", str(Path(__file__).resolve()), *raw_args],

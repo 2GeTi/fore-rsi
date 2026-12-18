@@ -21,7 +21,9 @@ import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from forersi.agent_runtimes.installation import find_installed_cli
 from forersi.config import user_state_dir
@@ -34,13 +36,17 @@ __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",
     "LocalHarnessAccountSnapshot",
     "SavedAccountProfile",
+    "account_key",
     "activate_account_profile",
     "active_credential_file",
     "auto_snapshot_current_profile",
+    "claude_account_path",
     "delete_account_profile",
+    "find_pi_cli",
     "has_local_pi_credentials",
     "inspect_local_harness_account",
     "list_account_profiles",
+    "profile_config",
     "read_agy_account_email",
     "read_codex_account_email",
     "read_json_dict",
@@ -60,6 +66,7 @@ PI_AMBIENT_KEY_ENV_VARS: tuple[str, ...] = (
     "MISTRAL_API_KEY",
     "GROQ_API_KEY",
     "DEEPSEEK_API_KEY",
+    "MOONSHOT_API_KEY",
 )
 SAFE_SLUG_RE = re.compile(r"[^a-zA-Z0-9._@-]+")
 EMAIL_TOKEN_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -103,10 +110,14 @@ def inspect_local_harness_account(
     state_directory = user_state_dir()
 
     if normalized_harness == "antigravity":
-        executable = find_installed_cli(
-            "agy",
-            resolved_home / ".local" / "bin" / ("agy.cmd" if os.name == "nt" else "agy"),
+        from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+
+        installed = (
+            AntigravityAgentRuntime.default_installed_path()
+            if home is None
+            else home / ".local" / "bin" / ("agy.cmd" if os.name == "nt" else "agy")
         )
+        executable = find_installed_cli("agy", installed)
         agy_email = read_agy_account_email(resolved_home)
         agy_stamp = read_json_dict(state_directory / "agy_headless_auth.json")
         probe_cache = read_json_dict(state_directory / AUTH_PROBE_CACHE_FILENAME)
@@ -119,11 +130,8 @@ def inspect_local_harness_account(
             for entry in agy_stamp.values()
         )
         has_cache_ok = any(str(cache_key).startswith("agy:") for cache_key in probe_cache)
-        has_cli_state = (
-            (resolved_home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt").is_file()
-            or (resolved_home / ".gemini" / "antigravity" / "antigravity_state.pbtxt").is_file()
-            or (resolved_home / ".gemini" / "jetski-standalone-oauth-token-unified").is_file()
-            or bool(agy_email)
+        has_cli_state = bool(agy_email) or any(
+            path.is_file() for path in agy_state_files(resolved_home)
         )
         has_oauth = (has_stamp_ok or has_cache_ok or has_cli_state) and not has_unauthenticated
         has_api_key = bool(
@@ -141,9 +149,14 @@ def inspect_local_harness_account(
         )
 
     if normalized_harness == "codex":
-        executable = find_installed_cli(
-            "codex",
-            resolved_home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex"),
+        from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+
+        executable = (
+            CodexAgentRuntime.find_executable()
+            if home is None or os.environ.get("CODEX_INSTALL_DIR")
+            else find_installed_cli(
+                "codex", home / ".local" / "bin" / ("codex.exe" if os.name == "nt" else "codex")
+            )
         )
         codex_home = Path(os.environ.get("CODEX_HOME") or (resolved_home / ".codex")).expanduser()
         auth_data = read_json_dict(codex_home / "auth.json")
@@ -165,23 +178,12 @@ def inspect_local_harness_account(
             "claude",
             resolved_home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
         )
-        config_directory = os.environ.get("CLAUDE_CONFIG_DIR")
-        claude_config_path = (
-            Path(config_directory).expanduser() / ".claude.json"
-            if config_directory
-            else (resolved_home / ".claude.json")
-        )
-        claude_data = read_json_dict(claude_config_path)
-        oauth_account = claude_data.get("oauthAccount")
-        has_oauth = isinstance(oauth_account, Mapping) and bool(
-            oauth_account.get("accountUuid") or oauth_account.get("emailAddress")
+        oauth_account = read_claude_oauth_account(resolved_home)
+        has_oauth = any(
+            str(oauth_account.get(key) or "").strip() for key in ("accountUuid", "emailAddress")
         )
         has_api_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
-        email_address = (
-            str(oauth_account.get("emailAddress") or "").strip()
-            if (has_oauth and isinstance(oauth_account, Mapping))
-            else ""
-        )
+        email_address = str(oauth_account.get("emailAddress") or "").strip()
         return LocalHarnessAccountSnapshot(
             harness=normalized_harness,
             cli_installed=executable is not None,
@@ -191,10 +193,7 @@ def inspect_local_harness_account(
             identity=email_address,
         )
 
-    executable = find_installed_cli(
-        "pi",
-        resolved_home / ".pi" / "agent" / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
-    )
+    executable = find_pi_cli(resolved_home)
     cli_installed = executable is not None
     has_credentials = has_local_pi_credentials({}, home=resolved_home)
     providers_summary = read_pi_provider_summary(resolved_home)
@@ -425,6 +424,16 @@ def active_credential_file(harness_key: str, *, home: Path | None = None) -> Pat
     return None
 
 
+def agy_state_files(home: Path) -> tuple[Path, ...]:
+    """Return local OAuth state files in preference order."""
+    gemini = home / ".gemini"
+    return (
+        gemini / "jetski-standalone-oauth-token-unified",
+        gemini / "antigravity-cli" / "antigravity_state.pbtxt",
+        gemini / "antigravity" / "antigravity_state.pbtxt",
+    )
+
+
 def read_agy_account_email(home: Path) -> str:
     """Extract the active Google Antigravity (`agy`) signed-in email in `<1ms` without subprocesses."""
     jetski_path = home / ".gemini" / "jetski-standalone-oauth-token-unified"
@@ -461,10 +470,7 @@ def read_agy_account_email(home: Path) -> str:
 
     if jetski_email:
         return jetski_email
-    for state_pbtxt in (
-        home / ".gemini" / "antigravity-cli" / "antigravity_state.pbtxt",
-        home / ".gemini" / "antigravity" / "antigravity_state.pbtxt",
-    ):
+    for state_pbtxt in agy_state_files(home)[1:]:
         if not state_pbtxt.is_file():
             continue
         try:
@@ -474,6 +480,91 @@ def read_agy_account_email(home: Path) -> str:
         if (email_match := EMAIL_TOKEN_RE.search(raw_state)) is not None:
             return email_match.group(0)
     return ""
+
+
+def claude_account_path(home: Path) -> Path:
+    """Keep reads and sign-out on the same profile, including Claude's default home file."""
+    override = os.environ.get("CLAUDE_CONFIG_DIR")
+    if override:
+        profile = Path(override).expanduser()
+        path = profile / ".claude.json"
+        if path.is_file() or profile.resolve() != (home / ".claude").resolve():
+            return path
+    return home / ".claude.json"
+
+
+def read_claude_oauth_account(home: Path | None = None) -> dict[str, object]:
+    """Read the OAuth account from the active Claude Code profile."""
+    account = read_json_dict(claude_account_path(home or Path.home())).get("oauthAccount")
+    return account if isinstance(account, dict) else {}
+
+
+def claude_uses_gateway() -> bool:
+    """Avoid calling /usage through a launcher, API helper or cloud backend."""
+    profile = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    settings = profile_config(profile / "settings.json")
+    if settings is None or any(
+        settings.get(name) for name in ("apiKeyHelper", "awsAuthRefresh", "gcpAuthRefresh")
+    ):
+        return True
+    configured = settings.get("env", {})
+    if not isinstance(configured, dict):
+        return True
+    for env in (os.environ, configured):
+        for name in (
+            "FORERSI_CLAUDE_EXECUTABLE",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+        ):
+            if str(env.get(name) or "").strip():
+                return True
+        for name in (
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ):
+            if str(env.get(name) or "").strip().lower() not in ("", "0", "false", "no", "off"):
+                return True
+    return False
+
+
+def account_key(harness: str) -> str:
+    """Invalidate cached observations when the native login or active account changes."""
+    snapshot = inspect_local_harness_account(harness)
+    if not snapshot.cli_installed or not snapshot.has_oauth:
+        return ""
+    if harness == "codex":
+        path = active_credential_file("codex")
+        tokens = read_json_dict(path).get("tokens") if path else None
+        if not isinstance(tokens, dict):
+            return ""
+        workspace = tokens.get("account_id")
+        access = tokens.get("access_token")
+        if not isinstance(access, str) or not access.strip():
+            return ""
+        identity = json.dumps([workspace, access])
+    elif harness == "claude":
+        if claude_uses_gateway():
+            return ""
+        account = read_claude_oauth_account()
+        user = str(account.get("accountUuid") or account.get("emailAddress") or "").strip()
+        if not user:
+            return ""
+        identity = json.dumps([account.get("organizationUuid"), user])
+    elif harness == "antigravity":
+        identity = snapshot.identity.strip()
+        if not identity:
+            # Some OAuth installations expose local state but never print an email.
+            for path in agy_state_files(Path.home()):
+                if path.is_file():
+                    return sha256(path.read_bytes()).hexdigest()
+            return ""
+    else:
+        return ""
+    return sha256(identity.encode()).hexdigest()
 
 
 def read_codex_account_email(auth_data: Mapping[str, object]) -> str:
@@ -495,6 +586,16 @@ def read_codex_account_email(auth_data: Mapping[str, object]) -> str:
         if "@" in email:
             return email
     return ""
+
+
+def find_pi_cli(home: Path) -> Path | None:
+    """Check for Pi without reading its credential files."""
+    credentials = active_credential_file("pi", home=home)
+    if credentials is None:
+        return None
+    return find_installed_cli(
+        "pi", credentials.parent / "bin" / ("pi.cmd" if os.name == "nt" else "pi")
+    )
 
 
 def read_pi_provider_summary(home: Path | None = None) -> str:
@@ -532,6 +633,17 @@ def has_local_pi_credentials(
         or (isinstance(value, dict) and any(bool(item) for item in value.values()))
         for value in parsed.values()
     )
+
+
+def profile_config(path: Path) -> dict[str, Any] | None:
+    """Only an absent profile file permits defaults. Unreadable overrides disable active queries."""
+    try:
+        profile = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None if path.is_symlink() else {}
+    except (OSError, ValueError, RecursionError):
+        return None
+    return profile if isinstance(profile, dict) else None
 
 
 def read_json_dict(path: Path) -> dict[str, object]:

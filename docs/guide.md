@@ -136,6 +136,16 @@ Explorers choose candidate directions automatically, but you can inject a specif
 
 The Coordinator queues that direction for the next available Explorer in the `explorers` pool without changing overall role quotas.
 
+### Check account quota
+
+Press `b` to open Accounts, Models & Budgets. Under each supported account, the panel shows the remaining percentage or balance, the time checked and any reported reset time. All times are local. A missing window means the provider did not report it. Readings are separate for each harness and do not change task budgets or scheduling.
+
+Opening the panel checks every installed, signed-in harness, including accounts you have not assigned to a role. You can check balances before starting or resuming a local task. Viewers share a private cache for up to five minutes. Select Refresh to query again, or switch a saved profile to refresh that account. A completed child still shows quota while its local root session is active or resumable. Completed root sessions, SSH mirrors and relocated copies skip local queries. ForeRSI does not poll in the background or save account quota in session usage.
+
+- Codex uses `account/rateLimits/read` through the local app server. Antigravity (`agy usage --json`) can report separate Gemini and Claude/GPT windows.
+- Claude Code 2.1.273 or later can report `/usage` for supported subscriptions. ForeRSI skips custom launchers, gateways and cloud backends.
+- Pi uses documented APIs for [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/), [OpenRouter](https://openrouter.ai/docs/api/reference/limits) and Moonshot ([international](https://platform.moonshot.ai/docs/api/balance), [China](https://platform.moonshot.cn/docs/api/balance)). `openrouter/key` shows the key’s remaining allowance. For an uncapped key, account credit is shown if permitted. For `MOONSHOT_API_KEY`, a single saved Moonshot provider selects the region. Otherwise, set Pi’s default provider to `moonshotai` or `moonshotai-cn`. Pi skips custom routes, command-based keys and OAuth tokens.
+
 ### Set or revise time, token, or cost budgets and stop conditions
 
 You can bound the entire task by wall-clock duration, cumulative token volume, estimated USD spend, evidence-based criteria, or any combination (whichever limit is reached first stops the run cleanly):
