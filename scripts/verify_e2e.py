@@ -1924,6 +1924,19 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     ):
         raise AssertionError(f"Unexpected process_create_time result: {self_created!r}")
 
+    for incomplete in (
+        ["--reference"],
+        ["--reference="],
+        ["--reference", "s1", "--reference"],
+        ["--reference", "--reference", "s2"],
+        ["--reference=s1", "--reference", " , "],
+    ):
+        result = run_cli(["run", *incomplete])
+        if result.returncode != 2 or "--reference requires" not in result.stderr:
+            raise AssertionError(
+                f"Expected a missing session name error for {incomplete!r}: {result}"
+            )
+
     parsed_multi = parse_args(["--session", "exp-v2", "--reference", "s1", "s2"])
     parsed_repeat = parse_args(["--session", "exp-v2", "--reference", "s1", "--reference", "s2"])
     parsed_comma = parse_args(["--session", "exp-v2", "--reference", "s1,s2,s1"])
