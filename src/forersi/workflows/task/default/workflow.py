@@ -957,7 +957,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 ):
                     continue
                 if member in self.agent_scheduler.active_agents:
-                    await self.deliver_agent_notice(member, notice, steer=True)
+                    await self.deliver_agent_notice(member, notice, sender=sender_label, steer=True)
                 elif member.state != AgentState.FAILED:
                     member.add_to_inbox(notice, sender=sender_label)
                     stashed_saved = True
