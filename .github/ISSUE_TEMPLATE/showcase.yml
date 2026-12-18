@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+name: Showcase or Benchmark Report
+description: Share a verified ForeRSI run, real experiment numbers, or reusable example task for the community.
+title: "[Showcase] "
+labels: ["showcase"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share reproducible runs and task templates with real baseline vs. candidate metrics. You can also post informal write-ups in [Show and tell Discussions](https://github.com/shiweijiezero/fore-rsi/discussions/categories/show-and-tell).
+
+  - type: textarea
+    id: task
+    attributes:
+      label: Task and target codebase
+      description: What problem did the Agent Team optimize or build? Link the repository, dataset, or task file if public.
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: Workflow, harnesses, models, and hardware
+      description: List the `--workflow`, harnesses/models per role, hardware (CPU/GPU), total active runtime, and token or USD spend.
+      placeholder: |
+        - Workflow: task-default
+        - Models: Explorer (codex gpt-5.4), Checker (claude opus), Experimenter (pi)
+        - Hardware: 4-thread CPU / 2x A100
+        - Runtime & spend: 2h 15m, $18.40
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured baseline (#0) vs. best verified candidate
+      description: Report exact baseline and best candidate numbers under identical evaluation conditions, plus any key discoveries.
+    validations:
+      required: true
+
+  - type: textarea
+    id: artifacts
+    attributes:
+      label: Reproducible artifacts (links)
+      description: Link to your task file, `report.md`, diff/PR, or reproduction commands so others can verify and learn from the run.
+    validations:
+      required: false

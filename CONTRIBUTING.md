@@ -113,6 +113,12 @@ Use one or more bracket tags in pull request titles and commit messages in Engli
 
 Combine one or more bracket tags for the change type (`[Feat]`, `[Fix]`, `[Docs]`, `[Refactor]`, `[Perf]`, `[CI]`, `[Chore]`) and every primary affected module (`[Workflows]`, `[Runtime]`, `[TUI]`, `[Terminal]`, `[CLI]`, `[Reporting]`). Describe the actual change instead of using vague messages such as `update` or `fix issues`.
 
+## Community, Conduct, and Security
+
+- Discussions and Issues: Use [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions) for Q&A, workflow brainstorming, and Show & Tell, and use the structured forms under [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose) for bug reports, workflow or feature proposals, and reproducible benchmark showcases.
+- Code of Conduct: Participation in ForeRSI community spaces is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- Security: Report security vulnerabilities privately following [SECURITY.md](SECURITY.md) rather than opening a public issue.
+
 ## License
 
 Contributions to ForeRSI are published under the repository's [Apache License 2.0](LICENSE). Make sure you have the right to submit all code, documentation, and test material included in your contribution.

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Q&A, Ideas, Show & Tell)
+    url: https://github.com/shiweijiezero/fore-rsi/discussions
+    about: Ask usage questions, discuss workflow designs, or share ForeRSI results with the community.
+  - name: ForeRSI Documentation
+    url: https://shiweijiezero.github.io/fore-rsi/docs/
+    about: Browse installation instructions, CLI flags, workflow guides, and runnable task templates.
+  - name: Report a Security Vulnerability
+    url: https://github.com/shiweijiezero/fore-rsi/security/advisories/new
+    about: Privately report security vulnerabilities without opening a public issue (see SECURITY.md).

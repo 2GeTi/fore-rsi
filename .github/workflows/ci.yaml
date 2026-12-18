@@ -51,7 +51,7 @@ jobs:
             exit 0
           fi
           CHANGED=$(git diff --name-only "$DIFF_BASE...HEAD")
-          if echo "$CHANGED" | grep -qvE '^(docs/.*\.md$|tasks/.*\.md$|site/|scripts/build_site\.py$|\.github/workflows/pages\.yaml$|\.github/PULL_REQUEST_TEMPLATE.*\.md$|(AGENTS|CLAUDE|CONTRIBUTING|CONTRIBUTING_zh|README_zh)\.md$|$)'; then
+          if echo "$CHANGED" | grep -qvE '^(docs/.*\.md$|tasks/.*\.md$|site/|scripts/build_site\.py$|\.github/workflows/pages\.yaml$|\.github/PULL_REQUEST_TEMPLATE.*\.md$|\.github/ISSUE_TEMPLATE/.*|(AGENTS|CHANGELOG|CLAUDE|CODE_OF_CONDUCT|CONTRIBUTING|CONTRIBUTING_zh|README_zh|SECURITY)\.md$|$)'; then
             echo "e2e=true" >> "$GITHUB_OUTPUT"
           else
             echo "e2e=false" >> "$GITHUB_OUTPUT"

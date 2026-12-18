@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+name: Feature or Workflow Proposal
+description: Propose a new capability, built-in workflow, harness integration, or architectural RFC.
+title: "[Proposal] "
+labels: ["enhancement", "workflow"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For open-ended questions or early brainstorming, consider starting a thread in [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions/categories/ideas).
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary area
+      options:
+        - Built-in or custom workflows
+        - Core runtime & scheduling
+        - Agent CLI harnesses (pi, codex, claude, agy, or new)
+        - CLI & session management
+        - TUI & built-in terminal
+        - Reporting & knowledge base
+        - Documentation & example tasks
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Problem and motivation
+      description: Describe the real task, workflow friction, or bottleneck this proposal solves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Explain the minimal end-to-end behavior, interface, or workflow structure you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Mention any simpler workarounds or existing ForeRSI workflows you already tried.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution readiness
+      options:
+        - label: I am interested in helping implement or test this proposal in a pull request.

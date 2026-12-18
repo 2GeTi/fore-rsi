@@ -7,7 +7,7 @@
 
 <p align="center"><strong>The best user of AI is AI itself.</strong><br>A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
-<p align="center">English | <a href="README_zh.md">简体中文</a> · <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a></p>
+<p align="center">English | <a href="README_zh.md">简体中文</a> · <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> · <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a></p>
 
 ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 
@@ -241,9 +241,12 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 | [Example Tasks](tasks/README.md) | Ready-to-run tasks covering Kaggle House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
 | [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 
-## Contributing
+## Community and Contributing
 
-Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
+- Discussions: Ask questions, propose workflow ideas, or share runs in [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions).
+- Issues and Showcase: File structured bug reports, feature or workflow proposals, or reproducible benchmark reports via [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose).
+- Release history: Track changes across versions in [CHANGELOG.md](CHANGELOG.md).
+- Contributing and policies: Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, review the [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md), and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
 
 ## Citation
 

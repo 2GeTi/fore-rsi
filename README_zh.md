@@ -7,7 +7,7 @@
 
 <p align="center"><strong>最好的 AI 使用者，是 AI 自己。</strong><br>面向多 Agent 团队的递归自我改进（RSI）框架</p>
 
-<p align="center"><a href="README.md">English</a> | 简体中文 · <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a></p>
+<p align="center"><a href="README.md">English</a> | 简体中文 · <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a> · <a href="https://github.com/shiweijiezero/fore-rsi/discussions">社区讨论</a></p>
 
 ForeRSI 将多个 Agent 组织成分工明确的协作团队，针对需要多轮探索和实验验证的复杂任务，在三个层次上持续改进：
 
@@ -241,9 +241,12 @@ forersi delete --session sglang-throughput
 | [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的 Kaggle 房价预测、SGLang 推理优化与工作流演进示例 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码开发配置、代码检查、发行包构建与 Pull Request 规范 |
 
-## 参与贡献
+## 社区与参与贡献
 
-欢迎提交代码、工作流、文档和问题反馈。本地构建前置条件、验证步骤与提交规范见[贡献指南](CONTRIBUTING_zh.md)，感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
+- 社区讨论：使用答疑、工作流设计交流与实验成果分享欢迎前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)。
+- 问题反馈与案例提交：提交 Bug、功能或工作流提案，或分享可复现实验案例，请使用 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
+- 更新记录：各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+- 参与贡献与规范：本地构建前置条件、验证步骤与提交规范见 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md)，并请遵守[行为准则](CODE_OF_CONDUCT.md)与[安全策略](SECURITY.md)。感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。
 
 ## 学术引用
 

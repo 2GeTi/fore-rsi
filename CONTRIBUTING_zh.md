@@ -111,6 +111,12 @@ Pull Request 标题与 Git 提交信息统一使用英文方括号标签格式�
 
 可根据涉及范围自由叠加一个或多个方括号标签，涵盖改动类型（`[Feat]`、`[Fix]`、`[Docs]`、`[Refactor]`、`[Perf]`、`[CI]`、`[Chore]`）与各主要模块（`[Workflows]`、`[Runtime]`、`[TUI]`、`[Terminal]`、`[CLI]`、`[Reporting]`）。标题应具体说明改了什么，避免 `update`、`fix issues` 等含糊写法。
 
+## 社区交流、行为准则与安全
+
+- 讨论与问题反馈：使用答疑、工作流思路交流与案例分享请前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)；提交 Bug、新功能或工作流提案及可复现实验报告请通过 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
+- 行为准则：参与 ForeRSI 社区互动请遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+- 安全漏洞披露：发现安全漏洞请按 [SECURITY.md](SECURITY.md) 的指引私下报告，切勿直接提交公开 Issue。
+
 ## 许可证
 
 提交至 ForeRSI 的贡献按 [Apache License 2.0](LICENSE) 发布。提交前请确认你有权公开所包含的全部代码、文档与相关材料。

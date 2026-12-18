@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+name: Bug Report
+description: Report a reproducible crash, incorrect behavior, or regression in ForeRSI.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug. Please sanitize any API keys, tokens, private hostnames, or personal paths before submitting logs.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior clearly and concisely.
+      placeholder: Running `forersi --ssh ...` disconnects immediately when attaching a large session.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ForeRSI version or commit SHA
+      description: Output of `forersi --version` (or `git rev-parse --short HEAD` for editable source installs).
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - Windows (x64)
+        - Mixed local/remote (--ssh)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Agent CLI harness
+      options:
+        - pi
+        - codex
+        - claude
+        - agy
+        - Multiple / mixed harnesses
+        - Not applicable
+    validations:
+      required: true
+
+  - type: dropdown
+    id: workflow
+    attributes:
+      label: Workflow
+      options:
+        - task-default
+        - task-inference
+        - rsi-default
+        - forersi-maintain
+        - sidecar-watchdog
+        - sidecar-checker
+        - sidecar-knowledge
+        - Custom workflow directory / file
+        - CLI / session command (list, resume, stop, delete)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact command(s) and minimal setup needed to trigger the issue.
+      placeholder: |
+        1. Run `forersi --session demo --workflow task-default --harness claude ...`
+        2. Detach and re-attach with `forersi --session demo`
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect ForeRSI to do instead?
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or error output
+      description: Relevant excerpts from stderr, `outputs/<session>/runtime/workflow.log`, or terminal output.
+      render: text
+    validations:
+      required: false
