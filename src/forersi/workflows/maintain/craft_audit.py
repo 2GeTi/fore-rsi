@@ -33,6 +33,8 @@ from forersi.workflow_runtimes.knowledge_trees import validate_knowledge_tree
 __all__ = [
     "CraftAuditReport",
     "audit_fore_rsi_craft",
+    "discover_git_changed_paths",
+    "find_stray_build_artifacts",
 ]
 
 ALLOWED_FRAMEWORK_PRIVATE_METHODS: frozenset[str] = frozenset(
@@ -56,7 +58,7 @@ ALLOWED_FRAMEWORK_PRIVATE_METHODS: frozenset[str] = frozenset(
 )
 INLINE_CODE_SPAN_RE = re.compile(r"`[^`]*`")
 BANNED_DOC_BUZZWORD_RE = re.compile(
-    r"标尺|三标尺|口径|底座|抓手|实测|失真|沉淀|审计|考场|壁钟时间|原语|探索谱系|耦合重配平"
+    r"标尺|三标尺|口径|底座|抓手|(?<!真)实测(?!试)|失真|沉淀|审计|考场|壁钟时间|原语|探索谱系|耦合重配平"
 )
 EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
     {
@@ -79,14 +81,14 @@ MIN_EMBEDDED_PYTHON_SCRIPT_LINES = 25
 
 @dataclass(frozen=True, slots=True)
 class CraftAuditReport:
-    """Deterministic format and repository-hygiene violations across inspected files."""
+    """Deterministic format and repository-hygiene audit report."""
 
     root_directory: str
     inspected_paths: tuple[str, ...]
     hard_violations: tuple[str, ...]
 
     def format_markdown_summary(self) -> str:
-        """Render a concise summary of deterministic hygiene violations for CLI and validator errors."""
+        """Render a concise summary of deterministic hygiene violations."""
         lines: list[str] = [
             f"Inspected files: {len(self.inspected_paths)} | "
             f"Hard violations: {len(self.hard_violations)}"
@@ -287,6 +289,24 @@ def discover_git_changed_paths(root_directory: Path, git_base: str | None = None
                 if candidate.is_file():
                     discovered.add(candidate)
     return sorted(discovered)
+
+
+def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
+    """Return relative names of leftover temporary build/packaging directories in `worktree_root`."""
+    resolved = worktree_root.expanduser().resolve()
+    if not resolved.is_dir():
+        return []
+    stray: list[str] = []
+    for candidate_name in ("dist", "build", "_site"):
+        if (resolved / candidate_name).exists():
+            stray.append(candidate_name)
+    for egg_info in sorted(resolved.glob("*.egg-info")):
+        stray.append(egg_info.name)
+    src_directory = resolved / "src"
+    if src_directory.is_dir():
+        for egg_info in sorted(src_directory.glob("*.egg-info")):
+            stray.append(f"src/{egg_info.name}")
+    return stray
 
 
 def resolve_audit_targets(

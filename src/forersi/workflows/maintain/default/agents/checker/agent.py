@@ -39,9 +39,9 @@ __all__ = ["CheckerAgent"]
 
 
 class CheckerAgent(BaseAgent):
-    """Independent 4-pass auditor verifying repository consolidations and PR reviews step by step.
+    """Independent blind reviewer running the 4-pass full-module post-code audit.
 
-    Four-pass blind audit flow:
+    Post-code four-pass blind audit (`review_maintenance_submission`, zero author narrative in `evolve` mode):
         `reset_conversation` (fresh blind context)
             --> Pass 1 `checker/pass1_functional.j2`
                 --> `ask(Pass1FunctionalReview)` (motivation/premise, full-module reads, failure & symmetric paths)
@@ -52,8 +52,8 @@ class CheckerAgent(BaseAgent):
                 --> `ask(Pass3CraftUiAndDocsReview)` (command-backed `_foo`/naming/ordering/SPDX/ASCII-docstring,
                                                       UI/copy, anti-buzzword prose, bold-free EN/ZH docs)
             --> Pass 4 `checker/pass4_verdict.j2`
-                --> `ask(MaintenanceCheckDecision)` (local verification gates, PR auth boundary, deterministic
-                                                      zero-defect gate blocking `approved=True` if Passes 1–3 failed)
+                --> `ask(MaintenanceCheckDecision)` (local verification checks, PR auth boundary, deterministic
+                                                      zero-defect verdict blocking `approved=True` if Passes 1–3 failed)
     """
 
     role_name = "Checker"
@@ -101,19 +101,20 @@ class CheckerAgent(BaseAgent):
         await self.agent_runtime.reset_conversation()
         self.active_candidate_id = candidate.exploration_id if candidate is not None else None
         try:
-            record_path = None
+            active_mode = self.workflow.checkpoint.active_mode
+            is_readonly_report_mode = active_mode in ("audit", "review_pr")
             candidate_worktree: Path | None = None
-            if candidate is not None and candidate.exploration_id is not None:
-                item_directory = self.workflow.exploration_pool.item_directory(
-                    candidate.exploration_id,
-                    candidate.name,
-                )
-                record_path = (item_directory / candidate.exploration_record_path).resolve()
-                if candidate.code_workspace_path and Path(candidate.code_workspace_path).is_dir():
-                    candidate_worktree = Path(candidate.code_workspace_path).resolve()
+            if (
+                candidate is not None
+                and candidate.code_workspace_path
+                and Path(candidate.code_workspace_path).is_dir()
+            ):
+                candidate_worktree = Path(candidate.code_workspace_path).resolve()
             resolved_repository_root = self.workflow.checkpoint.repository_root or str(Path.cwd())
             audit_base = candidate_worktree or Path(resolved_repository_root).resolve()
             intent_path = operator_intent_file_path(self.workflow.session_directory)
+            # In `evolve` mode omit `Maintainer`'s narrative (`analysis_summary`, `record_path`,
+            # `report_path`) so Pass 1 judges the raw diff strictly against raw user intent.
             base_context: dict[str, object] = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
@@ -121,18 +122,14 @@ class CheckerAgent(BaseAgent):
                 "coordinator_transcript_paths": coordinator_transcript_paths(
                     self.workflow.session_directory
                 ),
-                "maintenance_mode": self.workflow.checkpoint.active_mode,
+                "maintenance_mode": active_mode,
                 "is_finish": decision.action == "finish",
                 "candidate": candidate,
-                "record_path": record_path,
-                "report_path": decision.report_path,
-                "analysis_summary": decision.analysis_summary,
-                "experiment_summary": decision.experiment_summary,
+                "report_path": decision.report_path if is_readonly_report_mode else None,
                 "confirmed_stop_condition": decision.confirmed_stop_condition,
                 "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
                 "repository_root": resolved_repository_root,
                 "allow_remote_pr_actions": self.workflow.checkpoint.allow_remote_pr_actions,
-                "pool_items": self.workflow.exploration_pool.list(),
             }
             user_header = self.workflow.render_role_prompt(
                 "common/user.j2",
@@ -233,6 +230,7 @@ class CheckerAgent(BaseAgent):
                     pass1=pass1,
                     pass2=pass2,
                     pass3=pass3,
+                    base_directory=audit_base,
                 ),
                 retry_prompt=(
                     f"Verify local gates and PR authorization and submit your consistent verdict via `{MaintenanceCheckDecision.tool_name}`."

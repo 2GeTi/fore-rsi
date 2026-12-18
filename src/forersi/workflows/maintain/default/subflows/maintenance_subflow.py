@@ -37,11 +37,12 @@ __all__ = [
 
 
 async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_id: str) -> None:
-    """Drive 8-step `Maintainer` cycles, 4-pass blind `Checker` reviews, and worktree cleanup.
+    """Drive 8-step `Maintainer` cycles, 4-pass blind `Checker`, and worktree cleanup.
 
     Maintenance loop:
         `ensure_maintainer_member`
-            --> `maintainer.run_maintenance_cycle` (Step 1 -> [Step 2] -> Step 3 -> [Steps 4–7] -> Step 8)
+            --> `maintainer.run_maintenance_cycle`:
+                  Step 1 -> [Step 2] -> Step 3 (`BlankSlateDesignPlan`) -> Steps 4–7 -> Step 8
             --> `execute_maintenance_decision`:
                   +-- `continue_iteration` --> next cycle immediately with accumulated context
                   +-- `retire_candidate`   --> archive `workspace.patch` + remove Git worktree + continue

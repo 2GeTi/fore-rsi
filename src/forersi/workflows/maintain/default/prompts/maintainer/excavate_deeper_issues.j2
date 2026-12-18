@@ -3,15 +3,14 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Maintainer Step 2 (Deep-Sweep Excavation of Earlier Missed Issues & Deeper Root Causes) for revision {{ revision }} (`{{ task_file }}`).
+Maintainer Step 2 (Repo-Wide Deep-Issue Excavation) for revision {{ revision }} (`{{ task_file }}`).
 - Repository root: `{{ repository_root }}` (`mode={{ audit.mode | default("evolve") }}`)
-{% if audit is defined and audit.initial_issues_found is defined and audit.initial_issues_found %}- Initial Step-1 findings triggering deep excavation: `{{ audit.initial_issues_found | tojson }}`
+{% if audit is defined and audit.initial_issues_found is defined and audit.initial_issues_found %}- Triggering Step-1 findings: `{{ audit.initial_issues_found | tojson }}`
 {% endif %}{% if feedback is defined and feedback %}- Operator or `Checker` correction: {{ feedback }}
 {% endif %}
 
-Core rule — finding ANY single flaw proves earlier passes likely missed a broader cluster of sibling flaws, and you must inspect underlying source files directly rather than trusting Step-1 notes or derived reports:
-1. Never patch only the single line or file that triggered this finding, and never revert only the latest incremental edit while leaving initial-draft flaws behind.
-2. Open and read complete initial drafts, untouched sibling workflows/adapters/views/docs, raw `--reference` transcripts/artifacts, and earlier source files on disk right now (`additional_inspected_files`—never derived `report.md`/`record.md`/`watchdog/` summaries alone):
-   - Sweep repo-wide (`rg` across code symbols, retired concept vocabulary, step numbers, docstrings, prompts, and guides) for every sibling occurrence of the same class of defect (e.g., multi-responsibility god-files accumulating orthogonal features, duplicated regexes/state-machine cycle loops/render blocks across workflows or `reporting/`+`ui/`, task-specific terms in general layers, buzzwords across `i18n.py`/templates/docs, asymmetric behavior across `pi`/`codex`/`claude`/`agy` or `run`/`attach`/`standby`/`resume`/`.workflow-switch`, or ghost `__pycache__` folders);
-   - Trace the deeper structural root cause (`deeper_root_cause`) explaining why the defect or incomplete sweep occurred.
-3. Re-anchor on zero-human-babysitting principal-owner standards: record every uncovered earlier or sibling defect in `earlier_missed_issues`, list every file and symmetric surface to fix together in `unified_fix_surfaces`, and submit `{{ step_tool }}`.
+Treat any single spotted defect as proof that earlier sweeps missed sibling flaws across the codebase:
+1. Never patch only the reported line or revert only the latest diff while leaving earlier-draft defects intact. Whenever a user or `Checker` questions one half of a paired ceremony (for example `import` in `export`/`import`) or one arbitrary cap, collapse and delete the entire redundant ceremony or heuristic cap cluster from zero.
+2. Read complete initial drafts and untouched sibling modules, workflows, adapters, views, prompts, and docs on disk (`additional_inspected_files`): run repo-wide `rg` across affected symbols, retired-concept vocabulary, step numbers, duplicated parsers/cycle runners/UI blocks, task-bias leaks, buzzwords, 4-harness/3-OS asymmetries, and `__pycache__` ghosts.
+3. Identify the structural and process root cause (`deeper_root_cause`): explain why earlier authoring or review passes missed this defect class, and choose the first-principles workflow step, prompt rule, or exact runtime invariant that prevents the class cleanly (never bolting reactive AST/regex keyword scanners onto linters).
+4. Record every uncovered sibling defect in `earlier_missed_issues`, list every file and symmetric surface to resolve together in `unified_fix_surfaces`, and submit `{{ step_tool }}`.

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -12,9 +13,14 @@ from typing import TYPE_CHECKING, ClassVar
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
+from forersi.workflows.maintain.craft_audit import (
+    audit_fore_rsi_craft,
+    discover_git_changed_paths,
+    find_stray_build_artifacts,
+)
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -42,6 +48,14 @@ class Pass1FunctionalReview(BaseModel):
             "True when (in `evolve` mode) the problem is real, reachable, synthesizes complementary `--reference` wins, "
             "and is solved at the single owning boundary, or (in `audit`/`review_pr` mode) `Maintainer` evaluated the target's motivation, trajectories, and root causes accurately."
         )
+    )
+    zero_ceremony_ux_and_crash_safe_state: bool = Field(
+        default=True,
+        description=(
+            "True when no gratuitous CLI subcommands, flags, or bundle formats (`export`/`import`/`--archive`) "
+            "were added where existing commands + continuously self-contained crash-safe live on-disk state "
+            "+ natural name/path inputs suffice."
+        ),
     )
     complete_modules_read: list[str] = Field(
         default_factory=list,
@@ -93,6 +107,13 @@ class Pass2ArchitectureAndAgnosticismReview(BaseModel):
             "True when (in `evolve` mode) single-owner directory placement, overlay assimilation, `validate_knowledge_tree`, "
             "and blank-slate subtraction hold, or (in `audit`/`review_pr` mode) `Maintainer`'s report audited architectural/directory issues accurately."
         )
+    )
+    no_arbitrary_caps_or_magic_ceilings: bool = Field(
+        default=True,
+        description=(
+            "True when zero arbitrary heuristic round, retry, word, or calendar ceilings (such as fixed `8 days` "
+            "or `N rounds` cutoffs) were introduced as substitutes for causal state, event, or provider-driven termination."
+        ),
     )
     optimization_task_agnostic: bool = Field(
         description=(
@@ -167,33 +188,13 @@ class MaintenanceCheckDecision(BaseModel):
     )
 
 
-def resolve_existing_audit_paths(
-    raw_paths: list[str],
-    *,
-    base_directory: Path | None = None,
-) -> list[str]:
-    """Return existing resolved disk paths from `raw_paths`."""
-    verified_paths: list[str] = []
-    for raw_path in raw_paths:
-        cleaned = raw_path.strip()
-        if not cleaned:
-            continue
-        candidate_path = Path(cleaned).expanduser()
-        if not candidate_path.is_absolute() and base_directory is not None:
-            candidate_path = base_directory / candidate_path
-        if candidate_path.exists():
-            verified_paths.append(str(candidate_path.resolve()))
-    return verified_paths
-
-
 def validate_pass1_functional_review(
     workflow: ForersiMaintainWorkflow,
     review: Pass1FunctionalReview,
     *,
     base_directory: Path | None = None,
 ) -> Pass1FunctionalReview:
-    """Require Pass 1 to read complete owning and caller modules on disk rather than diff-only snippets."""
-    _ = workflow
+    """Require Pass 1 to read complete modified/owning modules on disk rather than diff-only snippets."""
     if not review.complete_modules_read:
         raise ToolError(
             "Pass 1 requires reading complete owning and caller files (never diff-only); "
@@ -212,6 +213,26 @@ def validate_pass1_functional_review(
             "`complete_modules_read` lists only derived summary reports (`record.md`, `report.md`, "
             "or `watchdog/` reviews); read the actual worktree source modules, templates, or docs directly."
         )
+    if (
+        workflow.checkpoint.active_mode == "evolve"
+        and base_directory is not None
+        and (base_directory / ".git").exists()
+    ):
+        base_revision = resolve_candidate_base_revision(workflow, base_directory)
+        changed_paths = {
+            str(changed_path.resolve())
+            for changed_path in discover_git_changed_paths(
+                base_directory,
+                git_base=base_revision,
+            )
+            if changed_path.suffix in {".py", ".rs", ".j2", ".md"}
+        }
+        if changed_paths and not (set(verified_paths) & changed_paths):
+            sample_changed = sorted(changed_paths)[:5]
+            raise ToolError(
+                "`complete_modules_read` does not include any modified file from the candidate "
+                f"worktree diff ({sample_changed}); read the actual changed modules end to end."
+            )
     cleaned_defects = [
         defect.strip() for defect in review.pass1_defects if defect and defect.strip()
     ]
@@ -230,7 +251,6 @@ def validate_pass2_architecture_review(
     base_directory: Path | None = None,
 ) -> Pass2ArchitectureAndAgnosticismReview:
     """Require Pass 2 to inspect real files on disk when auditing blank-slate architecture and task-agnosticism."""
-    _ = workflow
     verified_paths = resolve_existing_audit_paths(
         review.inspected_files,
         base_directory=base_directory,
@@ -254,7 +274,10 @@ def validate_pass2_architecture_review(
         and not cleaned_defects
         and base_directory is not None
     ):
-        report = audit_fore_rsi_craft(base_directory, target_paths=verified_paths)
+        report = audit_fore_rsi_craft(
+            base_directory,
+            target_paths=verified_paths,
+        )
         if report.hard_violations:
             raise ToolError(
                 "Deterministic `craft_audit` detected hard violations in the inspected worktree "
@@ -318,6 +341,7 @@ def validate_maintenance_check(
     pass1: Pass1FunctionalReview | None = None,
     pass2: Pass2ArchitectureAndAgnosticismReview | None = None,
     pass3: Pass3CraftUiAndDocsReview | None = None,
+    base_directory: Path | None = None,
 ) -> MaintenanceCheckDecision:
     """Enforce cross-pass zero-defect invariants and validate `confirmed_stop_condition`."""
     if decision.approved:
@@ -329,6 +353,8 @@ def validate_maintenance_check(
             if not pass1.premise_and_motivation_sound:
                 failed_gates.append("Pass 1 `premise_and_motivation_sound=False`")
             if enforce_worktree_cleanliness_booleans:
+                if not pass1.zero_ceremony_ux_and_crash_safe_state:
+                    failed_gates.append("Pass 1 `zero_ceremony_ux_and_crash_safe_state=False`")
                 if not pass1.symmetric_paths_verified:
                     failed_gates.append("Pass 1 `symmetric_paths_verified=False`")
                 if not pass1.local_gates_verified:
@@ -340,6 +366,8 @@ def validate_maintenance_check(
                     failed_gates.append("Pass 2 `historical_invariants_preserved=False`")
                 if not pass2.blank_slate_and_directory_clean:
                     failed_gates.append("Pass 2 `blank_slate_and_directory_clean=False`")
+                if not pass2.no_arbitrary_caps_or_magic_ceilings:
+                    failed_gates.append("Pass 2 `no_arbitrary_caps_or_magic_ceilings=False`")
                 if not pass2.optimization_task_agnostic:
                     failed_gates.append("Pass 2 `optimization_task_agnostic=False`")
             accumulated_defects.extend(pass2.pass2_defects)
@@ -356,6 +384,13 @@ def validate_maintenance_check(
                 f"(failed_gates={failed_gates}, defects={accumulated_defects}). Set `approved=False` and "
                 "return actionable rework instructions to `Maintainer`."
             )
+        if enforce_worktree_cleanliness_booleans and base_directory is not None:
+            stray_artifacts = find_stray_build_artifacts(base_directory)
+            if stray_artifacts:
+                raise ToolError(
+                    "Cannot approve (`approved=True`) while temporary packaging/build artifacts "
+                    f"remain in `{base_directory}` ({stray_artifacts}); bounce back to `Maintainer`."
+                )
 
     clean_stop_condition = (
         decision.confirmed_stop_condition.strip()
@@ -380,3 +415,49 @@ def validate_maintenance_check(
             "confirmed_stop_condition": clean_stop_condition,
         }
     )
+
+
+def resolve_candidate_base_revision(
+    workflow: ForersiMaintainWorkflow,
+    base_directory: Path,
+) -> str | None:
+    """Return the primary repository `HEAD` commit SHA when auditing a separate candidate worktree."""
+    raw_repository = workflow.checkpoint.repository_root
+    if not raw_repository:
+        return None
+    repository_root = Path(raw_repository).expanduser().resolve()
+    if not repository_root.is_dir() or repository_root == base_directory.expanduser().resolve():
+        return None
+    completed = subprocess.run(
+        ["git", "-C", str(repository_root), "rev-parse", "HEAD"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+    if completed.returncode != 0:
+        return None
+    base_commit = completed.stdout.strip()
+    return base_commit or None
+
+
+def resolve_existing_audit_paths(
+    raw_paths: list[str],
+    *,
+    base_directory: Path | None = None,
+) -> list[str]:
+    """Return existing resolved disk paths from `raw_paths`."""
+    verified_paths: list[str] = []
+    for raw_path in raw_paths:
+        cleaned = raw_path.strip()
+        if not cleaned:
+            continue
+        candidate_path = Path(cleaned).expanduser()
+        if not candidate_path.is_absolute() and base_directory is not None:
+            candidate_path = base_directory / candidate_path
+        if candidate_path.exists():
+            verified_paths.append(str(candidate_path.resolve()))
+    return verified_paths

@@ -26,7 +26,10 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
     resolve_git_common_dir,
 )
-from forersi.workflows.maintain.craft_audit import audit_fore_rsi_craft
+from forersi.workflows.maintain.craft_audit import (
+    audit_fore_rsi_craft,
+    find_stray_build_artifacts,
+)
 
 if TYPE_CHECKING:
     from ...workflow import ForersiMaintainWorkflow
@@ -118,7 +121,11 @@ class MaintenanceDeepIssueExcavation(BaseModel):
         description="Sibling or earlier-draft defects uncovered across the codebase by treating the initial issue as a canary.",
     )
     deeper_root_cause: RequiredText = Field(
-        description="Underlying architectural, lifecycle, or process root cause behind the discovered issue cluster.",
+        description=(
+            "Underlying architectural, lifecycle, or process root cause explaining why earlier "
+            "design/review passes missed this class of issue and what first-principles workflow, "
+            "prompt, or deterministic runtime invariant prevents the entire class going forward."
+        ),
     )
     unified_fix_surfaces: list[str] = Field(
         default_factory=list,
@@ -127,13 +134,28 @@ class MaintenanceDeepIssueExcavation(BaseModel):
 
 
 class BlankSlateDesignPlan(BaseModel):
-    """Step-3 principle-guided blank-slate design or PR motivation/premise evaluation plan."""
+    """Step-3 principle-guided blank-slate design, 3-route comparison, and deletion plan."""
 
     model_config = ConfigDict(extra="forbid")
     tool_name: ClassVar[str] = "submit_blank_slate_design_plan"
 
     motivation_and_premise_valid: bool = Field(
         description="True when the problem is real, reachable, and solved at the single owning boundary."
+    )
+    user_intent_and_protected_invariants: RequiredText = Field(
+        description=(
+            "Expansion of the terse user request into the full underlying goal, every implied "
+            "symmetric sibling surface, and every existing safety, review, or runtime protection "
+            "that MUST remain intact rather than being accidentally deleted or weakened."
+        )
+    )
+    routes_compared_and_forward_simulation: RequiredText = Field(
+        description=(
+            "Explicit comparison of Route A (upstream state/data dissolution eliminating extra commands "
+            "or wrappers), Route B (agent autonomy via primary context/tools/authority instead of rigid "
+            "thresholds, scoring formulas, timers, or static keyword scanners), and Route C (additive "
+            "deterministic plumbing), plus a 2-step forward simulation over long runs and unrelated tasks."
+        )
     )
     historical_designs_and_pitfalls_checked: RequiredText = Field(
         description=(
@@ -204,7 +226,7 @@ class ModuleArchitectureSelfAudit(BaseModel):
         description=(
             "Repo-wide `rg` caller trace across every touched, replaced, or newly added class, "
             "function, field, attribute, constant, `__all__` export, prompt variable, i18n key, "
-            "and branch—confirming zero dead/unread fields or functions, zero superseded helpers "
+            "and branch, confirming zero dead/unread fields or functions, zero superseded helpers "
             "kept alive only by `__all__` or old tests, and zero helpers duplicating an existing "
             "owning module."
         )
@@ -490,7 +512,7 @@ async def create_maintenance_candidate(
     created_id = workflow.exploration_pool.add(
         candidate_item,
         task_revision_number=revision.revision_number,
-        record_entry=f"# Candidate #{next_id} — {submission.name}\n\n{submission.description}\n",
+        record_entry=f"# Candidate #{next_id}: {submission.name}\n\n{submission.description}\n",
     )
     maintainer.active_candidate_id = created_id
     workflow.checkpoint.active_candidate_id = created_id
@@ -591,6 +613,14 @@ def commit_maintenance_turn(
                         raise ToolError(
                             "Cannot promote candidate to `mature` in `evolve` mode; deterministic "
                             f"`craft_audit` violations remain: {list(craft_report.hard_violations)}"
+                        )
+                    stray_artifacts = find_stray_build_artifacts(
+                        Path(candidate_item.code_workspace_path)
+                    )
+                    if stray_artifacts:
+                        raise ToolError(
+                            "Cannot promote candidate to `mature` while temporary packaging/build "
+                            f"artifacts remain in the worktree ({stray_artifacts}); remove them first."
                         )
     elif decision.action == "finish":
         mature_derived = [
@@ -976,6 +1006,18 @@ def validate_worktree_verification_report(
         raise ToolError(
             "Execute and record actual local verification commands in `commands_executed`."
         )
+    active_mode = (
+        maintainer.current_audit.mode
+        if maintainer.current_audit is not None
+        else workflow.checkpoint.active_mode
+    )
+    if active_mode == "evolve" and report.all_local_gates_passed:
+        stray_artifacts = find_stray_build_artifacts(Path(candidate_item.code_workspace_path))
+        if stray_artifacts:
+            raise ToolError(
+                "Remove temporary packaging/build artifacts before submitting Step-7 green "
+                f"verification ({stray_artifacts})."
+            )
     if not workflow.checkpoint.allow_remote_pr_actions:
         unauthorized_command = next(
             (
@@ -992,6 +1034,27 @@ def validate_worktree_verification_report(
             )
     maintainer.active_candidate_id = candidate_id
     return report.model_copy(update={"candidate_id": candidate_id})
+
+
+def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:
+    """Resolve the active candidate worktree directory (or fallback repository root) on disk."""
+    candidate_id = (
+        maintainer.current_implementation.candidate_id
+        if maintainer.current_implementation is not None
+        else maintainer.active_candidate_id
+    )
+    if candidate_id:
+        try:
+            item = maintainer.workflow.exploration_pool.get(candidate_id.strip().lstrip("#"))
+            if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                return Path(item.code_workspace_path).resolve()
+        except FileNotFoundError:
+            pass
+    if maintainer.workflow.checkpoint.repository_root:
+        repo_path = Path(maintainer.workflow.checkpoint.repository_root).expanduser().resolve()
+        if repo_path.is_dir():
+            return repo_path
+    return Path.cwd().resolve()
 
 
 def resolve_git_repository_root(candidate_path: Path) -> Path:
@@ -1025,24 +1088,3 @@ def require_maintenance_candidate_item(
         raise ToolError(
             f"Candidate #{candidate_id} not found (existing IDs: {known_ids})."
         ) from error
-
-
-def resolve_active_maintainer_worktree(maintainer: MaintainerAgent) -> Path:
-    """Resolve the active candidate worktree directory (or fallback repository root) on disk."""
-    candidate_id = (
-        maintainer.current_implementation.candidate_id
-        if maintainer.current_implementation is not None
-        else maintainer.active_candidate_id
-    )
-    if candidate_id:
-        try:
-            item = maintainer.workflow.exploration_pool.get(candidate_id.strip().lstrip("#"))
-            if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                return Path(item.code_workspace_path).resolve()
-        except FileNotFoundError:
-            pass
-    if maintainer.workflow.checkpoint.repository_root:
-        repo_path = Path(maintainer.workflow.checkpoint.repository_root).expanduser().resolve()
-        if repo_path.is_dir():
-            return repo_path
-    return Path.cwd().resolve()

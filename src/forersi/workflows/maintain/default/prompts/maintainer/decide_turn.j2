@@ -3,15 +3,15 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Maintainer Step 8 (Commit Settlement) for revision {{ revision }} (`{{ task_file }}`).
+Maintainer Step 8 (Cycle Settlement) for revision {{ revision }} (`{{ task_file }}`).
 - Active worktree: `{{ active_worktree_path | default(repository_root) }}`{% if verification is defined and verification and verification.candidate_id is defined %} (candidate `#{{ verification.candidate_id }}`, `all_local_gates_passed={{ (verification.all_local_gates_passed | default(true)) | tojson }}`){% endif %}
-{% if architecture_audit is defined and architecture_audit and architecture_audit.unresolved_architecture_defects is defined and architecture_audit.unresolved_architecture_defects %}- Unresolved Step-5 architecture defects: `{{ architecture_audit.unresolved_architecture_defects | tojson }}`
-{% endif %}{% if craft_audit is defined and craft_audit and craft_audit.unresolved_defects is defined and craft_audit.unresolved_defects %}- Unresolved Step-6 craft/symmetry defects: `{{ craft_audit.unresolved_defects | tojson }}`
+{% if architecture_audit is defined and architecture_audit and architecture_audit.unresolved_architecture_defects is defined and architecture_audit.unresolved_architecture_defects %}- Unresolved Step-5 defects: `{{ architecture_audit.unresolved_architecture_defects | tojson }}`
+{% endif %}{% if craft_audit is defined and craft_audit and craft_audit.unresolved_defects is defined and craft_audit.unresolved_defects %}- Unresolved Step-6 defects: `{{ craft_audit.unresolved_defects | tojson }}`
 {% endif %}- Optional review report path: `{{ review_path }}`
 - Declared `stop_conditions`: `{{ stop_conditions | list | tojson }}`
 
-Re-anchor Step 8 on principal-maintainer accountability and direct worktree verification (run `git status --short --ignored` and `git diff --stat` inside `{{ active_worktree_path | default(repository_root) }}` right now rather than trusting earlier step reports—confirming zero leftover `dist/`/`build/`/`__pycache__` clutter, zero unmerged `--reference` sibling wins, zero unresolved Step-5/6 defects in `evolve` mode, 100% green Step-7 local gates, and strict adherence to `allow_remote_pr_actions`), then submit `{{ tool }}`:
-- `'promote_candidate'`: send verified candidate{% if verification %} `#{{ verification.candidate_id }}`{% endif %} to independent 4-pass blind `Checker` review (set `finalize_session=true` when this candidate completes the entire maintenance task so the session concludes cleanly once approved);
-- `'continue_iteration'`: run another refinement cycle immediately if any local gate, symmetric path, or craft detail is not yet at final-state quality;
+Run `git status --short --ignored` and `git diff --stat` inside `{{ active_worktree_path | default(repository_root) }}` right now to confirm zero leftover `dist/`/`build/`/`*.egg-info`/`__pycache__` ghosts, zero unresolved Step-5/6 defects in `evolve` mode, 100% green Step-7 local gates, and strict adherence to `allow_remote_pr_actions`, then submit `{{ tool }}`:
+- `'promote_candidate'`: hand verified candidate{% if verification is defined and verification and verification.candidate_id is defined %} `#{{ verification.candidate_id }}`{% endif %} to the zero-poisoning 4-pass blind `Checker` (`finalize_session=true` concludes immediately once approved);
+- `'continue_iteration'`: continue refining if any gate, symmetric path, or craft detail is unfinished;
 - `'retire_candidate'`: archive `workspace.patch` and remove a superseded candidate worktree;
-- `'finish'`: request final blind `Checker` sign-off on an already-`'mature'` candidate worktree once zero authorized work remains.
+- `'finish'`: request final blind `Checker` sign-off on an already-`'mature'` candidate when zero authorized work remains.

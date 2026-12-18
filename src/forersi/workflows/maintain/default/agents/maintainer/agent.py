@@ -57,7 +57,7 @@ class MaintainerAgent(BaseAgent):
                   --> Step 2 `maintainer/excavate_deeper_issues.j2`
                       --> `ask(MaintenanceDeepIssueExcavation)` (sweep initial drafts, sibling modules & deeper root causes)
         Step 3 `maintainer/plan_design.j2`
-            --> `ask(BlankSlateDesignPlan)` (single-owner directory layout, deletions, gate plan)
+            --> `ask(BlankSlateDesignPlan)` (3-route comparison, protected invariants, directory & deletion plan)
         [when `requires_new_worktree_execution=True`]
             --> Step 4 `maintainer/implement_worktree.j2`
                 --> `create_maintenance_candidate` (isolated Git worktree) + edit/delete or check out PR
@@ -66,11 +66,11 @@ class MaintainerAgent(BaseAgent):
                 --> full-module reading, repo-wide dead-code/retired-concept subtraction, single-owner
                     decomposition, top-down ordering, and ASCII docstring audit (`ask(ModuleArchitectureSelfAudit)`)
             --> Step 6 `maintainer/audit_craft_and_symmetry.j2`
-                --> deterministic `craft_audit` gate + 3-OS/4-harness symmetry, task-agnosticism, UI & bilingual docs
+                --> deterministic `craft_audit` check + 3-OS/4-harness symmetry, task-agnosticism, UI & bilingual docs
                 --> `ask(CraftAndSymmetrySelfAudit)` (fix any hit in place before running test suites)
             --> Step 7 `maintainer/execute_worktree.j2`
-                --> run full local verification gates (`cargo`, `pre-commit`, `twine`, `verify_e2e.py`)
-                --> `ask(WorktreeVerificationReport)` (enforces local green gate & remote-PR authorization)
+                --> run full local checks (`cargo`, `pre-commit`, `twine`, `verify_e2e.py`)
+                --> `ask(WorktreeVerificationReport)` (enforces local green checks, build-dir cleanup & PR authorization)
         Step 8 `maintainer/decide_turn.j2`
             --> `ask(MaintenanceTurnDecision)` (`continue_iteration` / `retire_candidate` / `promote_candidate` / `finish`)
     """
@@ -277,9 +277,7 @@ class MaintainerAgent(BaseAgent):
                 implementation_dump = implementation.model_dump()
 
                 worktree_root = resolve_active_maintainer_worktree(self)
-                worktree_context = {
-                    "active_worktree_path": str(worktree_root),
-                }
+                worktree_context = {"active_worktree_path": str(worktree_root)}
 
                 self.workflow.checkpoint.current_stage = "module_architecture_audit"
                 architecture_audit = await cycle.run_step(

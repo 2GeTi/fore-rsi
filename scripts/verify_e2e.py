@@ -11476,6 +11476,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         validated_maintain_design = BlankSlateDesignPlan(
             motivation_and_premise_valid=True,
+            user_intent_and_protected_invariants=(
+                "Expand terse prompt across symmetric views while preserving blind Checker review."
+            ),
+            routes_compared_and_forward_simulation=(
+                "Route A (self-contained live folder) beats Route C (export/import commands); "
+                "2-step simulation confirms zero stale locks on crash."
+            ),
             historical_designs_and_pitfalls_checked=(
                 "Checked git log -S across workflows/ui/terminal and prior postmortems."
             ),
@@ -11483,10 +11490,11 @@ async def verify_directory_workflow_and_live_switching() -> None:
             superseded_paths_to_delete=["Legacy ruler-named article path"],
             verification_plan=["pre-commit", "cargo test", "scripts/verify_e2e.py"],
         )
-        if not validated_maintain_design.historical_designs_and_pitfalls_checked:
-            raise AssertionError("Expected `BlankSlateDesignPlan` to require historical checks.")
+        if not validated_maintain_design.routes_compared_and_forward_simulation:
+            raise AssertionError("Expected `BlankSlateDesignPlan` to require 3-route comparison.")
 
-        # Verify 4-pass `forersi-maintain` Checker cross-pass zero-defect enforcement & all 11 prompt renders.
+        # Verify 4-pass `forersi-maintain` Checker cross-pass zero-defect enforcement, dirty-worktree
+        # Pass-1 modified-file coverage, Step-7 stray build-artifact rejection, and all prompt renders.
         maintainer_pass1 = validate_pass1_functional_review(
             repo_wf,
             Pass1FunctionalReview(
@@ -11511,6 +11519,157 @@ async def verify_directory_workflow_and_live_switching() -> None:
             ),
             base_directory=wt1_path,
         )
+
+        # Verify Pass 1 blocks `complete_modules_read` that ignores actual modified files in a dirty
+        # candidate Git worktree, and Step 7 blocks stray `dist/`/`build/` artifacts in `evolve` mode.
+        dirty_probe_mod = wt1_path / "modified_probe_target.py"
+        write_private_text(
+            dirty_probe_mod,
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project\n\n"
+            "def probe_value() -> int:\n    return 1\n",
+        )
+        stray_dist_dir = wt1_path / "dist"
+        stray_dist_dir.mkdir(exist_ok=True)
+        try:
+            pass1_skip_diff_blocked = False
+            try:
+                validate_pass1_functional_review(
+                    repo_wf,
+                    Pass1FunctionalReview(
+                        premise_and_motivation_sound=True,
+                        complete_modules_read=[str(wt1_path / "README.md")],
+                        symmetric_paths_verified=True,
+                        local_gates_verified=True,
+                        pass1_findings="Read only README.md while ignoring modified Python file.",
+                        pass1_defects=[],
+                    ),
+                    base_directory=wt1_path,
+                )
+            except McpToolError:
+                pass1_skip_diff_blocked = True
+            if not pass1_skip_diff_blocked:
+                raise AssertionError(
+                    "Expected `validate_pass1_functional_review` to block `complete_modules_read` "
+                    "that omits all modified files in a dirty candidate worktree."
+                )
+
+            step7_stray_dist_blocked = False
+            try:
+                validate_worktree_verification_report(
+                    repo_maint,
+                    WorktreeVerificationReport(
+                        candidate_id=worktree1_candidate_id,
+                        commands_executed=["uvx pre-commit run --all-files"],
+                        all_local_gates_passed=True,
+                        summary_of_evidence="Forgot to delete dist/.",
+                    ),
+                )
+            except McpToolError:
+                step7_stray_dist_blocked = True
+            if not step7_stray_dist_blocked:
+                raise AssertionError(
+                    "Expected `validate_worktree_verification_report` to block leftover `dist/` in worktree."
+                )
+
+            pass4_stray_dist_blocked = False
+            try:
+                validate_maintenance_check(
+                    repo_wf,
+                    MaintenanceCheckDecision(
+                        approved=True,
+                        reason="Attempted approval while dist/ still exists.",
+                    ),
+                    pass1=maintainer_pass1,
+                    pass2=maintainer_pass2,
+                    base_directory=wt1_path,
+                )
+            except McpToolError:
+                pass4_stray_dist_blocked = True
+            if not pass4_stray_dist_blocked:
+                raise AssertionError(
+                    "Expected `validate_maintenance_check` to block `approved=True` when `dist/` remains in worktree."
+                )
+
+            # Verify Pass 1 also catches locally committed candidate worktree changes (not only dirty files).
+            wt1_base_head = subprocess.run(
+                ["git", "-C", str(wt1_path), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(wt1_path), "add", str(dirty_probe_mod.name)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(wt1_path), "commit", "-m", "probe committed diff"],
+                check=True,
+                capture_output=True,
+            )
+            try:
+                pass1_committed_diff_blocked = False
+                try:
+                    validate_pass1_functional_review(
+                        repo_wf,
+                        Pass1FunctionalReview(
+                            premise_and_motivation_sound=True,
+                            complete_modules_read=[str(wt1_path / "README.md")],
+                            symmetric_paths_verified=True,
+                            local_gates_verified=True,
+                            pass1_findings="Skipped committed modified file.",
+                            pass1_defects=[],
+                        ),
+                        base_directory=wt1_path,
+                    )
+                except McpToolError:
+                    pass1_committed_diff_blocked = True
+                if not pass1_committed_diff_blocked:
+                    raise AssertionError(
+                        "Expected `validate_pass1_functional_review` to block `complete_modules_read` "
+                        "that omits locally committed changes in the candidate worktree."
+                    )
+            finally:
+                subprocess.run(
+                    ["git", "-C", str(wt1_path), "reset", "--hard", wt1_base_head],
+                    check=True,
+                    capture_output=True,
+                )
+        finally:
+            dirty_probe_mod.unlink(missing_ok=True)
+            shutil.rmtree(stray_dist_dir, ignore_errors=True)
+
+        for failed_gate_kwargs in (
+            {
+                "pass1": maintainer_pass1.model_copy(
+                    update={"zero_ceremony_ux_and_crash_safe_state": False}
+                ),
+                "pass2": maintainer_pass2,
+            },
+            {
+                "pass1": maintainer_pass1,
+                "pass2": maintainer_pass2.model_copy(
+                    update={"no_arbitrary_caps_or_magic_ceilings": False}
+                ),
+            },
+        ):
+            gate_blocked = False
+            try:
+                validate_maintenance_check(
+                    repo_wf,
+                    MaintenanceCheckDecision(
+                        approved=True,
+                        reason="Attempted approval despite failing first-principles UX/bound check.",
+                    ),
+                    **failed_gate_kwargs,
+                )
+            except McpToolError:
+                gate_blocked = True
+            if not gate_blocked:
+                raise AssertionError(
+                    f"Expected `validate_maintenance_check` to block `approved=True` on {failed_gate_kwargs!r}."
+                )
         maintainer_pass3_defect = validate_pass3_craft_and_docs_review(
             repo_wf,
             Pass3CraftUiAndDocsReview(
@@ -11587,7 +11746,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     "feedback": None,
                     "audit": {"mode": "evolve"},
                     "excavation": checked_repo_excavation.model_dump(),
-                    "plan": {"verification_plan": ["uvx pre-commit run --all-files"]},
+                    "plan": validated_maintain_design.model_dump(),
                     "implementation": checked_implementation.model_dump(),
                     "architecture_audit": checked_arch_audit.model_dump(),
                     "craft_audit": checked_craft_with_defect.model_dump(),
@@ -11606,8 +11765,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     "pass3": maintainer_pass3_defect.model_dump(),
                     "is_finish": False,
                     "candidate": repo_wf.exploration_pool.get(worktree1_candidate_id),
-                    "record_path": wt1_path / "README.md",
-                    "analysis_summary": "Consolidated blank-slate upgrade.",
+                    "report_path": None,
+                    "analysis_summary": "AUTHOR_SELF_PRAISE_MUST_NOT_LEAK",
                     "repository_root": str(mini_repo),
                     "allow_remote_pr_actions": False,
                     "stop_conditions": (),
@@ -11615,6 +11774,31 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
             if not rendered_maintain_prompt.strip():
                 raise AssertionError(f"Expected `{maintain_template}` to render non-empty text.")
+            if (
+                maintain_template == "checker/pass1_functional.j2"
+                and "AUTHOR_SELF_PRAISE_MUST_NOT_LEAK" in rendered_maintain_prompt
+            ):
+                raise AssertionError(
+                    "Expected `checker/pass1_functional.j2` to omit author `analysis_summary` in `evolve` mode."
+                )
+
+        # Verify `maintainer/decide_turn.j2` renders cleanly under `StrictUndefined` when `verification`
+        # is omitted (e.g., when `requires_new_worktree_execution=False`).
+        rendered_decide_without_verification = repo_wf.render_role_prompt(
+            "maintainer/decide_turn.j2",
+            {
+                "revision": 1,
+                "task_file": wt1_path / "README.md",
+                "repository_root": str(mini_repo),
+                "review_path": wt1_path / "review.md",
+                "stop_conditions": (),
+                "tool": "commit_maintenance_turn",
+            },
+        )
+        if not rendered_decide_without_verification.strip():
+            raise AssertionError(
+                "Expected `maintainer/decide_turn.j2` to render cleanly without `verification`."
+            )
 
         # Verify 3-pass `rsi-default` Checker cross-pass defect gate, `resolve_rsi_finish_candidate_id`,
         # and 4-step `sidecar-watchdog` Auditor gate (including qualitative measurement-less nodes).

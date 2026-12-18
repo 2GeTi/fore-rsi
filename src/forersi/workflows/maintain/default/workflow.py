@@ -55,16 +55,16 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
             --> [8-Step Maintainer State Machine (`Maintainer`)]
                   Step 1: `git log -S/-L`, `--reference` transcripts, & live symmetric Impact sweep
                   +-- any defect / PR review / correction --> Step 2 `MaintenanceDeepIssueExcavation`
-                  Step 3: blank-slate single-owner design, downstream consumer trace & deletion plan (`BlankSlateDesignPlan`)
+                  Step 3: 3-route comparison, protected invariants, & blank-slate deletion plan (`BlankSlateDesignPlan`)
                   Step 4: `create_maintenance_candidate` (`git worktree add`) + implementation (`WorktreeImplementationReport`)
                   Step 5: full-module reading, dead-code/retired-concept subtraction & single-owner review (`ModuleArchitectureSelfAudit`)
                   Step 6: command-backed 5-dimension craft/symmetry/task-agnostic self-audit (`CraftAndSymmetrySelfAudit`)
-                  Step 7: full local verification gates (`WorktreeVerificationReport`)
+                  Step 7: full local verification gates & build-artifact cleanup (`WorktreeVerificationReport`)
                   Step 8: `promote_candidate` / `finish` (`MaintenanceTurnDecision`) --------+
                                                                                              v
-            <-- [Four-Pass Full-Module Blind Audit (`Checker`, fresh context)] <-------------+
-                  Pass 1: motivation/premise, full owning/caller/consumer file reads, failure & symmetric paths
-                  Pass 2: `git log -S/-L` invariants, repo-wide dead-code/retired-concept subtraction, directory rules, task-agnosticism
+            <-- [Four-Pass Zero-Poisoning Blind Audit (`Checker`, fresh context)] <----------+
+                  Pass 1: raw-intent premise check, full modified/caller/consumer file reads, failure & symmetric paths
+                  Pass 2: `git log -S/-L` invariants, causal bounds, repo-wide dead-code/retired-concept subtraction, task-agnosticism
                   Pass 3: command-backed `_foo`/naming/ordering/SPDX/ASCII-docstring, UI/copy, anti-buzzword, bold-free EN/ZH docs
                   Pass 4: local verification gates, PR auth boundary, & deterministic zero-defect verdict
     """
