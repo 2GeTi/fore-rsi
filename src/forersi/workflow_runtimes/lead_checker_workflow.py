@@ -43,6 +43,8 @@ from forersi.workflow_runtimes.base_agent import (
 )
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
 )
@@ -127,6 +129,34 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         self.checkpoint: CheckpointT = cast("CheckpointT", self.checkpoint_cls())
         self.operator_interrupt = asyncio.Event()
 
+    def has_owned_exploration_pool(self) -> bool:
+        """Return `True` when this workflow owns its local session `ExplorationPool` and reports."""
+        return self.owns_exploration_pool and getattr(self, "attached_parent", None) is None
+
+    def release_unowned_empty_exploration_pool(self) -> None:
+        """Avoid leaving an empty local `lineage.sqlite3` inside sidecars that do not own a pool."""
+        local_dir = (self.session_directory / EXPLORATIONS_DIR_NAME).resolve()
+        local_db = local_dir / EXPLORATION_DB_FILENAME
+        is_local_pool = self.exploration_pool.database_path.resolve() == local_db
+        if is_local_pool and not self.exploration_pool.read_only and local_db.is_file():
+            is_empty = False
+            with suppress(OSError, ValueError):
+                is_empty = self.exploration_pool.is_empty()
+            if is_empty:
+                for suffix in ("", "-wal", "-shm"):
+                    with suppress(OSError):
+                        Path(f"{local_db}{suffix}").unlink(missing_ok=True)
+                with suppress(OSError):
+                    if local_dir.is_dir() and not any(local_dir.iterdir()):
+                        local_dir.rmdir()
+        if is_local_pool and not local_db.is_file() and not self.exploration_pool.read_only:
+            self.exploration_pool = ExplorationPool(
+                self.session_directory,
+                read_only=True,
+                elapsed_clock=lambda: self.task.elapsed_seconds,
+            )
+            self.exploration_pool.on_update = self.request_report_refresh
+
     @abstractmethod
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the continuous lead-role + blind `Checker` domain loop while the session is active."""
@@ -174,16 +204,19 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         if task.current_task is None:
             return
         stop = task.record_operator_stop(reason.strip())
-        pool = ExplorationPool(session_directory)
-        for item in pool.list():
-            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                pool.update(
-                    item.exploration_id,
-                    status="retired",
-                    branch_stop_reason=stop.reason,
-                )
-        with suppress(OSError):
-            reclaim_retired_workspaces(pool, session_directory / "workspaces")
+        db_path = session_directory / "explorations" / "lineage.sqlite3"
+        has_owned_pool = cls.owns_exploration_pool or db_path.is_file()
+        pool = ExplorationPool(session_directory, read_only=not has_owned_pool)
+        if has_owned_pool:
+            for item in pool.list():
+                if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
+                    pool.update(
+                        item.exploration_id,
+                        status="retired",
+                        branch_stop_reason=stop.reason,
+                    )
+            with suppress(OSError):
+                reclaim_retired_workspaces(pool, session_directory / "workspaces")
         saved_checkpoint = load_pool_checkpoint(session_directory, cls.checkpoint_cls)
         save_pool_checkpoint(
             session_directory,
@@ -255,7 +288,9 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         meta: dict[str, object] = {}
         if pending_ids:
             meta["pool_queues"] = {self.checker_workgroup_name: pending_ids}
-        if (pending_ids or checker_running) and self.lead_workgroup_name != self.checker_workgroup_name:
+        if (
+            pending_ids or checker_running
+        ) and self.lead_workgroup_name != self.checker_workgroup_name:
             meta["active_links"] = [
                 {
                     "from_workgroup": self.lead_workgroup_name,
@@ -286,7 +321,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             if paused_by_fault:
                 self.publish_agent_states(paused_all=True)
             if not self.standby and not self.storage_abandoned:
-                if self.task.current_task is not None:
+                if self.task.current_task is not None and self.has_owned_exploration_pool():
                     outcome_text = (
                         self.report_outcome
                         or (self.task.recorded_stop.reason if self.task.recorded_stop else None)
@@ -296,11 +331,17 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
                 else:
                     self.flush_usage(
                         active_seconds=self.task.elapsed_seconds,
-                        items=self.exploration_pool.list(),
+                        items=(
+                            self.exploration_pool.list()
+                            if self.has_owned_exploration_pool()
+                            else ()
+                        ),
                     )
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         """Coordinate startup intake, standby/resume recovery, and `run_lead_subflow`."""
+        if not self.has_owned_exploration_pool():
+            self.release_unowned_empty_exploration_pool()
         if self.resume or self.standby:
             self.restore_saved_checkpoint()
             if self.task.current_task is not None:
@@ -344,7 +385,8 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
 
         self.subflow_tasks.create_task(self.watch_stop_requests())
         self.subflow_tasks.create_task(self.watch_resume_requests())
-        self.subflow_tasks.create_task(self.publish_task_reports())
+        if self.has_owned_exploration_pool():
+            self.subflow_tasks.create_task(self.publish_task_reports())
         if coordinator is not None:
             self.subflow_tasks.create_task(coordinator.receive_task())
         if not self.standby and needs_operator_update:
@@ -368,7 +410,8 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         self.can_clear_task_stop = False
         self.task.start_clock()
         self.save_checkpoint()
-        self.request_report_refresh()
+        if self.has_owned_exploration_pool():
+            self.request_report_refresh()
 
         lead_task = asyncio.create_task(self.run_lead_subflow(workspace_id))
         stop_task = asyncio.create_task(self.wait_for_terminal_stop())
@@ -773,31 +816,34 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
 
     def retire_active_candidates(self, reason: str) -> None:
         """Archive, retire, and reclaim unfinished candidate checkouts when the session concludes."""
-        for item in self.exploration_pool.list():
-            if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
-                self.exploration_pool.update(
-                    item.exploration_id,
-                    status="retired",
-                    branch_stop_reason=reason,
-                )
+        if not self.exploration_pool.read_only:
+            for item in self.exploration_pool.list():
+                if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
+                    self.exploration_pool.update(
+                        item.exploration_id,
+                        status="retired",
+                        branch_stop_reason=reason,
+                    )
         self.extra_retire_cleanup()
-        reclaim_retired_workspaces(
-            self.exploration_pool,
-            self.workspaces_directory,
-            shared_cache=self.shared_cache,
-        )
+        if not self.exploration_pool.read_only:
+            reclaim_retired_workspaces(
+                self.exploration_pool,
+                self.workspaces_directory,
+                shared_cache=self.shared_cache,
+            )
 
     def restore_saved_checkpoint(self) -> None:
         """Restore saved member names, counters, interrupted confirmations, transcripts, and inboxes."""
         self.checkpoint = cast(
             "CheckpointT", load_pool_checkpoint(self.session_directory, self.checkpoint_cls)
         )
-        for item in self.exploration_pool.list():
-            if item.exploration_id and item.status == "pending_confirmation":
-                self.exploration_pool.update(
-                    item.exploration_id,
-                    status=self.recover_interrupted_confirmation_status(item),
-                )
+        if not self.exploration_pool.read_only:
+            for item in self.exploration_pool.list():
+                if item.exploration_id and item.status == "pending_confirmation":
+                    self.exploration_pool.update(
+                        item.exploration_id,
+                        status=self.recover_interrupted_confirmation_status(item),
+                    )
         self.agent_scheduler.agent_name_counters.update(self.checkpoint.agent_name_counters)
         if self.checkpoint.coordinator_name:
             self.workgroups.global_workgroup.saved_agent_names[
@@ -901,15 +947,56 @@ class ResumableCycleSession:
         )
         self.header_emitted = False
 
-    def write_state_card(self, lines: Sequence[str], *, max_bytes: int = 1500) -> Path:
-        """Persist a compact <=1.5 KB `cycle_state_card.md` for incremental steps and compaction recovery."""
-        raw_text = "\n".join(line.rstrip() for line in lines if line is not None).strip() + "\n"
-        encoded = raw_text.encode("utf-8")
-        if len(encoded) > max_bytes:
-            trimmed = encoded[: max_bytes - 24].decode("utf-8", errors="ignore").rstrip()
-            raw_text = f"{trimmed}\n...(truncated)\n"
+    def read_carryover_items(self) -> list[str]:
+        """Parse persisted `## Carryover Open Items` bullets from `self.state_card_path` if present."""
+        if not self.state_card_path.is_file():
+            return []
+        try:
+            text = self.state_card_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        items: list[str] = []
+        in_carryover = False
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("## "):
+                in_carryover = stripped == "## Carryover Open Items"
+                continue
+            if in_carryover and stripped.startswith("- "):
+                cleaned = stripped[2:].strip()
+                if cleaned and cleaned not in items:
+                    items.append(cleaned)
+        return items
+
+    def write_state_card(
+        self,
+        lines: Sequence[str],
+        *,
+        carryover_items: Sequence[str] | None = None,
+        max_bytes: int = 2500,
+    ) -> Path:
+        """Persist `<=2.5 KB` `cycle_state_card.md` keeping `## Active Cycle` and `## Carryover Open Items`."""
+        resolved_carryover = (
+            self.read_carryover_items()
+            if carryover_items is None
+            else list(
+                dict.fromkeys(
+                    " ".join(str(entry).split())[:180]
+                    for entry in carryover_items
+                    if str(entry).strip()
+                )
+            )
+        )
+        active_lines = [line.rstrip() for line in lines if line is not None and line.strip()]
+        if not active_lines:
+            active_lines = ["- (no active cycle details)"]
+        rendered = format_bounded_state_card(
+            active_lines=active_lines,
+            carryover_items=resolved_carryover,
+            max_bytes=max(256, max_bytes),
+        )
         self.state_card_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(self.state_card_path, raw_text)
+        write_private_text(self.state_card_path, rendered)
         return self.state_card_path
 
     async def run_step[ModelT: BaseModel](
@@ -982,6 +1069,98 @@ class ResumableCycleSession:
         return merge_prompts([self.user_header, rendered_step])
 
 
+def truncate_utf8_text(text: str, max_bytes: int) -> str:
+    """Truncate `text` safely on a UTF-8 boundary within `max_bytes`."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 4:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
+
+
+def format_bounded_state_card(
+    *,
+    active_lines: Sequence[str],
+    carryover_items: Sequence[str],
+    max_bytes: int,
+) -> str:
+    """Format `## Active Cycle` and `## Carryover Open Items` within `max_bytes` without losing tail fields."""
+
+    def render_sections(active_section_lines: Sequence[str], carry_lines: Sequence[str]) -> str:
+        blocks = ["## Active Cycle", *active_section_lines]
+        if carry_lines:
+            blocks.extend(["", "## Carryover Open Items", *(f"- {item}" for item in carry_lines)])
+        return "\n".join(blocks).rstrip() + "\n"
+
+    active_list = list(active_lines)
+    carry_list = list(carryover_items[:12])
+    full_text = render_sections(active_list, carry_list)
+    if len(full_text.encode("utf-8")) <= max_bytes:
+        return full_text
+
+    # Reserve up to 45% of the budget for carryover items when present so unresolved cross-cycle
+    # defects never vanish when the active cycle section grows long.
+    carry_budget = int(max_bytes * 0.45) if carry_list else 0
+    kept_carry: list[str] = []
+    if carry_list:
+        carry_header_bytes = len(b"\n\n## Carryover Open Items\n")
+        used_carry = carry_header_bytes
+        for item in carry_list:
+            clipped = truncate_utf8_text(item, 140)
+            line_bytes = len(f"- {clipped}\n".encode())
+            if used_carry + line_bytes > carry_budget and kept_carry:
+                break
+            kept_carry.append(clipped)
+            used_carry += line_bytes
+
+    carry_block_bytes = (
+        len(
+            ("\n\n## Carryover Open Items\n" + "\n".join(f"- {c}" for c in kept_carry)).encode(
+                "utf-8"
+            )
+        )
+        if kept_carry
+        else 0
+    )
+    active_budget = max(128, max_bytes - carry_block_bytes - len(b"## Active Cycle\n\n"))
+    # Preserve the first and last lines of `active_list` while trimming middle lines if needed.
+    kept_active: list[str] = []
+    if len(active_list) <= 2:
+        per_line = max(48, active_budget // max(1, len(active_list)))
+        kept_active = [truncate_utf8_text(line, per_line) for line in active_list]
+    else:
+        head_line = truncate_utf8_text(active_list[0], min(220, active_budget // 3))
+        tail_line = truncate_utf8_text(active_list[-1], min(220, active_budget // 3))
+        middle_budget = active_budget - len(f"{head_line}\n{tail_line}\n".encode())
+        kept_middle: list[str] = []
+        used_middle = 0
+        omitted_middle = False
+        for mid_line in active_list[1:-1]:
+            clipped = truncate_utf8_text(mid_line, 200)
+            line_bytes = len(f"{clipped}\n".encode())
+            if used_middle + line_bytes + 24 > middle_budget:
+                omitted_middle = True
+                break
+            kept_middle.append(clipped)
+            used_middle += line_bytes
+        kept_active = [head_line, *kept_middle]
+        if omitted_middle:
+            kept_active.append("- ...(middle lines omitted)")
+        kept_active.append(tail_line)
+
+    result = render_sections(kept_active, kept_carry)
+    while len(result.encode("utf-8")) > max_bytes and len(kept_carry) > 1:
+        kept_carry.pop()
+        result = render_sections(kept_active, kept_carry)
+    while len(result.encode("utf-8")) > max_bytes and len(kept_active) > 1:
+        kept_active.pop(max(0, len(kept_active) - 2))
+        result = render_sections(kept_active, kept_carry)
+    if len(result.encode("utf-8")) > max_bytes:
+        result = truncate_utf8_text(result.rstrip(), max_bytes - 1) + "\n"
+    return result
+
+
 def pool_checkpoint_path(session_directory: Path) -> Path:
     """Return `<session>/runtime/workflow/checkpoint.json`."""
     return (
@@ -1044,7 +1223,9 @@ async def submit_lead_checker_task(
     )
     if not has_any_lead:
         role_label = (
-            f"`{checker_role}`" if lead_role == checker_role else f"`{lead_role}` and `{checker_role}`"
+            f"`{checker_role}`"
+            if lead_role == checker_role
+            else f"`{lead_role}` and `{checker_role}`"
         )
         raise ToolError(
             "Task declaration was not accepted: allocate at least one non-zero quota for "

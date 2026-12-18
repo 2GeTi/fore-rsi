@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import gc
 import importlib.util
 import inspect
 import itertools
@@ -24,7 +25,8 @@ import re
 import shutil
 import sys
 import types
-from collections.abc import Mapping
+import weakref
+from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -60,6 +62,8 @@ __all__ = [
     "detect_active_session_workflow_spec",
     "discover_builtin_workflows",
     "ensure_project_import_paths",
+    "evict_dynamic_workflow_package",
+    "evict_unreferenced_dynamic_workflow_packages",
     "is_builtin_workflow_name",
     "load_workflow_class",
     "load_workflow_class_from_directory",
@@ -77,8 +81,12 @@ __all__ = [
 
 WORKFLOW_ENTRY_POINT_GROUP = "forersi.workflows"
 DYNAMIC_MODULE_SEQ = itertools.count(1)
+DYNAMIC_WORKFLOW_PACKAGE_PREFIX = "forersi_workflow_pkg_"
+MAX_RETAINED_WORKFLOW_ARCHIVES = 5
 SLUG_CLEAN_RE = re.compile(r"[^A-Za-z0-9_]+")
+ARCHIVE_SEQ_PREFIX_RE = re.compile(r"^(\d+)(?:-|$)")
 BUILTIN_WORKFLOWS_ROOT = (Path(__file__).resolve().parents[1] / "workflows").resolve()
+LOADED_DYNAMIC_WORKFLOW_PACKAGES: dict[str, weakref.ReferenceType[type[BaseWorkflow]]] = {}
 
 SKIPPED_WORKFLOW_COPY_NAMES: frozenset[str] = frozenset(
     {
@@ -438,9 +446,10 @@ def load_workflow_class_from_file(
         raise ValueError(f"Workflow file does not exist: {resolved_file}")
 
     package_dir = resolved_file.parent
+    evict_unreferenced_dynamic_workflow_packages()
     slug = SLUG_CLEAN_RE.sub("_", package_dir.name).strip("_") or "custom"
     seq = next(DYNAMIC_MODULE_SEQ)
-    pkg_name = f"forersi_workflow_pkg_{slug}_{seq}"
+    pkg_name = f"{DYNAMIC_WORKFLOW_PACKAGE_PREFIX}{slug}_{seq}"
     mod_name = f"{pkg_name}.{resolved_file.stem}"
 
     ensure_project_import_paths()
@@ -528,7 +537,124 @@ def load_workflow_class_from_file(
 
     if resolved_file.name == "workflow.py":
         bind_directory_workflow_assets(target, package_dir)
+    LOADED_DYNAMIC_WORKFLOW_PACKAGES[pkg_name] = weakref.ref(target)
     return target
+
+
+def dynamic_package_name_for_class(workflow_cls: type[BaseWorkflow]) -> str | None:
+    """Return the synthetic `forersi_workflow_pkg_*` root package owning `workflow_cls`, if any."""
+    module_name = getattr(workflow_cls, "__module__", "")
+    if not isinstance(module_name, str) or not module_name.startswith(
+        DYNAMIC_WORKFLOW_PACKAGE_PREFIX
+    ):
+        return None
+    return module_name.partition(".")[0]
+
+
+def is_dynamic_workflow_package_referenced(
+    pkg_name: str,
+    target_cls: type[BaseWorkflow],
+    *,
+    ignore_referrers: Collection[object] = (),
+) -> bool:
+    """Return `True` when any live caller, instance, or subclass outside `pkg_name` holds `target_cls`."""
+    if target_cls.__subclasses__():
+        return True
+    pkg_modules = [
+        module
+        for name, module in list(sys.modules.items())
+        if name == pkg_name or name.startswith(f"{pkg_name}.")
+    ]
+    if not pkg_modules:
+        return False
+    pkg_dicts = {id(module.__dict__) for module in pkg_modules if hasattr(module, "__dict__")}
+    pkg_ids = {id(module) for module in pkg_modules}
+    ignored_ids = (
+        pkg_dicts
+        | pkg_ids
+        | {id(target_cls.__mro__), id(target_cls.__dict__), id(ignore_referrers)}
+        | {id(obj) for obj in ignore_referrers}
+    )
+    internal_frames = {
+        "is_dynamic_workflow_package_referenced",
+        "evict_dynamic_workflow_package",
+        "evict_unreferenced_dynamic_workflow_packages",
+    }
+    referrers = gc.get_referrers(target_cls)
+    referrers_id = id(referrers)
+    for ref in referrers:
+        if id(ref) in ignored_ids:
+            continue
+        if getattr(ref, "__objclass__", None) is target_cls:
+            continue
+        if isinstance(ref, tuple) and ref == target_cls.__mro__:
+            continue
+        if isinstance(ref, types.FrameType):
+            if ref.f_code.co_name in internal_frames:
+                continue
+            return True
+        if isinstance(ref, types.CellType):
+            cell_owners = gc.get_referrers(ref)
+            cell_owners_id = id(cell_owners)
+            cell_is_pkg_internal = True
+            for owner in cell_owners:
+                if id(owner) == referrers_id or isinstance(owner, types.FrameType):
+                    continue
+                if not isinstance(owner, tuple):
+                    cell_is_pkg_internal = False
+                    break
+                owner_refs = gc.get_referrers(owner)
+                for fn in owner_refs:
+                    if id(fn) == cell_owners_id or isinstance(fn, types.FrameType):
+                        continue
+                    if not (isinstance(fn, types.FunctionType) and id(fn.__globals__) in pkg_dicts):
+                        cell_is_pkg_internal = False
+                        break
+                if not cell_is_pkg_internal:
+                    break
+            if cell_is_pkg_internal:
+                continue
+            return True
+        return True
+    return False
+
+
+def pop_dynamic_package_modules(pkg_name: str) -> int:
+    """Remove `pkg_name` and all `pkg_name.*` submodules from `sys.modules` and package registry."""
+    LOADED_DYNAMIC_WORKFLOW_PACKAGES.pop(pkg_name, None)
+    keys = [key for key in list(sys.modules) if key == pkg_name or key.startswith(f"{pkg_name}.")]
+    for key in keys:
+        sys.modules.pop(key, None)
+    return len(keys)
+
+
+def evict_dynamic_workflow_package(
+    workflow_cls: type[BaseWorkflow],
+    *,
+    force: bool = False,
+    ignore_referrers: Collection[object] = (),
+) -> int:
+    """Evict `workflow_cls`'s synthetic `forersi_workflow_pkg_*` modules from `sys.modules` when unused."""
+    pkg_name = dynamic_package_name_for_class(workflow_cls)
+    if pkg_name is None:
+        return 0
+    if not force and is_dynamic_workflow_package_referenced(
+        pkg_name,
+        workflow_cls,
+        ignore_referrers=ignore_referrers,
+    ):
+        return 0
+    return pop_dynamic_package_modules(pkg_name)
+
+
+def evict_unreferenced_dynamic_workflow_packages() -> int:
+    """Evict superseded `forersi_workflow_pkg_*` packages from `sys.modules` with zero external references."""
+    evicted = 0
+    for pkg_name, cls_ref in list(LOADED_DYNAMIC_WORKFLOW_PACKAGES.items()):
+        target_cls = cls_ref()
+        if target_cls is None or not is_dynamic_workflow_package_referenced(pkg_name, target_cls):
+            evicted += pop_dynamic_package_modules(pkg_name)
+    return evicted
 
 
 def bind_directory_workflow_assets(
@@ -619,9 +745,20 @@ def archive_prior_session_workflow(
     history_path = archive_root / "history.jsonl"
 
     existing_archives = sorted(
-        entry for entry in archive_root.iterdir() if entry.is_dir() and not entry.is_symlink()
+        (entry for entry in archive_root.iterdir() if entry.is_dir() and not entry.is_symlink()),
+        key=lambda entry: (parse_archive_sequence(entry.name), entry.name),
     )
-    seq = len(existing_archives) + 1
+    max_seq = max((parse_archive_sequence(entry.name) for entry in existing_archives), default=0)
+    if history_path.is_file():
+        with suppress(OSError, UnicodeError):
+            for raw_line in history_path.read_text(encoding="utf-8").splitlines():
+                if not raw_line.strip():
+                    continue
+                with suppress(json.JSONDecodeError):
+                    parsed = json.loads(raw_line)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("sequence"), int):
+                        max_seq = max(max_seq, int(parsed["sequence"]))
+    seq = max_seq + 1
     archived_dir_str: str | None = None
     if prev_dir is not None:
         if existing_archives and workflow_trees_equal(existing_archives[-1], prev_dir):
@@ -631,6 +768,8 @@ def archive_prior_session_workflow(
             dest_dir = archive_root / f"{seq:03d}-{slug}"
             copy_workflow_tree(prev_dir, dest_dir)
             archived_dir_str = str(dest_dir)
+            existing_archives.append(dest_dir)
+            prune_workflow_archive_directories(existing_archives)
 
     entry: dict[str, object] = {
         "sequence": seq,
@@ -761,6 +900,23 @@ def copy_workflow_tree(source_dir: Path, destination_dir: Path) -> None:
             )
         elif entry.is_file():
             shutil.copy2(entry, target)
+
+
+def parse_archive_sequence(directory_name: str) -> int:
+    """Extract the leading monotonic integer prefix from an archive directory name, or `0`."""
+    matched = ARCHIVE_SEQ_PREFIX_RE.match(directory_name)
+    return int(matched.group(1)) if matched else 0
+
+
+def prune_workflow_archive_directories(ordered_archives: list[Path]) -> None:
+    """Retain the initial `#0` baseline archive plus the latest `MAX_RETAINED_WORKFLOW_ARCHIVES` snapshots."""
+    max_total = MAX_RETAINED_WORKFLOW_ARCHIVES + 1
+    if len(ordered_archives) <= max_total:
+        return
+    keep: set[Path] = {ordered_archives[0], *ordered_archives[-MAX_RETAINED_WORKFLOW_ARCHIVES:]}
+    for archive_dir in ordered_archives:
+        if archive_dir not in keep:
+            shutil.rmtree(archive_dir, ignore_errors=True)
 
 
 def sanitize_archive_slug(raw_name: str) -> str:

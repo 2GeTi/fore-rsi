@@ -39,6 +39,7 @@ from forersi.workflow_runtimes.loader import (
 )
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
+from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
 
 if TYPE_CHECKING:
     from ...workflow import RsiDefaultWorkflow
@@ -680,7 +681,7 @@ def validate_workflow_change_execution(
             else ()
         )
         try:
-            verify_workflow_directory(
+            loaded_workflow_class = verify_workflow_directory(
                 Path(candidate_item.code_workspace_path),
                 expected_deleted_paths=expected_deleted,
             )
@@ -688,6 +689,15 @@ def validate_workflow_change_execution(
             raise ToolError(
                 f"Candidate #{candidate_id} failed `verify_workflow_directory`: {error}"
             ) from error
+        if execution.deployment_mode == "hot_switch":
+            incompatible = find_hot_switch_incompatible_overrides(loaded_workflow_class)
+            if incompatible:
+                raise ToolError(
+                    f"Candidate #{candidate_id} overrides {incompatible} which `hot_switch` "
+                    "(`object.__new__` delegation) cannot initialize on a live host; deploy with "
+                    "`deployment_mode='resume_reload'` (`forersi stop` + `forersi resume --detach "
+                    "--workflow <dir>`) or `'clean_relaunch'` instead."
+                )
         if not execution.verification_commands:
             raise ToolError(
                 "Run at least one local Bash check verifying candidate load/template rendering "

@@ -46,6 +46,9 @@ if TYPE_CHECKING:
     from ..workflow import SidecarWatchdogWorkflow
 
 __all__ = [
+    "SPEND_DELTA_WAKE_COST_USD",
+    "SPEND_DELTA_WAKE_TURNS",
+    "check_companion_watchdog_spend_delta_wakeup",
     "run_watchdog_sidecar_subflow",
 ]
 
@@ -53,6 +56,8 @@ MIN_WATCHDOG_COOLDOWN_SECONDS = 180.0
 INITIAL_WAVE_WATCHDOG_SECONDS = 900.0
 WAVE_ONE_WATCHDOG_SECONDS = 1200.0
 IDLE_SLOT_STARVATION_SECONDS = 1200.0
+SPEND_DELTA_WAKE_TURNS = 120
+SPEND_DELTA_WAKE_COST_USD = 25.0
 
 
 async def run_watchdog_sidecar_subflow(
@@ -184,6 +189,7 @@ async def run_watchdog_sidecar_subflow(
                     workflow.checkpoint.wake_after_settled_nodes = (
                         decision.wake_after_settled_nodes
                     )
+                    apply_settled_watchdog_coverage_cursor(workflow, auditor)
                     workflow.save_checkpoint()
                     cycle_completed = True
                     last_review_monotonic = monotonic()
@@ -600,6 +606,10 @@ async def wait_for_next_watchdog_trigger(
             if drained:
                 return drained
 
+        spend_reason = check_companion_watchdog_spend_delta_wakeup(workflow, parent)
+        if spend_reason is not None:
+            return (spend_reason,)
+
         sleep_started_at = monotonic()
         sleep_seconds = max(0.005, scheduled_wait)
         waitables = [
@@ -630,8 +640,15 @@ async def wait_for_next_watchdog_trigger(
             await workflow.sync_from_attached_parent()
             continue
 
+        # Timer tick with no explicit anomaly/milestone event: skip LLM invocation when zero
+        # exploration nodes changed status or measurements unless silent spend burn or active
+        # workers/leased units crossed the wakeup horizon.
         if target_pool_audit_signature(parent.exploration_pool) != baseline_signature:
             return (f"scheduled_interval_{int(scheduled_wait)}s",)
+
+        spend_reason = check_companion_watchdog_spend_delta_wakeup(workflow, parent)
+        if spend_reason is not None:
+            return (spend_reason,)
 
         stall_reason = check_companion_watchdog_stall_wakeup(
             parent,
@@ -713,6 +730,84 @@ def compute_companion_watchdog_wait_seconds(
         elif settled_non_baseline < 2:
             scheduled_wait = min(scheduled_wait, WAVE_ONE_WATCHDOG_SECONDS)
     return base_interval, scheduled_wait
+
+
+def check_companion_watchdog_spend_delta_wakeup(
+    workflow: SidecarWatchdogWorkflow,
+    parent: TaskPoolWorkflow,
+) -> str | None:
+    """Return a wakeup reason when silent turn or USD spend burns past thresholds without settlement."""
+    usage = parent.cached_usage_summary
+    if usage is None:
+        with suppress(Exception):
+            usage = parent.collect_usage()
+    if usage is None:
+        return None
+    current_turns = int(usage.total.turns)
+    current_cost = float(usage.total.cost_usd)
+    delta_turns = max(0, current_turns - int(workflow.checkpoint.last_audited_total_turns))
+    delta_cost = max(0.0, current_cost - float(workflow.checkpoint.last_audited_cost_usd))
+    if delta_turns >= SPEND_DELTA_WAKE_TURNS or delta_cost >= SPEND_DELTA_WAKE_COST_USD:
+        return (
+            f"spend_delta_without_settlement (delta_turns={delta_turns}, "
+            f"delta_cost_usd={delta_cost:.2f}): inspect live worker transcripts and stalls before "
+            "more turns or budget burn without settled progress."
+        )
+    return None
+
+
+def apply_settled_watchdog_coverage_cursor(
+    workflow: SidecarWatchdogWorkflow,
+    auditor: AuditorAgent,
+) -> None:
+    """Persist updated Watchdog node/spend/plane cursors onto `workflow.checkpoint` after settlement."""
+    cursor_update = auditor.last_audited_cursor_update
+    if isinstance(cursor_update, dict):
+        last_node_id = cursor_update.get("last_audited_node_id")
+        if isinstance(last_node_id, str) and last_node_id:
+            workflow.checkpoint.last_audited_node_id = last_node_id
+        raw_turns = cursor_update.get("last_audited_total_turns")
+        if isinstance(raw_turns, int) and raw_turns >= 0:
+            workflow.checkpoint.last_audited_total_turns = max(
+                int(workflow.checkpoint.last_audited_total_turns),
+                raw_turns,
+            )
+        raw_cost = cursor_update.get("last_audited_cost_usd")
+        if isinstance(raw_cost, (int, float)) and float(raw_cost) >= 0.0:
+            workflow.checkpoint.last_audited_cost_usd = round(
+                max(float(workflow.checkpoint.last_audited_cost_usd), float(raw_cost)),
+                4,
+            )
+        raw_review = cursor_update.get("review_number")
+        review_num = int(raw_review) if isinstance(raw_review, int) else auditor.review_number
+        executed_planes = cursor_update.get("executed_planes")
+        if isinstance(executed_planes, tuple):
+            for plane in executed_planes:
+                if isinstance(plane, str) and plane:
+                    workflow.checkpoint.plane_last_audited_review[plane] = review_num
+        auditor.last_audited_cursor_update = None
+    # Fold the live attached parent usage counter checked by `check_companion_watchdog_spend_delta_wakeup`
+    # so settling an audit advances the spend cursor even when in-memory/live turns exceed Step-1 disk reads.
+    parent = workflow.attached_parent
+    if parent is not None:
+        parent_usage = getattr(parent, "cached_usage_summary", None)
+        if parent_usage is None:
+            collect_hook = getattr(parent, "collect_usage", None)
+            if callable(collect_hook):
+                with suppress(OSError, ValueError):
+                    parent_usage = collect_hook()
+        if parent_usage is not None:
+            workflow.checkpoint.last_audited_total_turns = max(
+                int(workflow.checkpoint.last_audited_total_turns),
+                int(parent_usage.total.turns),
+            )
+            workflow.checkpoint.last_audited_cost_usd = round(
+                max(
+                    float(workflow.checkpoint.last_audited_cost_usd),
+                    float(parent_usage.total.cost_usd),
+                ),
+                4,
+            )
 
 
 def check_companion_watchdog_stall_wakeup(

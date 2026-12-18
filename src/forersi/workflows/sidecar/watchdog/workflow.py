@@ -29,6 +29,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+from jinja2 import TemplateError
+from loguru import logger
+
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
@@ -100,6 +103,7 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
     checker_workgroup_name = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field = "auditor_name"
     session_concluded_reason = "Watchdog sidecar session concluded."
+    owns_exploration_pool: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -238,8 +242,48 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             }
             if context:
                 merged.update(context)
-            search_dirs = tuple(dict.fromkeys((*self.parent_prompts_dirs, *self.prompts_dirs)))
-            return render_prompt_from_dirs(template, search_dirs, merged)
+            parent = self.attached_parent
+            target_overlay = None
+            effective_parent_dirs = self.parent_prompts_dirs
+            if parent is not None:
+                overlay_hook = getattr(parent, "overlay_for_node", None)
+                if callable(overlay_hook):
+                    target_overlay = overlay_hook(None)
+                    if target_overlay is not None and getattr(target_overlay, "prompts_dirs", None):
+                        effective_parent_dirs = tuple(
+                            Path(prompt_dir).resolve() for prompt_dir in target_overlay.prompts_dirs
+                        )
+                    else:
+                        effective_parent_dirs = tuple(
+                            Path(prompt_dir).resolve() for prompt_dir in parent.prompts_dirs
+                        )
+                else:
+                    target_overlay = getattr(parent, "active_overlay", None)
+            search_dirs = tuple(dict.fromkeys((*effective_parent_dirs, *self.prompts_dirs)))
+            try:
+                return render_prompt_from_dirs(template, search_dirs, merged)
+            except TemplateError as error:
+                if parent is not None and target_overlay is not None:
+                    rollback_hook = getattr(parent, "rollback_overlay", None)
+                    if callable(rollback_hook):
+                        rollback_hook(
+                            target_overlay,
+                            f"sidecar_watchdog.render_role_prompt({template})",
+                            error,
+                        )
+                        active_prompts_hook = getattr(parent, "active_prompts_dirs", None)
+                        if callable(active_prompts_hook):
+                            refreshed = tuple(
+                                Path(prompt_dir).resolve() for prompt_dir in active_prompts_hook()
+                            )
+                            self.parent_prompts_dirs = refreshed
+                            self.synced_parent_prompts = refreshed
+                logger.warning(
+                    "Falling back to built-in sidecar-watchdog prompt after TemplateError in {}: {}",
+                    template,
+                    error,
+                )
+                return render_prompt_from_dirs(template, self.prompts_dirs, merged)
         return super().render_role_prompt(template, context, exploration_id=exploration_id)
 
     async def sync_from_attached_parent(self) -> None:

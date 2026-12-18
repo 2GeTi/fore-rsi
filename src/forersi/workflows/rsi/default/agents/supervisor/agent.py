@@ -19,6 +19,7 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
+    write_and_summarize_monitored_context,
 )
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -107,6 +108,7 @@ class SupervisorAgent(BaseAgent):
         self.current_excavation: DeepIssueExcavation | None = None
         self.current_design_plan: WorkflowDesignPlan | None = None
         self.current_evolution: WorkflowChangeExecution | None = None
+        self.last_turn_evolved: bool = False
         tools = [
             register_agent_tool(create_workflow_candidate, supervisor=self),
         ]
@@ -173,6 +175,7 @@ class SupervisorAgent(BaseAgent):
         self.current_excavation = None
         self.current_design_plan = None
         self.current_evolution = None
+        self.last_turn_evolved = False
 
         await self.workflow.ensure_fresh_report()
         pool_items: list[ExplorationItem] = self.workflow.exploration_pool.list()
@@ -182,6 +185,10 @@ class SupervisorAgent(BaseAgent):
         inner_context = build_monitored_session_context(
             self.workflow.session_directory.parent,
             self.workflow.checkpoint.active_inner_session,
+        )
+        inner_snapshot_path, compact_inner_context = write_and_summarize_monitored_context(
+            self.workflow.session_directory,
+            inner_context,
         )
         pre_deadline_woken = "approaching_outer_time_budget" in wake_reasons
         rsi_stage = evaluate_rsi_stage_machine(
@@ -231,7 +238,10 @@ class SupervisorAgent(BaseAgent):
         full_step1_context: dict[str, object] = {
             **compact_context,
             "inner_snapshot": inner_snapshot.to_dict() if inner_snapshot is not None else None,
-            "inner_context": inner_context,
+            "inner_context_snapshot_path": (
+                str(inner_snapshot_path) if inner_snapshot_path is not None else None
+            ),
+            "inner_context": compact_inner_context,
         }
 
         if not pool_items:
@@ -246,6 +256,7 @@ class SupervisorAgent(BaseAgent):
                     f"Initialize `#0` and submit via `{SupervisionTurnDecision.tool_name}`."
                 ),
             )
+            self.last_turn_evolved = self.current_evolution is not None
             self.workflow.checkpoint.pending_cycle_state.clear()
             return decision
 
@@ -274,15 +285,12 @@ class SupervisorAgent(BaseAgent):
                 ),
             )
             self.current_review = review
-            cycle.write_state_card(
-                [
-                    f"# RSI Cycle #{self.review_number} State Card",
-                    f"- Inner: `{self.workflow.checkpoint.active_inner_session}` | observing=`#{self.workflow.checkpoint.observing_candidate_id or 'none'}` | stage=`{rsi_stage['stage']}`",
-                    f"- Parity ok={review.evaluation_complete_and_accurate}, inaccurate={review.inaccurate_node_ids}, requires_change={review.requires_workflow_change}, issues={len(review.discovered_issues)}",
-                    f"- Prior workflow effect: {review.prior_workflow_effect[:320]}",
-                ]
+            raw_anomalies = rsi_stage.get("anomalies")
+            stage_anomalies = (
+                [str(item) for item in raw_anomalies if str(item).strip()]
+                if isinstance(raw_anomalies, list)
+                else []
             )
-
             any_issue_discovered = bool(
                 review.discovered_issues
                 or review.requires_workflow_change
@@ -292,6 +300,19 @@ class SupervisorAgent(BaseAgent):
                 or (feedback and feedback.strip())
                 or "operator_steering" in wake_reasons
             )
+            carryover_open = (
+                [*stage_anomalies, *review.discovered_issues] if any_issue_discovered else []
+            )
+            cycle.write_state_card(
+                [
+                    f"# RSI Cycle #{self.review_number} State Card",
+                    f"- Inner: `{self.workflow.checkpoint.active_inner_session}` | observing=`#{self.workflow.checkpoint.observing_candidate_id or 'none'}` | stage=`{rsi_stage['stage']}`",
+                    f"- Parity ok={review.evaluation_complete_and_accurate}, inaccurate={review.inaccurate_node_ids}, requires_change={review.requires_workflow_change}, issues={len(review.discovered_issues)}",
+                    f"- Prior workflow effect: {review.prior_workflow_effect[:320]}",
+                ],
+                carryover_items=carryover_open,
+            )
+
             if any_issue_discovered and (review.requires_workflow_change or not pre_deadline_woken):
                 self.current_excavation = await cycle.run_step(
                     "excavation",
@@ -453,6 +474,7 @@ class SupervisorAgent(BaseAgent):
                     f"Submit your final turn settlement via `{SupervisionTurnDecision.tool_name}`."
                 ),
             )
+            self.last_turn_evolved = self.current_evolution is not None
             self.workflow.checkpoint.pending_cycle_state.clear()
             return decision
         finally:

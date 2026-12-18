@@ -189,6 +189,7 @@ class MaintainerAgent(BaseAgent):
                 context={**stage1_context, "step_tool": ScopeAndDesignPlan.tool_name},
                 step="scope_and_design_plan",
                 validate=lambda item: validate_scope_and_design_plan(self, item),
+                on_restored=lambda item: validate_scope_and_design_plan(self, item),
                 retry_prompt=(
                     "Complete primary archaeology, 3-route design, and verification plan via "
                     f"`{ScopeAndDesignPlan.tool_name}`."
@@ -266,7 +267,8 @@ class MaintainerAgent(BaseAgent):
                         f"# Layer-3 Cycle #{self.review_number} State Card",
                         f"- Candidate: `#{execution.candidate_id}` | local_verified={execution.local_verification_passed} | unresolved={len(execution.unresolved_defects)}",
                         f"- Touched files: {execution.touched_or_reviewed_files[:6]}",
-                    ]
+                    ],
+                    carryover_items=execution.unresolved_defects,
                 )
 
             self.workflow.checkpoint.current_stage = "settlement"

@@ -14,6 +14,8 @@ import asyncio
 import json
 import math
 import traceback
+import weakref
+from collections import deque
 from collections.abc import Collection, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -22,6 +24,8 @@ from time import monotonic
 from typing import Any, ClassVar, Literal, cast
 
 from jinja2 import TemplateError
+from jinja2 import meta as jinja_meta
+from jinja2 import nodes as jinja_nodes
 from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
@@ -30,7 +34,11 @@ from forersi.agent_runtimes.usage import format_token_count, format_usd
 from forersi.config import WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
-from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
+from forersi.utils.prompt_renderer import (
+    build_prompt_environment,
+    merge_prompts,
+    render_prompt_from_dirs,
+)
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
     AgentState,
@@ -38,17 +46,19 @@ from forersi.workflow_runtimes.base_agent import (
     BaseAgent,
     first_recoverable_fault,
 )
-from forersi.workflow_runtimes.base_workflow import ReferenceSession
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
 from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     ExplorationPool,
     ExplorationSubmission,
+    database_commit_token,
     format_seconds,
 )
 from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
+    evict_dynamic_workflow_package,
     load_workflow_class_from_directory,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
@@ -97,11 +107,19 @@ from .subflows.experiment_subflow import ExperimentSubflow
 from .subflows.exploration_subflow import ExplorationSubflow
 
 __all__ = [
+    "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",
     "TaskDefaultWorkflow",
+    "find_hot_switch_incompatible_overrides",
 ]
 
 WORKFLOW_SWITCH_REQUEST_NAME = ".workflow-switch"
 ACTIVE_WORKFLOW_STATE_NAME = "active_workflow.json"
+MAX_OVERLAY_FALLBACK_STACK = 3
+HOT_SWITCH_INCOMPATIBLE_OVERRIDES: tuple[str, ...] = (
+    "__init__",
+    "agent_roles",
+    "extra_subflow_workers",
+)
 SCHEDULING_TASK_FIELDS: dict[str, Any] = {
     "agent_team": {
         "roles",
@@ -171,7 +189,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.checkpoint = TaskDefaultWorkflowCheckpoint()
         self.subflows_restored = True
         self.coordinator: CoordinatorAgent | None = None
-        self.cached_compute_totals: tuple[int, int, int] = (-1, 0, 0)
+        self.cached_pool_pace_stats: tuple[object, int, int, int | None] | None = None
+        self.cached_pace_telemetry: tuple[tuple[object, ...], dict[str, object] | None] | None = (
+            None
+        )
         self.watchdog_wake = asyncio.Event()
         self.watchdog_urgent_wake = asyncio.Event()
         self.watchdog_lifecycle_changed = asyncio.Event()
@@ -206,7 +227,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.host_workflow: TaskDefaultWorkflow = self
         self.active_overlay: WorkflowOverlay | None = None
         self.overlay_fallback_stack: list[WorkflowOverlay] = []
-        self.rolled_back_overlays: set[type[TaskDefaultWorkflow]] = set()
+        self.rolled_back_overlays: weakref.WeakSet[type[TaskDefaultWorkflow]] = weakref.WeakSet()
         self.syncing_overlay_team = False
         self.overlay_resync_task: asyncio.Task[None] | None = None
         self.checker_sidecar: AttachedCheckerSidecar | None = None
@@ -1321,8 +1342,48 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def pin_node_workflow(self, exploration_id: str) -> None:
         """Pin the workflow version active when `exploration_id` starts so in-flight rules stay consistent."""
+        self.prune_settled_node_overlays()
         if exploration_id and exploration_id != BASELINE_ID:
             self.node_overlays.setdefault(exploration_id, self.active_overlay)
+
+    def evict_overlay_if_unused(self, overlay: WorkflowOverlay | None) -> None:
+        """Evict `overlay`'s synthetic `sys.modules` package once no active/fallback/node pin holds it."""
+        if overlay is None:
+            return
+        referenced_classes: set[type[TaskDefaultWorkflow]] = set()
+        if self.active_overlay is not None:
+            referenced_classes.add(self.active_overlay.workflow_cls)
+        for stacked in self.overlay_fallback_stack:
+            referenced_classes.add(stacked.workflow_cls)
+        for pinned in self.node_overlays.values():
+            if pinned is not None:
+                referenced_classes.add(pinned.workflow_cls)
+        if overlay.workflow_cls not in referenced_classes:
+            evict_dynamic_workflow_package(
+                overlay.workflow_cls,
+                force=False,
+                ignore_referrers=(overlay, overlay.delegate),
+            )
+
+    def prune_settled_node_overlays(self) -> None:
+        """Remove settled or missing node pins from `self.node_overlays` and evict unreferenced overlays."""
+        if not self.node_overlays:
+            return
+        removed_overlays: list[WorkflowOverlay] = []
+        for eid in tuple(self.node_overlays):
+            should_prune = False
+            try:
+                should_prune = (
+                    self.exploration_pool.get(eid).status not in ACTIVE_EXPLORATION_STATUSES
+                )
+            except FileNotFoundError:
+                should_prune = True
+            if should_prune:
+                dropped = self.node_overlays.pop(eid, None)
+                if dropped is not None:
+                    removed_overlays.append(dropped)
+        for dropped in removed_overlays:
+            self.evict_overlay_if_unused(dropped)
 
     def overlay_for_node(self, exploration_id: str | None) -> WorkflowOverlay | None:
         """Return the pinned `WorkflowOverlay` for an in-flight node, or `self.active_overlay` for new work."""
@@ -1363,6 +1424,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if not is_default_family:
             raise TypeError(
                 f"Candidate workflow {candidate_dir} ({loaded_cls.__name__}) must subclass TaskDefaultWorkflow."
+            )
+        incompatible_overrides = find_hot_switch_incompatible_overrides(loaded_cls)
+        if incompatible_overrides:
+            raise TypeError(
+                f"Candidate workflow {candidate_dir} ({loaded_cls.__name__}) overrides "
+                f"{incompatible_overrides} which live hot-switch (`object.__new__` delegation) "
+                "cannot initialize; deploy with `resume_reload` (`forersi stop` + "
+                "`forersi resume --detach --workflow <dir>`) or `clean_relaunch` instead."
             )
         workflow_type = cast("type[TaskDefaultWorkflow]", loaded_cls)
         delegate = object.__new__(workflow_type)
@@ -1420,6 +1489,50 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 (*overlay.prompts_dirs, SIDECAR_WATCHDOG_PROMPTS_DIR),
                 test_ctx,
             )
+        candidate_prompts_root = resolved_dir / "prompts"
+        if candidate_prompts_root.is_dir():
+            compile_env = build_prompt_environment(
+                (*overlay.prompts_dirs, SIDECAR_CHECKER_PROMPTS_DIR, SIDECAR_WATCHDOG_PROMPTS_DIR)
+            )
+            checked_refs: set[str] = set()
+            pending_refs: deque[str] = deque()
+            for tpl_path in sorted(candidate_prompts_root.rglob("*.j2")):
+                if not tpl_path.is_file():
+                    continue
+                rel_name = tpl_path.relative_to(candidate_prompts_root).as_posix()
+                source_text = tpl_path.read_text(encoding="utf-8")
+                parsed_ast = compile_env.parse(source_text)
+                compile_env.get_template(rel_name)
+                checked_refs.add(rel_name)
+                optional_includes = collect_optional_include_templates(parsed_ast)
+                for ref in jinja_meta.find_referenced_templates(parsed_ast):
+                    if (
+                        isinstance(ref, str)
+                        and ref
+                        and ref not in optional_includes
+                        and ref not in checked_refs
+                    ):
+                        pending_refs.append(ref)
+            while pending_refs:
+                ref_name = pending_refs.popleft()
+                if ref_name in checked_refs:
+                    continue
+                checked_refs.add(ref_name)
+                compile_env.get_template(ref_name)
+                loader = compile_env.loader
+                if loader is not None:
+                    with suppress(TemplateError, OSError):
+                        ref_source, _, _ = loader.get_source(compile_env, ref_name)
+                        ref_ast = compile_env.parse(ref_source)
+                        nested_optional = collect_optional_include_templates(ref_ast)
+                        for nested_ref in jinja_meta.find_referenced_templates(ref_ast):
+                            if (
+                                isinstance(nested_ref, str)
+                                and nested_ref
+                                and nested_ref not in nested_optional
+                                and nested_ref not in checked_refs
+                            ):
+                                pending_refs.append(nested_ref)
         return overlay
 
     def mount_workflow_overlay(self, candidate_dir: Path) -> WorkflowOverlay:
@@ -1428,12 +1541,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def commit_workflow_overlay(self, overlay: WorkflowOverlay) -> WorkflowOverlay:
         """Activate an already-validated `WorkflowOverlay` onto `self` and persist switch state."""
+        evicted_fallbacks: list[WorkflowOverlay] = []
         if (
             self.active_overlay is not None
             and self.active_overlay.package_dir != overlay.package_dir
         ):
             self.overlay_fallback_stack.append(self.active_overlay)
+            if len(self.overlay_fallback_stack) > MAX_OVERLAY_FALLBACK_STACK:
+                evicted_fallbacks = self.overlay_fallback_stack[:-MAX_OVERLAY_FALLBACK_STACK]
+                self.overlay_fallback_stack = self.overlay_fallback_stack[
+                    -MAX_OVERLAY_FALLBACK_STACK:
+                ]
         self.active_overlay = overlay
+        for dropped in evicted_fallbacks:
+            self.evict_overlay_if_unused(dropped)
         self.apply_active_overlay_assets()
         self.write_workflow_switch_state(
             "active",
@@ -1563,8 +1684,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     ) -> None:
         """Roll back a faulting `WorkflowOverlay` in `<1ms` to the previous stable version or `#0` root."""
         tb = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        was_active = self.active_overlay is failed_overlay
         self.rolled_back_overlays.add(failed_overlay.workflow_cls)
-        if self.active_overlay is failed_overlay:
+        self.overlay_fallback_stack = [
+            candidate
+            for candidate in self.overlay_fallback_stack
+            if candidate.workflow_cls is not failed_overlay.workflow_cls
+        ]
+        for node_id in [
+            eid
+            for eid, pinned in self.node_overlays.items()
+            if pinned is not None and pinned.workflow_cls is failed_overlay.workflow_cls
+        ]:
+            self.node_overlays.pop(node_id, None)
+        if was_active:
             next_overlay: WorkflowOverlay | None = None
             while self.overlay_fallback_stack:
                 candidate = self.overlay_fallback_stack.pop()
@@ -1589,15 +1722,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             failed_overlay.package_dir,
             error,
         )
-        self.write_workflow_switch_state(
-            "rolled_back",
-            workflow_dir=failed_overlay.package_dir,
-            class_name=failed_overlay.workflow_cls.__name__,
-            fallback_dir=self.active_overlay.package_dir
-            if self.active_overlay is not None
-            else None,
-            error=tb,
-        )
+        if was_active:
+            self.write_workflow_switch_state(
+                "rolled_back",
+                workflow_dir=failed_overlay.package_dir,
+                class_name=failed_overlay.workflow_cls.__name__,
+                fallback_dir=self.active_overlay.package_dir
+                if self.active_overlay is not None
+                else None,
+                error=tb,
+            )
+        self.evict_overlay_if_unused(failed_overlay)
 
     def write_workflow_switch_state(
         self,
@@ -1896,39 +2031,89 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Return workflow-scoped Jinja2 variables merged into every `render_role_prompt` call."""
         return self.base_prompt_context()
 
+    def pool_snapshot_token(self) -> object:
+        """Return a fast change token for `self.exploration_pool` without full SQLite table scans."""
+        token_hook = getattr(self.exploration_pool, "snapshot_token", None)
+        if callable(token_hook):
+            return token_hook()
+        return (database_commit_token(self.exploration_pool.database_path), self.report_dirty_seq)
+
     def pace_telemetry(self) -> dict[str, object] | None:
         """Return O(1) factual session runtime, experiment compute, token/USD spend, and cache rate.
 
         Surfaced across role prompts strictly to curb process waste (raw log dumps, cold restarts,
         and unscreened hardware runs) without exposing countdowns or shallow-count scoreboards.
         """
-        if self.task.current_task is None:
+        current_revision = self.task.current_task
+        if current_revision is None:
             return None
         self.ensure_node_usage_loaded()
         elapsed = self.task.elapsed_seconds
         usage = self.cached_usage_summary
         tot = usage.total if usage is not None else None
         has_tokens = tot is not None and tot.total_tokens > 0
-        if self.cached_compute_totals[0] != self.report_dirty_seq:
+        pool_token = self.pool_snapshot_token()
+
+        total_units = 0
+        leased_units = 0
+        queued_count = 0
+        if hasattr(self, "experiments"):
+            total_units = len(self.experiments.resource_units)
+            leased_units = len(
+                {u for entry in self.experiments.entries.values() for u in entry.leased_units}
+            )
+            queued_count = sum(
+                1 for entry in self.experiments.entries.values() if entry.phase == "queued"
+            )
+
+        cache_key: tuple[object, ...] = (
+            pool_token,
+            current_revision.revision_number,
+            round(elapsed),
+            tot.total_tokens if tot is not None else 0,
+            tot.turns if tot is not None else 0,
+            round(tot.cost_usd, 4) if tot is not None and tot.has_cost else None,
+            usage.experiment_seconds if usage is not None else 0,
+            usage.experiment_unit_seconds if usage is not None else 0,
+            total_units,
+            leased_units,
+            queued_count,
+        )
+        if self.cached_pace_telemetry is not None and self.cached_pace_telemetry[0] == cache_key:
+            cached_value = self.cached_pace_telemetry[1]
+            return dict(cached_value) if cached_value is not None else None
+
+        if self.cached_pool_pace_stats is None or self.cached_pool_pace_stats[0] != pool_token:
             wall_secs = 0
             unit_secs = 0
+            settled_durs: list[int] = []
             for item in self.exploration_pool.list():
                 secs = item.total_experiment_seconds()
                 if secs > 0:
                     wall_secs += secs
                     unit_secs += item.total_experiment_unit_seconds()
-            self.cached_compute_totals = (self.report_dirty_seq, wall_secs, unit_secs)
-        _, pool_wall, pool_unit = self.cached_compute_totals
+                if (
+                    item.exploration_id != BASELINE_ID
+                    and item.status in ("mature", "retired")
+                    and item.experiment_duration_seconds
+                    and item.experiment_duration_seconds > 0
+                ):
+                    settled_durs.append(item.experiment_duration_seconds)
+            settled_durs.sort()
+            median_dur = settled_durs[len(settled_durs) // 2] if settled_durs else None
+            self.cached_pool_pace_stats = (pool_token, wall_secs, unit_secs, median_dur)
+        _, pool_wall, pool_unit, median_dur = self.cached_pool_pace_stats
         exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
         exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
         if elapsed < 1.0 and not has_tokens and exp_wall <= 0:
+            self.cached_pace_telemetry = (cache_key, None)
             return None
 
         telemetry: dict[str, object] = {}
         if elapsed >= 1.0:
             telemetry["active_runtime"] = format_seconds(round(elapsed))
             telemetry["elapsed_seconds"] = round(elapsed)
-        constraints = self.task.current_task.task_submission.constraints
+        constraints = current_revision.task_submission.constraints
         if constraints.time_budget is not None:
             rem_secs = max(0, round(constraints.time_budget - elapsed))
             telemetry["time_remaining"] = format_seconds(rem_secs)
@@ -1951,28 +2136,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if exp_unit > exp_wall
                 else format_seconds(exp_wall)
             )
-            settled_durs = sorted(
-                it.experiment_duration_seconds
-                for it in self.exploration_pool.list()
-                if it.exploration_id != BASELINE_ID
-                and it.status in ("mature", "retired")
-                and it.experiment_duration_seconds
-                and it.experiment_duration_seconds > 0
-            )
-            if settled_durs:
-                telemetry["median_experiment_seconds"] = settled_durs[len(settled_durs) // 2]
-        if hasattr(self, "experiments"):
-            total_units = len(self.experiments.resource_units)
-            leased_units = len(
-                {u for entry in self.experiments.entries.values() for u in entry.leased_units}
-            )
-            queued_count = sum(
-                1 for entry in self.experiments.entries.values() if entry.phase == "queued"
-            )
-            if total_units > 0 or queued_count > 0:
-                telemetry["compute_units_total"] = total_units
-                telemetry["compute_units_in_use"] = leased_units
-                telemetry["queued_experiments"] = queued_count
+            if median_dur is not None:
+                telemetry["median_experiment_seconds"] = median_dur
+        if total_units > 0 or queued_count > 0:
+            telemetry["compute_units_total"] = total_units
+            telemetry["compute_units_in_use"] = leased_units
+            telemetry["queued_experiments"] = queued_count
+        self.cached_pace_telemetry = (cache_key, dict(telemetry))
         return telemetry
 
     def node_spend_telemetry(self, exploration_id: str | None) -> dict[str, object] | None:
@@ -2048,10 +2218,22 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             f"Task revision {task_revision.revision_number} is available. "
             f"Read {task_revision.revision_file_path.resolve()} for the current requirements."
         )
-        for agent in tuple(self.agent_scheduler.active_agents):
+        seen_ids: set[int] = set()
+        target_agents: list[BaseAgent] = []
+        for member in (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        ):
+            member_id = id(member)
+            if member_id not in seen_ids:
+                seen_ids.add(member_id)
+                target_agents.append(member)
+        for agent in target_agents:
             if self.task.should_stop:
                 return
-            if agent is self.coordinator or agent not in self.agent_scheduler.active_agents:
+            is_active = agent in self.agent_scheduler.active_agents
+            is_dormant = agent in self.agent_scheduler.dormant_agents
+            if agent is self.coordinator or (not is_active and not is_dormant):
                 continue  # Skip Coordinator (who authored the revision) and agents retired mid-loop.
             agent_message = message
             if steer and isinstance(agent, ExperimenterAgent):
@@ -2059,7 +2241,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     " Do not restart a measurement already issued. If its authorization or limits "
                     "changed, stop the affected work and report the actual outcome and cleanup status."
                 )
-            await self.deliver_agent_notice(agent, agent_message, steer=steer)
+            await self.deliver_agent_notice(agent, agent_message, steer=(steer and is_active))
         if steer and hasattr(self, "experiments"):
             now = monotonic()
             woke_any = False
@@ -2136,11 +2318,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def request_report_refresh(self) -> None:
         """Prune settled node workflow pins, mark `<session>/report.md` dirty, and wake report publisher."""
-        if self.node_overlays:
-            for eid in tuple(self.node_overlays):
-                with suppress(FileNotFoundError):
-                    if self.exploration_pool.get(eid).status not in ACTIVE_EXPLORATION_STATUSES:
-                        self.node_overlays.pop(eid, None)
+        self.prune_settled_node_overlays()
         super().request_report_refresh()
 
 
@@ -2153,6 +2331,38 @@ class WorkflowOverlay:
     delegate: TaskDefaultWorkflow
     prompts_dirs: tuple[Path, ...]
     knowledge_base_dirs: tuple[Path, ...]
+
+
+def find_hot_switch_incompatible_overrides(workflow_class: type[BaseWorkflow]) -> list[str]:
+    """Return structural class attributes overridden by candidate code that break `hot_switch` parity."""
+    found: list[str] = []
+    for cls in workflow_class.__mro__:
+        if (
+            cls is BaseWorkflow
+            or cls is object
+            or cls.__module__.startswith(("forersi.workflows.", "forersi.workflow_runtimes."))
+        ):
+            break
+        for attr_name in HOT_SWITCH_INCOMPATIBLE_OVERRIDES:
+            if attr_name in cls.__dict__ and attr_name not in found:
+                found.append(attr_name)
+    return found
+
+
+def collect_optional_include_templates(parsed_ast: jinja_nodes.Template) -> set[str]:
+    """Collect static template names marked `ignore missing` across scalar and list `{% include %}` nodes."""
+    optional_names: set[str] = set()
+    for node in parsed_ast.find_all(jinja_nodes.Include):
+        if not getattr(node, "ignore_missing", False):
+            continue
+        target = node.template
+        if isinstance(target, jinja_nodes.Const) and isinstance(target.value, str):
+            optional_names.add(target.value)
+        elif isinstance(target, (jinja_nodes.List, jinja_nodes.Tuple)):
+            for item in target.items:
+                if isinstance(item, jinja_nodes.Const) and isinstance(item.value, str):
+                    optional_names.add(item.value)
+    return optional_names
 
 
 def normalize_team_role_allocations(

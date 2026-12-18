@@ -84,16 +84,10 @@ class CheckerAgent(BaseAgent):
         await self.reset_conversation()
         self.active_candidate_id = candidate.exploration_id if candidate is not None else None
         try:
-            record_path = None
             candidate_kb_dir = None
             parent_kb_dir = None
             parent_kb_dirs: list[tuple[str, object]] = []
             if candidate is not None and candidate.exploration_id is not None:
-                item_dir = self.workflow.exploration_pool.item_directory(
-                    candidate.exploration_id,
-                    candidate.name,
-                )
-                record_path = (item_dir / candidate.exploration_record_path).resolve()
                 candidate_kb_dir = self.workflow.item_knowledge_dir(candidate)
                 parent_kb_dir = resolve_parent_knowledge_dir(self.workflow, candidate)
                 parent_kb_dirs = list(resolve_parent_knowledge_dirs(self.workflow, candidate))
@@ -111,6 +105,8 @@ class CheckerAgent(BaseAgent):
             sync_target = effective_sync_target_dir(self.workflow, decision)
             stop_conditions = tuple(revision.task_submission.constraints.stop_conditions)
             is_finish = decision.action == "finish"
+            # Zero-poisoning Mode B: deliberately omit Curator's persuasive `analysis_summary` and
+            # `record_path` so blind Checker audits the actual `knowledge_base/` diff directly.
             context = {
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
@@ -121,7 +117,6 @@ class CheckerAgent(BaseAgent):
                 "parent_kb_dirs": parent_kb_dirs,
                 "baseline_kb_dir": baseline_kb_dir,
                 "tree_diff": tree_diff,
-                "record_path": record_path,
                 "sync_target_dir": sync_target,
                 "stop_conditions": stop_conditions,
                 "confirmed_stop_condition": decision.confirmed_stop_condition,

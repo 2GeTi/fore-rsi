@@ -13,6 +13,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -24,6 +26,37 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+
+BOOTSTRAPPED_ENV_VAR = "FORERSI_VERIFY_LOCAL_BOOTSTRAPPED"
+
+
+def ensure_worktree_dependencies_installed() -> int | None:
+    """Populate a fresh worktree `.venv` once via `uv sync` when `--no-sync` created an empty venv."""
+    if os.environ.get(BOOTSTRAPPED_ENV_VAR) == "1":
+        return None
+    required_modules = ("jinja2", "pydantic", "psutil", "loguru")
+    if all(importlib.util.find_spec(module_name) is not None for module_name in required_modules):
+        return None
+    if not (REPO_ROOT / "pyproject.toml").is_file() or not (REPO_ROOT / "uv.lock").is_file():
+        return None
+    if shutil.which("uv") is None:
+        return None
+    sync_rc = subprocess.call(
+        ["uv", "sync", "--frozen", "--no-install-project", "--quiet"],
+        cwd=str(REPO_ROOT),
+    )
+    if sync_rc != 0:
+        return sync_rc
+    venv_python = REPO_ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    target_python = str(venv_python) if venv_python.is_file() else sys.executable
+    env = {**os.environ, BOOTSTRAPPED_ENV_VAR: "1"}
+    return subprocess.call([target_python, *sys.argv], env=env)
+
+
+if __name__ == "__main__":
+    bootstrap_rc = ensure_worktree_dependencies_installed()
+    if bootstrap_rc is not None:
+        raise SystemExit(bootstrap_rc)
 
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS  # noqa: E402
 from forersi.workflow_runtimes.hygiene import (  # noqa: E402
@@ -75,6 +108,17 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
         ("src/forersi/workflows/principles", (".md",)),
         ("terminal/src/client/shell/sidebar_fore_rsi", (".rs",)),
     )
+    explicit_spdx_files: tuple[str, ...] = ("terminal/src/app/workflow_panes.rs",)
+    for rel_file in explicit_spdx_files:
+        file_path = resolved_root / rel_file
+        if not file_path.is_file():
+            continue
+        try:
+            head = "\n".join(file_path.read_text(encoding="utf-8").splitlines()[:8])
+        except (OSError, UnicodeDecodeError):
+            continue
+        if SPDX_MARKER not in head:
+            violations.append(f"`{rel_file}` is missing `{SPDX_MARKER}` header.")
     for rel_dir, suffixes in scan_specs:
         base_dir = resolved_root / rel_dir
         if not base_dir.is_dir():

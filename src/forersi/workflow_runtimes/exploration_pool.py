@@ -858,7 +858,7 @@ class ExplorationPool:
     def is_empty(self) -> bool:
         """Return True when no exploration items (including baseline `#0`) have been registered yet."""
         with self.cache_lock:
-            items = self.refresh_snapshot_cache(require_db=self.read_only)
+            items = self.refresh_snapshot_cache(require_db=False)
             return len(items) == 0
 
     def archived_attempt_count(

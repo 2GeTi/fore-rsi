@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,7 @@ from forersi.workflow_runtimes.knowledge_base import (
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
+    write_and_summarize_monitored_context,
 )
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -47,7 +49,20 @@ from .tools import (
 if TYPE_CHECKING:
     from ...workflow import SidecarWatchdogWorkflow
 
-__all__ = ["AuditorAgent"]
+__all__ = [
+    "AUDITOR_PLANE_NAMES",
+    "AuditorAgent",
+    "build_watchdog_coverage_cursor",
+    "determine_executed_watchdog_planes",
+]
+
+AUDITOR_PLANE_NAMES: tuple[str, ...] = (
+    "plane_1_contracts_and_gatekeeping",
+    "plane_2_ceiling_and_sota",
+    "plane_3_dynamics_and_portfolio",
+    "plane_4_deep_excavation",
+    "plane_5_repairs_and_settlement",
+)
 
 
 class AuditorAgent(BaseAgent):
@@ -90,6 +105,7 @@ class AuditorAgent(BaseAgent):
         self.current_staging: WatchdogStagingArea | None = None
         self.current_inspection: WatchdogInspectionAudit | None = None
         self.current_excavation: WatchdogDeepIssueExcavation | None = None
+        self.last_audited_cursor_update: dict[str, object] | None = None
         super().__init__(agent_name, workgroup, agent_config, workflow=workflow)
         self.refresh_system_prompt()
 
@@ -180,6 +196,15 @@ class AuditorAgent(BaseAgent):
             )
             or {}
         )
+        coverage_cursor, cursor_snapshot = build_watchdog_coverage_cursor(
+            self.workflow.checkpoint,
+            target_context,
+        )
+        snapshot_path, compact_target_context = write_and_summarize_monitored_context(
+            self.workflow.session_directory,
+            target_context,
+            coverage_cursor=coverage_cursor,
+        )
         has_target_records = bool(
             target_context.get("all_transcript_paths")
             or target_context.get("nodes_summary")
@@ -215,6 +240,8 @@ class AuditorAgent(BaseAgent):
         principle_paths = [
             str(path) for path in resolve_principle_paths(("oversight", "eval", "ui_copy"))
         ]
+        # Write full `target_context` to `<sidecar>/runtime/target_context_snapshot.json` and pass
+        # ONLY its path + compact `O(1)` `<=3 KB` summary in Step 1; later steps read `state_card_path`.
         shared_step_context: dict[str, object] = {
             "revision": revision.revision_number,
             "task_file": target_task_file,
@@ -226,6 +253,10 @@ class AuditorAgent(BaseAgent):
             "wake_reasons": wake_reasons,
             "principle_paths": principle_paths,
             "state_card_path": str(cycle.state_card_path),
+            "target_context_snapshot_path": str(snapshot_path)
+            if snapshot_path is not None
+            else None,
+            "coverage_cursor": coverage_cursor,
             "feedback": feedback,
             "tool": WatchdogAuditDecision.tool_name,
         }
@@ -238,7 +269,7 @@ class AuditorAgent(BaseAgent):
                 context={
                     **shared_step_context,
                     "target_snapshot": target_snapshot.to_dict() if target_snapshot else None,
-                    "target_context": target_context,
+                    "target_context": compact_target_context,
                     "live_queues": live_queues,
                     "step_tool": WatchdogInspectionAudit.tool_name,
                 },
@@ -254,6 +285,16 @@ class AuditorAgent(BaseAgent):
                 ),
             )
             self.current_inspection = inspection
+            carryover_open = [
+                *inspection.discovered_issues,
+                *(f"tainted mature #{nid}" for nid in inspection.tainted_mature_node_ids),
+                *(f"inaccurate measurements #{nid}" for nid in inspection.inaccurate_node_ids),
+                *(
+                    f"unstaffed objective: {obj}"
+                    for obj in inspection.unstaffed_or_neglected_objectives
+                ),
+                *(f"unmerged leader #{lid}" for lid in inspection.unmerged_leader_ids),
+            ]
             cycle.write_state_card(
                 [
                     f"# Watchdog Cycle #{self.review_number} State Card",
@@ -262,7 +303,8 @@ class AuditorAgent(BaseAgent):
                     f"- Parity ok: {inspection.evaluation_complete_and_accurate} | inaccurate={inspection.inaccurate_node_ids} | tainted_mature={inspection.tainted_mature_node_ids}",
                     f"- Flags: unstaffed={inspection.unstaffed_or_neglected_objectives}, unmerged={inspection.unmerged_leader_ids}, shallow={inspection.stagnating_in_shallow_tweaks}",
                     f"- Summary: {inspection.summary[:320]}",
-                ]
+                ],
+                carryover_items=carryover_open,
             )
 
             any_issue_discovered = bool(
@@ -334,9 +376,107 @@ class AuditorAgent(BaseAgent):
                     f"Write your review to `{draft_report_path}` (staging any `shared/` or `knowledge_base/` edits under `{staging.staging_root}`) and submit `{WatchdogAuditDecision.tool_name}`."
                 ),
             )
+            executed_planes = determine_executed_watchdog_planes(
+                inspection,
+                self.current_excavation,
+                decision,
+            )
+            self.last_audited_cursor_update = {
+                **cursor_snapshot,
+                "executed_planes": executed_planes,
+                "review_number": self.review_number,
+            }
             staged_diff = collect_staged_changes(staging)
-            return decision, draft_report_path, target_context, staging, staged_diff
+            return decision, draft_report_path, compact_target_context or {}, staging, staged_diff
         finally:
             self.current_inspection = None
             self.current_excavation = None
             self.current_staging = None
+
+
+def build_watchdog_coverage_cursor(
+    checkpoint: object,
+    target_context: Mapping[str, object],
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Compute Step-1 coverage cursor (delta since `last_audited_node_id`, spend delta, stalest planes)."""
+    last_node_raw = getattr(checkpoint, "last_audited_node_id", None)
+    last_node_id = str(last_node_raw) if isinstance(last_node_raw, str) and last_node_raw else None
+    last_node_num = int(last_node_id) if last_node_id and last_node_id.isdigit() else -1
+    last_turns = int(getattr(checkpoint, "last_audited_total_turns", 0) or 0)
+    last_cost = float(getattr(checkpoint, "last_audited_cost_usd", 0.0) or 0.0)
+    raw_planes = getattr(checkpoint, "plane_last_audited_review", None)
+    plane_map: dict[str, int] = (
+        {str(k): int(v) for k, v in raw_planes.items() if isinstance(k, str) and isinstance(v, int)}
+        if isinstance(raw_planes, Mapping)
+        else {}
+    )
+
+    raw_nodes = target_context.get("nodes_summary")
+    nodes = (
+        [row for row in raw_nodes if isinstance(row, Mapping)]
+        if isinstance(raw_nodes, list)
+        else []
+    )
+    newest_node_id: str | None = last_node_id
+    newest_node_num = last_node_num
+    new_node_ids: list[str] = []
+    for row in nodes:
+        node_id = str(row.get("id") or "").strip()
+        if not node_id:
+            continue
+        if node_id.isdigit():
+            num = int(node_id)
+            if num > newest_node_num:
+                newest_node_num = num
+                newest_node_id = node_id
+            if last_node_id is None or num > last_node_num:
+                new_node_ids.append(node_id)
+        elif last_node_id is None or node_id != last_node_id:
+            newest_node_id = node_id
+            new_node_ids.append(node_id)
+
+    raw_usage = target_context.get("usage")
+    usage_map = raw_usage if isinstance(raw_usage, Mapping) else {}
+    current_turns = int(usage_map.get("total_turns") or 0)
+    current_cost = float(usage_map.get("cost_usd") or 0.0)
+    delta_turns = max(0, current_turns - last_turns)
+    delta_cost = round(max(0.0, current_cost - last_cost), 4)
+
+    stalest_planes = sorted(
+        AUDITOR_PLANE_NAMES,
+        key=lambda plane: (plane_map.get(plane, 0), AUDITOR_PLANE_NAMES.index(plane)),
+    )[:3]
+
+    cursor_for_prompt: dict[str, object] = {
+        "last_audited_node_id": last_node_id,
+        "new_nodes_since_last_audit": len(new_node_ids),
+        "new_node_ids_sample": new_node_ids[-8:],
+        "delta_turns": delta_turns,
+        "delta_cost_usd": delta_cost,
+        "plane_last_audited_review": {
+            plane: plane_map.get(plane, 0) for plane in AUDITOR_PLANE_NAMES
+        },
+        "stalest_planes": stalest_planes,
+    }
+    cursor_snapshot: dict[str, object] = {
+        "last_audited_node_id": newest_node_id,
+        "last_audited_total_turns": current_turns,
+        "last_audited_cost_usd": round(current_cost, 4),
+    }
+    return cursor_for_prompt, cursor_snapshot
+
+
+def determine_executed_watchdog_planes(
+    inspection: WatchdogInspectionAudit,
+    excavation: WatchdogDeepIssueExcavation | None,
+    decision: WatchdogAuditDecision,
+) -> tuple[str, ...]:
+    """Return only the oversight planes substantively executed during one Watchdog review."""
+    executed: list[str] = [AUDITOR_PLANE_NAMES[0], AUDITOR_PLANE_NAMES[2]]
+    if inspection.external_sota_and_ceiling_notes.strip():
+        executed.append(AUDITOR_PLANE_NAMES[1])
+    if excavation is not None:
+        executed.append(AUDITOR_PLANE_NAMES[3])
+    if decision.action == "intervene" or bool(decision.nudges or decision.requested_directions):
+        executed.append(AUDITOR_PLANE_NAMES[4])
+    return tuple(executed)

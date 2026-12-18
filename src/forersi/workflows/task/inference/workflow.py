@@ -12,7 +12,6 @@ inference implementation.
 from pathlib import Path
 from typing import ClassVar
 
-from forersi.config import WorkflowConfig
 from forersi.workflows.task.default import (
     KNOWLEDGE_BASE_DIR as DEFAULT_KNOWLEDGE_BASE_DIR,
 )
@@ -51,26 +50,15 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
         DEFAULT_KNOWLEDGE_BASE_DIR,
     )
 
-    def __init__(
-        self,
-        config: WorkflowConfig,
-        session_directory: Path,
-        *,
-        cache_directory: Path | None = None,
-    ) -> None:
-        """Bind inference `knowledge_base`, shared profile/runbook docs, and persistent kernel cache."""
-        super().__init__(config, session_directory, cache_directory=cache_directory)
-        self.inference_cache_directory = self.shared_cache.workflow_dir(
-            self.workflow_name
-        ).resolve()
+    @property
+    def inference_cache_directory(self) -> Path:
+        """Return the persistent per-workflow inference compiler cache directory."""
+        return self.shared_cache.workflow_dir(self.workflow_name).resolve()
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Expose session `target_profile.md` and persistent inference compiler cache paths."""
-        cache_dir = getattr(self, "inference_cache_directory", None)
-        if cache_dir is None:
-            cache_dir = self.shared_cache.workflow_dir(self.workflow_name).resolve()
         return {
             **super().extra_prompt_context(),
-            "inference_cache_dir": cache_dir,
+            "inference_cache_dir": self.inference_cache_directory,
             "inference_kb_dir": KNOWLEDGE_BASE_DIR.resolve(),
         }

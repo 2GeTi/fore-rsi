@@ -15,9 +15,17 @@ Blind RSI Checker Pass 2/2 (Inner Primary Evidence, Parity, Velocity & Final Ver
 {% endif %}{% if confirmed_stop_condition is defined and confirmed_stop_condition %}- Candidate claimed stop condition: `{{ confirmed_stop_condition }}`
 {% endif %}{% if inner_snapshot is defined and inner_snapshot %}
 Inner session snapshot: `{{ inner_snapshot | tojson }}`
-{% endif %}{% if inner_context is defined and inner_context %}
-Inner session paths, deliverables, disk headroom, node velocity, usage, resets, & transcripts: `{{ inner_context | tojson }}`
-{% endif %}
+{% endif %}{% if inner_context is defined and inner_context %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if inner_context.snapshot_path is defined else none) %}{% if resolved_snapshot_path %}
+Full inner session context snapshot on disk: `{{ resolved_snapshot_path }}`
+{% endif %}{% if inner_context.nodes_summary is defined %}
+Inner session compact summary (`O(1)`, inspect full files/DB directly on disk):
+- Paths: `session_directory={{ inner_context.session_directory | default("") }}`, `database_path={{ inner_context.database_path | default("") }}`, `shared_directory={{ inner_context.shared_directory | default("") }}`, `operator_intent_path={{ inner_context.operator_intent_path | default(none) }}`, `disk_free_gib={{ inner_context.disk_free_gib | default(none) }}`
+- Counts & usage: `total_nodes={{ inner_context.nodes_summary | length }}`, `stateful_role_resets={{ (inner_context.stateful_role_resets | default({})) | tojson }}`, `usage={{ (inner_context.usage | default({})) | tojson }}`
+- Recent nodes (last 12): `{{ inner_context.nodes_summary[-12:] | tojson }}`
+- Recent transcripts (last 8) & Watchdog reports (last 5): `transcripts={{ (inner_context.all_transcript_paths | default([]))[-8:] | tojson }}`, `watchdog_reports={{ (inner_context.watchdog_report_paths | default([]))[-5:] | tojson }}`
+{% else %}
+Inner session compact summary (`O(1)`): `{{ inner_context | tojson }}`
+{% endif %}{% endif %}
 
 Zero-poisoning Pass-2 rules (`Supervisor`'s narrative summaries are deliberately withheld):
 1. Open raw inner `all_transcript_paths` (including companion `subworkflows/` transcripts), `lineage.sqlite3`, `stateful_role_resets`, `usage`, `disk_free_gib`, `shared/` scripts, inner workspaces/patches, and raw `artifacts/` directly (`inspected_inner_records`, never derived reports alone).

@@ -24,6 +24,7 @@ from forersi.workflow_runtimes.loader import load_workflow_class_from_directory
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
+    write_and_summarize_monitored_context,
 )
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
@@ -186,6 +187,10 @@ class CheckerAgent(BaseAgent):
                 self.workflow.session_directory.parent,
                 primary_inner_session,
             )
+            inner_snapshot_path, compact_inner_context = write_and_summarize_monitored_context(
+                self.workflow.session_directory,
+                inner_context,
+            )
             inner_session_directory = (
                 Path(str(inner_context["session_directory"])).resolve()
                 if isinstance(inner_context, dict) and inner_context.get("session_directory")
@@ -273,7 +278,10 @@ class CheckerAgent(BaseAgent):
                     "inner_snapshot": inner_snapshot.to_dict()
                     if inner_snapshot is not None
                     else None,
-                    "inner_context": inner_context,
+                    "inner_context_snapshot_path": (
+                        str(inner_snapshot_path) if inner_snapshot_path is not None else None
+                    ),
+                    "inner_context": compact_inner_context,
                     "pass1": {
                         "blank_slate_and_three_way_split_clean": pass1.blank_slate_and_three_way_split_clean,
                         "optimization_task_agnostic_and_craft_clean": pass1.optimization_task_agnostic_and_craft_clean,

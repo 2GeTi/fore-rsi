@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import ClassVar
 
@@ -18,6 +19,9 @@ __all__ = [
     "KnowledgeCheckDecision",
     "validate_knowledge_check",
 ]
+
+BOLD_MARKDOWN_RE = re.compile(r"\*\*[^*\n]+\*\*")
+INLINE_CODE_SPAN_RE = re.compile(r"`[^`]*`")
 
 
 class KnowledgeCheckDecision(BaseModel):
@@ -75,4 +79,30 @@ def validate_knowledge_check(
             raise ToolError(
                 f"Cannot approve invalid `knowledge_base/` at {candidate_kb_dir}: {error}"
             ) from error
+        validate_clean_knowledge_markdown(candidate_kb_dir)
     return decision
+
+
+def validate_clean_knowledge_markdown(knowledge_base_dir: Path) -> None:
+    """Reject `**bold**` Markdown emphasis inside curated knowledge articles."""
+    for md_file in sorted(knowledge_base_dir.rglob("*.md")):
+        if not md_file.is_file():
+            continue
+        in_fence = False
+        for line_no, raw_line in enumerate(
+            md_file.read_text(encoding="utf-8", errors="replace").splitlines(),
+            start=1,
+        ):
+            stripped = raw_line.strip()
+            if stripped.startswith(("```", "~~~")):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            plain = INLINE_CODE_SPAN_RE.sub("", raw_line)
+            if BOLD_MARKDOWN_RE.search(plain):
+                rel = md_file.relative_to(knowledge_base_dir).as_posix()
+                raise ToolError(
+                    f"Curated knowledge article `{rel}:{line_no}` uses `**bold**` emphasis; "
+                    "keep entries plain-text and bold-free before approval."
+                )

@@ -18,7 +18,7 @@ import shutil
 import sqlite3
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -32,8 +32,9 @@ from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME, MATURE_ARCHIVE_FILENAME
-from forersi.utils.paths import prune_covered_directories
+from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
@@ -55,6 +56,7 @@ __all__ = [
     "is_derived_summary_report_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
+    "write_and_summarize_monitored_context",
 ]
 
 MONITOR_POLL_SECONDS = 0.5
@@ -760,3 +762,179 @@ def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[
                             }
                         )
     return session_info, live_agents
+
+
+def write_and_summarize_monitored_context(
+    session_directory: Path,
+    full_context: Mapping[str, object] | None,
+    *,
+    coverage_cursor: Mapping[str, object] | None = None,
+    filename: str = "target_context_snapshot.json",
+    max_json_bytes: int = 3000,
+) -> tuple[Path | None, dict[str, object] | None]:
+    """Persist full monitored `target_context` on disk and return an `O(1)` `<=3 KB` prompt summary."""
+    if not full_context:
+        return None, None
+    snapshot_path = (
+        session_directory.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME / filename
+    )
+    snapshot_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(
+        snapshot_path,
+        json.dumps(dict(full_context), ensure_ascii=False, indent=2, default=str) + "\n",
+    )
+
+    raw_nodes = full_context.get("nodes_summary")
+    nodes = (
+        [row for row in raw_nodes if isinstance(row, Mapping)]
+        if isinstance(raw_nodes, list)
+        else []
+    )
+    active_nodes = [
+        row for row in nodes if str(row.get("status") or "") in ACTIVE_EXPLORATION_STATUSES
+    ]
+    settled_nodes = [
+        row for row in nodes if str(row.get("status") or "") not in ACTIVE_EXPLORATION_STATUSES
+    ]
+    mature_count = sum(1 for row in nodes if row.get("status") == "mature")
+    retired_count = sum(1 for row in nodes if row.get("status") == "retired")
+
+    raw_transcripts = full_context.get("all_transcript_paths")
+    transcripts = (
+        [str(p) for p in raw_transcripts if isinstance(p, str)]
+        if isinstance(raw_transcripts, list)
+        else []
+    )
+    raw_reports = full_context.get("watchdog_report_paths")
+    watchdog_reports = (
+        [str(p) for p in raw_reports if isinstance(p, str)] if isinstance(raw_reports, list) else []
+    )
+    raw_metrics = full_context.get("metric_progress")
+    metric_rows = (
+        [row for row in raw_metrics if isinstance(row, Mapping)]
+        if isinstance(raw_metrics, list)
+        else []
+    )
+    raw_usage = full_context.get("usage")
+    usage_map = raw_usage if isinstance(raw_usage, Mapping) else {}
+    raw_resets = full_context.get("stateful_role_resets")
+    resets_map = raw_resets if isinstance(raw_resets, Mapping) else {}
+    disk_free = full_context.get("disk_free_gib")
+
+    anomalies: list[str] = []
+    if resets_map:
+        anomalies.append(f"stateful_role_resets={dict(resets_map)}")
+    if isinstance(disk_free, (int, float)) and float(disk_free) < 8.0:
+        anomalies.append(f"low_disk_free_gib={disk_free}")
+
+    def compact_node_row(row: Mapping[str, object], *, name_limit: int) -> dict[str, object]:
+        raw_parents = row.get("parents")
+        entry: dict[str, object] = {
+            "id": str(row.get("id") or ""),
+            "name": str(row.get("name") or "")[:name_limit],
+            "status": row.get("status"),
+            "parents": list(raw_parents) if isinstance(raw_parents, (list, tuple)) else [],
+        }
+        for key in ("turns", "cost_usd", "experiment_seconds"):
+            val = row.get(key)
+            if val:
+                entry[key] = val
+        return entry
+
+    def compact_leader_row(row: Mapping[str, object]) -> dict[str, object]:
+        return {
+            key: row.get(key)
+            for key in ("condition", "metric", "best_id", "best_value", "settled_since_best")
+            if row.get(key) is not None
+        }
+
+    def build_summary(
+        *,
+        node_limit: int,
+        name_limit: int,
+        leader_limit: int,
+        report_limit: int,
+        transcript_limit: int,
+        include_extra_paths: bool,
+    ) -> dict[str, object]:
+        selected_active = active_nodes[: min(6, node_limit)]
+        remaining_slots = max(0, node_limit - len(selected_active))
+        selected_settled = settled_nodes[-remaining_slots:] if remaining_slots > 0 else []
+        selected_nodes = [
+            compact_node_row(row, name_limit=name_limit)
+            for row in (*selected_active, *selected_settled)
+        ]
+        summary: dict[str, object] = {
+            "snapshot_path": str(snapshot_path),
+            "session_directory": full_context.get("session_directory"),
+            "database_path": full_context.get("database_path"),
+            "counts": {
+                "total_nodes": len(nodes),
+                "mature_nodes": mature_count,
+                "retired_nodes": retired_count,
+                "active_nodes": len(active_nodes),
+                "transcript_files": len(transcripts),
+                "watchdog_reports": len(watchdog_reports),
+            },
+            "active_or_recent_nodes": selected_nodes,
+            "frontier_leaders": [compact_leader_row(row) for row in metric_rows[:leader_limit]],
+            "usage": {
+                key: usage_map.get(key)
+                for key in (
+                    "active_seconds",
+                    "total_turns",
+                    "total_tokens",
+                    "cost_usd",
+                    "time_weighted_unit_utilization",
+                )
+                if usage_map.get(key) is not None
+            },
+            "disk_free_gib": disk_free,
+            "active_anomalies": anomalies,
+            "recent_watchdog_reports": watchdog_reports[-report_limit:] if report_limit > 0 else [],
+            "all_transcript_paths": transcripts[-transcript_limit:] if transcript_limit > 0 else [],
+        }
+        if include_extra_paths:
+            for key in (
+                "shared_directory",
+                "operator_intent_path",
+                "knowledge_base_directory",
+                "report_path",
+                "frontier_brief_path",
+            ):
+                if full_context.get(key) is not None:
+                    summary[key] = full_context.get(key)
+        if coverage_cursor:
+            summary["coverage_cursor"] = dict(coverage_cursor)
+        return summary
+
+    summary = build_summary(
+        node_limit=12,
+        name_limit=48,
+        leader_limit=4,
+        report_limit=5,
+        transcript_limit=4,
+        include_extra_paths=True,
+    )
+    budgets = (
+        (10, 36, 4, 3, 2, True),
+        (6, 28, 3, 2, 1, True),
+        (4, 24, 2, 1, 1, False),
+        (2, 20, 1, 0, 1, False),
+        (0, 16, 0, 0, 1, False),
+    )
+    for node_lim, name_lim, leader_lim, report_lim, tx_lim, extra_paths in budgets:
+        if (
+            len(json.dumps(summary, ensure_ascii=False, default=str).encode("utf-8"))
+            <= max_json_bytes
+        ):
+            break
+        summary = build_summary(
+            node_limit=node_lim,
+            name_limit=name_lim,
+            leader_limit=leader_lim,
+            report_limit=report_lim,
+            transcript_limit=tx_lim,
+            include_extra_paths=extra_paths,
+        )
+    return snapshot_path, summary

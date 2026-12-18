@@ -35,8 +35,10 @@ if TYPE_CHECKING:
     from ..workflow import RsiDefaultWorkflow
 
 __all__ = [
+    "advance_stagnant_observe_state",
     "evaluate_rsi_stage_machine",
     "execute_supervision_decision",
+    "maybe_run_rsi_lifecycle_challenge",
     "resolve_rsi_finish_candidate_id",
     "resolve_supervision_wait_bounds",
     "run_resilient_checker_audit",
@@ -74,6 +76,10 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     )
     transient_failures = 0
     pre_deadline_woken = False
+    consecutive_stagnant_observes = 0
+    last_observe_session: str | None = None
+    last_observe_settled_items: int | None = None
+    last_observe_mature_items: int | None = None
     while not workflow.shutting_down and not workflow.task.should_stop:
         revision = workflow.task.current_task
         if revision is None:
@@ -159,6 +165,90 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 supervisor=supervisor,
             )
             cycle_completed = True
+            workflow.save_checkpoint()
+            post_snapshot = workflow.inner_monitor.snapshot(
+                workflow.checkpoint.active_inner_session
+            )
+            evolved_this_turn = bool(
+                getattr(supervisor, "last_turn_evolved", False)
+                or getattr(supervisor, "current_evolution", None) is not None
+            )
+            (
+                consecutive_stagnant_observes,
+                last_observe_session,
+                last_observe_settled_items,
+                last_observe_mature_items,
+            ) = advance_stagnant_observe_state(
+                action=decision.action,
+                evolved_this_turn=evolved_this_turn,
+                active_inner_session=workflow.checkpoint.active_inner_session,
+                post_snapshot=post_snapshot,
+                consecutive_stagnant_observes=consecutive_stagnant_observes,
+                last_observe_session=last_observe_session,
+                last_observe_settled_items=last_observe_settled_items,
+                last_observe_mature_items=last_observe_mature_items,
+            )
+            post_settled = post_snapshot.settled_items if post_snapshot is not None else 0
+            post_mature = post_snapshot.mature_items if post_snapshot is not None else 0
+
+            stagnant_triggered = consecutive_stagnant_observes >= 2
+            if not finished and (decision.action == "retire_candidate" or stagnant_triggered):
+                challenge_reason = (
+                    f"Post-retirement premise check after retiring candidate #{decision.candidate_id}"
+                    if decision.action == "retire_candidate"
+                    else (
+                        "Two consecutive stagnant observe cycles without inner frontier progress "
+                        f"(settled_items={post_settled}, mature_items={post_mature})"
+                    )
+                )
+                challenge_artifacts: list[Path] = []
+                if decision.action == "retire_candidate" and decision.candidate_id:
+                    with suppress(FileNotFoundError):
+                        retired_item = workflow.exploration_pool.get(decision.candidate_id)
+                        item_dir = workflow.exploration_pool.item_directory(
+                            decision.candidate_id, retired_item.name
+                        )
+                        for rel_file in (retired_item.exploration_record_path, "workspace.patch"):
+                            candidate_artifact = item_dir / rel_file
+                            if candidate_artifact.is_file():
+                                challenge_artifacts.append(candidate_artifact)
+                state_card_file = (
+                    workflow.session_directory
+                    / workflow.config.RUNTIME_DIR_NAME
+                    / workflow.config.WORKFLOW_RUNTIME_DIR_NAME
+                    / "cycle_state_card.md"
+                )
+                if state_card_file.is_file():
+                    challenge_artifacts.append(state_card_file)
+                if stagnant_triggered:
+                    # Reset unconditionally so a 0-question Checker approval does not re-trigger
+                    # on every subsequent observe cycle.
+                    consecutive_stagnant_observes = 0
+                challenge_note: str | None = None
+                try:
+                    challenge_note = await maybe_run_rsi_lifecycle_challenge(
+                        workflow,
+                        latest_revision,
+                        supervisor=supervisor,
+                        workspace_id=workspace_id,
+                        trigger_reason=challenge_reason,
+                        artifact_paths=tuple(challenge_artifacts),
+                    )
+                except (AgentTransientTurnError, AgentQuotaExhaustedError) as challenge_error:
+                    logger.warning(
+                        "Skipping optional post-settlement RSI lifecycle challenge after {}: {}",
+                        type(challenge_error).__name__,
+                        challenge_error,
+                    )
+                if challenge_note:
+                    existing_feedback = str(
+                        getattr(workflow.checkpoint, "pending_feedback", "") or ""
+                    ).strip()
+                    workflow.checkpoint.pending_feedback = (
+                        f"{existing_feedback}\n\n{challenge_note}"
+                        if existing_feedback
+                        else challenge_note
+                    )
         except AgentTransientTurnError as transient_error:
             transient_failures += 1
             if transient_failures >= workflow.config.max_attempts:
@@ -463,6 +553,36 @@ def resolve_rsi_finish_candidate_id(
     return mature_items[-1].exploration_id if mature_items else None
 
 
+async def maybe_run_rsi_lifecycle_challenge(
+    workflow: RsiDefaultWorkflow,
+    revision: TaskRevision,
+    *,
+    supervisor: SupervisorAgent,
+    workspace_id: str,
+    trigger_reason: str,
+    artifact_paths: tuple[Path, ...] = (),
+    checker: CheckerAgent | None = None,
+) -> str | None:
+    """Run a brief Mode-A Socratic `Checker` challenge on retirement or stagnant observe streaks."""
+    transcripts = tuple(supervisor.agent_runtime.conversation_files())
+    active_checker, challenge = await workflow.run_resilient_checker_turn(
+        workspace_id,
+        lambda checker_agent: checker_agent.challenge_design(
+            revision,
+            target_member=supervisor.get_full_name(),
+            trigger_reason=trigger_reason,
+            transcript_paths=transcripts,
+            artifact_paths=artifact_paths,
+        ),
+        explicit_checker=checker,
+        retry_delay_seconds=20.0,
+    )
+    return format_challenge_injection(
+        challenge,
+        challenger_label=active_checker.agent_name,
+    )
+
+
 async def run_resilient_checker_audit(
     workflow: RsiDefaultWorkflow,
     revision: TaskRevision,
@@ -733,3 +853,60 @@ def resolve_supervision_wait_bounds(
             min_routine_seconds = min(min_routine_seconds, max(10.0, remaining * 0.1))
 
     return timeout_seconds, min(min_routine_seconds, timeout_seconds)
+
+
+def advance_stagnant_observe_state(
+    *,
+    action: str,
+    evolved_this_turn: bool,
+    active_inner_session: str | None,
+    post_snapshot: SessionSnapshot | None,
+    consecutive_stagnant_observes: int,
+    last_observe_session: str | None,
+    last_observe_settled_items: int | None,
+    last_observe_mature_items: int | None,
+) -> tuple[int, str | None, int | None, int | None]:
+    """Advance pure-observe stagnation counter after `execute_supervision_decision` using `post_snapshot`."""
+    if (
+        action != "observe"
+        or evolved_this_turn
+        or post_snapshot is None
+        or not post_snapshot.baseline_settled
+    ):
+        if post_snapshot is not None and post_snapshot.baseline_settled:
+            return (
+                0,
+                active_inner_session,
+                post_snapshot.settled_items,
+                post_snapshot.mature_items,
+            )
+        return 0, active_inner_session, None, None
+
+    if (
+        active_inner_session != last_observe_session
+        or last_observe_settled_items is None
+        or last_observe_mature_items is None
+    ):
+        return (
+            0,
+            active_inner_session,
+            post_snapshot.settled_items,
+            post_snapshot.mature_items,
+        )
+
+    if (
+        post_snapshot.settled_items <= last_observe_settled_items
+        and post_snapshot.mature_items <= last_observe_mature_items
+    ):
+        return (
+            consecutive_stagnant_observes + 1,
+            active_inner_session,
+            post_snapshot.settled_items,
+            post_snapshot.mature_items,
+        )
+    return (
+        0,
+        active_inner_session,
+        post_snapshot.settled_items,
+        post_snapshot.mature_items,
+    )

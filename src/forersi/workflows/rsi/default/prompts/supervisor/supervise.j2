@@ -15,8 +15,10 @@ Supervision turn for task revision {{ revision }} (`{{ task_file }}`).
 {% endif %}{% if baseline_path is defined and baseline_path %}- Baseline `#0` directory: `{{ baseline_path }}`
 {% endif %}{% if stop_conditions is defined and stop_conditions %}- Whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
 {% endif %}{% if inner_snapshot is defined and inner_snapshot %}- Inner session snapshot: `{{ inner_snapshot | tojson }}`
-{% endif %}{% if inner_context is defined and inner_context %}- Inner session paths, deliverables, disk headroom, node velocity, usage, resets, & transcripts: `{{ inner_context | tojson }}`
-{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Outer + inner spend telemetry: `{{ spend_telemetry | tojson }}`
+{% endif %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if (inner_context is defined and inner_context and inner_context.snapshot_path is defined) else none) %}{% if resolved_snapshot_path %}- Full inner session context snapshot on disk: `{{ resolved_snapshot_path }}`
+{% endif %}{% if inner_context is defined and inner_context %}{% if inner_context.nodes_summary is defined and (inner_context.nodes_summary | length) > 12 %}- Compact inner summary (`O(1)`): `total_nodes={{ inner_context.nodes_summary | length }}`, `database_path={{ inner_context.database_path | default("") }}`, `disk_free_gib={{ inner_context.disk_free_gib | default(none) }}`, `usage={{ (inner_context.usage | default({})) | tojson }}`, `recent_nodes={{ inner_context.nodes_summary[-12:] | tojson }}`
+{% else %}- Compact inner summary (`O(1)`): `{{ inner_context | tojson }}`
+{% endif %}{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Outer + inner spend telemetry: `{{ spend_telemetry | tojson }}`
 {% endif %}{% if budget_status is defined and budget_status %}- Combined budget status: `{{ budget_status | tojson }}`
 {% endif %}{% if feedback is defined and feedback %}
 Operator or `Checker` notice:

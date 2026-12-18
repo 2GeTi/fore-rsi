@@ -11,7 +11,10 @@ Audit `Auditor`'s proposed high-impact intervention for task revision {{ revisio
 {% endif %}- Proposed `WatchdogAuditDecision` actions & targets: `{{ decision | tojson }}`
 {% if principle_paths is defined and principle_paths %}- Relevant principle files:
 {% for path in principle_paths %}  - `{{ path }}`
-{% endfor %}{% endif %}- Target session paths, recent nodes, usage, & transcripts: `{{ target_context | tojson }}`
+{% endfor %}{% endif %}{% set resolved_snapshot_path = target_context.snapshot_path if (target_context is defined and target_context and target_context.snapshot_path is defined) else none %}{% if resolved_snapshot_path %}- Full target session context snapshot on disk: `{{ resolved_snapshot_path }}`
+{% endif %}{% if target_context is defined and target_context %}{% if target_context.nodes_summary is defined and (target_context.nodes_summary | length) > 12 %}- Compact target summary (`O(1)`): `total_nodes={{ target_context.nodes_summary | length }}`, `database_path={{ target_context.database_path | default("") }}`, `disk_free_gib={{ target_context.disk_free_gib | default(none) }}`, `usage={{ (target_context.usage | default({})) | tojson }}`, `recent_nodes={{ target_context.nodes_summary[-12:] | tojson }}`
+{% else %}- Compact target summary (`O(1)`): `{{ target_context | tojson }}`
+{% endif %}{% endif %}
 
 {% include "principles/core_principles.j2" %}
 

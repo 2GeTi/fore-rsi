@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
@@ -42,6 +42,10 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     next_review_after_seconds: int = 1800
     wake_after_settled_nodes: int | None = 4
     current_stage: str = "inspection"
+    last_audited_node_id: str | None = None
+    last_audited_total_turns: int = 0
+    last_audited_cost_usd: float = 0.0
+    plane_last_audited_review: dict[str, int] = Field(default_factory=dict)
 
 
 def watchdog_checkpoint_path(session_directory: Path) -> Path:

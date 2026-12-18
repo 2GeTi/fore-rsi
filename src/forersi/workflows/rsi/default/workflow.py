@@ -40,6 +40,7 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.loader import collect_workflow_files
 from forersi.workflow_runtimes.quota_recovery import (
     is_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
@@ -184,7 +185,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         )
 
     def after_checkpoint_restored(self) -> None:
-        """Re-bind managed inner sessions and enforce combined outer+inner usage budgets on resume."""
+        """Re-bind managed inner sessions and enforce combined budgets after restore."""
         self.sync_inner_session_candidate_bindings()
         self.refresh_combined_budget_usage()
 
@@ -240,7 +241,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             self.checkpoint.active_inner_session = cleaned
 
     def write_upstream_graduation_handoff(self) -> Path:
-        """Publish `<session>/shared/upstream_graduation.md` for Layer-3 `--reference` absorption."""
+        """Publish structured `<session>/shared/upstream_graduation.md` for Layer-3 `--reference` absorption."""
         handoff_path = (self.session_directory / "shared" / "upstream_graduation.md").resolve()
         handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         pool_items = self.exploration_pool.list()
@@ -256,18 +257,89 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             if item.exploration_id != BASELINE_ID and item.status == "retired"
         ]
         ledger_path = decision_ledger_file_path(self.session_directory)
+        baseline_dir = self.baseline_workspace_path()
+        baseline_files = (
+            collect_workflow_files(baseline_dir)
+            if baseline_dir is not None and baseline_dir.is_dir()
+            else {}
+        )
+
+        runtime_fixes: list[str] = []
+        workflow_prompt_upgrades: list[str] = []
+        kb_promotions: list[str] = []
+        for item in mature_candidates:
+            if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
+                continue
+            cand_dir = Path(item.code_workspace_path).resolve()
+            cand_files = collect_workflow_files(cand_dir)
+            for rel_path, content in sorted(cand_files.items()):
+                if baseline_files.get(rel_path) == content:
+                    continue
+                entry_label = f"`#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
+                if rel_path.startswith(f"{KNOWLEDGE_BASE_DIR_NAME}/"):
+                    kb_promotions.append(entry_label)
+                elif rel_path.endswith(".j2"):
+                    workflow_prompt_upgrades.append(entry_label)
+                elif rel_path.endswith(".py"):
+                    runtime_fixes.append(entry_label)
+
+        session_kb_dir = self.session_directory / KNOWLEDGE_BASE_DIR_NAME
+        if session_kb_dir.is_dir():
+            for md_file in sorted(session_kb_dir.rglob("*.md")):
+                if md_file.is_file() and md_file.name != "index.md":
+                    rel_kb = md_file.relative_to(self.session_directory).as_posix()
+                    kb_promotions.append(f"session `{rel_kb}` (`{md_file.resolve()}`)")
+
+        spend = self.combined_spend_telemetry()
+        inner_snap = self.inner_monitor.snapshot(self.checkpoint.active_inner_session)
         lines = [
             "# Upstream Graduation Handoff",
             "",
             f"- Outer RSI session: `{self.session_directory.resolve()}`",
             f"- Decision rationale ledger: `{ledger_path}`",
+            f"- Active inner session: `{self.checkpoint.active_inner_session or 'none'}`",
         ]
-        baseline_dir = self.baseline_workspace_path()
         if baseline_dir is not None:
             lines.append(f"- Baseline workflow (`#0`): `{baseline_dir.resolve()}`")
         if self.checkpoint.managed_inner_sessions:
             inner_list = ", ".join(f"`{ref}`" for ref in self.checkpoint.managed_inner_sessions)
             lines.append(f"- Managed inner sessions: {inner_list}")
+        lines.extend(
+            [
+                "",
+                "## Measured Velocity Summary",
+                "",
+                f"- Mature workflow candidates: {len(mature_candidates)} (retired: {len(retired_candidates)})",
+                f"- Outer active runtime: {spend['outer_active_seconds']}s | combined tokens: {spend['combined_tokens']} | combined cost: ${spend['combined_cost_usd']}",
+            ]
+        )
+        if inner_snap is not None and inner_snap.exists:
+            lines.append(
+                f"- Inner session `{inner_snap.session_name}` (`{inner_snap.state}`): "
+                f"settled={inner_snap.settled_items}, mature={inner_snap.mature_items}, failed={inner_snap.failed_attempts}"
+            )
+
+        lines.extend(["", "## Runtime Fixes", ""])
+        lines.extend(
+            [f"- {entry}" for entry in runtime_fixes[:20]]
+            if runtime_fixes
+            else ["- None recorded in mature candidates yet."]
+        )
+
+        lines.extend(["", "## Workflow Prompt Upgrades", ""])
+        lines.extend(
+            [f"- {entry}" for entry in workflow_prompt_upgrades[:20]]
+            if workflow_prompt_upgrades
+            else ["- None recorded in mature candidates yet."]
+        )
+
+        lines.extend(["", "## Knowledge Base Promotions", ""])
+        lines.extend(
+            [f"- {entry}" for entry in kb_promotions[:20]]
+            if kb_promotions
+            else ["- None recorded yet."]
+        )
+
         lines.extend(["", "## Verified Mature Workflow Candidates", ""])
         if not mature_candidates:
             lines.append("- None promoted yet.")

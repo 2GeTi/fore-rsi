@@ -101,6 +101,7 @@ async def verify_end_to_end(
     await verify_checker_pool_and_subagents()
     await verify_layer1_scheduling_oversight_and_checker_pool()
     await verify_directory_workflow_and_live_switching()
+    await verify_layer2_rsi_watchdog_and_layer3_gate_integrity()
 
     session_name = "e2e-session"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -35201,6 +35202,1017 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             wf.agent_scheduler.quotas[ExperimenterAgent] = orig_parent_exp_q2
 
         await wf.checker_sidecar.close()
+
+
+async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
+    """Verify Layer-2 overlay/hot-switch/eviction guards, O(1) Watchdog/RSI prompts & cursors, blind KB, and verify_local."""
+    import gc
+    from tempfile import TemporaryDirectory
+
+    from jinja2 import TemplateError
+    from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+    import forersi
+    from forersi.agent_runtimes.usage import SessionUsageSummary, TokenUsage
+    from forersi.utils.paths import write_private_text
+    from forersi.utils.process import process_create_time as current_process_create_time
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.lead_checker_workflow import ResumableCycleSession
+    from forersi.workflow_runtimes.loader import (
+        archive_prior_session_workflow,
+        evict_unreferenced_dynamic_workflow_packages,
+        load_workflow_class_from_directory,
+    )
+    from forersi.workflow_runtimes.session_monitor import (
+        SessionSnapshot,
+        write_and_summarize_monitored_context,
+    )
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflows.rsi.default.agents.supervisor.tools import (
+        WorkflowChangeExecution,
+        create_workflow_candidate,
+        validate_workflow_change_execution,
+    )
+    from forersi.workflows.rsi.default.subflows.supervision_subflow import (
+        advance_stagnant_observe_state,
+    )
+    from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
+    from forersi.workflows.sidecar.knowledge.agents.checker.tools import (
+        KnowledgeCheckDecision,
+        validate_knowledge_check,
+    )
+    from forersi.workflows.sidecar.knowledge.agents.curator.tools import CurationTurnDecision
+    from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
+    from forersi.workflows.sidecar.watchdog.agents.auditor.agent import (
+        build_watchdog_coverage_cursor,
+        determine_executed_watchdog_planes,
+    )
+    from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
+        WatchdogAuditDecision,
+        WatchdogInspectionAudit,
+    )
+    from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+        apply_settled_watchdog_coverage_cursor,
+        check_companion_watchdog_spend_delta_wakeup,
+    )
+    from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+    from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
+    from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
+
+    def build_probe_submission(
+        goal: str, roles: dict[str, list[AgentAllocation]]
+    ) -> TaskSubmission:
+        return TaskSubmission(
+            goal=goal,
+            constraints=TaskConstraints(
+                common_constraints={},
+                resources=Resource(
+                    deployment_resources={},
+                    experiment_resources=ExperimentResources(units={}),
+                ),
+                stop_conditions=[],
+                time_budget=None,
+            ),
+            agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
+            environment_variables={},
+            task_comments=[],
+        )
+
+    # 1. Verify `SKILL.md` <= 3.5 KB (3584 bytes) & `verify_local.py` repo-hygiene checks.
+    repo_root = Path(__file__).resolve().parent.parent
+    skill_doc = repo_root / ".agents" / "skills" / "forersi-maintain" / "SKILL.md"
+    if skill_doc.is_file() and len(skill_doc.read_bytes()) > 3584:
+        raise AssertionError(
+            f"Expected `SKILL.md` <= 3584 bytes (3.5 KB), got {len(skill_doc.read_bytes())} bytes."
+        )
+
+    with TemporaryDirectory(prefix="frsi-l2-overlay-") as tmp_dir:
+        root = Path(tmp_dir).resolve()
+
+        # 2. Layer-2 overlay validation (`ignore missing` + syntax error), sidecar TemplateError rollback, & leak caps.
+        task_sess_dir = root / "task-overlay-session"
+        task_wf = forersi.TaskDefaultWorkflow(
+            forersi.WorkflowConfig(workflow_name="task-default"),
+            task_sess_dir,
+        )
+        task_rev = task_wf.task.publish_task(
+            build_probe_submission(
+                "Optimize benchmark kernel.",
+                {
+                    "Explorer": [
+                        AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)
+                    ],
+                    "Experimenter": [
+                        AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)
+                    ],
+                    "Checker": [
+                        AgentAllocation(
+                            harness="pi", model="claude-sonnet-4-6", effort="high", quota=1
+                        )
+                    ],
+                },
+            )
+        )
+
+        bad_j2_overlay = root / "overlay-bad-j2"
+        (bad_j2_overlay / "prompts" / "explorer").mkdir(parents=True)
+        write_private_text(
+            bad_j2_overlay / "workflow.py",
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "from pathlib import Path\n"
+            "from typing import ClassVar\n"
+            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n\n"
+            "class BadJ2OverlayWorkflow(TaskDefaultWorkflow):\n"
+            '    workflow_name = "task-default"\n'
+            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (Path(__file__).resolve().parent / "prompts", *TaskDefaultWorkflow.prompts_dirs)\n',
+        )
+        write_private_text(
+            bad_j2_overlay / "prompts" / "explorer" / "bad_include.j2",
+            '{% include "does_not_exist_anywhere.j2" %}\n',
+        )
+        bad_j2_rejected = False
+        try:
+            task_wf.build_workflow_overlay(bad_j2_overlay)
+        except TemplateError:
+            bad_j2_rejected = True
+        if not bad_j2_rejected:
+            raise AssertionError(
+                "Expected `build_workflow_overlay` to reject broken `{% include %}` before activation."
+            )
+
+        # Scalar and list-form `{% include ... ignore missing %}` MUST pass upfront compilation.
+        write_private_text(
+            bad_j2_overlay / "prompts" / "explorer" / "bad_include.j2",
+            '{% include "optional_missing_hook.j2" ignore missing %}\n'
+            '{% include ["optional_a.j2", "optional_b.j2"] ignore missing %}\nOK\n',
+        )
+        task_wf.build_workflow_overlay(bad_j2_overlay)
+
+        # `TaskInferenceWorkflow` uses a `@property` for `inference_cache_directory` (no `__init__`
+        # override), so copied/subclassed inference overlays pass `hot_switch` cleanly on `.j2` edits.
+        inf_overlay_dir = root / "overlay-task-inference-j2"
+        (inf_overlay_dir / "prompts" / "explorer").mkdir(parents=True)
+        write_private_text(
+            inf_overlay_dir / "workflow.py",
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "from pathlib import Path\n"
+            "from typing import ClassVar\n"
+            "from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow\n\n"
+            "class EvolvedInferenceOverlayWorkflow(TaskInferenceWorkflow):\n"
+            '    workflow_name = "task-inference"\n'
+            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (Path(__file__).resolve().parent / "prompts", *TaskInferenceWorkflow.prompts_dirs)\n',
+        )
+        write_private_text(
+            inf_overlay_dir / "prompts" / "explorer" / "extra_note.j2",
+            "Focus on roofline latency.\n",
+        )
+        inf_overlay_cls = load_workflow_class_from_directory(inf_overlay_dir)
+        if (
+            find_hot_switch_incompatible_overrides(TaskInferenceWorkflow)
+            or find_hot_switch_incompatible_overrides(inf_overlay_cls)
+            or "__init__" in TaskInferenceWorkflow.__dict__
+        ):
+            raise AssertionError(
+                "Expected `TaskInferenceWorkflow` and its prompt-only overlay to remain hot-switch compatible."
+            )
+        inf_host_wf = TaskInferenceWorkflow(
+            forersi.WorkflowConfig(workflow_name="task-inference"),
+            root / "task-inference-host",
+        )
+        if (
+            inf_host_wf.inference_cache_directory
+            != inf_host_wf.shared_cache.workflow_dir("task-inference").resolve()
+        ):
+            raise AssertionError(
+                "Expected `TaskInferenceWorkflow.inference_cache_directory` property to match shared cache workflow dir."
+            )
+        inf_host_wf.build_workflow_overlay(inf_overlay_dir)
+
+        # Sidecar `TemplateError` triggers `attached_parent.rollback_overlay` + built-in fallback,
+        # while pinned `#0` root nodes stay isolated from a broken active overlay.
+        runtime_err_overlay_dir = root / "overlay-sidecar-template-err"
+        (runtime_err_overlay_dir / "prompts" / "checker").mkdir(parents=True)
+        (runtime_err_overlay_dir / "prompts" / "auditor").mkdir(parents=True)
+        write_private_text(
+            runtime_err_overlay_dir / "workflow.py",
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "from pathlib import Path\n"
+            "from typing import ClassVar\n"
+            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n\n"
+            "class SidecarTemplateFaultWorkflow(TaskDefaultWorkflow):\n"
+            '    workflow_name = "task-default"\n'
+            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (Path(__file__).resolve().parent / "prompts", *TaskDefaultWorkflow.prompts_dirs)\n',
+        )
+        write_private_text(
+            runtime_err_overlay_dir / "prompts" / "checker" / "check_publication.j2",
+            "{{ nonexistent_checker_overlay_var }}\n",
+        )
+        write_private_text(
+            runtime_err_overlay_dir / "prompts" / "auditor" / "inspect_and_diagnose.j2",
+            "{{ nonexistent_auditor_overlay_var }}\n",
+        )
+        task_wf.mount_workflow_overlay(runtime_err_overlay_dir)
+        sc_checker_wf = SidecarCheckerWorkflow(
+            forersi.WorkflowConfig(workflow_name="sidecar-checker"),
+            task_sess_dir / "subworkflows" / "sidecar-checker",
+        )
+        sc_checker_wf.attached_parent = task_wf
+        sc_checker_wf.parent_prompts_dirs = task_wf.active_prompts_dirs()
+        sc_checker_wf.release_unowned_empty_exploration_pool()
+        if (sc_checker_wf.session_directory / "explorations" / "lineage.sqlite3").exists():
+            raise AssertionError(
+                "Expected attached `sidecar-checker` not to keep empty `lineage.sqlite3`."
+            )
+        checker_ctx = {
+            "revision": 1,
+            "task_file": task_rev.revision_file_path,
+            "target_session_dir": task_sess_dir,
+            "exploration_database": task_wf.exploration_pool.database_path,
+            "stop_conditions": (),
+            "conversation_records": {},
+            "pool_items": [],
+            "candidates": [],
+            "tool": "submit_publication_check",
+        }
+        task_wf.node_overlays["1"] = None
+        pinned_root_prompt = sc_checker_wf.render_role_prompt(
+            "checker/check_publication.j2",
+            checker_ctx,
+            exploration_id="1",
+        )
+        task_wf.node_overlays.pop("1", None)
+        if task_wf.active_overlay is None or not pinned_root_prompt.strip():
+            raise AssertionError(
+                "Expected pinned `#0` root node to render from parent root prompts without rolling back active overlay."
+            )
+        fallback_checker_prompt = sc_checker_wf.render_role_prompt(
+            "checker/check_publication.j2",
+            checker_ctx,
+        )
+        if task_wf.active_overlay is not None or not fallback_checker_prompt.strip():
+            raise AssertionError(
+                "Expected `SidecarCheckerWorkflow` `TemplateError` to trigger `parent.rollback_overlay` and fallback."
+            )
+
+        task_wf.rolled_back_overlays.clear()
+        task_wf.mount_workflow_overlay(runtime_err_overlay_dir)
+        sc_watchdog_wf = SidecarWatchdogWorkflow(
+            forersi.WorkflowConfig(workflow_name="sidecar-watchdog"),
+            task_sess_dir / "subworkflows" / "sidecar-watchdog",
+        )
+        if (sc_watchdog_wf.session_directory / "explorations" / "lineage.sqlite3").exists():
+            raise AssertionError(
+                "Expected `SidecarWatchdogWorkflow` not to leave empty `lineage.sqlite3` on disk."
+            )
+        if not sc_watchdog_wf.exploration_pool.is_empty():
+            raise AssertionError(
+                "Expected read-only `SidecarWatchdogWorkflow.exploration_pool.is_empty()` to return `True` without DB."
+            )
+        # Bound `attached_parent.exploration_pool` must not be clobbered by `release_unowned_empty_exploration_pool`.
+        sc_checker_wf.exploration_pool = task_wf.exploration_pool
+        sc_checker_wf.release_unowned_empty_exploration_pool()
+        if sc_checker_wf.exploration_pool is not task_wf.exploration_pool:
+            raise AssertionError(
+                "Expected `release_unowned_empty_exploration_pool` to preserve bound `attached_parent.exploration_pool`."
+            )
+        sc_watchdog_wf.attached_parent = task_wf
+        # Intentionally leave cached `parent_prompts_dirs` pointing to root prompts to prove
+        # `render_role_prompt` uses the live `parent.overlay_for_node(None)` snapshot atomically.
+        sc_watchdog_wf.parent_prompts_dirs = task_wf.base_prompts_dirs
+        fallback_wd_prompt = sc_watchdog_wf.render_role_prompt(
+            "auditor/inspect_and_diagnose.j2",
+            {
+                "review_number": 1,
+                "revision": 1,
+                "task_file": task_rev.revision_file_path,
+                "target_session_dir": task_sess_dir,
+                "step_tool": "submit_watchdog_inspection",
+            },
+        )
+        if task_wf.active_overlay is not None or not fallback_wd_prompt.strip():
+            raise AssertionError(
+                "Expected `SidecarWatchdogWorkflow` `TemplateError` to trigger `parent.rollback_overlay` and fallback."
+            )
+
+        # Historical node-pinned overlay rollback must NOT overwrite newer healthy `active_overlay`
+        # in `active_workflow.json`, must purge stack + `node_overlays`, and evict via `WeakSet` (`force=False`).
+        healthy_overlay_dir = root / "overlay-healthy-newer"
+        healthy_overlay_dir.mkdir(parents=True)
+        write_private_text(
+            healthy_overlay_dir / "workflow.py",
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n\n"
+            "class HealthyNewerOverlayWorkflow(TaskDefaultWorkflow):\n"
+            '    workflow_name = "task-default"\n',
+        )
+        hist_overlay = task_wf.mount_workflow_overlay(runtime_err_overlay_dir)
+        hist_pkg_name = hist_overlay.workflow_cls.__module__.partition(".")[0]
+        task_wf.node_overlays["pinned-hist"] = hist_overlay
+        newer_overlay = task_wf.mount_workflow_overlay(healthy_overlay_dir)
+        del hist_overlay
+        sc_checker_wf.render_role_prompt(
+            "checker/check_publication.j2",
+            checker_ctx,
+            exploration_id="pinned-hist",
+        )
+        active_state_payload = json.loads(
+            task_wf.active_workflow_state_path().read_text(encoding="utf-8")
+        )
+        if (
+            task_wf.active_overlay is not newer_overlay
+            or active_state_payload.get("status") != "active"
+            or Path(str(active_state_payload.get("workflow_dir"))).resolve()
+            != healthy_overlay_dir.resolve()
+            or "pinned-hist" in task_wf.node_overlays
+            or any(
+                ov.package_dir == runtime_err_overlay_dir.resolve()
+                for ov in task_wf.overlay_fallback_stack
+            )
+            or hist_pkg_name in sys.modules
+        ):
+            raise AssertionError(
+                "Expected historical pinned overlay rollback to preserve healthy active overlay, "
+                f"purge pins/fallback stack, and evict `{hist_pkg_name}` immediately: "
+                f"state={active_state_payload!r}, in_sys={hist_pkg_name in sys.modules}"
+            )
+
+        # Epoch leak bounds: `overlay_fallback_stack` <= 3, `workflow_archive/` monotonic cap (`001-*` + 5),
+        # and `super()`-using dynamic `sys.modules` eviction.
+        overlay_dirs: list[Path] = []
+        for idx in range(1, 10):
+            ov_dir = root / f"overlay-v{idx}"
+            ov_dir.mkdir(parents=True)
+            write_private_text(
+                ov_dir / "workflow.py",
+                "# SPDX-License-Identifier: Apache-2.0\n"
+                "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n\n"
+                f"class OverlayV{idx}Workflow(TaskDefaultWorkflow):\n"
+                '    workflow_name = "task-default"\n'
+                f"    version_tag = {idx}\n",
+            )
+            overlay_dirs.append(ov_dir)
+            if idx <= 5:
+                task_wf.mount_workflow_overlay(ov_dir)
+        if len(task_wf.overlay_fallback_stack) > 3:
+            raise AssertionError(
+                f"Expected `overlay_fallback_stack` capped at 3, got {len(task_wf.overlay_fallback_stack)}."
+            )
+        for ov_dir in overlay_dirs[5:]:
+            archive_prior_session_workflow(task_sess_dir, ov_dir, action="hot_switch")
+            task_wf.write_workflow_switch_state("active", workflow_dir=ov_dir)
+        for extra_idx in range(10, 14):
+            extra_dir = root / f"overlay-v{extra_idx}"
+            extra_dir.mkdir(parents=True)
+            write_private_text(
+                extra_dir / "workflow.py",
+                "# SPDX-License-Identifier: Apache-2.0\n"
+                "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n\n"
+                f"class OverlayV{extra_idx}Workflow(TaskDefaultWorkflow):\n"
+                '    workflow_name = "task-default"\n'
+                f"    version_tag = {extra_idx}\n",
+            )
+            archive_prior_session_workflow(task_sess_dir, extra_dir, action="hot_switch")
+            task_wf.write_workflow_switch_state("active", workflow_dir=extra_dir)
+        archive_root = task_sess_dir / "runtime" / "workflow_archive"
+        retained_archives = sorted(entry.name for entry in archive_root.iterdir() if entry.is_dir())
+        if (
+            len(retained_archives) > 6
+            or not retained_archives[0].startswith("001-")
+            or not retained_archives[-1].startswith(("008-", "009-"))
+        ):
+            raise AssertionError(
+                f"Expected `workflow_archive/` to keep `#0` (`001-*`) + latest 5 with monotonic IDs, got {retained_archives!r}"
+            )
+
+        super_overlay_dir = root / "overlay-with-super"
+        super_overlay_dir.mkdir(parents=True)
+        write_private_text(
+            super_overlay_dir / "workflow.py",
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n\n"
+            "class SuperUsingOverlayWorkflow(TaskDefaultWorkflow):\n"
+            '    workflow_name = "task-default"\n'
+            "    def extra_prompt_context(self) -> dict[str, object]:\n"
+            "        return dict(super().extra_prompt_context())\n",
+        )
+        temp_cls = load_workflow_class_from_directory(super_overlay_dir)
+        temp_pkg = temp_cls.__module__.partition(".")[0]
+        del temp_cls
+        gc.collect()
+        evicted_count = evict_unreferenced_dynamic_workflow_packages()
+        if evicted_count < 1 or temp_pkg in sys.modules:
+            raise AssertionError(
+                f"Expected unreferenced `super()`-using `{temp_pkg}` to be evicted from `sys.modules` (evicted={evicted_count})."
+            )
+
+        # `node_overlays` pruning + `update_task_to_agents` dormant notice + cached `pace_telemetry()`.
+        settled_nid = task_wf.exploration_pool.add(
+            ExplorationItem(name="Settled Node", description="Settle me.", status="exploring"),
+            task_revision_number=1,
+        )
+        task_wf.pin_node_workflow(settled_nid)
+        task_wf.exploration_pool.update(
+            settled_nid, status="mature", experiment_duration_seconds=45
+        )
+        task_wf.prune_settled_node_overlays()
+        if settled_nid in task_wf.node_overlays:
+            raise AssertionError("Expected settled node pin to be pruned from `node_overlays`.")
+
+        dormant_explorer = task_wf.agent_roles["Explorer"](
+            "explorer-dormant",
+            task_wf.workgroups.ensure("explorers"),
+            forersi.AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=task_wf,
+        )
+        task_wf.agent_scheduler.dormant_agents[dormant_explorer] = (
+            type(dormant_explorer),
+            "pi",
+            "gpt-5.4",
+            "high",
+            None,
+        )
+        try:
+            await task_wf.update_task_to_agents(task_rev, steer=True)
+            if not any(
+                "Task revision 1" in str(msg.get("message", "")) for msg in dormant_explorer.inbox
+            ):
+                raise AssertionError(
+                    "Expected `update_task_to_agents` to deliver inbox notice to `dormant_agents`."
+                )
+        finally:
+            task_wf.agent_scheduler.dormant_agents.pop(dormant_explorer, None)
+        if task_wf.overlay_resync_task is not None and not task_wf.overlay_resync_task.done():
+            task_wf.overlay_resync_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task_wf.overlay_resync_task
+
+        task_wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(input_tokens=1000, output_tokens=500, turns=4, cost_usd=0.25)
+        )
+        pace_a = task_wf.pace_telemetry()
+        pace_b = task_wf.pace_telemetry()
+        if pace_a != pace_b or pace_a is None or pace_a.get("session_calls") != 4:
+            raise AssertionError(
+                f"Expected cached `pace_telemetry()` parity, got {pace_a!r} / {pace_b!r}"
+            )
+
+        # 3. RSI `hot_switch` structural override guard & structured `write_upstream_graduation_handoff`.
+        live_pid_created_at = current_process_create_time(psutil.Process(os.getpid()))
+        rsi_outputs = root / "rsi-outputs"
+        rsi_dir = rsi_outputs / "outer-rsi"
+        inner_dir = rsi_outputs / "inner-builtin"
+        (inner_dir / "runtime").mkdir(parents=True)
+        write_private_text(
+            inner_dir / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "inner-builtin",
+                    "workflow_name": "task-default",
+                    "workflow_spec": "task-default",
+                    "state": "running",
+                    "pid": os.getpid(),
+                    "process_created_at": live_pid_created_at,
+                }
+            )
+            + "\n",
+        )
+        rsi_wf = forersi.RsiDefaultWorkflow(
+            forersi.WorkflowConfig(workflow_name="rsi-default"),
+            rsi_dir,
+        )
+        rsi_rev = rsi_wf.task.publish_task(
+            build_probe_submission(
+                "Evolve inner workflow cleanly.",
+                {
+                    "Supervisor": [
+                        AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)
+                    ],
+                    "Checker": [
+                        AgentAllocation(
+                            harness="pi", model="claude-sonnet-4-6", effort="high", quota=1
+                        )
+                    ],
+                },
+            )
+        )
+        rsi_sup = rsi_wf.agent_roles["Supervisor"](
+            "supervisor-1",
+            rsi_wf.workgroups.ensure("supervisors"),
+            forersi.AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=rsi_wf,
+        )
+        await create_workflow_candidate(
+            name="Builtin baseline",
+            description="Snapshot task-default.",
+            source_workflow="task-default",
+            target_inner_session="inner-builtin",
+            supervisor=rsi_sup,
+        )
+        cand1 = await create_workflow_candidate(
+            name="Structural override",
+            description="Overrides __init__.",
+            parent_exploration_ids=["0"],
+            supervisor=rsi_sup,
+        )
+        cand1_id = str(cand1["candidate_id"])
+        cand1_dir = Path(str(cand1["workspace_path"]))
+        write_private_text(
+            cand1_dir / "workflow.py",
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "from pathlib import Path\n"
+            "from typing import ClassVar\n"
+            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n\n"
+            "class StructuralOverrideWorkflow(TaskDefaultWorkflow):\n"
+            '    workflow_name = "task-default"\n'
+            '    prompts_dirs: ClassVar[tuple[Path, ...]] = (Path(__file__).resolve().parent / "prompts", *TaskDefaultWorkflow.prompts_dirs)\n\n'
+            "    def __init__(self, config, session_directory, *, cache_directory=None):\n"
+            "        super().__init__(config, session_directory, cache_directory=cache_directory)\n",
+        )
+        direct_overlay_rejected = False
+        try:
+            task_wf.build_workflow_overlay(cand1_dir)
+        except TypeError:
+            direct_overlay_rejected = True
+        if not direct_overlay_rejected:
+            raise AssertionError(
+                "Expected `TaskDefaultWorkflow.build_workflow_overlay` itself to reject custom `__init__` overrides."
+            )
+
+        hot_switch_rejected = False
+        try:
+            validate_workflow_change_execution(
+                rsi_sup,
+                WorkflowChangeExecution(
+                    candidate_id=cand1_id,
+                    changed_files=[str(cand1_dir / "workflow.py")],
+                    verification_commands=["python -c 'pass'"],
+                    deployment_mode="hot_switch",
+                    expected_behavior_shift="Should reject hot_switch on custom __init__.",
+                ),
+            )
+        except McpToolError:
+            hot_switch_rejected = True
+        if not hot_switch_rejected:
+            raise AssertionError(
+                "Expected `validate_workflow_change_execution` to reject `hot_switch` on custom `__init__`."
+            )
+        validate_workflow_change_execution(
+            rsi_sup,
+            WorkflowChangeExecution(
+                candidate_id=cand1_id,
+                changed_files=[str(cand1_dir / "workflow.py")],
+                verification_commands=["python -c 'pass'"],
+                deployment_mode="resume_reload",
+                expected_behavior_shift="resume_reload permitted for custom __init__.",
+            ),
+        )
+
+        write_private_text(
+            cand1_dir / "prompts" / "explorer" / "hint.j2", "Focus on bottlenecks.\n"
+        )
+        rsi_wf.exploration_pool.update(
+            cand1_id, status="mature", analysis_summary="Prompt + __init__ upgrade."
+        )
+        handoff_file = rsi_wf.write_upstream_graduation_handoff()
+        handoff_text = handoff_file.read_text(encoding="utf-8")
+        for required_heading in (
+            "## Measured Velocity Summary",
+            "## Runtime Fixes",
+            "## Workflow Prompt Upgrades",
+            "## Knowledge Base Promotions",
+        ):
+            if required_heading not in handoff_text:
+                raise AssertionError(
+                    f"Expected `{required_heading}` in structured `upstream_graduation.md`:\n{handoff_text}"
+                )
+
+        # 4. Persistent cross-cycle carryover in `cycle_state_card.md`, `O(1)` 200-node prompts,
+        # Watchdog spend-delta wakeup + live settlement cursor sync, and `sidecar-knowledge` blind Checker.
+        cycle_sess = ResumableCycleSession(
+            rsi_wf,
+            rsi_sup,
+            saved_cycle={},
+            started_steering_revision=0,
+            review_number=1,
+            review_path=rsi_dir / "reviews" / "rev_1.md",
+        )
+        cycle_sess.write_state_card(
+            ["# Cycle 1", "- Active step 1", "- Tail field must survive"],
+            carryover_items=["Unmerged mature leader #12", "Memory leak in worker loop"],
+        )
+        cycle_sess.write_state_card(
+            [
+                "# Cycle 2",
+                *([f"- Middle detail line {i} " + ("x" * 60) for i in range(40)]),
+                "- Final tail summary",
+            ]
+        )
+        card_text = cycle_sess.state_card_path.read_text(encoding="utf-8")
+        if (
+            len(card_text.encode("utf-8")) > 2500
+            or "## Carryover Open Items" not in card_text
+            or "Unmerged mature leader #12" not in card_text
+            or "Final tail summary" not in card_text
+        ):
+            raise AssertionError(
+                f"Expected `cycle_state_card.md` <= 2.5 KB preserving carryover and tail:\n{card_text}"
+            )
+
+        huge_context: dict[str, object] = {
+            "session_directory": str(task_sess_dir),
+            "database_path": str(task_sess_dir / "explorations" / "lineage.sqlite3"),
+            "shared_directory": str(task_sess_dir / "shared"),
+            "operator_intent_path": str(task_sess_dir / "shared" / "operator_intent.md"),
+            "disk_free_gib": 120.5,
+            "stateful_role_resets": {},
+            "usage": {
+                "active_seconds": 3600.0,
+                "total_turns": 455,
+                "total_tokens": 5_000_000,
+                "cost_usd": 70.0,
+                "time_weighted_unit_utilization": 0.42,
+            },
+            "nodes_summary": [
+                {
+                    "id": str(i),
+                    "name": f"Candidate optimization attempt number {i} with long description",
+                    "status": "mature" if i % 5 == 0 else "retired",
+                    "parents": [str(max(0, i - 1))],
+                    "turns": 3,
+                    "cost_usd": 0.35,
+                    "experiment_seconds": 120,
+                }
+                for i in range(200)
+            ],
+            "all_transcript_paths": [
+                str(task_sess_dir / f"runtime/harnesses/tx_{i}.jsonl") for i in range(40)
+            ],
+            "watchdog_report_paths": [
+                str(task_sess_dir / f"watchdog/rev_{i}.md") for i in range(20)
+            ],
+            "metric_progress": [
+                {
+                    "condition": "c16",
+                    "metric": "tok/s",
+                    "best_id": "195",
+                    "best_value": 1800.0,
+                    "settled_since_best": 4,
+                }
+            ],
+        }
+        coverage_cursor, cursor_snap = build_watchdog_coverage_cursor(
+            sc_watchdog_wf.checkpoint, huge_context
+        )
+        snap_file, compact_ctx = write_and_summarize_monitored_context(
+            sc_watchdog_wf.session_directory,
+            huge_context,
+            coverage_cursor=coverage_cursor,
+        )
+        if (
+            snap_file is None
+            or not snap_file.is_file()
+            or compact_ctx is None
+            or len(json.dumps(compact_ctx, ensure_ascii=False).encode("utf-8")) > 3000
+            or cursor_snap.get("last_audited_node_id") != "199"
+            or not coverage_cursor.get("stalest_planes")
+        ):
+            raise AssertionError(
+                f"Expected O(1) snapshot + <=3 KB compact context + cursor, got {(snap_file, compact_ctx, cursor_snap)!r}"
+            )
+        wd_step1_rendered = sc_watchdog_wf.render_role_prompt(
+            "auditor/inspect_and_diagnose.j2",
+            {
+                "review_number": 2,
+                "revision": 1,
+                "task_file": task_rev.revision_file_path,
+                "target_session_dir": task_sess_dir,
+                "target_context_snapshot_path": str(snap_file),
+                "target_context": compact_ctx,
+                "coverage_cursor": coverage_cursor,
+                "step_tool": "submit_watchdog_inspection",
+            },
+        )
+        wd_checker_rendered = sc_watchdog_wf.render_role_prompt(
+            "checker/check_intervention.j2",
+            {
+                "revision": 1,
+                "task_file": task_rev.revision_file_path,
+                "target_session_dir": task_sess_dir,
+                "decision": {"action": "intervene", "summary": "Fix runbook."},
+                "target_context": compact_ctx,
+                "tool": "submit_intervention_check",
+            },
+        )
+        rsi_step1_rendered = rsi_wf.render_role_prompt(
+            "supervisor/inspect_and_diagnose.j2",
+            {
+                "revision": 1,
+                "task_file": rsi_rev.revision_file_path,
+                "operator_intent_path": str(rsi_dir / "runtime" / "operator_intent.md"),
+                "rsi_stage": {"stage": "ambition_and_synthesis", "focus_objective": "Merge wins."},
+                "inner_context_snapshot_path": str(snap_file),
+                "inner_context": compact_ctx,
+                "pool_items": [],
+                "step_tool": "submit_evidence_and_dynamics_review",
+            },
+        )
+        rsi_pass2_rendered = rsi_wf.render_role_prompt(
+            "checker/pass2_evidence_and_verdict.j2",
+            {
+                "revision": 1,
+                "task_file": rsi_rev.revision_file_path,
+                "active_inner_session": "inner-builtin",
+                "inner_context_snapshot_path": str(snap_file),
+                "inner_context": compact_ctx,
+                "tool": "submit_workflow_check",
+            },
+        )
+        for label, rendered_prompt in (
+            ("watchdog_step1", wd_step1_rendered),
+            ("watchdog_checker", wd_checker_rendered),
+            ("rsi_step1", rsi_step1_rendered),
+            ("rsi_pass2", rsi_pass2_rendered),
+        ):
+            if len(rendered_prompt.encode("utf-8")) >= 8192:
+                raise AssertionError(
+                    f"Expected `{label}` prompt < 8 KB with 200 nodes, got {len(rendered_prompt.encode('utf-8'))} bytes."
+                )
+
+        task_wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(
+                input_tokens=1_000_000, output_tokens=200_000, turns=150, cost_usd=32.0
+            )
+        )
+        sc_watchdog_wf.checkpoint.last_audited_total_turns = 10
+        sc_watchdog_wf.checkpoint.last_audited_cost_usd = 2.0
+        spend_wake = check_companion_watchdog_spend_delta_wakeup(sc_watchdog_wf, task_wf)
+        if spend_wake is None or "spend_delta_without_settlement" not in spend_wake:
+            raise AssertionError(
+                f"Expected spend/turn-delta wakeup on silent burn, got {spend_wake!r}"
+            )
+        sc_wd_auditor = sc_watchdog_wf.agent_roles["Auditor"](
+            "auditor-1",
+            sc_watchdog_wf.workgroups.ensure("auditors"),
+            forersi.AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=sc_watchdog_wf,
+        )
+        sc_wd_auditor.last_audited_cursor_update = {
+            "last_audited_node_id": "199",
+            "last_audited_total_turns": 10,
+            "last_audited_cost_usd": 2.0,
+            "review_number": 2,
+            "executed_planes": ("plane_1_contracts_and_gatekeeping",),
+        }
+        apply_settled_watchdog_coverage_cursor(sc_watchdog_wf, sc_wd_auditor)
+        if check_companion_watchdog_spend_delta_wakeup(sc_watchdog_wf, task_wf) is not None:
+            raise AssertionError(
+                "Expected `apply_settled_watchdog_coverage_cursor` to sync live parent spend and clear immediate re-wakeup."
+            )
+
+        # Verify stagnant-observe counter requires `baseline_settled=True`, advances cleanly only on
+        # flat pure-observe cycles, and resets on progress, evolution, or inner-session switches.
+        pre_base_snap = SessionSnapshot(
+            session_name="inner-a",
+            session_directory=str(inner_dir),
+            exists=True,
+            state="running",
+            baseline_settled=False,
+            settled_items=0,
+            mature_items=0,
+        )
+        st_count, st_sess, st_settled, st_mature = advance_stagnant_observe_state(
+            action="observe",
+            evolved_this_turn=False,
+            active_inner_session="inner-a",
+            post_snapshot=pre_base_snap,
+            consecutive_stagnant_observes=0,
+            last_observe_session=None,
+            last_observe_settled_items=None,
+            last_observe_mature_items=None,
+        )
+        if st_count != 0 or st_settled is not None:
+            raise AssertionError(
+                f"Expected no stagnation increment before baseline_settled: {st_count}"
+            )
+        base_snap = SessionSnapshot(
+            session_name="inner-a",
+            session_directory=str(inner_dir),
+            exists=True,
+            state="running",
+            baseline_settled=True,
+            settled_items=2,
+            mature_items=2,
+        )
+        st_count, st_sess, st_settled, st_mature = advance_stagnant_observe_state(
+            action="observe",
+            evolved_this_turn=False,
+            active_inner_session="inner-a",
+            post_snapshot=base_snap,
+            consecutive_stagnant_observes=st_count,
+            last_observe_session=st_sess,
+            last_observe_settled_items=st_settled,
+            last_observe_mature_items=st_mature,
+        )
+        # Advancing `settled_items` / `mature_items` must reset count to 0.
+        adv_snap = SessionSnapshot(
+            session_name="inner-a",
+            session_directory=str(inner_dir),
+            exists=True,
+            state="running",
+            baseline_settled=True,
+            settled_items=3,
+            mature_items=3,
+        )
+        st_count, st_sess, st_settled, st_mature = advance_stagnant_observe_state(
+            action="observe",
+            evolved_this_turn=False,
+            active_inner_session="inner-a",
+            post_snapshot=adv_snap,
+            consecutive_stagnant_observes=st_count,
+            last_observe_session=st_sess,
+            last_observe_settled_items=st_settled,
+            last_observe_mature_items=st_mature,
+        )
+        if st_count != 0:
+            raise AssertionError(f"Expected progress to reset stagnation count, got {st_count}")
+        for expected_count in (1, 2):
+            st_count, st_sess, st_settled, st_mature = advance_stagnant_observe_state(
+                action="observe",
+                evolved_this_turn=False,
+                active_inner_session="inner-a",
+                post_snapshot=adv_snap,
+                consecutive_stagnant_observes=st_count,
+                last_observe_session=st_sess,
+                last_observe_settled_items=st_settled,
+                last_observe_mature_items=st_mature,
+            )
+            if st_count != expected_count:
+                raise AssertionError(f"Expected stagnant count {expected_count}, got {st_count}")
+        # Evolution or inner-session switch must reset to 0 cleanly.
+        reset_evolved, _, _, _ = advance_stagnant_observe_state(
+            action="observe",
+            evolved_this_turn=True,
+            active_inner_session="inner-a",
+            post_snapshot=adv_snap,
+            consecutive_stagnant_observes=st_count,
+            last_observe_session=st_sess,
+            last_observe_settled_items=st_settled,
+            last_observe_mature_items=st_mature,
+        )
+        reset_switched, _, _, _ = advance_stagnant_observe_state(
+            action="observe",
+            evolved_this_turn=False,
+            active_inner_session="inner-b",
+            post_snapshot=adv_snap,
+            consecutive_stagnant_observes=st_count,
+            last_observe_session=st_sess,
+            last_observe_settled_items=st_settled,
+            last_observe_mature_items=st_mature,
+        )
+        if reset_evolved != 0 or reset_switched != 0:
+            raise AssertionError(
+                f"Expected evolution/session switch to reset stagnant observes: {(reset_evolved, reset_switched)}"
+            )
+
+        # Verify Watchdog plane-staleness stamping excludes skipped `plane_2` and `plane_5` on pure routine observe.
+        routine_planes = determine_executed_watchdog_planes(
+            WatchdogInspectionAudit(
+                evaluation_complete_and_accurate=True,
+                external_sota_and_ceiling_notes="",
+                frontier_depth_and_plateau_diagnosis="Healthy progress.",
+                summary="Routine pulse.",
+            ),
+            None,
+            WatchdogAuditDecision(action="observe", summary="No intervention needed."),
+        )
+        active_planes = determine_executed_watchdog_planes(
+            WatchdogInspectionAudit(
+                evaluation_complete_and_accurate=True,
+                external_sota_and_ceiling_notes="Checked roofline bound against FlashMLA.",
+                frontier_depth_and_plateau_diagnosis="Plateau detected.",
+                summary="SOTA check + nudge.",
+            ),
+            None,
+            WatchdogAuditDecision(
+                action="observe",
+                summary="Delivered nudge.",
+                nudges={"explorers/explorer-1": "Pivot to tiled fusion."},
+            ),
+        )
+        if routine_planes != (
+            "plane_1_contracts_and_gatekeeping",
+            "plane_3_dynamics_and_portfolio",
+        ) or (
+            "plane_2_ceiling_and_sota" not in active_planes
+            or "plane_5_repairs_and_settlement" not in active_planes
+        ):
+            raise AssertionError(
+                f"Unexpected Watchdog executed plane stamping: routine={routine_planes!r}, active={active_planes!r}"
+            )
+
+        # `sidecar-knowledge` true blind Checker omits `analysis_summary` & `record_path`, rejects `**bold**`!
+        kb_wf = SidecarKnowledgeWorkflow(
+            forersi.WorkflowConfig(workflow_name="sidecar-knowledge"),
+            root / "kb-sidecar-session",
+        )
+        kb_rev = kb_wf.task.publish_task(
+            build_probe_submission(
+                "Curate clean technical knowledge.",
+                {
+                    "Curator": [
+                        AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)
+                    ],
+                    "Checker": [
+                        AgentAllocation(
+                            harness="pi", model="claude-sonnet-4-6", effort="high", quota=1
+                        )
+                    ],
+                },
+            )
+        )
+        kb_cand_dir = root / "kb-cand-ws" / "knowledge_base"
+        (kb_cand_dir / "knowledge" / "general").mkdir(parents=True)
+        (kb_cand_dir / "meta-knowledge").mkdir(parents=True)
+        write_private_text(
+            kb_cand_dir / "knowledge" / "index.md",
+            "# Knowledge Index\n\n## general\n\n- [note.md](general/note.md): Test note.\n",
+        )
+        write_private_text(kb_cand_dir / "meta-knowledge" / "index.md", "# Meta Index\n")
+        write_private_text(
+            kb_cand_dir / "knowledge" / "general" / "note.md",
+            "# Test Note\n\nThis note uses **bold text** which must be rejected.\n\n"
+            "## Motivation\n\nExplain why.\n\n## Principles and Analysis\n\nDetails.\n\n"
+            "## Method\n\nSteps.\n\n## Results and Boundaries\n\nObserved outcome.\n\n## References\n\n- #1\n",
+        )
+        bold_kb_rejected = False
+        try:
+            validate_knowledge_check(
+                candidate_kb_dir=kb_cand_dir,
+                decision=KnowledgeCheckDecision(approved=True, summary="Attempted bold approval."),
+            )
+        except McpToolError:
+            bold_kb_rejected = True
+        if not bold_kb_rejected:
+            raise AssertionError(
+                "Expected `validate_knowledge_check` to reject `**bold**` in KB entries."
+            )
+
+        kb_item = ExplorationItem(
+            name="KB Batch 1",
+            description="Add note.",
+            code_workspace_path=str(kb_cand_dir.parent),
+            status="exploring",
+        )
+        kb_id = kb_wf.exploration_pool.add(kb_item, task_revision_number=1)
+        kb_record_path = kb_wf.exploration_pool.exploration_record_path(kb_id)
+        write_private_text(kb_record_path, "# Curator Record\n")
+        kb_checker = kb_wf.agent_roles["Checker"](
+            "checker-1",
+            kb_wf.workgroups.ensure("checkers"),
+            forersi.AgentConfig(harness="pi", model="claude-sonnet-4-6"),
+            workflow=kb_wf,
+        )
+        captured_kb_prompts: list[str] = []
+
+        async def capture_kb_ask(
+            prompt: str, *_args: object, **_kwargs: object
+        ) -> KnowledgeCheckDecision:
+            captured_kb_prompts.append(prompt)
+            return KnowledgeCheckDecision(approved=False, summary="Captured blind prompt.")
+
+        kb_checker.ask = capture_kb_ask  # type: ignore[method-assign]
+
+        async def noop_reset() -> None:
+            return None
+
+        kb_checker.reset_conversation = noop_reset  # type: ignore[method-assign]
+        secret_persuasion = "UNIQUE_AUTHOR_PERSUASION_PHRASE_XYZ"
+        await kb_checker.review_curation_submission(
+            kb_rev,
+            decision=CurationTurnDecision(
+                action="promote_batch",
+                candidate_id=kb_id,
+                analysis_summary=secret_persuasion,
+            ),
+            candidate=kb_wf.exploration_pool.get(kb_id),
+            tree_diff=None,
+        )
+        if (
+            not captured_kb_prompts
+            or secret_persuasion in captured_kb_prompts[0]
+            or str(kb_record_path) in captured_kb_prompts[0]
+            or str(kb_cand_dir.resolve()) not in captured_kb_prompts[0]
+        ):
+            raise AssertionError(
+                f"Expected `sidecar-knowledge` blind Checker to omit `analysis_summary` and `record_path`:\n{captured_kb_prompts}"
+            )
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

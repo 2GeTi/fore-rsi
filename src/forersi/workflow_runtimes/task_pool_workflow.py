@@ -67,7 +67,11 @@ from forersi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import (
+    EXPLORATION_DB_FILENAME,
+    EXPLORATIONS_DIR_NAME,
+    ExplorationPool,
+)
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_snapshots import (
@@ -131,6 +135,7 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     supports_standby = True
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
+    owns_exploration_pool: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -144,8 +149,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.workspaces_directory = (self.session_directory / self.WORKSPACES_DIR_NAME).resolve()
         self.overview_report_path = (self.session_directory / "report.md").resolve()
         self.task = Task(self.session_directory, auto_start_clock=False)
+        exploration_db_path = (
+            self.session_directory / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        )
         self.exploration_pool = ExplorationPool(
             self.session_directory,
+            read_only=(not self.owns_exploration_pool and not exploration_db_path.is_file()),
             elapsed_clock=lambda: self.task.elapsed_seconds,
         )
         self.frontier_brief_path = (
