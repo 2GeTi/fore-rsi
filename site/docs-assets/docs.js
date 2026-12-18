@@ -35,11 +35,16 @@
       .replace(/"/g, "&quot;");
   }
 
+  const flashTimers = new WeakMap();
+
   function flashButton(btn, activeText, idleText) {
+    const prevTimer = flashTimers.get(btn);
+    if (prevTimer) window.clearTimeout(prevTimer);
     btn.textContent = activeText;
-    setTimeout(function () {
+    flashTimers.set(btn, window.setTimeout(function () {
+      flashTimers.delete(btn);
       btn.textContent = idleText;
-    }, 1400);
+    }, 1400));
   }
 
   /* 1. Code Block Copy & Copy Full Markdown */
@@ -68,8 +73,12 @@
   const menuBtn = document.getElementById("mobile-menu-btn");
   const sidebar = document.getElementById("docs-sidebar");
   if (menuBtn && sidebar) {
+    function syncMenuExpanded() {
+      menuBtn.setAttribute("aria-expanded", String(sidebar.classList.contains("open")));
+    }
     menuBtn.addEventListener("click", function () {
       sidebar.classList.toggle("open");
+      syncMenuExpanded();
     });
     document.addEventListener("click", function (e) {
       if (
@@ -78,6 +87,7 @@
         !menuBtn.contains(e.target)
       ) {
         sidebar.classList.remove("open");
+        syncMenuExpanded();
       }
     });
   }
@@ -117,7 +127,10 @@
   const trigger = document.getElementById("search-trigger");
   const input = document.getElementById("search-input");
   const resultsBox = document.getElementById("search-results");
+  const docsTopbar = document.querySelector(".docs-topbar");
+  const docsShell = document.querySelector(".docs-shell");
   let indexCache = null;
+  let lastFocusedEl = null;
 
   function ensureIndex() {
     if (indexCache) return Promise.resolve(indexCache);
@@ -154,7 +167,7 @@
     resultsBox.innerHTML = matches
       .map(function (it, idx) {
         const href = meta.rootPrefix + it.url;
-        const label = it.section && it.section !== it.title ? it.title + " · " + it.section : it.title;
+        const label = it.section && it.section !== it.title ? it.title + " / " + it.section : it.title;
         return (
           '<a class="search-hit' + (idx === 0 ? " focused" : "") + '" href="' + esc(href) + '">' +
             '<div class="search-hit-title">' +
@@ -176,16 +189,31 @@
 
   function openSearch() {
     if (!backdrop || !input) return;
+    if (backdrop.hidden) {
+      lastFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     backdrop.hidden = false;
+    if (docsTopbar) docsTopbar.inert = true;
+    if (docsShell) docsShell.inert = true;
     input.value = "";
+    input.focus();
     ensureIndex().then(function (items) {
-      renderHits("", items);
-      input.focus();
+      if (!backdrop.hidden) {
+        renderHits(input.value, items);
+      }
     });
   }
 
   function closeSearch() {
-    if (backdrop) backdrop.hidden = true;
+    if (!backdrop || backdrop.hidden) return;
+    backdrop.hidden = true;
+    if (docsTopbar) docsTopbar.inert = false;
+    if (docsShell) docsShell.inert = false;
+    const restoreTarget = lastFocusedEl && lastFocusedEl.isConnected ? lastFocusedEl : trigger;
+    lastFocusedEl = null;
+    if (restoreTarget && typeof restoreTarget.focus === "function") {
+      restoreTarget.focus();
+    }
   }
 
   if (trigger) {

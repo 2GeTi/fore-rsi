@@ -12,12 +12,10 @@
   const WALK = window.FORERSI_WALKTHROUGH;
   const SCENARIOS = window.FORERSI_SCENARIOS;
   const CURVES = window.FORERSI_CURVES || {};
-  const MECHS = window.FORERSI_MECHANISMS || [];
 
   const INSTALL_MAP = {
     uv: "uv tool install --python 3.13 forersi",
     pip: "pip install forersi",
-    src: "uv tool install --python 3.13 -e .",
   };
 
   let lang = (function () {
@@ -32,22 +30,33 @@
   })();
 
   let installKey = "uv";
-  let stageMode = "interactive"; // "interactive" (live DAG inspector) | "video" (native vector walkthrough)
+  let stageMode = "video"; // "video" (auto-playing native vector walkthrough) | "interactive" (live DAG inspector)
   let scenarioIdx = 0;
+  let interactiveView = "wp"; // "wp" | "term"
   let upperTab = "dag"; // "dag" | "curve" | "team"
   let lowerTab = "overview"; // "overview" | "node" | "knowledge" | "cost"
   let selectedNodeId = SCENARIOS[0].defaultNode;
   let quickKey = "cpu";
   let interactiveCurveProg = 1.0;
   let curveAnimId = 0;
-  let modalIdx = 0;
-  let modalAnimId = 0;
 
-  /* Native 28-second walkthrough playback state */
+  /* Native 28-second walkthrough playback state (first paint shows active branches; honors reduced motion) */
+  const prefersReducedMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const WT_DURATION = 28.0;
-  let wtTime = 0.0;
-  let wtPlaying = true;
+  const WT_TERM_SWAP = 5.675;
+  let wtTime = prefersReducedMotion ? 16.5 : 8.4;
+  let wtPlaying = !prefersReducedMotion;
   let wtLastTs = 0;
+  let wtRafId = 0;
+  let wbInView = true;
+  let wtDownNid = null;
+  let lastWtSbHtml = "";
+  let lastWtTermLogsHtml = "";
+  let lastWtMhHtml = "";
+  let lastWtLtabsHtml = "";
+  let lastWtSvgHtml = "";
+  let lastWtDetailHtml = "";
+  const copyTimers = new WeakMap();
 
   function clamp01(v) {
     return v < 0 ? 0 : (v > 1 ? 1 : v);
@@ -71,6 +80,10 @@
       return val[lang] !== undefined ? val[lang] : val.en;
     }
     return val;
+  }
+
+  function nodeAriaLabel(lines) {
+    return (lines || []).filter(Boolean).join(" ");
   }
 
   const SIDEBAR_GROUP_ZH = {
@@ -101,13 +114,16 @@
   }
 
   function copyToClipboard(text, btn) {
-    if (!navigator.clipboard) return;
+    if (!navigator.clipboard || !navigator.clipboard.writeText) return;
     navigator.clipboard.writeText(text).then(function () {
+      const prevTimer = copyTimers.get(btn);
+      if (prevTimer) window.clearTimeout(prevTimer);
       btn.textContent = COPY[lang].copied;
-      setTimeout(function () {
+      copyTimers.set(btn, window.setTimeout(function () {
+        copyTimers.delete(btn);
         btn.textContent = COPY[lang].copy;
-      }, 1400);
-    });
+      }, 1400));
+    }).catch(function () {});
   }
 
   function highlightShell(raw) {
@@ -126,6 +142,16 @@
           );
       })
       .join("\n");
+  }
+
+  function setLayerState(el, active, opacity) {
+    if (!el) return;
+    el.hidden = !active;
+    el.inert = !active;
+    el.setAttribute("aria-hidden", active ? "false" : "true");
+    el.style.visibility = active ? "visible" : "hidden";
+    el.style.opacity = active ? opacity.toFixed(3) : "0";
+    el.style.pointerEvents = active ? "auto" : "none";
   }
 
   function svgDefs(ns) {
@@ -230,7 +256,7 @@
       const gy = Math.min(botY - 8, baseY + 15);
       const isSel = selId && gp.id === selId;
       out +=
-        '<g class="g-node" data-nid="' + esc(gp.id) + '" style="cursor:pointer">' +
+        '<g class="g-node" data-nid="' + esc(gp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(gp.label)) + '" style="cursor:pointer">' +
           (isSel ? '<circle cx="' + gx + '" cy="' + gy + '" r="9.5" fill="#dc2626" opacity="0.12"/>' : "") +
           '<path d="M ' + (gx - 4) + " " + (gy - 4) + " L " + (gx + 4) + " " + (gy + 4) + " M " + (gx + 4) + " " + (gy - 4) + " L " + (gx - 4) + " " + (gy + 4) + '" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round"/>' +
           '<text x="' + gx + '" y="' + (gy + 14.5) + '" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="#dc2626">' + esc(loc(gp.label)) + "</text>" +
@@ -247,7 +273,7 @@
       const tx = idx === valid.length - 1 ? vx + 10 : (idx === 0 ? vx - 2 : vx);
       out +=
         '<line x1="' + vx + '" y1="' + vy + '" x2="' + vx + '" y2="' + botY + '" stroke="#94a3b8" stroke-opacity="0.24" stroke-width="1" stroke-dasharray="2 2"/>' +
-        '<g class="g-node" data-nid="' + esc(vp.id) + '" style="cursor:pointer">';
+        '<g class="g-node" data-nid="' + esc(vp.id) + '" tabindex="0" role="button" aria-label="' + esc(loc(vp.label)) + '" style="cursor:pointer">';
       if (isSel || isWin) {
         out += '<circle cx="' + vx + '" cy="' + vy + '" r="9.5" fill="' + (isWin ? "#0d9468" : "#1668dc") + '" opacity="0.15"/>';
       }
@@ -397,7 +423,6 @@
   /* 100% Vector Native Walkthrough Renderer */
   function renderWalkthroughFrame(t) {
     const W = WALK[lang];
-    const L = COPY[lang];
 
     document.getElementById("wt-lbl-wp").textContent = W.wp;
     document.getElementById("wt-lbl-tm").textContent = W.term;
@@ -406,10 +431,30 @@
     if (wtCurveTab) wtCurveTab.textContent = W.tabCurve;
     document.getElementById("wt-utab-team").textContent = W.tabTeam;
 
-    const isTerm = t < 5.7;
-    document.getElementById("wt-nav-tm").className = "sb-nav" + (isTerm ? " active" : "");
-    document.getElementById("wt-nav-wp").className = "sb-nav" + (!isTerm ? " active" : "");
-    document.getElementById("wt-sb-state").textContent = t < 5.7 ? W.run1 : (t < 15.8 ? W.run2 : W.run3);
+    const isTerm = t < WT_TERM_SWAP;
+    const wtNavTm = document.getElementById("wt-nav-tm");
+    const wtNavWp = document.getElementById("wt-nav-wp");
+    const wtMobTm = document.getElementById("wt-mob-tm");
+    const wtMobWp = document.getElementById("wt-mob-wp");
+    if (wtNavTm) {
+      wtNavTm.className = "sb-nav" + (isTerm ? " active" : "");
+      wtNavTm.setAttribute("aria-pressed", String(isTerm));
+    }
+    if (wtNavWp) {
+      wtNavWp.className = "sb-nav" + (!isTerm ? " active" : "");
+      wtNavWp.setAttribute("aria-pressed", String(!isTerm));
+    }
+    if (wtMobTm) {
+      wtMobTm.textContent = ">_ " + W.term;
+      wtMobTm.classList.toggle("active", isTerm);
+      wtMobTm.setAttribute("aria-pressed", String(isTerm));
+    }
+    if (wtMobWp) {
+      wtMobWp.textContent = W.wp;
+      wtMobWp.classList.toggle("active", !isTerm);
+      wtMobWp.setAttribute("aria-pressed", String(!isTerm));
+    }
+    document.getElementById("wt-sb-state").textContent = isTerm ? W.run1 : (t < 15.8 ? W.run2 : W.run3);
 
     const groups = [
       ["global", [["coordinator", true, "gpt-5.4"]]],
@@ -418,27 +463,37 @@
       ["experimenters", [["experimenter-1", true, "slot-0"], ["experimenter-2", true, "slot-1"]]],
       ["watchdogs", [["watchdog-1", t > 10.0, t > 15.5 ? "2 rev" : "1 rev"]]],
     ];
-    document.getElementById("wt-sb-tree").innerHTML = groups.map(function (g) {
+    const sbTreeHtml = groups.map(function (g) {
       const rows = g[1].map(function (m) {
         const dot = m[1] ? '<span class="d-on">●</span>' : '<span class="d-off">◌</span>';
         return '<div class="sb-mem"><span>' + dot + esc(m[0]) + '</span><span class="m-tag">' + esc(trSidebarTag(m[2])) + "</span></div>";
       }).join("");
       return '<div class="sb-grp">▾ ' + esc(trSidebarGroup(g[0])) + "</div>" + rows;
     }).join("");
+    if (sbTreeHtml !== lastWtSbHtml) {
+      document.getElementById("wt-sb-tree").innerHTML = sbTreeHtml;
+      lastWtSbHtml = sbTreeHtml;
+    }
 
+    // Sequential fade-out -> swap hidden/inert -> fade-in so layers never overlap or double-expose to screen readers
     const termLayer = document.getElementById("wt-layer-term");
     const wpLayer = document.getElementById("wt-layer-wp");
-    const cross = easeOut((t - 5.4) / 0.55);
-    termLayer.style.opacity = String(1 - cross);
-    termLayer.style.pointerEvents = cross > 0.5 ? "none" : "auto";
-    wpLayer.style.opacity = String(cross);
-    wpLayer.style.pointerEvents = cross > 0.5 ? "auto" : "none";
+    const termOpacity = prefersReducedMotion
+      ? (isTerm ? 1 : 0)
+      : (t < 5.4 ? 1 : (isTerm ? 1 - easeOut((t - 5.4) / 0.275) : 0));
+    const wpOpacity = prefersReducedMotion
+      ? (isTerm ? 0 : 1)
+      : (isTerm ? 0 : (t < 5.95 ? easeOut((t - WT_TERM_SWAP) / 0.275) : 1));
+    setLayerState(termLayer, isTerm, termOpacity);
+    setLayerState(wpLayer, !isTerm, wpOpacity);
 
     // Act 1: Live terminal typing
-    if (cross < 1) {
-      const chars = Math.floor(clamp01((t - 0.25) / 2.2) * W.cmd.length);
+    if (isTerm) {
+      const chars = Math.floor(clamp01((t + 0.35) / 2.2) * W.cmd.length);
       document.getElementById("wt-typed-cmd").textContent = W.cmd.slice(0, chars);
-      document.getElementById("wt-cursor").style.opacity = Math.floor(t * 2.6) % 2 === 0 ? "1" : "0.18";
+      document.getElementById("wt-cursor").style.opacity = prefersReducedMotion || !wtPlaying
+        ? "1"
+        : (Math.floor(t * 2.6) % 2 === 0 ? "1" : "0.18");
       let logsHtml = "";
       [2.65, 3.4, 4.15].forEach(function (ts, idx) {
         const p = easeOut((t - ts) / 0.35);
@@ -447,39 +502,66 @@
           logsHtml += '<div class="' + cls + '" style="opacity:' + p.toFixed(3) + ";transform:translateY(" + ((1 - p) * 6).toFixed(1) + 'px)">' + esc(W.logs[idx]) + "</div>";
         }
       });
-      document.getElementById("wt-term-logs").innerHTML = logsHtml;
-    }
-
-    // Acts 2-4: Live Work Progress Vector View
-    if (cross > 0.01) {
+      if (logsHtml !== lastWtTermLogsHtml) {
+        document.getElementById("wt-term-logs").innerHTML = logsHtml;
+        lastWtTermLogsHtml = logsHtml;
+      }
+    } else {
+      // Acts 2-4: Live Work Progress Vector View
       const mh = t < 12.2 ? W.mhA : (t < 15.8 ? W.mhB : W.mhC);
-      document.getElementById("wt-mh-l").innerHTML =
+      const mhHtml =
         '<span style="color:#0b7550">' + esc(mh[0]) + "</span>" +
         '<span style="color:#1d4ed8">' + esc(mh[1]) + "</span>" +
         '<span style="color:#475569">' + esc(mh[2]) + "</span>";
+      if (mhHtml !== lastWtMhHtml) {
+        document.getElementById("wt-mh-l").innerHTML = mhHtml;
+        lastWtMhHtml = mhHtml;
+      }
       document.getElementById("wt-mh-r").textContent = mh[3];
 
       const isTeam = t >= 23.8;
       const isCurve = t >= 20.2 && t < 23.8;
-      document.getElementById("wt-utab-exp").className = "t-tab" + (!isTeam && !isCurve ? " active" : "");
-      if (wtCurveTab) wtCurveTab.className = "t-tab" + (isCurve ? " active" : "");
-      document.getElementById("wt-utab-team").className = "t-tab" + (isTeam ? " active" : "");
+      const wtExpTab = document.getElementById("wt-utab-exp");
+      const wtTeamTab = document.getElementById("wt-utab-team");
+      if (wtExpTab) {
+        wtExpTab.className = "t-tab" + (!isTeam && !isCurve ? " active" : "");
+        wtExpTab.setAttribute("aria-selected", String(!isTeam && !isCurve));
+      }
+      if (wtCurveTab) {
+        wtCurveTab.className = "t-tab" + (isCurve ? " active" : "");
+        wtCurveTab.setAttribute("aria-selected", String(isCurve));
+      }
+      if (wtTeamTab) {
+        wtTeamTab.className = "t-tab" + (isTeam ? " active" : "");
+        wtTeamTab.setAttribute("aria-selected", String(isTeam));
+      }
 
       const activeLowerIdx = isTeam ? 2 : 0;
       const visibleNodeLabel = t < 12.2
-        ? (lang === "zh" ? "节点 #0 详情" : "Node #0 details")
-        : (t < 15.8 ? (lang === "zh" ? "节点 #4 详情" : "Node #4 details") : W.dTabs[1]);
-      const dTabsSynced = [W.dTabs[0], visibleNodeLabel, W.dTabs[2], W.dTabs[3]];
-      document.getElementById("wt-ltabs").innerHTML = dTabsSynced.map(function (lb, idx) {
-        return '<span class="t-tab' + (idx === activeLowerIdx ? " active" : "") + '">' + esc(lb) + "</span>";
+        ? (lang === "zh" ? "节点 #0" : "Node #0")
+        : (t < 15.8 ? (lang === "zh" ? "节点 #4" : "Node #4") : W.dTabs[1]);
+      const dTabsSynced = [
+        ["overview", W.dTabs[0]],
+        ["node", visibleNodeLabel],
+        ["knowledge", W.dTabs[2]],
+        ["cost", W.dTabs[3]],
+      ];
+      const ltabsHtml = dTabsSynced.map(function (pair, idx) {
+        const isAct = idx === activeLowerIdx;
+        return '<button type="button" class="t-tab' + (isAct ? " active" : "") + '" role="tab" aria-selected="' + String(isAct) + '" data-wt-lower="' + pair[0] + '">' + esc(pair[1]) + "</button>";
       }).join("");
+      if (ltabsHtml !== lastWtLtabsHtml) {
+        document.getElementById("wt-ltabs").innerHTML = ltabsHtml;
+        lastWtLtabsHtml = ltabsHtml;
+      }
 
       const svg = document.getElementById("wt-svg");
       let out = svgDefs("wt");
+      let detailHtml = "";
 
       if (isCurve) {
         const cProg = clamp01(0.12 + ((t - 20.2) / 2.4) * 0.88);
-        svg.innerHTML = renderProgressCurveSvg("sglang", cProg, "5", "wt");
+        out = renderProgressCurveSvg("sglang", cProg, "5", "wt");
         let rowsHtml = "";
         W.rows.forEach(function (r) {
           const isBest = r[0].indexOf("#5") === 0;
@@ -494,7 +576,7 @@
             "</tr>";
         });
         const ths = W.cols.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
-        document.getElementById("wt-detail-box").innerHTML =
+        detailHtml =
           '<p class="detail-goal">' + esc(W.goal) + "</p>" +
           '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>";
       } else if (!isTeam) {
@@ -544,28 +626,26 @@
           const bBg = isWin ? "#edf9f4" : (n.kind === "mature" ? "#f4f6f9" : (n.kind === "active" ? "#eff6ff" : "#f5f6f9"));
           const bFg = isWin ? "#0b7550" : (n.kind === "mature" ? "#0b7550" : (n.kind === "active" ? "#1d4ed8" : "#475569"));
           const dotColor = isWin ? "#0b7550" : (n.kind === "mature" ? "#10b981" : (n.kind === "active" ? "#1668dc" : "#64748b"));
-          const pulse = n.kind === "active" ? (0.32 + 0.38 * Math.sin(t * 5.2)).toFixed(2) : "0";
           const yOff = ((1 - p) * 8).toFixed(1);
 
-          out += '<g opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
+          out += '<g class="g-node" data-nid="' + n.idx + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" style="cursor:pointer" opacity="' + p.toFixed(3) + '" transform="translate(' + n.x + "," + (n.y + Number(yOff)) + ')">';
           out += '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>';
           if (isWin) {
             out += '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#0d9468" stroke-width="1.35" opacity="0.28"/>';
           }
           if (n.kind === "active") {
-            out += '<rect x="-2" y="-2" width="' + (n.w + 4) + '" height="' + (n.h + 4) + '" rx="8.5" fill="none" stroke="#1668dc" stroke-width="1.25" opacity="' + pulse + '"/>';
+            out += '<rect class="wt-active-ring" x="-2" y="-2" width="' + (n.w + 4) + '" height="' + (n.h + 4) + '" rx="8.5" fill="none" stroke="#1668dc" stroke-width="1.25"/>';
           }
           out +=
             '<rect width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (isWin ? "1.6" : "1.15") + '"/>' +
             '<circle cx="13" cy="17.5" r="2.6" fill="' + dotColor + '"/>' +
-            '<text x="21" y="21.5" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text>" +
-            '<text x="12" y="38.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text>" +
+            '<text x="21" y="21.5" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text> " +
+            '<text x="12" y="38.5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text> " +
             '<line x1="10" y1="' + (n.h - 27) + '" x2="' + (n.w - 10) + '" y2="' + (n.h - 27) + '" stroke="#f1f3f8" stroke-width="1"/>' +
             '<rect x="8" y="' + (n.h - 23) + '" width="' + (n.w - 16) + '" height="16.5" rx="4" fill="' + bBg + '"/>' +
             '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + bFg + '">' + esc(lines[2]) + "</text>" +
           "</g>";
         });
-        svg.innerHTML = out;
 
         let rowsHtml = "";
         W.rows.forEach(function (r) {
@@ -583,7 +663,7 @@
             "</tr>";
         });
         const ths = W.cols.map(function (c) { return "<th>" + esc(c) + "</th>"; }).join("");
-        document.getElementById("wt-detail-box").innerHTML =
+        detailHtml =
           '<p class="detail-goal">' + esc(W.goal) + "</p>" +
           '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + rowsHtml + "</tbody></table></div>";
       } else {
@@ -621,7 +701,6 @@
         out += drawAnimatedEdge(314, 75, 348, 75, "#94a3b8", (t - 24.1) / 0.4, false);
         out += drawAnimatedEdge(674, 75, 712, 95, "#1668dc", (t - 24.2) / 0.4, false);
         out += drawAnimatedEdge(674, 159, 712, 195, "#0d9468", (t - 24.3) / 0.4, false);
-        svg.innerHTML = out;
 
         let kHtml = '<div class="kb-list">';
         W.kb.forEach(function (entry, idx) {
@@ -635,7 +714,16 @@
           }
         });
         kHtml += "</div>";
-        document.getElementById("wt-detail-box").innerHTML = kHtml;
+        detailHtml = kHtml;
+      }
+
+      if (out !== lastWtSvgHtml) {
+        svg.innerHTML = out;
+        lastWtSvgHtml = out;
+      }
+      if (detailHtml !== lastWtDetailHtml) {
+        document.getElementById("wt-detail-box").innerHTML = detailHtml;
+        lastWtDetailHtml = detailHtml;
       }
     }
 
@@ -646,12 +734,38 @@
     if (fillEl) fillEl.style.width = pct.toFixed(2) + "%";
     if (trackEl) trackEl.setAttribute("aria-valuenow", t.toFixed(1));
 
-    const activeChap = t < 5.8 ? 0 : (t < 15.8 ? 1 : (t < 23.8 ? 2 : 3));
+    const activeChap = isTerm ? 0 : (t < 15.8 ? 1 : (t < 23.8 ? 2 : 3));
     document.querySelectorAll("#video-chapters .v-chap").forEach(function (b, idx) {
-      b.classList.toggle("active", idx === activeChap);
+      const isAct = idx === activeChap;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-pressed", String(isAct));
     });
-    const toggleBtn = document.getElementById("video-toggle");
-    if (toggleBtn) toggleBtn.textContent = wtPlaying ? L.vPause : L.vPlay;
+    const vidStage = document.getElementById("video-stage");
+    if (vidStage) vidStage.classList.toggle("is-paused", !wtPlaying);
+    updateLiveToggleUi();
+  }
+
+  function shouldTickWalkthrough() {
+    return stageMode === "video" && wtPlaying && wbInView && !document.hidden;
+  }
+
+  function stopWalkthroughLoop() {
+    if (wtRafId) {
+      window.cancelAnimationFrame(wtRafId);
+      wtRafId = 0;
+    }
+    wtLastTs = 0;
+  }
+
+  function ensureWalkthroughLoop() {
+    if (shouldTickWalkthrough()) {
+      if (!wtRafId) {
+        wtLastTs = 0;
+        wtRafId = window.requestAnimationFrame(tickWalkthrough);
+      }
+    } else {
+      stopWalkthroughLoop();
+    }
   }
 
   // Expose deterministic seek hook for testing and chapter jumps
@@ -661,35 +775,66 @@
     else if (pause === false) wtPlaying = true;
     wtLastTs = 0;
     renderWalkthroughFrame(wtTime);
+    ensureWalkthroughLoop();
   };
 
   function tickWalkthrough(ts) {
-    if (stageMode === "video" && wtPlaying) {
-      if (wtLastTs > 0) {
-        const dt = Math.min(0.1, (ts - wtLastTs) / 1000);
-        wtTime = (wtTime + dt) % WT_DURATION;
-      }
-      wtLastTs = ts;
-      renderWalkthroughFrame(wtTime);
-    } else {
+    wtRafId = 0;
+    if (!shouldTickWalkthrough()) {
       wtLastTs = 0;
+      return;
     }
-    window.requestAnimationFrame(tickWalkthrough);
+    if (wtLastTs > 0) {
+      const dt = Math.min(0.1, (ts - wtLastTs) / 1000);
+      wtTime = (wtTime + dt) % WT_DURATION;
+    }
+    wtLastTs = ts;
+    renderWalkthroughFrame(wtTime);
+    if (shouldTickWalkthrough()) {
+      wtRafId = window.requestAnimationFrame(tickWalkthrough);
+    }
   }
 
   function syncStaticCopy() {
     const L = COPY[lang];
     document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
     if (L.pageTitle) document.title = L.pageTitle;
-    document.getElementById("lang-toggle").textContent = lang === "zh" ? "English" : "简体中文";
+    const langBtn = document.getElementById("lang-toggle");
+    if (langBtn) {
+      langBtn.textContent = lang === "zh" ? "English" : "简体中文";
+      langBtn.setAttribute("lang", lang === "zh" ? "en" : "zh-CN");
+    }
 
     document.querySelectorAll("[data-i18n]").forEach(function (el) {
       const k = el.getAttribute("data-i18n");
       if (L[k] !== undefined) el.textContent = L[k];
     });
-    document.querySelectorAll("[data-i18n-html]").forEach(function (el) {
-      const k = el.getAttribute("data-i18n-html");
-      if (L[k] !== undefined) el.innerHTML = L[k];
+
+    const a11yPairs = [
+      ["primary-nav", L.a11yPrimaryNav],
+      ["wt-progress-track", L.wtProgressLabel],
+      ["wx-close", L.closeLabel],
+      ["install-methods", L.a11yInstallMethods],
+      ["scenario-tabs", L.a11yScenarioTabs],
+      ["wt-mobile-view", L.a11yWorkspaceView],
+      ["tui-mobile-view", L.a11yWorkspaceView],
+      ["wt-upper-tabbar", L.a11yWtViews],
+      ["wt-svg", L.a11yWtSvg],
+      ["wt-ltabs", L.a11yDetailViews],
+      ["upper-tabbar", L.a11yWpViews],
+      ["tui-svg", L.a11yTuiSvg],
+      ["lower-tabbar", L.a11yDetailViews],
+      ["cli-band", L.a11yCliBand],
+      ["qs-tabs", L.a11yQsTabs],
+      ["wx-thumb-btn", L.a11yWxThumb],
+    ];
+    a11yPairs.forEach(function (pair) {
+      const el = document.getElementById(pair[0]);
+      if (el && pair[1]) el.setAttribute("aria-label", pair[1]);
+    });
+    ["wx-thumb-img", "wx-qr-img"].forEach(function (imgId) {
+      const img = document.getElementById(imgId);
+      if (img && L.wxQrAlt) img.setAttribute("alt", L.wxQrAlt);
     });
 
     const heroTitleEl = document.getElementById("hero-title");
@@ -700,7 +845,6 @@
     const linkPairs = [
       ["link-tr-inf", L.urls.infTask],
       ["link-tr-cpu", L.urls.cpuTask],
-      ["cta-cpu-link", L.urls.tasks],
       ["nav-docs", L.urls.docsIndex],
       ["nav-docs-mobile", L.urls.docsIndex],
       ["foot-docs", L.urls.docsIndex],
@@ -727,47 +871,62 @@
     renderQuickstart();
   }
 
-  function syncStageMode() {
+  function updateLiveToggleUi() {
     const L = COPY[lang];
-    const vidStage = document.getElementById("video-stage");
-    const tuiStage = document.getElementById("tui-interactive");
-    const hintEl = document.getElementById("wb-hint-text");
-    const toggleBtn = document.getElementById("video-toggle");
-
+    const btn = document.getElementById("live-toggle");
+    const txt = document.getElementById("live-toggle-text");
+    if (!btn || !txt) return;
+    if (scenarioIdx !== 0) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    const isActivelyPlaying = stageMode === "video" && wtPlaying;
+    btn.classList.toggle("is-live", isActivelyPlaying);
+    btn.setAttribute("aria-pressed", String(isActivelyPlaying));
     if (stageMode === "video") {
-      vidStage.hidden = false;
-      tuiStage.hidden = true;
-      hintEl.textContent = L.vidHint;
-      if (toggleBtn) toggleBtn.textContent = wtPlaying ? L.vPause : L.vPlay;
+      txt.textContent = wtPlaying ? L.liveOn : L.livePaused;
     } else {
-      vidStage.hidden = true;
-      tuiStage.hidden = false;
-      hintEl.textContent = L.wbHint;
+      txt.textContent = L.liveResume;
     }
   }
 
+  function syncStageMode() {
+    const vidStage = document.getElementById("video-stage");
+    const tuiStage = document.getElementById("tui-interactive");
+    if (stageMode === "video") {
+      window.cancelAnimationFrame(curveAnimId);
+      vidStage.hidden = false;
+      tuiStage.hidden = true;
+    } else {
+      vidStage.hidden = true;
+      tuiStage.hidden = false;
+    }
+    updateLiveToggleUi();
+    ensureWalkthroughLoop();
+  }
+
   function renderScenarioTabs() {
-    const L = COPY[lang];
     const wrap = document.getElementById("scenario-tabs");
-    const vidBtn =
-      '<button type="button" class="sc-tab' + (stageMode === "video" ? " active" : "") + '" data-mode="video">' +
-        esc(L.vidTab) +
-      "</button>";
-    const scBtns = SCENARIOS.map(function (sc, idx) {
-      const isAct = stageMode === "interactive" && idx === scenarioIdx;
+    wrap.innerHTML = SCENARIOS.map(function (sc, idx) {
+      const isAct = idx === scenarioIdx;
       return (
-        '<button type="button" class="sc-tab' + (isAct ? " active" : "") + '" data-sidx="' + idx + '">' +
+        '<button type="button" class="sc-tab' + (isAct ? " active" : "") + '" role="tab" aria-selected="' + String(isAct) + '" data-sidx="' + idx + '">' +
           esc(sc.tab[lang]) +
         "</button>"
       );
     }).join("");
-    wrap.innerHTML = scBtns + vidBtn;
 
     wrap.querySelectorAll(".sc-tab").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        if (btn.getAttribute("data-mode") === "video") {
+        const idx = Number(btn.getAttribute("data-sidx"));
+        window.cancelAnimationFrame(curveAnimId);
+        scenarioIdx = idx;
+        if (idx === 0) {
           stageMode = "video";
-          wtPlaying = true;
+          upperTab = "dag";
+          interactiveCurveProg = 1.0;
+          wtPlaying = !prefersReducedMotion;
           wtLastTs = 0;
           renderScenarioTabs();
           syncStageMode();
@@ -775,10 +934,12 @@
           return;
         }
         stageMode = "interactive";
-        scenarioIdx = Number(btn.getAttribute("data-sidx"));
-        selectedNodeId = SCENARIOS[scenarioIdx].defaultNode;
+        wtPlaying = false;
+        interactiveView = "wp";
+        selectedNodeId = SCENARIOS[idx].defaultNode;
         upperTab = "dag";
         lowerTab = "overview";
+        interactiveCurveProg = 1.0;
         renderScenarioTabs();
         syncStageMode();
         renderWorkbench();
@@ -884,13 +1045,13 @@
       const lines = n.card[lang];
 
       nodes +=
-        '<g class="g-node" data-nid="' + esc(n.id) + '" transform="translate(' + n.x + "," + ny + ')">' +
+        '<g class="g-node" data-nid="' + esc(n.id) + '" tabindex="0" role="button" aria-label="' + esc(nodeAriaLabel(lines)) + '" transform="translate(' + n.x + "," + ny + ')">' +
           '<rect y="1.6" width="' + n.w + '" height="' + n.h + '" rx="7" fill="#090d16" fill-opacity="0.032"/>' +
           (sel ? '<rect x="-2.5" y="-2.5" width="' + (n.w + 5) + '" height="' + (n.h + 5) + '" rx="9" fill="none" stroke="#1668dc" stroke-width="1.35" stroke-opacity="0.32"/>' : "") +
           '<rect class="n-box" width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + bg + '" stroke="' + stroke + '" stroke-width="' + (sel || isWin ? "1.6" : "1.15") + '"' + (n.kind === "rejected" ? ' stroke-dasharray="3.5 2.5"' : "") + "/>" +
           '<circle cx="13" cy="17" r="2.6" fill="' + dotColor + '"/>' +
-          '<text x="21" y="21" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text>" +
-          '<text x="12" y="38" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text>" +
+          '<text x="21" y="21" font-size="11.8" font-weight="650" fill="#090d16">' + esc(lines[0]) + "</text> " +
+          '<text x="12" y="38" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.3" fill="#64748b">' + esc(lines[1]) + "</text> " +
           '<line x1="10" y1="' + (n.h - 27) + '" x2="' + (n.w - 10) + '" y2="' + (n.h - 27) + '" stroke="#f1f3f8" stroke-width="1"/>' +
           '<rect x="8" y="' + (n.h - 23) + '" width="' + (n.w - 16) + '" height="16.5" rx="4" fill="' + badgeBg + '"/>' +
           '<text x="13" y="' + (n.h - 11.5) + '" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10.4" font-weight="650" fill="' + metricFg + '">' + esc(lines[2]) + "</text>" +
@@ -951,10 +1112,12 @@
     const nodeObj = sc.nodes.find(function (n) { return n.id === selectedNodeId; }) || sc.nodes[0];
 
     document.getElementById("tab-node-label").textContent =
-      lang === "zh" ? "节点 #" + nodeObj.id + " 详情" : "Node #" + nodeObj.id + " details";
+      lang === "zh" ? "节点 #" + nodeObj.id : "Node #" + nodeObj.id;
 
     document.querySelectorAll("#lower-tabbar .t-tab").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-lower") === lowerTab);
+      const isAct = b.getAttribute("data-lower") === lowerTab;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-selected", String(isAct));
     });
 
     if (lowerTab === "overview") {
@@ -986,7 +1149,7 @@
       detail.innerHTML =
         '<div class="node-split">' +
           '<div class="node-notes">' +
-            "<h4>" + esc(nodeObj.title[lang]) + "</h4>" +
+            '<strong class="node-notes-title">' + esc(nodeObj.title[lang]) + "</strong>" +
             "<ul>" + lis + "</ul>" +
           "</div>" +
           '<div class="node-diff">' +
@@ -1027,9 +1190,53 @@
       '<div class="table-wrap"><table class="tui-table"><thead><tr>' + ths + "</tr></thead><tbody>" + trs + "</tbody></table></div>";
   }
 
+  function syncInteractiveView(sc) {
+    const isTerm = interactiveView === "term";
+    const wpBtn = document.getElementById("tui-nav-wp");
+    const tmBtn = document.getElementById("tui-nav-tm");
+    const mobWpBtn = document.getElementById("tui-mob-wp");
+    const mobTmBtn = document.getElementById("tui-mob-tm");
+    const wpPanel = document.getElementById("tui-wp-panel");
+    const tmPanel = document.getElementById("tui-term-panel");
+    [wpBtn, mobWpBtn].forEach(function (btn) {
+      if (!btn) return;
+      btn.classList.toggle("active", !isTerm);
+      btn.setAttribute("aria-pressed", String(!isTerm));
+    });
+    [tmBtn, mobTmBtn].forEach(function (btn) {
+      if (!btn) return;
+      btn.classList.toggle("active", isTerm);
+      btn.setAttribute("aria-pressed", String(isTerm));
+    });
+    if (wpPanel) {
+      wpPanel.hidden = isTerm;
+      wpPanel.inert = isTerm;
+      wpPanel.setAttribute("aria-hidden", String(isTerm));
+    }
+    if (tmPanel) {
+      tmPanel.hidden = !isTerm;
+      tmPanel.inert = !isTerm;
+      tmPanel.setAttribute("aria-hidden", String(!isTerm));
+    }
+    if (sc && sc.terminal) {
+      const termData = loc(sc.terminal);
+      const cmdEl = document.getElementById("tui-term-cmd");
+      const logsEl = document.getElementById("tui-term-logs");
+      if (cmdEl && termData) cmdEl.textContent = termData.cmd;
+      if (logsEl && termData) {
+        logsEl.innerHTML = termData.logs.map(function (line, idx) {
+          const cls = idx === termData.logs.length - 1 ? "wt-term-log hi" : "wt-term-log";
+          return '<div class="' + cls + '">' + esc(line) + "</div>";
+        }).join("");
+      }
+    }
+  }
+
   function renderWorkbench() {
     const sc = SCENARIOS[scenarioIdx];
     document.getElementById("sb-session").textContent = sc.session;
+    const mobSess = document.getElementById("tui-mob-session");
+    if (mobSess) mobSess.textContent = sc.session;
     document.getElementById("sb-state").textContent = sc.state[lang];
 
     document.getElementById("sb-tree").innerHTML = sc.sidebar.map(function (g) {
@@ -1053,7 +1260,9 @@
     document.getElementById("mh-summary").textContent = loc(sc.summary);
 
     document.querySelectorAll("#upper-tabbar .t-tab").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-upper") === upperTab);
+      const isAct = b.getAttribute("data-upper") === upperTab;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-selected", String(isAct));
     });
 
     const svg = document.getElementById("tui-svg");
@@ -1063,41 +1272,32 @@
         : upperTab === "curve"
           ? renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui")
           : renderTeam(sc);
-    svg.querySelectorAll(".g-node").forEach(function (el) {
-      el.addEventListener("click", function () {
-        selectedNodeId = el.getAttribute("data-nid");
-        lowerTab = "node";
-        renderWorkbench();
-      });
-    });
 
     renderDetailPane(sc);
+    syncInteractiveView(sc);
   }
 
   function animateInteractiveCurve() {
     window.cancelAnimationFrame(curveAnimId);
+    if (prefersReducedMotion) {
+      interactiveCurveProg = 1.0;
+      renderWorkbench();
+      return;
+    }
     let t0 = 0;
     interactiveCurveProg = 0.08;
     function step(ts) {
       if (!t0) t0 = ts;
       const p = clamp01((ts - t0) / 720);
       interactiveCurveProg = 0.08 + 0.92 * easeOut(p);
-      if (upperTab === "curve") {
+      if (upperTab === "curve" && stageMode === "interactive") {
         const sc = SCENARIOS[scenarioIdx];
         const svg = document.getElementById("tui-svg");
         if (svg) {
           svg.innerHTML = renderProgressCurveSvg(sc.id, interactiveCurveProg, selectedNodeId, "tui");
-          svg.querySelectorAll(".g-node").forEach(function (el) {
-            el.addEventListener("click", function () {
-              selectedNodeId = el.getAttribute("data-nid");
-              lowerTab = "node";
-              interactiveCurveProg = 1.0;
-              renderWorkbench();
-            });
-          });
         }
       }
-      if (p < 1 && upperTab === "curve") {
+      if (p < 1 && upperTab === "curve" && stageMode === "interactive") {
         curveAnimId = window.requestAnimationFrame(step);
       }
     }
@@ -1107,12 +1307,14 @@
   function renderQuickstart(animate) {
     const snip = COPY[lang].snippets[quickKey];
     document.querySelectorAll("#qs-tabs .q-tab").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-q") === quickKey);
+      const isAct = b.getAttribute("data-q") === quickKey;
+      b.classList.toggle("active", isAct);
+      b.setAttribute("aria-selected", String(isAct));
     });
     document.getElementById("qs-summary").textContent = snip.summary;
     const codeEl = document.getElementById("qs-code");
     codeEl.innerHTML = highlightShell(snip.code);
-    if (animate && codeEl.parentElement) {
+    if (animate && !prefersReducedMotion && codeEl.parentElement) {
       const pre = codeEl.parentElement;
       pre.classList.remove("qs-anim");
       void pre.offsetWidth;
@@ -1138,7 +1340,9 @@
     btn.addEventListener("click", function () {
       installKey = btn.getAttribute("data-im");
       document.querySelectorAll(".im-btn").forEach(function (b) {
-        b.classList.toggle("active", b === btn);
+        const isAct = b === btn;
+        b.classList.toggle("active", isAct);
+        b.setAttribute("aria-selected", String(isAct));
       });
       document.getElementById("hero-cmd").textContent = INSTALL_MAP[installKey];
     });
@@ -1150,8 +1354,10 @@
 
   document.querySelectorAll("#upper-tabbar .t-tab").forEach(function (btn) {
     btn.addEventListener("click", function () {
+      window.cancelAnimationFrame(curveAnimId);
       upperTab = btn.getAttribute("data-upper");
       if (upperTab === "curve") {
+        interactiveCurveProg = prefersReducedMotion ? 1.0 : 0.08;
         renderWorkbench();
         animateInteractiveCurve();
       } else {
@@ -1187,165 +1393,203 @@
     });
   }
 
-  // Clickable upper tabs inside live walkthrough
+  // Clickable controls inside live walkthrough (pause auto-play on manual tab/nav clicks so playback never yanks user away)
   [["wt-utab-exp", 16.4], ["wt-utab-curve", 22.8], ["wt-utab-team", 24.0]].forEach(function (pair) {
     const el = document.getElementById(pair[0]);
     if (el) {
-      el.style.cursor = "pointer";
       el.addEventListener("click", function () {
         wtTime = pair[1];
+        wtPlaying = false;
         wtLastTs = 0;
         renderWalkthroughFrame(wtTime);
+        ensureWalkthroughLoop();
       });
     }
   });
 
-  function jumpToScenarioById(scId) {
-    const idx = SCENARIOS.findIndex(function (s) { return s.id === scId; });
-    if (idx < 0) return;
-    stageMode = "interactive";
-    scenarioIdx = idx;
-    selectedNodeId = SCENARIOS[idx].defaultNode;
-    upperTab = "dag";
-    lowerTab = "overview";
-    renderScenarioTabs();
-    syncStageMode();
-    renderWorkbench();
-    const wb = document.getElementById("workbench");
-    if (wb) wb.scrollIntoView({ behavior: "smooth", block: "center" });
-  }
-
-  const jumpRsiBtn = document.getElementById("jump-rsi-wb");
-  if (jumpRsiBtn) {
-    jumpRsiBtn.addEventListener("click", function () {
-      jumpToScenarioById("rsi");
-    });
-  }
-
-  const jumpQuantumBtn = document.getElementById("jump-quantum-wb");
-  if (jumpQuantumBtn) {
-    jumpQuantumBtn.addEventListener("click", function (ev) {
-      ev.preventDefault();
-      jumpToScenarioById("quantum");
-    });
-  }
-
-  // Animated Before/After Engineering Mechanism Dialog
-  function mechBarColor(kind) {
-    return kind === "useful" ? "#047857" : (kind === "gated" ? "#b91c1c" : "#b45309");
-  }
-
-  function renderModalTimeline(m, wipe) {
-    const box = document.getElementById("mm-svg-box");
-    if (!box || !m) return;
-    const zh = lang === "zh";
-    const ox = 98;
-    const scale = 2.02;
-    const clipW = Math.max(4, Math.round(520 * wipe));
-
-    function drawBars(list, y) {
-      return list.map(function (b) {
-        const bx = ox + b.x * scale;
-        const bw = b.w * scale;
-        const label = String(loc(b.label) || "");
-        const estW = Array.from(label).reduce(function (acc, ch) {
-          return acc + (ch.charCodeAt(0) > 127 ? 10.6 : 5.8);
-        }, 12);
-        const fits = bw >= estW;
-        return (
-          '<rect x="' + bx + '" y="' + y + '" width="' + bw + '" height="28" rx="4.5" fill="' + mechBarColor(b.kind) + '"/>' +
-          '<text x="' + (fits ? bx + bw / 2 : bx + bw + 8) + '" y="' + (y + 18) + '" text-anchor="' + (fits ? "middle" : "start") + '" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="' + (fits ? "#ffffff" : "#0f172a") + '">' +
-            esc(label) +
-          "</text>"
-        );
-      }).join("");
-    }
-
-    const lastAfter = m.barsAfter[m.barsAfter.length - 1];
-    const afterEndX = ox + (lastAfter ? (lastAfter.x + lastAfter.w) * scale : 0);
-    const afterTagText = loc(m.afterTag);
-    const callout = afterTagText && wipe > 0.72
-      ? '<g opacity="' + clamp01((wipe - 0.72) / 0.28).toFixed(2) + '">' +
-          '<line x1="' + (afterEndX + 6) + '" y1="57" x2="' + (afterEndX + 6) + '" y2="89" stroke="#0d9468" stroke-width="1.5"/>' +
-          '<text x="' + (afterEndX + 14) + '" y="77.5" font-family="JetBrains Mono, monospace" font-size="10.2" font-weight="700" fill="#0b7a56">' + esc(afterTagText) + "</text>" +
-        "</g>"
-      : "";
-
-    box.innerHTML =
-      '<svg viewBox="0 0 620 104" role="img">' +
-        '<defs><clipPath id="mm-wipe"><rect x="' + ox + '" y="0" width="' + clipW + '" height="104"/></clipPath></defs>' +
-        '<text x="8" y="31" font-family="JetBrains Mono, monospace" font-size="10.6" font-weight="600" fill="#475569">' + (zh ? "优化前" : "BEFORE") + "</text>" +
-        '<text x="8" y="77" font-family="JetBrains Mono, monospace" font-size="10.6" font-weight="700" fill="#0b7550">' + (zh ? "优化后" : "AFTER") + "</text>" +
-        '<rect x="' + ox + '" y="13" width="504" height="28" rx="4.5" fill="#f4f5f8" stroke="#e4e7ee"/>' +
-        '<rect x="' + ox + '" y="59" width="504" height="28" rx="4.5" fill="#f4f5f8" stroke="#e4e7ee"/>' +
-        '<g clip-path="url(#mm-wipe)">' + drawBars(m.barsBefore, 13) + drawBars(m.barsAfter, 59) + "</g>" +
-        callout +
-      "</svg>";
-  }
-
-  function animateModal(m) {
-    window.cancelAnimationFrame(modalAnimId);
-    let t0 = 0;
-    function step(ts) {
-      if (!t0) t0 = ts;
-      const p = clamp01((ts - t0) / 700);
-      renderModalTimeline(m, easeOut(p));
-      if (p < 1) modalAnimId = window.requestAnimationFrame(step);
-    }
-    modalAnimId = window.requestAnimationFrame(step);
-  }
-
-  function openMechanismModal(idx) {
-    const dlg = document.getElementById("mech-modal");
-    const m = MECHS[idx] || MECHS[0];
-    if (!dlg || !m) return;
-    modalIdx = idx;
-    document.getElementById("mm-kicker").textContent = m.kicker[lang];
-    document.getElementById("mm-title").textContent = m.title[lang];
-    document.getElementById("mm-before").textContent = m.before[lang];
-    document.getElementById("mm-after").textContent = m.after[lang];
-    const docLink = document.getElementById("mm-doc-link");
-    if (docLink && COPY[lang].urls[m.docKey]) {
-      docLink.href = COPY[lang].urls[m.docKey];
-      docLink.textContent = m.docKey === "wf" ? COPY[lang].mmOpenWf : COPY[lang].mmOpenDoc;
-    }
-    const allBars = (m.barsBefore || []).concat(m.barsAfter || []);
-    const legOverhead = document.getElementById("mm-leg-overhead");
-    if (legOverhead) {
-      legOverhead.hidden = !allBars.some(function (b) { return b.kind !== "useful" && b.kind !== "gated"; });
-    }
-    const legGated = document.getElementById("mm-leg-gated");
-    if (legGated) {
-      legGated.hidden = !allBars.some(function (b) { return b.kind === "gated"; });
-    }
-    renderModalTimeline(m, 0);
-    if (typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
-    else dlg.setAttribute("open", "open");
-    animateModal(m);
-  }
-
-  document.querySelectorAll("[data-mech]").forEach(function (btn) {
+  ["wt-nav-wp", "wt-mob-wp"].forEach(function (id) {
+    const btn = document.getElementById(id);
+    if (!btn) return;
     btn.addEventListener("click", function () {
-      openMechanismModal(Number(btn.getAttribute("data-mech")) || 0);
+      if (wtTime < WT_TERM_SWAP) wtTime = 16.4;
+      wtPlaying = false;
+      wtLastTs = 0;
+      renderWalkthroughFrame(wtTime);
+      ensureWalkthroughLoop();
+    });
+  });
+  ["wt-nav-tm", "wt-mob-tm"].forEach(function (id) {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.addEventListener("click", function () {
+      wtTime = 4.8;
+      wtPlaying = false;
+      wtLastTs = 0;
+      renderWalkthroughFrame(wtTime);
+      ensureWalkthroughLoop();
     });
   });
 
-  const mmDialog = document.getElementById("mech-modal");
-  const mmClose = document.getElementById("mm-close");
-  const mmReplay = document.getElementById("mm-replay");
-  if (mmClose && mmDialog) {
-    mmClose.addEventListener("click", function () { mmDialog.close(); });
-  }
-  if (mmDialog) {
-    mmDialog.addEventListener("click", function (ev) {
-      if (ev.target === mmDialog) mmDialog.close();
+  // Clickable Work progress / Terminal sidebar & mobile switcher inside interactive workbench
+  ["tui-nav-wp", "tui-mob-wp"].forEach(function (id) {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.addEventListener("click", function () {
+      interactiveView = "wp";
+      syncInteractiveView(SCENARIOS[scenarioIdx]);
+    });
+  });
+  ["tui-nav-tm", "tui-mob-tm"].forEach(function (id) {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.addEventListener("click", function () {
+      interactiveView = "term";
+      syncInteractiveView(SCENARIOS[scenarioIdx]);
+    });
+  });
+
+  const tuiSvgEl = document.getElementById("tui-svg");
+  if (tuiSvgEl) {
+    function activateInteractiveNode(nid, restoreFocus) {
+      if (nid === null || nid === undefined) return;
+      window.cancelAnimationFrame(curveAnimId);
+      selectedNodeId = nid;
+      lowerTab = "node";
+      interactiveCurveProg = 1.0;
+      renderWorkbench();
+      if (restoreFocus) {
+        const nextNode = tuiSvgEl.querySelector('.g-node[data-nid="' + String(nid).replace(/"/g, "") + '"]');
+        if (nextNode && typeof nextNode.focus === "function") nextNode.focus();
+      }
+    }
+    tuiSvgEl.addEventListener("focusin", function (ev) {
+      if (upperTab === "curve" && interactiveCurveProg < 1) {
+        const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+        const focusedNid = nodeEl ? nodeEl.getAttribute("data-nid") : null;
+        window.cancelAnimationFrame(curveAnimId);
+        curveAnimId = 0;
+        interactiveCurveProg = 1.0;
+        tuiSvgEl.innerHTML = renderProgressCurveSvg(SCENARIOS[scenarioIdx].id, 1.0, selectedNodeId, "tui");
+        if (focusedNid !== null) {
+          const nextNode = tuiSvgEl.querySelector('.g-node[data-nid="' + String(focusedNid).replace(/"/g, "") + '"]');
+          if (nextNode && typeof nextNode.focus === "function") nextNode.focus();
+        }
+      }
+    });
+    tuiSvgEl.addEventListener("click", function (ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      if (!nodeEl) return;
+      activateInteractiveNode(nodeEl.getAttribute("data-nid"), false);
+    });
+    tuiSvgEl.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      if (!nodeEl) return;
+      ev.preventDefault();
+      activateInteractiveNode(nodeEl.getAttribute("data-nid"), true);
     });
   }
-  if (mmReplay) {
-    mmReplay.addEventListener("click", function () {
-      animateModal(MECHS[modalIdx] || MECHS[0]);
+
+  function currentWalkthroughUpperTab() {
+    if (wtTime >= 23.8) return "team";
+    if (wtTime >= 20.2) return "curve";
+    return "dag";
+  }
+
+  function enterInteractiveFromWalkthrough(targetNodeId, targetLower) {
+    window.cancelAnimationFrame(curveAnimId);
+    wtPlaying = false;
+    stopWalkthroughLoop();
+    stageMode = "interactive";
+    scenarioIdx = 0;
+    interactiveView = "wp";
+    selectedNodeId = targetNodeId;
+    upperTab = currentWalkthroughUpperTab();
+    lowerTab = targetLower;
+    interactiveCurveProg = 1.0;
+    renderScenarioTabs();
+    syncStageMode();
+    renderWorkbench();
+  }
+
+  const wtSvgEl = document.getElementById("wt-svg");
+  if (wtSvgEl) {
+    wtSvgEl.addEventListener("focusin", function (ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      if (nodeEl && wtPlaying) {
+        wtPlaying = false;
+        stopWalkthroughLoop();
+        const vidStage = document.getElementById("video-stage");
+        if (vidStage) vidStage.classList.add("is-paused");
+        updateLiveToggleUi();
+      }
+    });
+    wtSvgEl.addEventListener("pointerdown", function (ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      wtDownNid = nodeEl ? nodeEl.getAttribute("data-nid") : null;
+    });
+    wtSvgEl.addEventListener("click", function (ev) {
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      const nid = nodeEl ? nodeEl.getAttribute("data-nid") : wtDownNid;
+      wtDownNid = null;
+      if (nid === null || nid === undefined) return;
+      enterInteractiveFromWalkthrough(nid, "node");
+    });
+    wtSvgEl.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      const nodeEl = ev.target && ev.target.closest ? ev.target.closest(".g-node") : null;
+      if (!nodeEl) return;
+      ev.preventDefault();
+      const nid = nodeEl.getAttribute("data-nid");
+      if (nid === null || nid === undefined) return;
+      enterInteractiveFromWalkthrough(nid, "node");
+      if (tuiSvgEl) {
+        const nextNode = tuiSvgEl.querySelector('.g-node[data-nid="' + String(nid).replace(/"/g, "") + '"]');
+        if (nextNode && typeof nextNode.focus === "function") nextNode.focus();
+      }
     });
   }
+
+  const wtLowerTabsEl = document.getElementById("wt-ltabs");
+  if (wtLowerTabsEl) {
+    wtLowerTabsEl.addEventListener("click", function (ev) {
+      const tabEl = ev.target && ev.target.closest ? ev.target.closest("[data-wt-lower]") : null;
+      if (!tabEl) return;
+      const targetLower = tabEl.getAttribute("data-wt-lower");
+      const activeNid = wtTime < 12.2 ? "0" : (wtTime < 15.8 ? "4" : SCENARIOS[0].defaultNode);
+      enterInteractiveFromWalkthrough(activeNid, targetLower);
+      const nextTab = document.querySelector('#lower-tabbar [data-lower="' + String(targetLower).replace(/"/g, "") + '"]');
+      if (nextTab && typeof nextTab.focus === "function") nextTab.focus();
+    });
+  }
+
+  function jumpToScenarioById(scId, targetUpper) {
+    const idx = SCENARIOS.findIndex(function (s) { return s.id === scId; });
+    if (idx < 0) return;
+    window.cancelAnimationFrame(curveAnimId);
+    wtPlaying = false;
+    stopWalkthroughLoop();
+    stageMode = "interactive";
+    scenarioIdx = idx;
+    interactiveView = "wp";
+    selectedNodeId = SCENARIOS[idx].defaultNode;
+    upperTab = targetUpper || "dag";
+    lowerTab = "overview";
+    interactiveCurveProg = upperTab === "curve" && !prefersReducedMotion ? 0.08 : 1.0;
+    renderScenarioTabs();
+    syncStageMode();
+    renderWorkbench();
+    if (upperTab === "curve") animateInteractiveCurve();
+    const wb = document.getElementById("workbench");
+    if (wb) wb.scrollIntoView({ behavior: prefersReducedMotion ? "auto" : "smooth", block: "center" });
+  }
+
+  document.querySelectorAll("[data-jump-sc]").forEach(function (link) {
+    link.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      jumpToScenarioById(link.getAttribute("data-jump-sc"), link.getAttribute("data-jump-tab"));
+    });
+  });
 
   const wxDialog = document.getElementById("wechat-modal");
   const wxClose = document.getElementById("wx-close");
@@ -1370,26 +1614,34 @@
     });
   }
 
-  // Native Vector Walkthrough Chapter & Scrub Controls
+  // Live Toggle, Chapter & Scrub Controls
   (function () {
-    const toggleBtn = document.getElementById("video-toggle");
+    const liveToggle = document.getElementById("live-toggle");
     const trackEl = document.getElementById("wt-progress-track");
     const chaps = Array.prototype.slice.call(document.querySelectorAll("#video-chapters .v-chap"));
 
     chaps.forEach(function (btn) {
       btn.addEventListener("click", function () {
         wtTime = Number(btn.getAttribute("data-vtime")) || 0;
-        wtPlaying = true;
         wtLastTs = 0;
         renderWalkthroughFrame(wtTime);
       });
     });
 
-    if (toggleBtn) {
-      toggleBtn.addEventListener("click", function () {
+    if (liveToggle) {
+      liveToggle.addEventListener("click", function () {
+        if (stageMode === "interactive") {
+          stageMode = "video";
+          wtPlaying = true;
+          wtLastTs = 0;
+          syncStageMode();
+          renderWalkthroughFrame(wtTime);
+          return;
+        }
         wtPlaying = !wtPlaying;
         wtLastTs = 0;
         renderWalkthroughFrame(wtTime);
+        ensureWalkthroughLoop();
       });
     }
 
@@ -1398,28 +1650,67 @@
         const rect = trackEl.getBoundingClientRect();
         if (rect.width > 0) {
           wtTime = clamp01((ev.clientX - rect.left) / rect.width) * WT_DURATION;
+          wtPlaying = false;
           wtLastTs = 0;
           renderWalkthroughFrame(wtTime);
+          ensureWalkthroughLoop();
         }
       });
     }
   })();
 
   syncStaticCopy();
-  window.requestAnimationFrame(tickWalkthrough);
+  if ("IntersectionObserver" in window) {
+    const wbEl = document.getElementById("workbench");
+    if (wbEl) {
+      const wbObs = new IntersectionObserver(
+        function (entries) {
+          entries.forEach(function (entry) {
+            wbInView = entry.isIntersecting;
+            ensureWalkthroughLoop();
+          });
+        },
+        { threshold: 0.01 }
+      );
+      wbObs.observe(wbEl);
+    }
+  }
+  document.addEventListener("visibilitychange", ensureWalkthroughLoop);
+  ensureWalkthroughLoop();
 
-  /* Empirical Trajectory Bar Cascade */
-  (function initTrajectoryMotion() {
+  /* Zero-Click Metric Count-Up on Scroll (Everything stays visible at all times) */
+  (function initMetricCountUp() {
     const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced || !("IntersectionObserver" in window)) return;
 
-    const vh = window.innerHeight || 900;
+    function animateStatNumber(el) {
+      if (!el || el.dataset.counted === "1") return;
+      const raw = (el.textContent || "").trim();
+      const match = raw.match(/^([+-]?)(\d+(?:\.\d+)?)(.*)$/);
+      if (!match) return;
+      el.dataset.counted = "1";
+      const prefix = match[1];
+      const target = parseFloat(match[2]);
+      const suffix = match[3];
+      const decimals = (match[2].split(".")[1] || "").length;
+      const t0 = performance.now();
+      const dur = 680;
+      function frame(ts) {
+        const p = easeOut((ts - t0) / dur);
+        const cur = (target * p).toFixed(decimals);
+        el.textContent = prefix + cur + suffix;
+        if (p < 1) window.requestAnimationFrame(frame);
+        else el.textContent = raw;
+      }
+      window.requestAnimationFrame(frame);
+    }
+
     const trajCards = document.querySelectorAll(".traj-card");
     const trajObs = new IntersectionObserver(
       function (entries) {
         entries.forEach(function (entry) {
           if (entry.isIntersecting) {
-            entry.target.classList.add("bars-in");
+            animateStatNumber(entry.target.querySelector(".stat-big"));
             trajObs.unobserve(entry.target);
           }
         });
@@ -1427,13 +1718,7 @@
       { threshold: 0.2 }
     );
     trajCards.forEach(function (card) {
-      const rect = card.getBoundingClientRect();
-      if (rect.top > vh * 0.92) {
-        card.classList.add("bars-armed");
-        trajObs.observe(card);
-      } else {
-        card.classList.add("bars-in");
-      }
+      trajObs.observe(card);
     });
   })();
 })();

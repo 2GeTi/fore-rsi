@@ -8,7 +8,6 @@
 :root {
   --bg: #ffffff;
   --surface: #f8fafc;
-  --bezel: #f1f5f9;
   --ink: #0f172a;
   --ink-2: #334155;
   --ink-3: #64748b;
@@ -598,7 +597,6 @@ body {
 .tok-com { color: #64748b; }
 .tok-kw  { color: #1d4ed8; font-weight: 600; }
 .tok-flg { color: #0369a1; }
-.tok-str { color: #15803d; }
 
 /* Mermaid Diagram Card */
 .mermaid-card {

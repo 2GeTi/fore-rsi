@@ -5,9 +5,9 @@
   </picture>
 </h1>
 
-<p align="center"><strong>最好的 AI 使用者，是 AI 自己。</strong><br>面向多 Agent 团队的递归自我改进（RSI）框架</p>
+<p align="center"><strong>最好的 AI 使用者，是 AI 自己。</strong><br>面向 Agent 团队的递归自我改进（RSI）框架</p>
 
-<p align="center"><a href="README.md">English</a> | 简体中文 · <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> · <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a> · <a href="https://github.com/shiweijiezero/fore-rsi/discussions">社区讨论</a> · <a href="#社区与参与贡献">微信交流群</a></p>
+<p align="center"><a href="README.md">English</a> | 简体中文 | <a href="https://shiweijiezero.github.io/fore-rsi/">项目主页</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/zh/">在线文档</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">社区讨论</a> | <a href="#社区与参与贡献">微信交流群</a></p>
 
 ForeRSI 将多个 Agent 组织成分工明确的协作团队，针对需要多轮探索和实验验证的复杂任务，在三个层次上持续改进：
 
@@ -243,7 +243,7 @@ forersi delete --session house-prices
 ## 社区与参与贡献
 
 - 社区讨论：使用答疑、工作流设计交流与实验成果分享欢迎前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)。
-- 微信交流群：扫描下方二维码加入 ForeRSI 开源社区交流群（当前群码有效期至 2026 年 12 月 25 日；如已过期，请在 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions) 留言获取最新入群方式）。
+- 微信交流群：扫描下方二维码加入 ForeRSI 社区交流群。
 - 问题反馈与案例提交：提交 Bug、功能或工作流提案，或分享可复现实验案例，请使用 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
 - 更新记录：各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 - 参与贡献与规范：本地构建前置条件、验证步骤与提交规范见 [CONTRIBUTING_zh.md](CONTRIBUTING_zh.md)，并请遵守[行为准则](CODE_OF_CONDUCT.md)与[安全策略](SECURITY.md)。感谢所有[贡献者](https://github.com/shiweijiezero/fore-rsi/graphs/contributors)。

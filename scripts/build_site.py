@@ -178,48 +178,62 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "site_suffix": "ForeRSI Docs",
         "badge": "Docs",
         "home": "Home",
+        "home_label": "ForeRSI Home",
+        "menu_label": "Toggle navigation menu",
+        "sidebar_label": "Documentation navigation",
+        "toc_label": "Table of contents",
+        "anchor_label": "Section link",
+        "pager_label": "Pagination",
         "search_placeholder": "Search documentation…",
+        "search_label": "Search documentation",
         "search_empty": "No matching documentation sections found.",
         "lang_switch": "简体中文",
         "copy": "Copy",
         "copied": "Copied",
         "copy_md": "Copy Markdown",
         "copied_md": "Copied Markdown",
-        "view_gh": "View source ↗",
+        "view_gh": "View source",
         "toc": "On this page",
         "prev": "Previous",
         "next": "Next",
-        "q1_t": "Quickstart →",
+        "q1_t": "Quickstart",
         "q1_d": "Install ForeRSI with uv and launch your first multi-agent session.",
-        "q2_t": "House Prices (CPU) →",
+        "q2_t": "House Prices (CPU)",
         "q2_d": "Run multi-branch feature engineering, anti-leakage review, and ensembling locally with the bundled MIT dataset.",
-        "q3_t": "User Guide →",
+        "q3_t": "User Guide",
         "q3_d": "Write task specs, mix CLI backends, and steer running teams.",
-        "q4_t": "Custom Workflows →",
+        "q4_t": "Custom Workflows",
         "q4_d": "Extend roles, step schemas, and validation hooks in Python.",
     },
     "zh": {
         "site_suffix": "ForeRSI 文档",
         "badge": "文档",
         "home": "首页",
+        "home_label": "ForeRSI 首页",
+        "menu_label": "切换导航菜单",
+        "sidebar_label": "文档导航",
+        "toc_label": "本页目录",
+        "anchor_label": "章节链接",
+        "pager_label": "上下篇导航",
         "search_placeholder": "搜索文档章节与命令…",
+        "search_label": "搜索文档",
         "search_empty": "未找到匹配的文档内容。",
         "lang_switch": "English",
         "copy": "复制",
         "copied": "已复制",
         "copy_md": "复制 Markdown",
         "copied_md": "已复制 Markdown",
-        "view_gh": "查看源码 ↗",
+        "view_gh": "查看源码",
         "toc": "本页目录",
         "prev": "上一篇",
         "next": "下一篇",
-        "q1_t": "快速开始 →",
+        "q1_t": "快速开始",
         "q1_d": "使用 uv 安装 ForeRSI 并启动第一个多 Agent 协作会话。",
-        "q2_t": "房价回归预测（本地 CPU） →",
+        "q2_t": "房价回归预测（本地 CPU）",
         "q2_d": "直接基于内置 MIT 许可数据集在本地跑通多分支特征工程、防数据泄漏独立审查与模型融合。",
-        "q3_t": "用户指南 →",
+        "q3_t": "用户指南",
         "q3_d": "编写任务文件、按角色混搭 CLI 后端并在运行中调控团队。",
-        "q4_t": "自定义工作流 →",
+        "q4_t": "自定义工作流",
         "q4_d": "基于 Python SDK 扩展自定义角色、工具与校验钩子。",
     },
 }
@@ -373,7 +387,7 @@ def render_doc_page(
     rendered, has_mermaid = upgrade_code_and_tables(rendered, ui["copy"])
     rendered = rewrite_html_links(rendered, repo_root, src_path.parent, root_prefix, md_to_url)
     rendered = enhance_list_readability(rendered)
-    rendered, toc_items, section_chunks = inject_heading_anchors(rendered)
+    rendered, toc_items, section_chunks = inject_heading_anchors(rendered, ui["anchor_label"])
 
     if spec.slug == "":
         rendered = inject_overview_hero(rendered, lang, root_prefix, ui)
@@ -444,7 +458,7 @@ def render_doc_page(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(title)} · {html.escape(ui["site_suffix"])}</title>
+  <title>{html.escape(title)} | {html.escape(ui["site_suffix"])}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
@@ -455,20 +469,20 @@ def render_doc_page(
   <header class="docs-topbar">
     <div class="docs-topbar-inner">
       <div class="docs-brand-left">
-        <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="{html.escape(ui["menu_label"])}" aria-controls="docs-sidebar" aria-expanded="false">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <path d="M3 5.5h14M3 10h14M3 14.5h14" stroke-linecap="round"/>
           </svg>
         </button>
-        <a href="{root_prefix}" class="docs-brand" aria-label="ForeRSI Home">
+        <a href="{root_prefix}" class="docs-brand" aria-label="{html.escape(ui["home_label"])}">
           <img src="{root_prefix}assets/forersi-light.png" alt="ForeRSI">
         </a>
         <a href="{root_prefix}{page_rel_url(lang, "")}" class="docs-badge">{html.escape(ui["badge"])}</a>
       </div>
 
-      <button type="button" class="search-trigger" id="search-trigger">
+      <button type="button" class="search-trigger" id="search-trigger" aria-label="{html.escape(ui["search_label"])}">
         <span class="search-trigger-left">
-          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <circle cx="8.8" cy="8.8" r="5.5"/><path d="M13 13l4 4" stroke-linecap="round"/>
           </svg>
           <span class="search-trigger-label">{html.escape(ui["search_placeholder"])}</span>
@@ -490,7 +504,7 @@ def render_doc_page(
   </header>
 
   <div class="docs-shell">
-    <aside class="docs-sidebar" id="docs-sidebar" aria-label="Documentation navigation">
+    <aside class="docs-sidebar" id="docs-sidebar" aria-label="{html.escape(ui["sidebar_label"])}">
       {sidebar_html}
     </aside>
 
@@ -510,15 +524,15 @@ def render_doc_page(
       {pager_html}
     </main>
 
-    <aside class="docs-toc" aria-label="Table of contents">
+    <aside class="docs-toc" aria-label="{html.escape(ui["toc_label"])}">
       {toc_html}
     </aside>
   </div>
 
   <div class="search-backdrop" id="search-backdrop" hidden>
-    <div class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-modal" role="dialog" aria-modal="true" aria-label="{html.escape(ui["search_label"])}">
       <div class="search-input-bar">
-        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="#64748b" stroke-width="1.8">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="#64748b" stroke-width="1.8" aria-hidden="true">
           <circle cx="8.8" cy="8.8" r="5.5"/><path d="M13 13l4 4" stroke-linecap="round"/>
         </svg>
         <input type="search" id="search-input" placeholder="{html.escape(ui["search_placeholder"])}" autocomplete="off">
@@ -558,12 +572,6 @@ def preprocess_markdown(raw_md: str, src_rel: str, lang: str, root_prefix: str) 
         text = re.sub(
             r"<p align=\"center\">\s*<img src=\"docs/assets/forersi-demo[^\"]*\"[^>]*>\s*</p>",
             video_block,
-            text,
-        )
-        img_name = "improvement-loop_zh.png" if lang == "zh" else "improvement-loop.png"
-        text = re.sub(
-            r"<p align=\"center\">\s*<picture>[\s\S]*?improvement-loop[\s\S]*?</picture>\s*</p>",
-            f"![Improvement loop](docs/assets/{img_name})",
             text,
         )
 
@@ -710,10 +718,12 @@ def slugify_fragment(text: str) -> str:
 
 def inject_heading_anchors(
     rendered_html: str,
+    anchor_label: str = "Section link",
 ) -> tuple[str, list[tuple[int, str, str]], list[tuple[str, str, str]]]:
     """Attach `#` anchor ids to `h2`/`h3` tags and extract TOC items plus search snippets."""
     seen: dict[str, int] = {}
     toc_items: list[tuple[int, str, str]] = []
+    escaped_anchor_label = html.escape(anchor_label)
 
     def replace_heading(match: re.Match[str]) -> str:
         level = int(match.group(1))
@@ -725,7 +735,7 @@ def inject_heading_anchors(
         hid = base if count == 0 else f"{base}-{count}"
         if level in (2, 3):
             toc_items.append((level, hid, plain))
-            return f'<h{level} id="{hid}">{inner}<a class="h-anchor" href="#{hid}" aria-label="Anchor">#</a></h{level}>'
+            return f'<h{level} id="{hid}">{inner}<a class="h-anchor" href="#{hid}" aria-label="{escaped_anchor_label}">#</a></h{level}>'
         return f'<h{level} id="{hid}">{inner}</h{level}>'
 
     out = re.sub(r"<h([1-4])>([\s\S]*?)</h\1>", replace_heading, rendered_html)
@@ -831,17 +841,17 @@ def build_pager_html(
         ptitle = prev_spec.title_en if lang == "en" else prev_spec.title_zh
         left = (
             f'<a class="pager-card prev" href="{root_prefix}{page_rel_url(lang, prev_spec.slug)}">'
-            f'<span class="pager-dir">← {html.escape(ui["prev"])}</span>'
+            f'<span class="pager-dir"><span aria-hidden="true">←</span> {html.escape(ui["prev"])}</span>'
             f'<span class="pager-title">{html.escape(ptitle)}</span></a>'
         )
     if next_spec is not None:
         ntitle = next_spec.title_en if lang == "en" else next_spec.title_zh
         right = (
             f'<a class="pager-card next" href="{root_prefix}{page_rel_url(lang, next_spec.slug)}">'
-            f'<span class="pager-dir">{html.escape(ui["next"])} →</span>'
+            f'<span class="pager-dir">{html.escape(ui["next"])} <span aria-hidden="true">→</span></span>'
             f'<span class="pager-title">{html.escape(ntitle)}</span></a>'
         )
-    return f'<nav class="docs-pager" aria-label="Pagination">{left}{right}</nav>'
+    return f'<nav class="docs-pager" aria-label="{html.escape(ui["pager_label"])}">{left}{right}</nav>'
 
 
 if __name__ == "__main__":
