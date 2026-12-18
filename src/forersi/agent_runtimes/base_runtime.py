@@ -28,6 +28,7 @@ from forersi.agent_runtimes.tool_mcp import (
     create_tool_mcp,
 )
 from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
+from forersi.utils.paths import prune_covered_directories
 from forersi.utils.terminal import (
     PaneLocation,
     call_terminal_rpc,
@@ -72,6 +73,8 @@ class AgentRuntime(ABC):
         agent_name: str,
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> None:
         """Bind member identity, MCP tool definitions, and storage paths without starting processes.
 
@@ -86,6 +89,10 @@ class AgentRuntime(ABC):
         # Native session pickers list conversations across workflows; prefix with session and workgroup.
         self.session_display_name = f"{self.terminal_session_name}/{workgroup_name}/{agent_name}"
         self.workflow_directory = workflow_directory
+        self.full_filesystem_access = bool(full_filesystem_access)
+        self.extra_directories: tuple[Path, ...] = tuple(
+            dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
+        )
         self.terminal_id: str | None = None
         self.agent_config = agent_config
         self.live_model_selection: tuple[str, str | None] | None = None
@@ -120,6 +127,7 @@ class AgentRuntime(ABC):
         self.last_headless_preview_at = 0.0
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
+        self.config_restart_pending = False
 
     # -------------------------------------------------------------------------
     # Core workflow lifecycle (startup, turn dispatch, settlement, teardown)
@@ -212,6 +220,7 @@ class AgentRuntime(ABC):
                 self.dormant = True
                 self.headless_active = False
                 self.failed_pane_id = None
+                self.config_restart_pending = False
                 return
             except BaseException:
                 await self.rollback_failed_start()
@@ -866,6 +875,25 @@ class AgentRuntime(ABC):
             )
         return f"{base.rstrip()}\n\n{policy}" if base and base.strip() else policy
 
+    def accessible_directories(self) -> tuple[Path, ...]:
+        """Return minimal deduplicated resolved directories exposed to the CLI runtime via `--add-dir`."""
+        resolved_workflow = self.workflow_directory.resolve()
+        candidates = [
+            directory
+            for directory in (resolved_workflow, *self.extra_directories)
+            if directory == resolved_workflow or directory.exists()
+        ]
+        return prune_covered_directories(candidates)
+
+    def set_extra_directories(self, directories: Sequence[Path]) -> None:
+        """Update `extra_directories` and notify `refresh_agent_config()` when effective coverage changes."""
+        normalized = prune_covered_directories(directories)
+        previous_accessible = self.accessible_directories()
+        if normalized != self.extra_directories:
+            self.extra_directories = normalized
+            if self.accessible_directories() != previous_accessible:
+                self.refresh_agent_config()
+
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
 
@@ -1244,6 +1272,7 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
             self.dormant = False
             self.headless_active = False
+            self.config_restart_pending = False
         finally:
             await self.tool_mcp_host.unpublish(self.tool_mcp)
 
@@ -1281,8 +1310,20 @@ class AgentRuntime(ABC):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
+        _ = (
+            executable,
+            prompt,
+            cwd,
+            model,
+            effort,
+            timeout_seconds,
+            full_filesystem_access,
+            extra_directories,
+        )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )

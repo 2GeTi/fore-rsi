@@ -71,7 +71,6 @@ if TYPE_CHECKING:
     from matplotlib.transforms import Bbox
 
 __all__ = [
-    "CHART_BUNDLE_CACHE",
     "ChartSessionMeta",
     "ChartXAxis",
     "build_chart_scale",
@@ -222,22 +221,6 @@ def render_chart_pair(
         turns_cap,
         time_cap if search_axis == "time" else None,
     )
-    cached_milestones = lookup_cached_chart_bundle(milestones_key)
-    cached_search = lookup_cached_chart_bundle(search_key)
-    if cached_milestones is not None and cached_search is not None:
-        write_chart_bundle(
-            milestones_path,
-            milestones_svg_path,
-            cached_milestones,
-            write_svg=write_svg,
-        )
-        write_chart_bundle(
-            search_path,
-            search_svg_path,
-            cached_search,
-            write_svg=write_svg,
-        )
-        return milestones_name, search_name
 
     from matplotlib import rc_context
 

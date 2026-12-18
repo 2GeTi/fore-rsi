@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import ConfigDict
+
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
@@ -32,9 +34,10 @@ AUDITORS_WORKGROUP_NAME = "auditors"
 class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     """Durable runtime checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
 
+    model_config = ConfigDict(extra="ignore")
+
     auditor_name: str | None = None
     review_number: int = 0
-    active_candidate_id: str | None = None
     target_session: str | None = None
     next_review_after_seconds: int = 1800
     wake_after_settled_nodes: int | None = 4

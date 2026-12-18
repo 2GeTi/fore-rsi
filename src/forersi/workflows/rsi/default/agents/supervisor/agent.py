@@ -20,6 +20,7 @@ from forersi.workflow_runtimes.session_monitor import (
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     coordinator_transcript_paths,
+    operator_intent_digest,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -141,7 +142,7 @@ class SupervisorAgent(BaseAgent):
     ) -> SupervisionTurnDecision:
         """Execute bootstrap or the multi-step excavation, design, repair, and settlement state machine."""
         outer_intent_path = operator_intent_file_path(self.workflow.session_directory)
-        intent_mtime_ns = outer_intent_path.stat().st_mtime_ns if outer_intent_path.is_file() else 0
+        intent_digest = operator_intent_digest(outer_intent_path)
         inner_signature: list[object] | None = (
             [
                 inner_snapshot.session_name,
@@ -159,7 +160,7 @@ class SupervisorAgent(BaseAgent):
         cycle_signature: list[object] = [
             int(revision.revision_number),
             feedback or "",
-            intent_mtime_ns,
+            intent_digest,
             started_steering_revision,
             inner_signature,
         ]

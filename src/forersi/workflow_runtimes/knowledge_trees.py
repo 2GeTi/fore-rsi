@@ -5,7 +5,7 @@
 
 Owns deterministic file operations for candidate knowledge-base workspaces
 (`workspaces/<id>-<slug>/knowledge_base/`), `<session>/knowledge_base/`, and authorized
-formal repository `knowledge_base/` targets across `sidecar-knowledge` and `sidecar-watchdog`.
+formal repository `knowledge_base/` targets in `sidecar-knowledge`.
 """
 
 from __future__ import annotations

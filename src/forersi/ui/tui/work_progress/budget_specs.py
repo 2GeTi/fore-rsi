@@ -30,17 +30,13 @@ COLOR_SLATE = "#64748b"
 
 __all__ = [
     "ALL_HARNESS_KEYS",
-    "COLOR_SLATE",
     "DEFAULT_HARNESS_MODELS",
-    "HARNESS_PROVIDER_LABELS",
     "LEAD_REVIEW_ROLES",
-    "VALID_EFFORTS",
     "HarnessAccountStatus",
     "build_interactive_login_script",
     "count_active_role_slots",
     "format_allocation_spec",
     "format_duration_input",
-    "format_signed_in_badge",
     "format_token_input",
     "mask_email_short",
     "parse_duration_input",
@@ -252,13 +248,13 @@ def build_interactive_login_script(
     normalized_harness = normalize_budget_harness_key(harness_key)
     badge = display_harness_badge(normalized_harness)
     banner_msg = (
-        f"── 账号登录 / 切换 ({badge}) ──\n按 Ctrl+C 可随时取消并自动返回「工作进展」。\n"
+        f"── 账号登录 / 切换 ({badge}) ──\n按 Ctrl+C 可随时取消并自动返回工作进展。\n"
         if is_zh
         else f"── Account Sign-In / Switch ({badge}) ──\n"
         "Press Ctrl+C anytime to cancel and return automatically to Work progress.\n"
     )
     done_msg = (
-        "\n✓ 已完成登录，按回车返回「工作进展」…"
+        "\n✓ 已完成登录，按回车返回工作进展…"
         if is_zh
         else "\n✓ Sign-in finished. Press Enter to return to Work progress…"
     )
@@ -360,7 +356,7 @@ async def main() -> None:
         if not cancelled and (not term_session or return_code != 0):
             prompt_msg = (
                 (
-                    f"\\n! 登录未完成 (退出码 {{return_code}})，按回车返回「工作进展」…"
+                    f"\\n! 登录未完成 (退出码 {{return_code}})，按回车返回工作进展…"
                     if {is_zh!r}
                     else f"\\n! Sign-in exited with code {{return_code}}. Press Enter to return to Work progress…"
                 )
@@ -545,6 +541,19 @@ def format_token_input(tokens: int | None) -> str:
     return str(tokens)
 
 
+def mask_email_short(email: str) -> str:
+    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
+    cleaned = email.strip()
+    if len(cleaned) <= 34:
+        return cleaned
+    if "@" not in cleaned:
+        return cleaned[:31] + "…"
+    local_part, domain_part = cleaned.split("@", 1)
+    keep_length = max(8, 33 - len(domain_part) - 2)
+    prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
+    return f"{prefix}@{domain_part}"
+
+
 def format_signed_in_badge(
     *,
     is_zh: bool,
@@ -569,16 +578,3 @@ def format_signed_in_badge(
         return (f"{base_label}{detail}", COLOR_GREEN)
     tag = "额度用尽，需处理" if is_zh else "quota out, action needed"
     return (f"{base_label}{email_suffix} ({tag})", COLOR_AMBER)
-
-
-def mask_email_short(email: str) -> str:
-    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
-    cleaned = email.strip()
-    if len(cleaned) <= 34:
-        return cleaned
-    if "@" not in cleaned:
-        return cleaned[:31] + "…"
-    local_part, domain_part = cleaned.split("@", 1)
-    keep_length = max(8, 33 - len(domain_part) - 2)
-    prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
-    return f"{prefix}@{domain_part}"

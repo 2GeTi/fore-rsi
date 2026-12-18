@@ -10,6 +10,7 @@ import base64
 import json
 import re
 import tempfile
+from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import suppress
@@ -28,8 +29,10 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.usage_store import (
     AGENT_NUMBER_SUFFIX_RE,
     BUILTIN_ROLE_NAMES,
+    can_use_claude_transcript_link,
     decode_member_entry,
     infer_role_name,
+    merge_codex_rollout_files,
     workgroup_rank,
 )
 from forersi.config import (
@@ -40,6 +43,7 @@ from forersi.config import (
 )
 from forersi.utils.math_text import render_markdown_math
 from forersi.utils.terminal import ensure_terminal_pane
+from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 
 __all__ = [
     "collect_mirrored_codex_thread_ids",
@@ -439,14 +443,14 @@ def render_saved_member_transcript(
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            rollouts = list(member_record_files(session_directory, id_path))
+            native_rollouts = list(member_record_files(session_directory, id_path))
+            mirrored_rollouts: list[Path] = []
             if id_path.parent.is_dir() and (id_path.parent / "sessions").is_dir():
                 for thread_id in collect_mirrored_codex_thread_ids(id_path):
-                    for match in sorted(
-                        (id_path.parent / "sessions").rglob(f"rollout-*{thread_id}*.jsonl")
-                    ):
-                        if match not in rollouts:
-                            rollouts.append(match)
+                    mirrored_rollouts.extend(
+                        sorted((id_path.parent / "sessions").rglob(f"rollout-*{thread_id}*.jsonl"))
+                    )
+            rollouts = merge_codex_rollout_files(native_rollouts, mirrored_rollouts)
             if text := format_jsonl_sequence(rollouts):
                 return text
 
@@ -465,7 +469,7 @@ def render_saved_member_transcript(
             next_fold_id = 1
             seen_retired: set[Path] = set()
             for raw in retired.get(f"{workgroup_name}/{agent_name}", ()):
-                candidate = Path(raw)
+                candidate = Path(rebase_session_internal_path(str(raw), session_directory))
                 if not candidate.is_file():
                     continue
                 resolved = candidate.resolve()
@@ -582,10 +586,15 @@ def list_saved_member_transcript_files(
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            conv_dir = agy_member_conversations_dir(id_path)
-            if conv_dir.is_dir():
-                for match in conv_dir.rglob("transcript.jsonl"):
-                    add_path(match)
+            root_conversation_ids: list[str] = []
+            history_path = runtime_cls.member_file_path(
+                session_directory, workgroup_name, agent_name, ".history-ids"
+            )
+            if history_path.is_file():
+                for line in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    conversation_id = line.strip()
+                    if conversation_id and conversation_id not in root_conversation_ids:
+                        root_conversation_ids.append(conversation_id)
             for meta in (
                 id_path,
                 *(
@@ -596,24 +605,21 @@ def list_saved_member_transcript_files(
             ):
                 if meta.is_file():
                     conversation_id = meta.read_text(encoding="utf-8", errors="replace").strip()
-                    if conversation_id and (
-                        transcript_path := find_agy_transcript(
-                            conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
-                        )
+                    if conversation_id and conversation_id not in root_conversation_ids:
+                        root_conversation_ids.append(conversation_id)
+            if root_conversation_ids:
+                for conversation_id in root_conversation_ids:
+                    if transcript_path := find_agy_transcript(
+                        conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
                     ):
                         add_path(transcript_path)
-            history_path = runtime_cls.member_file_path(
-                session_directory, workgroup_name, agent_name, ".history-ids"
-            )
-            if history_path.is_file():
-                for line in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    conversation_id = line.strip()
-                    if conversation_id and (
-                        transcript_path := find_agy_transcript(
-                            conversation_id, agy_dir=id_path.parent, member_stem=id_path.stem
-                        )
+            else:
+                conversations_directory = agy_member_conversations_dir(id_path)
+                if conversations_directory.is_dir():
+                    for match in sorted(
+                        conversations_directory.glob("*/.system_generated/logs/transcript.jsonl")
                     ):
-                        add_path(transcript_path)
+                        add_path(match)
         elif runtime_cls.harness_name == "pi":
             member_dir = runtime_cls.member_file_path(session_directory, workgroup_name, agent_name)
             if member_dir.is_dir():
@@ -623,15 +629,17 @@ def list_saved_member_transcript_files(
             session_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".session"
             )
-            proj_dir = session_file.parent / "projects" / "agents" / session_file.stem
-            if proj_dir.is_dir():
-                for path in proj_dir.glob("*.jsonl"):
-                    add_path(path)
+            claude_dir = session_file.parent
+            claude_by_name: OrderedDict[str, Path] = OrderedDict()
+            claude_candidates: list[Path] = []
+            project_directory = claude_dir / "projects" / "agents" / session_file.stem
+            if project_directory.is_dir():
+                claude_candidates.extend(sorted(project_directory.glob("*.jsonl")))
             for meta_file in (
                 session_file,
                 *(
-                    session_file.parent.glob(f"{session_file.stem}.scope-*.session")
-                    if session_file.parent.is_dir()
+                    claude_dir.glob(f"{session_file.stem}.scope-*.session")
+                    if claude_dir.is_dir()
                     else ()
                 ),
             ):
@@ -641,16 +649,22 @@ def list_saved_member_transcript_files(
                     except (OSError, ValueError):
                         continue
                     if isinstance(payload, dict):
-                        if isinstance(link := payload.get("transcript_link"), str) and link:
-                            add_path(Path(link))
+                        if (
+                            isinstance(link := payload.get("transcript_link"), str)
+                            and link
+                            and can_use_claude_transcript_link(Path(link), claude_dir=claude_dir)
+                        ):
+                            claude_candidates.append(Path(link))
                         if (
                             isinstance(conversation_id := payload.get("id"), str)
                             and conversation_id
-                            and session_file.parent.is_dir()
+                            and claude_dir.is_dir()
                         ):
-                            for match in session_file.parent.rglob(f"{conversation_id}.jsonl"):
-                                if "subagents" not in match.parts:
-                                    add_path(match)
+                            claude_candidates.extend(
+                                match
+                                for match in sorted(claude_dir.rglob(f"{conversation_id}.jsonl"))
+                                if "subagents" not in match.parts
+                            )
             history_file = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".history-sessions"
             )
@@ -663,16 +677,34 @@ def list_saved_member_transcript_files(
                     except ValueError:
                         continue
                     if isinstance(payload, dict):
-                        if isinstance(link := payload.get("transcript_link"), str) and link:
-                            add_path(Path(link))
+                        if (
+                            isinstance(link := payload.get("transcript_link"), str)
+                            and link
+                            and can_use_claude_transcript_link(Path(link), claude_dir=claude_dir)
+                        ):
+                            claude_candidates.append(Path(link))
                         if (
                             isinstance(conversation_id := payload.get("id"), str)
                             and conversation_id
-                            and session_file.parent.is_dir()
+                            and claude_dir.is_dir()
                         ):
-                            for match in session_file.parent.rglob(f"{conversation_id}.jsonl"):
-                                if "subagents" not in match.parts:
-                                    add_path(match)
+                            claude_candidates.extend(
+                                match
+                                for match in sorted(claude_dir.rglob(f"{conversation_id}.jsonl"))
+                                if "subagents" not in match.parts
+                            )
+            for candidate in claude_candidates:
+                if not candidate.is_file():
+                    continue
+                existing = claude_by_name.get(candidate.name)
+                if existing is None:
+                    claude_by_name[candidate.name] = candidate
+                    continue
+                with suppress(OSError):
+                    if candidate.stat().st_size > existing.stat().st_size:
+                        claude_by_name[candidate.name] = candidate
+            for claude_root in claude_by_name.values():
+                add_path(claude_root)
         elif runtime_cls.harness_name == "codex":
             # Break import cycle with agent_runtimes.codex.
             from forersi.agent_runtimes.codex.threads import member_record_files
@@ -680,17 +712,17 @@ def list_saved_member_transcript_files(
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
-            rollouts = [
+            native_rollouts = [
                 r for r in member_record_files(session_directory, id_path) if r.suffix == ".jsonl"
             ]
-            for rollout in rollouts:
-                add_path(rollout)
+            mirrored_rollouts = []
             if id_path.parent.is_dir() and (id_path.parent / "sessions").is_dir():
                 for thread_id in collect_mirrored_codex_thread_ids(id_path):
-                    for match in (id_path.parent / "sessions").rglob(
-                        f"rollout-*{thread_id}*.jsonl"
-                    ):
-                        add_path(match)
+                    mirrored_rollouts.extend(
+                        sorted((id_path.parent / "sessions").rglob(f"rollout-*{thread_id}*.jsonl"))
+                    )
+            for rollout in merge_codex_rollout_files(native_rollouts, mirrored_rollouts):
+                add_path(rollout)
 
     checkpoint_path = (
         session_directory
@@ -704,7 +736,7 @@ def list_saved_member_transcript_files(
                 "retired_records", {}
             )
             for raw in retired.get(f"{workgroup_name}/{agent_name}", ()):
-                add_path(Path(raw))
+                add_path(Path(rebase_session_internal_path(str(raw), session_directory)))
         except (OSError, ValueError):
             pass
 
@@ -801,109 +833,6 @@ def normalize_transcript_model_label(
     if not model:
         return effort
     return f"{model} · {effort}" if effort else model
-
-
-def clean_transcript_links(text: str) -> str:
-    """Replace `[label](file://...)` or `[label](https://...)` links with clean underlined labels."""
-
-    def replace_link(match: re.Match[str]) -> str:
-        label = match.group(1).strip()
-        target = match.group(2).strip()
-        if label.startswith(("file://", "http://", "https://")) or "%E" in label.upper():
-            decoded = unquote(label)
-            tail = decoded.rstrip("/").rsplit("/", 1)[-1]
-            if tail:
-                label = tail
-        elif not label and target:
-            label = unquote(target.rstrip("/").rsplit("/", 1)[-1])
-        return f"\x1b[4;36m{label}\x1b[24;39m"
-
-    return TRANSCRIPT_MD_LINK_RE.sub(replace_link, text)
-
-
-def format_transcript_markdown_ansi(raw_prose: str) -> str:
-    """Render Markdown headings, lists, bold spans, inline code, math, and fenced code into clean ANSI."""
-    stripped = raw_prose.strip()
-    if not stripped:
-        return ""
-    output_lines: list[str] = []
-    in_code_fence = False
-    for raw_line in stripped.splitlines():
-        line = raw_line.rstrip()
-        fence_probe = line.lstrip()
-        if fence_probe.startswith("```"):
-            in_code_fence = not in_code_fence
-            continue
-        if in_code_fence:
-            output_lines.append(f"  \x1b[2m│\x1b[0m \x1b[36m{line}\x1b[0m")
-            continue
-        if not line.strip():
-            if output_lines and output_lines[-1] != "":
-                output_lines.append("")
-            continue
-        rendered = clean_transcript_links(line)
-        if "$" in rendered or "\\" in rendered:
-            rendered = render_markdown_math(rendered)
-        if heading_match := TRANSCRIPT_HEADING_RE.match(rendered):
-            title_text = TRANSCRIPT_BOLD_RE.sub(r"\1", heading_match.group(2).strip())
-            title_text = TRANSCRIPT_INLINE_CODE_RE.sub(r"\1", title_text)
-            if output_lines and output_lines[-1] != "":
-                output_lines.append("")
-            output_lines.append(f"\x1b[1;36m{title_text}\x1b[0m")
-            continue
-        if bullet_match := TRANSCRIPT_BULLET_RE.match(rendered):
-            indent = "  " if len(bullet_match.group(1)) < 2 else "    "
-            rendered = f"{indent}\x1b[2m•\x1b[0m {bullet_match.group(2)}"
-        rendered = TRANSCRIPT_INLINE_CODE_RE.sub(
-            lambda m: f"\x1b[36m{m.group(1)}\x1b[39m", rendered
-        )
-        rendered = TRANSCRIPT_BOLD_RE.sub(lambda m: f"\x1b[1m{m.group(1)}\x1b[22m", rendered)
-        output_lines.append(rendered)
-    return "\n".join(output_lines).strip()
-
-
-def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
-    """Trim complete leading lines when `raw_body` exceeds `max_bytes`, never slicing mid-OSC-777."""
-    encoded = raw_body.encode("utf-8", errors="replace")
-    if len(encoded) <= max_bytes:
-        return raw_body
-    notice = (
-        "\x1b[2m… (更早的对话轮次已省略)\x1b[0m"
-        if is_zh
-        else "\x1b[2m… (earlier conversation turns omitted)\x1b[0m"
-    )
-    budget = max(4_096, max_bytes - len(notice.encode("utf-8")) - 4)
-    kept_reversed: list[str] = []
-    used_bytes = 0
-    for line in reversed(raw_body.split("\n")):
-        line_bytes = len(line.encode("utf-8", errors="replace")) + 1
-        if used_bytes + line_bytes > budget:
-            break
-        kept_reversed.append(line)
-        used_bytes += line_bytes
-    while kept_reversed and not kept_reversed[-1].strip():
-        kept_reversed.pop()
-    kept_reversed.reverse()
-    if not kept_reversed:
-        return notice
-    return f"{notice}\n\n" + "\n".join(kept_reversed)
-
-
-def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
-    """Order `explorer` before `checker` within a workgroup and sort numbered suffixes numerically."""
-    role_rank = {
-        "coordinator": 0,
-        "supervisor": 1,
-        "maintainer": 1,
-        "watchdog": 1,
-        "explorer": 2,
-        "checker": 3,
-        "experimenter": 4,
-    }
-    if match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
-        prefix, number = match[1], int(match[2])
-        return (role_rank.get(prefix, 9), prefix, number)
-    return (role_rank.get(agent_name, 9), agent_name, 0)
 
 
 def parse_dormant_transcript_blocks(
@@ -1019,6 +948,114 @@ def format_jsonl_sequence(
             next_fold_id += text.count(DORMANT_FOLD_OSC_PREFIX) + 1
             segments.append(text)
     return "\n\n".join(segments)
+
+
+def format_prose_block(raw_prose: str) -> str:
+    """Format assistant prose with Markdown structure, inline math, and clean file links."""
+    return format_transcript_markdown_ansi(raw_prose)
+
+
+def clean_transcript_links(text: str) -> str:
+    """Replace `[label](file://...)` or `[label](https://...)` links with clean underlined labels."""
+
+    def replace_link(match: re.Match[str]) -> str:
+        label = match.group(1).strip()
+        target = match.group(2).strip()
+        if label.startswith(("file://", "http://", "https://")) or "%E" in label.upper():
+            decoded = unquote(label)
+            tail = decoded.rstrip("/").rsplit("/", 1)[-1]
+            if tail:
+                label = tail
+        elif not label and target:
+            label = unquote(target.rstrip("/").rsplit("/", 1)[-1])
+        return f"\x1b[4;36m{label}\x1b[24;39m"
+
+    return TRANSCRIPT_MD_LINK_RE.sub(replace_link, text)
+
+
+def format_transcript_markdown_ansi(raw_prose: str) -> str:
+    """Render Markdown headings, lists, bold spans, inline code, math, and fenced code into clean ANSI."""
+    stripped = raw_prose.strip()
+    if not stripped:
+        return ""
+    output_lines: list[str] = []
+    in_code_fence = False
+    for raw_line in stripped.splitlines():
+        line = raw_line.rstrip()
+        fence_probe = line.lstrip()
+        if fence_probe.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            output_lines.append(f"  \x1b[2m│\x1b[0m \x1b[36m{line}\x1b[0m")
+            continue
+        if not line.strip():
+            if output_lines and output_lines[-1] != "":
+                output_lines.append("")
+            continue
+        rendered = clean_transcript_links(line)
+        if "$" in rendered or "\\" in rendered:
+            rendered = render_markdown_math(rendered)
+        if heading_match := TRANSCRIPT_HEADING_RE.match(rendered):
+            title_text = TRANSCRIPT_BOLD_RE.sub(r"\1", heading_match.group(2).strip())
+            title_text = TRANSCRIPT_INLINE_CODE_RE.sub(r"\1", title_text)
+            if output_lines and output_lines[-1] != "":
+                output_lines.append("")
+            output_lines.append(f"\x1b[1;36m{title_text}\x1b[0m")
+            continue
+        if bullet_match := TRANSCRIPT_BULLET_RE.match(rendered):
+            indent = "  " if len(bullet_match.group(1)) < 2 else "    "
+            rendered = f"{indent}\x1b[2m•\x1b[0m {bullet_match.group(2)}"
+        rendered = TRANSCRIPT_INLINE_CODE_RE.sub(
+            lambda m: f"\x1b[36m{m.group(1)}\x1b[39m", rendered
+        )
+        rendered = TRANSCRIPT_BOLD_RE.sub(lambda m: f"\x1b[1m{m.group(1)}\x1b[22m", rendered)
+        output_lines.append(rendered)
+    return "\n".join(output_lines).strip()
+
+
+def trim_dormant_body_lines_to_byte_cap(raw_body: str, max_bytes: int, *, is_zh: bool) -> str:
+    """Trim complete leading lines when `raw_body` exceeds `max_bytes`, never slicing mid-OSC-777."""
+    encoded = raw_body.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return raw_body
+    notice = (
+        "\x1b[2m… (更早的对话轮次已省略)\x1b[0m"
+        if is_zh
+        else "\x1b[2m… (earlier conversation turns omitted)\x1b[0m"
+    )
+    budget = max(4_096, max_bytes - len(notice.encode("utf-8")) - 4)
+    kept_reversed: list[str] = []
+    used_bytes = 0
+    for line in reversed(raw_body.split("\n")):
+        line_bytes = len(line.encode("utf-8", errors="replace")) + 1
+        if used_bytes + line_bytes > budget:
+            break
+        kept_reversed.append(line)
+        used_bytes += line_bytes
+    while kept_reversed and not kept_reversed[-1].strip():
+        kept_reversed.pop()
+    kept_reversed.reverse()
+    if not kept_reversed:
+        return notice
+    return f"{notice}\n\n" + "\n".join(kept_reversed)
+
+
+def agent_sort_key(agent_name: str) -> tuple[int, str, int]:
+    """Order `explorer` before `checker` within a workgroup and sort numbered suffixes numerically."""
+    role_rank = {
+        "coordinator": 0,
+        "supervisor": 1,
+        "maintainer": 1,
+        "watchdog": 1,
+        "explorer": 2,
+        "checker": 3,
+        "experimenter": 4,
+    }
+    if match := re.fullmatch(r"([a-z0-9_]+)-(\d+)", agent_name):
+        prefix, number = match[1], int(match[2])
+        return (role_rank.get(prefix, 9), prefix, number)
+    return (role_rank.get(agent_name, 9), agent_name, 0)
 
 
 def format_jsonl_messages(
@@ -1340,11 +1377,6 @@ def merge_streaming_content_blocks(
         elif block not in merged:
             merged.append(block)
     return merged
-
-
-def format_prose_block(raw_prose: str) -> str:
-    """Format assistant prose with Markdown structure, inline math, and clean file links."""
-    return format_transcript_markdown_ansi(raw_prose)
 
 
 def extract_content_text(

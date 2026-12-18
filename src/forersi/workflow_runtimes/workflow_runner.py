@@ -37,11 +37,19 @@ from forersi.workflow_runtimes.loader import (
     canonicalize_workflow_spec,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_portability import (
+from forersi.workflow_runtimes.session_location import (
     is_directory_usable_for_cache,
-    rebase_relocated_session_directory,
+    is_foreign_os_path,
+    is_relocated_session_directory,
+    rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
+)
+from forersi.workflow_runtimes.session_portability import (
+    rebase_relocated_session_directory,
+    resolve_cli_session_target,
+)
+from forersi.workflow_runtimes.session_snapshots import (
     snapshot_portable_session_assets,
 )
 
@@ -99,7 +107,9 @@ class WorkflowRunner:
                     f"Session {self.session_name!r} already exists; use 'forersi resume' or choose a new session name."
                 )
             self.reference_sessions = self.resolve_reference_sessions(
-                workflow_config.references, output_dir
+                workflow_config.references,
+                output_dir,
+                cache_dir=resolved_cache,
             )
         else:
             if not self.record_path.is_file():
@@ -113,6 +123,7 @@ class WorkflowRunner:
             self.reference_sessions = parse_saved_reference_sessions(
                 record.get("references"),
                 output_dir=output_dir,
+                session_root=self.session_dir.resolve(),
             )
             if (
                 isinstance(saved_working_dir := record.get("working_directory"), str)
@@ -200,6 +211,8 @@ class WorkflowRunner:
         """Transition a standby host to active `RUNNING` in `runtime/workflow.json` once resumed."""
         self.workflow.standby = False
         self.workflow.stop_reason = None
+        with suppress(OSError):
+            self.workflow.cache_directory.mkdir(parents=True, exist_ok=True)
         if self.host_process is not None:
             self.write_session_record(WorkflowState.RUNNING, self.host_process)
 
@@ -309,7 +322,7 @@ class WorkflowRunner:
                     ):
                         sessions.append(
                             {
-                                "session_name": raw["session_name"],
+                                "session_name": session_directory.name,
                                 "workflow_name": raw["workflow_name"],
                                 "state": "incompatible",
                             }
@@ -405,19 +418,34 @@ class WorkflowRunner:
         record = json.loads(content)
         if not isinstance(record, dict):
             raise TypeError("Workflow record must contain a JSON object.")
-        session: dict[str, object] = {
-            "session_name": record["session_name"],
-            "workflow_name": record["workflow_name"],
-        }
         is_ssh_mirror = bool(
             isinstance(record.get("remote_ssh_target"), str) and record["remote_ssh_target"]
         )
+        relocated = is_relocated_session_directory(session_directory, record)
+        effective_session_name = (
+            session_directory.name
+            if relocated and not is_ssh_mirror and session_directory.name
+            else record["session_name"]
+        )
+        session: dict[str, object] = {
+            "session_name": effective_session_name,
+            "workflow_name": record["workflow_name"],
+        }
+        if isinstance(workflow_spec := record.get("workflow_spec"), str) and workflow_spec:
+            session["workflow_spec"] = workflow_spec
         if "state" in record:
+            recorded_state = WorkflowState(record["state"])
             if is_ssh_mirror:
-                session["state"] = WorkflowState(record["state"]).value
+                session["state"] = recorded_state.value
+            elif relocated:
+                session["state"] = (
+                    WorkflowState.STOPPED.value
+                    if recorded_state == WorkflowState.RUNNING
+                    else recorded_state.value
+                )
             else:
                 session["state"] = WorkflowRunner.observe_workflow_state(
-                    WorkflowState(record["state"]),
+                    recorded_state,
                     record.get("pid"),
                     record.get("process_created_at"),
                 ).value
@@ -435,6 +463,9 @@ class WorkflowRunner:
             ):
                 session["remote_session_name"] = remote_session_name
             session["standby_live"] = bool(record.get("standby_live"))
+            return session
+        if relocated:
+            session["standby_live"] = False
             return session
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
@@ -457,19 +488,36 @@ class WorkflowRunner:
         record_path: Path,
         requested: WorkflowConfig,
         supplied_options: Collection[str],
+        *,
+        reference_output_dir: Path | None = None,
+        explicit_output_dir: bool = False,
     ) -> list[str]:
-        """Return sorted creation-only flags (`--harness`, `--task`, `--workflow`) that conflict with `record_path`."""
-        # Break import cycle with agent_runtimes.
+        """Return sorted creation-only flags (`--harness`, `--task`, `--workflow`, `--reference`) that conflict with `record_path`."""
+        # Break import cycle with agent_runtimes and session_portability.
         from forersi.agent_runtimes import canonical_harness_name
+        from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
 
-        rebase_relocated_session_directory(record_path.parent.parent)
         record = json.loads(record_path.read_text(encoding="utf-8"))
+        session_root = record_path.parent.parent.resolve()
+        output_root = session_root.parent
+        relocated_copy = is_relocated_session_directory(session_root, record)
+        prior_session_name = str(record.get("session_name") or "").strip() or None
         conflicts: list[str] = []
         if "--workflow" in supplied_options:
-            saved_specs = {
-                str(record.get("workflow_spec") or ""),
-                str(record.get("workflow_name") or ""),
-            }
+            workflow_name = str(record.get("workflow_name") or "")
+            raw_saved_spec = str(record.get("workflow_spec") or workflow_name)
+            saved_specs = {raw_saved_spec, workflow_name}
+            if raw_saved_spec:
+                saved_specs.add(
+                    rebase_workflow_spec(
+                        raw_saved_spec,
+                        fallback_workflow_name=workflow_name,
+                        session_root=session_root,
+                        output_root=output_root,
+                        prefer_portable=relocated_copy,
+                        prior_session_name=prior_session_name,
+                    )
+                )
             if requested.workflow_name not in saved_specs:
                 conflicts.append("--workflow")
         if "--harness" in supplied_options:
@@ -480,25 +528,58 @@ class WorkflowRunner:
                 conflicts.append("--harness")
         if "--task" in supplied_options:
             saved_task = record.get("task")
-            saved_resolved = (
-                Path(saved_task).expanduser().resolve()
-                if isinstance(saved_task, str) and saved_task
-                else None
-            )
+            saved_resolved: Path | None = None
+            if isinstance(saved_task, str) and saved_task:
+                rebased_internal_task = rebase_session_internal_path(saved_task, session_root)
+                candidate_task = Path(rebased_internal_task).expanduser()
+                if candidate_task.is_file():
+                    saved_resolved = candidate_task.resolve()
+                else:
+                    saved_resolved = rebase_task_file_path(saved_task, session_root=session_root)
             requested_resolved = (
                 requested.task.expanduser().resolve() if requested.task is not None else None
             )
             if requested_resolved != saved_resolved:
                 conflicts.append("--task")
         if "--reference" in supplied_options:
-            saved_refs = tuple(
-                ref.name
-                for ref in parse_saved_reference_sessions(
+            effective_reference_output = (
+                reference_output_dir.resolve()
+                if reference_output_dir is not None
+                else output_root.resolve()
+            )
+            saved_references = tuple(
+                reference.directory.resolve()
+                for reference in parse_saved_reference_sessions(
                     record.get("references"),
-                    output_dir=record_path.parent.parent.parent,
+                    output_dir=output_root,
+                    prefer_sibling=relocated_copy,
+                    session_root=session_root,
                 )
             )
-            if requested.references != saved_refs:
+            requested_dirs: list[Path] = []
+            seen_requested: set[Path] = set()
+            reference_failed = False
+            for reference_name in requested.references:
+                try:
+                    inspected_reference = inspect_cli_session_target(
+                        reference_name,
+                        effective_reference_output,
+                        explicit_output_dir=explicit_output_dir,
+                        allow_new_directory=False,
+                        bind_storage=False,
+                        allow_bound_fallback=True,
+                    )
+                except (OSError, ValueError):
+                    reference_failed = True
+                    break
+                if not inspected_reference.saved_record_exists:
+                    reference_failed = True
+                    break
+                resolved_reference_dir = inspected_reference.session_directory.resolve()
+                if resolved_reference_dir not in seen_requested:
+                    seen_requested.add(resolved_reference_dir)
+                    requested_dirs.append(resolved_reference_dir)
+            if reference_failed or tuple(requested_dirs) != saved_references:
                 conflicts.append("--reference")
         return conflicts
 
@@ -506,15 +587,17 @@ class WorkflowRunner:
     def resolve_reference_sessions(
         names: Sequence[str],
         output_dir: Path,
+        *,
+        cache_dir: Path | None = None,
+        explicit_output_dir: bool = False,
     ) -> tuple[ReferenceSession, ...]:
-        """Resolve `--reference` session names to verified read-only `ReferenceSession` directories."""
+        """Resolve `--reference` session names or directories to verified `ReferenceSession`s."""
         if not names:
             return ()
-        # Break import cycle with sessions.manager.
-        from forersi.sessions.manager import resolve_session_storage
 
         resolved: list[ReferenceSession] = []
-        seen: set[str] = set()
+        seen_directories: set[Path] = set()
+        seen_names: set[str] = set()
         resolved_output = output_dir.resolve()
         parent_output = (
             resolved_output.parent.parent
@@ -522,49 +605,79 @@ class WorkflowRunner:
             else None
         )
         for name in names:
-            if name in seen:
-                continue
-            seen.add(name)
-            candidate_path = Path(name).expanduser()
-            if (
-                candidate_path.is_absolute()
-                or len(candidate_path.parts) > 1
-                or (
-                    candidate_path.is_dir()
-                    and (
-                        candidate_path
-                        / WorkflowConfig.RUNTIME_DIR_NAME
-                        / WorkflowConfig.SESSION_RECORD_NAME
-                    ).is_file()
-                )
-            ):
-                ref_dir = candidate_path.resolve()
-                ref_record = (
-                    WorkflowRunner.runtime_directory(ref_dir) / WorkflowConfig.SESSION_RECORD_NAME
-                )
-                ref_label = ref_dir.name or name
-            else:
-                ref_label = name
-                ref_output_dir = resolve_session_storage(name, resolved_output)
-                ref_record = WorkflowRunner.session_record_path(ref_output_dir, name)
-                if not ref_record.is_file() and parent_output is not None:
-                    alt_output = resolve_session_storage(name, parent_output)
-                    alt_record = WorkflowRunner.session_record_path(alt_output, name)
-                    if alt_record.is_file():
-                        ref_output_dir = alt_output
-                        ref_record = alt_record
-                ref_dir = WorkflowRunner.session_directory(ref_output_dir, name).resolve()
-            if not ref_record.is_file():
-                raise ValueError(f"Referenced session {name!r} does not exist.")
-            rebase_relocated_session_directory(ref_dir, output_dir=ref_dir.parent)
             try:
-                WorkflowRunner.validate_reference_session_directory(ref_dir)
+                reference_label, reference_parent = resolve_cli_session_target(
+                    name,
+                    resolved_output,
+                    cache_dir=cache_dir,
+                    explicit_output_dir=explicit_output_dir,
+                    allow_new_directory=False,
+                    bind_storage=False,
+                    allow_bound_fallback=True,
+                )
+            except (OSError, ValueError, RuntimeError) as error:
+                raise ValueError(
+                    f"Referenced session {name!r} does not exist ({error})."
+                ) from error
+            reference_dir = WorkflowRunner.session_directory(
+                reference_parent, reference_label
+            ).resolve()
+            reference_record = (
+                WorkflowRunner.runtime_directory(reference_dir) / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            if not reference_record.is_file() and parent_output is not None:
+                try:
+                    fallback_label, fallback_parent = resolve_cli_session_target(
+                        name,
+                        parent_output,
+                        cache_dir=cache_dir,
+                        allow_new_directory=False,
+                        bind_storage=False,
+                        allow_bound_fallback=True,
+                    )
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                else:
+                    fallback_dir = WorkflowRunner.session_directory(
+                        fallback_parent, fallback_label
+                    ).resolve()
+                    fallback_record = (
+                        WorkflowRunner.runtime_directory(fallback_dir)
+                        / WorkflowConfig.SESSION_RECORD_NAME
+                    )
+                    if fallback_record.is_file():
+                        reference_label = fallback_label
+                        reference_dir = fallback_dir
+                        reference_record = fallback_record
+            if not reference_record.is_file():
+                raise ValueError(f"Referenced session {name!r} does not exist.")
+            if reference_dir in seen_directories:
+                continue
+            seen_directories.add(reference_dir)
+            unique_label = reference_label
+            if unique_label in seen_names:
+                parent_stem = reference_dir.parent.name.strip("._-")
+                if parent_stem and f"{parent_stem}-{reference_label}" not in seen_names:
+                    unique_label = f"{parent_stem}-{reference_label}"
+                else:
+                    suffix_index = 2
+                    while f"{reference_label}-{suffix_index}" in seen_names:
+                        suffix_index += 1
+                    unique_label = f"{reference_label}-{suffix_index}"
+            seen_names.add(unique_label)
+            rebase_relocated_session_directory(
+                reference_dir,
+                output_dir=reference_dir.parent,
+                cache_dir=cache_dir,
+            )
+            try:
+                WorkflowRunner.validate_reference_session_directory(reference_dir)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
                 raise ValueError(
                     f"Referenced session {name!r} uses an incompatible or corrupted format ({error}); "
-                    f"delete it with 'forersi delete --session {name}' or omit '--reference {name}'."
+                    f"delete it with 'forersi delete --session {reference_label}' or omit '--reference {name}'."
                 ) from error
-            resolved.append(ReferenceSession(name=ref_label, directory=ref_dir))
+            resolved.append(ReferenceSession(name=unique_label, directory=reference_dir))
         return tuple(resolved)
 
     @staticmethod
@@ -580,7 +693,10 @@ class WorkflowRunner:
         Returns `(observed_state, workflow_spec, merged_workflow_config, resolved_cache_dir)`.
         """
         session_root = record_path.parent.parent.resolve()
-        rebase_relocated_session_directory(record_path.parent.parent)
+        rebase_relocated_session_directory(
+            record_path.parent.parent,
+            cache_dir=default_cache_dir,
+        )
         record = json.loads(record_path.read_text(encoding="utf-8"))
         state = WorkflowRunner.observe_workflow_state(
             WorkflowState(record.get("state", WorkflowState.UNKNOWN)),
@@ -602,9 +718,10 @@ class WorkflowRunner:
         saved_task = record.get("task")
         resolved_task: Path | None = None
         if isinstance(saved_task, str) and saved_task:
-            candidate_task = Path(saved_task).expanduser()
+            rebased_internal_task = rebase_session_internal_path(saved_task, session_root)
+            candidate_task = Path(rebased_internal_task).expanduser()
             resolved_task = (
-                candidate_task
+                candidate_task.resolve()
                 if candidate_task.is_file()
                 else rebase_task_file_path(saved_task, session_root=session_root)
             )
@@ -615,15 +732,19 @@ class WorkflowRunner:
         )
         saved_cache = record.get("cache_dir")
         resolved_cache = fallback_cache
-        if "--cache-dir" not in supplied_options and isinstance(saved_cache, str) and saved_cache:
-            candidate_cache = Path(saved_cache).expanduser()
-            if candidate_cache.is_dir() and is_directory_usable_for_cache(candidate_cache):
-                resolved_cache = candidate_cache.resolve()
+        if (
+            "--cache-dir" not in supplied_options
+            and isinstance(saved_cache, str)
+            and saved_cache
+            and is_directory_usable_for_cache(saved_cache)
+        ):
+            resolved_cache = Path(saved_cache).expanduser().resolve()
         saved_refs = tuple(
             ref.name
             for ref in parse_saved_reference_sessions(
                 record.get("references"),
                 output_dir=session_root.parent,
+                session_root=session_root,
             )
         )
         merged = WorkflowConfig(
@@ -645,16 +766,6 @@ class WorkflowRunner:
                 overrides.max_attempts
                 if "--max-attempts" in supplied_options
                 else int(record.get("max_attempts", overrides.max_attempts))
-            ),
-            max_rounds_without_progress=(
-                overrides.max_rounds_without_progress
-                if "--max-rounds-without-progress" in supplied_options
-                else int(
-                    record.get(
-                        "max_rounds_without_progress",
-                        overrides.max_rounds_without_progress,
-                    )
-                )
             ),
             elastic_slots=(
                 overrides.elastic_slots
@@ -691,6 +802,7 @@ class WorkflowRunner:
         output_dir: Path,
         *,
         best_effort: bool = False,
+        allow_relocated_record: bool = False,
     ) -> WorkflowState | None:
         """Signal a running or standby workflow host to stop and wait until its cleanup finishes.
 
@@ -705,6 +817,7 @@ class WorkflowRunner:
                                            +-- STOP_TIMEOUT elapsed --> kill descendants, then the host
                 --> re-read runtime/workflow.json --> verify clean terminal state --> return final_state
         """
+        session_dir = WorkflowRunner.session_directory(output_dir, session_name)
         record_path = WorkflowRunner.session_record_path(output_dir, session_name)
         try:
             record = json.loads(record_path.read_text(encoding="utf-8"))
@@ -718,7 +831,12 @@ class WorkflowRunner:
             if best_effort:
                 return None
             raise ValueError(f"Workflow record for session {session_name!r} is malformed.")
-        if record.get("session_name") != session_name:
+        relocated = is_relocated_session_directory(session_dir, record)
+        if (
+            not allow_relocated_record
+            and not relocated
+            and record.get("session_name") != session_name
+        ):
             if not best_effort:
                 raise ValueError(f"Workflow record does not belong to session {session_name!r}.")
             return None
@@ -731,6 +849,29 @@ class WorkflowRunner:
             state = WorkflowState.UNKNOWN
         if state == WorkflowState.UNKNOWN and not best_effort:
             raise ValueError(f"Workflow session {session_name!r} has no known execution state.")
+
+        if relocated:
+            if best_effort:
+                return WorkflowState.STOPPED
+            settled_state = WorkflowState.STOPPED if state == WorkflowState.RUNNING else state
+            record_mutated = False
+            if record.get("session_name") != session_name:
+                record["session_name"] = session_name
+                record_mutated = True
+            if state == WorkflowState.RUNNING:
+                record["state"] = WorkflowState.STOPPED.value
+                record_mutated = True
+            for field_name in ("pid", "process_created_at", "standby_pid", "standby_created_at"):
+                if field_name in record:
+                    record.pop(field_name, None)
+                    record_mutated = True
+            if record_mutated:
+                write_private_text(record_path, json.dumps(record, indent=2) + "\n")
+            return settled_state
+
+        from forersi.workflow_runtimes.quota_recovery import stop_detached_recovery_helpers
+
+        stop_detached_recovery_helpers(session_dir)
 
         standby_pid = record.get("standby_pid")
         standby_created_at = record.get("standby_created_at")
@@ -752,6 +893,16 @@ class WorkflowRunner:
                 raise ValueError(f"Workflow session {session_name!r} has no valid host identity.")
             return None if state == WorkflowState.UNKNOWN else state
 
+        if any(pid == os.getpid() for pid, _ in targets):
+            raise RuntimeError("Cancel the local runner task instead of stopping its own host.")
+
+        stop_markers: list[Path] = []
+        for pid, _ in targets:
+            stop_marker = record_path.with_name(f".stop-{pid}")
+            with suppress(OSError):
+                write_private_text(stop_marker, "stop\n")
+                stop_markers.append(stop_marker)
+
         for pid, created_at in targets:
             try:
                 process = WorkflowRunner.matching_workflow_process(pid, created_at)
@@ -761,11 +912,7 @@ class WorkflowRunner:
                 ) from error
             if process is None:
                 continue
-            if pid == os.getpid():
-                raise RuntimeError("Cancel the local runner task instead of stopping its own host.")
-            if os.name == "nt":
-                write_private_text(record_path.with_name(f".stop-{pid}"), "stop\n")
-            else:
+            if os.name != "nt":
                 try:
                     process.terminate()
                 except psutil.NoSuchProcess:
@@ -811,11 +958,31 @@ class WorkflowRunner:
                 await asyncio.sleep(poll_interval)
                 poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
 
+        stop_detached_recovery_helpers(session_dir)
+
         if best_effort:
+            with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError):
+                if record_path.is_file():
+                    settled_record = json.loads(record_path.read_text(encoding="utf-8"))
+                    if isinstance(settled_record, dict) and (
+                        settled_record.get("state") == WorkflowState.RUNNING.value
+                        or "pid" in settled_record
+                        or "standby_pid" in settled_record
+                    ):
+                        if settled_record.get("state") == WorkflowState.RUNNING.value:
+                            settled_record["state"] = WorkflowState.STOPPED.value
+                        for field_name in (
+                            "pid",
+                            "process_created_at",
+                            "standby_pid",
+                            "standby_created_at",
+                        ):
+                            settled_record.pop(field_name, None)
+                        write_private_text(record_path, json.dumps(settled_record, indent=2) + "\n")
             return WorkflowState.STOPPED
 
         final_record = json.loads(record_path.read_text(encoding="utf-8"))
-        if final_record["session_name"] != session_name:
+        if not allow_relocated_record and final_record["session_name"] != session_name:
             raise RuntimeError(f"Workflow session {session_name!r} changed while stopping.")
         final_state = WorkflowRunner.observe_workflow_state(
             WorkflowState(final_record["state"]),
@@ -832,6 +999,9 @@ class WorkflowRunner:
             for field_name in ("standby_pid", "standby_created_at"):
                 final_record.pop(field_name, None)
             write_private_text(record_path, json.dumps(final_record, indent=2) + "\n")
+        for stop_marker in stop_markers:
+            with suppress(OSError):
+                stop_marker.unlink(missing_ok=True)
         return final_state
 
     @staticmethod
@@ -918,7 +1088,9 @@ class WorkflowRunner:
             prune_git_common_dir(common_dir)
         cache_root = (
             Path(saved_cache_dir).expanduser().resolve()
-            if isinstance(saved_cache_dir, str) and saved_cache_dir
+            if isinstance(saved_cache_dir, str)
+            and saved_cache_dir
+            and is_directory_usable_for_cache(saved_cache_dir)
             else resolve_project_path(Path("./cache"))
         )
         SharedCache(cache_root).prune_worktrees()
@@ -1103,6 +1275,7 @@ class WorkflowRunner:
 
         workflow_config = self.workflow.config
         task_store = getattr(self.workflow, "task", None)
+        has_revision_auto_resume = False
         if isinstance(task_store, Task):
             task_store.reload_external_revisions()
             if (current_revision := task_store.current_task) is not None:
@@ -1111,6 +1284,7 @@ class WorkflowRunner:
                 )
                 if revision_auto_resume is not None:
                     workflow_config.auto_resume_on_quota_reset = bool(revision_auto_resume)
+                    has_revision_auto_resume = True
                 revision_elastic = current_revision.task_submission.agent_team.elastic_slots
                 if revision_elastic is not None:
                     workflow_config.elastic_slots = bool(revision_elastic)
@@ -1120,19 +1294,24 @@ class WorkflowRunner:
             with suppress(OSError, UnicodeError, json.JSONDecodeError):
                 prior_stat = self.record_path.stat()
                 prior_raw = json.loads(self.record_path.read_text(encoding="utf-8"))
-                if isinstance(prior_raw, dict) and str(prior_raw.get("state") or "") != (
-                    WorkflowState.RUNNING.value
-                ):
-                    saved_paused_at = prior_raw.get("paused_at")
-                    if (
-                        isinstance(saved_paused_at, int | float)
-                        and not isinstance(saved_paused_at, bool)
-                        and math.isfinite(float(saved_paused_at))
-                        and float(saved_paused_at) > 0.0
+                if isinstance(prior_raw, dict):
+                    if not has_revision_auto_resume and (
+                        standby or process is None or self.workflow.standby
                     ):
-                        prior_paused_at = float(saved_paused_at)
-                    else:
-                        prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
+                        saved_auto_resume = prior_raw.get("auto_resume_on_quota_reset")
+                        if isinstance(saved_auto_resume, bool):
+                            workflow_config.auto_resume_on_quota_reset = saved_auto_resume
+                    if str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value:
+                        saved_paused_at = prior_raw.get("paused_at")
+                        if (
+                            isinstance(saved_paused_at, int | float)
+                            and not isinstance(saved_paused_at, bool)
+                            and math.isfinite(float(saved_paused_at))
+                            and float(saved_paused_at) > 0.0
+                        ):
+                            prior_paused_at = float(saved_paused_at)
+                        else:
+                            prior_paused_at = prior_stat.st_mtime_ns / 1_000_000_000.0
 
         record: dict[str, object] = {
             "session_name": self.session_name,
@@ -1142,7 +1321,6 @@ class WorkflowRunner:
             "entry_model": workflow_config.entry_model,
             "entry_effort": workflow_config.entry_effort,
             "max_attempts": workflow_config.max_attempts,
-            "max_rounds_without_progress": workflow_config.max_rounds_without_progress,
             "elastic_slots": workflow_config.elastic_slots,
             "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset,
             "task": str(workflow_config.task) if workflow_config.task is not None else None,
@@ -1154,8 +1332,8 @@ class WorkflowRunner:
             record["parent_node_id"] = self.parent_node_id
         if self.reference_sessions:
             record["references"] = [
-                {"name": ref.name, "directory": str(ref.directory)}
-                for ref in self.reference_sessions
+                {"name": reference.name, "directory": str(reference.directory)}
+                for reference in self.reference_sessions
             ]
         if state != WorkflowState.RUNNING:
             if self.workflow.stop_reason:
@@ -1180,16 +1358,30 @@ class WorkflowRunner:
             task_path=workflow_config.task,
             workflow_spec=self.workflow_spec,
         )
+        if state == WorkflowState.RUNNING and not standby and process is not None:
+            # Break import cycle with quota_recovery -> workflow_runtimes.
+            from forersi.workflow_runtimes.quota_recovery import (
+                spawn_detached_host_guardian,
+                stop_detached_recovery_helpers,
+            )
+
+            if workflow_config.auto_resume_on_quota_reset:
+                spawn_detached_host_guardian(self.session_name, self.session_dir)
+            else:
+                stop_detached_recovery_helpers(self.session_dir)
 
 
 def parse_saved_reference_sessions(
     raw: object,
     *,
     output_dir: Path | None = None,
+    prefer_sibling: bool = False,
+    session_root: Path | None = None,
 ) -> tuple[ReferenceSession, ...]:
     """Parse persisted `references` entries from `runtime/workflow.json` into live `ReferenceSession`s."""
     if not isinstance(raw, list):
         return ()
+    resolved_session_root = session_root.resolve() if session_root is not None else None
     parsed: list[ReferenceSession] = []
     for entry in raw:
         if not isinstance(entry, dict):
@@ -1197,9 +1389,41 @@ def parse_saved_reference_sessions(
         name = entry.get("name")
         directory = entry.get("directory")
         if isinstance(name, str) and name and isinstance(directory, str) and directory:
-            resolved_dir = Path(directory).expanduser().resolve()
-            if resolved_dir.is_dir():
+            sibling_dir = (output_dir / name).resolve() if output_dir is not None else None
+            resolved_dir = (
+                None if is_foreign_os_path(directory) else Path(directory).expanduser().resolve()
+            )
+            if (
+                prefer_sibling
+                and sibling_dir is not None
+                and sibling_dir.is_dir()
+                and sibling_dir != resolved_session_root
+            ):
+                parsed.append(ReferenceSession(name=name, directory=sibling_dir))
+            elif (
+                resolved_dir is not None
+                and resolved_dir.is_dir()
+                and resolved_dir != resolved_session_root
+            ):
                 parsed.append(ReferenceSession(name=name, directory=resolved_dir))
-            elif output_dir is not None and (output_dir / name).is_dir():
-                parsed.append(ReferenceSession(name=name, directory=(output_dir / name).resolve()))
+            elif (
+                sibling_dir is not None
+                and sibling_dir.is_dir()
+                and sibling_dir != resolved_session_root
+            ):
+                parsed.append(ReferenceSession(name=name, directory=sibling_dir))
+            else:
+                # Break import cycle with sessions.manager -> workflow_runner.
+                from forersi.sessions.manager import resolve_session_storage
+
+                fallback_root = (
+                    output_dir
+                    if output_dir is not None
+                    else (resolved_dir.parent if resolved_dir is not None else Path.cwd())
+                )
+                with suppress(OSError, sqlite3.Error):
+                    bound_root = resolve_session_storage(name, fallback_root).resolve()
+                    bound_dir = (bound_root / name).resolve()
+                    if bound_dir.is_dir() and bound_dir != resolved_session_root:
+                        parsed.append(ReferenceSession(name=name, directory=bound_dir))
     return tuple(parsed)

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -14,6 +15,7 @@ from forersi.agent_runtimes.pricing import ModelPricing, int_field
 from forersi.agent_runtimes.usage_store import (
     MemberAccumulator,
     MemberUsage,
+    can_use_claude_transcript_link,
     decode_member_entry,
     infer_role_name,
     iter_jsonl_dicts,
@@ -99,9 +101,9 @@ def collect_single_claude_member(
         with suppress(OSError, ValueError):
             for raw_line in history_entry.read_text(encoding="utf-8").splitlines():
                 if raw_line.strip():
-                    parsed_hist = json.loads(raw_line)
-                    if isinstance(parsed_hist, dict):
-                        bindings.append(parsed_hist)
+                    parsed_history = json.loads(raw_line)
+                    if isinstance(parsed_history, dict):
+                        bindings.append(parsed_history)
     if entry.is_file():
         with suppress(OSError, ValueError):
             raw_binding = json.loads(entry.read_text(encoding="utf-8"))
@@ -115,41 +117,58 @@ def collect_single_claude_member(
                 bindings.append(raw_scope)
 
     agent_proj_dir = claude_dir / "projects" / "agents" / member_stem
+    root_by_name: OrderedDict[str, Path] = OrderedDict()
     seen_root_paths: set[Path] = set()
-    root_transcripts: list[Path] = []
-    subagent_dirs: list[Path] = []
+    live_subagent_dirs: list[Path] = []
+    portable_subagent_dirs: list[Path] = []
     if agent_proj_dir.is_dir():
         for root_file in sorted(agent_proj_dir.glob("*.jsonl")):
             if root_file.is_file():
                 seen_root_paths.add(root_file.resolve())
-                root_transcripts.append(root_file)
+                root_by_name[root_file.name] = root_file
         for conv_subdir in sorted(agent_proj_dir.iterdir()):
             if conv_subdir.is_dir():
-                subagent_dirs.append(conv_subdir / "subagents")
+                portable_subagent_dirs.append(conv_subdir / "subagents")
     for binding in bindings:
         link = binding.get("transcript_link")
         if isinstance(link, str) and link:
             link_path = Path(link)
+            if not can_use_claude_transcript_link(link_path, claude_dir=claude_dir):
+                continue
             if link_path.is_file() and link_path.resolve() not in seen_root_paths:
                 seen_root_paths.add(link_path.resolve())
-                root_transcripts.append(link_path)
-            if isinstance(conv_id := binding.get("id"), str) and conv_id:
-                subagent_dirs.append(link_path.parent / conv_id / "subagents")
+                existing_root = root_by_name.get(link_path.name)
+                if existing_root is None:
+                    root_by_name[link_path.name] = link_path
+                else:
+                    with suppress(OSError):
+                        if link_path.stat().st_size > existing_root.stat().st_size:
+                            root_by_name[link_path.name] = link_path
+            if isinstance(conversation_id := binding.get("id"), str) and conversation_id:
+                live_subagent_dirs.append(link_path.parent / conversation_id / "subagents")
+    root_transcripts = list(root_by_name.values())
     if not root_transcripts:
         return None
 
-    seen_sub_paths: set[Path] = set()
+    seen_subagent_paths: set[Path] = set()
+    seen_subagent_logical_keys: set[tuple[str, str]] = set()
     subagent_transcripts: list[Path] = []
-    for sub_dir in subagent_dirs:
-        if not sub_dir.is_dir():
+    for subagents_directory in (*live_subagent_dirs, *portable_subagent_dirs):
+        if not subagents_directory.is_dir():
             continue
-        for sub_file in sorted(sub_dir.glob("*.jsonl")):
-            if not sub_file.is_file():
+        logical_conversation = subagents_directory.parent.name
+        for subagent_file in sorted(subagents_directory.glob("*.jsonl")):
+            if not subagent_file.is_file():
                 continue
-            resolved_sub = sub_file.resolve()
-            if resolved_sub not in seen_sub_paths:
-                seen_sub_paths.add(resolved_sub)
-                subagent_transcripts.append(sub_file)
+            resolved_subagent = subagent_file.resolve()
+            logical_key = (logical_conversation, subagent_file.name)
+            if (
+                resolved_subagent not in seen_subagent_paths
+                and logical_key not in seen_subagent_logical_keys
+            ):
+                seen_subagent_paths.add(resolved_subagent)
+                seen_subagent_logical_keys.add(logical_key)
+                subagent_transcripts.append(subagent_file)
 
     role = infer_role_name(agent, role_lookup)
     cache_key = (
@@ -219,7 +238,13 @@ def latest_claude_prompt_tokens(claude_dir: Path, stem: str) -> int:
     transcript = (
         owned
         if owned.is_file()
-        else (Path(link) if isinstance(link, str) and Path(link).is_file() else None)
+        else (
+            Path(link)
+            if isinstance(link, str)
+            and Path(link).is_file()
+            and can_use_claude_transcript_link(Path(link), claude_dir=claude_dir)
+            else None
+        )
     )
     if transcript is None:
         return 0

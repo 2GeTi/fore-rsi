@@ -100,6 +100,7 @@ class VerifierAgent(BaseAgent):
         assert candidate.exploration_id is not None
         item_id = candidate.exploration_id
         self.active_candidate_id = item_id
+        self.sync_accessible_directories()
         try:
             item_dir = target_pool.item_directory(item_id, candidate.name)
             record_path = (item_dir / candidate.exploration_record_path).resolve()

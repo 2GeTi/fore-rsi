@@ -55,9 +55,9 @@ ForeRSI 将团队编排逻辑与底层 Agent CLI、会话存储解耦。所有�
 | --- | --- | --- | --- |
 | `Coordinator` | `global` 入口工作组 | 解析 `--task` 或用户对话生成 `TaskRevision`，调控配额、预算与启停状态，下发指定探索方向。 | `submit_task`、`resume_workflow`、`stop_workflow`、`request_exploration_direction`、`relay_experiment_result`、`confirm_experiment_cleanup` |
 | `Explorer` | `explorers` 探索池 | 建立或从 `--reference` 继承 `#0` 基线；全程保持连续自动压缩对话跨节点积累认知，每个分支在独立 worktree 实现单一核心方案，实验异步返回后优先在原作者热会话分析结项，将指标突破或基座里程碑提请晋级 `mature`。 | `announce_exploration_focus`、`submit_exploration_item`、`submit_reference_adoption`、`report_no_viable_direction`、`switch_primary_parent`、`submit_exploration_update`、`submit_next_action` |
-| `Experimenter` | `experimenters` 实验池 | 开局现场调通资源锁、共享热环境、渐进快筛与运行手册，在连续对话中对排队分支做独立实验前预期评估与排序（含算力满载时的后台预筛），淘汰重复或低上限方案、退回启动报错分支、自主认领高预期实验、提前止损落后运行，并提交结构化测量报告。 | `assess_queued_experiment`、`claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report` |
+| `Experimenter` | `experimenters` 实验池 | 开局现场调通资源锁、共享热环境、渐进快筛与运行手册，并在后续轮次随前沿瓶颈变化持续迭代 `shared/` 快筛、微探针与评测基建；在连续对话中对排队分支做独立实验前预期评估与排序（含算力满载时的后台预筛），淘汰重复或低上限方案、退回启动报错分支、自主认领高预期实验、提前止损落后运行，并提交结构化测量报告。 | `assess_queued_experiment`、`claim_experiment`、`return_queued_experiment`、`set_experiment_resources`、`set_experiment_capacity`、`track_experiment`、`list_experiments`、`confirm_experiment_cleanup`、`submit_experiment_report` |
 | `Checker`（`sidecar-checker`） | `<session>/subworkflows/sidecar-checker/` | 对 `--reference` 迁入与 `#0` 基线执行一步独立盲审；对候选 `#1+` 执行两步校验（`Verifier` 在隔离工作区复现校验、1 轮快速弹回明显缺陷，干净候选批量汇入跨模型家族 `Checker` 全新上下文终审）。 | `submit_verification_probe`、`submit_publication_check`、`submit_reference_check` |
-| `Watchdog`（`sidecar-watchdog`） | `<session>/subworkflows/sidecar-watchdog/` | 在连续 `Auditor` 对话中按实质进展与停滞信号零空转唤醒，按 4 步状态机逐项执行（一手证据核查 `WatchdogEvidenceAudit` -> 四维动态诊断 `WatchdogDynamicsDiagnosis` -> 发现任一问题即深挖协同角色与早期节点 `WatchdogDeepIssueExcavation` -> 行动提交 `WatchdogAuditDecision`）；常规观察（`observe`）直接发布巡查报告、成员技术提醒与 `requested_directions`，涉及共享状态变更的干预（`intervene`）经独立 `Checker` 盲审通过后再生效。 | `submit_watchdog_evidence_audit`、`submit_watchdog_dynamics_diagnosis`、`submit_watchdog_deep_issue_excavation`、`stage_knowledge_intervention`、`submit_watchdog_audit`、`submit_intervention_check` |
+| `Watchdog`（`sidecar-watchdog`） | `<session>/subworkflows/sidecar-watchdog/` | 作为团队最高文件权限的战略大脑与质量门禁，在连续 `Auditor` 对话中拥有目标会话全目录（`shared/`、`knowledge_base/`、`workspaces/` 与 `.workflow-switch`）直接读写修改权限，按实质进展与停滞信号零空转唤醒并逐步执行 5 步状态机（一手证据与硬契约核查 `WatchdogEvidenceAudit` -> 外部前沿与理论上限对标 `WatchdogCeilingAndExternalBenchmark` -> 全局队列与深水区节奏诊断 `WatchdogDynamicsDiagnosis` -> 发现任一问题即深挖协同角色与早期节点 `WatchdogDeepIssueExcavation` -> 行动提交 `WatchdogAuditDecision`）；常规观察（`observe`）直接发布巡查报告、成员技术提醒与优先插队的 `requested_directions`，涉及直接文件修复（`modified_paths`）或状态变更的干预（`intervene`，含作废测量 `invalidate_measurements`、撤回问题里程碑 `demote_mature_nodes`、队列取消与配额调配）经独立 `Checker` 直读一手文件盲审通过后生效。 | `submit_watchdog_evidence_audit`、`submit_watchdog_ceiling_benchmark`、`submit_watchdog_dynamics_diagnosis`、`submit_watchdog_deep_issue_excavation`、`submit_watchdog_audit`、`submit_intervention_check` |
 
 #### 执行流程
 
@@ -94,9 +94,9 @@ flowchart TD
 
 1. 任务发布与在线修订：`Coordinator` 发布首版 `TaskRevision` 后，探索、实验、巡检与报告子流程并发启动。后续目标变更会实时通知在岗成员；仅调整配额或预算时写入收件箱，不打断在跑实验。
 2. 基线建立、连续会话与异步探索：首名 `Explorer` 从 `--reference` 迁入前沿节点，或登记 `#0` 优先送测并编写 `shared/target_profile.md`，同时放开 `explorers` 并发配额。每名 `Explorer` 全程保持一条连续自动压缩对话，在独立目录验证单一核心假设，提交 `experiment_spec` 后立即腾出槽位推进新方向，结果返回后优先回到原作者连续热会话结项，申请晋级 `mature` 时交由 `Checker` 终审。
-3. 开局链路调通、自主选单与前段止损：首名 `Experimenter` 开局先在真机调通资源锁、热复用与渐进快筛流程，随后在连续对话中对照待测队列自主选单认领实验。重复方案直接退回归档，启动报错直接弹回原作者热对话修复，运行中明显落后的分支提前终止并释放设备。
+3. 评测基建持续演进、自主选单与前段止损：首名 `Experimenter` 开局先现场调通资源锁、热复用与渐进快筛流程，后续轮次遇到新瓶颈或评测变慢时继续升级 `shared/` 快筛脚本与微探针，并在连续对话中对照待测队列自主选单认领实验。重复方案直接退回归档，启动报错直接弹回原作者热对话修复，运行中明显落后的分支提前终止并释放设备。
    退回实验被拒后，原负责人仍可重试。实验池会恢复对排队中和运行中实验的完成监听，并找回中断实验中通过校验的报告。复查超时不会打断当前轮次。连续两次停滞后，空闲同伴可在轮次间接管实验及其独占资源。资源在 `Experimenter` 确认释放前保持占用。清理待确认满十分钟会触发 `Watchdog` 复查，清理仍会继续。
-4. 实时报告与异常巡检：状态变更自动刷新 `report.md`、`frontier_brief.md` 与进展曲线。`Watchdog` 按异常信号与阶段进展唤醒，核查源码与原始对话、通过 `invalidate_measurements` 作废截断或不准确的测量、促成互补分支合流、调配配额并精简知识库。
+4. 实时报告与异常巡检：状态变更自动刷新 `report.md`、`frontier_brief.md` 与进展曲线。`Watchdog` 拥有目标会话全目录直接读写修改权限（涵盖 `shared/`、`knowledge_base/`、`workspaces/` 与 `.workflow-switch`），按异常信号与阶段进展唤醒，直读完整源码、`operator_intent.md` 与原始对话，对标外部最新方案与物理或设计上限，直接修复 `shared/` 评测脚本与 `knowledge_base/` 条目，通过 `invalidate_measurements` 作废截断或不准确的测量、通过 `demote_mature_nodes` 将违规或投机的 `mature` 节点撤回 `retired`，同时补齐空白子目标、促成互补分支合流并调配配额。
 
 ### 推理优化任务工作流（`task-inference`）
 
@@ -120,7 +120,7 @@ forersi --session sglang-throughput \
 位于 `forersi/workflows/sidecar/` 下的三款伴随工作流均可内嵌挂载或配合 `--reference` 独立启动：
 
 - `SidecarCheckerWorkflow`（`--workflow sidecar-checker`，位于 `forersi/workflows/sidecar/checker/`）：由任务工作流在 `<session>/subworkflows/sidecar-checker/` 按需挂载，结合隔离工作区 `Verifier` 一轮初筛与独立盲审 `Checker` 批量终审。
-- `SidecarWatchdogWorkflow`（`--workflow sidecar-watchdog`，位于 `forersi/workflows/sidecar/watchdog/`）：由任务工作流在 `<session>/subworkflows/sidecar-watchdog/` 挂载，通过 4 步 `Auditor` 诊断与深挖状态机结合 `observe` 巡查提醒与经 `Checker` 盲审把关的 `intervene` 状态干预。
+- `SidecarWatchdogWorkflow`（`--workflow sidecar-watchdog`，位于 `forersi/workflows/sidecar/watchdog/`）：由任务工作流在 `<session>/subworkflows/sidecar-watchdog/` 挂载（也可配合 `--reference` 独立运行），赋予 5 步 `Auditor` 战略对标与质量门禁状态机对目标会话全目录（`shared/`、`knowledge_base/`、`workspaces/` 与 `.workflow-switch`）的最高直接修改权限，结合 `observe` 巡查指引与经独立盲审 `Checker` 一手文件核证的 `intervene` 直接修复与状态干预。
 - `SidecarKnowledgeWorkflow`（`--workflow sidecar-knowledge`，位于 `forersi/workflows/sidecar/knowledge/`）：由 `Coordinator`、`Curator`、`Checker` 三角色协同，离线整理外部社区前沿方案，或将历史会话与工作流中的实战经验去重转正到正式 `knowledge_base/` 目录：
 
 ```bash
@@ -181,8 +181,14 @@ import asyncio
 from pathlib import Path
 from typing import Literal
 from forersi import (
-    AgentConfig, BaseAgent, BaseWorkflow, ExpectedToolCalls,
-    Workgroup, WorkflowConfig, WorkflowState, register_agent_tool,
+    AgentConfig,
+    BaseAgent,
+    BaseWorkflow,
+    ExpectedToolCalls,
+    Workgroup,
+    WorkflowConfig,
+    WorkflowState,
+    register_agent_tool,
 )
 
 
@@ -195,7 +201,9 @@ async def submit_draft(summary: str, *, author: "AuthorAgent") -> dict[str, obje
     return {"submitted": True}
 
 
-async def submit_verdict(approved: bool, summary: str, *, reviewer: "ReviewerAgent") -> dict[str, object]:
+async def submit_verdict(
+    approved: bool, summary: str, *, reviewer: "ReviewerAgent"
+) -> dict[str, object]:
     """Record whether the reviewed changes are approved and summarize findings."""
     reviewer.require_tool_submission("submit_verdict")
     reviewer.verdict = (approved, summary)
@@ -205,29 +213,59 @@ async def submit_verdict(approved: bool, summary: str, *, reviewer: "ReviewerAge
 class AuthorAgent(BaseAgent):
     role_name = "Author"
 
-    def __init__(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: "ReviewWorkflow") -> None:
+    def __init__(
+        self,
+        agent_name: str,
+        workgroup: Workgroup,
+        agent_config: AgentConfig,
+        *,
+        workflow: "ReviewWorkflow",
+    ) -> None:
         self.draft_ready = asyncio.Event()
         self.latest_summary = ""
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=[register_agent_tool(submit_draft, author=self)])
+        super().__init__(
+            agent_name,
+            workgroup,
+            agent_config,
+            workflow=workflow,
+            tools=[register_agent_tool(submit_draft, author=self)],
+        )
         self.system_prompt = "You are the Author. Implement the request or review feedback, then call submit_draft with a concise summary."
 
     async def revise(self, prompt: str) -> bool:
         self.draft_ready.clear()
-        return await self.request_submission(prompt, ExpectedToolCalls(step="draft", tools=frozenset({"submit_draft"})))
+        return await self.request_submission(
+            prompt, ExpectedToolCalls(step="draft", tools=frozenset({"submit_draft"}))
+        )
 
 
 class ReviewerAgent(BaseAgent):
     role_name = "Reviewer"
 
-    def __init__(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: "ReviewWorkflow") -> None:
+    def __init__(
+        self,
+        agent_name: str,
+        workgroup: Workgroup,
+        agent_config: AgentConfig,
+        *,
+        workflow: "ReviewWorkflow",
+    ) -> None:
         self.verdict: tuple[bool, str] | None = None
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=[register_agent_tool(submit_verdict, reviewer=self)])
+        super().__init__(
+            agent_name,
+            workgroup,
+            agent_config,
+            workflow=workflow,
+            tools=[register_agent_tool(submit_verdict, reviewer=self)],
+        )
         self.system_prompt = "You are the Reviewer. Inspect the workspace diff and tests, then call submit_verdict with your decision."
 
     async def review(self, summary: str) -> tuple[bool, str] | None:
         self.verdict = None
         prompt = f"Review the current workspace changes.\n\nAuthor summary:\n{summary}"
-        ok = await self.request_submission(prompt, ExpectedToolCalls(step="review", tools=frozenset({"submit_verdict"})))
+        ok = await self.request_submission(
+            prompt, ExpectedToolCalls(step="review", tools=frozenset({"submit_verdict"}))
+        )
         return self.verdict if ok else None
 
 
@@ -235,17 +273,27 @@ class ReviewWorkflow(BaseWorkflow):
     workflow_name = "code-review"
     agent_roles = {AuthorAgent.role_name: AuthorAgent, ReviewerAgent.role_name: ReviewerAgent}
 
-    def __init__(self, config: WorkflowConfig, session_directory: Path, *, cache_directory: Path | None = None) -> None:
+    def __init__(
+        self,
+        config: WorkflowConfig,
+        session_directory: Path,
+        *,
+        cache_directory: Path | None = None,
+    ) -> None:
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.review_log = session_directory / "latest_review.md"
         self.checkpoint_file = self.workflow_runtime_directory / "checkpoint.json"
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         author = await self.start_entry_agent(AuthorAgent, workspace_id)
-        review_group = await self.workgroups.create(workspace_id=workspace_id, agents=(ReviewerAgent,))
+        review_group = await self.workgroups.create(
+            workspace_id=workspace_id, agents=(ReviewerAgent,)
+        )
         reviewer = review_group.member(ReviewerAgent)
         if self.config.task is not None:
-            if not await author.revise(f"Implement the task in {self.config.task} and call submit_draft."):
+            if not await author.revise(
+                f"Implement the task in {self.config.task} and call submit_draft."
+            ):
                 return WorkflowState.STOPPED
         else:
             await author.draft_ready.wait()
@@ -258,7 +306,9 @@ class ReviewWorkflow(BaseWorkflow):
             self.review_log.write_text(summary + "\n", encoding="utf-8")
             if approved:
                 return None
-            if not await author.revise(f"Address this review feedback and call submit_draft:\n\n{summary}"):
+            if not await author.revise(
+                f"Address this review feedback and call submit_draft:\n\n{summary}"
+            ):
                 return WorkflowState.STOPPED
         return WorkflowState.STOPPED
 ```

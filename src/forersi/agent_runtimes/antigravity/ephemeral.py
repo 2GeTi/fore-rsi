@@ -36,7 +36,6 @@ from .usage import discover_agy_descendant_ids, find_agy_transcript
 
 __all__ = [
     "delete_agy_conversations",
-    "parse_agy_ephemeral_output",
     "run_agy_ephemeral_subagent",
 ]
 
@@ -50,6 +49,7 @@ async def run_agy_ephemeral_subagent(
     model_args: Sequence[str],
     environment: Mapping[str, str],
     timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+    extra_directories: Sequence[Path] = (),
 ) -> EphemeralSubagentResult:
     """Execute `agy --print --output-format json` and remove transient host conversation files.
 
@@ -124,6 +124,18 @@ async def run_agy_ephemeral_subagent(
             current_path = env.get("PATH", "")
             env["PATH"] = f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
 
+        add_dir_args: list[str] = []
+        for directory in dict.fromkeys(
+            (
+                ephemeral_ws.resolve(),
+                *(
+                    Path(item).expanduser().resolve()
+                    for item in extra_directories
+                    if Path(item).exists()
+                ),
+            )
+        ):
+            add_dir_args.extend(["--add-dir", str(directory)])
         cmd = [
             str(executable),
             f"--print={prompt}",
@@ -131,8 +143,7 @@ async def run_agy_ephemeral_subagent(
             "json",
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
-            "--add-dir",
-            str(ephemeral_ws),
+            *add_dir_args,
             "--settings",
             str(settings_path),
             *model_args,
@@ -194,6 +205,7 @@ def delete_agy_conversations(
     agy_dir: Path | None = None,
 ) -> None:
     """Delete Antigravity `.db`/`.pb` files, `brain/<uuid>` links/trees, and SQLite summary rows."""
+    # Break import cycle with `.record_file` -> `.usage`.
     from .record_file import remove_agy_brain_entry
 
     session_ids: set[str] = set()

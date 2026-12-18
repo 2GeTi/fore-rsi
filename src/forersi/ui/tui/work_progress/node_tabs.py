@@ -93,7 +93,7 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
             label_style="dim",
             value_style=COLOR_GREEN,
         )
-    if item.branch_stop_reason and (cleaned_stop := format_branch_stop_reason(details, item)):
+    if item.branch_stop_reason and (cleaned_stop := format_branch_stop_reason(item)):
         append_meta_line(
             meta_callout,
             app.tr("Branch stop reason"),
@@ -992,13 +992,7 @@ def format_experiment_timing(details: ProgressDetails, item: ExplorationItem) ->
     return " · ".join(parts) if parts else None
 
 
-NO_PROGRESS_STREAK_RE = re.compile(
-    r"^(\d+)\s+consecutive rounds without progress(?::\s*(.*))?$",
-    flags=re.IGNORECASE,
-)
-
-
-def format_branch_stop_reason(details: ProgressDetails, item: ExplorationItem) -> str:
+def format_branch_stop_reason(item: ExplorationItem) -> str:
     """Format `item.branch_stop_reason` concisely without repeating `item.analysis_summary`."""
     raw = " ".join((item.branch_stop_reason or "").split())
     if not raw:
@@ -1006,13 +1000,6 @@ def format_branch_stop_reason(details: ProgressDetails, item: ExplorationItem) -
     summary = " ".join((item.analysis_summary or "").split())
     if summary and raw == summary:
         return ""
-    if match := NO_PROGRESS_STREAK_RE.match(raw):
-        count = int(match.group(1))
-        tail = (match.group(2) or "").strip()
-        prefix = details.app.tr("{count} consecutive rounds without progress").format(count=count)
-        if not tail or (summary and tail == summary):
-            return prefix
-        return f"{prefix}: {tail}"
     if summary and raw.endswith(summary):
         trimmed = raw[: -len(summary)].rstrip(" :—–-")
         return trimmed

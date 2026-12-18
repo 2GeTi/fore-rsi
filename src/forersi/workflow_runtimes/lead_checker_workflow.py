@@ -23,7 +23,7 @@ from typing import Any, ClassVar, Literal, cast
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
@@ -47,6 +47,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import rebase_session_internal_path
 from forersi.workflow_runtimes.task import Task, TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -674,7 +675,31 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             and saved_number > 0
         ):
             review_number = saved_number
-            review_path = Path(saved_path)
+            reports_store = WatchdogReports(self.session_directory)
+            rebased_candidate = Path(
+                rebase_session_internal_path(
+                    saved_path,
+                    self.session_directory,
+                    include_watchdog_reports=True,
+                )
+            )
+            try:
+                is_local_report = rebased_candidate.resolve().is_relative_to(
+                    reports_store.directory.resolve()
+                )
+            except OSError:
+                is_local_report = False
+            if is_local_report:
+                rebased_candidate.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                review_path = rebased_candidate
+            else:
+                review_path = reports_store.start_review(agent.agent_name, review_number)
+            if str(review_path) != saved_path:
+                saved_cycle[path_key] = str(review_path)
+                self.persist_cycle_step(
+                    saved_cycle,
+                    expected_steering_revision=started_steering_revision,
+                )
         else:
             review_number = next_review_number
             review_path = WatchdogReports(self.session_directory).start_review(
@@ -789,7 +814,10 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
                 if not separator or workgroup_name == self.config.GLOBAL_WORKGROUP_NAME
                 else self.workgroups.ensure(workgroup_name)
             )
-            group.retired_records[member_name] = tuple(Path(record_path) for record_path in paths)
+            group.retired_records[member_name] = tuple(
+                Path(rebase_session_internal_path(record_path, self.session_directory))
+                for record_path in paths
+            )
         self.workgroups.restore_pending_inboxes(self.checkpoint.pending_agent_inboxes)
         self.after_checkpoint_restored()
 
@@ -879,12 +907,25 @@ class ResumableCycleSession:
         if cache_key is not None:
             raw_cached = self.saved_cycle.get(cache_key)
             if isinstance(raw_cached, dict):
-                restored = model_cls.model_validate(raw_cached)
-                if on_restored is not None:
-                    replaced = on_restored(restored)
-                    if replaced is not None:
-                        restored = replaced
-                return restored
+                try:
+                    restored = model_cls.model_validate(raw_cached)
+                    if on_restored is not None:
+                        replaced = on_restored(restored)
+                        if replaced is not None:
+                            restored = replaced
+                    return restored
+                except (ValidationError, ToolError) as error:
+                    logger.warning(
+                        "Evicting stale cached cycle step {} on {}: {}",
+                        cache_key,
+                        self.agent.get_full_name(),
+                        error,
+                    )
+                    self.saved_cycle.pop(cache_key, None)
+                    self.workflow.persist_cycle_step(
+                        self.saved_cycle,
+                        expected_steering_revision=self.started_steering_revision,
+                    )
         prompt = self.prefix_user_header_once(
             self.workflow.render_role_prompt(template, dict(context))
         )

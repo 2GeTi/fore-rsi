@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .agents.auditor.tools import (
+        MatureNodeDemotionSpec,
         MeasurementInvalidationSpec,
         QueuedExperimentCancellationSpec,
         WatchdogAuditDecision,
@@ -24,6 +25,7 @@ __all__ = [
     "PACKAGE_DIR",
     "PROMPTS_DIR",
     "InterventionCheckDecision",
+    "MatureNodeDemotionSpec",
     "MeasurementInvalidationSpec",
     "QueuedExperimentCancellationSpec",
     "SidecarWatchdogWorkflow",
@@ -47,6 +49,7 @@ def __getattr__(name: str) -> object:
 
         return InterventionCheckDecision
     if name in (
+        "MatureNodeDemotionSpec",
         "MeasurementInvalidationSpec",
         "QueuedExperimentCancellationSpec",
         "WatchdogAuditDecision",

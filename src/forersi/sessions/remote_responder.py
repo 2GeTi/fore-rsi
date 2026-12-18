@@ -83,6 +83,10 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
         ".chart_cache",
         "scratch",
         "browser_sandbox",
+        "pending_audit_baseline",
+        "portable_workflow",
+        "portable_active_workflow",
+        "ephemeral_subagents",
         "__pycache__",
         ".git",
         ".pytest_cache",
@@ -188,7 +192,10 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
         return
 
     if mode == "resume_and_stream":
-        _, effective_state, _ = reconcile_remote_workflow_record(read_json_dictionary(record_file))
+        _, effective_state, _ = reconcile_remote_workflow_record(
+            read_json_dictionary(record_file),
+            session_directory=session_directory,
+        )
         if effective_state != "running":
             completed = subprocess.run(
                 build_remote_forersi_cli_command(
@@ -293,6 +300,9 @@ def collect_session_delta(
     """Scan `session_directory` and external Codex rollouts, returning compressed delta updates."""
     updates: dict[str, str] = {}
     current_paths: set[str] = set()
+    rollout_files, history_payloads = collect_codex_virtual_entries(
+        session_directory, codex_rollout_cache
+    )
 
     for walk_root, directory_names, file_names in os.walk(session_directory):
         if Path(walk_root).name == "workflow_archive":
@@ -306,13 +316,15 @@ def collect_session_delta(
             relative_path = (relative_root / file_name) if relative_root.parts else Path(file_name)
             if not should_sync_relative_path(relative_path.parts):
                 continue
+            relative_posix = relative_path.as_posix()
+            if relative_posix in rollout_files:
+                continue
             full_path = Path(walk_root) / file_name
             try:
                 file_stat = full_path.stat()
             except OSError:
                 continue
             signature = build_file_signature(full_path, relative_path.parts, file_stat)
-            relative_posix = relative_path.as_posix()
             current_paths.add(relative_posix)
             if known_signatures.get(relative_posix) == signature:
                 continue
@@ -337,9 +349,6 @@ def collect_session_delta(
                 zlib.compress(payload_bytes, level=3)
             ).decode("ascii")
 
-    rollout_files, history_payloads = collect_codex_virtual_entries(
-        session_directory, codex_rollout_cache
-    )
     for virtual_history_posix, history_bytes in history_payloads.items():
         history_signature = (len(history_bytes), zlib.crc32(history_bytes))
         current_paths.add(virtual_history_posix)
@@ -351,8 +360,6 @@ def collect_session_delta(
         ).decode("ascii")
 
     for virtual_posix, rollout_path in rollout_files.items():
-        if virtual_posix in current_paths:
-            continue
         try:
             rollout_stat = rollout_path.stat()
         except OSError:
@@ -389,7 +396,12 @@ def collect_codex_virtual_entries(
                 if child_directory.is_dir():
                     workflow_roots.append(child_directory)
 
-    indexed_homes, indexed_workflow_members, indexed_workflow_subagents = read_remote_codex_index()
+    (
+        owned_homes,
+        thread_owners,
+        indexed_workflow_members,
+        indexed_workflow_subagents,
+    ) = read_remote_codex_index()
     default_codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
     now_monotonic = time.monotonic()
     rollout_entries: dict[str, Path] = {}
@@ -398,8 +410,14 @@ def collect_codex_virtual_entries(
     for workflow_root in workflow_roots:
         codex_directory = workflow_root / "runtime" / "harnesses" / "codex"
         workflow_keys = {str(workflow_root), str(workflow_root.resolve())}
+        owns_native_storage = not is_remote_relocated_session_directory(
+            workflow_root,
+            read_json_dictionary(workflow_root / "runtime" / "workflow.json") or {},
+        )
         matched_member_threads: dict[str, list[str]] = {}
         matched_subagent_threads: dict[str, list[str]] = {}
+        owned_indexed_threads: set[str] = set()
+        active_id_file_threads: set[str] = set()
         discovered_thread_ids: list[str] = []
 
         if codex_directory.is_dir():
@@ -446,19 +464,17 @@ def collect_codex_virtual_entries(
                         encoding="utf-8", errors="replace"
                     ).splitlines():
                         thread_id = raw_line.strip()
-                        if (
-                            thread_id
-                            and "/" not in thread_id
-                            and "\\" not in thread_id
-                            and thread_id not in discovered_thread_ids
-                        ):
-                            discovered_thread_ids.append(thread_id)
+                        if thread_id and "/" not in thread_id and "\\" not in thread_id:
+                            active_id_file_threads.add(thread_id)
+                            if thread_id not in discovered_thread_ids:
+                                discovered_thread_ids.append(thread_id)
 
         for (indexed_workflow, member_name), thread_list in indexed_workflow_members.items():
             if indexed_workflow in workflow_keys and member_name.startswith("member-"):
                 stem = member_name.split(".", 1)[0]
                 bucket = matched_member_threads.setdefault(stem, [])
                 for item_id in thread_list:
+                    owned_indexed_threads.add(item_id)
                     if item_id not in bucket:
                         bucket.append(item_id)
         for (indexed_workflow, member_name), thread_list in indexed_workflow_subagents.items():
@@ -466,6 +482,7 @@ def collect_codex_virtual_entries(
                 stem = member_name.split(".", 1)[0]
                 bucket = matched_subagent_threads.setdefault(stem, [])
                 for item_id in thread_list:
+                    owned_indexed_threads.add(item_id)
                     if item_id not in bucket:
                         bucket.append(item_id)
 
@@ -501,24 +518,61 @@ def collect_codex_virtual_entries(
         for thread_id in discovered_thread_ids:
             if "/" in thread_id or "\\" in thread_id:
                 continue
-            cached_entry = codex_rollout_cache.get(thread_id)
+            is_foreign_thread = any(
+                owner not in workflow_keys for owner in thread_owners.get(thread_id, ())
+            )
+            owned_home = next(
+                (
+                    owned_homes[(workflow_key, thread_id)]
+                    for workflow_key in workflow_keys
+                    if (workflow_key, thread_id) in owned_homes
+                ),
+                None,
+            )
+            can_probe_native = (
+                owns_native_storage
+                and not is_foreign_thread
+                and (
+                    owned_home is not None
+                    or thread_id in owned_indexed_threads
+                    or thread_id in active_id_file_threads
+                )
+            )
+            cache_key = f"{relative_codex_posix}:{thread_id}"
+            cached_entry = codex_rollout_cache.get(cache_key)
             rollout_file: Path | None = None
             if cached_entry is not None:
                 cached_path, checked_at = cached_entry
                 if cached_path is not None and cached_path.is_file():
-                    rollout_file = cached_path
+                    cached_is_local_snapshot = codex_directory.is_dir() and remote_path_is_inside(
+                        cached_path, codex_directory
+                    )
+                    if not (
+                        cached_is_local_snapshot
+                        and can_probe_native
+                        and (
+                            thread_id in active_id_file_threads
+                            or now_monotonic - checked_at >= CODEX_MISSING_ROLLOUT_RECHECK_SECONDS
+                        )
+                    ):
+                        rollout_file = cached_path
                 elif now_monotonic - checked_at < CODEX_MISSING_ROLLOUT_RECHECK_SECONDS:
                     continue
             if rollout_file is None:
                 search_homes: list[Path] = []
-                if thread_id in indexed_homes:
-                    search_homes.append(indexed_homes[thread_id])
+                if owned_home is not None and owns_native_storage and not is_foreign_thread:
+                    search_homes.append(owned_home)
+                if (
+                    owns_native_storage
+                    and not is_foreign_thread
+                    and (thread_id in owned_indexed_threads or thread_id in active_id_file_threads)
+                    and default_codex_home not in search_homes
+                ):
+                    search_homes.append(default_codex_home)
                 if codex_directory.is_dir() and codex_directory not in search_homes:
                     search_homes.append(codex_directory)
-                if default_codex_home not in search_homes:
-                    search_homes.append(default_codex_home)
                 rollout_file = locate_remote_codex_rollout(thread_id, search_homes)
-                codex_rollout_cache[thread_id] = (rollout_file, now_monotonic)
+                codex_rollout_cache[cache_key] = (rollout_file, now_monotonic)
             if rollout_file is not None:
                 virtual_posix = f"{relative_codex_posix}/sessions/{rollout_file.name}"
                 rollout_entries[virtual_posix] = rollout_file
@@ -526,15 +580,17 @@ def collect_codex_virtual_entries(
 
 
 def read_remote_codex_index() -> tuple[
-    dict[str, Path],
+    dict[tuple[str, str], Path],
+    dict[str, set[str]],
     dict[tuple[str, str], list[str]],
     dict[tuple[str, str], list[str]],
 ]:
-    """Read `thread_id -> codex_home`, parent member threads, and subagent threads from SQLite."""
+    """Read `(workflow, thread_id) -> codex_home`, thread owners, parent member threads, and subagent threads."""
     session_index_file = remote_user_state_directory() / "sessions.sqlite3"
     if not session_index_file.is_file():
-        return {}, {}, {}
-    homes: dict[str, Path] = {}
+        return {}, {}, {}, {}
+    owned_homes: dict[tuple[str, str], Path] = {}
+    thread_owners: dict[str, set[str]] = {}
     workflow_members: dict[tuple[str, str], list[str]] = {}
     workflow_subagents: dict[tuple[str, str], list[str]] = {}
     with suppress(Exception):
@@ -545,53 +601,102 @@ def read_remote_codex_index() -> tuple[
                     for workflow_path, member_name, thread_id, codex_home in connection.execute(
                         f"SELECT workflow, member, thread_id, codex_home FROM {table_name} ORDER BY rowid ASC"
                     ):
-                        if thread_id and codex_home:
-                            homes[str(thread_id)] = Path(str(codex_home))
-                        if workflow_path and member_name and thread_id:
-                            bucket = workflow_members.setdefault(
-                                (str(workflow_path), str(member_name)), []
-                            )
-                            clean_id = str(thread_id)
-                            if clean_id not in bucket:
-                                bucket.append(clean_id)
+                        clean_workflow = str(workflow_path or "")
+                        clean_id = str(thread_id or "")
+                        resolved_owner: str | None = None
+                        if clean_workflow and clean_id:
+                            canonical_owner = clean_workflow
+                            with suppress(OSError):
+                                resolved_owner = str(Path(clean_workflow).resolve())
+                                canonical_owner = resolved_owner
+                                if codex_home:
+                                    owned_homes[(resolved_owner, clean_id)] = Path(str(codex_home))
+                            thread_owners.setdefault(clean_id, set()).add(canonical_owner)
+                            if codex_home:
+                                owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
+                        if clean_workflow and member_name and clean_id:
+                            for workflow_key in (
+                                (clean_workflow, resolved_owner)
+                                if resolved_owner and resolved_owner != clean_workflow
+                                else (clean_workflow,)
+                            ):
+                                bucket = workflow_members.setdefault(
+                                    (workflow_key, str(member_name)), []
+                                )
+                                if clean_id not in bucket:
+                                    bucket.append(clean_id)
             with suppress(sqlite3.Error):
                 for workflow_path, member_name, thread_id, codex_home in connection.execute(
                     "SELECT workflow, member, thread_id, codex_home "
                     "FROM codex_subagent_threads ORDER BY rowid ASC"
                 ):
-                    if thread_id and codex_home:
-                        homes[str(thread_id)] = Path(str(codex_home))
-                    if workflow_path and member_name and thread_id:
-                        bucket = workflow_subagents.setdefault(
-                            (str(workflow_path), str(member_name)), []
-                        )
-                        clean_id = str(thread_id)
-                        if clean_id not in bucket:
-                            bucket.append(clean_id)
+                    clean_workflow = str(workflow_path or "")
+                    clean_id = str(thread_id or "")
+                    resolved_owner = None
+                    if clean_workflow and clean_id:
+                        canonical_owner = clean_workflow
+                        with suppress(OSError):
+                            resolved_owner = str(Path(clean_workflow).resolve())
+                            canonical_owner = resolved_owner
+                            if codex_home:
+                                owned_homes[(resolved_owner, clean_id)] = Path(str(codex_home))
+                        thread_owners.setdefault(clean_id, set()).add(canonical_owner)
+                        if codex_home:
+                            owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
+                    if clean_workflow and member_name and clean_id:
+                        for workflow_key in (
+                            (clean_workflow, resolved_owner)
+                            if resolved_owner and resolved_owner != clean_workflow
+                            else (clean_workflow,)
+                        ):
+                            bucket = workflow_subagents.setdefault(
+                                (workflow_key, str(member_name)), []
+                            )
+                            if clean_id not in bucket:
+                                bucket.append(clean_id)
         finally:
             connection.close()
-    return homes, workflow_members, workflow_subagents
+    return owned_homes, thread_owners, workflow_members, workflow_subagents
 
 
 def locate_remote_codex_rollout(thread_id: str, search_homes: Sequence[Path]) -> Path | None:
-    """Locate the newest uncompressed `rollout-*-<thread_id>*.jsonl` file across `search_homes`."""
+    """Locate the newest uncompressed `rollout-*-<thread_id>*.jsonl` file across `search_homes`.
+
+    On equal `(mtime_ns, file_size)` (for example right after per-turn `shutil.copy2` mirrors a
+    live `CODEX_HOME` rollout into `runtime/harnesses/codex/sessions/`), earlier `search_homes`
+    (live external `owned_home` / `default_codex_home`) take precedence over the local snapshot.
+    """
     pattern = f"rollout-*-{thread_id}*.jsonl"
-    candidates: list[Path] = []
-    for home_directory in search_homes:
+    candidates: list[tuple[int, Path]] = []
+    for home_index, home_directory in enumerate(search_homes):
         sessions_root = home_directory / "sessions"
         if sessions_root.is_dir():
             with suppress(OSError):
                 candidates.extend(
-                    match for match in sessions_root.rglob(pattern) if match.is_file()
+                    (home_index, match)
+                    for match in sessions_root.rglob(pattern)
+                    if match.is_file()
                 )
         archived_root = home_directory / "archived_sessions"
         if archived_root.is_dir():
             with suppress(OSError):
-                candidates.extend(match for match in archived_root.glob(pattern) if match.is_file())
+                candidates.extend(
+                    (home_index, match)
+                    for match in archived_root.glob(pattern)
+                    if match.is_file()
+                )
     if not candidates:
         return None
-    candidates.sort(key=lambda item: item.stat().st_mtime if item.is_file() else 0.0)
-    return candidates[-1]
+
+    def candidate_sort_key(entry: tuple[int, Path]) -> tuple[int, int, int]:
+        home_index, candidate_path = entry
+        with suppress(OSError):
+            candidate_stat = candidate_path.stat()
+            return (candidate_stat.st_mtime_ns, candidate_stat.st_size, -home_index)
+        return (0, 0, -home_index)
+
+    candidates.sort(key=candidate_sort_key)
+    return candidates[-1][1]
 
 
 def is_syncable_directory_name(directory_name: str) -> bool:
@@ -632,7 +737,8 @@ def build_file_signature(
                 parts.extend([wal_stat.st_mtime_ns, wal_stat.st_size])
     elif is_workflow_record_relative_parts(relative_parts):
         _, effective_state, standby_live = reconcile_remote_workflow_record(
-            read_json_dictionary(full_path)
+            read_json_dictionary(full_path),
+            session_directory=full_path.parent.parent,
         )
         parts.extend(
             [
@@ -656,7 +762,10 @@ def read_syncable_file_bytes(
             raw_record = read_json_dictionary(full_path)
             if not raw_record:
                 return full_path.read_bytes() if file_size <= MAX_SYNCED_FILE_BYTES else None
-            reconciled_record, _, _ = reconcile_remote_workflow_record(raw_record)
+            reconciled_record, _, _ = reconcile_remote_workflow_record(
+                raw_record,
+                session_directory=full_path.parent.parent,
+            )
             return (json.dumps(reconciled_record, indent=2, ensure_ascii=False) + "\n").encode(
                 "utf-8"
             )
@@ -694,6 +803,7 @@ def should_sync_relative_path(relative_parts: Sequence[str]) -> bool:
         return False
     return not (
         file_name in EXCLUDED_FILE_NAMES
+        or (file_name.startswith("workflow.") and file_name.endswith(".log"))
         or file_name.startswith(".")
         or file_name.endswith(EXCLUDED_SUFFIXES)
     )
@@ -719,7 +829,8 @@ def handle_remote_control_command(
     if command_kind == "stop_request":
         stop_mode = "finish" if command_message.get("mode") == "finish" else "pause"
         _, effective_state, standby_live = reconcile_remote_workflow_record(
-            read_json_dictionary(record_file)
+            read_json_dictionary(record_file),
+            session_directory=target_workflow_dir,
         )
         if stop_mode == "finish" and effective_state != "running" and not standby_live:
             finalized = subprocess.run(
@@ -757,7 +868,10 @@ def handle_remote_control_command(
                 target_workflow_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode()
             )
     elif command_kind == "resume_request":
-        _, _, standby_live = reconcile_remote_workflow_record(read_json_dictionary(record_file))
+        _, _, standby_live = reconcile_remote_workflow_record(
+            read_json_dictionary(record_file),
+            session_directory=target_workflow_dir,
+        )
         if standby_live:
             write_atomic_remote_bytes(
                 target_workflow_dir / "runtime" / ".resume-request", b"resume\n"
@@ -852,7 +966,10 @@ def apply_remote_workflow_preferences(
     with suppress(OSError):
         prior_stat = record_file.stat()
     parsed_record = read_json_dictionary(record_file)
-    _, effective_state, _ = reconcile_remote_workflow_record(parsed_record)
+    _, effective_state, _ = reconcile_remote_workflow_record(
+        parsed_record,
+        session_directory=record_file.parent.parent,
+    )
     auto_resume_changed = False
     changed = False
     if parsed_record:
@@ -882,14 +999,24 @@ def apply_remote_workflow_preferences(
                 json.dumps(parsed_record, indent=2, ensure_ascii=False) + "\n"
             ).encode("utf-8")
             write_atomic_remote_bytes(record_file, encoded_record)
-            if prior_stat is not None:
+            if prior_stat is not None and effective_state != "running":
                 with suppress(OSError):
                     os.utime(record_file, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
 
     should_sync_quota_watcher = (
         isinstance(auto_resume, bool)
         and session_directory.parent.name != "subworkflows"
-        and (auto_resume_changed or (auto_resume and effective_state != "running"))
+        and (
+            auto_resume_changed
+            or (auto_resume and effective_state != "running")
+            or (
+                not auto_resume
+                and any(
+                    (session_directory / "runtime" / lock_name).is_file()
+                    for lock_name in (".host-guardian.json", ".quota-auto-resume.json")
+                )
+            )
+        )
     )
     if should_sync_quota_watcher:
         remote_python = discover_remote_forersi_python()
@@ -912,19 +1039,324 @@ def apply_remote_workflow_preferences(
             )
 
 
+def is_remote_relocated_session_directory(
+    session_directory: Path,
+    raw_record: Mapping[str, object],
+) -> bool:
+    """Return whether `session_directory` on the remote host is an unrebased copy or relocated folder."""
+    resolved = session_directory.resolve()
+    is_subworkflow = resolved.parent.name == "subworkflows"
+    root_session = resolved.parent.parent if is_subworkflow else resolved
+    current_hostname = (
+        os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "")
+    )
+    probe_roots = (resolved, root_session) if is_subworkflow else (resolved,)
+    has_root_marker = False
+    for root in probe_roots:
+        marker_data = read_json_dictionary(root / "runtime" / ".host-location.json")
+        if marker_data and isinstance(marker_data.get("host_location"), str):
+            if root == root_session:
+                has_root_marker = True
+            if marker_data["host_location"] != f"{current_hostname}:{root}":
+                return True
+    root_record = (
+        read_json_dictionary(root_session / "runtime" / "workflow.json") or {}
+        if is_subworkflow
+        else raw_record
+    )
+    saved_name = root_record.get("session_name")
+    if isinstance(saved_name, str) and saved_name and saved_name != root_session.name:
+        return True
+    if has_root_marker:
+        return False
+    if detect_remote_unmarked_relocation(root_session, root_record):
+        return True
+    if is_subworkflow:
+        return detect_remote_unmarked_relocation(resolved, raw_record)
+    return False
+
+
+def detect_remote_unmarked_relocation(
+    session_root: Path,
+    record: Mapping[str, object],
+) -> bool:
+    """Infer cross-directory or cross-host relocation on the remote host when `.host-location.json` is absent."""
+    runtime_dir = session_root / "runtime"
+    subworkflows_payload = read_json_dictionary(runtime_dir / "subworkflows.json")
+    raw_subworkflows = (
+        subworkflows_payload.get("subworkflows") if isinstance(subworkflows_payload, dict) else None
+    )
+    if isinstance(raw_subworkflows, list):
+        for entry in raw_subworkflows:
+            if not isinstance(entry, dict):
+                continue
+            raw_subworkflow_dir = str(entry.get("directory") or "").strip()
+            if raw_subworkflow_dir and not remote_path_is_inside(
+                Path(raw_subworkflow_dir).expanduser(), session_root
+            ):
+                return True
+
+    database_path = session_root / "explorations" / "lineage.sqlite3"
+    if database_path.is_file():
+        rows: list[tuple[object, object]] = []
+        with suppress(Exception):
+            connection = sqlite3.connect(read_only_sqlite_uri(database_path), uri=True)
+            try:
+                rows = connection.execute(
+                    "SELECT exploration_id, code_workspace_path FROM explorations "
+                    "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
+                ).fetchall()
+            finally:
+                connection.close()
+        for exploration_id, raw_workspace_path in rows:
+            workspace_path_text = str(raw_workspace_path).strip()
+            if not workspace_path_text:
+                continue
+            normalized_workspace = workspace_path_text.replace("\\", "/").rstrip("/")
+            if "/workspaces/" in normalized_workspace:
+                workspace_leaf = normalized_workspace.rsplit("/workspaces/", 1)[1]
+                if (
+                    workspace_leaf
+                    and "/" not in workspace_leaf
+                    and not remote_path_is_inside(
+                        Path(workspace_path_text).expanduser(), session_root
+                    )
+                    and (
+                        str(exploration_id) != "0"
+                        or not Path(workspace_path_text).expanduser().exists()
+                        or (session_root / "workspaces" / workspace_leaf).exists()
+                    )
+                ):
+                    return True
+            elif str(exploration_id) == "0" and not Path(workspace_path_text).expanduser().exists():
+                return True
+
+    harnesses_dir = runtime_dir / "harnesses"
+    claude_dir = harnesses_dir / "claude"
+    if claude_dir.is_dir():
+        claude_marker = "/runtime/harnesses/claude/"
+        with suppress(OSError):
+            for session_file in claude_dir.glob("member-*.session"):
+                parsed_session = read_json_dictionary(session_file)
+                if not isinstance(parsed_session, dict):
+                    continue
+                raw_link = str(parsed_session.get("transcript_link") or "").strip()
+                if not raw_link:
+                    continue
+                if remote_is_foreign_os_path(raw_link):
+                    return True
+                link_path = Path(raw_link).expanduser()
+                if link_path.is_symlink():
+                    resolved_target = link_path.resolve()
+                    normalized_target = str(resolved_target).replace("\\", "/")
+                    if claude_marker in normalized_target and not remote_path_is_inside(
+                        resolved_target, session_root
+                    ):
+                        return True
+                elif link_path.is_file():
+                    conversation_id = str(parsed_session.get("id") or "").strip()
+                    raw_member_stem = session_file.name.split(".scope-", 1)[0]
+                    member_stem = (
+                        raw_member_stem[: -len(".session")]
+                        if raw_member_stem.endswith(".session")
+                        else raw_member_stem
+                    )
+                    expected_owned = (
+                        claude_dir
+                        / "projects"
+                        / "agents"
+                        / member_stem
+                        / f"{conversation_id}.jsonl"
+                    )
+                    if (
+                        conversation_id
+                        and expected_owned.is_file()
+                        and link_path.stat().st_nlink > 1
+                        and not os.path.samefile(link_path, expected_owned)
+                    ):
+                        return True
+
+    agy_dir = harnesses_dir / "agy"
+    if agy_dir.is_dir():
+        agy_marker = "/runtime/harnesses/agy/"
+        expected_agy_prefix = str(agy_dir.resolve()).replace("\\", "/")
+        with suppress(OSError):
+            for settings_file in agy_dir.glob("member-*.settings.json"):
+                with suppress(OSError, UnicodeError):
+                    raw_settings = settings_file.read_text(encoding="utf-8", errors="ignore")
+                    normalized_settings = raw_settings.replace("\\\\", "/").replace("\\", "/")
+                    if (
+                        agy_marker in normalized_settings
+                        and expected_agy_prefix not in normalized_settings
+                    ):
+                        return True
+
+    active_payload = read_json_dictionary(runtime_dir / "active_workflow.json")
+    if isinstance(active_payload, dict):
+        active_dir = str(active_payload.get("workflow_dir") or "").strip()
+        if active_dir and (
+            not Path(active_dir).expanduser().is_dir()
+            or (
+                remote_path_has_session_internal_marker(active_dir, session_root)
+                and not remote_path_is_inside(Path(active_dir).expanduser(), session_root)
+            )
+        ):
+            return True
+
+    working_dir = record.get("working_directory")
+    if (
+        isinstance(working_dir, str)
+        and working_dir.strip()
+        and not Path(working_dir).expanduser().is_dir()
+    ):
+        return True
+
+    cache_dir = record.get("cache_dir")
+    if (
+        isinstance(cache_dir, str)
+        and cache_dir.strip()
+        and not remote_is_usable_cache_dir(cache_dir)
+    ):
+        return True
+
+    saved_task = record.get("task")
+    if isinstance(saved_task, str) and saved_task.strip():
+        task_candidate = Path(saved_task).expanduser()
+        if not task_candidate.is_file():
+            return True
+        if remote_path_has_session_internal_marker(
+            saved_task, session_root
+        ) and not remote_path_is_inside(task_candidate, session_root):
+            return True
+
+    saved_spec = str(record.get("workflow_spec") or "").strip()
+    if saved_spec:
+        spec_path_text = strip_remote_workflow_spec_class_suffix(saved_spec)
+        if remote_path_has_session_internal_marker(
+            spec_path_text, session_root
+        ) and not remote_path_is_inside(Path(spec_path_text).expanduser(), session_root):
+            return True
+        looks_like_local_spec = (
+            "/" in spec_path_text
+            or "\\" in spec_path_text
+            or spec_path_text.endswith(".py")
+            or (
+                len(spec_path_text) >= 2
+                and spec_path_text[0].isalpha()
+                and spec_path_text[1] == ":"
+            )
+        )
+        if looks_like_local_spec and not Path(spec_path_text).expanduser().exists():
+            return True
+    return False
+
+
+def remote_path_is_inside(candidate: Path, root: Path) -> bool:
+    """Return whether `candidate` resolves within `root` without crashing on invalid foreign paths."""
+    try:
+        candidate.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def remote_is_foreign_os_path(raw_path: str) -> bool:
+    """Return whether `raw_path` uses another OS family's path syntax."""
+    if os.name != "nt":
+        return "\\" in raw_path or (
+            len(raw_path) >= 2 and raw_path[0].isalpha() and raw_path[1] == ":"
+        )
+    return raw_path.startswith("/") and not raw_path.startswith("//")
+
+
+def remote_path_has_session_internal_marker(raw_path: str, session_root: Path) -> bool:
+    """Return whether `raw_path` targets a ForeRSI-internal runtime subtree matching `rebase_session_internal_path`."""
+    cleaned = raw_path.strip()
+    if not cleaned or "\n" in cleaned or "\r" in cleaned:
+        return False
+    normalized = cleaned.replace("\\", "/")
+    is_absolute_path = normalized.startswith("/") or (
+        len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":"
+    )
+    if not is_absolute_path:
+        return False
+    if session_root.parent.name != "subworkflows" and "/subworkflows/" in normalized:
+        return bool(normalized.rsplit("/subworkflows/", 1)[1])
+    for marker in (
+        "/runtime/harnesses/",
+        "/runtime/workflow_archive/",
+        "/runtime/task/",
+    ):
+        if marker in normalized and normalized.rsplit(marker, 1)[1]:
+            return True
+    for portable_dir in ("portable_active_workflow", "portable_workflow"):
+        exact_marker = f"/runtime/{portable_dir}"
+        if normalized.endswith(exact_marker) or f"{exact_marker}/" in normalized:
+            return True
+    return False
+
+
+def remote_is_usable_cache_dir(raw_cache: str) -> bool:
+    """Return whether `raw_cache` is a native-OS path whose nearest existing ancestor is writable."""
+    cleaned = raw_cache.strip()
+    if not cleaned or remote_is_foreign_os_path(cleaned):
+        return False
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_absolute():
+        return False
+    probe = candidate
+    while not probe.exists():
+        if probe.parent == probe:
+            return False
+        probe = probe.parent
+    return probe.is_dir() and os.access(probe, os.W_OK)
+
+
+def strip_remote_workflow_spec_class_suffix(workflow_spec: str) -> str:
+    """Strip a trailing `:ClassName` suffix while preserving Windows drive-letter colons."""
+    cleaned = workflow_spec.strip()
+    if not cleaned or ":" not in cleaned:
+        return cleaned
+    prefix, _, suffix = cleaned.rpartition(":")
+    if (
+        prefix
+        and suffix
+        and "/" not in suffix
+        and "\\" not in suffix
+        and not (
+            len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":" and len(prefix) == 1
+        )
+    ):
+        return prefix
+    return cleaned
+
+
 def reconcile_remote_workflow_record(
     raw_record: Mapping[str, object],
+    *,
+    session_directory: Path | None = None,
 ) -> tuple[dict[str, object], str, bool]:
-    """Reconcile `state` and `standby_live` against actual remote host PIDs."""
+    """Reconcile `state` and `standby_live` against actual remote host PIDs and directory ownership."""
     reconciled = dict(raw_record)
     raw_state = str(reconciled.get("state") or "")
-    host_alive = is_remote_process_alive(
-        reconciled.get("pid"), reconciled.get("process_created_at")
+    relocated = session_directory is not None and is_remote_relocated_session_directory(
+        session_directory, reconciled
     )
-    effective_state = "interrupted" if (raw_state == "running" and not host_alive) else raw_state
-    standby_live = is_remote_process_alive(
-        reconciled.get("standby_pid"), reconciled.get("standby_created_at")
-    )
+    if relocated:
+        if session_directory is not None and session_directory.parent.name != "subworkflows":
+            reconciled["session_name"] = session_directory.name
+        effective_state = "stopped" if raw_state == "running" else raw_state
+        standby_live = False
+    else:
+        host_alive = is_remote_process_alive(
+            reconciled.get("pid"), reconciled.get("process_created_at")
+        )
+        effective_state = (
+            "interrupted" if (raw_state == "running" and not host_alive) else raw_state
+        )
+        standby_live = is_remote_process_alive(
+            reconciled.get("standby_pid"), reconciled.get("standby_created_at")
+        )
     if raw_state:
         reconciled["state"] = effective_state
     reconciled["remote_standby_live"] = standby_live
@@ -1018,9 +1450,12 @@ def list_remote_sessions_table(explicit_output_dir: str | None) -> list[list[str
             record_data = read_json_dictionary(child_directory / "runtime" / "workflow.json")
             if not record_data:
                 continue
-            name = str(record_data.get("session_name") or child_directory.name)
+            name = child_directory.name
             if name not in workflows or bindings.get(name) == root_directory:
-                _, reconciled_state, standby_live = reconcile_remote_workflow_record(record_data)
+                _, reconciled_state, standby_live = reconcile_remote_workflow_record(
+                    record_data,
+                    session_directory=child_directory,
+                )
                 workflow_state = reconciled_state or "—"
                 remote_status = (
                     "standby"

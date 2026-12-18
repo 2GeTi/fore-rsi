@@ -16,7 +16,6 @@ from loguru import logger
 from forersi.config import LoggingConfig
 
 __all__ = [
-    "InterceptHandler",
     "setup_logging",
 ]
 
@@ -45,7 +44,15 @@ def setup_logging(config: LoggingConfig, *, interactive_log: Path | None = None)
     if log_file is not None:
         # Escape braces so literal directory names are not parsed as Loguru format tokens.
         filename = str(log_file.expanduser()).replace("{", "{{").replace("}", "}}")
-        handlers.append({**settings, "sink": filename, "encoding": "utf-8"})
+        handlers.append(
+            {
+                **settings,
+                "sink": filename,
+                "encoding": "utf-8",
+                "rotation": "64 MB",
+                "retention": 5,
+            }
+        )
 
     logger.configure(handlers=handlers)
     stdlib_logging.basicConfig(

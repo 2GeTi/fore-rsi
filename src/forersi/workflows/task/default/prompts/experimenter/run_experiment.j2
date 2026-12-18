@@ -33,7 +33,7 @@ Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations
 {% endif %}{% if comparison_catalog %}Metric progress (`#0` baseline vs strongest node): {{ comparison_catalog | tojson }}
 {% endif %}
 {% if is_menu %}
-### Pending Candidate Menu (ordered by Experimenter `assessed` gain — Explorer `author_claim` is unverified; claim via `{{ claim_fn }}`, score via `{{ assess_fn }}`, or prune via `{{ return_fn }}`)
+### Pending Candidate Menu (ordered by Experimenter `assessed` gain; Explorer `author_claim` is unverified; claim via `{{ claim_fn }}`, score via `{{ assess_fn }}`, or prune via `{{ return_fn }}`)
 {% for entry in menu_entries %}
 - `#{{ entry.exploration_item.exploration_id }}` **{{ entry.exploration_item.name }}**{% if entry.requested_direction %} [requested]{% endif %}{% if entry.evaluation_mode %} [mode={{ entry.evaluation_mode }}]{% endif %}{% if entry.assessed_gain_pct is defined and entry.assessed_gain_pct is not none %} [assessed: {% if entry.assessed_gain_pct > 0 %}+{% endif %}{{ "%.2f" | format(entry.assessed_gain_pct) }}%{% if entry.assessed_by %} by {{ entry.assessed_by }}{% endif %}]{% else %} [unassessed]{% endif %}{% if entry.coalescing_capacity %} [coalescing {{ entry.exploration_item.required_units }} units]{% endif %}{% if entry.exploration_item.explorer_name or entry.exploration_item.explorer_model %} | author={{ entry.exploration_item.explorer_name or "?" }}{% if entry.exploration_item.explorer_model %} ({{ entry.exploration_item.explorer_model }}){% endif %}{% endif %} | parents={{ entry.exploration_item.parent_exploration_ids | tojson }}{% if entry.retired_ancestors is defined and entry.retired_ancestors %}, retired_ancestors={{ entry.retired_ancestors | tojson }}{% endif %} | units={{ entry.exploration_item.required_units }}{% if entry.warm_free_units %}, warm={{ entry.warm_free_units | tojson }}{% endif %}{% if entry.exploration_item.prior_stage_durations %}, prior_stages={{ entry.exploration_item.prior_stage_durations | tojson }}s{% endif %}{% if entry.author_claims is defined and entry.author_claims %} | author_claim (unverified)=[{{ entry.author_claims | join(", ") }}]{% endif %}
 {% if entry.assessed_rationale is defined and entry.assessed_rationale %}  Experimenter assessment: {{ entry.assessed_rationale }}
@@ -61,7 +61,7 @@ Shared free pool: {{ free_units | tojson }} | Active team leases: {{ allocations
 - Parents: {{ entry.exploration_item.parent_exploration_ids | tojson }} | Ancestors: {{ entry.ancestor_ids | tojson }}
 {% if entry.exploration_item.prior_stage_durations %}- Prior stage durations (s): {{ entry.exploration_item.prior_stage_durations | tojson }}
 {% endif %}- Required units: {{ entry.exploration_item.required_units }} | Leased units: {{ entry.leased_units | tojson }} ({{ entry.resource_grant }})
-{% if entry.resumed_interrupted %}- Interrupted run recovery{% if entry.interrupted_note %} (`{{ entry.interrupted_note }}`){% endif %}: check leased devices, live processes, and existing logs first—resume tracking if healthy, submit the report if already done, or clean leftovers before restarting.
+{% if entry.resumed_interrupted %}- Interrupted run recovery{% if entry.interrupted_note %} (`{{ entry.interrupted_note }}`){% endif %}: check leased devices, live processes, and existing logs first: resume tracking if healthy, submit the report if already done, or clean leftovers before restarting.
 {% endif %}- Experiment request:
 {{ entry.exploration_item.experiment_spec }}
 {% endfor %}

@@ -25,14 +25,13 @@ from loguru import logger
 
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.base_agent import AgentTransientTurnError
-from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES, ExplorationPool
+from forersi.workflow_runtimes.exploration_pool import ACTIVE_EXPLORATION_STATUSES
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_patches import (
     provision_workspace_from_parent,
     reclaim_retired_workspaces,
 )
 from forersi.workflow_runtimes.workspace_provisioning import (
-    frontier_leader_exploration_ids,
     inside_directory,
     same_directory,
 )
@@ -77,7 +76,6 @@ __all__ = [
     "SearchState",
     "TaskStopped",
     "explorer_sort_key",
-    "unpromoted_continuation_streak",
 ]
 
 
@@ -966,26 +964,16 @@ class ExplorationSubflow(ExplorerPoolBase):
 
             # Routine non-published conclusions self-retire directly without waking Checker sidecar!
             if not is_baseline and not publish and action != "finish":
-                streak = unpromoted_continuation_streak(pool, exploration_item_id)
-                stop_reason: str | None = (
-                    f"{streak} consecutive continuation rounds without progress"
-                    if (
-                        action == "continue_exploration"
-                        and streak >= self.effective_max_rounds_without_progress()
-                    )
-                    else None
-                )
                 pool.update(
                     exploration_item_id,
                     record_entry=f"\n**Retired after Explorer self-check:** {conclusion}\n",
                     status="retired",
-                    branch_stop_reason=stop_reason,
                 )
                 slot.consecutive_aborted_rounds = 0
                 slot.rounds_without_progress += 1
                 resolved_next = (
                     self.claim_next_round_assignment()
-                    if (stop_reason or next_round.required_parent_exploration_id is None)
+                    if next_round.required_parent_exploration_id is None
                     else next_round
                 )
                 slot.begin_round(resolved_next)
@@ -1068,9 +1056,9 @@ class ExplorationSubflow(ExplorerPoolBase):
                     self.workflow.broadcast_demoted_node_notice(exploration_item_id, reason)
                 await self.reclaim_workspaces_if_needed()
             heading = (
-                "Baseline #0 publication rejected — revise #0"
+                "Baseline #0 publication rejected: revise #0"
                 if is_baseline
-                else "Publication / finish rejected — continue current node"
+                else "Publication / finish rejected: continue current node"
             )
             pool.append_record(exploration_item_id, f"\n**{heading}:** {reason}\n")
             return ("rejected", reason)
@@ -1079,7 +1067,6 @@ class ExplorationSubflow(ExplorerPoolBase):
         label = (
             "Published mature" if publish else ("Progress" if made_progress else "No new progress")
         )
-        stop_reason: str | None = None
         current_status = pool.get(exploration_item_id).status
         if is_baseline:
             if current_status != "mature":
@@ -1087,27 +1074,11 @@ class ExplorationSubflow(ExplorerPoolBase):
                 pool.update(BASELINE_ID, status="mature")
             settle_baseline(self, exclude=explorer)
         else:
-            streak = (
-                0
-                if (publish or made_progress)
-                else unpromoted_continuation_streak(pool, exploration_item_id)
-            )
-            stop_reason = (
-                f"{streak} consecutive continuation rounds without progress"
-                if (
-                    not is_finish
-                    and not publish
-                    and next_round.required_parent_exploration_id is not None
-                    and streak >= self.effective_max_rounds_without_progress()
-                )
-                else None
-            )
             if current_status not in ("mature", "retired"):
                 pool.update(
                     exploration_item_id,
                     record_entry=f"\n**{label}:** {reason}\n",
                     status="mature" if publish else "retired",
-                    branch_stop_reason=stop_reason,
                 )
             if publish or made_progress:
                 slot.rounds_without_progress = 0
@@ -1128,7 +1099,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             return NoViableDirectionFound(self.current_search_state())
         resolved_next = (
             self.claim_next_round_assignment()
-            if (is_baseline or stop_reason or next_round.required_parent_exploration_id is None)
+            if (is_baseline or next_round.required_parent_exploration_id is None)
             else next_round
         )
         slot.begin_round(resolved_next)
@@ -1407,45 +1378,17 @@ class ExplorationSubflow(ExplorerPoolBase):
         self,
         slot: ExplorerSlot,
     ) -> dict[str, object] | None:
-        """Build non-destructive pivot reflection context inside `slot`'s continuous conversation."""
+        """Build factual unadopted-trail reflection context inside `slot`'s continuous conversation."""
         explorer = slot.explorer
         streak = slot.rounds_without_progress
         if explorer is None or streak <= 0:
             return None
-        threshold = self.effective_max_rounds_without_progress()
         recent_items = self.recent_unadopted_items(
-            explorer.agent_name, limit=max(streak, threshold)
+            explorer.agent_name, limit=min(max(streak, 3), 8)
         )
         if not recent_items:
             return None
         return {
             "streak": streak,
-            "threshold": threshold,
-            "pivot_due": streak >= threshold,
-            "items": recent_items[-min(len(recent_items), max(streak, threshold)) :],
+            "items": recent_items,
         }
-
-
-def unpromoted_continuation_streak(
-    pool: ExplorationPool,
-    exploration_item_id: str,
-) -> int:
-    """Count consecutive unpromoted non-leader nodes along `exploration_item_id`'s single-parent chain."""
-    items_by_id = {it.exploration_id: it for it in pool.list() if it.exploration_id is not None}
-    leader_ids = frontier_leader_exploration_ids(pool)
-    if exploration_item_id in leader_ids:
-        return 0
-    streak = 1
-    visited = {exploration_item_id}
-    current = items_by_id.get(exploration_item_id)
-    while current is not None and len(current.parent_exploration_ids) == 1:
-        parent_id = current.parent_exploration_ids[0]
-        if parent_id in visited or parent_id == BASELINE_ID or parent_id in leader_ids:
-            break
-        visited.add(parent_id)
-        parent = items_by_id.get(parent_id)
-        if parent is None or parent.status != "retired":
-            break
-        streak += 1
-        current = parent
-    return streak

@@ -27,8 +27,9 @@ from forersi.agent_runtimes.usage_store import (
     store_cached_member,
 )
 
+from .record_file import AGY_BRAIN_STORES, can_use_native_agy_brain, is_link_or_junction
+
 __all__ = [
-    "AGY_SESSION_USAGE_CACHE",
     "AGY_SUBAGENT_CREATED_RE",
     "collect_agy_members",
     "collect_single_agy_member",
@@ -115,21 +116,34 @@ def collect_single_agy_member(
     history_file = entry.with_suffix(".history-ids")
     cost_file = entry.with_suffix(".cost.json")
 
-    conv_id, history_cids = read_agy_member_ids(entry)
-    if not conv_id and not history_cids:
+    active_conversation_id, history_conversation_ids = read_agy_member_ids(entry)
+    if not active_conversation_id and not history_conversation_ids:
         return None
 
     acp_cost_usd = read_acp_usd_cost(cost_file)
-    root_cids = tuple(cid for cid in dict.fromkeys((*history_cids, conv_id)) if cid)
+    root_conversation_ids = tuple(
+        conversation_id
+        for conversation_id in dict.fromkeys((*history_conversation_ids, active_conversation_id))
+        if conversation_id
+    )
     root_sources = [
-        (cid, tp)
-        for cid in root_cids
-        if (tp := find_agy_transcript(cid, agy_dir=agy_dir, member_stem=member_stem)) is not None
+        (conversation_id, transcript_path)
+        for conversation_id in root_conversation_ids
+        if (
+            transcript_path := find_agy_transcript(
+                conversation_id, agy_dir=agy_dir, member_stem=member_stem
+            )
+        )
+        is not None
     ]
     sub_sources = [
-        (sub_id, sub_tp)
-        for sub_id in discover_agy_descendant_ids(root_cids, agy_dir=agy_dir)
-        if (sub_tp := find_agy_transcript(sub_id, agy_dir=agy_dir, member_stem=member_stem))
+        (subagent_id, subagent_transcript)
+        for subagent_id in discover_agy_descendant_ids(root_conversation_ids, agy_dir=agy_dir)
+        if (
+            subagent_transcript := find_agy_transcript(
+                subagent_id, agy_dir=agy_dir, member_stem=member_stem
+            )
+        )
         is not None
     ]
     if not root_sources and not sub_sources and acp_cost_usd is None:
@@ -142,10 +156,15 @@ def collect_single_agy_member(
         entry,
         stat_sig(entry),
         stat_sig(history_file),
-        tuple((sf, stat_sig(sf)) for sf in scope_files),
+        tuple((scope_file, stat_sig(scope_file)) for scope_file in scope_files),
         stat_sig(cost_file),
-        tuple((cid, stat_sig(tp)) for cid, tp in root_sources),
-        tuple((sid, stat_sig(tp)) for sid, tp in sub_sources),
+        tuple(
+            (conversation_id, stat_sig(transcript_path))
+            for conversation_id, transcript_path in root_sources
+        ),
+        tuple(
+            (session_id, stat_sig(transcript_path)) for session_id, transcript_path in sub_sources
+        ),
         role,
         pricing_sig,
     )
@@ -173,16 +192,21 @@ def latest_agy_prompt_tokens(agy_dir: Path, stem: str) -> int:
     if not id_file.is_file():
         return 0
     try:
-        conv_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
+        conversation_id = id_file.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return 0
     if (
-        not conv_id
-        or (tp := find_agy_transcript(conv_id, agy_dir=agy_dir, member_stem=stem)) is None
+        not conversation_id
+        or (
+            transcript_path := find_agy_transcript(
+                conversation_id, agy_dir=agy_dir, member_stem=stem
+            )
+        )
+        is None
     ):
         return 0
     latest = 0
-    for record in iter_jsonl_dicts(tp, slim_agy_record):
+    for record in iter_jsonl_dicts(transcript_path, slim_agy_record):
         if record.get("type") == "PLANNER_RESPONSE":
             latest = (
                 int_field(record, "input_tokens")
@@ -200,24 +224,35 @@ def find_agy_transcript(
 ) -> Path | None:
     """Locate Antigravity's `transcript.jsonl` in workflow-owned `conversations/` or `~/.gemini`."""
     rel_log = Path(".system_generated") / "logs" / "transcript.jsonl"
+    owned_match: Path | None = None
     if agy_dir is not None:
         conv_root = agy_dir / "conversations"
         if member_stem is not None:
             owned = conv_root / member_stem / conversation_id / rel_log
             if owned.is_file():
-                return owned.resolve()
+                owned_match = owned.resolve()
         elif conv_root.is_dir():
             for match in conv_root.glob(
                 f"*/{conversation_id}/.system_generated/logs/transcript.jsonl"
             ):
                 if match.is_file():
-                    return match.resolve()
+                    owned_match = match.resolve()
+                    break
     native_root = Path.home() / ".gemini"
-    for store in ("antigravity-cli", "antigravity"):
-        candidate = native_root / store / "brain" / conversation_id / rel_log
+    for store in AGY_BRAIN_STORES:
+        native_brain = native_root / store / "brain" / conversation_id
+        if not can_use_native_agy_brain(conversation_id, native_brain, agy_dir=agy_dir):
+            continue
+        if owned_match is not None and is_link_or_junction(native_brain):
+            continue
+        candidate = native_brain / rel_log
         if candidate.is_file():
-            return candidate.resolve()
-    return None
+            if owned_match is None:
+                return candidate.resolve()
+            with suppress(OSError):
+                if candidate.stat().st_size > owned_match.stat().st_size:
+                    return candidate.resolve()
+    return owned_match
 
 
 def discover_agy_descendant_ids(

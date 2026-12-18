@@ -52,11 +52,8 @@ from forersi.utils.terminal import terminal_executable
 
 __all__ = [
     "PI_AMBIENT_KEY_ENV_VARS",
-    "IpcEndpoint",
     "PiAgentRuntime",
     "has_local_pi_credentials",
-    "parse_pi_ephemeral_jsonl",
-    "pi_agent_directory",
 ]
 
 
@@ -94,6 +91,8 @@ class PiAgentRuntime(AgentRuntime):
         agent_name: str,
         tool_mcp_host: ToolMcpHost,
         tools: Sequence[AgentTool] = (),
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> None:
         """Initialize member storage paths and IPC endpoint state."""
         super().__init__(
@@ -103,6 +102,8 @@ class PiAgentRuntime(AgentRuntime):
             agent_name=agent_name,
             tool_mcp_host=tool_mcp_host,
             tools=tools,
+            full_filesystem_access=full_filesystem_access,
+            extra_directories=extra_directories,
         )
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
@@ -739,8 +740,11 @@ class PiAgentRuntime(AgentRuntime):
         model: str | None = None,
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        full_filesystem_access: bool = False,
+        extra_directories: Sequence[Path] = (),
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
+        _ = (full_filesystem_access, extra_directories)
         excluded = [
             "ask_question",
             "ask_user",

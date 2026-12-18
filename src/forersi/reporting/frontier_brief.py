@@ -330,8 +330,8 @@ def write_frontier_brief(
                     ws_label = f" | patch: `{patch_path.relative_to(directory).as_posix()}`"
             parent_lbl = f"{'父节点' if is_zh else 'parents'}: {parents}"
             lines.append(
-                f"- `#{eid}` {item.name} ({parent_lbl}){badge_str} — "
-                f"{compact_report_cell(metrics_text, max_chars=150)} — {brief_desc} "
+                f"- `#{eid}` {item.name} ({parent_lbl}){badge_str}: "
+                f"{compact_report_cell(metrics_text, max_chars=150)}; {brief_desc} "
                 f"[record: `{rel_record.as_posix()}`{ws_label}]"
             )
         lines.append("")
@@ -372,7 +372,7 @@ def write_frontier_brief(
                 )
                 lookahead_note = f" [{lookahead_lbl}{f': {stage_vals}' if stage_vals else ''} | code: `{rel_ws}`]"
             lines.append(
-                f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}){lookahead_note} — "
+                f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}){lookahead_note}: "
                 f"{compact_report_cell(item.description, max_chars=140)}"
             )
         focus_tag = "选方向调研中" if is_zh else "selecting direction"
@@ -437,7 +437,7 @@ def write_frontier_brief(
                 or item.description
             )
             lines.append(
-                f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}){leader_badge} — "
+                f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}){leader_badge}: "
                 f"{compact_report_cell(note, max_chars=160)}"
             )
         if len(settled_items) > len(displayed_settled):
@@ -930,7 +930,7 @@ def render_synthesis_reference_lines(
 ) -> list[str]:
     """Render advisory unmerged `mature` leaves and prior multi-parent synthesis outcomes.
 
-    Keeps synthesis guidance purely informational—highlighting independent `mature` leaves that
+    Keeps synthesis guidance purely informational, highlighting independent `mature` leaves that
     have not yet been subsumed into a descendant `mature` node alongside settled/in-flight
     multi-parent attempts (including `retired` syntheses with zero net gain) so agents neither
     overlook clean combinations nor repeat an already-tested parent set.
@@ -994,11 +994,11 @@ def render_synthesis_reference_lines(
         )
         if is_zh:
             out.append(
-                f"- 尚未合流的独立成熟分支：{leaf_tags} —— 若机制互补且便于集成可考虑合流（将选定的开发起点排在 `parent_exploration_ids` 第一位）；若路线互斥或不便合并无需强求。"
+                f"- 尚未合流的独立成熟分支：{leaf_tags}。若机制互补且便于集成可考虑合流（将选定的开发起点排在 `parent_exploration_ids` 第一位）；若路线互斥或不便合并无需强求。"
             )
         else:
             out.append(
-                f"- Independent unmerged mature branches: {leaf_tags} — consider synthesizing when "
+                f"- Independent unmerged mature branches: {leaf_tags}. Consider synthesizing when "
                 "complementary and clean to integrate (place the chosen starting checkout base first "
                 "in `parent_exploration_ids`); skip when mutually exclusive or awkward to merge."
             )
@@ -1006,12 +1006,12 @@ def render_synthesis_reference_lines(
         ref_tags = ", ".join(f"`#{it.exploration_id}` ({it.name})" for it in unpromoted_ref_leaders)
         if is_zh:
             out.append(
-                f"- 快筛/单工况领先但尚未完成全量 `valid` 转正的分支：{ref_tags} —— 代码目录已保留，可直接派生修复兄弟工况并跑完整 `valid` 评测晋级 `mature`。"
+                f"- 快筛/单工况领先但尚未完成全量 `valid` 转正的分支：{ref_tags}。代码目录已保留，可直接派生修复兄弟工况并跑完整 `valid` 评测晋级 `mature`。"
             )
         else:
             out.append(
-                f"- Unverified reference leaders awaiting full `valid` promotion: {ref_tags} — "
-                "checkouts are retained so branches can fork, repair sibling conditions, and run full `valid` evaluation into `mature`."
+                f"- Unverified reference leaders awaiting full `valid` promotion: {ref_tags}. "
+                "Checkouts are retained so branches can fork, repair sibling conditions, and run full `valid` evaluation into `mature`."
             )
     if synthesis_attempts:
         out.append(
@@ -1038,7 +1038,7 @@ def render_synthesis_reference_lines(
                 or item.description
             )
             out.append(
-                f"  - `#{eid}` ({parents}, `{item.status}`{fallback_tag}) — {compact_report_cell(note, max_chars=140)}"
+                f"  - `#{eid}` ({parents}, `{item.status}`{fallback_tag}): {compact_report_cell(note, max_chars=140)}"
             )
     out.append("")
     return out
@@ -1093,7 +1093,7 @@ def render_shared_infrastructure_lines(
     ]
     for entry in shown:
         desc = compact_report_cell(entry.summary or entry.title, max_chars=140)
-        out.append(f"- `{entry.key}` — {desc}" if desc else f"- `{entry.key}`")
+        out.append(f"- `{entry.key}`: {desc}" if desc else f"- `{entry.key}`")
     if len(reusable_global) > len(shown):
         omitted = len(reusable_global) - len(shown)
         out.append(
@@ -1138,7 +1138,7 @@ def render_knowledge_digest_lines(
                 else entry.path.as_posix()
             )
             out.append(
-                f"- [{tag}] `{rel_entry}` — {entry.title}: "
+                f"- [{tag}] `{rel_entry}` ({entry.title}): "
                 f"{compact_report_cell(entry.summary, max_chars=140)}"
             )
         if len(entries) > len(shown):
@@ -1167,10 +1167,8 @@ def render_knowledge_digest_lines(
             f"`{p.as_posix()}`" for p in knowledge_base.active_builtin_index_paths(kind)
         )
         if is_zh:
-            out.append(f"- [{label_zh}] 共 {len(entries)} 条（{cat_summary}）— 索引：{idx_paths}")
+            out.append(f"- [{label_zh}] 共 {len(entries)} 条（{cat_summary}），索引：{idx_paths}")
         else:
-            out.append(
-                f"- [{label_en}] {len(entries)} entries ({cat_summary}) — index: {idx_paths}"
-            )
+            out.append(f"- [{label_en}] {len(entries)} entries ({cat_summary}), index: {idx_paths}")
     out.append("")
     return out

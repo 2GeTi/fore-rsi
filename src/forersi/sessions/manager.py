@@ -5,6 +5,7 @@
 
 import asyncio
 import errno
+import hashlib
 import json
 import os
 import sqlite3
@@ -20,10 +21,13 @@ from forersi.config import Config, session_index_path
 from forersi.utils.paths import resolve_project_path
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import (
+    is_relocated_session_directory,
+    is_valid_terminal_session_name,
+)
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
-    "EXPECTED_SESSIONS_COLUMNS",
     "bind_session_storage",
     "delete_session",
     "find_terminal_session",
@@ -53,11 +57,19 @@ async def list_sessions(output_dir: Path) -> None:
     records under `output_dir`, and terminal sessions reported by `forersi-terminal session list`.
     """
     bindings = read_session_bindings()
+    canonical_bindings = {
+        bound_name: resolve_project_path(bound_path).resolve()
+        for bound_name, bound_path in bindings.items()
+    }
+    canonical_default = resolve_project_path(output_dir).resolve()
+    scan_directories: dict[Path, Path] = {}
+    for candidate in (output_dir, *bindings.values()):
+        scan_directories.setdefault(resolve_project_path(candidate).resolve(), candidate)
     workflows = {}
-    for directory in dict.fromkeys([output_dir, *bindings.values()]):
+    for canonical_dir, directory in scan_directories.items():
         for session in WorkflowRunner.list_workflow_sessions(directory):
             name = str(session["session_name"])
-            if bindings.get(name, output_dir) == directory:
+            if canonical_bindings.get(name, canonical_default) == canonical_dir:
                 workflows[name] = session
     result = await run_terminal(["session", "list", "--json"], capture_output=True)
     terminals = {session["name"]: session for session in json.loads(result.stdout)["sessions"]}
@@ -90,15 +102,39 @@ async def list_sessions(output_dir: Path) -> None:
         )
 
 
-async def stop_session(name: str, output_dir: Path) -> None:
+async def stop_session(
+    name: str,
+    output_dir: Path,
+    *,
+    honor_binding: bool = True,
+) -> None:
     """Stop `name`'s workflow host and terminal server while preserving all saved session data.
 
     Shutdown order:
         stop workflow host (wait for agent & report cleanup) --> stop terminal server --> retain storage
     """
-    session = await find_terminal_session(name)
-    output_dir = resolve_session_storage(name, output_dir)
-    workflow_state = await stop_workflow_and_terminal(name, output_dir, session)
+    bound_output_dir = read_session_bindings().get(name)
+    if honor_binding:
+        output_dir = resolve_session_storage(name, output_dir)
+    session_dir = WorkflowRunner.session_directory(output_dir, name)
+    bound_record_exists = (
+        bound_output_dir is not None
+        and WorkflowRunner.session_record_path(bound_output_dir, name).is_file()
+    )
+    owns_terminal = not is_relocated_session_directory(session_dir) and (
+        honor_binding
+        or bound_output_dir is None
+        or not bound_record_exists
+        or resolve_project_path(bound_output_dir).resolve()
+        == resolve_project_path(output_dir).resolve()
+    )
+    session = await find_terminal_session(name) if owns_terminal else None
+    workflow_state = await stop_workflow_and_terminal(
+        name,
+        output_dir,
+        session,
+        allow_relocated_record=not honor_binding,
+    )
     if session is None and workflow_state is None:
         raise ValueError(f"Session {name!r} was not found.")
     print(f"stopped session {name}")
@@ -149,7 +185,12 @@ async def stop_inactive_session(name: str, output_dir: Path) -> bool:
     return True
 
 
-async def delete_session(name: str, output_dir: Path) -> None:
+async def delete_session(
+    name: str,
+    output_dir: Path,
+    *,
+    honor_binding: bool = True,
+) -> None:
     """Stop `name` and remove its terminal session, session output directory, and storage binding.
 
     Deletion order:
@@ -159,16 +200,29 @@ async def delete_session(name: str, output_dir: Path) -> None:
     Shared caches under `--cache-dir` are preserved; if stopping or terminal deletion fails, the
     session output directory and binding remain intact.
     """
-    session = await find_terminal_session(name)
     bound_output_dir = read_session_bindings().get(name)
-    if bound_output_dir is not None:
+    if honor_binding and bound_output_dir is not None:
         output_dir = bound_output_dir
     session_dir = WorkflowRunner.session_directory(output_dir, name)
+    matches_binding = (
+        bound_output_dir is not None
+        and resolve_project_path(bound_output_dir).resolve()
+        == resolve_project_path(output_dir).resolve()
+    )
+    bound_record_exists = (
+        bound_output_dir is not None
+        and WorkflowRunner.session_record_path(bound_output_dir, name).is_file()
+    )
+    owns_terminal = not is_relocated_session_directory(session_dir) and (
+        honor_binding or not bound_record_exists or matches_binding
+    )
+    session = await find_terminal_session(name) if owns_terminal else None
     workflow_state = await stop_workflow_and_terminal(name, output_dir, session, best_effort=True)
     if (
         session is None
         and workflow_state is None
-        and bound_output_dir is None
+        and not (honor_binding and bound_output_dir is not None)
+        and not matches_binding
         and not session_dir.exists()
     ):
         raise ValueError(f"Session {name!r} was not found.")
@@ -176,7 +230,7 @@ async def delete_session(name: str, output_dir: Path) -> None:
         await run_terminal(["session", "delete", "--", name], capture_output=True)
 
     await WorkflowRunner.delete_workflow_session(name, output_dir)
-    if bound_output_dir is not None:
+    if bound_output_dir is not None and (honor_binding or matches_binding):
         unbind_session_storage(name, bound_output_dir)
     print(f"deleted session {name}")
 
@@ -190,7 +244,12 @@ def session_startup(name: str) -> Generator[None]:
     per-session lockfile so concurrent commands never lock different inodes.
     """
     WorkflowRunner.session_directory(Path(), name)
-    lock_path = session_index_path().parent / "session-locks" / f"{name}.lock"
+    lock_stem = (
+        name
+        if is_valid_terminal_session_name(name)
+        else f"dir-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:16]}"
+    )
+    lock_path = session_index_path().parent / "session-locks" / f"{lock_stem}.lock"
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock_path.open("ab") as lock:
         try:
@@ -251,7 +310,7 @@ def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
                 (str(resolved_output_dir), name),
             )
             existing_dir = resolved_output_dir
-        if resolve_project_path(existing_dir) != resolved_output_dir:
+        if resolve_project_path(existing_dir).resolve() != resolved_output_dir.resolve():
             raise RuntimeError(
                 f"Session {name!r} was bound to {row[0]!r} by another startup. "
                 "Run the command again to use that location."
@@ -261,12 +320,14 @@ def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
 
 def unbind_session_storage(name: str, output_dir: Path) -> None:
     """Delete the `(name, output_dir)` binding after session deletion or startup rollback."""
-    resolved_output_dir = resolve_project_path(output_dir)
+    canonical_output_dir = resolve_project_path(output_dir).resolve()
     with open_session_index() as index:
-        index.execute(
-            "DELETE FROM sessions WHERE session_name = ? AND output_dir IN (?, ?)",
-            (name, str(resolved_output_dir), str(output_dir)),
-        )
+        row = index.execute(
+            "SELECT output_dir FROM sessions WHERE session_name = ?",
+            (name,),
+        ).fetchone()
+        if row is not None and resolve_project_path(Path(row[0])).resolve() == canonical_output_dir:
+            index.execute("DELETE FROM sessions WHERE session_name = ?", (name,))
 
 
 def read_session_bindings() -> dict[str, Path]:
@@ -312,6 +373,8 @@ def open_session_index() -> Generator[sqlite3.Connection]:
 
 async def find_terminal_session(name: str) -> dict[str, object] | None:
     """Look up `name` in `forersi-terminal session list --json`; return `None` if absent."""
+    if not is_valid_terminal_session_name(name):
+        return None
     result = await run_terminal(["session", "list", "--json"], capture_output=True)
     return next(
         (session for session in json.loads(result.stdout)["sessions"] if session["name"] == name),
@@ -325,10 +388,14 @@ async def stop_workflow_and_terminal(
     session: dict[str, object] | None,
     *,
     best_effort: bool = False,
+    allow_relocated_record: bool = False,
 ) -> WorkflowState | None:
     """Stop the workflow host first so agent panes close cleanly before stopping the terminal server."""
     workflow_state = await WorkflowRunner.stop_workflow_session(
-        name, output_dir, best_effort=best_effort
+        name,
+        output_dir,
+        best_effort=best_effort,
+        allow_relocated_record=allow_relocated_record,
     )
     current = await find_terminal_session(name) if session is not None else None
     if current is not None and (current["running"] or current.get("connection_error") is not None):

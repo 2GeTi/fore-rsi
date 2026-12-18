@@ -43,21 +43,10 @@ if TYPE_CHECKING:
     from forersi.ui.tui.tui_runner import TuiRunner
 
 __all__ = [
-    "HOST_CONFIG_ENV_VAR",
-    "STANDBY_RESUME_TIMEOUT_SECONDS",
-    "can_enter_standby_after_stop",
-    "deserialize_host_config",
-    "ensure_unused_terminal_session",
-    "request_standby_resume",
     "reset_stopped_terminal_session",
     "resume_existing_workflow",
-    "rollback_failed_launch",
-    "run_interactive_host",
     "run_new_workflow",
-    "serialize_host_config",
     "start_interactive_host",
-    "start_terminal_server_shielded",
-    "stop_unattached_terminal_on_host_exit",
 ]
 
 HOST_CONFIG_ENV_VAR = "FORERSI_HOST_CONFIG"
@@ -95,7 +84,11 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                 f"Session {name!r} already exists; use 'forersi resume' or choose a new session name."
             )
         validate_workflow_spec(config.workflow.workflow_name)
-        WorkflowRunner.resolve_reference_sessions(config.workflow.references, config.output_dir)
+        WorkflowRunner.resolve_reference_sessions(
+            config.workflow.references,
+            config.output_dir,
+            cache_dir=config.cache_dir,
+        )
         snapshot = await ensure_unused_terminal_session(name)
 
         # Stage 2: verify CLI installation when the workflow declares agent roles.
@@ -398,18 +391,19 @@ async def start_interactive_host(
     session_dir = WorkflowRunner.session_directory(config.output_dir, cast(str, config.session))
     log_path = (config.logging.file or WorkflowRunner.host_log_path(session_dir)).expanduser()
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    boot_log_path = log_path.with_name(".workflow-boot.log")
     from forersi.ui.tui.tui_runner import sanitized_terminal_env
 
     host_env = sanitized_terminal_env(
         extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)},
         strip_forersi_pane=True,
     )
-    with log_path.open("ab") as diagnostics:
+    with boot_log_path.open("wb") as boot_diagnostics:
         host = subprocess.Popen(
             [sys.executable, "-P", "-m", __name__, mode, workspace_id, *arguments],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=diagnostics,
+            stderr=boot_diagnostics,
             env=host_env,
             start_new_session=os.name != "nt",
             creationflags=subprocess.DETACHED_PROCESS if os.name == "nt" else 0,
@@ -480,11 +474,29 @@ async def start_interactive_host(
 
     status = host.poll()
     if not record_published() or (status is not None and status != 0):
+        with suppress(OSError):
+            if boot_log_path.is_file() and (boot_bytes := boot_log_path.read_bytes()):
+                with log_path.open("ab") as log_stream:
+                    log_stream.write(boot_bytes)
+            boot_log_path.unlink(missing_ok=True)
         raise RuntimeError(
             f"Workflow host exited with status {status} before startup finished; see {log_path}."
         )
+    with suppress(OSError):
+        boot_log_path.unlink(missing_ok=True)
     # Reap the child process if it finishes while the launcher process is still attached.
     Thread(target=host.wait, daemon=True).start()
+
+
+async def reset_stopped_terminal_session(name: str) -> None:
+    """Stop any lingering terminal server for `name` and clear stale pane snapshots before resume."""
+    result = await run_terminal(["session", "info", "--json"], name, capture_output=True)
+    existing = json.loads(result.stdout)
+    if existing["running"] or existing.get("connection_error") is not None:
+        await run_terminal(["session", "stop", "--", name], capture_output=True)
+    session_dir = Path(existing["session_dir"])
+    (session_dir / "session.json").unlink(missing_ok=True)
+    (session_dir / "history.json").unlink(missing_ok=True)
 
 
 async def run_interactive_host(
@@ -508,6 +520,8 @@ async def run_interactive_host(
     config.cache_dir = resolve_project_path(config.cache_dir)
     session_dir = WorkflowRunner.session_directory(config.output_dir, config.session)
     record = WorkflowRunner.session_record_path(config.output_dir, config.session)
+    with suppress(OSError), open(os.devnull, "wb") as null_stream:
+        os.dup2(null_stream.fileno(), 2)
     setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
     resume = mode in ("resume", "standby")
     if resume:
@@ -551,6 +565,9 @@ async def run_interactive_host(
                 break
             current_resume = True
             current_standby = True
+    except BaseException:
+        logger.exception("Unhandled exception in detached workflow host for {!r}", config.session)
+        raise
     finally:
         await stop_unattached_terminal_on_host_exit(config.session, session_dir)
         if await terminal_attached_clients(config.session) in (0, None):
@@ -650,7 +667,6 @@ async def start_terminal_server_shielded(terminal: TuiRunner) -> None:
 def serialize_host_config(config: Config) -> str:
     """Encode a validated `Config` into JSON for direct handoff to the detached host subprocess."""
     raw = asdict(config)
-    raw["archive"] = str(config.archive) if config.archive is not None else None
     raw["output_dir"] = str(config.output_dir)
     raw["cache_dir"] = str(config.cache_dir)
     raw["workflow"]["task"] = (
@@ -664,8 +680,8 @@ def serialize_host_config(config: Config) -> str:
 def deserialize_host_config(payload: str) -> Config:
     """Reconstruct `Config` inside `run_interactive_host` without re-importing `tyro`."""
     raw = json.loads(payload)
-    wf = raw["workflow"]
-    lg = raw["logging"]
+    workflow_payload = raw["workflow"]
+    logging_payload = raw["logging"]
     return Config(
         session_action=raw.get("session_action"),
         session=raw.get("session"),
@@ -674,21 +690,30 @@ def deserialize_host_config(payload: str) -> Config:
         cache_dir=Path(raw["cache_dir"]),
         detach=bool(raw.get("detach", False)),
         workflow=WorkflowConfig(
-            workflow_name=wf["workflow_name"],
-            task=Path(wf["task"]) if wf.get("task") is not None else None,
-            references=tuple(wf.get("references") or ()),
-            harness=wf.get("harness"),
-            entry_model=wf.get("entry_model"),
-            entry_effort=wf.get("entry_effort"),
-            max_attempts=int(wf["max_attempts"]),
-            max_rounds_without_progress=int(wf["max_rounds_without_progress"]),
-            elastic_slots=bool(wf.get("elastic_slots", False)),
-            auto_resume_on_quota_reset=bool(wf.get("auto_resume_on_quota_reset", False)),
+            workflow_name=workflow_payload["workflow_name"],
+            task=(
+                Path(workflow_payload["task"])
+                if workflow_payload.get("task") is not None
+                else None
+            ),
+            references=tuple(workflow_payload.get("references") or ()),
+            harness=workflow_payload.get("harness"),
+            entry_model=workflow_payload.get("entry_model"),
+            entry_effort=workflow_payload.get("entry_effort"),
+            max_attempts=int(workflow_payload["max_attempts"]),
+            elastic_slots=bool(workflow_payload.get("elastic_slots", False)),
+            auto_resume_on_quota_reset=bool(
+                workflow_payload.get("auto_resume_on_quota_reset", False)
+            ),
         ),
         logging=LoggingConfig(
-            level=lg["level"],
-            file=Path(lg["file"]) if lg.get("file") is not None else None,
-            format=lg["format"],
+            level=logging_payload["level"],
+            file=(
+                Path(logging_payload["file"])
+                if logging_payload.get("file") is not None
+                else None
+            ),
+            format=logging_payload["format"],
         ),
     )
 
@@ -725,17 +750,6 @@ async def stop_unattached_terminal_on_host_exit(session_name: str, session_dir: 
     if await terminal_attached_clients(session_name) == 0:
         with suppress(OSError, subprocess.CalledProcessError):
             await run_terminal(["session", "stop", "--", session_name], capture_output=True)
-
-
-async def reset_stopped_terminal_session(name: str) -> None:
-    """Stop any lingering terminal server for `name` and clear stale pane snapshots before resume."""
-    result = await run_terminal(["session", "info", "--json"], name, capture_output=True)
-    existing = json.loads(result.stdout)
-    if existing["running"] or existing.get("connection_error") is not None:
-        await run_terminal(["session", "stop", "--", name], capture_output=True)
-    session_dir = Path(existing["session_dir"])
-    (session_dir / "session.json").unlink(missing_ok=True)
-    (session_dir / "history.json").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

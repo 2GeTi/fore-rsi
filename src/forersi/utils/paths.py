@@ -7,12 +7,13 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 __all__ = [
+    "prune_covered_directories",
     "remove_directory_tree",
     "replace_path",
     "resolve_project_path",
@@ -45,6 +46,21 @@ def resolve_project_path(path: Path) -> Path:
         startup_dir,
     )
     return (project_root / path).resolve()
+
+
+def prune_covered_directories(directories: Sequence[Path]) -> tuple[Path, ...]:
+    """Deduplicate resolved directories and drop entries already covered by an ancestor in `directories`."""
+    unique: list[Path] = []
+    for directory in directories:
+        resolved = Path(directory).expanduser().resolve()
+        if resolved not in unique:
+            unique.append(resolved)
+    kept: list[Path] = []
+    for candidate in unique:
+        if any(other != candidate and candidate.is_relative_to(other) for other in unique):
+            continue
+        kept.append(candidate)
+    return tuple(kept)
 
 
 def replace_path(source: Path, destination: Path) -> None:

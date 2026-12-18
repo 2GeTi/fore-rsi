@@ -37,7 +37,7 @@ async def submit_task(
     """Convert the user's watchdog oversight goal and target session into a task declaration.
 
     `sidecar-watchdog` uses a 3-role team (`Coordinator`, `Auditor`, `Checker`). Allocate
-    `Auditor` (`quota: 1`) for continuous telemetry diagnosis and staged interventions, and
+    `Auditor` (`quota: 1`) for continuous telemetry diagnosis and direct file/session repairs, and
     `Checker` (`quota: 1`, preferentially a distinct model family) for independent blind review
     of high-impact interventions. Omit `Coordinator` from `agent_team.roles`.
     """

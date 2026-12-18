@@ -67,6 +67,7 @@ from .i18n import (
     compact_metric_unit,
 )
 from .resource_status import read_inner_experiment_pulse
+from .subworkflow_sessions import file_stat_signature
 
 if TYPE_CHECKING:
     from .app import WorkProgressApp
@@ -126,6 +127,7 @@ class ProgressChartsView(Static):
         self.ordered_keys: list[ComparisonKey] = []
         self.rendering_keys: set[tuple[Path, ComparisonKey, ResolvedXAxis]] = set()
         self.last_overlay_payload: str = ""
+        self.last_overlay_stat: tuple[int, int] | None = None
 
     @property
     def progress_app(self) -> WorkProgressApp:
@@ -296,12 +298,18 @@ class ProgressChartsView(Static):
         """Clear any active Kitty PNG overlay as soon as the charts tab is hidden."""
         self.hide_overlay()
 
-    def hide_overlay(self) -> None:
+    def hide_overlay(self, *, force: bool = False) -> None:
         """Mark `.charts-overlay.json` hidden so `forersi-terminal` removes Kitty placements."""
         root_dir = getattr(self.app, "root_session_directory", None)
         if isinstance(root_dir, Path):
-            payload = hide_charts_overlay(root_dir, previous=self.last_overlay_payload)
+            overlay_path = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
+            payload = hide_charts_overlay(
+                root_dir,
+                previous=self.last_overlay_payload,
+                force=force,
+            )
             self.last_overlay_payload = payload
+            self.last_overlay_stat = file_stat_signature(overlay_path) if payload else None
 
     async def open_chart_png(self, kind: str, key: ComparisonKey | None = None) -> None:
         """Ensure the requested `milestones` or `search` PNG exists on disk and open it externally."""
@@ -663,11 +671,17 @@ class ProgressChartsView(Static):
             "charts": clamped_charts,
         }
         serialized = json.dumps(data, ensure_ascii=False)
-        if serialized == self.last_overlay_payload:
+        current_stat = file_stat_signature(overlay_path)
+        if (
+            serialized == self.last_overlay_payload
+            and current_stat is not None
+            and current_stat == self.last_overlay_stat
+        ):
             return
         try:
             write_private_text(overlay_path, serialized + "\n")
             self.last_overlay_payload = serialized
+            self.last_overlay_stat = file_stat_signature(overlay_path)
         except OSError:
             pass
 
@@ -972,6 +986,48 @@ class ProgressChartsView(Static):
         return Text.assemble(left, " " * gap, right, no_wrap=True)
 
 
+def client_ssh_active(root_session_directory: Path) -> bool:
+    """Return `True` when the attached terminal client runs directly inside an SSH PTY.
+
+    Prefers `forersi-terminal`'s live `.client-ssh` marker (`"1"` for SSH PTY client, `"0"` for
+    local client) so reattaching to a `--detach` server reflects the active client rather than the
+    daemon's launch shell, falling back to `SSH_CONNECTION`/`SSH_TTY`/`SSH_CLIENT` before first frame.
+    """
+    marker = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_SSH_FILENAME
+    try:
+        if marker.is_file():
+            raw = marker.read_text(encoding="utf-8").strip()
+            if raw in ("0", "1"):
+                return raw == "1"
+    except OSError:
+        pass
+    return bool(
+        os.environ.get("SSH_CONNECTION")
+        or os.environ.get("SSH_TTY")
+        or os.environ.get("SSH_CLIENT")
+    )
+
+
+def hide_charts_overlay(
+    root_session_directory: Path,
+    *,
+    previous: str = "",
+    force: bool = False,
+) -> str:
+    """Write `{"visible": false}` to `.charts-overlay.json` when this viewer owns or resets an overlay."""
+    overlay_path = (
+        root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
+    )
+    payload = '{"visible": false, "charts": []}'
+    if previous == payload and overlay_path.is_file():
+        return payload
+    if previous or (force and overlay_path.is_file()):
+        with suppress(OSError):
+            write_private_text(overlay_path, payload + "\n")
+            return payload
+    return ""
+
+
 def compute_raw_gain_percent(
     value: float,
     baseline: MeasuredBaseline | None,
@@ -1043,43 +1099,6 @@ def prune_chart_cache_directory(
     for _, stale_file in entries[max_files:]:
         with suppress(OSError):
             stale_file.unlink(missing_ok=True)
-
-
-def client_ssh_active(root_session_directory: Path) -> bool:
-    """Return `True` when the attached terminal client runs directly inside an SSH PTY.
-
-    Prefers `forersi-terminal`'s live `.client-ssh` marker (`"1"` for SSH PTY client, `"0"` for
-    local client) so reattaching to a `--detach` server reflects the active client rather than the
-    daemon's launch shell, falling back to `SSH_CONNECTION`/`SSH_TTY`/`SSH_CLIENT` before first frame.
-    """
-    marker = root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_SSH_FILENAME
-    try:
-        if marker.is_file():
-            raw = marker.read_text(encoding="utf-8").strip()
-            if raw in ("0", "1"):
-                return raw == "1"
-    except OSError:
-        pass
-    return bool(
-        os.environ.get("SSH_CONNECTION")
-        or os.environ.get("SSH_TTY")
-        or os.environ.get("SSH_CLIENT")
-    )
-
-
-def hide_charts_overlay(root_session_directory: Path, *, previous: str = "") -> str:
-    """Write `{"visible": false}` to `.charts-overlay.json` if an active overlay exists."""
-    overlay_path = (
-        root_session_directory / WorkflowConfig.RUNTIME_DIR_NAME / CHARTS_OVERLAY_FILENAME
-    )
-    payload = '{"visible": false, "charts": []}'
-    if previous == payload and overlay_path.is_file():
-        return payload
-    if previous or overlay_path.is_file():
-        with suppress(OSError):
-            write_private_text(overlay_path, payload + "\n")
-            return payload
-    return ""
 
 
 def open_file_in_system_viewer(path: Path) -> None:

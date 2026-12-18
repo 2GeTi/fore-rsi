@@ -127,7 +127,7 @@ forersi --session sglang-throughput \
 
 以上参数均可按需调整，省略时使用默认值：
 
-- `--workflow`：要运行的工作流，可选 `task-default`、`task-inference`、`rsi-default`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` 或自定义工作流路径，默认为 `task-default`。
+- `--workflow`：要运行的工作流，可选 `task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` 或自定义工作流路径，默认为 `task-default`。
 - `--harness`：Agent CLI 后端，默认为 `pi`，可选 `codex`、`claude` 或 `agy`。
 - `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型与推理强度，默认沿用所选后端的配置。
 
@@ -197,7 +197,7 @@ forersi delete --session sglang-throughput
 | Explorer | 分析问题与已有证据，提出并实现候选方案，根据实验数据总结结论 |
 | Checker | 对照任务约束与实验证据，独立审查候选方案、代码改动、测试规则与结束条件 |
 | Experimenter | 管理实验资源，执行评测并确认清理干净，提交结构化的实验结果 |
-| Watchdog | 独立排查跨分支性能回退、探索盲区与流程浪费，按需发出纠偏提醒，并整理会话知识库 |
+| Watchdog | 作为团队的五步质量把关与策略中枢，对照外部前沿方案与真实上限核验任务约束和评测一致性，向队友发出纠偏提醒，并可直接修改共享脚本、工作区或知识库，改动交由内部独立盲审 Checker 核验后生效 |
 
 ### 工作流层：监督与改进工作流
 

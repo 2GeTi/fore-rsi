@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from functools import wraps
+from pathlib import Path
 from subprocess import CalledProcessError
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict, TypeVar, overload
 
@@ -38,16 +39,9 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.workgroup import Workgroup
 
 __all__ = [
-    "BURST_RATE_LIMIT_RE",
-    "GENERIC_QUOTA_EXCEEDED_RE",
     "INVALID_API_KEY_RE",
-    "INVALID_MODEL_RE",
-    "NON_RETRYABLE_TURN_RE",
-    "QUOTA_EXHAUSTED_RE",
     "SESSION_AUTH_EXPIRED_RE",
-    "TRANSIENT_CONTINUATION_PROMPT",
     "TURN_RUNTIME_EXCEPTIONS",
-    "UPSTREAM_TRANSIENT_RE",
     "AgentNonRetryableTurnError",
     "AgentQuotaExhaustedError",
     "AgentState",
@@ -56,19 +50,13 @@ __all__ = [
     "BaseAgent",
     "ExpectedToolCalls",
     "InboxMessage",
-    "StepCallOutcome",
-    "StepModelT",
-    "StepModelValidator",
     "StepToolCalls",
-    "ToolSubmissionStatus",
     "build_step_retry_prompt",
-    "build_step_submission_tool",
     "classify_turn_error",
     "extract_quota_errors",
     "first_recoverable_fault",
     "list_team_members",
     "send_team_message",
-    "step_model_tool_name",
 ]
 
 
@@ -259,78 +247,6 @@ StepModelT = TypeVar("StepModelT", bound=BaseModel)
 type StepModelValidator[T: BaseModel] = Callable[[T], T | Awaitable[T | None] | None]
 
 
-def step_model_tool_name(model_cls: type[BaseModel]) -> str:
-    """Resolve the MCP tool name declared on `model_cls.tool_name` (or snake_case fallback)."""
-    declared = getattr(model_cls, "tool_name", None)
-    if isinstance(declared, str) and declared.strip():
-        return declared.strip()
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", model_cls.__name__).lower()
-
-
-def build_step_submission_tool(agent: "BaseAgent", model_cls: type[BaseModel]) -> AgentTool:
-    """Build an MCP `AgentTool` directly from a Pydantic `BaseModel` schema for `BaseAgent.ask`."""
-    tool_name = step_model_tool_name(model_cls)
-    parameters: list[inspect.Parameter] = []
-    annotations: dict[str, Any] = {}
-    factory_fields: set[str] = set()
-    for field_name, field_info in model_cls.model_fields.items():
-        annotation: Any = field_info.annotation if field_info.annotation is not None else Any
-        if field_info.is_required():
-            default = inspect.Parameter.empty
-        elif field_info.default_factory is not None:
-            factory_fields.add(field_name)
-            default = None
-            annotation = annotation | None
-        else:
-            default = None if field_info.default is PydanticUndefined else field_info.default
-        parameters.append(
-            inspect.Parameter(
-                field_name,
-                inspect.Parameter.KEYWORD_ONLY,
-                default=default,
-                annotation=annotation,
-            )
-        )
-        annotations[field_name] = annotation
-    annotations["return"] = dict[str, object]
-
-    async def submit_step_model(**kwargs: Any) -> dict[str, object]:
-        from mcp.server.mcpserver.exceptions import ToolError
-
-        agent.require_tool_submission(tool_name)
-        payload = {
-            key: value
-            for key, value in kwargs.items()
-            if not (key in factory_fields and value is None)
-        }
-        try:
-            parsed = model_cls.model_validate(payload)
-        except ValidationError as error:
-            raise ToolError(str(error)) from error
-        validator = agent.active_step_validators.get(model_cls)
-        if validator is not None:
-            try:
-                outcome = validator(parsed)
-                if inspect.isawaitable(outcome):
-                    outcome = await outcome
-            except ToolError:
-                raise
-            except ValueError as error:
-                raise ToolError(str(error)) from error
-            if isinstance(outcome, model_cls):
-                parsed = outcome
-        agent.active_step_result = parsed
-        return {"ok": True}
-
-    tool_fn: Any = submit_step_model
-    tool_fn.__name__ = tool_name
-    tool_fn.__qualname__ = tool_name
-    tool_fn.__doc__ = inspect.getdoc(model_cls) or f"Submit `{model_cls.__name__}`."
-    tool_fn.__annotations__ = annotations
-    tool_fn.__signature__ = inspect.Signature(parameters, return_annotation=dict[str, object])
-    return submit_step_model
-
-
 class BaseAgent:
     """Base class for workflow agent roles backed by a native CLI runtime (`AgentRuntime`).
 
@@ -341,6 +257,7 @@ class BaseAgent:
 
     role_name: ClassVar[str]
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
+    full_filesystem_access: ClassVar[bool] = False
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
@@ -404,6 +321,8 @@ class BaseAgent:
             agent_name=agent_name,
             tool_mcp_host=workflow.tool_mcp_host,
             tools=self.core_observed_tools,
+            full_filesystem_access=self.full_filesystem_access,
+            extra_directories=self.extra_accessible_directories(),
         )
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
@@ -464,6 +383,14 @@ class BaseAgent:
             self.agent_runtime.refresh_agent_config()
             return True
         return False
+
+    def extra_accessible_directories(self) -> tuple[Path, ...]:
+        """Return additional host directories this role may read/write outside `session_directory`."""
+        return self.base_workflow.workflow_accessible_directories()
+
+    def sync_accessible_directories(self) -> None:
+        """Refresh `self.agent_runtime` accessible directory roots when target workspaces change."""
+        self.agent_runtime.set_extra_directories(self.extra_accessible_directories())
 
     def update_system_prompt(self, system_prompt: str) -> None:
         """Update `self.system_prompt` and refresh on-disk/runtime instructions for future turns."""
@@ -927,6 +854,7 @@ class BaseAgent:
                                          +-- queued     --> set_state(RUNNING)
         """
         if mode == "queue":
+            self.sync_accessible_directories()
             await self.refresh_tools_if_needed()
             await self.agent_runtime.wait_for_operator_turn()
         if self.state in (AgentState.RETIRED, AgentState.FAILED):
@@ -1086,24 +1014,36 @@ class BaseAgent:
         return reset
 
     async def refresh_tools_if_needed(self) -> bool:
-        """Reconnect the live CLI in place when `extra_role_tools` changed, preserving conversation history."""
-        if not self.pending_tool_refresh:
+        """Reconnect the live CLI in place when MCP tools or runtime config changed, preserving conversation history."""
+        config_restart_pending = self.agent_runtime.config_restart_pending
+        if not self.pending_tool_refresh and not config_restart_pending:
             return False
-        self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
             or self.agent_runtime.is_entry_pane
             or self.agent_runtime.closed
             or self.agent_runtime.dormant
         ):
+            self.pending_tool_refresh = False
+            if self.agent_runtime.dormant or self.agent_runtime.closed:
+                self.agent_runtime.config_restart_pending = False
             return False
+        if (
+            config_restart_pending
+            and not self.pending_tool_refresh
+            and await self.agent_runtime.is_healthy()
+        ):
+            # Respect each runtime's own idle-boundary guard (`is_healthy()` checks no in-flight turn).
+            return False
+        self.pending_tool_refresh = False
         if not self.agent_runtime.has_saved_conversation():
             return False
         with suppress(*TURN_RUNTIME_EXCEPTIONS):
             reconnected = await self.agent_runtime.reconnect(initial_state=self.state.value)
             if reconnected:
+                self.agent_runtime.config_restart_pending = False
                 logger.info(
-                    "{} reconnected in place to refresh MCP tools while preserving conversation",
+                    "{} reconnected in place to apply updated tools or runtime config while preserving conversation",
                     self.get_full_name(),
                 )
             return reconnected
@@ -1451,3 +1391,75 @@ async def send_team_message(
         )
     except ValueError as error:
         raise ToolError(str(error)) from error
+
+
+def step_model_tool_name(model_cls: type[BaseModel]) -> str:
+    """Resolve the MCP tool name declared on `model_cls.tool_name` (or snake_case fallback)."""
+    declared = getattr(model_cls, "tool_name", None)
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip()
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", model_cls.__name__).lower()
+
+
+def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> AgentTool:
+    """Build an MCP `AgentTool` directly from a Pydantic `BaseModel` schema for `BaseAgent.ask`."""
+    tool_name = step_model_tool_name(model_cls)
+    parameters: list[inspect.Parameter] = []
+    annotations: dict[str, Any] = {}
+    factory_fields: set[str] = set()
+    for field_name, field_info in model_cls.model_fields.items():
+        annotation: Any = field_info.annotation if field_info.annotation is not None else Any
+        if field_info.is_required():
+            default = inspect.Parameter.empty
+        elif field_info.default_factory is not None:
+            factory_fields.add(field_name)
+            default = None
+            annotation = annotation | None
+        else:
+            default = None if field_info.default is PydanticUndefined else field_info.default
+        parameters.append(
+            inspect.Parameter(
+                field_name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=default,
+                annotation=annotation,
+            )
+        )
+        annotations[field_name] = annotation
+    annotations["return"] = dict[str, object]
+
+    async def submit_step_model(**kwargs: Any) -> dict[str, object]:
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        agent.require_tool_submission(tool_name)
+        payload = {
+            key: value
+            for key, value in kwargs.items()
+            if not (key in factory_fields and value is None)
+        }
+        try:
+            parsed = model_cls.model_validate(payload)
+        except ValidationError as error:
+            raise ToolError(str(error)) from error
+        validator = agent.active_step_validators.get(model_cls)
+        if validator is not None:
+            try:
+                outcome = validator(parsed)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+            except ToolError:
+                raise
+            except ValueError as error:
+                raise ToolError(str(error)) from error
+            if isinstance(outcome, model_cls):
+                parsed = outcome
+        agent.active_step_result = parsed
+        return {"ok": True}
+
+    tool_fn: Any = submit_step_model
+    tool_fn.__name__ = tool_name
+    tool_fn.__qualname__ = tool_name
+    tool_fn.__doc__ = inspect.getdoc(model_cls) or f"Submit `{model_cls.__name__}`."
+    tool_fn.__annotations__ = annotations
+    tool_fn.__signature__ = inspect.Signature(parameters, return_annotation=dict[str, object])
+    return submit_step_model

@@ -106,6 +106,7 @@ class CheckerAgent(BaseAgent):
         reference_sessions: Sequence[ReferenceSession],
     ) -> tuple[bool, str]:
         """Run a fresh-context blind audit on a proposed `--reference` frontier adoption plan."""
+        self.sync_accessible_directories()
         await self.agent_runtime.reset_conversation()
         self.active_node_ids = ("0",)
         try:
@@ -156,6 +157,7 @@ class CheckerAgent(BaseAgent):
         validate_conclusion_fn: ConclusionValidator | None = None,
     ) -> tuple[dict[str, dict[str, Any]], TaskStopConfirmation | None]:
         """Run a fresh-context blind audit on `specs` and commit verified verdicts to `target_pool`."""
+        self.sync_accessible_directories()
         await self.agent_runtime.reset_conversation()
         self.active_node_ids = tuple(spec.item_id for spec in specs)
         try:

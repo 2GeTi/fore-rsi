@@ -73,16 +73,6 @@ SKIPPED_ARCHIVE_DIRS = frozenset(
 )
 
 
-@dataclass(frozen=True)
-class ArchivedPatchMetadata:
-    """Base provenance metadata parsed from comment headers in `workspace.patch`."""
-
-    base_git_head: str | None = None
-    base_parent_id: str | None = None
-    is_git_head_diff: bool = False
-    is_clean_checkout: bool = False
-
-
 # ------------------------------------------------------------------
 # Parent-based provisioning, safe replacement, and retired reclamation
 # ------------------------------------------------------------------
@@ -478,6 +468,7 @@ def archive_retired_workspace(
             else None
         )
         use_parent_dir_diff = False
+        used_parent_git_head = False
         if (checkout_root / ".git").exists():
             current_head = resolve_git_head(checkout_root)
             diff_base_head = current_head
@@ -497,6 +488,7 @@ def archive_retired_workspace(
                     )
                 ):
                     diff_base_head = parent_head
+                    used_parent_git_head = True
                 else:
                     use_parent_dir_diff = True
             elif current_head is None:
@@ -608,6 +600,8 @@ def archive_retired_workspace(
                     header_parts: list[str] = []
                     if diff_base_head is not None:
                         header_parts.append(f"# base-git-head: {diff_base_head}")
+                    if used_parent_git_head and base_parent_id:
+                        header_parts.append(f"# base-git-parent-id: {base_parent_id}")
                     if status_proc.stdout.strip():
                         header_parts.append(f"# git status --short\n{status_proc.stdout.rstrip()}")
                     elif committed_status:
@@ -623,7 +617,14 @@ def archive_retired_workspace(
                     and diff_proc.returncode == 0
                     and ls_proc.returncode == 0
                 ):
-                    status_header = f"# base-git-head: {diff_base_head}\n# clean-checkout: true\n"
+                    parent_hint = (
+                        f"# base-git-parent-id: {base_parent_id}\n"
+                        if (used_parent_git_head and base_parent_id)
+                        else ""
+                    )
+                    status_header = (
+                        f"# base-git-head: {diff_base_head}\n{parent_hint}# clean-checkout: true\n"
+                    )
                     budget_bytes += len(status_header.encode("utf-8"))
 
         if (not (checkout_root / ".git").exists() or use_parent_dir_diff) and (
@@ -846,6 +847,16 @@ def apply_archived_workspace_patch(
 # ------------------------------------------------------------------
 # Base resolution, metadata parsing, and patch verification helpers
 # ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ArchivedPatchMetadata:
+    """Base provenance metadata parsed from comment headers in `workspace.patch`."""
+
+    base_git_head: str | None = None
+    base_parent_id: str | None = None
+    is_git_head_diff: bool = False
+    is_clean_checkout: bool = False
 
 
 def resolve_reclaim_base_checkout(

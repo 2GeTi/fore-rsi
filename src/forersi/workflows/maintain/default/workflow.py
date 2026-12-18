@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import ClassVar, cast
 
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
 
@@ -108,6 +109,16 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the 8-step `Maintainer` + 4-pass blind `Checker` loop."""
         await run_maintenance_subflow(self, workspace_id)
+
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Include `checkpoint.repository_root` when maintaining an external checkout."""
+        base_dirs = list(super().workflow_accessible_directories())
+        raw_repo = (self.checkpoint.repository_root or "").strip()
+        if raw_repo:
+            repo_path = Path(raw_repo).expanduser().resolve()
+            if repo_path.is_dir() and repo_path not in base_dirs:
+                base_dirs.append(repo_path)
+        return prune_covered_directories(base_dirs)
 
     async def ensure_maintainer_member(self, workspace_id: str) -> MaintainerAgent:
         """Ensure one live quota-eligible `MaintainerAgent` in `maintainers`."""

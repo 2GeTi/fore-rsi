@@ -132,7 +132,6 @@ class ExplorerSlot:
     consecutive_aborted_rounds: int = 0
     transient_recoveries: int = 0
     paused_error: AgentTransientTurnError | None = None
-    paused_retry_at: float | None = None
     round_started_at: float | None = None
     driver_task: asyncio.Task[None] | None = None
 
@@ -206,9 +205,8 @@ class ExplorerSlot:
         self.round_started_at = None
 
     def clear_pause(self) -> None:
-        """Clear transient pause error and scheduled retry timestamp."""
+        """Clear transient pause error state on this slot."""
         self.paused_error = None
-        self.paused_retry_at = None
 
     def is_working_slot(self) -> bool:
         """Return True when this slot occupies an active working Explorer concurrency unit."""
@@ -357,15 +355,6 @@ class ExplorerPoolBase:
             existing = ExplorerSlot(explorer_name=explorer_name)
             self.slots[explorer_name] = existing
         return existing
-
-    def effective_max_rounds_without_progress(self) -> int:
-        """Return consecutive unadopted-node threshold (`X`) for continuation caps and pivot reflection."""
-        current = self.workflow.task.current_task
-        if current is not None:
-            override = current.task_submission.agent_team.max_rounds_without_progress
-            if override is not None:
-                return int(override)
-        return max(1, int(self.workflow.config.max_rounds_without_progress))
 
     def can_start_new_direction(self) -> bool:
         """Apply async queue backpressure once a full replacement wave of unstarted items waits."""
@@ -916,7 +905,6 @@ class ExplorerPoolBase:
 
         slot.transient_recoveries += 1
         deadline = asyncio.get_running_loop().time() + self.PAUSED_SLOT_COOLDOWN_SECONDS
-        slot.paused_retry_at = deadline
         logger.warning(
             "{} paused after transient errors; scheduling in-place recovery {}/{} in {:.0f}s: {}",
             slot.explorer_name,
@@ -933,7 +921,6 @@ class ExplorerPoolBase:
                 slot.clear_pause()
                 return True
             await self.wait_for_signal(state_changed, quota_changed, timeout=remaining)
-        slot.paused_retry_at = None
         return False
 
     async def try_recover_quota_fault(
@@ -1539,10 +1526,6 @@ class ExplorerPoolBase:
             else:
                 peers.append(slot.explorer_name)
         return peers
-
-    def active_concluders_count(self) -> int:
-        """Return the number of `Explorer`s actively inside `conclude_exploration` right now."""
-        return sum(1 for slot in self.slots.values() if slot.concluding_item)
 
     def needs_search_slot(self) -> bool:
         """Open a search for assigned work or while no Explorer has exhausted the frontier."""

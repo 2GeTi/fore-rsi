@@ -16,6 +16,7 @@ import re
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,23 +27,24 @@ from forersi.agent_runtimes.pricing import (
     int_field,
 )
 from forersi.config import WorkflowConfig
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 type JsonRecordSlimmer = Callable[[dict[str, object]], dict[str, object] | None]
 
 __all__ = [
     "AGENT_NUMBER_SUFFIX_RE",
     "JSONL_CACHE_LOCK",
-    "JSONL_USAGE_CACHE",
-    "MAX_CACHED_TRANSCRIPTS",
     "MEMBER_USAGE_CACHE",
     "MemberAccumulator",
     "MemberUsage",
     "TokenUsage",
+    "can_use_claude_transcript_link",
     "decode_member_entry",
     "encode_member_stem",
     "infer_role_name",
     "iter_jsonl_dicts",
     "lookup_cached_member",
+    "merge_codex_rollout_files",
     "parse_usage_map",
     "sort_usage_map",
     "stat_sig",
@@ -263,35 +265,33 @@ class MemberAccumulator:
         pricing_overrides: Mapping[str, ModelPricing],
     ) -> None:
         """Record one unique model call if it consumed tokens or reported positive cost."""
-        inp, cr, cw, out = (
-            max(0, input_tokens),
-            max(0, cache_read_tokens),
-            max(0, cache_write_tokens),
-            max(0, output_tokens),
-        )
-        total_tok = inp + cr + cw + out
-        if total_tok == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
+        clamped_input = max(0, input_tokens)
+        clamped_cache_read = max(0, cache_read_tokens)
+        clamped_cache_write = max(0, cache_write_tokens)
+        clamped_output = max(0, output_tokens)
+        total_tokens = clamped_input + clamped_cache_read + clamped_cache_write + clamped_output
+        if total_tokens == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
             return
         clean_model = model.strip() if model and model.strip() else None
         label = clean_model or f"{self.harness}:default"
         cost, is_priced = estimate_call_cost(
             clean_model,
-            input_tokens=inp,
-            cache_read_tokens=cr,
-            cache_write_tokens=cw,
-            output_tokens=out,
+            input_tokens=clamped_input,
+            cache_read_tokens=clamped_cache_read,
+            cache_write_tokens=clamped_cache_write,
+            output_tokens=clamped_output,
             provider_cost_usd=provider_cost_usd,
             custom_pricing=pricing_overrides,
         )
         call_usage = TokenUsage(
             turns=1,
-            input_tokens=inp,
-            cache_read_tokens=cr,
-            cache_write_tokens=cw,
-            output_tokens=out,
+            input_tokens=clamped_input,
+            cache_read_tokens=clamped_cache_read,
+            cache_write_tokens=clamped_cache_write,
+            output_tokens=clamped_output,
             cost_usd=cost,
-            priced_tokens=total_tok if is_priced else 0,
-            unpriced_tokens=0 if is_priced else total_tok,
+            priced_tokens=total_tokens if is_priced else 0,
+            unpriced_tokens=0 if is_priced else total_tokens,
         )
         if label not in self.by_model:
             self.model_order.append(label)
@@ -394,10 +394,10 @@ def iter_jsonl_dicts(
 def stat_sig(path: Path) -> tuple[int, int] | None:
     """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
     try:
-        st = path.stat()
+        file_stat = path.stat()
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    return (file_stat.st_mtime_ns, file_stat.st_size)
 
 
 def lookup_cached_member(key: tuple[object, ...]) -> tuple[bool, MemberUsage | None]:
@@ -476,3 +476,52 @@ def parse_usage_map(raw: object) -> dict[str, TokenUsage]:
 def sort_usage_map(mapping: Mapping[str, TokenUsage]) -> dict[str, TokenUsage]:
     """Return `mapping` ordered by descending total tokens, then key."""
     return dict(sorted(mapping.items(), key=lambda pair: (-pair[1].total_tokens, pair[0])))
+
+
+def can_use_claude_transcript_link(link_path: Path, *, claude_dir: Path) -> bool:
+    """Return whether `link_path` belongs to `claude_dir` rather than a foreign copied session."""
+    resolved_claude_dir = claude_dir.resolve()
+    session_root = resolved_claude_dir.parent.parent.parent
+    if not owns_native_harness_storage(session_root):
+        return False
+    try:
+        if link_path.is_symlink() or link_path.exists():
+            resolved_link = link_path.resolve()
+            normalized = str(resolved_link).replace("\\", "/")
+            claude_harness_marker = (
+                f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{WorkflowConfig.HARNESSES_DIR_NAME}/claude/"
+            )
+            if claude_harness_marker in normalized and not resolved_link.is_relative_to(
+                resolved_claude_dir
+            ):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def merge_codex_rollout_files(
+    native_files: Sequence[Path],
+    mirrored_files: Sequence[Path],
+) -> list[Path]:
+    """Deduplicate native `$CODEX_HOME` and mirrored `runtime/harnesses/codex/sessions/` rollouts by filename."""
+    by_logical_name: OrderedDict[str, Path] = OrderedDict()
+    for candidate in (*native_files, *mirrored_files):
+        if not candidate.is_file():
+            continue
+        logical_name = candidate.name.removesuffix(".zst")
+        existing = by_logical_name.get(logical_name)
+        if existing is None:
+            by_logical_name[logical_name] = candidate
+            continue
+        existing_uncompressed = existing.suffix != ".zst"
+        candidate_uncompressed = candidate.suffix != ".zst"
+        if candidate_uncompressed and not existing_uncompressed:
+            by_logical_name[logical_name] = candidate
+            continue
+        if existing_uncompressed and not candidate_uncompressed:
+            continue
+        with suppress(OSError):
+            if candidate.stat().st_size > existing.stat().st_size:
+                by_logical_name[logical_name] = candidate
+    return list(by_logical_name.values())

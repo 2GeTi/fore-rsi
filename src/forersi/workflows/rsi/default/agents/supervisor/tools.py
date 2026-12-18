@@ -554,7 +554,7 @@ async def create_workflow_candidate(
             workflow_source=workflow.active_workflow_source(),
         )
         record_entry = (
-            f"# Candidate #{len(workflow.exploration_pool.list())} — {submission.name}\n\n"
+            f"# Candidate #{len(workflow.exploration_pool.list())}: {submission.name}\n\n"
             f"{submission.description}\n"
         )
 

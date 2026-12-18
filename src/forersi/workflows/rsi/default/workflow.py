@@ -35,6 +35,7 @@ from forersi.agent_runtimes.usage import (
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
@@ -46,6 +47,7 @@ from forersi.workflow_runtimes.quota_recovery import (
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
     SessionMonitor,
+    collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
@@ -136,6 +138,25 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         """Drive the reactive `Supervisor` + blind `Checker` workflow evolution loop."""
         self.lead_subflow_concluded = False
         self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
+
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Include managed and active inner sessions so outer roles can inspect external inner roots."""
+        base_dirs = list(super().workflow_accessible_directories())
+        output_root = self.session_directory.parent.resolve()
+        inner_refs = (
+            self.checkpoint.active_inner_session or "",
+            *self.checkpoint.managed_inner_sessions,
+        )
+        for raw_inner in inner_refs:
+            cleaned = raw_inner.strip()
+            if not cleaned:
+                continue
+            _, _, inner_directory = resolve_monitored_session_target(output_root, cleaned)
+            if inner_directory.is_dir():
+                for inner_dir in collect_target_accessible_directories(inner_directory):
+                    if inner_dir not in base_dirs:
+                        base_dirs.append(inner_dir)
+        return prune_covered_directories(base_dirs)
 
     async def after_lead_subflow(self) -> None:
         """Stop still-running detached inner sessions when the outer RSI session stops or concludes.
@@ -228,12 +249,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         normalized = self.normalize_inner_session_ref(session_ref)
         if not clean_candidate_id or normalized is None:
             return
-        cleaned, session_name = normalized
+        cleaned, _ = normalized
         if register_managed:
             self.register_managed_inner_session(cleaned, make_active=False)
         existing = self.checkpoint.candidate_inner_sessions.setdefault(clean_candidate_id, [])
-        if session_name not in existing:
-            existing.append(session_name)
+        if cleaned not in existing:
+            existing.append(cleaned)
 
     def match_candidate_id_for_workflow_path(self, raw_path: str | None) -> str | None:
         """Return the exploration `#ID` whose `workspaces/<id>-<name>` contains `raw_path`, or `None`."""
@@ -280,6 +301,12 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             snapshot = self.inner_monitor.snapshot(session_ref)
             if snapshot is None or not snapshot.exists:
                 continue
+            resolved_snapshot_dir = Path(snapshot.session_directory).resolve()
+            canonical_ref = (
+                str(resolved_snapshot_dir)
+                if resolved_snapshot_dir.parent != output_root
+                else snapshot.session_name
+            )
             matched_candidate_id: str | None = None
             for workflow_path in (snapshot.active_workflow_dir, snapshot.workflow_spec):
                 if (
@@ -288,11 +315,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     matched_candidate_id = candidate_id
                     self.record_candidate_inner_session(
                         candidate_id,
-                        snapshot.session_name,
+                        canonical_ref,
                         register_managed=True,
                     )
             if matched_candidate_id is not None and not self.checkpoint.active_inner_session:
-                self.checkpoint.active_inner_session = snapshot.session_name
+                self.checkpoint.active_inner_session = canonical_ref
 
     def managed_inner_usage_totals(self) -> tuple[int, float, dict[str, TokenUsage]]:
         """Sum token, USD spend, and per-harness usage across detached inner sessions."""
@@ -438,17 +465,3 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     async def ensure_checker_member(self, workspace_id: str) -> CheckerAgent:
         """Ensure one live quota-eligible `CheckerAgent` in `checkers` (preferring cross-family)."""
         return cast("CheckerAgent", await super().ensure_checker_member(workspace_id))
-
-    async def wake_supervisor(
-        self,
-        wake_reason: str,
-        message: str | None = None,
-        *,
-        steer: bool = False,
-    ) -> None:
-        """Deliver or buffer `message` for `Supervisor` and signal `operator_interrupt`."""
-        await self.wake_lead_member(wake_reason, message, steer=steer)
-
-    async def deliver_supervisor_steering(self, note: str) -> None:
-        """Deliver an operator steering note to `Supervisor` immediately or buffer for next turn."""
-        await self.deliver_lead_steering(note)

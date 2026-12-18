@@ -23,6 +23,7 @@ from forersi.reporting import (
     improvement_percent,
     relative_improvement_percent,
 )
+from forersi.sessions.manager import resolve_session_storage
 from forersi.utils.text import contains_cjk
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
@@ -37,6 +38,7 @@ from forersi.workflow_runtimes.quota_recovery import (
     QUOTA_RESET_ETA_RE,
     ROLLING_QUOTA_KEYWORDS,
     compact_reset_eta,
+    format_compact_eta_seconds,
     parse_quota_stop_actor_and_model,
     parse_reset_eta_seconds,
 )
@@ -64,7 +66,6 @@ __all__ = [
     "localize_system_summary",
     "localize_workgroup_name",
     "measurement_parent_gains",
-    "parse_reset_eta_seconds",
     "resolve_node_agent_role",
     "resolve_node_display_color",
     "resolve_node_role_model",
@@ -274,11 +275,6 @@ def compact_metric_unit(unit: str) -> str:
     )
 
 
-def clean_model_label(raw_model: str | None) -> str:
-    """Normalize display or transcript model strings into clean canonical model IDs."""
-    return normalize_model_and_effort(raw_model)[0]
-
-
 def format_model_effort_badge(
     raw_model: str | None,
     raw_effort: str | None = None,
@@ -420,65 +416,6 @@ def localize_system_summary(text: str, language: UiLanguage) -> str:
     return text
 
 
-def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
-    """Shorten a model ID (`gemini-4-neon` -> `neon`, `claude-opus-4-6` -> `opus-4.6`) for cards."""
-    cleaned = clean_model_label(raw_model)
-    if not cleaned:
-        return ""
-    lower = cleaned.lower()
-    aliases = {
-        "gemini-4-neon": "neon",
-        "gemini-4-hydrogen": "hydrogen",
-        "gemini-4-carbon": "carbon",
-        "claude-opus-4-6": "opus-4.6",
-        "claude-4.6-opus": "opus-4.6",
-        "claude-sonnet-4-6": "sonnet-4.6",
-        "claude-4.6-sonnet": "sonnet-4.6",
-        "claude-haiku-4-5": "haiku-4.5",
-        "gemini-3.1-pro-preview": "gemini-3.1-pro",
-        "gemini-3-flash-preview": "gemini-3-flash",
-    }
-    short = aliases.get(lower, cleaned)
-    if len(short) > max_cells:
-        return short[: max(1, max_cells - 1)] + "…"
-    return short
-
-
-MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
-
-
-def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
-    """Shorten a node author member or workgroup name while preserving any trailing `-<N>` index."""
-    if not raw_author:
-        return ""
-    cleaned = raw_author.strip()
-    if len(cleaned) <= max_cells:
-        return cleaned
-    if max_cells <= 1:
-        return "…"
-    if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned)) is not None:
-        stem, suffix = match.group(1), match.group(2)
-        if len(suffix) + 2 <= max_cells:
-            keep = max_cells - len(suffix) - 1
-            return f"{stem[:keep]}…{suffix}"
-    return cleaned[: max_cells - 1] + "…"
-
-
-def resolve_node_author_name(item: ExplorationItem | None) -> str:
-    """Return the workflow-neutral member (or workgroup fallback) that authored `item` in this session."""
-    if item is None or item.reused_from:
-        return ""
-    if item.explorer_name and (member := item.explorer_name.strip()):
-        return member
-    if (
-        item.workgroup_name
-        and (workgroup_name := item.workgroup_name.strip())
-        and workgroup_name != "global"
-    ):
-        return workgroup_name
-    return ""
-
-
 def compact_node_owner_badge(
     app: Any,
     item: ExplorationItem | None,
@@ -600,92 +537,6 @@ def resolve_node_agent_role(
             if member.agent == agent_name and member.role:
                 return member.role
     return infer_role_name(agent_name, {}) or fallback_role
-
-
-def resolve_cached_reference_model(app: Any, reused_from: str) -> str:
-    """Look up a reused node's original creator model from sibling `<output_dir>/<ref_session>` once."""
-    cache: dict[str, str] | None = getattr(app, "reference_model_cache", None)
-    if cache is None:
-        cache = {}
-        with suppress(AttributeError):
-            app.reference_model_cache = cache
-    if reused_from in cache:
-        return cache[reused_from]
-
-    result = ""
-    session_dir: Path | None = getattr(app, "session_directory", None)
-    if session_dir is not None:
-        output_root = session_dir.parent
-        current_ref = reused_from
-        visited: set[str] = set()
-        for _ in range(4):
-            if current_ref in visited:
-                break
-            visited.add(current_ref)
-            ref_session, sep, ref_id = current_ref.rpartition(" #")
-            if not sep or not ref_session.strip() or not ref_id.strip():
-                break
-            ref_dir = output_root / ref_session.strip()
-            if not ref_dir.is_dir():
-                break
-            src_item: ExplorationItem | None = None
-            with suppress(OSError, ValueError, FileNotFoundError):
-                src_item = ExplorationPool(ref_dir, read_only=True).get(ref_id.strip())
-            if src_item is None:
-                break
-            if src_item.explorer_model:
-                result = clean_model_label(src_item.explorer_model)
-                break
-            if src_item.reused_from:
-                current_ref = src_item.reused_from
-                continue
-            if src_item.explorer_name:
-                result = read_saved_agent_model(
-                    ref_dir, src_item.workgroup_name, src_item.explorer_name
-                )
-            break
-    cache[reused_from] = result
-    return result
-
-
-def read_saved_agent_model(
-    session_dir: Path,
-    workgroup_name: str | None,
-    agent_name: str,
-) -> str:
-    """Read `(workgroup_name, agent_name)`'s primary model from a saved session directory."""
-    with suppress(OSError, ValueError):
-        states = json.loads((session_dir / "runtime" / "agent_states.json").read_text("utf-8"))
-        for entry in states.get("members", ()):
-            if (
-                isinstance(entry, dict)
-                and entry.get("agent") == agent_name
-                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
-                and (raw := str(entry.get("model") or "").strip())
-            ):
-                return clean_model_label(raw)
-    with suppress(OSError, ValueError):
-        usage = json.loads((session_dir / "runtime" / "usage.json").read_text("utf-8"))
-        for entry in usage.get("members", ()):
-            if (
-                isinstance(entry, dict)
-                and entry.get("agent") == agent_name
-                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
-            ):
-                by_model = entry.get("by_model")
-                if isinstance(by_model, dict) and by_model:
-                    best = max(
-                        by_model.items(),
-                        key=lambda kv: (
-                            int(kv[1].get("total_tokens", 0)) if isinstance(kv[1], dict) else 0
-                        ),
-                    )[0]
-                    if best:
-                        return clean_model_label(str(best))
-                models = entry.get("models")
-                if isinstance(models, list) and models and models[0]:
-                    return clean_model_label(str(models[0]))
-    return ""
 
 
 ZH_TRANSLATIONS: dict[str, str] = {
@@ -920,7 +771,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Regressed / failed": "回退/失败",
     "Screening / partial": "快筛/局部",
     "Branch stop reason": "分支停止原因",
-    "{count} consecutive rounds without progress": "连续 {count} 轮无实质进展",
     "Paused": "已暂停",
     "Running": "运行中",
     "Completed": "已完成",
@@ -1026,38 +876,6 @@ def display_harness_badge(harness_name: str) -> str:
     return cleaned or "default"
 
 
-def format_remaining_eta(seconds: float) -> str:
-    """Format remaining positive countdown seconds as `1h47m`, `12m`, or `30s`."""
-    secs = max(1, round(seconds))
-    if secs >= 3600:
-        hours = secs // 3600
-        mins = (secs % 3600) // 60
-        return f"{hours}h{mins}m" if mins else f"{hours}h"
-    if secs >= 60:
-        return f"{secs // 60}m"
-    return f"{secs}s"
-
-
-def format_member_actor_zh(raw_member: str) -> str:
-    """Format `explorers/explorer-7` or `global/coordinator` into natural Chinese (`探索者 explorer-7`)."""
-    cleaned = raw_member.strip()
-    if not cleaned:
-        return ""
-    agent = cleaned.rsplit("/", 1)[-1]
-    role_prefix = agent.split("-", 1)[0]
-    role_zh = localize_role_noun(role_prefix, "zh")
-    if role_zh and role_zh != role_prefix:
-        return f"{role_zh} {agent}"
-    return agent
-
-
-def strip_raw_json_diagnostics(raw: str) -> str:
-    """Remove raw JSON RPC payloads and ephemeral terminal pane IDs from user-facing messages."""
-    no_json = re.sub(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "", raw)
-    no_term = re.sub(r"\bterm_[0-9_a-zA-Z]+\b", "", no_json)
-    return " ".join(no_term.split()).strip(" :;,-")
-
-
 def summarize_pause_reason(
     *,
     state_value: str | None,
@@ -1144,7 +962,7 @@ def summarize_pause_reason(
                 )
                 eta = None
             else:
-                eta = format_remaining_eta(rem_secs) if init_eta_secs is not None else None
+                eta = format_compact_eta_seconds(rem_secs) if init_eta_secs is not None else None
         else:
             eta = compact_reset_eta(raw_eta_str) if raw_eta_str else None
 
@@ -1272,3 +1090,185 @@ def summarize_pause_reason(
     else:
         detail = f"{clean_raw} (checkpoint saved)." if clean_raw else "Paused on runtime error."
     return PauseDiagnostic("fault", sidebar_tok, short, title, detail, detail)
+
+
+# ------------------------------------------------------------------
+# Internal badge, model-lookup, and diagnostic formatting helpers
+# ------------------------------------------------------------------
+
+MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
+
+
+def clean_model_label(raw_model: str | None) -> str:
+    """Normalize display or transcript model strings into clean canonical model IDs."""
+    return normalize_model_and_effort(raw_model)[0]
+
+
+def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
+    """Shorten a model ID (`gemini-4-neon` -> `neon`, `claude-opus-4-6` -> `opus-4.6`) for cards."""
+    cleaned = clean_model_label(raw_model)
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    aliases = {
+        "gemini-4-neon": "neon",
+        "gemini-4-hydrogen": "hydrogen",
+        "gemini-4-carbon": "carbon",
+        "claude-opus-4-6": "opus-4.6",
+        "claude-4.6-opus": "opus-4.6",
+        "claude-sonnet-4-6": "sonnet-4.6",
+        "claude-4.6-sonnet": "sonnet-4.6",
+        "claude-haiku-4-5": "haiku-4.5",
+        "gemini-3.1-pro-preview": "gemini-3.1-pro",
+        "gemini-3-flash-preview": "gemini-3-flash",
+    }
+    short = aliases.get(lower, cleaned)
+    if len(short) > max_cells:
+        return short[: max(1, max_cells - 1)] + "…"
+    return short
+
+
+def compact_author_badge(raw_author: str | None, *, max_cells: int = 16) -> str:
+    """Shorten a node author member or workgroup name while preserving any trailing `-<N>` index."""
+    if not raw_author:
+        return ""
+    cleaned = raw_author.strip()
+    if len(cleaned) <= max_cells:
+        return cleaned
+    if max_cells <= 1:
+        return "…"
+    if (match := MEMBER_INDEX_SUFFIX_RE.match(cleaned)) is not None:
+        stem, suffix = match.group(1), match.group(2)
+        if len(suffix) + 2 <= max_cells:
+            keep = max_cells - len(suffix) - 1
+            return f"{stem[:keep]}…{suffix}"
+    return cleaned[: max_cells - 1] + "…"
+
+
+def resolve_node_author_name(item: ExplorationItem | None) -> str:
+    """Return the workflow-neutral member (or workgroup fallback) that authored `item` in this session."""
+    if item is None or item.reused_from:
+        return ""
+    if item.explorer_name and (member := item.explorer_name.strip()):
+        return member
+    if (
+        item.workgroup_name
+        and (workgroup_name := item.workgroup_name.strip())
+        and workgroup_name != "global"
+    ):
+        return workgroup_name
+    return ""
+
+
+def resolve_cached_reference_model(app: Any, reused_from: str) -> str:
+    """Look up a reused node's original creator model from sibling `<output_dir>/<ref_session>` once."""
+    cache: dict[str, str] | None = getattr(app, "reference_model_cache", None)
+    if cache is None:
+        cache = {}
+        with suppress(AttributeError):
+            app.reference_model_cache = cache
+    if reused_from in cache:
+        return cache[reused_from]
+
+    result = ""
+    session_dir: Path | None = getattr(app, "session_directory", None)
+    if session_dir is not None:
+        output_root = session_dir.parent
+        current_reference = reused_from
+        visited: set[str] = set()
+        for _ in range(4):
+            if current_reference in visited:
+                break
+            visited.add(current_reference)
+            reference_session, separator, reference_id = current_reference.rpartition(" #")
+            if not separator or not reference_session.strip() or not reference_id.strip():
+                break
+            reference_name = reference_session.strip()
+            reference_dir = output_root / reference_name
+            if not reference_dir.is_dir():
+                with suppress(OSError):
+                    reference_dir = (
+                        resolve_session_storage(reference_name, output_root) / reference_name
+                    )
+            if not reference_dir.is_dir():
+                break
+            source_item: ExplorationItem | None = None
+            with suppress(OSError, ValueError, FileNotFoundError):
+                source_item = ExplorationPool(reference_dir, read_only=True).get(
+                    reference_id.strip()
+                )
+            if source_item is None:
+                break
+            if source_item.explorer_model:
+                result = clean_model_label(source_item.explorer_model)
+                break
+            if source_item.reused_from:
+                current_reference = source_item.reused_from
+                continue
+            if source_item.explorer_name:
+                result = read_saved_agent_model(
+                    reference_dir, source_item.workgroup_name, source_item.explorer_name
+                )
+            break
+    cache[reused_from] = result
+    return result
+
+
+def read_saved_agent_model(
+    session_dir: Path,
+    workgroup_name: str | None,
+    agent_name: str,
+) -> str:
+    """Read `(workgroup_name, agent_name)`'s primary model from a saved session directory."""
+    with suppress(OSError, ValueError):
+        states = json.loads((session_dir / "runtime" / "agent_states.json").read_text("utf-8"))
+        for entry in states.get("members", ()):
+            if (
+                isinstance(entry, dict)
+                and entry.get("agent") == agent_name
+                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
+                and (raw := str(entry.get("model") or "").strip())
+            ):
+                return clean_model_label(raw)
+    with suppress(OSError, ValueError):
+        usage = json.loads((session_dir / "runtime" / "usage.json").read_text("utf-8"))
+        for entry in usage.get("members", ()):
+            if (
+                isinstance(entry, dict)
+                and entry.get("agent") == agent_name
+                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
+            ):
+                by_model = entry.get("by_model")
+                if isinstance(by_model, dict) and by_model:
+                    best = max(
+                        by_model.items(),
+                        key=lambda kv: (
+                            int(kv[1].get("total_tokens", 0)) if isinstance(kv[1], dict) else 0
+                        ),
+                    )[0]
+                    if best:
+                        return clean_model_label(str(best))
+                models = entry.get("models")
+                if isinstance(models, list) and models and models[0]:
+                    return clean_model_label(str(models[0]))
+    return ""
+
+
+def format_member_actor_zh(raw_member: str) -> str:
+    """Format `explorers/explorer-7` or `global/coordinator` into natural Chinese (`探索者 explorer-7`)."""
+    cleaned = raw_member.strip()
+    if not cleaned:
+        return ""
+    agent = cleaned.rsplit("/", 1)[-1]
+    role_prefix = agent.split("-", 1)[0]
+    role_zh = localize_role_noun(role_prefix, "zh")
+    if role_zh and role_zh != role_prefix:
+        return f"{role_zh} {agent}"
+    return agent
+
+
+def strip_raw_json_diagnostics(raw: str) -> str:
+    """Remove raw JSON RPC payloads and ephemeral terminal pane IDs from user-facing messages."""
+    no_json = re.sub(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "", raw)
+    no_term = re.sub(r"\bterm_[0-9_a-zA-Z]+\b", "", no_json)
+    return " ".join(no_term.split()).strip(" :;,-")

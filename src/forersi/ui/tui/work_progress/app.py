@@ -140,7 +140,6 @@ from .subworkflow_sessions import (
 from .work_progress_runtime import installed_ui_package_mtime_ns
 
 __all__ = [
-    "ProgressDivider",
     "WorkProgressApp",
 ]
 
@@ -527,6 +526,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.team_graph = self.query_one(AgentTeamGraph)
         self.charts_view = self.query_one(ProgressChartsView)
         self.details = self.query_one(ProgressDetails)
+        if inside_forersi_pane():
+            hide_charts_overlay(self.root_session_directory, force=True)
         await self.sync_terminal_client_presence()
         await self.refresh_items()
         if not self.initial_redraw_done:
@@ -747,7 +748,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     async def on_unmount(self) -> None:
         """Clear Kitty chart overlays and close the read-only SQLite change generator."""
         self.refresh_pending = False
-        hide_charts_overlay(self.root_session_directory)
+        force_hide = inside_forersi_pane()
+        if hasattr(self, "charts_view"):
+            self.charts_view.hide_overlay(force=force_hide)
+        else:
+            hide_charts_overlay(self.root_session_directory, force=force_hide)
         async with self.refresh_lock:
             await asyncio.to_thread(self.close_pool_changes)
 
@@ -976,6 +981,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         except asyncio.CancelledError:
             await asyncio.gather(snapshot_task, return_exceptions=True)
             raise
+        if self.pool_changes_closed or not self.query("#session-status"):
+            return
         workflow_name = str(workflow.get("workflow_name") or "") if workflow is not None else ""
         state = (
             None
@@ -2673,14 +2680,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             event.stop()
 
 
-class ProgressPanels(Vertical):
-    """Vertical split container reapplying `WorkProgressApp.apply_split()` on terminal resize."""
-
-    def on_resize(self) -> None:
-        """Recompute upper-graph and lower-detail heights whenever the pane dimensions change."""
-        cast("WorkProgressApp", self.app).apply_split()
-
-
 class ProgressDivider(Static):
     """Draggable horizontal `─` rule separating `#graphs` and `#details`."""
 
@@ -2748,6 +2747,14 @@ class ProgressDivider(Static):
             self.remove_class("-dragging")
             self.progress_app.end_split_drag()
             self.refresh()
+
+
+class ProgressPanels(Vertical):
+    """Vertical split container reapplying `WorkProgressApp.apply_split()` on terminal resize."""
+
+    def on_resize(self) -> None:
+        """Recompute upper-graph and lower-detail heights whenever the pane dimensions change."""
+        cast("WorkProgressApp", self.app).apply_split()
 
 
 def extract_goal_from_report_markdown(markdown_text: str) -> str:

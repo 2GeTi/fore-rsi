@@ -7,6 +7,7 @@ let endpoint;
 let activeTurn;
 let roleFile;
 let roleInstructions;
+let fullAccess = false;
 let steeredTurn;
 let completedTurn;
 let workflowPrompt = false;
@@ -17,6 +18,7 @@ export function register(on) {
   on('session.start', async ($, e, next) => {
     const started = await next(e);
     roleFile = await $.env.get('FORERSI_ROLE_FILE');
+    fullAccess = (await $.env.get('FORERSI_FULL_ACCESS')) === '1';
     if (roleFile) {
       try { roleInstructions = await $.fs.read(roleFile); } catch { roleInstructions = undefined; }
     }
@@ -86,9 +88,12 @@ export function register(on) {
     }
     return next(e);
   });
-  // A workflow turn cannot answer for the operator. Manual turns retain the native hook chain.
+  // A workflow turn cannot answer for the operator unless granted full filesystem authority.
   on('classic.PermissionRequest', ($, e, next) => activeTurn?.workflow
-    ? { decision: { behavior: 'deny', message: 'Operator approval is required for this action.' } } : next(e));
+    ? (fullAccess
+      ? { decision: { behavior: 'allow' } }
+      : { decision: { behavior: 'deny', message: 'Operator approval is required for this action.' } })
+    : next(e));
   on('classic.Elicitation', ($, e, next) => activeTurn?.workflow
     ? { block: 'No operator is available to answer this request.' } : next(e));
   on('turn.complete', async ($, e, next) => {

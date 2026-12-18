@@ -3536,11 +3536,14 @@ async def verify_submit_and_failure_reporting() -> None:
         from forersi.workflow_runtimes.base_agent import AgentState
         from forersi.workflows.sidecar.watchdog.agents.auditor import (
             AuditorAgent,
+            MatureNodeDemotionSpec,
             WatchdogAuditDecision,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+            snapshot_target_mutable_files,
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
             commit_watchdog_audit,
-            stage_knowledge_intervention,
         )
         from forersi.workflows.sidecar.watchdog.agents.checker import (
             CheckerAgent as WatchdogCheckerAgent,
@@ -3631,6 +3634,35 @@ async def verify_submit_and_failure_reporting() -> None:
             AgentConfig(harness="claude", model="claude-opus-4-6"),
             workflow=wd_wf,
         )
+        if tuple(model.tool_name for model in wd_auditor.step_models) != (
+            "submit_watchdog_evidence_audit",
+            "submit_watchdog_ceiling_benchmark",
+            "submit_watchdog_dynamics_diagnosis",
+            "submit_watchdog_deep_issue_excavation",
+            "submit_watchdog_audit",
+        ):
+            raise AssertionError(
+                f"Expected 5-step Watchdog `AuditorAgent.step_models`, got {wd_auditor.step_models!r}"
+            )
+        tainted_foundation_id = wf.exploration_pool.add(
+            ExplorationItem(
+                name="Shortcut Evaluation Wrapper",
+                description="Unmeasured foundation bypassing canonical split.",
+                parent_exploration_ids=["0"],
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Shortcut Wrapper\n",
+        )
+        baseline_demote_blocked = False
+        try:
+            wf.exploration_pool.demote_mature_item("0", "Baseline #0 is protected.")
+        except ValueError:
+            baseline_demote_blocked = True
+        if not baseline_demote_blocked:
+            raise AssertionError("Baseline `#0` must never be demoted by `demote_mature_item`.")
+        wf.exploration.requested_directions.append("Older low-priority direction.")
+
         wd_auditor.review_number = 1
         wd_auditor.current_draft_report_path = wd_sidecar_dir / "watchdog" / "auditor-1-review-1.md"
         write_private_text(
@@ -3648,6 +3680,18 @@ async def verify_submit_and_failure_reporting() -> None:
                 summary="Coordinator nudge must fail.",
                 nudges={"global/coordinator": "Forbidden"},
             ),
+            WatchdogAuditDecision(
+                action="observe",
+                summary="Typoed singular workgroup nudge must fail loud.",
+                nudges={"explorer/explorer-1": "Singular workgroup typo."},
+            ),
+            WatchdogAuditDecision(
+                action="intervene",
+                summary="Cannot demote baseline #0.",
+                demote_mature_nodes=[
+                    MatureNodeDemotionSpec(exploration_item_id="#0", reason="Protected baseline.")
+                ],
+            ),
         ):
             try:
                 commit_watchdog_audit(wd_auditor, bad_decision)
@@ -3657,15 +3701,309 @@ async def verify_submit_and_failure_reporting() -> None:
             except ToolError:
                 pass
 
-        staged_kb_res = await stage_knowledge_intervention(
-            name="C16 Epilogue Note",
-            description="Record C16 decode epilogue bandwidth bound.",
-            auditor=wd_auditor,
+        if (
+            not wd_auditor.full_filesystem_access
+            or wd_checker.full_filesystem_access
+            or wf.session_directory.resolve()
+            not in wd_auditor.agent_runtime.accessible_directories()
+            or wf.session_directory.resolve()
+            not in wd_checker.agent_runtime.accessible_directories()
+        ):
+            raise AssertionError(
+                "Expected Watchdog `AuditorAgent` to hold `full_filesystem_access=True` and expose `<target_session>` in `accessible_directories()`."
+            )
+        # Verify 4-harness permission propagation for full-authority Watchdog (`AuditorAgent`):
+        from forersi.agent_runtimes.antigravity.headless import build_agy_headless_command
+        from forersi.agent_runtimes.codex.app_server import CodexAppServer
+
+        for wd_harness in ("codex", "claude", "agy"):
+            harness_auditor = AuditorAgent(
+                f"auditor-{wd_harness}",
+                auditor_wg,
+                AgentConfig(harness=wd_harness, model="gpt-5.4"),
+                workflow=wd_wf,
+            )
+            rt = harness_auditor.agent_runtime
+            if (
+                not rt.full_filesystem_access
+                or wf.session_directory.resolve() not in rt.accessible_directories()
+            ):
+                raise AssertionError(
+                    f"Expected `{wd_harness}` Watchdog runtime to enable `full_filesystem_access` and `<target_session>` access."
+                )
+            if wd_harness == "codex":
+                if 'sandbox_mode="danger-full-access"' not in rt.permission_settings():  # type: ignore[attr-defined]
+                    raise AssertionError(
+                        "Expected Codex Watchdog `permission_settings()` to grant `danger-full-access`."
+                    )
+                probe_codex_srv = CodexAppServer(full_filesystem_access=True)
+                probe_codex_srv.thread_id = "th-wd"
+                probe_codex_srv.pending_inputs["cid-1"] = "turn-wd"
+                approval_reply = probe_codex_srv.unattended_reply(
+                    "item/fileChange/requestApproval",
+                    {"threadId": "th-wd", "turnId": "turn-wd"},
+                )
+                if approval_reply != {"decision": "accept"}:
+                    raise AssertionError(
+                        f"Expected Codex full-access Watchdog to auto-accept file edits, got {approval_reply!r}"
+                    )
+                checker_codex = WatchdogCheckerAgent(
+                    "checker-codex",
+                    wd_wf.workgroups.ensure("checkers"),
+                    AgentConfig(harness="codex", model="gpt-5.4"),
+                    workflow=wd_wf,
+                )
+                checker_perm = checker_codex.agent_runtime.permission_settings()  # type: ignore[attr-defined]
+                if not any(
+                    "sandbox_workspace_write.writable_roots=" in arg for arg in checker_perm
+                ) or not any(str(wf.session_directory.resolve()) in arg for arg in checker_perm):
+                    raise AssertionError(
+                        f"Expected non-full-access Codex agent to expose `<target_session>` in `writable_roots`: {checker_perm!r}"
+                    )
+            elif wd_harness == "claude":
+                if (
+                    rt.launch_environment().get("FORERSI_FULL_ACCESS") != "1"
+                    or str(wf.session_directory.resolve()) not in rt.claude_add_dir_args()  # type: ignore[attr-defined]
+                ):
+                    raise AssertionError(
+                        "Expected Claude Watchdog to enable `FORERSI_FULL_ACCESS=1` and `--add-dir`."
+                    )
+            elif wd_harness == "agy":
+                agy_cmd, _ = build_agy_headless_command(rt, Path("/usr/bin/agy"), "audit")  # type: ignore[arg-type]
+                if str(wf.session_directory.resolve()) not in agy_cmd:
+                    raise AssertionError(
+                        f"Expected Antigravity Watchdog command to include `--add-dir <target_session>`, got {agy_cmd!r}"
+                    )
+                extra_agy_dir = wf.session_directory / "workspaces" / "99-internal-child"
+                extra_agy_dir.mkdir(parents=True, exist_ok=True)
+                wf_before_dirs = wd_wf.workflow_accessible_directories()
+                rt.set_extra_directories([*rt.extra_directories, extra_agy_dir])
+                if (
+                    getattr(rt, "config_restart_pending", False)
+                    or extra_agy_dir.resolve() in rt.accessible_directories()
+                ):
+                    raise AssertionError(
+                        "Expected internal `<session>/workspaces/*` subdir not to mutate `accessible_directories()` or flip `config_restart_pending`."
+                    )
+                uncreated_cache_dir = wf.session_directory.parent / "uncreated-cache-dir"
+                fresh_cache_wf = forersi.TaskDefaultWorkflow(
+                    WorkflowConfig(workflow_name="task-default"),
+                    wf.session_directory,
+                    cache_directory=uncreated_cache_dir,
+                )
+                cache_accessible = fresh_cache_wf.workflow_accessible_directories()
+                if (
+                    wf.session_directory.parent.resolve() in cache_accessible
+                    or uncreated_cache_dir.resolve() not in cache_accessible
+                    or uncreated_cache_dir.exists()
+                ):
+                    raise AssertionError(
+                        f"Expected read-only `workflow_accessible_directories()` to return `cache_directory` without creating it or exposing `cache_directory.parent`: dirs={cache_accessible!r}, exists={uncreated_cache_dir.exists()}"
+                    )
+                if wf_before_dirs != wd_wf.workflow_accessible_directories():
+                    raise AssertionError(
+                        "Expected `workflow_accessible_directories()` to remain stable across internal workspace creation."
+                    )
+                external_agy_dir = wf.session_directory.parent / "agy-external-root"
+                external_agy_dir.mkdir(parents=True, exist_ok=True)
+                rt.set_extra_directories([*rt.extra_directories, external_agy_dir])
+                if not getattr(rt, "config_restart_pending", False):
+                    raise AssertionError(
+                        "Expected `AntigravityAgentRuntime` to flag `config_restart_pending` when a truly external directory is added."
+                    )
+
+        # Verify blind `CheckerAgent` temporarily exposes external `modified_paths` parent dirs and
+        # `.workflow-switch` target workflow dirs to `codex` (`writable_roots`), `claude` (`--add-dir`),
+        # and `agy` (`--add-dir`), and revokes them cleanly in `finally`, while `execute_watchdog_decision`
+        # surfaces un-reverted out-of-snapshot external `modified_paths` in `pending_feedback` on Checker
+        # rejection or interrupt.
+        ext_checker_dir = wf.session_directory.parent / "ext-watchdog-custom-wf"
+        ext_checker_file = ext_checker_dir / "workflow.py"
+        ext_switch_dir = wf.session_directory.parent / "ext-watchdog-switch-target"
+        write_private_text(ext_checker_file, "WORKFLOW = 1\n")
+        ext_switch_dir.mkdir(parents=True, exist_ok=True)
+        checker_switch_file = wf.session_directory / "runtime" / ".workflow-switch"
+        write_private_text(checker_switch_file, f"{ext_switch_dir.resolve()}\n")
+        checker_draft_report = wd_wf.session_directory / "watchdog" / "draft_ext_review.md"
+        write_private_text(checker_draft_report, "# Draft intervention\n")
+        ext_decision = WatchdogAuditDecision(
+            action="intervene",
+            modified_paths=[str(ext_checker_file.resolve())],
+            summary="Testing external workflow inspection and rollback feedback.",
         )
-        staged_kb_path = Path(str(staged_kb_res["staged_knowledge_dir"]))
-        (staged_kb_path / "knowledge" / "kernel").mkdir(parents=True, exist_ok=True)
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+            clear_pending_watchdog_baseline as clear_ext_watchdog_baseline,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+            snapshot_target_mutable_files as snapshot_ext_target_mutable_files,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
+            InterventionCheckDecision as ExtInterventionCheckDecision,
+        )
+
+        async def verify_external_checker_dirs(checker_harness: str) -> None:
+            probe_checker = WatchdogCheckerAgent(
+                f"checker-ext-{checker_harness}",
+                wd_wf.workgroups.ensure("checkers"),
+                AgentConfig(harness=checker_harness, model="gpt-5.4"),
+                workflow=wd_wf,
+            )
+            observed_during_review: list[tuple[bool, bool]] = []
+
+            async def stub_reset() -> None:
+                return None
+
+            async def stub_ask(
+                *_args: object, **_kwargs: object
+            ) -> ExtInterventionCheckDecision:
+                rt_probe = probe_checker.agent_runtime
+                if checker_harness == "codex":
+                    perm_args = rt_probe.permission_settings()  # type: ignore[attr-defined]
+                    observed_during_review.append(
+                        (
+                            any(str(ext_checker_dir.resolve()) in arg for arg in perm_args),
+                            any(str(ext_switch_dir.resolve()) in arg for arg in perm_args),
+                        )
+                    )
+                elif checker_harness == "claude":
+                    add_dirs = rt_probe.claude_add_dir_args()  # type: ignore[attr-defined]
+                    observed_during_review.append(
+                        (
+                            str(ext_checker_dir.resolve()) in add_dirs,
+                            str(ext_switch_dir.resolve()) in add_dirs,
+                        )
+                    )
+                else:
+                    agy_probe_cmd, _ = build_agy_headless_command(
+                        rt_probe, Path("/usr/bin/agy"), "audit"  # type: ignore[arg-type]
+                    )
+                    observed_during_review.append(
+                        (
+                            str(ext_checker_dir.resolve()) in agy_probe_cmd,
+                            str(ext_switch_dir.resolve()) in agy_probe_cmd,
+                        )
+                    )
+                return ExtInterventionCheckDecision(
+                    approved=False,
+                    inspected_primary_paths=[str(ext_checker_file.resolve())],
+                    summary="Rejected external custom workflow edit for regression check.",
+                )
+
+            probe_checker.agent_runtime.reset_conversation = stub_reset  # type: ignore[method-assign]
+            probe_checker.ask = stub_ask  # type: ignore[method-assign]
+            await probe_checker.review_intervention(
+                revision=wd_rev,
+                target_session_dir=wf.session_directory,
+                draft_report_path=checker_draft_report,
+                decision=ext_decision,
+                target_knowledge_base_dir=wf.session_directory / "knowledge_base",
+                target_context={},
+            )
+            post_review_dirs = probe_checker.agent_runtime.accessible_directories()
+            if (
+                observed_during_review != [(True, True)]
+                or ext_checker_dir.resolve() in post_review_dirs
+                or ext_switch_dir.resolve() in post_review_dirs
+            ):
+                raise AssertionError(
+                    f"Expected `{checker_harness}` blind Checker to expose external modified/switch dirs during review and revoke afterward: "
+                    f"observed={observed_during_review!r}, post={post_review_dirs!r}"
+                )
+
+        try:
+            for checker_harness in ("codex", "claude", "agy"):
+                await verify_external_checker_dirs(checker_harness)
+
+            from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+                execute_watchdog_decision,
+            )
+
+            saved_run_checker = wd_wf.run_resilient_checker_turn
+            saved_pending_feedback = wd_wf.checkpoint.pending_feedback
+            try:
+                wd_auditor.pre_turn_mutable_snapshot = snapshot_ext_target_mutable_files(
+                    wf.session_directory, workflow=wd_wf
+                )
+
+                async def reject_checker_turn(
+                    *_args: object, **_kwargs: object
+                ) -> tuple[WatchdogCheckerAgent, ExtInterventionCheckDecision]:
+                    return wd_checker, ExtInterventionCheckDecision(
+                        approved=False,
+                        inspected_primary_paths=[str(ext_checker_file.resolve())],
+                        summary="External file edit rejected.",
+                    )
+
+                wd_wf.run_resilient_checker_turn = reject_checker_turn  # type: ignore[method-assign]
+                wd_wf.checkpoint.pending_feedback = None
+                await execute_watchdog_decision(
+                    wd_wf,
+                    workspace_id="test-wd-reject-ext",
+                    auditor=wd_auditor,
+                    revision=wd_rev,
+                    target_dir=wf.session_directory,
+                    draft_report_path=checker_draft_report,
+                    decision=ext_decision,
+                    target_context={},
+                )
+                reject_feedback = wd_wf.checkpoint.pending_feedback or ""
+                if (
+                    str(ext_checker_file.resolve()) not in reject_feedback
+                    or "Un-reverted declared paths" not in reject_feedback
+                ):
+                    raise AssertionError(
+                        f"Expected rejected blind Checker feedback to surface un-reverted external path: {reject_feedback!r}"
+                    )
+
+                wd_auditor.pre_turn_mutable_snapshot = snapshot_ext_target_mutable_files(
+                    wf.session_directory, workflow=wd_wf
+                )
+
+                async def interrupt_checker_turn(*_args: object, **_kwargs: object) -> object:
+                    raise RuntimeError("Simulated Checker interruption")
+
+                wd_wf.run_resilient_checker_turn = interrupt_checker_turn  # type: ignore[method-assign]
+                wd_wf.checkpoint.pending_feedback = None
+                interrupt_raised = False
+                try:
+                    await execute_watchdog_decision(
+                        wd_wf,
+                        workspace_id="test-wd-interrupt-ext",
+                        auditor=wd_auditor,
+                        revision=wd_rev,
+                        target_dir=wf.session_directory,
+                        draft_report_path=checker_draft_report,
+                        decision=ext_decision,
+                        target_context={},
+                    )
+                except RuntimeError:
+                    interrupt_raised = True
+                interrupt_feedback = wd_wf.checkpoint.pending_feedback or ""
+                if (
+                    not interrupt_raised
+                    or str(ext_checker_file.resolve()) not in interrupt_feedback
+                    or "Un-reverted declared paths" not in interrupt_feedback
+                ):
+                    raise AssertionError(
+                        f"Expected interrupted blind Checker feedback to surface un-reverted external path: {interrupt_feedback!r}"
+                    )
+            finally:
+                wd_wf.run_resilient_checker_turn = saved_run_checker  # type: ignore[method-assign]
+                wd_wf.checkpoint.pending_feedback = saved_pending_feedback
+                wd_auditor.clear_turn_mutable_snapshot()
+                clear_ext_watchdog_baseline(wd_wf.session_directory)
+        finally:
+            checker_switch_file.unlink(missing_ok=True)
+            checker_draft_report.unlink(missing_ok=True)
+            shutil.rmtree(str(ext_checker_dir), ignore_errors=True)
+            shutil.rmtree(str(ext_switch_dir), ignore_errors=True)
+
+        wd_auditor.pre_turn_mutable_snapshot = snapshot_target_mutable_files(wf.session_directory)
+        target_kb_path = wf.session_directory / "knowledge_base"
+        (target_kb_path / "knowledge" / "kernel").mkdir(parents=True, exist_ok=True)
+        epilogue_note_path = target_kb_path / "knowledge" / "kernel" / "epilogue-bound.md"
         write_private_text(
-            staged_kb_path / "knowledge" / "kernel" / "epilogue-bound.md",
+            epilogue_note_path,
             "# Epilogue Bandwidth Bound\n\n"
             "Fusing cast into GEMM epilogue removes one global round-trip at C16.\n\n"
             "## Motivation\n\n"
@@ -3679,20 +4017,44 @@ async def verify_submit_and_failure_reporting() -> None:
             "## References\n\n- #1\n",
         )
         write_private_text(
-            staged_kb_path / "knowledge" / "index.md",
+            target_kb_path / "knowledge" / "index.md",
             "# Domain Knowledge\n\n## Kernel\n"
             "- [Epilogue Bandwidth Bound](kernel/epilogue-bound.md): Fuse epilogue cast in registers.\n",
         )
+        # Sneaking direct file edits on `action='observe'` (even without listing `modified_paths`) must be
+        # caught by `pre_turn_mutable_snapshot` so blind `Checker` always audits direct file modifications.
+        sneak_observe_blocked = False
+        try:
+            commit_watchdog_audit(
+                wd_auditor,
+                WatchdogAuditDecision(
+                    action="observe",
+                    summary="Tried to sneak direct KB edit on observe.",
+                    nudges={"explorers/explorer-1": "Read new KB note."},
+                ),
+            )
+        except ToolError:
+            sneak_observe_blocked = True
+        if not sneak_observe_blocked:
+            raise AssertionError(
+                "Expected `commit_watchdog_audit` to auto-detect direct file edits and require `action='intervene'`."
+            )
+
         validated_wd_dec = commit_watchdog_audit(
             wd_auditor,
             WatchdogAuditDecision(
                 action="intervene",
-                summary="Rebalance Experimenters to 4 slots, stage KB note, and request trunk synthesis.",
+                summary="Rebalance Experimenters to 4 slots, demote tainted shortcut foundation, write KB note directly, and request trunk synthesis.",
                 nudges={
-                    "explorers/explorer-1": "Synthesize unmerged mature branches.",
-                    "explorers/retired-9": "Should be ignored cleanly.",
+                    '"explorers/explorer-1"': "Synthesize unmerged mature branches.",
+                    "`explorers/retired-9`": "Should be ignored cleanly.",
                 },
-                staged_knowledge_candidate_id=str(staged_kb_res["candidate_id"]),
+                demote_mature_nodes=[
+                    MatureNodeDemotionSpec(
+                        exploration_item_id=f"#{tainted_foundation_id}",
+                        reason="Bypassed canonical evaluation split.",
+                    )
+                ],
                 requested_directions=["Synthesize mature leaves into a unified trunk."],
                 role_quotas={"Experimenter": 4},
                 experiment_resource_units={
@@ -3703,11 +4065,19 @@ async def verify_submit_and_failure_reporting() -> None:
                 },
             ),
         )
+        if str(epilogue_note_path.resolve()) not in validated_wd_dec.modified_paths:
+            raise AssertionError(
+                f"Expected `commit_watchdog_audit` to auto-populate `modified_paths` with direct file edits, got {validated_wd_dec.modified_paths!r}"
+            )
+        if set(validated_wd_dec.nudges) != {"explorers/explorer-1", "explorers/retired-9"}:
+            raise AssertionError(
+                f"Expected quoted nudge keys to normalize cleanly, got {validated_wd_dec.nudges!r}"
+            )
 
         async def approve_wd_intervention(*_a: object, **_kw: object) -> InterventionCheckDecision:
             return InterventionCheckDecision(
                 approved=True,
-                summary="Verified physical 4-GPU inventory, synthesis gap, and staged KB note.",
+                summary="Verified physical 4-GPU inventory, synthesis gap, and direct KB note.",
             )
 
         wd_checker.review_intervention = approve_wd_intervention  # type: ignore[method-assign]
@@ -3720,18 +4090,30 @@ async def verify_submit_and_failure_reporting() -> None:
             decision=validated_wd_dec,
             draft_report_path=wd_auditor.current_draft_report_path,
             target_context={},
-            tree_diff=wd_auditor.last_validated_diff,
             workspace_id="w1",
         )
+        demoted_foundation = wf.exploration_pool.get(tainted_foundation_id)
         if (
             not wf.report_requested.is_set()
             or coord_agent.inbox
+            or demoted_foundation is None
+            or demoted_foundation.status != "retired"
             or list(wf.exploration.requested_directions)
-            != ["Synthesize mature leaves into a unified trunk."]
+            != [
+                "Synthesize mature leaves into a unified trunk.",
+                "Older low-priority direction.",
+            ]
             or set(wf.experiments.resource_units) != {"slot-1", "slot-2", "slot-3", "slot-4"}
             or wf.agent_scheduler.max_concurrent_workgroups((wf.agent_roles["Experimenter"],)) != 4
-            or len(ex_agent.inbox) != 1
-            or "Synthesize unmerged mature branches." not in ex_agent.inbox[0]["message"]
+            or len(ex_agent.inbox) < 2
+            or not any(
+                f"[Demoted node #{tainted_foundation_id}]" in msg["message"]
+                and "demoted from mature to retired by Watchdog" in msg["message"]
+                for msg in ex_agent.inbox
+            )
+            or not any(
+                "Synthesize unmerged mature branches." in msg["message"] for msg in ex_agent.inbox
+            )
             or not (
                 wf.session_directory
                 / "knowledge_base"
@@ -3743,8 +4125,10 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(
                 f"SidecarWatchdogWorkflow intervention failed: coord={coord_agent.inbox}, "
+                f"demoted={demoted_foundation!r}, "
                 f"dirs={list(wf.exploration.requested_directions)}, ex={ex_agent.inbox}"
             )
+        prior_ex_inbox_len = len(ex_agent.inbox)
 
         # Verify `observe` fallback report synthesis when `draft_report_path` is missing on disk.
         obs_wd_dec = commit_watchdog_audit(
@@ -3763,16 +4147,231 @@ async def verify_submit_and_failure_reporting() -> None:
             decision=obs_wd_dec,
             draft_report_path=wd_wf.session_directory / "watchdog" / "missing-draft.md",
             target_context={},
-            tree_diff="",
             workspace_id="w1",
         )
         if (
-            len(ex_agent.inbox) != 2
+            len(ex_agent.inbox) != prior_ex_inbox_len + 1
             or "Watchdog #2" not in ex_agent.inbox[-1]["message"]
             or str(wf.session_directory / "watchdog") not in ex_agent.inbox[-1]["message"]
         ):
             raise AssertionError(
                 f"Expected synthesized Watchdog review #2 path in nudge header, got {ex_agent.inbox[-1]}"
+            )
+
+        # Verify standalone `SidecarWatchdogWorkflow` (`attached_parent=None`) discovers custom
+        # workgroups from `SharedDocs`' real `shared/messages/{workgroups,direct}/` layout (rejecting
+        # container folder names `workgroups`/`direct`) and refreshes `<target_dir>/report.md` +
+        # `frontier_brief.md` after verified standalone interventions.
+        from forersi.reporting.task_report import write_task_report
+        from forersi.workflow_runtimes.base_workflow import ReferenceSession
+        from forersi.workflow_runtimes.shared_docs import SharedDocs
+        from forersi.workflow_runtimes.task import Task
+
+        standalone_target_dir = scratch / "standalone-wd-target"
+        standalone_target_task = Task(standalone_target_dir)
+        standalone_target_rev = standalone_target_task.publish_task(
+            wf.task.current_task.task_submission
+        )
+        standalone_target_pool = ExplorationPool(standalone_target_dir)
+        standalone_target_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Standalone Baseline",
+                description="Clean baseline",
+                status="mature",
+            ),
+            task_revision_number=standalone_target_rev.revision_number,
+        )
+        tainted_standalone_id = standalone_target_pool.add(
+            ExplorationItem(
+                name="Tainted Standalone Leader",
+                description="Unverified shortcut leader",
+                parent_exploration_ids=["0"],
+                status="mature",
+            ),
+            task_revision_number=standalone_target_rev.revision_number,
+        )
+        write_task_report(standalone_target_pool, "Standalone Watchdog Refresh Test")
+        if "(2 mature, 0 active, 0 retired" not in (
+            standalone_target_dir / "explorations" / "frontier_brief.md"
+        ).read_text(encoding="utf-8"):
+            raise AssertionError(
+                "Expected initial `explorations/frontier_brief.md` to count 2 mature nodes."
+            )
+        standalone_docs = SharedDocs(standalone_target_dir)
+        standalone_docs.append_message(
+            sender="designers/designer-1",
+            scope="workgroup",
+            audience="designers",
+            message="Checking mobile viewport layout.",
+        )
+        standalone_docs.append_message(
+            sender="designers/designer-1",
+            scope="member",
+            audience="curators/curator-1",
+            message="Sync component tokens.",
+        )
+        standalone_wd_wf = SidecarWatchdogWorkflow(
+            WorkflowConfig(
+                workflow_name="sidecar-watchdog",
+                references=[str(standalone_target_dir)],
+            ),
+            scratch / "standalone-wd-runner",
+            cache_directory=scratch / "cache",
+        )
+        standalone_wd_wf.reference_sessions = (
+            ReferenceSession(
+                name=standalone_target_dir.name,
+                directory=standalone_target_dir,
+            ),
+        )
+        standalone_wd_rev = standalone_wd_wf.task.publish_task(wd_sub)
+        standalone_auditor = AuditorAgent(
+            "auditor-1",
+            standalone_wd_wf.workgroups.ensure("auditors"),
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=standalone_wd_wf,
+        )
+        standalone_checker = WatchdogCheckerAgent(
+            "checker-1",
+            standalone_wd_wf.workgroups.ensure("checkers"),
+            AgentConfig(harness="claude", model="claude-opus-4-6"),
+            workflow=standalone_wd_wf,
+        )
+        standalone_checker.review_intervention = approve_wd_intervention  # type: ignore[method-assign]
+        standalone_wd_wf.ensure_checker_member = (  # type: ignore[method-assign]
+            lambda _ws: asyncio.sleep(0, result=standalone_checker)
+        )
+        for bad_container_nudge in ("workgroups/wg-1", "direct/member-1"):
+            container_rejected = False
+            try:
+                commit_watchdog_audit(
+                    standalone_auditor,
+                    WatchdogAuditDecision(
+                        action="observe",
+                        summary="Container directory names are not workgroups.",
+                        nudges={bad_container_nudge: "Must fail."},
+                    ),
+                )
+            except ToolError:
+                container_rejected = True
+            if not container_rejected:
+                raise AssertionError(
+                    f"Expected `commit_watchdog_audit` to reject container name `{bad_container_nudge}`."
+                )
+        standalone_dec = commit_watchdog_audit(
+            standalone_auditor,
+            WatchdogAuditDecision(
+                action="intervene",
+                summary="Demote tainted standalone leader and nudge custom workgroups.",
+                nudges={
+                    "designers/designer-1": "Re-verify against clean baseline #0.",
+                    "curators/curator-1": "Drop tainted leader note.",
+                },
+                demote_mature_nodes=[
+                    MatureNodeDemotionSpec(
+                        exploration_item_id=tainted_standalone_id,
+                        reason="Shortcut violated baseline contract.",
+                    )
+                ],
+            ),
+        )
+        standalone_draft = standalone_wd_wf.session_directory / "watchdog" / "auditor-1-review-1.md"
+        write_private_text(
+            standalone_draft, "# Standalone Watchdog #1\n\nDemoted tainted leader.\n"
+        )
+        await execute_watchdog_decision(
+            standalone_wd_wf,
+            revision=standalone_wd_rev,
+            auditor=standalone_auditor,
+            target_dir=standalone_target_dir,
+            decision=standalone_dec,
+            draft_report_path=standalone_draft,
+            target_context={},
+            workspace_id="w-standalone",
+        )
+        refreshed_brief = (standalone_target_dir / "explorations" / "frontier_brief.md").read_text(
+            encoding="utf-8"
+        )
+        refreshed_report = (standalone_target_dir / "report.md").read_text(encoding="utf-8")
+        if (
+            ExplorationPool(standalone_target_dir).get(tainted_standalone_id).status != "retired"
+            or "(1 mature, 0 active, 1 retired" not in refreshed_brief
+            or "Shortcut violated baseline contract." not in refreshed_report
+            or not (
+                standalone_target_dir
+                / "shared"
+                / "messages"
+                / "direct"
+                / "designers--designer-1.md"
+            ).is_file()
+        ):
+            raise AssertionError(
+                f"Expected standalone `sidecar-watchdog` intervention to refresh target `report.md`/`frontier_brief.md` and deliver custom-workgroup nudges:\n{refreshed_brief}"
+            )
+
+        # Verify `ResumableCycleSession.run_step` evicts stale cached steps raising `ToolError`
+        # during checkpoint restoration and falls through cleanly to live `agent.ask`.
+        stale_cycle = standalone_wd_wf.start_resumable_cycle(
+            standalone_auditor,
+            revision_number=1,
+            cycle_signature=["stale-cycle-probe"],
+            next_review_number=7,
+            path_key="draft_report_path",
+        )
+        stale_cycle.saved_cycle["stale_step"] = {
+            "action": "observe",
+            "summary": "Cached before target state changed.",
+        }
+        reasked_live = False
+
+        async def fake_live_ask(*_args: object, **_kwargs: object) -> WatchdogAuditDecision:
+            nonlocal reasked_live
+            reasked_live = True
+            return WatchdogAuditDecision(
+                action="observe",
+                summary="Re-evaluated live after stale cache eviction.",
+            )
+
+        orig_auditor_ask = standalone_auditor.ask
+        standalone_auditor.ask = fake_live_ask  # type: ignore[method-assign]
+        try:
+            recovered_step = await stale_cycle.run_step(
+                "stale_step",
+                WatchdogAuditDecision,
+                template="auditor/review.j2",
+                context={
+                    "revision": 1,
+                    "task_file": standalone_wd_rev.revision_file_path,
+                    "review_number": 7,
+                    "draft_report_path": standalone_wd_wf.session_directory
+                    / "watchdog"
+                    / "stale.md",
+                    "target_session_dir": standalone_target_dir,
+                    "is_attached": False,
+                    "wake_reasons": ("stale_cache_probe",),
+                    "target_snapshot": None,
+                    "live_queues": {},
+                    "target_context": {},
+                    "feedback": None,
+                    "tool": "submit_watchdog_audit",
+                },
+                step="stale_step_probe",
+                retry_prompt="Retry.",
+                on_restored=lambda _item: (_ for _ in ()).throw(
+                    ToolError("Target queue changed while paused.")
+                ),
+            )
+        finally:
+            standalone_auditor.ask = orig_auditor_ask  # type: ignore[method-assign]
+        if (
+            not reasked_live
+            or recovered_step.summary != "Re-evaluated live after stale cache eviction."
+            or stale_cycle.saved_cycle.get("stale_step", {}).get("summary")
+            != "Re-evaluated live after stale cache eviction."
+        ):
+            raise AssertionError(
+                f"Expected `ResumableCycleSession.run_step` to evict stale cached step on `ToolError` and re-ask live, got {recovered_step!r}"
             )
 
         # Verify online `ExperimentSubflow` team resize does not freeze `can_start_measurements`
@@ -4379,10 +4978,7 @@ async def verify_submit_and_failure_reporting() -> None:
                     "usage_summary": pace,
                     "budget_status": watchdog_budget,
                 },
-                "active_staged_candidate_id": None,
-                "staged_items": (),
                 "feedback": None,
-                "stage_tool": "stage_knowledge_intervention",
                 "tool": "submit_watchdog_audit",
             },
         )
@@ -5325,8 +5921,8 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
 
         # Tracked Git modifications under `src/dist/` and tracked `.ptx` must NOT be skipped by
         # untracked build-artifact filters; and `repair_relocated_git_workspaces` must refresh `git:`
-        # fingerprints when materializing dangling linked worktrees during `forersi import`.
-        from forersi.workflow_runtimes.session_portability import (
+        # fingerprints when materializing dangling linked worktrees on relocated session directories.
+        from forersi.workflow_runtimes.session_git_repair import (
             repair_relocated_git_workspaces,
         )
         from forersi.workflow_runtimes.workspace_provisioning import (
@@ -6517,6 +7113,58 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                     f"Expected `refresh_tools_if_needed` to reconnect in place without resetting conversation: calls={reconnect_calls}"
                 )
 
+            # Verify live non-dormant `config_restart_pending` (for example after external
+            # directory or quota updates) ALSO reconnects in place before queued turn dispatch
+            # and clears `config_restart_pending` without requiring `pending_tool_refresh`.
+            from forersi.workflow_runtimes.base_agent import AgentState
+
+            orig_is_healthy = exp1.agent_runtime.is_healthy
+            orig_wait_operator = exp1.agent_runtime.wait_for_operator_turn
+            orig_runtime_send = exp1.agent_runtime.send_message
+            queued_dispatches = 0
+
+            async def unhealthy_pending_config() -> bool:
+                return not exp1.agent_runtime.config_restart_pending
+
+            async def immediate_operator_turn() -> None:
+                return None
+
+            async def record_runtime_send(
+                prompt: str, *, mode: str = "queue"
+            ) -> None:
+                nonlocal queued_dispatches
+                del prompt, mode
+                queued_dispatches += 1
+
+            exp1.agent_runtime.reconnect = count_reconnect  # type: ignore[method-assign]
+            exp1.agent_runtime.is_healthy = unhealthy_pending_config  # type: ignore[method-assign]
+            exp1.agent_runtime.wait_for_operator_turn = immediate_operator_turn  # type: ignore[method-assign]
+            exp1.agent_runtime.send_message = record_runtime_send  # type: ignore[method-assign]
+            saved_exp1_state = exp1.state
+            saved_exp1_dormant = exp1.agent_runtime.dormant
+            try:
+                exp1.state = AgentState.SLEEPING
+                exp1.pending_tool_refresh = False
+                exp1.agent_runtime.dormant = False
+                exp1.agent_runtime.config_restart_pending = True
+                await exp1.send_message("Next queued turn after config change", mode="queue")
+            finally:
+                exp1.agent_runtime.reconnect = orig_reconnect  # type: ignore[method-assign]
+                exp1.agent_runtime.is_healthy = orig_is_healthy  # type: ignore[method-assign]
+                exp1.agent_runtime.wait_for_operator_turn = orig_wait_operator  # type: ignore[method-assign]
+                exp1.agent_runtime.send_message = orig_runtime_send  # type: ignore[method-assign]
+                exp1.agent_runtime.dormant = saved_exp1_dormant
+                exp1.state = saved_exp1_state
+            if (
+                reconnect_calls != 2
+                or queued_dispatches != 1
+                or exp1.agent_runtime.config_restart_pending
+            ):
+                raise AssertionError(
+                    f"Expected queued `send_message` to consume live `config_restart_pending` via in-place reconnect: "
+                    f"reconnect_calls={reconnect_calls}, dispatches={queued_dispatches}, pending={exp1.agent_runtime.config_restart_pending!r}"
+                )
+
             # Occupy remaining `gpu3`; `mux_item_id` must NOT multiplex onto `exp1` until `accept_additional=True`.
             team.entries["hold-3"] = ExperimentEntry(
                 exploration_id="hold-3",
@@ -7283,10 +7931,6 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
                 f"got reclaimed={reclaimed_after_synth}"
             )
 
-        from forersi.workflows.task.default.subflows.exploration_subflow import (
-            unpromoted_continuation_streak,
-        )
-
         anc_1 = wf.exploration_pool.add(
             ExplorationItem(
                 name="Ref-Anc-1",
@@ -7349,10 +7993,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         if (
             tput_row.get("best_source") != "#0"
             or tput_row.get("best_reference_source") != f"#{ref_leader_id}"
-            or unpromoted_continuation_streak(wf.exploration_pool, ref_leader_id) != 0
         ):
             raise AssertionError(
-                f"Expected unbeaten baseline-key reference leader #{ref_leader_id} tracked with 0 continuation streak: {tput_row}"
+                f"Expected unbeaten baseline-key reference leader #{ref_leader_id} tracked in catalog: {tput_row}"
             )
         reclaimed_with_ref = reclaim_retired_workspaces(
             wf.exploration_pool, wf.workspaces_directory
@@ -8448,6 +9091,20 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "step_tool": "submit_watchdog_evidence_audit",
                     },
                 ),
+                "watchdog/benchmark_ceiling": watchdog_sidecar.render_role_prompt(
+                    "auditor/benchmark_ceiling.j2",
+                    {
+                        "revision": 1,
+                        "task_file": scratch / "task.md",
+                        "review_number": 2,
+                        "target_session_dir": scratch / "target-sess",
+                        "is_attached": True,
+                        "evidence": {"evidence_summary": "Baseline verified."},
+                        "target_context": {},
+                        "live_queues": {},
+                        "step_tool": "submit_watchdog_ceiling_benchmark",
+                    },
+                ),
                 "watchdog/diagnose_dynamics": watchdog_sidecar.render_role_prompt(
                     "auditor/diagnose_dynamics.j2",
                     {
@@ -8470,7 +9127,6 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "is_attached": False,
                         "evidence": {"evaluation_complete_and_accurate": False},
                         "diagnosis": {"stagnating_in_shallow_tweaks": True},
-                        "stage_tool": "stage_knowledge_intervention",
                         "step_tool": "submit_watchdog_deep_issue_excavation",
                     },
                 ),
@@ -8489,10 +9145,7 @@ def verify_builtin_workflows_and_prompts() -> None:
                             "knowledge_base_directory": str(scratch / "knowledge_base")
                         },
                         "live_queues": {},
-                        "active_staged_candidate_id": None,
-                        "staged_items": [],
                         "feedback": None,
-                        "stage_tool": "stage_knowledge_intervention",
                         "tool": "submit_watchdog_audit",
                     },
                 ),
@@ -8504,9 +9157,8 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "target_session_dir": scratch / "target-sess",
                         "draft_report_path": scratch / "watchdog-2.md",
                         "decision": {"action": "intervene", "summary": "Rebalance quotas."},
-                        "staged_kb_dir": None,
-                        "target_kb_dir": scratch / "knowledge_base",
-                        "tree_diff": None,
+                        "modified_paths": [str(scratch / "target-sess" / "shared" / "probe.py")],
+                        "target_knowledge_base_dir": scratch / "knowledge_base",
                         "target_context": {},
                         "tool": "submit_intervention_check",
                     },
@@ -10812,7 +11464,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             raise AssertionError("User-configured per-harness budget cap must never auto-resume.")
 
         # Verify `agy` cli.log email detection, Watchdog `observe` with `requested_directions`,
-        # `snapshot_target_knowledge` dirty-tree recovery, 4-step `Supervisor` anti-laziness gate,
+        # direct on-disk `knowledge_base/` repair validation, 7-step `Supervisor` anti-laziness gate,
         # OSC-777 foldable transcript encoding, and `ForersiMaintainWorkflow` worktree + PR auth gate.
         from mcp.server.mcpserver.exceptions import ToolError as McpToolError
 
@@ -10875,18 +11527,43 @@ async def verify_directory_workflow_and_live_switching() -> None:
             evaluate_rsi_stage_machine,
             resolve_rsi_finish_candidate_id,
         )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.audit_marker import (
+            clear_watchdog_audit_active_marker,
+            reconcile_watchdog_audit_marker,
+            write_watchdog_audit_active_marker,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+            ensure_pending_watchdog_baseline,
+            rollback_uncommitted_watchdog_mutations,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+            TargetMutableSnapshot,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+            snapshot_target_mutable_files as snapshot_watchdog_mutable_files,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.rollback_engine import (
+            rollback_unapproved_watchdog_edits,
+        )
         from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
+            MatureNodeDemotionSpec,
             MeasurementInvalidationSpec,
             WatchdogAuditDecision,
+            WatchdogCeilingAndExternalBenchmark,
             WatchdogDeepIssueExcavation,
             WatchdogDynamicsDiagnosis,
             WatchdogEvidenceAudit,
             commit_watchdog_audit,
-            snapshot_target_knowledge,
-            stage_knowledge_intervention,
+            validate_watchdog_ceiling_benchmark,
             validate_watchdog_deep_issue_excavation,
             validate_watchdog_dynamics_diagnosis,
             validate_watchdog_evidence_audit,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
+            InterventionCheckDecision as WatchdogInterventionCheckDecision,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
+            validate_intervention_check,
         )
 
         fake_home = ev_outputs / "fake-agy-home"
@@ -10924,18 +11601,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
         fold_osc = encode_dormant_fold_marker(7, ["$ pytest -q", "1 passed"])
         if not fold_osc.startswith("\x1b]777;fold;7;") or not fold_osc.endswith("\x07"):
             raise AssertionError(f"Malformed OSC-777 fold marker: {fold_osc!r}")
-
-        dirty_kb = ev_outputs / "dirty-kb-src"
-        dirty_dest = ev_outputs / "dirty-kb-dest"
-        write_private_text(dirty_kb / "index.md", "malformed stray top-level index\n")
-        snapshot_target_knowledge(dirty_kb, dirty_dest)
-        if (
-            not (dirty_dest / "knowledge" / "index.md").is_file()
-            or (dirty_dest / "index.md").exists()
-        ):
-            raise AssertionError(
-                "Expected `snapshot_target_knowledge` to wipe dirty layout cleanly."
-            )
 
         stagnant_ev = PrimaryEvidenceCheck(
             inspected_files=[str(quota_rec_path)],
@@ -11176,19 +11841,18 @@ async def verify_directory_workflow_and_live_switching() -> None:
         committed_wd = commit_watchdog_audit(wd_auditor, wd_obs)
         if len(committed_wd.requested_directions) != 1:
             raise AssertionError("Expected `action='observe'` to preserve `requested_directions`.")
-        staged_dirty = await stage_knowledge_intervention(
-            name="Repair dirty KB",
-            description="Replace malformed top-level index with valid entry.",
-            auditor=wd_auditor,
+        wd_auditor.pre_turn_mutable_snapshot = snapshot_watchdog_mutable_files(
+            cq_wf.session_directory
         )
-        staged_kb_root = Path(str(staged_dirty["staged_knowledge_dir"]))
+        direct_kb_root = cq_wf.session_directory / "knowledge_base"
+        (direct_kb_root / "index.md").unlink(missing_ok=True)
         write_private_text(
-            staged_kb_root / "knowledge" / "index.md",
+            direct_kb_root / "knowledge" / "index.md",
             "# Domain Knowledge\n\n## Architecture\n\n"
             "- [Fast Warm Probe Harness Invariants](architecture/warm-probe.md): Fast warm probe harness invariants.\n",
         )
         write_private_text(
-            staged_kb_root / "knowledge" / "architecture" / "warm-probe.md",
+            direct_kb_root / "knowledge" / "architecture" / "warm-probe.md",
             "# Fast Warm Probe Harness Invariants\n\n"
             "Summary of how warm-pool probes screen candidate branches in under ten seconds with complete workload parity.\n\n"
             "## Motivation\n\n"
@@ -11210,19 +11874,1925 @@ async def verify_directory_workflow_and_live_switching() -> None:
             wd_auditor,
             WatchdogAuditDecision(
                 action="intervene",
-                summary="Repair malformed knowledge_base layout.",
-                staged_knowledge_candidate_id=str(staged_dirty["candidate_id"]),
+                summary="Repair malformed knowledge_base layout directly on disk.",
             ),
         )
+        if not committed_repair.modified_paths:
+            raise AssertionError(
+                "Expected `commit_watchdog_audit` to detect and validate direct on-disk `knowledge_base/` repair."
+            )
+        wd_auditor.clear_turn_mutable_snapshot()
+
+        # Verify crash-safe persistent baseline across replacement `AuditorAgent` instances,
+        # automatic rollback of unapproved `Auditor` edits (`shared/`, `.workflow-switch`, AND Git
+        # `workspaces/`), standalone `.watchdog-audit-active` marker liveness, and concurrent
+        # teammate immunity on `action='observe'`.
+        write_watchdog_audit_active_marker(
+            cq_wf.session_directory,
+            sidecar_session_dir=wd_wf.session_directory,
+        )
+        if not reconcile_watchdog_audit_marker(cq_wf.session_directory)[0]:
+            raise AssertionError("Expected live `.watchdog-audit-active` PID marker to hold.")
+        clear_watchdog_audit_active_marker(cq_wf.session_directory)
+        if reconcile_watchdog_audit_marker(cq_wf.session_directory)[0]:
+            raise AssertionError("Expected cleared `.watchdog-audit-active` marker to release.")
+
+        ws_git_probe = cq_wf.session_directory / "workspaces" / "1-git-rollback"
+        ws_git_probe.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(ws_git_probe), "init", "-q"], check=True)
+        write_private_text(ws_git_probe / "engine.py", "LIMIT = 64\n")
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "engine.py"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-qm",
+                "init engine",
+            ],
+            check=True,
+        )
+
+        shared_probe_file = cq_wf.session_directory / "shared" / "fast_probe.py"
+        write_private_text(shared_probe_file, "BATCH_SIZE = 32\n")
+        switch_probe_file = cq_wf.session_directory / "runtime" / ".workflow-switch"
+        switch_probe_file.unlink(missing_ok=True)
+        wd_auditor.pre_turn_mutable_snapshot = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=99,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        write_private_text(shared_probe_file, "BATCH_SIZE = 1\n")
+        write_private_text(switch_probe_file, "/tmp/unapproved-overlay\n")
+        write_private_text(ws_git_probe / "engine.py", "LIMIT = 1\n")
+        write_private_text(ws_git_probe / "untracked_bad.py", "BAD = True\n")
+
+        # Failover replacement `AuditorAgent` on the same `review_number` must reload the original
+        # persisted baseline rather than snapshotting the already-mutated disk state.
+        failover_auditor = wd_wf.agent_roles["Auditor"](
+            "auditor-2",
+            wd_wf.workgroups.ensure("auditors"),
+            forersi.AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=wd_wf,
+        )
+        failover_auditor.pre_turn_mutable_snapshot = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=99,
+            workflow=wd_wf,
+            auditor=failover_auditor,
+        )
+        unapproved_intervene = commit_watchdog_audit(
+            failover_auditor,
+            WatchdogAuditDecision(
+                action="intervene",
+                summary="Propose fast probe, workspace tweak, and live overlay switch.",
+            ),
+        )
+        rolled_back_paths = rollback_unapproved_watchdog_edits(
+            failover_auditor.pre_turn_mutable_snapshot,
+            unapproved_intervene.modified_paths,
+            cq_wf.session_directory,
+        )
+        failover_auditor.clear_turn_mutable_snapshot()
+        wd_auditor.clear_turn_mutable_snapshot()
         if (
-            committed_repair.staged_knowledge_candidate_id != str(staged_dirty["candidate_id"])
-            or wd_auditor.last_validated_diff is None
-            or not wd_auditor.last_validated_diff.has_changes
+            len(rolled_back_paths) != 4
+            or shared_probe_file.read_text(encoding="utf-8") != "BATCH_SIZE = 32\n"
+            or switch_probe_file.exists()
+            or (ws_git_probe / "engine.py").read_text(encoding="utf-8") != "LIMIT = 64\n"
+            or (ws_git_probe / "untracked_bad.py").exists()
         ):
             raise AssertionError(
-                "Expected `commit_watchdog_audit` to validate staged repair over a dirty target KB."
+                f"Expected rejected Watchdog edits (including Git workspace & failover) to roll back cleanly: {rolled_back_paths!r}"
             )
-        (cq_wf.session_directory / "knowledge_base" / "index.md").unlink(missing_ok=True)
+
+        # Verify committed Git `HEAD` drift, `git mv` renames, external non-Git `#0` workspaces,
+        # directory `modified_paths`, standalone `resolve_target_task_file`, and read-only vs write
+        # tool attribution under concurrent workers.
+        ws_git_head_before = subprocess.run(
+            ["git", "-C", str(ws_git_probe), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        ext_non_git_ws = ev_outputs / "ext-non-git-baseline"
+        write_private_text(ext_non_git_ws / "solver.py", "SOLVER_V = 1\n")
+        ext_item_id = cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="External Plain Baseline",
+                description="Non-git external workspace",
+                status="mature",
+                code_workspace_path=str(ext_non_git_ws),
+            ),
+            task_revision_number=ev_rev.revision_number,
+        )
+        assert ext_item_id is not None
+        git_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=100,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "mv", "engine.py", "engine_renamed.py"],
+            check=True,
+        )
+        write_private_text(ws_git_probe / "engine_renamed.py", "LIMIT = 999\n")
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-qm",
+                "unapproved watchdog commit",
+            ],
+            check=True,
+        )
+        write_private_text(ext_non_git_ws / "solver.py", "SOLVER_V = 999\n")
+        unapproved_new_dir = cq_wf.session_directory / "shared" / "unapproved_tools"
+        write_private_text(unapproved_new_dir / "helper.py", "BAD = 1\n")
+        write_private_text(switch_probe_file, "/tmp/interrupted-overlay\n")
+        wd_auditor.pre_turn_mutable_snapshot = git_snap
+        committed_git_drift = commit_watchdog_audit(
+            wd_auditor,
+            WatchdogAuditDecision(
+                action="intervene",
+                modified_paths=[str(unapproved_new_dir)],
+                summary="Committed workspace rename + external workspace + new shared directory.",
+            ),
+        )
+        rolled_back_git = rollback_unapproved_watchdog_edits(
+            git_snap,
+            committed_git_drift.modified_paths,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        ws_git_head_after = subprocess.run(
+            ["git", "-C", str(ws_git_probe), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if (
+            ws_git_head_after != ws_git_head_before
+            or not (ws_git_probe / "engine.py").is_file()
+            or (ws_git_probe / "engine.py").read_text(encoding="utf-8") != "LIMIT = 64\n"
+            or (ws_git_probe / "engine_renamed.py").exists()
+            or (ext_non_git_ws / "solver.py").read_text(encoding="utf-8") != "SOLVER_V = 1\n"
+            or unapproved_new_dir.exists()
+            or switch_probe_file.exists()
+        ):
+            raise AssertionError(
+                f"Expected Git HEAD/rename, external non-Git, and directory rollback cleanly: "
+                f"head={ws_git_head_after!r} vs {ws_git_head_before!r}, rolled_back={rolled_back_git!r}"
+            )
+
+        # Verify standalone `resolve_target_task_file` resolves the target session's real `task_file`.
+        cq_target_rev = cq_wf.task.publish_task(ev_rev.task_submission)
+        standalone_wd_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            ev_outputs / "wd-standalone-task-file",
+        )
+        standalone_wd_rev = standalone_wd_wf.task.publish_task(ev_rev.task_submission)
+        resolved_standalone_task = standalone_wd_wf.resolve_target_task_file(
+            cq_wf.session_directory, standalone_wd_rev
+        )
+        if resolved_standalone_task != cq_target_rev.revision_file_path.resolve():
+            raise AssertionError(
+                f"Expected standalone Watchdog to resolve target task file {cq_target_rev.revision_file_path}, got {resolved_standalone_task}"
+            )
+
+        # Verify `reconcile_verified_workspace_fingerprints` keeps approved Watchdog workspace repairs
+        # aligned with deliverable fingerprint verification.
+        from forersi.workflow_runtimes.workspace_provisioning import (
+            compute_workspace_fingerprint as compute_wd_fp,
+        )
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            reconcile_verified_workspace_fingerprints,
+        )
+
+        orig_ext_fp = compute_wd_fp(ext_non_git_ws)
+        cq_wf.exploration_pool.update(
+            ext_item_id,
+            submitted_workspace_fingerprint=orig_ext_fp,
+            verified_workspace_fingerprint=orig_ext_fp,
+        )
+        write_private_text(ext_non_git_ws / "solver.py", "SOLVER_V = 2\n")
+        reconciled_ids = reconcile_verified_workspace_fingerprints(
+            cq_wf.exploration_pool,
+            modified_paths=[str((ext_non_git_ws / "solver.py").resolve())],
+            excluded_ids=set(),
+        )
+        updated_ext_item = cq_wf.exploration_pool.get(ext_item_id)
+        if reconciled_ids != [
+            ext_item_id
+        ] or updated_ext_item.verified_workspace_fingerprint != compute_wd_fp(ext_non_git_ws):
+            raise AssertionError(
+                f"Expected approved Watchdog workspace repair to reconcile stored fingerprint: {reconciled_ids!r}"
+            )
+
+        # Uncommitted edits during an interrupted review must also roll back via `rollback_uncommitted_watchdog_mutations`.
+        ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=101,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        write_private_text(switch_probe_file, "/tmp/interrupted-overlay\n")
+        rollback_uncommitted_watchdog_mutations(
+            wd_wf,
+            cq_wf.session_directory,
+            auditor=wd_auditor,
+        )
+        if switch_probe_file.exists():
+            raise AssertionError(
+                "Expected interrupted Watchdog turn to unlink uncommitted `.workflow-switch`."
+            )
+
+        auditor_record_path = wd_auditor.agent_runtime.record_file  # type: ignore[attr-defined]
+        write_private_text(auditor_record_path, '{"role":"assistant","content":"Step 1-4 audit"}\n')
+        base_snap = snapshot_watchdog_mutable_files(
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        wd_auditor.pre_turn_mutable_snapshot = TargetMutableSnapshot(
+            target_directory=base_snap.target_directory,
+            review_number=102,
+            backup_directory=base_snap.backup_directory,
+            digests=base_snap.digests,
+            git_workspaces=base_snap.git_workspaces,
+            non_git_workspaces=base_snap.non_git_workspaces,
+            deleted_git_paths=base_snap.deleted_git_paths,
+            has_workflow_context=True,
+            settlement_entered=True,
+            parent_steering_revision=base_snap.parent_steering_revision,
+            workers_active_at_snapshot=True,
+            pool_signature=base_snap.pool_signature,
+            auditor_transcript_offsets=base_snap.auditor_transcript_offsets,
+        )
+        write_private_text(
+            cq_wf.session_directory / "shared" / "teammate_probe_log.txt",
+            "Explorer concurrent run output.\n",
+        )
+        # Reading or citing a teammate-updated file in read-only tools (including Antigravity
+        # JSON-quoted `CommandLine` and Codex `local_shell_call` argv arrays) must NOT falsely
+        # attribute it to `Auditor`, and same-basename sibling files (`index.md`) must stay isolated.
+        write_private_text(
+            auditor_record_path,
+            '{"role":"assistant","content":"Step 1-4 audit"}\n'
+            '{"type":"tool_use","name":"read_file","input":{"path":"shared/teammate_probe_log.txt"}}\n'
+            '{"type":"tool_use","name":"run_command","input":{"CommandLine":"\\"cat shared/teammate_probe_log.txt\\""}}\n'
+            '{"type":"local_shell_call","action":{"command":["bash","-lc","cat shared/teammate_probe_log.txt"]}}\n',
+        )
+        concurrent_observe = commit_watchdog_audit(
+            wd_auditor,
+            WatchdogAuditDecision(
+                action="observe",
+                nudges={"explorers/explorer-1": "Keep pushing analytical ceiling."},
+                summary="Concurrent teammate writes read by Auditor must not block `action='observe'`.",
+            ),
+        )
+        if concurrent_observe.modified_paths:
+            raise AssertionError(
+                f"Expected concurrent teammate `shared/` writes not to pollute `Auditor` `observe`: {concurrent_observe.modified_paths!r}"
+            )
+
+        # Verify rollback never deletes files or directories inside unsnapshotted active workspaces.
+        active_explorer_ws = cq_wf.session_directory / "workspaces" / "9-active-explorer"
+        active_explorer_file = active_explorer_ws / "keep_me.py"
+        write_private_text(active_explorer_file, "ALIVE = True\n")
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Active Unsnapshotted Explorer",
+                description="Must never be wiped by Watchdog rollback",
+                status="exploring",
+                code_workspace_path=str(active_explorer_ws),
+            ),
+            task_revision_number=ev_rev.revision_number,
+        )
+        rollback_unapproved_watchdog_edits(
+            wd_auditor.pre_turn_mutable_snapshot,
+            [str(active_explorer_file), str(active_explorer_ws)],
+            cq_wf.session_directory,
+        )
+        if (
+            not active_explorer_file.is_file()
+            or active_explorer_file.read_text(encoding="utf-8") != "ALIVE = True\n"
+        ):
+            raise AssertionError(
+                "Expected Watchdog rollback to leave unsnapshotted active workspaces completely untouched."
+            )
+
+        # Verify same-basename concurrent isolation (`knowledge/index.md` vs `meta-knowledge/index.md`).
+        kb_meta_index = direct_kb_root / "meta-knowledge" / "index.md"
+        write_private_text(kb_meta_index, "# Meta Knowledge\n\n- Teammate concurrent update.\n")
+        write_private_text(
+            direct_kb_root / "knowledge" / "index.md",
+            "# Domain Knowledge\n\n## Architecture\n\n"
+            "- [Fast Warm Probe Harness Invariants](architecture/warm-probe.md): Updated by Auditor.\n",
+        )
+        write_private_text(
+            auditor_record_path,
+            '{"role":"assistant","content":"Step 1-4 audit"}\n'
+            '{"type":"tool_use","name":"write_file","input":{"path":"knowledge_base/knowledge/index.md"}}\n',
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+            detect_changed_target_mutable_files as detect_wd_changes,
+        )
+
+        same_name_detected = detect_wd_changes(
+            wd_auditor.pre_turn_mutable_snapshot,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        if (
+            str((direct_kb_root / "knowledge" / "index.md").resolve()) not in same_name_detected
+            or str(kb_meta_index.resolve()) in same_name_detected
+        ):
+            raise AssertionError(
+                f"Expected same-basename isolation between `knowledge/index.md` and `meta-knowledge/index.md`, got {same_name_detected!r}"
+            )
+        kb_meta_index.unlink(missing_ok=True)
+        rollback_unapproved_watchdog_edits(
+            wd_auditor.pre_turn_mutable_snapshot,
+            [str((direct_kb_root / "knowledge" / "index.md").resolve())],
+            cq_wf.session_directory,
+        )
+
+        # Verify portable snapshots preserve files when source workflow or `#0` lives inside `outputs/` or `cache/repos/`.
+        from forersi.workflow_runtimes.session_snapshots import (
+            compute_portable_source_signature,
+            snapshot_external_baseline_workspace,
+            snapshot_portable_session_assets,
+        )
+
+        nested_evolved_wf = ev_outputs / "outer-rsi" / "workspaces" / "1-nested-wf"
+        write_private_text(nested_evolved_wf / "workflow.py", "WORKFLOW_READY = True\n")
+        nested_cache_repo = ev_outputs.parent / "cache" / "repos" / "nested-base-repo"
+        write_private_text(nested_cache_repo / "main.py", "BASELINE_READY = True\n")
+        nested_inner_session = ev_outputs / "nested-inner-check"
+        nested_inner_pool = ExplorationPool(nested_inner_session)
+        nested_inner_pool.add(
+            ExplorationItem(
+                name="Baseline",
+                description="Cache-hosted baseline",
+                status="mature",
+                code_workspace_path=str(nested_cache_repo),
+            ),
+            task_revision_number=1,
+        )
+        write_private_text(
+            nested_inner_session / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "nested-inner-check",
+                    "state": "stopped",
+                    "cache_dir": str((ev_outputs.parent / "cache").resolve()),
+                }
+            )
+            + "\n",
+        )
+        snapshot_portable_session_assets(
+            nested_inner_session,
+            workflow_spec=str(nested_evolved_wf),
+        )
+        snapshot_external_baseline_workspace(nested_inner_session)
+        nested_sig = compute_portable_source_signature(
+            nested_cache_repo, session_root=nested_inner_session
+        )
+        if (
+            not (nested_inner_session / "runtime" / "portable_workflow" / "workflow.py").is_file()
+            or not (nested_inner_session / "workspaces" / "0-portable" / "main.py").is_file()
+            or nested_sig[0] < 1
+        ):
+            raise AssertionError(
+                f"Expected nested `outputs/` workflow and `cache/repos/` baseline snapshots to stay non-empty, sig={nested_sig!r}"
+            )
+
+        # Verify Git staged-only index rollback + executable-bit preservation, direct-subdirectory
+        # pruning, Windows JSON-escaped backslash attribution, dead `.watchdog-audit-active`
+        # `.workflow-switch` cleanup, and relocated crash-orphaned `pending_audit_baseline` recovery.
+        saved_concurrent_snap = wd_auditor.pre_turn_mutable_snapshot
+        from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+            rollback_orphaned_watchdog_baseline,
+        )
+        from forersi.workflows.sidecar.watchdog.agents.auditor.write_attribution import (
+            collect_auditor_write_tool_payloads,
+            path_referenced_in_write_payloads,
+        )
+
+        exec_script = ws_git_probe / "bench.sh"
+        write_private_text(exec_script, "#!/bin/sh\necho baseline\n")
+        if os.name != "nt":
+            exec_script.chmod(0o755)
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "bench.sh"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-qm",
+                "add executable bench.sh",
+            ],
+            check=True,
+        )
+        staged_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=103,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        # Stage modifications, renames, and untracked files without committing (`HEAD` unchanged),
+        # plus direct newly created subdirectories under `shared/`, `knowledge_base/`, and workspace.
+        write_private_text(exec_script, "#!/bin/sh\necho corrupted\n")
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "bench.sh"], check=True)
+        write_private_text(ws_git_probe / "new_pkg" / "staged_new.py", "X = 1\n")
+        subprocess.run(["git", "-C", str(ws_git_probe), "add", "new_pkg/staged_new.py"], check=True)
+        new_shared_direct_dir = cq_wf.session_directory / "shared" / "new_direct_dir"
+        write_private_text(new_shared_direct_dir / "probe.py", "P = 1\n")
+        new_kb_direct_dir = direct_kb_root / "new_kb_direct_dir"
+        write_private_text(new_kb_direct_dir / "note.md", "# Draft\n")
+
+        staged_detected = detect_wd_changes(staged_snap, cq_wf.session_directory)
+        rollback_unapproved_watchdog_edits(staged_snap, staged_detected, cq_wf.session_directory)
+        wd_auditor.clear_turn_mutable_snapshot()
+        git_status_after = subprocess.run(
+            ["git", "-C", str(ws_git_probe), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if (
+            git_status_after
+            or exec_script.read_text(encoding="utf-8") != "#!/bin/sh\necho baseline\n"
+            or (os.name != "nt" and not os.access(exec_script, os.X_OK))
+            or (ws_git_probe / "new_pkg").exists()
+            or new_shared_direct_dir.exists()
+            or new_kb_direct_dir.exists()
+        ):
+            raise AssertionError(
+                f"Expected staged index, executable bit, and direct subdirs to roll back cleanly: "
+                f"git_status={git_status_after!r}"
+            )
+
+        # Windows JSON-escaped backslash matching (`\\` and double-encoded `\\\\`), fail-closed
+        # shell mutation classification, ancestor-dir attribution, and `was_pre_deleted` dir rollback.
+        win_target = Path("C:/work/sess")
+        win_file = r"C:\work\sess\shared\win_probe.py"
+        win_payload_single = json.dumps({"name": "write_file", "path": win_file})
+        win_payload_double = json.dumps(
+            {"name": "run_command", "CommandLine": json.dumps(f'echo x > "{win_file}"')}
+        )
+        if not path_referenced_in_write_payloads(
+            win_file, win_target, (win_payload_single,)
+        ) or not path_referenced_in_write_payloads(win_file, win_target, (win_payload_double,)):
+            raise AssertionError(
+                "Expected Windows JSON-escaped backslash payloads to match in `path_referenced_in_write_payloads`."
+            )
+        shell_transcript_probe = ev_outputs / "auditor-shell-attribution-probe.jsonl"
+        mutating_cmds = (
+            "find shared -name '*.py' -delete",
+            "find shared -exec rm -f {} +",
+            "ls && ln -sf /tmp/x shared/y.py",
+            "cat fix.patch | patch -p1",
+            "git diff --output=shared/out.patch",
+        )
+        readonly_cmds = (
+            "find shared -name '*.py'",
+            "cat shared/probe.py",
+            "git status --short",
+        )
+        write_private_text(
+            shell_transcript_probe,
+            "\n".join(
+                json.dumps({"type": "tool_use", "name": "bash", "input": {"command": command_line}})
+                for command_line in (*mutating_cmds, *readonly_cmds)
+            )
+            + "\n",
+        )
+        extracted_shell_payloads, shell_readable = collect_auditor_write_tool_payloads(
+            None,
+            {str(shell_transcript_probe.resolve()): 0},
+        )
+        extracted_shell_commands = {
+            json.loads(payload)["input"]["command"] for payload in extracted_shell_payloads
+        }
+        if not shell_readable or extracted_shell_commands != set(mutating_cmds):
+            raise AssertionError(
+                f"Expected `collect_auditor_write_tool_payloads` to keep only mutating shell commands: payloads={extracted_shell_payloads!r}"
+            )
+        nested_target = cq_wf.session_directory.resolve()
+        nested_shared_file = str(nested_target / "shared" / "sub" / "nested" / "a.py")
+        sibling_shared_file = str(nested_target / "shared" / "sub" / "teammate.py")
+        sibling_ws_file = str(nested_target / "workspaces" / "1-exp" / "teammate.py")
+        rm_dir_payload = json.dumps({"name": "run_command", "command": "rm -rf shared/sub"})
+        cp_dir_payload = json.dumps(
+            {"name": "run_command", "command": "cp -r /tmp/pkg ./shared/sub/"}
+        )
+        sibling_write_payload = json.dumps(
+            {"name": "write_file", "path": str(nested_target / "shared" / "sub" / "auditor.py")}
+        )
+        cd_ws_payload = json.dumps(
+            {
+                "name": "run_command",
+                "command": "cd workspaces/1-exp && echo x > workspaces/1-exp/auditor.py",
+            }
+        )
+        if (
+            not path_referenced_in_write_payloads(
+                nested_shared_file, nested_target, (rm_dir_payload,)
+            )
+            or not path_referenced_in_write_payloads(
+                nested_shared_file, nested_target, (cp_dir_payload,)
+            )
+            or path_referenced_in_write_payloads(
+                sibling_shared_file, nested_target, (sibling_write_payload,)
+            )
+            or path_referenced_in_write_payloads(sibling_ws_file, nested_target, (cd_ws_payload,))
+        ):
+            raise AssertionError(
+                "Expected ancestor-dir attribution to match `rm -rf`/`cp -r` targets while preserving concurrent siblings."
+            )
+
+        pre_deleted_tracked = ws_git_probe / "pre_deleted_tracked.py"
+        write_private_text(pre_deleted_tracked, "TRACKED = 1\n")
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "add", "pre_deleted_tracked.py"], check=True
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-qm",
+                "add pre_deleted_tracked.py",
+            ],
+            check=True,
+        )
+        pre_deleted_tracked.unlink()
+        pre_del_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=104,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        pre_deleted_tracked.mkdir(parents=True, exist_ok=True)
+        write_private_text(pre_deleted_tracked / "inner.py", "DIR_REPLACEMENT = True\n")
+        pre_del_detected = detect_wd_changes(pre_del_snap, cq_wf.session_directory)
+        rollback_unapproved_watchdog_edits(pre_del_snap, pre_del_detected, cq_wf.session_directory)
+        wd_auditor.clear_turn_mutable_snapshot()
+        if pre_deleted_tracked.exists() or pre_deleted_tracked.is_symlink():
+            raise AssertionError(
+                "Expected rollback of directory created at a `was_pre_deleted` Git path to remove the directory cleanly."
+            )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "checkout", "--", "pre_deleted_tracked.py"],
+            check=True,
+        )
+
+        # Listing a directory in `modified_paths` during Watchdog rollback must NEVER delete clean
+        # Git-tracked subdirectories, protected empty `knowledge_base/` roots, pre-existing ignored
+        # files (`__pycache__`), or concurrent teammates' newly created files.
+        tracked_src_dir = ws_git_probe / "src"
+        clean_tracked_file = tracked_src_dir / "clean.py"
+        edited_tracked_file = tracked_src_dir / "edited.py"
+        write_private_text(clean_tracked_file, "CLEAN = True\n")
+        write_private_text(edited_tracked_file, "EDITED = 1\n")
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "add", "src/clean.py", "src/edited.py"], check=True
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "-qm",
+                "add src tracked package",
+            ],
+            check=True,
+        )
+        shared_tools_dir = cq_wf.session_directory / "shared" / "tools"
+        preexisting_pyc = shared_tools_dir / "__pycache__" / "cached.pyc"
+        write_private_text(preexisting_pyc, "pyc-bytes")
+        kb_knowledge_root = direct_kb_root / "knowledge"
+        kb_knowledge_root.mkdir(parents=True, exist_ok=True)
+        for existing_kb_child in list(kb_knowledge_root.iterdir()):
+            if existing_kb_child.is_dir():
+                shutil.rmtree(existing_kb_child)
+            else:
+                existing_kb_child.unlink()
+        dir_safety_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=105,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        write_private_text(edited_tracked_file, "EDITED = 999\n")
+        untracked_src_file = tracked_src_dir / "untracked.py"
+        write_private_text(untracked_src_file, "UNTRACKED = 1\n")
+        auditor_bad_tool = shared_tools_dir / "auditor_bad.py"
+        auditor_indirect_leaf = shared_tools_dir / "indirect_script_edit.py"
+        teammate_concurrent_tool = shared_tools_dir / "teammate_new.py"
+        write_private_text(auditor_bad_tool, "BAD = 1\n")
+        write_private_text(auditor_indirect_leaf, "INDIRECT = 1\n")
+        write_private_text(teammate_concurrent_tool, "TEAMMATE = 1\n")
+        newly_created_empty_dir = cq_wf.session_directory / "shared" / "new_empty_dir"
+        newly_created_empty_dir.mkdir(parents=True, exist_ok=True)
+        rollback_unapproved_watchdog_edits(
+            dir_safety_snap,
+            [
+                str(tracked_src_dir),
+                str(kb_knowledge_root),
+                str(shared_tools_dir),
+                str(auditor_indirect_leaf),
+                str(newly_created_empty_dir),
+            ],
+            cq_wf.session_directory,
+            allowed_concurrent_paths=[
+                str(edited_tracked_file),
+                str(untracked_src_file),
+                str(auditor_bad_tool),
+            ],
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            not clean_tracked_file.is_file()
+            or clean_tracked_file.read_text(encoding="utf-8") != "CLEAN = True\n"
+            or edited_tracked_file.read_text(encoding="utf-8") != "EDITED = 1\n"
+            or untracked_src_file.exists()
+            or not kb_knowledge_root.is_dir()
+            or not preexisting_pyc.is_file()
+            or not teammate_concurrent_tool.is_file()
+            or auditor_bad_tool.exists()
+            or auditor_indirect_leaf.exists()
+            or newly_created_empty_dir.exists()
+        ):
+            raise AssertionError(
+                "Expected directory-listed Watchdog rollback to restore edited tracked files and explicit leaf edits while preserving clean Git-tracked trees, protected KB roots, ignored caches, and concurrent teammate files."
+            )
+        teammate_concurrent_tool.unlink(missing_ok=True)
+
+        # Deleted directories passed in `modified_paths` (both `shared/` subtrees and Git workspace
+        # subtrees containing a mix of clean tracked and pre-dirty files) must restore every
+        # deleted baseline file cleanly in non-concurrent mode, while respecting
+        # `allowed_concurrent_paths` under concurrent execution.
+        probes_dir = cq_wf.session_directory / "shared" / "probes"
+        probes_fast_file = probes_dir / "fast.py"
+        probes_teammate_file = probes_dir / "teammate.py"
+        write_private_text(probes_fast_file, "FAST_PROBE = 1\n")
+        write_private_text(probes_teammate_file, "TEAMMATE_PROBE = 1\n")
+        write_private_text(edited_tracked_file, "PRE_DIRTY_BASELINE = 42\n")
+        deleted_dir_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=107,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        shutil.rmtree(probes_dir)
+        shutil.rmtree(tracked_src_dir)
+        deleted_dir_rolled = rollback_unapproved_watchdog_edits(
+            deleted_dir_snap,
+            [str(probes_dir), str(tracked_src_dir)],
+            cq_wf.session_directory,
+            allowed_concurrent_paths=None,
+        )
+        if (
+            not deleted_dir_rolled
+            or not probes_fast_file.is_file()
+            or probes_fast_file.read_text(encoding="utf-8") != "FAST_PROBE = 1\n"
+            or not probes_teammate_file.is_file()
+            or not clean_tracked_file.is_file()
+            or clean_tracked_file.read_text(encoding="utf-8") != "CLEAN = True\n"
+            or not edited_tracked_file.is_file()
+            or edited_tracked_file.read_text(encoding="utf-8") != "PRE_DIRTY_BASELINE = 42\n"
+        ):
+            raise AssertionError(
+                f"Expected deleted-directory Watchdog rollback to restore `shared/probes/*`, clean Git-tracked `src/clean.py`, and pre-dirty `src/edited.py`: rolled={deleted_dir_rolled!r}"
+            )
+        shutil.rmtree(probes_dir)
+        concurrent_deleted_rolled = rollback_unapproved_watchdog_edits(
+            deleted_dir_snap,
+            [str(probes_dir)],
+            cq_wf.session_directory,
+            allowed_concurrent_paths=[str(probes_fast_file)],
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            not concurrent_deleted_rolled
+            or not probes_fast_file.is_file()
+            or probes_teammate_file.exists()
+        ):
+            raise AssertionError(
+                f"Expected concurrent deleted-directory rollback to restore only attributed `fast.py` without resurrecting teammate `teammate.py`: rolled={concurrent_deleted_rolled!r}"
+            )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "checkout", "--", "src/edited.py"],
+            check=True,
+        )
+        shutil.rmtree(probes_dir, ignore_errors=True)
+
+        # Restoring a pre-deleted tracked Git file back to `HEAD` (leaving `git status` clean)
+        # must still be detected by Watchdog and re-deleted upon unapproved rollback.
+        clean_tracked_file.unlink()
+        pre_deleted_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=108,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "checkout", "--", "src/clean.py"],
+            check=True,
+        )
+        restored_pre_deleted = detect_wd_changes(pre_deleted_snap, cq_wf.session_directory)
+        restored_pre_deleted_rolled = rollback_unapproved_watchdog_edits(
+            pre_deleted_snap,
+            restored_pre_deleted,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            str(clean_tracked_file.resolve()) not in restored_pre_deleted
+            or str(clean_tracked_file.resolve()) not in restored_pre_deleted_rolled
+            or clean_tracked_file.exists()
+        ):
+            raise AssertionError(
+                f"Expected restored pre-deleted tracked file to be detected and re-deleted on rollback: detected={restored_pre_deleted!r}, rolled={restored_pre_deleted_rolled!r}"
+            )
+        subprocess.run(
+            ["git", "-C", str(ws_git_probe), "checkout", "--", "src/clean.py"],
+            check=True,
+        )
+
+        # `HEAD`-only Git mutation (`git commit --allow-empty`) must be detected and reset back to
+        # `baseline_head`, and write-attribution transcript offsets must survive cross-machine
+        # path changes (filename/UUID fallback) and transcript truncation (`start_offset > size`).
+        head_only_baseline_sha = subprocess.run(
+            ["git", "-C", str(ws_git_probe), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        head_only_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=106,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws_git_probe),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "empty head drift commit",
+            ],
+            check=True,
+        )
+        head_only_detected = detect_wd_changes(head_only_snap, cq_wf.session_directory)
+        head_only_rolled = rollback_unapproved_watchdog_edits(
+            head_only_snap, head_only_detected, cq_wf.session_directory
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        head_after_reset = subprocess.run(
+            ["git", "-C", str(ws_git_probe), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if (
+            not head_only_detected
+            or not head_only_rolled
+            or head_after_reset != head_only_baseline_sha
+        ):
+            raise AssertionError(
+                f"Expected `HEAD`-only empty commit to be detected and reset: detected={head_only_detected!r}, rolled={head_only_rolled!r}, head={head_after_reset!r} vs {head_only_baseline_sha!r}"
+            )
+
+        # Concurrent reclamation of retired non-Git workspaces during a Watchdog review must
+        # never produce false `Auditor` attribution or resurrect reclaimed workspaces, while
+        # genuine `Auditor` deletion of a live `mature` non-Git workspace must still roll back.
+        from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_snapshot import (
+            advance_baseline_before_settlement,
+        )
+
+        ws_reclaimable = cq_wf.session_directory / "workspaces" / "91-reclaimable"
+        ws_already_retired = cq_wf.session_directory / "workspaces" / "92-already-retired"
+        ws_live_mature = cq_wf.session_directory / "workspaces" / "93-live-mature"
+        write_private_text(ws_reclaimable / "artifact.py", "RECLAIMABLE = 1\n")
+        write_private_text(ws_already_retired / "stale.py", "STALE = 1\n")
+        write_private_text(ws_live_mature / "keep.py", "MATURE_KEEP = 1\n")
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="91",
+                name="Reclaimable Branch",
+                description="Will be retired and reclaimed mid-review",
+                code_workspace_path=str(ws_reclaimable.resolve()),
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="92",
+                name="Already Retired Branch",
+                description="Retired before Watchdog baseline",
+                code_workspace_path=str(ws_already_retired.resolve()),
+                status="retired",
+            ),
+            task_revision_number=1,
+        )
+        cq_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="93",
+                name="Live Mature Branch",
+                description="Must remain protected against Auditor deletion",
+                code_workspace_path=str(ws_live_mature.resolve()),
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        reclaim_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=109,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        cq_wf.exploration_pool.update("91", status="retired")
+        shutil.rmtree(ws_reclaimable)
+        shutil.rmtree(ws_already_retired)
+        reclaim_detected = detect_wd_changes(
+            reclaim_snap,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        reclaim_advanced = advance_baseline_before_settlement(
+            reclaim_snap,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        if (
+            reclaim_detected
+            or str(ws_reclaimable.resolve()) in reclaim_advanced.non_git_workspaces
+            or any(
+                Path(digest_key).is_relative_to(ws_reclaimable.resolve())
+                for digest_key in reclaim_advanced.digests
+            )
+            or ws_reclaimable.exists()
+        ):
+            raise AssertionError(
+                f"Expected concurrently reclaimed retired non-Git workspaces to be ignored without false Auditor attribution: detected={reclaim_detected!r}, non_git={reclaim_advanced.non_git_workspaces!r}"
+            )
+        shutil.rmtree(ws_live_mature)
+        mature_deleted_detected = detect_wd_changes(
+            reclaim_advanced,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        mature_deleted_rolled = rollback_unapproved_watchdog_edits(
+            reclaim_advanced,
+            mature_deleted_detected,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            str((ws_live_mature / "keep.py").resolve()) not in mature_deleted_detected
+            or not (ws_live_mature / "keep.py").is_file()
+            or (ws_live_mature / "keep.py").read_text(encoding="utf-8") != "MATURE_KEEP = 1\n"
+            or not mature_deleted_rolled
+        ):
+            raise AssertionError(
+                f"Expected Auditor deletion of a live mature non-Git workspace to still be detected and rolled back: detected={mature_deleted_detected!r}, rolled={mature_deleted_rolled!r}"
+            )
+        shutil.rmtree(ws_live_mature, ignore_errors=True)
+        for cleanup_id in ("91", "92", "93"):
+            with sqlite3.connect(cq_wf.session_directory / "explorations" / "lineage.sqlite3") as cleanup_conn:
+                cleanup_conn.execute(
+                    "DELETE FROM explorations WHERE exploration_id = ?",
+                    (cleanup_id,),
+                )
+
+        from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+        from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+
+        offset_probe_dir = ev_outputs / "offset-probe-sidecar"
+        codex_reloc_rollout = (
+            offset_probe_dir
+            / "runtime"
+            / "harnesses"
+            / "codex"
+            / "sessions"
+            / "rollout-2026-01-01-reloc-uuid.jsonl"
+        )
+        write_private_text(
+            CodexAgentRuntime.member_file_path(
+                offset_probe_dir, "auditors", "auditor-1", ".history-ids"
+            ),
+            "reloc-uuid\n",
+        )
+        prior_review_line = (
+            json.dumps(
+                {"type": "tool_use", "name": "write_file", "input": {"path": "shared/old.py"}}
+            )
+            + "\n"
+        )
+        new_review_line = (
+            json.dumps(
+                {"type": "tool_use", "name": "write_file", "input": {"path": "shared/new.py"}}
+            )
+            + "\n"
+        )
+        write_private_text(codex_reloc_rollout, prior_review_line + new_review_line)
+        reloc_payloads, reloc_readable = collect_auditor_write_tool_payloads(
+            None,
+            {
+                "/machine_a/.codex/sessions/rollout-2026-01-01-reloc-uuid.jsonl": len(
+                    prior_review_line.encode("utf-8")
+                )
+            },
+            sidecar_session_dir=offset_probe_dir,
+        )
+        if (
+            not reloc_readable
+            or len(reloc_payloads) != 1
+            or "shared/new.py" not in reloc_payloads[0]
+        ):
+            raise AssertionError(
+                f"Expected cross-machine Codex transcript offset fallback by filename to skip prior review writes: payloads={reloc_payloads!r}"
+            )
+        agy_reloc_uuid = "88888888-1111-4222-8333-444444444401"
+        agy_reloc_hist = AntigravityAgentRuntime.member_file_path(
+            offset_probe_dir, "auditors", "auditor-1", ".history-ids"
+        )
+        agy_reloc_log = (
+            agy_reloc_hist.parent
+            / "conversations"
+            / agy_reloc_hist.stem
+            / agy_reloc_uuid
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        write_private_text(agy_reloc_hist, f"{agy_reloc_uuid}\n")
+        write_private_text(agy_reloc_log, prior_review_line + new_review_line)
+        agy_reloc_payloads, agy_reloc_readable = collect_auditor_write_tool_payloads(
+            None,
+            {
+                f"/machine_a/.gemini/antigravity/brain/{agy_reloc_uuid}/.system_generated/logs/transcript.jsonl": len(
+                    prior_review_line.encode("utf-8")
+                ),
+                "/machine_a/.codex/sessions/rollout-2026-01-01-reloc-uuid.jsonl": len(
+                    (prior_review_line + new_review_line).encode("utf-8")
+                ),
+            },
+            sidecar_session_dir=offset_probe_dir,
+        )
+        if (
+            not agy_reloc_readable
+            or len(agy_reloc_payloads) != 1
+            or "shared/new.py" not in agy_reloc_payloads[0]
+        ):
+            raise AssertionError(
+                f"Expected cross-machine Antigravity transcript offset fallback by UUID to skip prior review writes: payloads={agy_reloc_payloads!r}"
+            )
+        trunc_payloads, trunc_readable = collect_auditor_write_tool_payloads(
+            None,
+            {str(codex_reloc_rollout.resolve()): 999_999},
+        )
+        if not trunc_readable or len(trunc_payloads) != 2:
+            raise AssertionError(
+                f"Expected truncated transcript (`start_offset > file_size`) to read from byte 0 rather than returning empty: payloads={trunc_payloads!r}"
+            )
+
+        # Approved Watchdog edits inside an external `#0` checkout must refresh `workspaces/0-portable`
+        # even after `#0` is already `mature` (`settled_mature=True`).
+        from forersi.workflow_runtimes.session_snapshots import (
+            snapshot_external_baseline_workspace,
+        )
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            refresh_external_baseline_snapshot_if_modified,
+        )
+
+        ext_b0_repo = ev_outputs / "ext-b0-wd-refresh"
+        write_private_text(ext_b0_repo / "kernel.py", "VERSION = 1\n")
+        ext_b0_sess = ev_outputs / "ext-b0-wd-sess"
+        ext_b0_pool = ExplorationPool(ext_b0_sess)
+        ext_b0_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="External B0",
+                description="Baseline",
+                code_workspace_path=str(ext_b0_repo.resolve()),
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        snapshot_external_baseline_workspace(ext_b0_sess)
+        write_private_text(ext_b0_repo / "kernel.py", "VERSION = 2\n")
+        refresh_external_baseline_snapshot_if_modified(
+            ext_b0_sess,
+            ext_b0_pool,
+            [str((ext_b0_repo / "kernel.py").resolve())],
+        )
+        portable_b0_kernel = ext_b0_sess / "workspaces" / "0-portable" / "kernel.py"
+        if portable_b0_kernel.read_text(encoding="utf-8") != "VERSION = 2\n":
+            raise AssertionError(
+                f"Expected approved Watchdog edit in external `#0` to refresh `workspaces/0-portable`: got {portable_b0_kernel.read_text(encoding='utf-8')!r}"
+            )
+        # On the original host with an external `#0` repo, `workspaces/0-portable` is a read-only
+        # portability mirror and must NOT be snapshotted as a mutable `non_git_workspace`. After
+        # relocation (when `#0` points to a repaired Git `workspaces/0-portable`), `pool.list()`
+        # MUST include it as a `git_workspace`.
+        portable_b0_dir = (ext_b0_sess / "workspaces" / "0-portable").resolve()
+        orig_ext_b0_snap = snapshot_watchdog_mutable_files(ext_b0_sess)
+        if (
+            str(portable_b0_dir) in orig_ext_b0_snap.non_git_workspaces
+            or str(portable_b0_dir) in orig_ext_b0_snap.git_workspaces
+        ):
+            raise AssertionError(
+                f"Expected original-host `workspaces/0-portable` mirror to be excluded from Watchdog snapshot: "
+                f"non_git={orig_ext_b0_snap.non_git_workspaces!r}, git={orig_ext_b0_snap.git_workspaces!r}"
+            )
+        reloc_b0_sess = ev_outputs / "ext-b0-wd-reloc-copy"
+        shutil.copytree(ext_b0_sess, reloc_b0_sess)
+        reloc_b0_portable = (reloc_b0_sess / "workspaces" / "0-portable").resolve()
+        reloc_b0_git = reloc_b0_portable / ".git"
+        if reloc_b0_git.is_file():
+            reloc_b0_git.unlink()
+        subprocess.run(["git", "-C", str(reloc_b0_portable), "init"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "config", "user.email", "test@forersi.local"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "config", "user.name", "ForeRSI Test"],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(reloc_b0_portable), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(reloc_b0_portable), "commit", "-m", "init portable"],
+            check=True,
+            capture_output=True,
+        )
+        with sqlite3.connect(reloc_b0_sess / "explorations" / "lineage.sqlite3") as reloc_conn:
+            reloc_conn.execute(
+                "UPDATE explorations SET code_workspace_path = ? WHERE exploration_id = '0'",
+                (str(reloc_b0_portable),),
+            )
+        reloc_b0_snap = snapshot_watchdog_mutable_files(reloc_b0_sess)
+        if str(reloc_b0_portable) not in reloc_b0_snap.git_workspaces:
+            raise AssertionError(
+                f"Expected relocated `#0` pointing to `workspaces/0-portable` to be captured in `git_workspaces`: "
+                f"git={reloc_b0_snap.git_workspaces!r}, non_git={reloc_b0_snap.non_git_workspaces!r}"
+            )
+
+        # Dead standalone `.watchdog-audit-active` marker must unlink unapproved `.workflow-switch`,
+        # and relocated crash-interrupted companion `pending_audit_baseline` must rebase and roll back cleanly.
+        dead_marker_path = cq_wf.session_directory / "runtime" / ".watchdog-audit-active"
+        write_private_text(switch_probe_file, "/tmp/crashed-watchdog-overlay\n")
+        write_private_text(
+            dead_marker_path,
+            json.dumps(
+                {
+                    "pid": 99999999,
+                    "sidecar_session": str(wd_wf.session_directory.resolve()),
+                    "had_workflow_switch": False,
+                }
+            )
+            + "\n",
+        )
+        marker_live, dead_sidecar_ref = reconcile_watchdog_audit_marker(cq_wf.session_directory)
+        if (
+            marker_live
+            or dead_sidecar_ref != wd_wf.session_directory.resolve()
+            or switch_probe_file.exists()
+            or dead_marker_path.exists()
+        ):
+            raise AssertionError(
+                f"Expected dead `.watchdog-audit-active` marker to unlink unapproved `.workflow-switch`: "
+                f"live={marker_live!r}, ref={dead_sidecar_ref!r}"
+            )
+
+        crash_src_session = ev_outputs / "crash-src-session"
+        crash_shared = crash_src_session / "shared" / "harness.py"
+        write_private_text(crash_shared, "ORIGINAL = True\n")
+        write_private_text(
+            crash_src_session / "runtime" / "workflow.json",
+            json.dumps({"session_name": "crash-src-session", "state": "stopped"}) + "\n",
+        )
+        crash_sidecar_dir = crash_src_session / "subworkflows" / "sidecar-watchdog"
+        write_private_text(
+            crash_sidecar_dir / "runtime" / "workflow.json",
+            json.dumps({"session_name": "sidecar-watchdog", "state": "stopped"}) + "\n",
+        )
+        crash_wd_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            crash_sidecar_dir,
+        )
+        ensure_pending_watchdog_baseline(
+            crash_src_session,
+            review_number=1,
+            workflow=crash_wd_wf,
+        )
+        write_private_text(crash_shared, "UNAPPROVED_CRASH_EDIT = True\n")
+        relocated_crash_dir = ev_outputs / "relocated-crash-session"
+        shutil.copytree(crash_src_session, relocated_crash_dir)
+        rebase_relocated_session_directory(
+            relocated_crash_dir,
+            output_dir=ev_outputs,
+            force=True,
+        )
+        relocated_rolled_back = rollback_orphaned_watchdog_baseline(
+            relocated_crash_dir / "subworkflows" / "sidecar-watchdog",
+            relocated_crash_dir,
+        )
+        if (
+            not relocated_rolled_back
+            or (relocated_crash_dir / "shared" / "harness.py").read_text(encoding="utf-8")
+            != "ORIGINAL = True\n"
+        ):
+            raise AssertionError(
+                f"Expected relocated crash-orphaned Watchdog baseline to roll back cleanly: {relocated_rolled_back!r}"
+            )
+
+        # Review #1 crash with active workers (`workers_active_at_snapshot=True`,
+        # `auditor_transcript_offsets={}`) must discover saved `auditors/auditor-1` transcripts
+        # under `sidecar_session_dir`, roll back Auditor's edits, preserve teammate edits,
+        # and fail closed when zero auditor transcript exists on disk.
+        r1_crash_target = ev_outputs / "r1-crash-active-target"
+        r1_shared = r1_crash_target / "shared" / "probe.py"
+        r1_kb_note = r1_crash_target / "knowledge_base" / "knowledge" / "draft.md"
+        write_private_text(r1_shared, "PROBE_V1 = True\n")
+        write_private_text(r1_kb_note, "# Baseline Note\n")
+        write_private_text(
+            r1_crash_target / "runtime" / "workflow.json",
+            json.dumps({"session_name": "r1-crash-active-target", "state": "running"}) + "\n",
+        )
+        r1_sidecar_dir = r1_crash_target / "subworkflows" / "sidecar-watchdog"
+        write_private_text(
+            r1_sidecar_dir / "runtime" / "workflow.json",
+            json.dumps({"session_name": "sidecar-watchdog", "state": "running"}) + "\n",
+        )
+        r1_wd_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            r1_sidecar_dir,
+        )
+        r1_baseline_manifest = (
+            r1_sidecar_dir / "runtime" / "workflow" / "pending_audit_baseline" / "manifest.json"
+        )
+        ensure_pending_watchdog_baseline(
+            r1_crash_target,
+            review_number=1,
+            workflow=r1_wd_wf,
+        )
+        # Simulate Review #1 active-workers state with empty initial `auditor_transcript_offsets`.
+        r1_manifest_data = json.loads(r1_baseline_manifest.read_text(encoding="utf-8"))
+        r1_manifest_data["workers_active_at_snapshot"] = True
+        r1_manifest_data["auditor_transcript_offsets"] = {}
+        write_private_text(r1_baseline_manifest, json.dumps(r1_manifest_data) + "\n")
+        r1_teammate_file = r1_crash_target / "shared" / "teammate_concurrent.py"
+        write_private_text(r1_shared, "AUDITOR_UNAPPROVED_R1 = True\n")
+        write_private_text(r1_kb_note, "# Auditor Unapproved KB Edit\n")
+        write_private_text(r1_teammate_file, "TEAMMATE_WORK = True\n")
+        from forersi.agent_runtimes.pi.runtime import PiAgentRuntime
+
+        r1_auditor_transcript_dir = PiAgentRuntime.member_file_path(
+            r1_sidecar_dir, "auditors", "auditor-1"
+        )
+        write_private_text(
+            r1_auditor_transcript_dir / "session-r1.jsonl",
+            '{"type":"tool_use","name":"write_file","input":{"path":"shared/probe.py"}}\n'
+            '{"type":"tool_use","name":"write_file","input":{"path":"knowledge_base/knowledge/draft.md"}}\n',
+        )
+        r1_rolled = rollback_orphaned_watchdog_baseline(r1_sidecar_dir, r1_crash_target)
+        if (
+            not r1_rolled
+            or r1_shared.read_text(encoding="utf-8") != "PROBE_V1 = True\n"
+            or r1_kb_note.read_text(encoding="utf-8") != "# Baseline Note\n"
+            or not r1_teammate_file.is_file()
+            or r1_teammate_file.read_text(encoding="utf-8") != "TEAMMATE_WORK = True\n"
+        ):
+            raise AssertionError(
+                f"Expected Review #1 active-worker crash recovery to roll back Auditor edits while preserving teammate files: {r1_rolled!r}"
+            )
+
+        # Fail-closed check: orphan crash with `workers_active_at_snapshot=True` and zero saved transcript
+        # must still roll back unapproved edits instead of silently clearing the baseline.
+        shutil.rmtree(r1_auditor_transcript_dir, ignore_errors=True)
+        ensure_pending_watchdog_baseline(
+            r1_crash_target,
+            review_number=2,
+            workflow=r1_wd_wf,
+        )
+        r2_manifest_data = json.loads(r1_baseline_manifest.read_text(encoding="utf-8"))
+        r2_manifest_data["workers_active_at_snapshot"] = True
+        r2_manifest_data["auditor_transcript_offsets"] = {}
+        write_private_text(r1_baseline_manifest, json.dumps(r2_manifest_data) + "\n")
+        write_private_text(r1_shared, "UNFLUSHED_CRASH_EDIT = True\n")
+        r2_rolled = rollback_orphaned_watchdog_baseline(r1_sidecar_dir, r1_crash_target)
+        if not r2_rolled or r1_shared.read_text(encoding="utf-8") != "PROBE_V1 = True\n":
+            raise AssertionError(
+                f"Expected fail-closed orphan rollback when no auditor transcript is readable: {r2_rolled!r}"
+            )
+
+        # Standalone orphan crash where the review started while target was idle
+        # (`workers_active_at_snapshot=False`, `has_workflow_context=True`), then the target
+        # resumed live workers before Watchdog crashed: `rollback_orphaned_watchdog_baseline`
+        # (`workflow=None`) must still probe live target state and protect teammates' files.
+        from forersi.utils.process import process_create_time as wd_process_create_time
+
+        ensure_pending_watchdog_baseline(
+            r1_crash_target,
+            review_number=20,
+            workflow=r1_wd_wf,
+        )
+        r3_manifest_data = json.loads(r1_baseline_manifest.read_text(encoding="utf-8"))
+        r3_manifest_data["workers_active_at_snapshot"] = False
+        r3_manifest_data["has_workflow_context"] = True
+        r3_manifest_data["auditor_transcript_offsets"] = {}
+        write_private_text(r1_baseline_manifest, json.dumps(r3_manifest_data) + "\n")
+        r3_live_record_path = r1_crash_target / "runtime" / "workflow.json"
+        write_private_text(
+            r3_live_record_path,
+            json.dumps(
+                {
+                    "session_name": r1_crash_target.name,
+                    "workflow_name": "task-default",
+                    "state": "running",
+                    "pid": os.getpid(),
+                    "process_created_at": wd_process_create_time(psutil.Process(os.getpid())),
+                }
+            )
+            + "\n",
+        )
+        r3_teammate_live_file = r1_crash_target / "shared" / "teammate_resumed_live.py"
+        write_private_text(r1_shared, "AUDITOR_UNAPPROVED_R3 = True\n")
+        write_private_text(r3_teammate_live_file, "TEAMMATE_LIVE = True\n")
+        write_private_text(
+            r1_auditor_transcript_dir / "session-r3.jsonl",
+            '{"type":"tool_use","name":"write_file","input":{"path":"shared/probe.py"}}\n',
+        )
+        r3_rolled = rollback_orphaned_watchdog_baseline(r1_sidecar_dir, r1_crash_target)
+        r3_live_record_path.unlink(missing_ok=True)
+        shutil.rmtree(r1_auditor_transcript_dir, ignore_errors=True)
+        if (
+            not r3_rolled
+            or r1_shared.read_text(encoding="utf-8") != "PROBE_V1 = True\n"
+            or not r3_teammate_live_file.is_file()
+            or r3_teammate_live_file.read_text(encoding="utf-8") != "TEAMMATE_LIVE = True\n"
+        ):
+            raise AssertionError(
+                f"Expected orphan rollback (`workers_active_at_snapshot=False`) against a live running target to roll back Auditor edits while preserving teammate files: {r3_rolled!r}"
+            )
+        r3_teammate_live_file.unlink(missing_ok=True)
+
+        # Concurrent human operator steering via `record_operator_intent` on `TaskDefaultWorkflow`
+        # during an active Watchdog review must NOT be attributed to `Auditor` or wiped on
+        # `Checker` rejection rollback, while direct unapproved `Auditor` edits to
+        # `shared/operator_intent.md` (with no `record_operator_intent` write) must still roll back.
+        from forersi.workflow_runtimes.task_pool_workflow import (
+            operator_intent_file_path,
+            record_operator_intent,
+        )
+
+        intent_file_target = operator_intent_file_path(cq_wf.session_directory)
+        intent_pre_text = (
+            intent_file_target.read_text(encoding="utf-8") if intent_file_target.is_file() else None
+        )
+        record_operator_intent(
+            cq_wf.session_directory,
+            source="Initial operator note",
+            note="Baseline operator guidance",
+        )
+        intent_snap = ensure_pending_watchdog_baseline(
+            cq_wf.session_directory,
+            review_number=110,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        record_operator_intent(
+            cq_wf.session_directory,
+            source="Live mid-review steering",
+            note="Keep pure Python baseline clean during Wave 2",
+        )
+        auditor_bad_probe = cq_wf.session_directory / "shared" / "auditor_bad_probe.py"
+        write_private_text(auditor_bad_probe, "BAD_PROBE = 1\n")
+        intent_detected = detect_wd_changes(
+            intent_snap,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        if (
+            str(intent_file_target.resolve()) in intent_detected
+            or str(auditor_bad_probe.resolve()) not in intent_detected
+        ):
+            raise AssertionError(
+                f"Expected live `record_operator_intent` update to be excluded from Auditor attribution while keeping Auditor probe edit: detected={intent_detected!r}"
+            )
+        rollback_unapproved_watchdog_edits(
+            intent_snap,
+            intent_detected,
+            cq_wf.session_directory,
+        )
+        if (
+            auditor_bad_probe.exists()
+            or "Keep pure Python baseline clean during Wave 2"
+            not in intent_file_target.read_text(encoding="utf-8")
+        ):
+            raise AssertionError(
+                "Expected Checker rejection rollback to revert Auditor's probe without wiping concurrent operator steering in `shared/operator_intent.md`."
+            )
+        intent_advanced = advance_baseline_before_settlement(
+            intent_snap,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        write_private_text(intent_file_target, "# Auditor wiped operator intent directly\n")
+        direct_intent_detected = detect_wd_changes(
+            intent_advanced,
+            cq_wf.session_directory,
+            workflow=wd_wf,
+            auditor=wd_auditor,
+        )
+        rollback_unapproved_watchdog_edits(
+            intent_advanced,
+            direct_intent_detected,
+            cq_wf.session_directory,
+        )
+        wd_auditor.clear_turn_mutable_snapshot()
+        if (
+            str(intent_file_target.resolve()) not in direct_intent_detected
+            or "Keep pure Python baseline clean during Wave 2"
+            not in intent_file_target.read_text(encoding="utf-8")
+        ):
+            raise AssertionError(
+                f"Expected direct unapproved Auditor edit to `shared/operator_intent.md` to be detected and restored to post-steering content: detected={direct_intent_detected!r}"
+            )
+        if intent_pre_text is None:
+            intent_file_target.unlink(missing_ok=True)
+        else:
+            write_private_text(intent_file_target, intent_pre_text)
+
+        # Symlink rollback must unlink newly created symlinks without dereferencing or deleting targets.
+        if os.name != "nt":
+            sym_target_existing = r1_crash_target / "shared" / "important_target.py"
+            sym_target_new = r1_crash_target / "shared" / "teammate_untracked.py"
+            write_private_text(sym_target_existing, "KEEP_EXISTING = True\n")
+            sym_snap = ensure_pending_watchdog_baseline(
+                r1_crash_target,
+                review_number=3,
+                workflow=r1_wd_wf,
+            )
+            write_private_text(sym_target_new, "KEEP_NEW_TARGET = True\n")
+            evil_existing_link = r1_crash_target / "shared" / "evil_existing_link.py"
+            evil_new_link = r1_crash_target / "shared" / "evil_new_link.py"
+            evil_broken_link = r1_crash_target / "shared" / "evil_broken_link.py"
+            os.symlink(sym_target_existing, evil_existing_link)
+            os.symlink(sym_target_new, evil_new_link)
+            os.symlink(r1_crash_target / "nonexistent_missing_target.py", evil_broken_link)
+            sym_detected = detect_wd_changes(sym_snap, r1_crash_target)
+            if (
+                str(evil_existing_link.parent.resolve() / evil_existing_link.name)
+                not in sym_detected
+                or str(evil_new_link.parent.resolve() / evil_new_link.name) not in sym_detected
+                or str(evil_broken_link.parent.resolve() / evil_broken_link.name)
+                not in sym_detected
+            ):
+                raise AssertionError(
+                    f"Expected `detect_changed_target_mutable_files` to detect newly created symlinks: {sym_detected!r}"
+                )
+            rollback_unapproved_watchdog_edits(
+                sym_snap,
+                [
+                    str(evil_existing_link),
+                    str(evil_new_link),
+                    str(evil_broken_link),
+                ],
+                r1_crash_target,
+            )
+            if (
+                evil_existing_link.is_symlink()
+                or evil_new_link.is_symlink()
+                or evil_broken_link.is_symlink()
+                or not sym_target_existing.is_file()
+                or sym_target_existing.read_text(encoding="utf-8") != "KEEP_EXISTING = True\n"
+                or not sym_target_new.is_file()
+                or sym_target_new.read_text(encoding="utf-8") != "KEEP_NEW_TARGET = True\n"
+            ):
+                raise AssertionError(
+                    "Expected Watchdog symlink rollback to unlink only the symlinks without touching targets."
+                )
+
+            # `normalize_watchdog_modified_paths` & `target_knowledge_was_modified` must preserve
+            # leaf symlinks (including dangling/outside links) and allow deleting non-empty subdirs;
+            # portable relative keys in `pending_audit_baseline` must preserve symlinks on relocation.
+            from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
+                normalize_watchdog_modified_paths,
+                target_knowledge_was_modified,
+            )
+
+            outside_file = ev_outputs / "outside_symlink_target.txt"
+            write_private_text(outside_file, "OUTSIDE = True\n")
+            kb_outside_link = r1_crash_target / "knowledge_base" / "knowledge" / "ext_link.md"
+            kb_outside_link.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(outside_file, kb_outside_link)
+            dangling_shared_link = r1_crash_target / "shared" / "dangling_norm_link.py"
+            os.symlink(r1_crash_target / "no_such_dir" / "missing.py", dangling_shared_link)
+            norm_sym_paths = normalize_watchdog_modified_paths(
+                [str(kb_outside_link), str(dangling_shared_link)],
+                target_dir=r1_crash_target,
+                detected_paths=[],
+            )
+            expected_kb_link = str(kb_outside_link.parent.resolve() / kb_outside_link.name)
+            expected_dangling = str(
+                dangling_shared_link.parent.resolve() / dangling_shared_link.name
+            )
+            if (
+                expected_kb_link not in norm_sym_paths
+                or expected_dangling not in norm_sym_paths
+                or str(outside_file.resolve()) in norm_sym_paths
+                or not target_knowledge_was_modified(
+                    norm_sym_paths, r1_crash_target / "knowledge_base"
+                )
+            ):
+                raise AssertionError(
+                    f"Expected Watchdog path normalization to preserve leaf symlinks without dereferencing: {norm_sym_paths!r}"
+                )
+
+            # Portable relative paths in `pending_audit_baseline/manifest.json` must survive
+            # session copy/relocation directly without dereferencing symlink keys, and roll back
+            # mutated symlink entries cleanly on the relocated copy without touching `outside_file`.
+            reloc_sym_snap = ensure_pending_watchdog_baseline(
+                r1_crash_target,
+                review_number=4,
+                workflow=r1_wd_wf,
+            )
+            _ = reloc_sym_snap
+            relocated_sym_dir = ev_outputs / "r1-sym-relocated"
+            shutil.copytree(r1_crash_target, relocated_sym_dir, symlinks=True)
+            reloc_wd_dir = relocated_sym_dir / "subworkflows" / "sidecar-watchdog"
+            reloc_manifest = json.loads(
+                (
+                    reloc_wd_dir
+                    / "runtime"
+                    / "workflow"
+                    / "pending_audit_baseline"
+                    / "manifest.json"
+                ).read_text(encoding="utf-8")
+            )
+            if (
+                "knowledge_base/knowledge/ext_link.md" not in reloc_manifest["digests"]
+                or str(outside_file.resolve()) in reloc_manifest["digests"]
+            ):
+                raise AssertionError(
+                    f"Expected portable relative symlink key in `pending_audit_baseline/manifest.json`: {list(reloc_manifest['digests'])!r}"
+                )
+            reloc_kb_link = relocated_sym_dir / "knowledge_base" / "knowledge" / "ext_link.md"
+            reloc_kb_link.unlink()
+            write_private_text(reloc_kb_link, "OVERWRITTEN_REGULAR_FILE\n")
+            reloc_rolled = rollback_orphaned_watchdog_baseline(reloc_wd_dir, relocated_sym_dir)
+            if (
+                not reloc_rolled
+                or not reloc_kb_link.is_symlink()
+                or Path(os.readlink(reloc_kb_link)) != outside_file
+                or outside_file.read_text(encoding="utf-8") != "OUTSIDE = True\n"
+            ):
+                raise AssertionError(
+                    f"Expected relocated symlink baseline rollback to restore symlink without touching external target: rolled={reloc_rolled!r}"
+                )
+            kb_outside_link.unlink(missing_ok=True)
+            dangling_shared_link.unlink(missing_ok=True)
+
+            # Deleting a non-empty subdirectory and replacing a regular file with a directory must
+            # both normalize cleanly and roll back cleanly to the original files.
+            del_subdir_file = r1_crash_target / "shared" / "legacy_helpers" / "helper.py"
+            write_private_text(del_subdir_file, "HELPER = 1\n")
+            dir_replace_snap = ensure_pending_watchdog_baseline(
+                r1_crash_target,
+                review_number=5,
+                workflow=r1_wd_wf,
+            )
+            shutil.rmtree(del_subdir_file.parent)
+            r1_shared.unlink()
+            (r1_shared / "nested_collision.txt").parent.mkdir(parents=True, exist_ok=True)
+            write_private_text(r1_shared / "nested_collision.txt", "COLLIDE\n")
+            dir_replace_detected = detect_wd_changes(dir_replace_snap, r1_crash_target)
+            dir_replace_norm = normalize_watchdog_modified_paths(
+                [str(del_subdir_file), str(r1_shared)],
+                target_dir=r1_crash_target,
+                detected_paths=dir_replace_detected,
+            )
+            rollback_unapproved_watchdog_edits(
+                dir_replace_snap,
+                dir_replace_norm,
+                r1_crash_target,
+            )
+            if (
+                not del_subdir_file.is_file()
+                or del_subdir_file.read_text(encoding="utf-8") != "HELPER = 1\n"
+                or not r1_shared.is_file()
+                or r1_shared.read_text(encoding="utf-8") != "PROBE_V1 = True\n"
+            ):
+                raise AssertionError(
+                    "Expected deleted subdirectory and file-replaced-by-directory to roll back cleanly."
+                )
+
+        # `finalize_paused_session_stop` must preserve a LIVE standalone Watchdog's active marker
+        # and `pending_audit_baseline` without rolling it back mid-audit.
+        live_standalone_wd = ev_outputs / "live-standalone-watchdog"
+        live_standalone_target = ev_outputs / "paused-target-live-wd"
+        write_private_text(live_standalone_target / "shared" / "tuned.py", "BASE = 1\n")
+        from forersi.workflow_runtimes.task import Task
+
+        live_target_task = Task(live_standalone_target, auto_start_clock=False)
+        live_target_task.publish_task(ev_rev.task_submission)
+        live_target_pool = ExplorationPool(live_standalone_target)
+        live_target_pool.add(
+            ExplorationItem(name="Base", description="Base", status="mature"),
+            task_revision_number=1,
+        )
+        write_private_text(
+            live_standalone_target / "runtime" / "workflow.json",
+            json.dumps({"session_name": "paused-target-live-wd", "state": "stopped"}) + "\n",
+        )
+        live_sa_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            live_standalone_wd,
+        )
+        ensure_pending_watchdog_baseline(
+            live_standalone_target,
+            review_number=1,
+            workflow=live_sa_wf,
+        )
+        write_private_text(live_standalone_target / "shared" / "tuned.py", "IN_FLIGHT = 2\n")
+        write_watchdog_audit_active_marker(
+            live_standalone_target,
+            sidecar_session_dir=live_standalone_wd,
+        )
+        forersi.TaskDefaultWorkflow.finalize_paused_session_stop(
+            live_standalone_target,
+            "paused stop test",
+        )
+        sa_still_live, sa_ref = reconcile_watchdog_audit_marker(live_standalone_target)
+        if (
+            not sa_still_live
+            or sa_ref != live_standalone_wd.resolve()
+            or (live_standalone_target / "shared" / "tuned.py").read_text(encoding="utf-8")
+            != "IN_FLIGHT = 2\n"
+            or not (
+                live_standalone_wd
+                / "runtime"
+                / "workflow"
+                / "pending_audit_baseline"
+                / "manifest.json"
+            ).is_file()
+        ):
+            raise AssertionError(
+                "Expected `finalize_paused_session_stop` to leave a live standalone Watchdog audit untouched."
+            )
+        # Same-host copy containing a copied live `.watchdog-audit-active` marker must reconcile as
+        # stale without touching the original session's live marker or sidecar.
+        copied_live_target = ev_outputs / "paused-target-live-wd-copy"
+        shutil.copytree(live_standalone_target, copied_live_target)
+        copy_marker_live, copy_marker_ref = reconcile_watchdog_audit_marker(copied_live_target)
+        if (
+            copy_marker_live
+            or copy_marker_ref is not None
+            or (copied_live_target / "runtime" / ".watchdog-audit-active").exists()
+            or not reconcile_watchdog_audit_marker(live_standalone_target)[0]
+        ):
+            raise AssertionError(
+                f"Expected copied `.watchdog-audit-active` marker to reconcile as stale without disturbing original: live={copy_marker_live!r}, ref={copy_marker_ref!r}"
+            )
+        clear_watchdog_audit_active_marker(live_standalone_target)
+
+        # Companion Watchdog crash recovery must NOT deadlock `.workflow-switch` in standby or
+        # disabled-Watchdog resumes AND must persist `orphan_notice` into companion checkpoint
+        # `pending_feedback` before `SidecarWatchdogWorkflow` starts.
+        from forersi.workflows.sidecar.watchdog.checkpoint import load_watchdog_checkpoint
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            prepare_watchdog_subflow_startup,
+        )
+        from forersi.workflows.task.default.checkpoint import (
+            TaskDefaultWorkflowCheckpoint,
+        )
+        from forersi.workflows.task.default.checkpoint import (
+            save_checkpoint as save_task_default_checkpoint,
+        )
+
+        orphan_resume_target = ev_outputs / "orphan-resume-companion"
+        orphan_shared_file = orphan_resume_target / "shared" / "probe.py"
+        write_private_text(orphan_shared_file, "BASELINE = 1\n")
+        write_private_text(
+            orphan_resume_target / "runtime" / "workflow.json",
+            json.dumps({"session_name": "orphan-resume-companion", "state": "stopped"}) + "\n",
+        )
+        save_task_default_checkpoint(
+            orphan_resume_target,
+            TaskDefaultWorkflowCheckpoint(watchdog_audit_in_progress=True),
+        )
+        orphan_comp_dir = orphan_resume_target / "subworkflows" / "sidecar-watchdog"
+        orphan_comp_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            orphan_comp_dir,
+        )
+        ensure_pending_watchdog_baseline(
+            orphan_resume_target,
+            review_number=7,
+            workflow=orphan_comp_wf,
+        )
+        write_private_text(orphan_shared_file, "CRASHED_MUTATION = 99\n")
+        orphan_parent_wf = forersi.TaskDefaultWorkflow(
+            WorkflowConfig(workflow_name="task-default"),
+            orphan_resume_target,
+        )
+        orphan_parent_wf.reclaim_orphaned_watchdog_edits()
+        orphan_parent_wf.prepare_resumed_identities()
+        persisted_comp_ckpt = load_watchdog_checkpoint(orphan_comp_dir)
+        if (
+            orphan_shared_file.read_text(encoding="utf-8") != "BASELINE = 1\n"
+            or orphan_parent_wf.watchdog_audit_in_progress
+            or not orphan_parent_wf.watchdog_resume_interrupted_audit
+            or not persisted_comp_ckpt.pending_feedback
+            or "rolled back on startup" not in persisted_comp_ckpt.pending_feedback
+        ):
+            raise AssertionError(
+                f"Expected companion crash recovery to roll back disk, keep `.workflow-switch` unlocked, and persist `orphan_notice`: "
+                f"in_progress={orphan_parent_wf.watchdog_audit_in_progress!r}, resume_flag={orphan_parent_wf.watchdog_resume_interrupted_audit!r}, feedback={persisted_comp_ckpt.pending_feedback!r}"
+            )
+        reloaded_comp_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            orphan_comp_dir,
+        )
+        reloaded_comp_wf.attached_parent = orphan_parent_wf
+        reloaded_comp_wf.restore_saved_checkpoint()
+        prepare_watchdog_subflow_startup(reloaded_comp_wf)
+        if (
+            orphan_parent_wf.watchdog_resume_interrupted_audit
+            or not reloaded_comp_wf.checkpoint.pending_feedback
+            or "rolled back on startup" not in reloaded_comp_wf.checkpoint.pending_feedback
+        ):
+            raise AssertionError(
+                f"Expected companion `SidecarWatchdogWorkflow` startup to clear resume flag and retain `orphan_notice`: flag={orphan_parent_wf.watchdog_resume_interrupted_audit!r}"
+            )
+        # Graceful mid-audit interruption (`cycle_completed=False`) must roll back uncommitted edits,
+        # persist interrupted `wake_reasons` + rollback notice, keep `.workflow-switch` unlocked
+        # (`watchdog_audit_in_progress=False`), and set `watchdog_resume_interrupted_audit=True` so
+        # the resumed companion wakes immediately without waiting a full periodic interval.
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            finalize_watchdog_cycle_cleanup,
+            run_watchdog_sidecar_subflow,
+            wait_for_next_watchdog_trigger,
+        )
+
+        ensure_pending_watchdog_baseline(
+            orphan_resume_target,
+            review_number=8,
+            workflow=reloaded_comp_wf,
+        )
+        write_private_text(orphan_shared_file, "INTERRUPTED_UNCOMMITTED = 1\n")
+        orphan_parent_wf.watchdog_audit_in_progress = True
+        reloaded_comp_wf.checkpoint.pending_feedback = None
+        reloaded_comp_wf.checkpoint.pending_wake_reasons.clear()
+        finalize_watchdog_cycle_cleanup(
+            reloaded_comp_wf,
+            target_dir=orphan_resume_target,
+            active_auditor=None,
+            cycle_completed=False,
+            feedback="Prior feedback carried over",
+            wake_reasons=("periodic_audit",),
+            parent=orphan_parent_wf,
+        )
+        interrupted_ckpt = load_watchdog_checkpoint(orphan_comp_dir)
+        resumed_after_interrupt_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            orphan_comp_dir,
+        )
+        resumed_after_interrupt_wf.attached_parent = orphan_parent_wf
+        resumed_after_interrupt_wf.restore_saved_checkpoint()
+        immediate_interrupt_reasons = await asyncio.wait_for(
+            wait_for_next_watchdog_trigger(
+                resumed_after_interrupt_wf,
+                target_dir=orphan_resume_target,
+                last_review_monotonic=None,
+            ),
+            timeout=2.0,
+        )
+        if (
+            orphan_shared_file.read_text(encoding="utf-8") != "BASELINE = 1\n"
+            or orphan_parent_wf.watchdog_audit_in_progress
+            or not orphan_parent_wf.watchdog_resume_interrupted_audit
+            or "periodic_audit" not in interrupted_ckpt.pending_wake_reasons
+            or not interrupted_ckpt.pending_feedback
+            or "Prior feedback carried over" not in interrupted_ckpt.pending_feedback
+            or "interrupted before settlement" not in interrupted_ckpt.pending_feedback
+            or immediate_interrupt_reasons != ("periodic_audit",)
+        ):
+            raise AssertionError(
+                f"Expected interrupted Watchdog cycle cleanup to roll back disk, persist wake reasons/feedback, "
+                f"and wake immediately on resume: ckpt={interrupted_ckpt!r}, reasons={immediate_interrupt_reasons!r}, "
+                f"in_progress={orphan_parent_wf.watchdog_audit_in_progress!r}, resume={orphan_parent_wf.watchdog_resume_interrupted_audit!r}"
+            )
+        # Blind `Checker` rejection inside `run_watchdog_sidecar_subflow` must NOT mark
+        # `watchdog_foundation_audited=True` or overwrite the wakeup schedule, and must persist
+        # `"checker_rework_intervention"` durably so a resumed companion reworks immediately.
+        orphan_parent_wf.watchdog_foundation_audited = False
+        orphan_parent_wf.watchdog_resume_interrupted_audit = False
+        orphan_parent_wf.watchdog_next_interval_seconds = None
+        orphan_parent_wf.watchdog_wake_settled_target = None
+        bounce_parent_sub = TaskSubmission(
+            goal="Watchdog bounce check",
+            constraints=TaskConstraints(
+                common_constraints={},
+                resources=Resource(
+                    deployment_resources={},
+                    experiment_resources=ExperimentResources(units={}),
+                ),
+                stop_conditions=[],
+                time_budget=None,
+            ),
+            agent_team=AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
+            environment_variables={},
+            task_comments=[],
+        )
+        orphan_parent_wf.task.publish_task(bounce_parent_sub)
+        reloaded_comp_wf.task.publish_task(bounce_parent_sub)
+        reloaded_comp_wf.checkpoint.next_review_after_seconds = 1800
+        reloaded_comp_wf.checkpoint.wake_after_settled_nodes = 4
+        reloaded_comp_wf.checkpoint.pending_wake_reasons = ["foundation_audit"]
+        reloaded_comp_wf.checkpoint.pending_feedback = None
+        reloaded_comp_wf.save_checkpoint()
+        bounce_draft = orphan_comp_dir / "artifacts" / "review_009_draft.md"
+        write_private_text(bounce_draft, "# Draft Intervention\n")
+
+        class BounceAuditor:
+            agent_name = "auditor-1"
+            review_number = 9
+            pre_turn_mutable_snapshot = None
+
+            def clear_turn_mutable_snapshot(self) -> None:
+                self.pre_turn_mutable_snapshot = None
+
+            async def run_audit_turn(
+                self,
+                *ignored_args: object,
+                **ignored_kwargs: object,
+            ) -> tuple[object, ...]:
+                del ignored_args, ignored_kwargs
+                return (
+                    WatchdogAuditDecision(
+                        action="intervene",
+                        next_review_after_seconds=7200,
+                        wake_after_settled_nodes=12,
+                        summary="Propose intervention that blind Checker will bounce.",
+                    ),
+                    bounce_draft,
+                    {"target_session": str(orphan_resume_target)},
+                )
+
+        class BounceChecker:
+            agent_name = "checker-1"
+
+        async def ensure_bounce_auditor(workspace_id: str) -> BounceAuditor:
+            del workspace_id
+            return BounceAuditor()
+
+        async def run_bounce_checker_turn(
+            *ignored_args: object,
+            **ignored_kwargs: object,
+        ) -> tuple[object, ...]:
+            del ignored_args, ignored_kwargs
+            reloaded_comp_wf.shutting_down = True
+            return (
+                BounceChecker(),
+                WatchdogInterventionCheckDecision(
+                    approved=False,
+                    summary="Rejected: claim lacks primary transcript proof.",
+                ),
+            )
+
+        reloaded_comp_wf.ensure_auditor_member = ensure_bounce_auditor  # type: ignore[method-assign]
+        reloaded_comp_wf.run_resilient_checker_turn = run_bounce_checker_turn  # type: ignore[method-assign]
+        await run_watchdog_sidecar_subflow(reloaded_comp_wf, "default")
+        reloaded_comp_wf.shutting_down = False
+        bounced_ckpt = load_watchdog_checkpoint(orphan_comp_dir)
+        resumed_after_bounce_wf = forersi.SidecarWatchdogWorkflow(
+            WorkflowConfig(workflow_name="sidecar-watchdog"),
+            orphan_comp_dir,
+        )
+        resumed_after_bounce_wf.attached_parent = orphan_parent_wf
+        resumed_after_bounce_wf.restore_saved_checkpoint()
+        immediate_bounce_reasons = await asyncio.wait_for(
+            wait_for_next_watchdog_trigger(
+                resumed_after_bounce_wf,
+                target_dir=orphan_resume_target,
+                last_review_monotonic=None,
+            ),
+            timeout=2.0,
+        )
+        if (
+            orphan_parent_wf.watchdog_foundation_audited
+            or orphan_parent_wf.watchdog_next_interval_seconds is not None
+            or bounced_ckpt.next_review_after_seconds != 1800
+            or bounced_ckpt.wake_after_settled_nodes != 4
+            or "checker_rework_intervention" not in bounced_ckpt.pending_wake_reasons
+            or immediate_bounce_reasons != ("checker_rework_intervention",)
+        ):
+            raise AssertionError(
+                f"Expected blind Checker rejection to defer schedule/settled flags and persist immediate rework wake: "
+                f"audited={orphan_parent_wf.watchdog_foundation_audited!r}, parent_interval={orphan_parent_wf.watchdog_next_interval_seconds!r}, "
+                f"ckpt={bounced_ckpt!r}, reasons={immediate_bounce_reasons!r}"
+            )
+        wd_auditor.pre_turn_mutable_snapshot = saved_concurrent_snap
+        sneaked_shared_file = cq_wf.session_directory / "shared" / "auditor_sneaked.py"
+        write_private_text(sneaked_shared_file, "TIMEOUT = 5\n")
+        write_private_text(
+            auditor_record_path,
+            '{"role":"assistant","content":"Step 1-4 audit"}\n'
+            '{"type":"tool_use","name":"read_file","input":{"path":"shared/teammate_probe_log.txt"}}\n'
+            '{"type":"tool_use","name":"write_file","input":{"path":"shared/auditor_sneaked.py"}}\n',
+        )
+        sneaked_shared_blocked = False
+        try:
+            commit_watchdog_audit(
+                wd_auditor,
+                WatchdogAuditDecision(
+                    action="observe",
+                    nudges={"explorers/explorer-1": "Keep pushing analytical ceiling."},
+                    summary="Attempt sneaking Auditor's own `shared/` edit through `observe`.",
+                ),
+            )
+        except McpToolError:
+            sneaked_shared_blocked = True
+        finally:
+            sneaked_shared_file.unlink(missing_ok=True)
+        if not sneaked_shared_blocked:
+            raise AssertionError(
+                "Expected Auditor's own transcript-evidenced `shared/` edit to be caught even while concurrent workers run."
+            )
+        write_private_text(switch_probe_file, "/tmp/sneaked-switch\n")
+        sneaked_switch_blocked = False
+        try:
+            commit_watchdog_audit(
+                wd_auditor,
+                WatchdogAuditDecision(
+                    action="observe",
+                    nudges={"explorers/explorer-1": "Keep pushing analytical ceiling."},
+                    summary="Attempt sneaking `.workflow-switch` through `observe`.",
+                ),
+            )
+        except McpToolError:
+            sneaked_switch_blocked = True
+        finally:
+            switch_probe_file.unlink(missing_ok=True)
+            wd_auditor.clear_turn_mutable_snapshot()
+        if not sneaked_switch_blocked:
+            raise AssertionError(
+                "Expected `.workflow-switch` write to be caught even while concurrent workers run."
+            )
 
         # Verify `ForersiMaintainWorkflow` isolated Git worktrees, multi-hop parent commit inheritance,
         # committed `workspace.patch` archiving + worktree pruning on `retire_candidate`, and PR auth block.
@@ -11521,7 +14091,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
         )
 
         # Verify Pass 1 blocks `complete_modules_read` that ignores actual modified files in a dirty
-        # candidate Git worktree, and Step 7 blocks stray `dist/`/`build/` artifacts in `evolve` mode.
+        # or locally committed candidate Git worktree, Step 7 and Pass 4 block stray `dist/`/`build/`
+        # artifacts in `evolve` mode, and `validate_maintenance_check` enforces zero-ceremony UX
+        # and causal-bound gates (without brittle AST constant-name scraping).
         dirty_probe_mod = wt1_path / "modified_probe_target.py"
         write_private_text(
             dirty_probe_mod,
@@ -11639,7 +14211,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
         finally:
             dirty_probe_mod.unlink(missing_ok=True)
             shutil.rmtree(stray_dist_dir, ignore_errors=True)
-
         for failed_gate_kwargs in (
             {
                 "pass1": maintainer_pass1.model_copy(
@@ -11801,7 +14372,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             )
 
         # Verify 3-pass `rsi-default` Checker cross-pass defect gate, `resolve_rsi_finish_candidate_id`,
-        # and 4-step `sidecar-watchdog` Auditor gate (including qualitative measurement-less nodes).
+        # and 5-step `sidecar-watchdog` Auditor gate (including qualitative measurement-less nodes).
         rsi_pass1 = validate_workflow_code_and_craft_audit(
             supervisor.workflow,
             WorkflowCodeAndCraftAudit(
@@ -11905,6 +14476,16 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     probe_summary="Skimmed report.md only.",
                 )
             ),
+            lambda: validate_intervention_check(
+                target_knowledge_base_dir=None,
+                decision=WatchdogInterventionCheckDecision(
+                    approved=True,
+                    inspected_primary_paths=[str(report_only_file)],
+                    summary="Skimmed report.md only.",
+                ),
+                target_dir=wt1_path,
+                require_primary_inspection=True,
+            ),
         ):
             report_only_blocked = False
             try:
@@ -11939,14 +14520,43 @@ async def verify_directory_workflow_and_live_switching() -> None:
             wd_auditor,
             WatchdogEvidenceAudit(
                 inspected_paths=[str(wt1_path / "README.md")],
+                contract_and_intent_audit="Checked task_file and operator_intent.md split rules.",
                 evaluation_complete_and_accurate=False,
                 inaccurate_node_ids=["#1"],
+                tainted_mature_node_ids=[],
                 abandoned_fixable_failure_ids=[],
                 discovered_issues=["Node #1 truncated benchmark early."],
                 evidence_summary="Node #1 truncated early.",
             ),
             target_dir=cq_wf.session_directory,
             has_target_records=True,
+        )
+        empty_ceiling_blocked = False
+        try:
+            validate_watchdog_ceiling_benchmark(
+                wd_auditor,
+                WatchdogCeilingAndExternalBenchmark(
+                    external_references_or_bounds_checked=[],
+                    ceiling_gap_diagnosis="No external SOTA or bound checked.",
+                ),
+            )
+        except McpToolError:
+            empty_ceiling_blocked = True
+        if not empty_ceiling_blocked:
+            raise AssertionError(
+                "Expected `validate_watchdog_ceiling_benchmark` to reject empty `external_references_or_bounds_checked`."
+            )
+        watchdog_ceiling = validate_watchdog_ceiling_benchmark(
+            wd_auditor,
+            WatchdogCeilingAndExternalBenchmark(
+                external_references_or_bounds_checked=[
+                    "Roofline HBM3e bandwidth bound: 4.8 TB/s -> 41,200 tok/s theoretical max",
+                    "Upstream SGLang PR #4821 Eagle-3 fused draft epilogue",
+                ],
+                ceiling_gap_diagnosis="Current best is 48% of Roofline decode bandwidth ceiling.",
+                high_ceiling_paradigms_to_inject=["Fuse multi-token verify + epilogue cast."],
+                discovered_issues=["Active branches stuck in flag tuning below Roofline floor."],
+            ),
         )
         watchdog_diagnosis = validate_watchdog_dynamics_diagnosis(
             wd_auditor,
@@ -11955,6 +14565,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 unmerged_component_synthesis_diagnosis="Unmerged mature leaves.",
                 screening_speed_and_relay_diagnosis="Needs fast shared probe.",
                 resource_quota_and_craft_diagnosis="Quotas balanced.",
+                unstaffed_or_neglected_objectives=[
+                    "C=64 high-concurrency tail latency (0 active Explorers)"
+                ],
                 unmerged_leader_ids=["#1"],
                 stagnating_in_shallow_tweaks=True,
                 discovered_issues=["Unmerged component leaders."],
@@ -11972,6 +14585,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             has_target_records=True,
         )
         wd_auditor.current_evidence = watchdog_evidence
+        wd_auditor.current_ceiling = watchdog_ceiling
         wd_auditor.current_diagnosis = watchdog_diagnosis
         lazy_watchdog_blocked = False
         try:
@@ -11985,15 +14599,68 @@ async def verify_directory_workflow_and_live_switching() -> None:
             lazy_watchdog_blocked = True
         if not lazy_watchdog_blocked:
             wd_auditor.current_evidence = None
+            wd_auditor.current_ceiling = None
             wd_auditor.current_diagnosis = None
             raise AssertionError(
-                "Expected 4-step `sidecar-watchdog` to block empty `observe` when Steps 1–3 diagnosed issues."
+                "Expected 5-step `sidecar-watchdog` to block empty `observe` when Steps 1–4 diagnosed issues."
             )
+        # Verify `tainted_mature_node_ids` enforces `action='intervene'` + `demote_mature_nodes`
+        # on live `mature` target nodes even when scalar measurements are absent (`adopted_conditions=[]`).
+        tainted_cq_id = cq_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Tainted Shortcut Milestone",
+                description="Violated operator_intent.md pure-source rule.",
+                parent_exploration_ids=["0"],
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Tainted Milestone\n",
+        )
+        wd_auditor.current_evidence = watchdog_evidence.model_copy(
+            update={
+                "inaccurate_node_ids": [],
+                "tainted_mature_node_ids": [f"#{tainted_cq_id}"],
+            }
+        )
+        tainted_missing_demotion_blocked = False
+        try:
+            commit_watchdog_audit(
+                wd_auditor,
+                WatchdogAuditDecision(
+                    action="observe",
+                    summary="Tried to nudge without demoting tainted mature node.",
+                    nudges={"explorers/explorer-1": "Fix shortcut."},
+                    requested_directions=["Rebuild clean milestone."],
+                ),
+            )
+        except McpToolError:
+            tainted_missing_demotion_blocked = True
+        if not tainted_missing_demotion_blocked:
+            wd_auditor.current_evidence = None
+            wd_auditor.current_ceiling = None
+            wd_auditor.current_diagnosis = None
+            raise AssertionError(
+                "Expected `commit_watchdog_audit` to require `demote_mature_nodes` when `tainted_mature_node_ids` hits a live `mature` node."
+            )
+        _ = commit_watchdog_audit(
+            wd_auditor,
+            WatchdogAuditDecision(
+                action="intervene",
+                summary="Demote tainted shortcut milestone and staff neglected C=64 objective.",
+                demote_mature_nodes=[
+                    MatureNodeDemotionSpec(
+                        exploration_item_id=tainted_cq_id,
+                        reason="Violated pure-source contract in operator_intent.md.",
+                    )
+                ],
+                requested_directions=["Staff C=64 tail latency and synthesize clean trunk."],
+            ),
+        )
         # On a measurement-less qualitative `design` node (where `#999` has no active scalar measurements
         # in `target_pool`), `action='observe'` with concrete `nudges` / `requested_directions` must succeed
         # without forcing a no-op `invalidate_measurements` intervention.
         wd_auditor.current_evidence = watchdog_evidence.model_copy(
-            update={"inaccurate_node_ids": ["999"]}
+            update={"inaccurate_node_ids": ["999"], "tainted_mature_node_ids": []}
         )
         design_observe_decision = commit_watchdog_audit(
             wd_auditor,
@@ -12005,11 +14672,55 @@ async def verify_directory_workflow_and_live_switching() -> None:
             ),
         )
         wd_auditor.current_evidence = None
+        wd_auditor.current_ceiling = None
         wd_auditor.current_diagnosis = None
         if not design_observe_decision.requested_directions:
             raise AssertionError(
                 "Expected measurement-less `design` node findings to allow `observe` with `nudges`/`requested_directions`."
             )
+        # Verify `validate_intervention_check` rejects `**` bold emphasis and banned buzzwords in
+        # staged `knowledge_base/` entries while approving clean bold-free, buzzword-free notes.
+        bad_kb_stage = ev_outputs / "bad-watchdog-kb"
+        (bad_kb_stage / "knowledge" / "kernel").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            bad_kb_stage / "knowledge" / "index.md",
+            "# Domain Knowledge\n\n## Kernel\n"
+            "- [Decode Note](kernel/decode-note.md): Fuse decode cast in registers.\n",
+        )
+        for bad_kb_body in (
+            "# Decode Note\n\n**Bold emphasis** is banned in knowledge articles.\n\n"
+            "## Motivation\n\nExtra HBM round-trips bottleneck C16 decode latency across 40 transformer "
+            "layers when separate cast kernels read and write full hidden tensors.\n\n"
+            "## Principles and Analysis\n\nRegister fusion avoids intermediate global writes.\n\n"
+            "## Method\n\nFuse epilogue cast.\n\n## Results and Boundaries\n\n+4% tok/s.\n\n## References\n\n- #1\n",
+            "# Decode Note\n\n实测在 C16 下融合转换可减少一次显存往返。\n\n"
+            "## Motivation\n\n独立转换内核在 40 层解码路径中重复读写完整隐藏状态张量，造成额外带宽消耗与启动开销。\n\n"
+            "## Principles and Analysis\n\n寄存器内转换省去中间全局写回。\n\n"
+            "## Method\n\n在 GEMM 尾声直接输出目标精度。\n\n## Results and Boundaries\n\n+4% tok/s。\n\n## References\n\n- #1\n",
+        ):
+            write_private_text(
+                bad_kb_stage / "knowledge" / "kernel" / "decode-note.md", bad_kb_body
+            )
+            bad_kb_rejected = False
+            try:
+                validate_intervention_check(
+                    target_knowledge_base_dir=bad_kb_stage,
+                    decision=WatchdogInterventionCheckDecision(
+                        approved=True,
+                        inspected_primary_paths=[
+                            str(bad_kb_stage / "knowledge" / "kernel" / "decode-note.md")
+                        ],
+                        summary="Attempted to approve bold/buzzword KB note.",
+                    ),
+                    target_dir=wt1_path,
+                    require_primary_inspection=True,
+                )
+            except McpToolError:
+                bad_kb_rejected = True
+            if not bad_kb_rejected:
+                raise AssertionError(
+                    "Expected `validate_intervention_check` to block `**` bold or banned buzzwords in staged KB."
+                )
         _ = MeasurementInvalidationSpec
         for bad_report in (
             WorktreeVerificationReport(
@@ -13523,11 +16234,11 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             or "(parents: #21, #2, #28)" not in en_mature_section
             or "[record: `" not in en_mature_section
             or en_mature_section.index(
-                "`#27` Unified Coalesce Engine (parents: #21, #2, #28) [Pareto] —"
+                "`#27` Unified Coalesce Engine (parents: #21, #2, #28) [Pareto]:"
             )
-            > en_mature_section.index("`#21` Balanced Dual Coalesce (parents: #1) [Pareto] —")
-            or en_mature_section.index("`#21` Balanced Dual Coalesce (parents: #1) [Pareto] —")
-            > en_mature_section.index("`#1` C1 Spike 1 (parents: #0) [Pareto] —")
+            > en_mature_section.index("`#21` Balanced Dual Coalesce (parents: #1) [Pareto]:")
+            or en_mature_section.index("`#21` Balanced Dual Coalesce (parents: #1) [Pareto]:")
+            > en_mature_section.index("`#1` C1 Spike 1 (parents: #0) [Pareto]:")
             or "2/2 metrics, avg +25%, min +25%" not in en_mature_section
             or "## 探索图" not in zh_pareto_brief
             or "└── #27 Unified Coalesce Engine（合流: #21 #2 #28） [mature, Pareto]"
@@ -16330,7 +19041,8 @@ async def verify_checker_pool_and_subagents() -> None:
             "args = sys.argv[1:]\n"
             "if args[:1] != ['exec'] or '--ephemeral' not in args or '-s' not in args:\n"
             "    raise SystemExit(2)\n"
-            "if args[args.index('-s') + 1] != 'danger-full-access':\n"
+            "sandbox_mode = args[args.index('-s') + 1]\n"
+            "if sandbox_mode != 'danger-full-access':\n"
             "    raise SystemExit(3)\n"
             "prompt = sys.stdin.read().strip()\n"
             "model = args[args.index('-m') + 1] if '-m' in args else 'gpt-5.4-mini'\n"
@@ -18672,7 +21384,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"Expected `drive_item(stage='conclude')` to preserve continuous Explorer session without calling `reset_conversation()`, got resets={reset_calls}"
             )
         # Verify `prepare_unadopted_reflection` NEVER resets an Explorer's continuous conversation
-        # even when `rounds_without_progress >= threshold`.
+        # or injects any hard round-count pivot cap.
         sub_wf.exploration_pool.update(cont_parent_id, explorer_name=slot_ex.agent_name)
         saved_streak = test_slot.rounds_without_progress
         test_slot.rounds_without_progress = 5
@@ -18682,9 +21394,15 @@ async def verify_checker_pool_and_subagents() -> None:
         finally:
             slot_ex.reset_conversation = orig_reset_conversation  # type: ignore[method-assign]
             test_slot.rounds_without_progress = saved_streak
-        if reset_calls != 0 or refl is None or refl.get("pivot_due") is not True:
+        if (
+            reset_calls != 0
+            or refl is None
+            or refl.get("streak") != 5
+            or "pivot_due" in refl
+            or not refl.get("items")
+        ):
             raise AssertionError(
-                f"Expected `prepare_unadopted_reflection` to preserve continuous Explorer conversation (resets={reset_calls}, refl={refl})"
+                f"Expected `prepare_unadopted_reflection` to preserve continuous Explorer conversation without static threshold caps (resets={reset_calls}, refl={refl})"
             )
         # Also verify in-place `AgentTransientTurnError` survival: exhausting turn retries must keep
         # stateful agents (`Explorer`, `Watchdog`, `Experimenter`, `Supervisor`) at `AgentState.READY`
@@ -19179,8 +21897,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 ],
                 requested_directions=["Synthesize #1 + fast screen"],
             ),
-            staged_kb_dir=None,
-            target_kb_dir=(sub_sess / "knowledge_base").resolve(),
+            target_knowledge_base_dir=(sub_sess / "knowledge_base").resolve(),
         )
         if (
             id_multi in sub_wf.experiments.entries
@@ -19385,8 +22102,7 @@ async def verify_checker_pool_and_subagents() -> None:
         # Verify:
         # (d) Flexible AI-decided `role_allocations` rebalancing via verified `SidecarWatchdogWorkflow`
         #     intervention and in-flight multi-unit utilization accounting (`time_weighted_unit_utilization`);
-        # (e) DAG lineage-based `unpromoted_continuation_streak` (zero cross-branch worker-slot
-        #     contamination on `start_new_round`, accurate 3-hop cap across worker slots); and
+        # (e) AI-governed `continue_exploration` multi-hop chains without static Python round caps; and
         # (f) Primary-file pointer `conclude_exploration` context deduplication.
         from forersi.workflows.task.default.subflows.experiment_leases import (
             time_weighted_unit_utilization,
@@ -19459,8 +22175,7 @@ async def verify_checker_pool_and_subagents() -> None:
                     requested_directions=["Synthesize #1 with persistent warp specialization"],
                     role_allocations={"Explorer": rebalanced_explorer_allocs},
                 ),
-                staged_kb_dir=None,
-                target_kb_dir=(sub_sess / "knowledge_base").resolve(),
+                target_knowledge_base_dir=(sub_sess / "knowledge_base").resolve(),
             )
             explorer_quotas_now = sub_wf.agent_scheduler.quotas.get(ExplorerAgent, {})
             if (
@@ -19581,7 +22296,12 @@ async def verify_checker_pool_and_subagents() -> None:
         chain_parent = "0"
         chain_ids: list[str] = []
         for hop, (hop_slot, hop_ex) in enumerate(
-            ((streak_slot_a, ex_a), (streak_slot_b, ex_b), (streak_slot_a, ex_a)),
+            (
+                (streak_slot_a, ex_a),
+                (streak_slot_b, ex_b),
+                (streak_slot_a, ex_a),
+                (streak_slot_b, ex_b),
+            ),
             start=1,
         ):
             c_ws = sub_wf.workspaces_directory / f"chain-hop-{hop}"
@@ -19604,7 +22324,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 del eid_arg, fb_arg
                 return ConclusionDecision(
                     action="continue_exploration",
-                    summary="Unpromoted continuation hop.",
+                    summary="Multi-step continuation hop.",
                     publish=False,
                 )
 
@@ -19614,18 +22334,14 @@ async def verify_checker_pool_and_subagents() -> None:
             finally:
                 hop_ex.conclude_exploration = orig_ce  # type: ignore[method-assign]
             chain_parent = cid
-            if hop < 3 and sub_wf.exploration_pool.get(cid).branch_stop_reason is not None:
-                raise AssertionError(f"Unexpected early continuation cap at hop {hop}.")
-            if hop == 3:
-                stop_txt = sub_wf.exploration_pool.get(cid).branch_stop_reason or ""
-                if (
-                    "3 consecutive continuation rounds without progress" not in stop_txt
-                    or not isinstance(hop_out, NewExplorationRound)
-                    or hop_out.required_parent_exploration_id is not None
-                ):
-                    raise AssertionError(
-                        f"Expected 3rd unpromoted continuation hop across worker slots to cap continuation, got stop={stop_txt!r}, out={hop_out}"
-                    )
+            if (
+                sub_wf.exploration_pool.get(cid).branch_stop_reason is not None
+                or not isinstance(hop_out, NewExplorationRound)
+                or hop_out.required_parent_exploration_id != cid
+            ):
+                raise AssertionError(
+                    f"Expected AI-chosen `continue_exploration` at hop {hop} to proceed without static Python round caps, got out={hop_out}"
+                )
 
         # Conclusion primary file pointers: `conclude_exploration` passes `Primary node files`
         # paths directly without inlining truncated `record.md` bodies.
@@ -20163,8 +22879,11 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         from forersi.sessions.manager import unbind_session_storage
         from forersi.ui.tui.work_progress.overview_tab import render_overview_view
         from forersi.workflow_runtimes.session_portability import (
-            export_session_archive,
-            import_session_archive,
+            resolve_cli_session_target,
+        )
+        from forersi.workflow_runtimes.session_snapshots import (
+            snapshot_portable_harness_storage,
+            snapshot_portable_session_assets,
         )
         from forersi.workflow_runtimes.task_pool_workflow import (
             coordinator_prompts_path,
@@ -20196,7 +22915,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(f"Unexpected `parse_dormant_transcript_blocks`: {parsed_folds!r}")
 
         with tempfile.TemporaryDirectory() as port_tmp:
-            port_root = Path(port_tmp)
+            port_root = Path(port_tmp).resolve()
             big_home = port_root / "home"
             big_log = big_home / ".gemini" / "antigravity-cli" / "cli.log"
             big_log.parent.mkdir(parents=True, exist_ok=True)
@@ -20238,8 +22957,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             if not coordinator_prompts_path(port_root / "coord-sess").is_file():
                 raise AssertionError("Expected `enqueue_coordinator_prompt` to write prompt queue.")
 
-            # Cross-machine session export -> import relocation check (SQLite workspaces, dangling .git,
-            # and external `$CODEX_HOME` Codex rollout + token-usage portability).
+            # Cross-machine zero-ceremony folder copy relocation check (SQLite workspaces, dangling
+            # `.git`, foreign-host transient marker/lock cleanup, and live in-run `$CODEX_HOME`
+            # rollout + token-usage portability without `export` or `import` subcommands).
             from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
             from forersi.agent_runtimes.saved_transcript import (
                 discover_saved_members,
@@ -20280,13 +23000,23 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 '{"timestamp":"2026-01-01T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":400,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"total_tokens":500},"last_token_usage":{"input_tokens":400,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"total_tokens":500}}}}\n'
                 '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Scoped Codex checker exported"}]}}\n',
             )
+            machine_b_outputs = port_root / "machine-b" / "outputs"
+            machine_b_cache = port_root / "machine-b" / "cache"
+            imp_dir = machine_b_outputs / "migrated-session"
             prev_export_codex_home = os.environ.get("CODEX_HOME")
             os.environ["CODEX_HOME"] = str(export_codex_home)
-            src_outputs = app.session_directory.parent
-            src_name = app.session_directory.name
-            archive_file = port_root / f"{src_name}.forersi.tar.gz"
             try:
-                exported = export_session_archive(src_name, src_outputs, archive_path=archive_file)
+                # Simulate live in-run incremental `publish_task_report` snapshotting followed by raw
+                # `scp -r` / `cp -r` folder copy (including live foreign-host transient lock markers).
+                snapshot_portable_harness_storage(app.session_directory)
+                machine_b_outputs.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(app.session_directory, imp_dir)
+                write_private_text(imp_dir / "runtime" / ".stop-request", "stale\n")
+                write_private_text(
+                    imp_dir / "runtime" / ".quota-auto-resume.json", '{"pid":999991}\n'
+                )
+                write_private_text(imp_dir / "runtime" / ".host-guardian.json", '{"pid":999992}\n')
+                write_private_text(imp_dir / "runtime" / "session.lock", "stale\n")
             finally:
                 if prev_export_codex_home is None:
                     os.environ.pop("CODEX_HOME", None)
@@ -20300,26 +23030,26 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 )
                 shutil.rmtree(export_codex_home, ignore_errors=True)
 
-            if not exported.is_file():
-                raise AssertionError(
-                    "Expected `export_session_archive` to create `.tar.gz` bundle."
-                )
-            machine_b_outputs = port_root / "machine-b" / "outputs"
-            machine_b_cache = port_root / "machine-b" / "cache"
-            imp_name, imp_dir = import_session_archive(
-                exported,
+            imp_name, resolved_imp_parent = resolve_cli_session_target(
+                str(imp_dir),
                 machine_b_outputs,
-                session_name="migrated-session",
                 cache_dir=machine_b_cache,
             )
             try:
                 imp_record = json.loads((imp_dir / "runtime" / "workflow.json").read_text("utf-8"))
                 if (
                     imp_name != "migrated-session"
+                    or resolved_imp_parent != machine_b_outputs.resolve()
                     or imp_record.get("session_name") != "migrated-session"
                     or "pid" in imp_record
+                    or (imp_dir / "runtime" / ".stop-request").exists()
+                    or (imp_dir / "runtime" / ".quota-auto-resume.json").exists()
+                    or (imp_dir / "runtime" / ".host-guardian.json").exists()
+                    or (imp_dir / "runtime" / "session.lock").exists()
                 ):
-                    raise AssertionError(f"Unexpected imported session record: {imp_record}")
+                    raise AssertionError(
+                        f"Unexpected relocated session record or uncleaned foreign-host markers: {imp_record}"
+                    )
                 imported_members = discover_saved_members(imp_dir)
                 imported_codex_text = render_saved_member_transcript(
                     imp_dir, "experimenters", "experimenter-export"
@@ -20343,9 +23073,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     )
                 ):
                     raise AssertionError(
-                        f"Expected `export_session_archive` -> `import_session_archive` to preserve regular & scoped Codex transcripts & token usage without source `$CODEX_HOME`: members={imported_members!r}, text={imported_codex_text!r} / {imported_scoped_text!r}, usage={imported_usage.members!r}"
+                        f"Expected direct folder copy to preserve regular & scoped Codex transcripts & token usage without source `$CODEX_HOME`: members={imported_members!r}, text={imported_codex_text!r} / {imported_scoped_text!r}, usage={imported_usage.members!r}"
                     )
-                from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+                from forersi.workflow_runtimes.exploration_pool import (
+                    ExplorationItem,
+                    ExplorationPool,
+                )
 
                 imp_pool = ExplorationPool(imp_dir, read_only=True)
                 for imp_item in imp_pool.list():
@@ -20355,6 +23088,6395 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         raise AssertionError(
                             f"Expected relocated `code_workspace_path` under {imp_dir}, got {imp_item.code_workspace_path}"
                         )
+
+                # Verify cross-machine `workspace.patch` reconstruction after direct folder relocation,
+                # uncapped multi-day & multi-week rolling/monthly quota ETA parsing, and `SIGKILL`/OOM
+                # host crash-recovery circuit-breaker protection.
+                from forersi.workflow_runtimes.quota_recovery import (
+                    HOST_GUARDIAN_LOCK_NAME,
+                    QUOTA_RESET_ETA_RE,
+                    compact_reset_eta,
+                    parse_reset_eta_seconds,
+                    set_quota_auto_resume_enabled,
+                    should_recover_unexpected_host_death,
+                )
+                from forersi.workflow_runtimes.workspace_patches import (
+                    provision_workspace_from_parent,
+                    reclaim_retired_workspaces,
+                )
+
+                multi_day_match = QUOTA_RESET_ETA_RE.search(
+                    "Model quota or billing limit reached on explorers/explorer-1 (gpt-5.4). Resets in 2d 4h 15m."
+                )
+                multi_week_words = QUOTA_RESET_ETA_RE.search(
+                    "Monthly billing quota reached. Resets in 21 days 6 hours."
+                )
+                if (
+                    multi_day_match is None
+                    or parse_reset_eta_seconds(multi_day_match.group(1))
+                    != (2 * 86400.0 + 4 * 3600.0 + 15 * 60.0)
+                    or compact_reset_eta(multi_day_match.group(1)) != "2d4h"
+                    or multi_week_words is None
+                    or parse_reset_eta_seconds(multi_week_words.group(1))
+                    != (21 * 86400.0 + 6 * 3600.0)
+                    or compact_reset_eta(multi_week_words.group(1)) != "21d6h"
+                ):
+                    raise AssertionError(
+                        f"Expected uncapped multi-day and multi-week quota ETA parsing, got match={multi_day_match!r}, words={multi_week_words!r}"
+                    )
+                from forersi.ui.tui.work_progress.i18n import summarize_pause_reason
+
+                multi_day_live_diag = summarize_pause_reason(
+                    state_value="stopped",
+                    stop_reason="Model quota or billing limit reached on explorers/explorer-1 (gpt-5.4). Resets in 6 days 4 hours.",
+                    task_stop_cause=None,
+                    task_stop_reason=None,
+                    language="en",
+                    paused_at_epoch=1000.0,
+                    now_epoch=4600.0,
+                )
+                if (
+                    multi_day_live_diag is None
+                    or multi_day_live_diag.reset_eta != "6d3h"
+                    or "6d3h" not in multi_day_live_diag.short_masthead
+                ):
+                    raise AssertionError(
+                        f"Expected multi-day live quota countdown to format as '6d3h' (never '147h'), got {multi_day_live_diag!r}"
+                    )
+
+                crash_probe_dir = port_root / "crash-probe-session"
+                (crash_probe_dir / "runtime").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    crash_probe_dir / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "crash-probe-session",
+                            "workflow_name": "task-default",
+                            "state": "running",
+                            "pid": 999_999_991,
+                            "process_created_at": 12345.0,
+                            "auto_resume_on_quota_reset": False,
+                        }
+                    )
+                    + "\n",
+                )
+                set_quota_auto_resume_enabled(
+                    crash_probe_dir, True, session_name="crash-probe-session"
+                )
+                live_flag_record = json.loads(
+                    (crash_probe_dir / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                )
+                if live_flag_record.get("auto_resume_on_quota_reset") is not True:
+                    raise AssertionError(
+                        f"Expected `set_quota_auto_resume_enabled` to update `runtime/workflow.json` while RUNNING: {live_flag_record}"
+                    )
+                recoveries = [
+                    should_recover_unexpected_host_death(
+                        crash_probe_dir,
+                        expected_pid=999_999_991,
+                        expected_created_at=12345.0,
+                    )
+                    for _ in range(4)
+                ]
+                if recoveries != [True, True, True, False]:
+                    raise AssertionError(
+                        f"Expected 3 zero-progress `SIGKILL`/OOM crash recoveries followed by causal circuit-breaker stop, got {recoveries!r}"
+                    )
+                write_private_text(
+                    crash_probe_dir / "runtime" / "usage.json",
+                    json.dumps({"total_tokens": 2048}) + "\n",
+                )
+                if not should_recover_unexpected_host_death(
+                    crash_probe_dir,
+                    expected_pid=999_999_991,
+                    expected_created_at=12345.0,
+                ):
+                    raise AssertionError(
+                        "Expected causal crash-recovery circuit breaker to reset once `runtime/usage.json` advanced."
+                    )
+                # Exhaust 3 zero-progress recoveries again, then verify an uncheckpointed SQLite
+                # WAL commit in `explorations/lineage.sqlite3` resets the circuit breaker.
+                crash_probe_pool = ExplorationPool(crash_probe_dir)
+                # First probe after creating the empty schema counts as the new baseline.
+                for _ in range(3):
+                    should_recover_unexpected_host_death(
+                        crash_probe_dir,
+                        expected_pid=999_999_991,
+                        expected_created_at=12345.0,
+                    )
+                if should_recover_unexpected_host_death(
+                    crash_probe_dir,
+                    expected_pid=999_999_991,
+                    expected_created_at=12345.0,
+                ):
+                    raise AssertionError(
+                        "Expected 4th consecutive zero-progress crash to trip circuit breaker before WAL update."
+                    )
+                # Hold a read connection open so the new exploration row stays in `-wal` uncheckpointed.
+                wal_pin_conn = sqlite3.connect(str(crash_probe_pool.database_path))
+                try:
+                    wal_pin_conn.execute("BEGIN")
+                    wal_pin_conn.execute("SELECT count(*) FROM explorations").fetchone()
+                    crash_probe_pool.add(
+                        ExplorationItem(
+                            exploration_id="0",
+                            name="Baseline",
+                            description="WAL progress check",
+                            status="mature",
+                        ),
+                        task_revision_number=1,
+                    )
+                    if not should_recover_unexpected_host_death(
+                        crash_probe_dir,
+                        expected_pid=999_999_991,
+                        expected_created_at=12345.0,
+                    ):
+                        raise AssertionError(
+                            "Expected causal crash-recovery circuit breaker to reset on uncheckpointed `explorations/lineage.sqlite3-wal` progress."
+                        )
+                finally:
+                    wal_pin_conn.close()
+
+                import psutil
+
+                from forersi.utils.process import process_create_time
+
+                guardian_probe_dir = port_root / "guardian-live-probe"
+                (guardian_probe_dir / "runtime").mkdir(parents=True, exist_ok=True)
+                self_proc = psutil.Process()
+                write_private_text(
+                    guardian_probe_dir / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "guardian-live-probe",
+                            "workflow_name": "task-default",
+                            "state": "running",
+                            "pid": self_proc.pid,
+                            "process_created_at": process_create_time(self_proc),
+                            "auto_resume_on_quota_reset": False,
+                        }
+                    )
+                    + "\n",
+                )
+                prev_guard_env = os.environ.get("FORERSI_TEST_HOST_GUARDIAN")
+                os.environ["FORERSI_TEST_HOST_GUARDIAN"] = "1"
+                try:
+                    set_quota_auto_resume_enabled(
+                        guardian_probe_dir, True, session_name="guardian-live-probe"
+                    )
+                    guardian_lock = guardian_probe_dir / "runtime" / HOST_GUARDIAN_LOCK_NAME
+                    if not guardian_lock.is_file():
+                        raise AssertionError(
+                            "Expected live `RUNNING` opt-in to spawn detached host guardian and write `.host-guardian.json`."
+                        )
+                    guardian_info = json.loads(guardian_lock.read_text(encoding="utf-8"))
+                    guardian_pid = int(guardian_info.get("pid") or 0)
+                    if not isinstance(guardian_info.get("process_created_at"), int | float):
+                        raise AssertionError(
+                            f"Expected `.host-guardian.json` to persist `process_created_at`: {guardian_info}"
+                        )
+                    set_quota_auto_resume_enabled(
+                        guardian_probe_dir, False, session_name="guardian-live-probe"
+                    )
+                    if guardian_pid > 0:
+                        with suppress(psutil.Error):
+                            psutil.Process(guardian_pid).terminate()
+                finally:
+                    if prev_guard_env is None:
+                        os.environ.pop("FORERSI_TEST_HOST_GUARDIAN", None)
+                    else:
+                        os.environ["FORERSI_TEST_HOST_GUARDIAN"] = prev_guard_env
+
+                # Verify dead PID in `.quota-auto-resume.json` does not block replacement watcher
+                # launch, and `detached_recovery_process_env` strips pane vars while propagating `.pyz`.
+                from forersi.workflow_runtimes.quota_recovery import (
+                    QUOTA_AUTO_RESUME_LOCK_NAME,
+                    detached_recovery_process_env,
+                    is_background_helper_alive,
+                    spawn_detached_quota_resume_watcher,
+                )
+
+                if is_background_helper_alive({"pid": 999_999_991, "process_created_at": 1.0}):
+                    raise AssertionError("Expected dead PID 999_999_991 to report not alive.")
+                watcher_probe_dir = port_root / "dead-watcher-probe"
+                (watcher_probe_dir / "runtime").mkdir(parents=True, exist_ok=True)
+                watcher_record_path = watcher_probe_dir / "runtime" / "workflow.json"
+                write_private_text(
+                    watcher_record_path,
+                    json.dumps(
+                        {
+                            "session_name": "dead-watcher-probe",
+                            "workflow_name": "task-default",
+                            "state": "stopped",
+                            "stop_reason": "Monthly quota limit reached on explorers/explorer-1 (gpt-5.4). Resets in 21 days 6 hours.",
+                            "paused_at": time.time(),
+                            "auto_resume_on_quota_reset": True,
+                        }
+                    )
+                    + "\n",
+                )
+                watcher_stat = watcher_record_path.stat()
+                watcher_lock = watcher_probe_dir / "runtime" / QUOTA_AUTO_RESUME_LOCK_NAME
+                write_private_text(
+                    watcher_lock,
+                    json.dumps(
+                        {
+                            "pid": 999_999_991,
+                            "process_created_at": 12.0,
+                            "wf_sig": [watcher_stat.st_mtime_ns, watcher_stat.st_size],
+                        }
+                    )
+                    + "\n",
+                )
+                prev_watcher_env = os.environ.get("FORERSI_TEST_QUOTA_WATCHER")
+                os.environ["FORERSI_TEST_QUOTA_WATCHER"] = "1"
+                try:
+                    if not spawn_detached_quota_resume_watcher(
+                        "dead-watcher-probe", watcher_probe_dir
+                    ):
+                        raise AssertionError(
+                            "Expected `spawn_detached_quota_resume_watcher` to replace dead watcher PID in `.quota-auto-resume.json`."
+                        )
+                    replaced_lock = json.loads(watcher_lock.read_text(encoding="utf-8"))
+                    replaced_pid = int(replaced_lock.get("pid") or 0)
+                    write_private_text(
+                        watcher_record_path,
+                        json.dumps(
+                            {
+                                "session_name": "dead-watcher-probe",
+                                "workflow_name": "task-default",
+                                "state": "stopped",
+                                "auto_resume_on_quota_reset": False,
+                            }
+                        )
+                        + "\n",
+                    )
+                    if replaced_pid == 999_999_991 or replaced_pid <= 0:
+                        raise AssertionError(
+                            f"Expected fresh replacement watcher PID, got {replaced_lock}"
+                        )
+                    with suppress(psutil.Error):
+                        psutil.Process(replaced_pid).terminate()
+                finally:
+                    if prev_watcher_env is None:
+                        os.environ.pop("FORERSI_TEST_QUOTA_WATCHER", None)
+                    else:
+                        os.environ["FORERSI_TEST_QUOTA_WATCHER"] = prev_watcher_env
+
+                fake_pyz = port_root / "work-progress-pane.pyz"
+                write_private_text(fake_pyz, "")
+                old_argv0 = sys.argv[0] if sys.argv else ""
+                old_herdr = os.environ.get("HERDR_PANE_ID")
+                sys.argv[0] = str(fake_pyz)
+                os.environ["HERDR_PANE_ID"] = "pane-test-123"
+                try:
+                    sanitized_env = detached_recovery_process_env()
+                    if (
+                        sanitized_env is None
+                        or "HERDR_PANE_ID" in sanitized_env
+                        or str(fake_pyz.resolve())
+                        not in sanitized_env.get("PYTHONPATH", "").split(os.pathsep)
+                    ):
+                        raise AssertionError(
+                            f"Expected `detached_recovery_process_env` to strip `HERDR_PANE_ID` and propagate `.pyz` `PYTHONPATH`, got {sanitized_env}"
+                        )
+                finally:
+                    sys.argv[0] = old_argv0
+                    if old_herdr is None:
+                        os.environ.pop("HERDR_PANE_ID", None)
+                    else:
+                        os.environ["HERDR_PANE_ID"] = old_herdr
+
+                # End-to-end cross-machine direct folder copy -> `provision_workspace_from_parent`
+                # verification across BOTH (A) in-session dangling Git worktree `#0` and
+                # (B) external Git repository `#0` outside `<session_root>` (including pre-`mature` rework).
+                machine_a_outputs = port_root / "machine-a-outputs"
+                machine_c_outputs = port_root / "machine-c-outputs"
+                machine_a_outputs.mkdir(parents=True, exist_ok=True)
+                machine_c_outputs.mkdir(parents=True, exist_ok=True)
+
+                # (A) In-session Git worktree `#0` + reclaimed Git child `#1`.
+                origin_repo_a = port_root / "origin-repo-a"
+                origin_repo_a.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    ["git", "-C", str(origin_repo_a), "init", "-q"],
+                    check=True,
+                    capture_output=True,
+                )
+                write_private_text(origin_repo_a / "kernel.py", "TILE = 64\n")
+                subprocess.run(
+                    ["git", "-C", str(origin_repo_a), "add", "-A"],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(origin_repo_a),
+                        "-c",
+                        "user.name=ForeRSI",
+                        "-c",
+                        "user.email=forersi@localhost",
+                        "commit",
+                        "-qm",
+                        "init-a",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                sess_in_dir = machine_a_outputs / "insession-git-port"
+                (sess_in_dir / "runtime").mkdir(parents=True, exist_ok=True)
+                (sess_in_dir / "workspaces").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    sess_in_dir / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "insession-git-port",
+                            "workflow_name": "task-default",
+                            "workflow_spec": "task-default",
+                            "harness": "codex",
+                            "state": "stopped",
+                        }
+                    )
+                    + "\n",
+                )
+                ws0_in = sess_in_dir / "workspaces" / "0-base"
+                ws1_in = sess_in_dir / "workspaces" / "1-retired"
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(origin_repo_a),
+                        "worktree",
+                        "add",
+                        "--detach",
+                        "-q",
+                        str(ws0_in),
+                        "HEAD",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(origin_repo_a),
+                        "worktree",
+                        "add",
+                        "--detach",
+                        "-q",
+                        str(ws1_in),
+                        "HEAD",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                write_private_text(ws1_in / "kernel.py", "TILE = 128\n")
+                write_private_text(ws1_in / "probe.py", "FAST = True\n")
+                pool_in_a = ExplorationPool(sess_in_dir)
+                pool_in_a.add(
+                    ExplorationItem(
+                        exploration_id="0",
+                        name="In-session Base",
+                        description="Git worktree baseline",
+                        code_workspace_path=str(ws0_in),
+                        status="mature",
+                    ),
+                    task_revision_number=1,
+                )
+                node1_in = pool_in_a.add(
+                    ExplorationItem(
+                        name="Reclaimed Worktree Child",
+                        description="Retired Git worktree child",
+                        parent_exploration_ids=["0"],
+                        provisioned_from_parent_id="0",
+                        code_workspace_path=str(ws1_in),
+                        status="retired",
+                    ),
+                    task_revision_number=1,
+                )
+                reclaimed_in = reclaim_retired_workspaces(pool_in_a, sess_in_dir / "workspaces")
+                if reclaimed_in != [node1_in] or ws1_in.exists():
+                    raise AssertionError(
+                        f"Expected `reclaim_retired_workspaces` to archive and delete #{node1_in}, got {reclaimed_in}"
+                    )
+                snapshot_portable_session_assets(sess_in_dir)
+                shutil.rmtree(origin_repo_a, ignore_errors=True)
+                imported_in_dir = machine_c_outputs / "insession-git-port"
+                shutil.copytree(sess_in_dir, imported_in_dir)
+                resolve_cli_session_target(
+                    str(imported_in_dir),
+                    machine_c_outputs,
+                    cache_dir=port_root / "machine-c-cache",
+                )
+                try:
+                    pool_in_c = ExplorationPool(imported_in_dir)
+                    reconstructed_in = imported_in_dir / "workspaces" / "2-from-reclaimed"
+                    if (
+                        not provision_workspace_from_parent(pool_in_c, node1_in, reconstructed_in)
+                        or (reconstructed_in / "kernel.py").read_text(encoding="utf-8")
+                        != "TILE = 128\n"
+                        or (reconstructed_in / "probe.py").read_text(encoding="utf-8")
+                        != "FAST = True\n"
+                    ):
+                        raise AssertionError(
+                            "Expected direct cross-machine folder copy to remap Git `# base-git-head:` and reconstruct reclaimed worktree child."
+                        )
+                finally:
+                    unbind_session_storage("insession-git-port", machine_c_outputs)
+
+                # (B) External Git repository `#0` outside `<session_root>` + reclaimed child `#1`
+                # + live dirty child `#2` + non-`#0` missing external path.
+                external_repo = port_root / "external-project-repo"
+                external_repo.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    ["git", "-C", str(external_repo), "init", "-q"],
+                    check=True,
+                    capture_output=True,
+                )
+                write_private_text(external_repo / "engine.py", "BATCH = 8\n")
+                subprocess.run(
+                    ["git", "-C", str(external_repo), "add", "-A"],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(external_repo),
+                        "-c",
+                        "user.name=ForeRSI",
+                        "-c",
+                        "user.email=forersi@localhost",
+                        "commit",
+                        "-qm",
+                        "ext-draft-0",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                sess_ext_dir = machine_a_outputs / "external-git-port"
+                (sess_ext_dir / "runtime").mkdir(parents=True, exist_ok=True)
+                (sess_ext_dir / "workspaces").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    sess_ext_dir / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "external-git-port",
+                            "workflow_name": "task-default",
+                            "workflow_spec": "task-default",
+                            "harness": "codex",
+                            "state": "stopped",
+                        }
+                    )
+                    + "\n",
+                )
+                pool_ext_a = ExplorationPool(sess_ext_dir)
+                pool_ext_a.add(
+                    ExplorationItem(
+                        exploration_id="0",
+                        name="External Git Base",
+                        description="External repository baseline (pre-rework draft)",
+                        code_workspace_path=str(external_repo),
+                        status="exploring",
+                    ),
+                    task_revision_number=1,
+                )
+                snapshot_portable_session_assets(sess_ext_dir)
+                if (sess_ext_dir / "workspaces" / "0-portable" / "engine.py").read_text(
+                    encoding="utf-8"
+                ) != "BATCH = 8\n":
+                    raise AssertionError(
+                        "Expected initial `0-portable` snapshot from exploring `#0`."
+                    )
+                # Simulate in-node `#0` rework before `#0` settles to `status='mature'`:
+                # `0-portable` must refresh rather than staying frozen on pre-rework `BATCH = 8`.
+                write_private_text(external_repo / "engine.py", "BATCH = 16\n")
+                subprocess.run(
+                    ["git", "-C", str(external_repo), "add", "-A"],
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(external_repo),
+                        "-c",
+                        "user.name=ForeRSI",
+                        "-c",
+                        "user.email=forersi@localhost",
+                        "commit",
+                        "-qm",
+                        "ext-init",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                pool_ext_a.update("0", status="mature")
+                ws1_ext = sess_ext_dir / "workspaces" / "1-ext-retired"
+                ws2_ext = sess_ext_dir / "workspaces" / "2-ext-live"
+                for target_ws in (ws1_ext, ws2_ext):
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(external_repo),
+                            "worktree",
+                            "add",
+                            "--detach",
+                            "-q",
+                            str(target_ws),
+                            "HEAD",
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                write_private_text(ws1_ext / "engine.py", "BATCH = 64\n")
+                write_private_text(ws2_ext / "engine.py", "BATCH = 32\n")
+                node1_ext = pool_ext_a.add(
+                    ExplorationItem(
+                        name="External Reclaimed Child",
+                        description="Retired child branched from external Git #0",
+                        parent_exploration_ids=["0"],
+                        provisioned_from_parent_id="0",
+                        code_workspace_path=str(ws1_ext),
+                        status="retired",
+                    ),
+                    task_revision_number=1,
+                )
+                node2_ext = pool_ext_a.add(
+                    ExplorationItem(
+                        name="External Active Child",
+                        description="Live dirty child branched from external Git #0",
+                        parent_exploration_ids=["0"],
+                        provisioned_from_parent_id="0",
+                        code_workspace_path=str(ws2_ext),
+                        status="exploring",
+                    ),
+                    task_revision_number=1,
+                )
+                missing_non_zero_path = str(port_root / "nonexistent-external-checkout")
+                node3_ext = pool_ext_a.add(
+                    ExplorationItem(
+                        name="External Missing Non-Zero",
+                        description="Non-#0 item with missing external path",
+                        parent_exploration_ids=["0"],
+                        code_workspace_path=missing_non_zero_path,
+                        status="retired",
+                    ),
+                    task_revision_number=1,
+                )
+                if reclaim_retired_workspaces(pool_ext_a, sess_ext_dir / "workspaces") != [
+                    node1_ext
+                ]:
+                    raise AssertionError(
+                        "Expected `reclaim_retired_workspaces` to archive external-repo child #1."
+                    )
+                snapshot_portable_session_assets(sess_ext_dir)
+                if not (sess_ext_dir / "workspaces" / "0-portable").is_dir():
+                    raise AssertionError(
+                        "Expected `0-portable` snapshot inside session directory so direct folder copy (`scp`/`rsync`) is self-contained."
+                    )
+                # Copy folder directly under a new name WHILE `external_repo` still exists on disk
+                # (verifying folder rename decouples `#0` onto `0-portable`), then delete `external_repo`
+                # to simulate Machine B without the source checkout.
+                imported_ext_dir = machine_c_outputs / "external-git-migrated"
+                shutil.copytree(sess_ext_dir, imported_ext_dir)
+                resolve_cli_session_target(
+                    str(imported_ext_dir),
+                    machine_c_outputs,
+                    cache_dir=port_root / "machine-c-cache",
+                )
+                shutil.rmtree(external_repo, ignore_errors=True)
+                try:
+                    pool_ext_c = ExplorationPool(imported_ext_dir)
+                    expected_portable_zero = str(
+                        (imported_ext_dir / "workspaces" / "0-portable").resolve()
+                    )
+                    if (
+                        pool_ext_c.get("0").code_workspace_path != expected_portable_zero
+                        or not (imported_ext_dir / "workspaces" / "0-portable" / ".git").is_dir()
+                    ):
+                        raise AssertionError(
+                            f"Expected relocated `#0` to bind to materialized Git `workspaces/0-portable`, got {pool_ext_c.get('0').code_workspace_path}"
+                        )
+                    if pool_ext_c.get(node3_ext).code_workspace_path != missing_non_zero_path:
+                        raise AssertionError(
+                            f"Non-`#0` external path must never rebase onto `0-portable`: {pool_ext_c.get(node3_ext).code_workspace_path}"
+                        )
+                    live_diff_proc = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(pool_ext_c.get(node2_ext).code_workspace_path),
+                            "diff",
+                            "HEAD",
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    if (
+                        "-BATCH = 16" not in live_diff_proc.stdout
+                        or "+BATCH = 32" not in live_diff_proc.stdout
+                    ):
+                        raise AssertionError(
+                            f"Expected live child #{node2_ext} to stay Git-anchored on `0-portable` snapshot, got diff:\n{live_diff_proc.stdout}"
+                        )
+                    reconstructed_ext = imported_ext_dir / "workspaces" / "4-from-ext-reclaimed"
+                    if (
+                        not provision_workspace_from_parent(
+                            pool_ext_c, node1_ext, reconstructed_ext
+                        )
+                        or (reconstructed_ext / "engine.py").read_text(encoding="utf-8")
+                        != "BATCH = 64\n"
+                    ):
+                        raise AssertionError(
+                            "Expected reclaimed child branched from external Git `#0` to reconstruct cleanly on destination machine."
+                        )
+
+                    # Verify live `.workflow-switch` portability + unmarked same-name relocation vs
+                    # local `WorkflowState.INTERRUPTED` crash preservation.
+                    import forersi
+                    from forersi.config import WorkflowConfig
+                    from forersi.workflow_runtimes.run_state import WorkflowState
+                    from forersi.workflow_runtimes.session_portability import (
+                        rebase_relocated_session_directory,
+                    )
+                    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+                    external_overlay_pkg = port_root / "external-switched-overlay"
+                    external_overlay_pkg.mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        external_overlay_pkg / "workflow.py",
+                        "from forersi import TaskDefaultWorkflow\n\n"
+                        "class PortableHotSwitchedWorkflow(TaskDefaultWorkflow):\n"
+                        "    workflow_name = 'portable-hot-switched'\n",
+                    )
+                    hot_sess_a = machine_a_outputs / "hot-switched-sess"
+                    hot_wf_a = forersi.TaskDefaultWorkflow(
+                        WorkflowConfig(workflow_name="task-default"),
+                        hot_sess_a,
+                        cache_directory=port_root / "machine-a-cache",
+                    )
+                    hot_wf_a.mount_workflow_overlay(external_overlay_pkg)
+                    write_private_text(
+                        hot_sess_a / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "hot-switched-sess",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "harness": "codex",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    hot_sess_c = machine_c_outputs / "hot-switched-sess"
+                    shutil.copytree(hot_sess_a, hot_sess_c)
+                    shutil.rmtree(external_overlay_pkg, ignore_errors=True)
+                    rebase_relocated_session_directory(
+                        hot_sess_c,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    hot_wf_c = forersi.TaskDefaultWorkflow(
+                        WorkflowConfig(workflow_name="task-default"),
+                        hot_sess_c,
+                        cache_directory=port_root / "machine-c-cache",
+                    )
+                    hot_wf_c.prepare_resumed_identities()
+                    if (
+                        hot_wf_c.active_overlay is None
+                        or hot_wf_c.active_overlay.workflow_cls.__name__
+                        != "PortableHotSwitchedWorkflow"
+                    ):
+                        raise AssertionError(
+                            f"Expected relocated `.workflow-switch` session to restore `PortableHotSwitchedWorkflow` from `portable_active_workflow`, got {hot_wf_c.active_overlay!r}"
+                        )
+
+                    local_crash_sess = machine_a_outputs / "unmarked-crash-sess"
+                    (local_crash_sess / "runtime").mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        local_crash_sess / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "unmarked-crash-sess",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "state": "running",
+                                "pid": 999_999_993,
+                                "process_created_at": 12345.0,
+                            }
+                        )
+                        + "\n",
+                    )
+                    local_crash_pool = ExplorationPool(local_crash_sess)
+                    local_ws0 = local_crash_sess / "workspaces" / "0-base"
+                    local_ws0.mkdir(parents=True, exist_ok=True)
+                    local_crash_pool.add(
+                        ExplorationItem(
+                            exploration_id="0",
+                            name="Local Crash Base",
+                            description="Same-location unmarked session",
+                            code_workspace_path=str(local_ws0),
+                            status="mature",
+                        ),
+                        task_revision_number=1,
+                    )
+                    rebase_relocated_session_directory(
+                        local_crash_sess,
+                        output_dir=machine_a_outputs,
+                        cache_dir=port_root / "machine-a-cache",
+                    )
+                    observed_local = WorkflowRunner.read_workflow_session(local_crash_sess)
+                    if (
+                        observed_local is None
+                        or observed_local.get("state") != WorkflowState.INTERRUPTED.value
+                    ):
+                        raise AssertionError(
+                            f"Expected un-relocated local dead-PID session to preserve `INTERRUPTED` state, got {observed_local!r}"
+                        )
+                    (local_crash_sess / "runtime" / ".host-location.json").unlink(missing_ok=True)
+                    write_private_text(local_crash_sess / "runtime" / ".stop-request", "foreign\n")
+                    relocated_same_name = machine_c_outputs / "unmarked-crash-sess"
+                    shutil.copytree(local_crash_sess, relocated_same_name)
+                    rebase_relocated_session_directory(
+                        relocated_same_name,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    observed_relocated = WorkflowRunner.read_workflow_session(relocated_same_name)
+                    if (
+                        (relocated_same_name / "runtime" / ".stop-request").exists()
+                        or observed_relocated is None
+                        or observed_relocated.get("state") != WorkflowState.STOPPED.value
+                    ):
+                        raise AssertionError(
+                            f"Expected unmarked same-name relocated copy to wipe foreign `.stop-request` and reset foreign PID to `STOPPED`, got {observed_relocated!r}"
+                        )
+
+                    # Verify in-place bound external sessions outside `default_output_dir` resolve
+                    # cleanly by bare name across `SessionMonitor`, `parse_saved_reference_sessions`,
+                    # and `RsiDefaultWorkflow.sync_inner_session_candidate_bindings`, AND verify
+                    # `BaseWorkflow.flush_usage` snapshots `codex` rollouts continuously on non-pool turns.
+                    from forersi.sessions.manager import bind_session_storage
+                    from forersi.workflow_runtimes.session_monitor import (
+                        SessionMonitor,
+                        resolve_monitored_session_target,
+                    )
+                    from forersi.workflow_runtimes.workflow_runner import (
+                        parse_saved_reference_sessions,
+                    )
+
+                    bound_external_parent = port_root / "nvme-bound-sessions"
+                    bound_external_sess = bound_external_parent / "nvme-inplace-inner"
+                    (bound_external_sess / "runtime").mkdir(parents=True, exist_ok=True)
+                    rsi_outer_dir = port_root / "rsi-outer-outputs" / "rsi-outer-sess"
+                    rsi_wf = forersi.RsiDefaultWorkflow(
+                        WorkflowConfig(workflow_name="rsi-default"),
+                        rsi_outer_dir,
+                        cache_directory=port_root / "machine-c-cache",
+                    )
+                    rsi_cand_ws = rsi_outer_dir / "workspaces" / "1-cand-wf"
+                    rsi_cand_ws.mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        rsi_cand_ws / "workflow.py",
+                        "from forersi import TaskDefaultWorkflow\n",
+                    )
+                    rsi_cand_id = rsi_wf.exploration_pool.add(
+                        ExplorationItem(
+                            exploration_id="1",
+                            name="Candidate Workflow 1",
+                            description="Test external inner session path preservation",
+                            code_workspace_path=str(rsi_cand_ws),
+                            status="exploring",
+                        ),
+                        task_revision_number=1,
+                    )
+                    write_private_text(
+                        bound_external_sess / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "nvme-inplace-inner",
+                                "workflow_name": "task-default",
+                                "workflow_spec": str(rsi_cand_ws),
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    bind_session_storage("nvme-inplace-inner", bound_external_parent)
+                    try:
+                        _, resolved_bound_parent, resolved_bound_dir = (
+                            resolve_monitored_session_target(
+                                port_root / "rsi-outer-outputs",
+                                "nvme-inplace-inner",
+                            )
+                        )
+                        parsed_bound_refs = parse_saved_reference_sessions(
+                            [
+                                {
+                                    "name": "nvme-inplace-inner",
+                                    "directory": str(
+                                        port_root / "missing-host" / "nvme-inplace-inner"
+                                    ),
+                                }
+                            ],
+                            output_dir=port_root / "rsi-outer-outputs",
+                        )
+                        rsi_wf.checkpoint.managed_inner_sessions.append(str(bound_external_sess))
+                        rsi_wf.sync_inner_session_candidate_bindings()
+                        monitored_bound_snap = SessionMonitor(
+                            port_root / "rsi-outer-outputs"
+                        ).snapshot("nvme-inplace-inner")
+                        if (
+                            resolved_bound_parent != bound_external_parent.resolve()
+                            or resolved_bound_dir != bound_external_sess.resolve()
+                            or len(parsed_bound_refs) != 1
+                            or parsed_bound_refs[0].directory != bound_external_sess.resolve()
+                            or rsi_wf.checkpoint.active_inner_session
+                            != str(bound_external_sess.resolve())
+                            or rsi_wf.checkpoint.candidate_inner_sessions.get(rsi_cand_id)
+                            != [str(bound_external_sess.resolve())]
+                            or monitored_bound_snap is None
+                            or not monitored_bound_snap.exists
+                        ):
+                            raise AssertionError(
+                                f"Expected in-place bound external session to resolve cleanly across `SessionMonitor`, `parse_saved_reference_sessions`, and `RsiDefaultWorkflow`: "
+                                f"dir={resolved_bound_dir}, refs={parsed_bound_refs}, active={rsi_wf.checkpoint.active_inner_session!r}"
+                            )
+                    finally:
+                        unbind_session_storage("nvme-inplace-inner", bound_external_parent)
+
+                    from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+
+                    old_codex_home = os.environ.get("CODEX_HOME")
+                    non_pool_codex_home = port_root / "non-pool-codex-home"
+                    non_pool_rollout_day = non_pool_codex_home / "sessions" / "2026" / "01" / "01"
+                    non_pool_rollout_day.mkdir(parents=True, exist_ok=True)
+                    non_pool_thread_id = "019a0000-0000-7000-8000-000000000099"
+                    non_pool_rollout_name = (
+                        f"rollout-2026-01-01T00-00-00-{non_pool_thread_id}.jsonl"
+                    )
+                    write_private_text(
+                        non_pool_rollout_day / non_pool_rollout_name,
+                        '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                        '{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":120,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":40,"total_tokens":160},"last_token_usage":{"input_tokens":120,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":40,"total_tokens":160}}}}\n'
+                        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Observe-only turn settled."}]}}\n',
+                    )
+                    non_pool_sess = port_root / "non-pool-codex-sess"
+                    non_pool_id_file = CodexAgentRuntime.member_file_path(
+                        non_pool_sess, "global", "coordinator", ".id"
+                    )
+                    write_private_text(non_pool_id_file, f"{non_pool_thread_id}\n")
+                    os.environ["CODEX_HOME"] = str(non_pool_codex_home)
+                    try:
+                        non_pool_wf = forersi.TaskDefaultWorkflow(
+                            WorkflowConfig(workflow_name="task-default"),
+                            non_pool_sess,
+                            cache_directory=port_root / "machine-c-cache",
+                        )
+                        non_pool_wf.flush_usage()
+                        if not (
+                            CodexAgentRuntime.harness_dir(non_pool_sess)
+                            / "sessions"
+                            / non_pool_rollout_name
+                        ).is_file():
+                            raise AssertionError(
+                                "Expected `BaseWorkflow.flush_usage()` to snapshot Codex rollout JSONLs even on non-pool-mutating turns."
+                            )
+                    finally:
+                        if old_codex_home is None:
+                            os.environ.pop("CODEX_HOME", None)
+                        else:
+                            os.environ["CODEX_HOME"] = old_codex_home
+
+                    # Verify Round-3 portability invariants:
+                    # (1) External `#0` baseline checkouts under `.../workspaces/<repo>` snapshot into
+                    #     `workspaces/0-portable` and rebase onto `0-portable` across machines while
+                    #     preserving local `WorkflowState.INTERRUPTED` on the source host;
+                    # (2) `ClaudeCodeAgentRuntime.snapshot_portable_storage` snapshots both unbound
+                    #     turn-1 headless `<uuid>.jsonl` and `<uuid>/subagents/*.jsonl`, preserving
+                    #     100% of parent + subagent token usage after relocation without double-counting.
+                    from forersi.agent_runtimes.claude_code.runtime import ClaudeCodeAgentRuntime
+                    from forersi.agent_runtimes.usage import collect_session_usage
+
+                    dev_workspaces_repo = port_root / "dev-root" / "workspaces" / "my-service"
+                    dev_workspaces_repo.mkdir(parents=True, exist_ok=True)
+                    write_private_text(dev_workspaces_repo / "app.py", "PORT = 8080\n")
+                    ws_parent_sess_a = machine_a_outputs / "ws-parent-base-sess"
+                    (ws_parent_sess_a / "runtime").mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        ws_parent_sess_a / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "ws-parent-base-sess",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "state": "running",
+                                "pid": 999_999_994,
+                                "process_created_at": 12345.0,
+                            }
+                        )
+                        + "\n",
+                    )
+                    ws_parent_pool_a = ExplorationPool(ws_parent_sess_a)
+                    ws_parent_pool_a.add(
+                        ExplorationItem(
+                            exploration_id="0",
+                            name="Dev Workspaces Repo Base",
+                            description="External repo inside ~/.../workspaces/my-service",
+                            code_workspace_path=str(dev_workspaces_repo),
+                            status="mature",
+                        ),
+                        task_revision_number=1,
+                    )
+                    rebase_relocated_session_directory(
+                        ws_parent_sess_a,
+                        output_dir=machine_a_outputs,
+                        cache_dir=port_root / "machine-a-cache",
+                    )
+                    if (WorkflowRunner.read_workflow_session(ws_parent_sess_a) or {}).get(
+                        "state"
+                    ) != WorkflowState.INTERRUPTED.value:
+                        raise AssertionError(
+                            "Expected local session with external `.../workspaces/<repo>` `#0` to preserve `INTERRUPTED` state."
+                        )
+                    snapshot_portable_session_assets(ws_parent_sess_a)
+                    if not (ws_parent_sess_a / "workspaces" / "0-portable" / "app.py").is_file():
+                        raise AssertionError(
+                            "Expected external `.../workspaces/my-service` `#0` to snapshot into `workspaces/0-portable`."
+                        )
+                    ws_parent_sess_c = machine_c_outputs / "ws-parent-base-migrated"
+                    shutil.copytree(ws_parent_sess_a, ws_parent_sess_c)
+                    shutil.rmtree(dev_workspaces_repo, ignore_errors=True)
+                    rebase_relocated_session_directory(
+                        ws_parent_sess_c,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    rebased_ws_parent_zero = ExplorationPool(ws_parent_sess_c).get("0")
+                    if rebased_ws_parent_zero.code_workspace_path != str(
+                        (ws_parent_sess_c / "workspaces" / "0-portable").resolve()
+                    ):
+                        raise AssertionError(
+                            f"Expected relocated `.../workspaces/my-service` `#0` to rebase onto `workspaces/0-portable`, got {rebased_ws_parent_zero.code_workspace_path!r}"
+                        )
+
+                    claude_port_profile = port_root / "claude-port-profile"
+                    claude_conv_uuid = "11111111-2222-4333-8444-555555555599"
+                    claude_native_proj = claude_port_profile / "projects" / "proj-slug"
+                    (claude_native_proj / claude_conv_uuid / "subagents").mkdir(
+                        parents=True, exist_ok=True
+                    )
+                    write_private_text(
+                        claude_native_proj / f"{claude_conv_uuid}.jsonl",
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "id": "msg_parent_1",
+                                    "model": "claude-opus-4-6",
+                                    "usage": {
+                                        "input_tokens": 500,
+                                        "output_tokens": 150,
+                                    },
+                                },
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        claude_native_proj / claude_conv_uuid / "subagents" / "agent-sub-1.jsonl",
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "id": "msg_sub_1",
+                                    "model": "claude-opus-4-6",
+                                    "usage": {
+                                        "input_tokens": 300,
+                                        "output_tokens": 100,
+                                    },
+                                },
+                            }
+                        )
+                        + "\n",
+                    )
+                    claude_sess_a = machine_a_outputs / "claude-subagent-port"
+                    (claude_sess_a / "runtime").mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        claude_sess_a / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "claude-subagent-port",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "harness": "claude",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    claude_member_record = ClaudeCodeAgentRuntime.member_file_path(
+                        claude_sess_a, "explorers", "explorer-1", ".session"
+                    )
+                    write_private_text(
+                        claude_member_record,
+                        json.dumps(
+                            {
+                                "id": claude_conv_uuid,
+                                "native_profile": str(claude_port_profile),
+                                "transcript_link": str(
+                                    claude_native_proj / f"{claude_conv_uuid}.jsonl"
+                                ),
+                            }
+                        )
+                        + "\n",
+                    )
+                    snapshot_portable_harness_storage(claude_sess_a)
+                    live_claude_tokens = collect_session_usage(claude_sess_a).total.total_tokens
+                    if live_claude_tokens != 1050:
+                        raise AssertionError(
+                            f"Expected live Claude parent (650) + subagent (400) = 1050 tokens without double-counting, got {live_claude_tokens}"
+                        )
+                    claude_sess_c = machine_c_outputs / "claude-subagent-migrated"
+                    shutil.copytree(claude_sess_a, claude_sess_c)
+                    shutil.rmtree(claude_port_profile, ignore_errors=True)
+                    rebase_relocated_session_directory(
+                        claude_sess_c,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    migrated_claude_tokens = collect_session_usage(claude_sess_c).total.total_tokens
+                    if migrated_claude_tokens != 1050:
+                        raise AssertionError(
+                            f"Expected relocated Claude session to preserve 1050 parent + subagent tokens after `transcript_link` strip, got {migrated_claude_tokens}"
+                        )
+
+                    # Verify Round-4 mid-run relocation persistence invariants:
+                    # (1) Mid-cycle `LeadCheckerPoolWorkflow` / attached `SidecarWatchdogWorkflow`
+                    #     relocation preserves `pending_cycle_state` cached steps across `cp -r`
+                    #     `mtime` shifts (`operator_intent_digest` + location-independent
+                    #     `target_identity`) and rebases `draft_report_path` so
+                    #     `WatchdogReports.publish(...)` succeeds on the destination machine;
+                    # (2) `runtime/workflow/checkpoint.json["retired_records"]` rebases strictly
+                    #     onto the relocated session directory (never pointing back to the source
+                    #     copy even while both exist on the same filesystem);
+                    # (3) Multi-`.workflow-switch` (`OverlayV1 -> in-flight #1 -> OverlayV2`)
+                    #     relocation restores in-flight `#1`'s pinned `OverlayV1` from
+                    #     `runtime/workflow_archive/` while keeping `OverlayV2` active for new work.
+                    from forersi.agent_runtimes.saved_transcript import (
+                        list_saved_member_transcript_files,
+                        render_saved_member_transcript,
+                    )
+                    from forersi.config import AgentConfig
+                    from forersi.workflow_runtimes.task_pool_workflow import (
+                        operator_intent_digest,
+                        operator_intent_file_path,
+                    )
+                    from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
+                    from forersi.workflows.sidecar.watchdog.agents import AuditorAgent
+                    from forersi.workflows.task.default.checkpoint import (
+                        TaskDefaultWorkflowCheckpoint,
+                    )
+                    from forersi.workflows.task.default.checkpoint import (
+                        save_checkpoint as save_task_default_checkpoint,
+                    )
+
+                    midcycle_parent_a = machine_a_outputs / "midcycle-watchdog-sess"
+                    midcycle_sub_a = midcycle_parent_a / "subworkflows" / "sidecar-watchdog"
+                    (midcycle_parent_a / "shared").mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        midcycle_parent_a / "shared" / "operator_intent.md",
+                        "Hard invariant: 100% workload parity vs #0.\n",
+                    )
+                    os.utime(
+                        midcycle_parent_a / "shared" / "operator_intent.md",
+                        (1_700_000_000, 1_700_000_000),
+                    )
+                    midcycle_parent_wf_a = forersi.TaskDefaultWorkflow(
+                        WorkflowConfig(workflow_name="task-default"),
+                        midcycle_parent_a,
+                        cache_directory=port_root / "machine-a-cache",
+                    )
+                    midcycle_sidecar_wf_a = forersi.SidecarWatchdogWorkflow(
+                        WorkflowConfig(workflow_name="sidecar-watchdog"),
+                        midcycle_sub_a,
+                        cache_directory=port_root / "machine-a-cache",
+                    )
+                    midcycle_sidecar_wf_a.attached_parent = midcycle_parent_wf_a
+                    sig_a: list[object] = [
+                        1,
+                        "attached" if midcycle_sidecar_wf_a.attached_parent is not None else "ext",
+                        "",
+                        operator_intent_digest(
+                            operator_intent_file_path(midcycle_sub_a),
+                            operator_intent_file_path(midcycle_parent_a),
+                        ),
+                        0,
+                        None,
+                    ]
+                    auditor_a = AuditorAgent(
+                        "auditor-1",
+                        midcycle_sidecar_wf_a.workgroups.ensure("auditors"),
+                        AgentConfig(),
+                        workflow=midcycle_sidecar_wf_a,
+                    )
+                    cycle_a = midcycle_sidecar_wf_a.start_resumable_cycle(
+                        auditor_a,
+                        revision_number=1,
+                        cycle_signature=sig_a,
+                        next_review_number=1,
+                        path_key="draft_report_path",
+                    )
+                    write_private_text(
+                        cycle_a.review_path,
+                        "Mid-cycle Watchdog review draft persisted before relocation.\n",
+                    )
+                    cycle_a.saved_cycle["evidence"] = {"summary": "Cached Step 1 from Machine A"}
+                    midcycle_sidecar_wf_a.persist_cycle_step(
+                        cycle_a.saved_cycle,
+                        expected_steering_revision=0,
+                    )
+                    midcycle_parent_c = machine_c_outputs / "midcycle-watchdog-migrated"
+                    shutil.copytree(midcycle_parent_a, midcycle_parent_c)
+                    os.utime(midcycle_parent_c / "shared" / "operator_intent.md", None)
+                    shutil.rmtree(midcycle_parent_a, ignore_errors=True)
+                    rebase_relocated_session_directory(
+                        midcycle_parent_c,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    midcycle_sub_c = midcycle_parent_c / "subworkflows" / "sidecar-watchdog"
+                    midcycle_parent_wf_c = forersi.TaskDefaultWorkflow(
+                        WorkflowConfig(workflow_name="task-default"),
+                        midcycle_parent_c,
+                        cache_directory=port_root / "machine-c-cache",
+                    )
+                    midcycle_sidecar_wf_c = forersi.SidecarWatchdogWorkflow(
+                        WorkflowConfig(workflow_name="sidecar-watchdog"),
+                        midcycle_sub_c,
+                        cache_directory=port_root / "machine-c-cache",
+                    )
+                    midcycle_sidecar_wf_c.attached_parent = midcycle_parent_wf_c
+                    midcycle_sidecar_wf_c.restore_saved_checkpoint()
+                    sig_c: list[object] = [
+                        1,
+                        "attached" if midcycle_sidecar_wf_c.attached_parent is not None else "ext",
+                        "",
+                        operator_intent_digest(
+                            operator_intent_file_path(midcycle_sub_c),
+                            operator_intent_file_path(midcycle_parent_c),
+                        ),
+                        0,
+                        None,
+                    ]
+                    auditor_c = AuditorAgent(
+                        "auditor-1",
+                        midcycle_sidecar_wf_c.workgroups.ensure("auditors"),
+                        AgentConfig(),
+                        workflow=midcycle_sidecar_wf_c,
+                    )
+                    cycle_c = midcycle_sidecar_wf_c.start_resumable_cycle(
+                        auditor_c,
+                        revision_number=1,
+                        cycle_signature=sig_c,
+                        next_review_number=1,
+                        path_key="draft_report_path",
+                    )
+                    published_midcycle_report = WatchdogReports(midcycle_sub_c).publish(
+                        cycle_c.review_path,
+                        cycle_c.review_path,
+                    )
+                    if (
+                        cycle_c.saved_cycle.get("evidence")
+                        != {"summary": "Cached Step 1 from Machine A"}
+                        or not cycle_c.review_path.resolve().is_relative_to(
+                            midcycle_sub_c.resolve()
+                        )
+                        or "Mid-cycle Watchdog review draft persisted before relocation."
+                        not in published_midcycle_report.read_text(encoding="utf-8")
+                    ):
+                        raise AssertionError(
+                            f"Expected relocated mid-cycle Watchdog to preserve cached step and rebase `draft_report_path`, got saved_cycle={cycle_c.saved_cycle!r}, path={cycle_c.review_path}"
+                        )
+
+                    ret_sess_a = machine_a_outputs / "retired-rec-sess"
+                    ret_pi_file_a = (
+                        ret_sess_a
+                        / "runtime"
+                        / "harnesses"
+                        / "retired_archive"
+                        / "explorer-1-epoch1.jsonl"
+                    )
+                    write_private_text(
+                        ret_pi_file_a,
+                        '{"type":"message","message":{"role":"assistant","model":"gpt-5.4","content":[{"type":"text","text":"Retired turn on Machine A"}]}}\n',
+                    )
+                    save_task_default_checkpoint(
+                        ret_sess_a,
+                        TaskDefaultWorkflowCheckpoint(
+                            retired_records={"explorers/explorer-1": [str(ret_pi_file_a.resolve())]}
+                        ),
+                    )
+                    ret_sess_c = machine_c_outputs / "retired-rec-migrated"
+                    shutil.copytree(ret_sess_a, ret_sess_c)
+                    rebase_relocated_session_directory(
+                        ret_sess_c,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    ret_wf_c = forersi.TaskDefaultWorkflow(
+                        WorkflowConfig(workflow_name="task-default"),
+                        ret_sess_c,
+                        cache_directory=port_root / "machine-c-cache",
+                    )
+                    ret_wf_c.prepare_resumed_identities()
+                    restored_retired_tuple = ret_wf_c.workgroups.ensure(
+                        "explorers"
+                    ).retired_records.get("explorers/explorer-1", ())
+                    listed_retired_files = list_saved_member_transcript_files(
+                        ret_sess_c, "explorers", "explorer-1"
+                    )
+                    if (
+                        not restored_retired_tuple
+                        or not all(
+                            p.resolve().is_relative_to(ret_sess_c.resolve())
+                            for p in restored_retired_tuple
+                        )
+                        or not listed_retired_files
+                        or not all(
+                            p.resolve().is_relative_to(ret_sess_c.resolve())
+                            for p in listed_retired_files
+                        )
+                    ):
+                        raise AssertionError(
+                            f"Expected relocated `retired_records` to resolve strictly inside `ret_sess_c`, got tuple={restored_retired_tuple}, listed={listed_retired_files}"
+                        )
+                    shutil.rmtree(ret_sess_a, ignore_errors=True)
+                    rendered_retired_c = render_saved_member_transcript(
+                        ret_sess_c, "explorers", "explorer-1"
+                    )
+                    if "Retired turn on Machine A" not in rendered_retired_c:
+                        raise AssertionError(
+                            f"Expected relocated retired transcript to render after source deletion, got {rendered_retired_c!r}"
+                        )
+
+                    ext_ov1_dir = port_root / "ext-multi-overlays" / "overlay-v1"
+                    ext_ov2_dir = port_root / "ext-multi-overlays" / "overlay-v2"
+                    ext_ov1_dir.mkdir(parents=True, exist_ok=True)
+                    ext_ov2_dir.mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        ext_ov1_dir / "workflow.py",
+                        "from forersi import TaskDefaultWorkflow\n\n"
+                        "class OverlayV1Workflow(TaskDefaultWorkflow):\n"
+                        "    workflow_name = 'overlay-v1'\n",
+                    )
+                    write_private_text(
+                        ext_ov2_dir / "workflow.py",
+                        "from forersi import TaskDefaultWorkflow\n\n"
+                        "class OverlayV2Workflow(TaskDefaultWorkflow):\n"
+                        "    workflow_name = 'overlay-v2'\n",
+                    )
+                    multi_hot_sess_a = machine_a_outputs / "multi-hot-switched-sess"
+                    write_private_text(
+                        multi_hot_sess_a / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "multi-hot-switched-sess",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "harness": "codex",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    multi_hot_wf_a = forersi.TaskDefaultWorkflow(
+                        WorkflowConfig(workflow_name="task-default"),
+                        multi_hot_sess_a,
+                        cache_directory=port_root / "machine-a-cache",
+                    )
+                    await multi_hot_wf_a.activate_workflow_directory(ext_ov1_dir)
+                    multi_hot_ws0 = multi_hot_sess_a / "workspaces" / "0-base"
+                    multi_hot_ws1 = multi_hot_sess_a / "workspaces" / "1-cand"
+                    multi_hot_ws0.mkdir(parents=True, exist_ok=True)
+                    multi_hot_ws1.mkdir(parents=True, exist_ok=True)
+                    multi_hot_wf_a.exploration_pool.add(
+                        ExplorationItem(
+                            exploration_id="0",
+                            name="Multi Hot Base",
+                            description="Baseline",
+                            code_workspace_path=str(multi_hot_ws0),
+                            status="mature",
+                        ),
+                        task_revision_number=1,
+                    )
+                    multi_hot_wf_a.exploration_pool.add(
+                        ExplorationItem(
+                            exploration_id="1",
+                            name="In-Flight OverlayV1 Node",
+                            description="Started under OverlayV1",
+                            parent_exploration_ids=["0"],
+                            code_workspace_path=str(multi_hot_ws1),
+                            status="experimenting",
+                            workflow_source=multi_hot_wf_a.active_workflow_source(),
+                        ),
+                        task_revision_number=1,
+                    )
+                    await multi_hot_wf_a.activate_workflow_directory(ext_ov2_dir)
+                    multi_hot_sess_c = machine_c_outputs / "multi-hot-switched-migrated"
+                    shutil.copytree(multi_hot_sess_a, multi_hot_sess_c)
+                    shutil.rmtree(ext_ov1_dir.parent, ignore_errors=True)
+                    shutil.rmtree(multi_hot_sess_a, ignore_errors=True)
+                    rebase_relocated_session_directory(
+                        multi_hot_sess_c,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    multi_hot_wf_c = forersi.TaskDefaultWorkflow(
+                        WorkflowConfig(workflow_name="task-default"),
+                        multi_hot_sess_c,
+                        cache_directory=port_root / "machine-c-cache",
+                    )
+                    multi_hot_wf_c.prepare_resumed_identities()
+                    restored_node1_ov = multi_hot_wf_c.overlay_for_node("1")
+                    restored_active_ov = multi_hot_wf_c.overlay_for_node(None)
+                    if (
+                        restored_node1_ov is None
+                        or restored_node1_ov.workflow_cls.__name__ != "OverlayV1Workflow"
+                        or restored_active_ov is None
+                        or restored_active_ov.workflow_cls.__name__ != "OverlayV2Workflow"
+                    ):
+                        raise AssertionError(
+                            f"Expected relocated multi-switch session to restore `#1` -> `OverlayV1Workflow` and active -> `OverlayV2Workflow`, got node1={restored_node1_ov!r}, active={restored_active_ov!r}"
+                        )
+
+                    # Verify Round-5 4-harness / 3-OS / same-machine copy isolation invariants:
+                    # (1) `AntigravityAgentRuntime.snapshot_portable_storage` mirrors unlinked
+                    #     `~/.gemini/antigravity-cli/brain/<uuid>` root and spawned subagent
+                    #     `transcript.jsonl` logs into `<session>/runtime/harnesses/agy/conversations/`
+                    #     without live token double-counting and preserves 100% of tokens on relocation;
+                    # (2) `is_directory_usable_for_cache` rejects foreign-OS path syntax (`C:\...` on
+                    #     POSIX) and non-absolute paths, and relocated copies rebase `cache_dir` onto
+                    #     the destination `fallback_cache`;
+                    # (3) Same-machine `cp -r sess-a sess-b` (while `sess-a` still exists on disk)
+                    #     rebases `record["task"]`, `record["workflow_spec"]`, `active_workflow.json`
+                    #     `workflow_dir` & `host_workflow_spec`, and `cache_dir` strictly onto `sess-b`.
+                    from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+                    from forersi.workflow_runtimes.session_location import (
+                        is_directory_usable_for_cache,
+                        is_relocated_session_directory,
+                        owns_native_harness_storage,
+                    )
+
+                    # Pre-marker legacy session copied under the same leaf name must be detected as
+                    # relocated so `stop`/`delete` and native harness cleanup never touch the original.
+                    legacy_orig = machine_a_outputs / "legacy-same-name"
+                    legacy_ws = legacy_orig / "workspaces" / "0-base"
+                    write_private_text(legacy_ws / "main.py", "LEGACY = True\n")
+                    legacy_pool = ExplorationPool(legacy_orig)
+                    legacy_pool.add(
+                        ExplorationItem(
+                            name="Legacy Baseline",
+                            description="Pre-marker legacy checkout",
+                            status="mature",
+                            code_workspace_path=str(legacy_ws.resolve()),
+                        ),
+                        task_revision_number=1,
+                    )
+                    write_private_text(
+                        legacy_orig / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "legacy-same-name",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    legacy_copy_parent = port_root / "legacy-backup-root"
+                    legacy_copy = legacy_copy_parent / "legacy-same-name"
+                    shutil.copytree(legacy_orig, legacy_copy)
+                    if (
+                        is_relocated_session_directory(legacy_orig)
+                        or not owns_native_harness_storage(legacy_orig)
+                        or not is_relocated_session_directory(legacy_copy)
+                        or owns_native_harness_storage(legacy_copy)
+                    ):
+                        raise AssertionError(
+                            "Expected same-name copy of pre-marker legacy session to be detected as relocated and non-owning."
+                        )
+                    legacy_agy_uuid = "22222222-3333-4444-8555-666666666699"
+                    legacy_native_brain = (
+                        Path.home()
+                        / ".gemini"
+                        / "antigravity-cli"
+                        / "brain"
+                        / legacy_agy_uuid
+                        / "marker.txt"
+                    )
+                    try:
+                        write_private_text(legacy_native_brain, "original-live-brain\n")
+                        write_private_text(
+                            legacy_copy
+                            / "runtime"
+                            / "harnesses"
+                            / "agy"
+                            / "member-676c6f62616c-636f6f7264696e61746f72.id",
+                            f"{legacy_agy_uuid}\n",
+                        )
+                        from forersi.sessions.manager import delete_session
+
+                        await delete_session(
+                            "legacy-same-name",
+                            legacy_copy_parent,
+                            honor_binding=False,
+                        )
+                        if (
+                            legacy_copy.exists()
+                            or not legacy_orig.is_dir()
+                            or not legacy_native_brain.is_file()
+                        ):
+                            raise AssertionError(
+                                "Expected `delete_session` on a same-name legacy copy to delete only the copy while preserving the original session and native store."
+                            )
+                    finally:
+                        shutil.rmtree(legacy_native_brain.parent, ignore_errors=True)
+                        shutil.rmtree(legacy_copy_parent, ignore_errors=True)
+
+                    # Defect 1 regression: `forersi stop/delete --output-dir <other> --session <bound>`
+                    # must never touch the bound session at `<real>`, and stale bindings must not
+                    # hijack `delete`/`stop` away from a real fallback session directory.
+                    from forersi.main import main as forersi_cli_main
+                    from forersi.sessions.manager import (
+                        bind_session_storage,
+                        read_session_bindings,
+                        unbind_session_storage,
+                    )
+
+                    guard_real_outputs = port_root / "guard-real-outputs"
+                    guard_other_outputs = port_root / "guard-other-outputs"
+                    guard_real_session = guard_real_outputs / "bound-guard-sess"
+                    write_private_text(
+                        guard_real_session / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "bound-guard-sess",
+                                "workflow_name": "task-default",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    bind_session_storage("bound-guard-sess", guard_real_outputs)
+                    try:
+                        for guard_action in ("stop", "delete"):
+                            other_missing_rejected = False
+                            try:
+                                await forersi_cli_main(
+                                    [
+                                        guard_action,
+                                        "--output-dir",
+                                        str(guard_other_outputs),
+                                        "--session",
+                                        "bound-guard-sess",
+                                    ]
+                                )
+                            except SystemExit:
+                                other_missing_rejected = True
+                            if (
+                                not other_missing_rejected
+                                or not guard_real_session.is_dir()
+                                or read_session_bindings().get("bound-guard-sess")
+                                != guard_real_outputs.resolve()
+                            ):
+                                raise AssertionError(
+                                    f"Expected `{guard_action} --output-dir <other>` to leave live bound session intact."
+                                )
+                        guard_other_session = guard_other_outputs / "bound-guard-sess"
+                        write_private_text(
+                            guard_other_session / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "bound-guard-sess",
+                                    "workflow_name": "task-default",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        await forersi_cli_main(
+                            [
+                                "delete",
+                                "--output-dir",
+                                str(guard_other_outputs),
+                                "--session",
+                                "bound-guard-sess",
+                            ]
+                        )
+                        if (
+                            guard_other_session.exists()
+                            or not guard_real_session.is_dir()
+                            or read_session_bindings().get("bound-guard-sess")
+                            != guard_real_outputs.resolve()
+                        ):
+                            raise AssertionError(
+                                "Expected `delete --output-dir <other>` to delete only `<other>/bound-guard-sess` and preserve `<real>`."
+                            )
+                    finally:
+                        unbind_session_storage("bound-guard-sess", guard_real_outputs)
+                        shutil.rmtree(guard_real_outputs, ignore_errors=True)
+                        shutil.rmtree(guard_other_outputs, ignore_errors=True)
+
+                    stale_dead_outputs = port_root / "stale-dead-outputs"
+                    stale_real_outputs = port_root / "stale-real-outputs"
+                    stale_real_session = stale_real_outputs / "stale-fallback-sess"
+                    write_private_text(
+                        stale_real_session / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "stale-fallback-sess",
+                                "workflow_name": "task-default",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    bind_session_storage("stale-fallback-sess", stale_dead_outputs)
+                    cwd_before_stale = Path.cwd()
+                    try:
+                        os.chdir(stale_real_outputs)
+                        await forersi_cli_main(["delete", "--session", "stale-fallback-sess"])
+                        if (
+                            stale_real_session.exists()
+                            or "stale-fallback-sess" in read_session_bindings()
+                        ):
+                            raise AssertionError(
+                                "Expected `delete` with a stale binding to delete the real fallback session and unbind the dead entry."
+                            )
+                    finally:
+                        os.chdir(cwd_before_stale)
+                        unbind_session_storage("stale-fallback-sess", stale_dead_outputs)
+                        shutil.rmtree(stale_real_outputs, ignore_errors=True)
+
+                    # Defect 2 regression: `bind_session_transcript` & `prepare_claude_session`
+                    # must succeed cleanly on already hard-linked `native`/`owned` files.
+                    from forersi.agent_runtimes.claude_code.record_file import (
+                        bind_session_transcript,
+                        prepare_claude_session,
+                    )
+                    from forersi.agent_runtimes.claude_code.record_file import (
+                        session_directory as claude_session_directory,
+                    )
+
+                    hl_claude_root = port_root / "claude-hardlink-check"
+                    hl_profile = hl_claude_root / "profile"
+                    hl_member = hl_claude_root / "claude" / "member-global-coordinator"
+                    hl_cid = "33333333-4444-5555-6666-777777777701"
+                    hl_owned = claude_session_directory(hl_member) / f"{hl_cid}.jsonl"
+                    hl_native = hl_profile / "projects" / "proj-win" / f"{hl_cid}.jsonl"
+                    write_private_text(hl_owned, '{"type":"assistant","text":"ok"}\n')
+                    hl_native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    os.link(hl_owned, hl_native)
+                    write_private_text(
+                        hl_member.with_suffix(".session"),
+                        json.dumps(
+                            {
+                                "id": hl_cid,
+                                "native_profile": str(hl_profile),
+                                "transcript_link": str(hl_native),
+                            }
+                        ),
+                    )
+                    bind_session_transcript(hl_member, hl_native)
+                    hl_args, hl_resolved_cid = prepare_claude_session(hl_member, hl_profile)
+                    if (
+                        hl_args != ["--resume", hl_cid]
+                        or hl_resolved_cid != hl_cid
+                        or hl_owned.read_text(encoding="utf-8")
+                        != '{"type":"assistant","text":"ok"}\n'
+                    ):
+                        raise AssertionError(
+                            f"Expected hard-linked Claude transcript resume to succeed cleanly, got {hl_args!r}"
+                        )
+                    shutil.rmtree(hl_claude_root, ignore_errors=True)
+
+                    # Defect 5 regression: remote responder must classify a copied pre-marker
+                    # legacy session's subworkflow as relocated when root `session_name` differs.
+                    from forersi.sessions.remote_responder import (
+                        is_remote_relocated_session_directory,
+                    )
+
+                    remote_copy_root = port_root / "remote-legacy-copy"
+                    remote_copy_sub = remote_copy_root / "subworkflows" / "sidecar-watchdog"
+                    write_private_text(
+                        remote_copy_root / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "remote-legacy-orig",
+                                "state": "running",
+                                "working_directory": str(port_root),
+                            }
+                        )
+                        + "\n",
+                    )
+                    remote_sub_record = {
+                        "session_name": "sidecar-watchdog",
+                        "state": "running",
+                        "working_directory": str(port_root),
+                    }
+                    write_private_text(
+                        remote_copy_sub / "runtime" / "workflow.json",
+                        json.dumps(remote_sub_record) + "\n",
+                    )
+                    if not is_remote_relocated_session_directory(
+                        remote_copy_sub, remote_sub_record
+                    ):
+                        raise AssertionError(
+                            "Expected `is_remote_relocated_session_directory` to detect copied legacy subworkflow via root `session_name` mismatch."
+                        )
+                    shutil.rmtree(remote_copy_root, ignore_errors=True)
+
+                    agy_root_uuid = "22222222-3333-4444-8555-666666666601"
+                    agy_sub_uuid = "22222222-3333-4444-8555-666666666602"
+                    agy_native_brain_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+                    agy_root_log = (
+                        agy_native_brain_root
+                        / agy_root_uuid
+                        / ".system_generated"
+                        / "logs"
+                        / "transcript.jsonl"
+                    )
+                    agy_sub_log = (
+                        agy_native_brain_root
+                        / agy_sub_uuid
+                        / ".system_generated"
+                        / "logs"
+                        / "transcript.jsonl"
+                    )
+                    try:
+                        write_private_text(
+                            agy_root_log,
+                            json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "step_index": 1,
+                                    "model": "gemini-3.1-pro",
+                                    "input_tokens": 400,
+                                    "output_tokens": 100,
+                                }
+                            )
+                            + "\n"
+                            + json.dumps(
+                                {
+                                    "type": "GENERIC",
+                                    "content": (
+                                        "Created the following subagent:\n"
+                                        f'{{"conversationId": "{agy_sub_uuid}"}}'
+                                    ),
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            agy_sub_log,
+                            json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "step_index": 1,
+                                    "model": "gemini-3.1-pro",
+                                    "input_tokens": 200,
+                                    "output_tokens": 50,
+                                }
+                            )
+                            + "\n",
+                        )
+                        agy_sess_a = machine_a_outputs / "agy-subagent-port"
+                        write_private_text(
+                            agy_sess_a / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "agy-subagent-port",
+                                    "workflow_name": "task-default",
+                                    "workflow_spec": "task-default",
+                                    "harness": "antigravity",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        agy_id_file = AntigravityAgentRuntime.member_file_path(
+                            agy_sess_a, "explorers", "explorer-1", ".id"
+                        )
+                        write_private_text(agy_id_file, f"{agy_root_uuid}\n")
+                        snapshot_portable_harness_storage(agy_sess_a)
+                        live_agy_tokens = collect_session_usage(agy_sess_a).total.total_tokens
+                        if live_agy_tokens != 750:
+                            raise AssertionError(
+                                f"Expected live `agy` root (500) + subagent (250) = 750 tokens without double-counting, got {live_agy_tokens}"
+                            )
+                        agy_sess_c = machine_c_outputs / "agy-subagent-migrated"
+                        shutil.copytree(agy_sess_a, agy_sess_c)
+                        shutil.rmtree(agy_native_brain_root / agy_root_uuid, ignore_errors=True)
+                        shutil.rmtree(agy_native_brain_root / agy_sub_uuid, ignore_errors=True)
+                        rebase_relocated_session_directory(
+                            agy_sess_c,
+                            output_dir=machine_c_outputs,
+                            cache_dir=port_root / "machine-c-cache",
+                        )
+                        migrated_agy_tokens = collect_session_usage(agy_sess_c).total.total_tokens
+                        if migrated_agy_tokens != 750:
+                            raise AssertionError(
+                                f"Expected relocated `agy` session to preserve 750 root + subagent tokens after native brain deletion, got {migrated_agy_tokens}"
+                            )
+                    finally:
+                        shutil.rmtree(agy_native_brain_root / agy_root_uuid, ignore_errors=True)
+                        shutil.rmtree(agy_native_brain_root / agy_sub_uuid, ignore_errors=True)
+                        forersi.agent_runtimes.antigravity.record_file.remove_agy_brain_entry(
+                            agy_native_brain_root / agy_root_uuid
+                        )
+                        forersi.agent_runtimes.antigravity.record_file.remove_agy_brain_entry(
+                            agy_native_brain_root / agy_sub_uuid
+                        )
+
+                    if is_directory_usable_for_cache("relative/cache") or (
+                        os.name != "nt"
+                        and is_directory_usable_for_cache(r"C:\Users\alice\Desktop\fore-rsi\cache")
+                    ):
+                        raise AssertionError(
+                            "Expected `is_directory_usable_for_cache` to reject non-absolute and foreign-OS cache paths."
+                        )
+
+                    same_host_sess_a = machine_a_outputs / "same-host-orig"
+                    same_host_task_a = same_host_sess_a / "runtime" / "task" / "source_task.md"
+                    same_host_port_wf_a = (
+                        same_host_sess_a / "runtime" / "portable_workflow" / "workflow.py"
+                    )
+                    same_host_active_wf_a = (
+                        same_host_sess_a / "runtime" / "portable_active_workflow" / "workflow.py"
+                    )
+                    write_private_text(same_host_task_a, "# Same-Host Copy Isolation Task\n")
+                    write_private_text(
+                        same_host_port_wf_a,
+                        "from forersi import TaskDefaultWorkflow\n\n"
+                        "class SameHostPortableWorkflow(TaskDefaultWorkflow):\n"
+                        "    workflow_name = 'same-host-portable'\n",
+                    )
+                    write_private_text(
+                        same_host_active_wf_a,
+                        "from forersi import TaskDefaultWorkflow\n\n"
+                        "class SameHostActiveOverlayWorkflow(TaskDefaultWorkflow):\n"
+                        "    workflow_name = 'same-host-active-overlay'\n",
+                    )
+                    machine_a_cache_dir = port_root / "machine-a-cache"
+                    machine_b_cache_dir = port_root / "machine-b-cache"
+                    machine_a_cache_dir.mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        same_host_sess_a / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "same-host-orig",
+                                "workflow_name": "same-host-portable",
+                                "workflow_spec": str(same_host_port_wf_a.resolve()),
+                                "task": str(same_host_task_a.resolve()),
+                                "cache_dir": (
+                                    r"C:\Users\alice\Desktop\fore-rsi\cache"
+                                    if os.name != "nt"
+                                    else "/home/alice/fore-rsi/cache"
+                                ),
+                                "harness": "codex",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        same_host_sess_a / "runtime" / "active_workflow.json",
+                        json.dumps(
+                            {
+                                "status": "active",
+                                "workflow_dir": str(same_host_active_wf_a.parent.resolve()),
+                                "host_workflow_spec": str(same_host_port_wf_a.resolve()),
+                            }
+                        )
+                        + "\n",
+                    )
+                    same_host_sess_b = machine_a_outputs / "same-host-copy"
+                    shutil.copytree(same_host_sess_a, same_host_sess_b)
+                    rebase_relocated_session_directory(
+                        same_host_sess_b,
+                        output_dir=machine_a_outputs,
+                        cache_dir=machine_b_cache_dir,
+                    )
+                    rebased_same_host_rec = json.loads(
+                        (same_host_sess_b / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                    )
+                    rebased_same_host_active = json.loads(
+                        (same_host_sess_b / "runtime" / "active_workflow.json").read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                    shutil.rmtree(same_host_sess_a, ignore_errors=True)
+                    _, resolved_spec_b, merged_cfg_b, resolved_cache_b = (
+                        WorkflowRunner.resolve_saved_config(
+                            same_host_sess_b / "runtime" / "workflow.json",
+                            WorkflowConfig(),
+                            default_cache_dir=machine_b_cache_dir,
+                        )
+                    )
+                    expected_task_b = (
+                        same_host_sess_b / "runtime" / "task" / "source_task.md"
+                    ).resolve()
+                    expected_port_wf_b = (
+                        same_host_sess_b / "runtime" / "portable_workflow" / "workflow.py"
+                    ).resolve()
+                    if (
+                        rebased_same_host_rec.get("task") != str(expected_task_b)
+                        or merged_cfg_b.task != expected_task_b
+                        or rebased_same_host_rec.get("workflow_spec") != str(expected_port_wf_b)
+                        or resolved_spec_b != str(expected_port_wf_b)
+                        or rebased_same_host_rec.get("cache_dir")
+                        != str(machine_b_cache_dir.resolve())
+                        or resolved_cache_b != machine_b_cache_dir.resolve()
+                        or rebased_same_host_active.get("workflow_dir")
+                        != str(
+                            (same_host_sess_b / "runtime" / "portable_active_workflow").resolve()
+                        )
+                        or rebased_same_host_active.get("host_workflow_spec")
+                        != str(expected_port_wf_b)
+                    ):
+                        raise AssertionError(
+                            f"Expected same-machine copy `same_host_sess_b` to rebase all internal runtime paths and foreign cache_dir onto itself while `same_host_sess_a` still exists, got rec={rebased_same_host_rec}, active={rebased_same_host_active}, merged_task={merged_cfg_b.task}"
+                        )
+
+                    # Verify Round-6 live source-host deduplication, same-machine post-copy live
+                    # isolation (`agy` & pre-rebase `claude`), and relocated standalone
+                    # `SidecarWatchdogWorkflow` target resolution:
+                    from forersi.agent_runtimes.codex.threads import (
+                        CodexThread,
+                        register_subagent_thread,
+                    )
+                    from forersi.workflow_runtimes.session_monitor import (
+                        SessionMonitor,
+                        resolve_monitored_session_target,
+                        summarize_session_agent_conversations,
+                    )
+                    from forersi.workflows.sidecar.watchdog.checkpoint import (
+                        SidecarWatchdogCheckpoint,
+                        save_watchdog_checkpoint,
+                    )
+
+                    live_codex_home = port_root / "live-dedup-codex-home"
+                    live_codex_day = live_codex_home / "sessions" / "2026" / "01" / "02"
+                    live_codex_day.mkdir(parents=True, exist_ok=True)
+                    live_parent_tid = "019a0000-0000-7000-8000-000000000101"
+                    live_sub_tid = "019a0000-0000-7000-8000-000000000102"
+                    live_parent_rollout = (
+                        live_codex_day / f"rollout-2026-01-02T00-00-00-{live_parent_tid}.jsonl"
+                    )
+                    live_sub_rollout = (
+                        live_codex_day / f"rollout-2026-01-02T00-00-05-{live_sub_tid}.jsonl"
+                    )
+                    write_private_text(
+                        live_parent_rollout,
+                        '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                        '{"timestamp":"2026-01-02T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":120,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":40,"total_tokens":160},"last_token_usage":{"input_tokens":120,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":40,"total_tokens":160}}}}\n'
+                        '{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"UniqueLiveCodexParentMarker"}]}}\n',
+                    )
+                    write_private_text(
+                        live_sub_rollout,
+                        '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                        '{"timestamp":"2026-01-02T00:00:06Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":75,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":25,"total_tokens":100},"last_token_usage":{"input_tokens":75,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":25,"total_tokens":100}}}}\n',
+                    )
+                    live_codex_sess = machine_a_outputs / "live-codex-dedup-sess"
+                    write_private_text(
+                        live_codex_sess / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "live-codex-dedup-sess",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "harness": "codex",
+                                "state": "running",
+                            }
+                        )
+                        + "\n",
+                    )
+                    live_codex_id_file = CodexAgentRuntime.member_file_path(
+                        live_codex_sess, "global", "coordinator", ".id"
+                    )
+                    live_parent_thread = CodexThread(
+                        id=live_parent_tid,
+                        rollout=live_parent_rollout,
+                        home=live_codex_home,
+                        sqlite_home=live_codex_home,
+                        log_dir=None,
+                    )
+                    live_parent_thread.register(live_codex_sess, live_codex_id_file)
+                    register_subagent_thread(
+                        live_codex_sess,
+                        live_codex_id_file,
+                        live_sub_tid,
+                        live_parent_thread,
+                    )
+                    write_private_text(
+                        live_codex_id_file.with_suffix(".subagent-ids"),
+                        f"{live_sub_tid}\n",
+                    )
+                    old_codex_home_r6 = os.environ.get("CODEX_HOME")
+                    os.environ["CODEX_HOME"] = str(live_codex_home)
+                    try:
+                        snapshot_portable_harness_storage(live_codex_sess)
+                        live_codex_tokens = collect_session_usage(
+                            live_codex_sess
+                        ).total.total_tokens
+                        rendered_live_codex = render_saved_member_transcript(
+                            live_codex_sess, "global", "coordinator"
+                        )
+                        listed_live_codex = list_saved_member_transcript_files(
+                            live_codex_sess, "global", "coordinator"
+                        )
+                        conv_summary_codex = summarize_session_agent_conversations(live_codex_sess)
+                        if (
+                            live_codex_tokens != 260
+                            or rendered_live_codex.count("UniqueLiveCodexParentMarker") != 1
+                            or len(listed_live_codex) != 1
+                            or any(int(c.get("reset_count", 0)) != 0 for c in conv_summary_codex)
+                        ):
+                            raise AssertionError(
+                                f"Expected live mirrored Codex session to report 260 tokens (1x), 1x rendered transcript, and 0 resets, got tokens={live_codex_tokens}, marker_count={rendered_live_codex.count('UniqueLiveCodexParentMarker')}, files={listed_live_codex}, summary={conv_summary_codex}"
+                            )
+                    finally:
+                        if old_codex_home_r6 is None:
+                            os.environ.pop("CODEX_HOME", None)
+                        else:
+                            os.environ["CODEX_HOME"] = old_codex_home_r6
+
+                    agy_live_uuid = "33333333-4444-4555-8666-777777777701"
+                    agy_postcopy_sub_uuid = "33333333-4444-4555-8666-777777777702"
+                    agy_live_log = (
+                        agy_native_brain_root
+                        / agy_live_uuid
+                        / ".system_generated"
+                        / "logs"
+                        / "transcript.jsonl"
+                    )
+                    agy_postcopy_sub_log = (
+                        agy_native_brain_root
+                        / agy_postcopy_sub_uuid
+                        / ".system_generated"
+                        / "logs"
+                        / "transcript.jsonl"
+                    )
+                    try:
+                        turn1_agy = (
+                            json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "step_index": 1,
+                                    "model": "gemini-3.1-pro",
+                                    "input_tokens": 300,
+                                    "output_tokens": 100,
+                                }
+                            )
+                            + "\n"
+                        )
+                        write_private_text(agy_live_log, turn1_agy)
+                        agy_live_sess_a = machine_a_outputs / "agy-live-src"
+                        write_private_text(
+                            agy_live_sess_a / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "agy-live-src",
+                                    "workflow_name": "task-default",
+                                    "workflow_spec": "task-default",
+                                    "harness": "antigravity",
+                                    "state": "running",
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            AntigravityAgentRuntime.member_file_path(
+                                agy_live_sess_a, "explorers", "explorer-1", ".id"
+                            ),
+                            f"{agy_live_uuid}\n",
+                        )
+                        snapshot_portable_harness_storage(agy_live_sess_a)
+                        agy_copy_sess_b = machine_a_outputs / "agy-live-copy"
+                        shutil.copytree(agy_live_sess_a, agy_copy_sess_b)
+                        write_private_text(
+                            agy_live_log,
+                            turn1_agy
+                            + json.dumps(
+                                {
+                                    "type": "GENERIC",
+                                    "content": (
+                                        "Created the following subagent:\n"
+                                        f'{{"conversationId": "{agy_postcopy_sub_uuid}"}}'
+                                    ),
+                                }
+                            )
+                            + "\n"
+                            + json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "step_index": 2,
+                                    "model": "gemini-3.1-pro",
+                                    "input_tokens": 500,
+                                    "output_tokens": 150,
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            agy_postcopy_sub_log,
+                            json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "step_index": 1,
+                                    "model": "gemini-3.1-pro",
+                                    "input_tokens": 200,
+                                    "output_tokens": 50,
+                                }
+                            )
+                            + "\n",
+                        )
+                        pre_rebase_agy_b_tokens = collect_session_usage(
+                            agy_copy_sess_b
+                        ).total.total_tokens
+                        pre_rebase_agy_b_convs = summarize_session_agent_conversations(
+                            agy_copy_sess_b
+                        )
+                        rebase_relocated_session_directory(
+                            agy_copy_sess_b,
+                            output_dir=machine_a_outputs,
+                            cache_dir=machine_b_cache_dir,
+                        )
+                        post_rebase_agy_b_tokens = collect_session_usage(
+                            agy_copy_sess_b
+                        ).total.total_tokens
+                        live_agy_a_tokens = collect_session_usage(
+                            agy_live_sess_a
+                        ).total.total_tokens
+                        if (
+                            pre_rebase_agy_b_tokens != 400
+                            or post_rebase_agy_b_tokens != 400
+                            or live_agy_a_tokens != 1300
+                            or any(
+                                int(c.get("reset_count", 0)) != 0 for c in pre_rebase_agy_b_convs
+                            )
+                        ):
+                            raise AssertionError(
+                                f"Expected same-machine `agy` copy to stay isolated at 400 tokens (0 resets) while live source advances to 1300, got pre={pre_rebase_agy_b_tokens}, post={post_rebase_agy_b_tokens}, src={live_agy_a_tokens}, convs={pre_rebase_agy_b_convs}"
+                            )
+                    finally:
+                        shutil.rmtree(agy_native_brain_root / agy_live_uuid, ignore_errors=True)
+                        shutil.rmtree(
+                            agy_native_brain_root / agy_postcopy_sub_uuid, ignore_errors=True
+                        )
+
+                    claude_live_profile = port_root / "claude-live-isolation-profile"
+                    claude_live_uuid = "44444444-5555-4666-8777-888888888801"
+                    claude_live_sess_a = machine_a_outputs / "claude-live-src"
+                    write_private_text(
+                        claude_live_sess_a / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "claude-live-src",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "harness": "claude",
+                                "state": "running",
+                            }
+                        )
+                        + "\n",
+                    )
+                    claude_live_rec_a = ClaudeCodeAgentRuntime.member_file_path(
+                        claude_live_sess_a, "explorers", "explorer-1", ".session"
+                    )
+                    claude_owned_file_a = (
+                        claude_live_rec_a.parent
+                        / "projects"
+                        / "agents"
+                        / claude_live_rec_a.stem
+                        / f"{claude_live_uuid}.jsonl"
+                    )
+                    turn1_claude = (
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "id": "msg_c1",
+                                    "model": "claude-opus-4-6",
+                                    "usage": {"input_tokens": 350, "output_tokens": 150},
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+                    write_private_text(claude_owned_file_a, turn1_claude)
+                    claude_native_link = (
+                        claude_live_profile / "projects" / "live-slug" / f"{claude_live_uuid}.jsonl"
+                    )
+                    claude_native_link.parent.mkdir(parents=True, exist_ok=True)
+                    claude_native_link.symlink_to(claude_owned_file_a.resolve())
+                    write_private_text(
+                        claude_live_rec_a,
+                        json.dumps(
+                            {
+                                "id": claude_live_uuid,
+                                "native_profile": str(claude_live_profile),
+                                "transcript_link": str(claude_native_link),
+                            }
+                        )
+                        + "\n",
+                    )
+                    snapshot_portable_harness_storage(claude_live_sess_a)
+                    claude_copy_sess_b = machine_a_outputs / "claude-live-copy"
+                    shutil.copytree(claude_live_sess_a, claude_copy_sess_b)
+                    write_private_text(
+                        claude_owned_file_a,
+                        turn1_claude
+                        + json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "id": "msg_c2",
+                                    "model": "claude-opus-4-6",
+                                    "usage": {"input_tokens": 200, "output_tokens": 100},
+                                },
+                            }
+                        )
+                        + "\n",
+                    )
+                    pre_rebase_claude_b_tokens = collect_session_usage(
+                        claude_copy_sess_b
+                    ).total.total_tokens
+                    pre_rebase_claude_b_convs = summarize_session_agent_conversations(
+                        claude_copy_sess_b
+                    )
+                    if pre_rebase_claude_b_tokens != 500 or any(
+                        int(c.get("reset_count", 0)) != 0 for c in pre_rebase_claude_b_convs
+                    ):
+                        raise AssertionError(
+                            f"Expected pre-rebase copied Claude session to report 500 tokens (1x) and 0 resets without leaking live source turns, got tokens={pre_rebase_claude_b_tokens}, convs={pre_rebase_claude_b_convs}"
+                        )
+
+                    # Verify Windows-style Claude hardlink lifecycle (`os.link` fallback) across
+                    # `reconcile_relocated_storage`, `snapshot_portable_storage`, same-machine copy
+                    # isolation, and `remove_workflow_storage` (including sibling `subagent_root`),
+                    # plus Codex migrated in-session `remove_workflow_storage` without spawning `codex`.
+                    from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+                    from forersi.agent_runtimes.codex.threads import open_thread_index
+
+                    hl_profile = port_root / "claude-hardlink-profile"
+                    hl_sess = machine_a_outputs / "claude-hardlink-sess"
+                    hl_active_uuid = "99999999-1111-4222-8333-444444444401"
+                    hl_hist_uuid = "99999999-1111-4222-8333-444444444402"
+                    hl_rec = ClaudeCodeAgentRuntime.member_file_path(
+                        hl_sess, "explorers", "explorer-1", ".session"
+                    )
+                    hl_hist = hl_rec.with_suffix(".history-sessions")
+                    hl_owned_active = (
+                        hl_rec.parent
+                        / "projects"
+                        / "agents"
+                        / hl_rec.stem
+                        / f"{hl_active_uuid}.jsonl"
+                    )
+                    hl_owned_hist = (
+                        hl_rec.parent
+                        / "projects"
+                        / "agents"
+                        / hl_rec.stem
+                        / f"{hl_hist_uuid}.jsonl"
+                    )
+                    write_private_text(hl_owned_active, turn1_claude)
+                    write_private_text(hl_owned_hist, turn1_claude)
+                    hl_native_active = (
+                        hl_profile / "projects" / "hl-slug" / f"{hl_active_uuid}.jsonl"
+                    )
+                    hl_native_hist = hl_profile / "projects" / "hl-slug" / f"{hl_hist_uuid}.jsonl"
+                    hl_native_active.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(hl_owned_active, hl_native_active)
+                    os.link(hl_owned_hist, hl_native_hist)
+                    hl_subagent_dir = hl_native_active.parent / hl_active_uuid / "subagents"
+                    write_private_text(hl_subagent_dir / "agent-1.jsonl", turn1_claude)
+                    current_host_name = (
+                        os.uname().nodename
+                        if hasattr(os, "uname")
+                        else os.environ.get("COMPUTERNAME", "")
+                    )
+                    write_private_text(
+                        hl_sess / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "claude-hardlink-sess",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        hl_sess / "runtime" / ".host-location.json",
+                        json.dumps({"host_location": f"{current_host_name}:{hl_sess.resolve()}"})
+                        + "\n",
+                    )
+                    write_private_text(
+                        hl_rec,
+                        json.dumps(
+                            {
+                                "id": hl_active_uuid,
+                                "native_profile": str(hl_profile.resolve()),
+                                "transcript_link": str(hl_native_active),
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        hl_hist,
+                        json.dumps(
+                            {
+                                "id": hl_hist_uuid,
+                                "native_profile": str(hl_profile.resolve()),
+                                "transcript_link": str(hl_native_hist),
+                            }
+                        )
+                        + "\n",
+                    )
+                    prev_claude_cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+                    os.environ["CLAUDE_CONFIG_DIR"] = str(hl_profile)
+                    try:
+                        ClaudeCodeAgentRuntime.snapshot_portable_storage(hl_sess)
+                        ClaudeCodeAgentRuntime.reconcile_relocated_storage(hl_sess)
+                        hl_hist_after = json.loads(hl_hist.read_text(encoding="utf-8").strip())
+                        if not hl_rec.is_file() or hl_hist_after.get("transcript_link") != str(
+                            hl_native_hist
+                        ):
+                            raise AssertionError(
+                                f"Expected same-machine Claude hardlink session & history links to survive reconcile: active={hl_rec.is_file()}, hist={hl_hist_after!r}"
+                            )
+                        hl_copy_sess = machine_c_outputs / "claude-hardlink-copy"
+                        shutil.copytree(hl_sess, hl_copy_sess)
+                        ClaudeCodeAgentRuntime.reconcile_relocated_storage(hl_copy_sess)
+                        hl_copy_rec = ClaudeCodeAgentRuntime.member_file_path(
+                            hl_copy_sess, "explorers", "explorer-1", ".session"
+                        )
+                        hl_copy_hist_lines = [
+                            json.loads(line)
+                            for line in hl_copy_rec.with_suffix(".history-sessions")
+                            .read_text(encoding="utf-8")
+                            .splitlines()
+                            if line.strip()
+                        ]
+                        if (
+                            hl_copy_rec.exists()
+                            or any("transcript_link" in row for row in hl_copy_hist_lines)
+                            or not hl_native_active.is_file()
+                        ):
+                            raise AssertionError(
+                                f"Expected copied Claude hardlink session (new inode) to archive `.session` & strip `transcript_link` without touching live hardlink: copy_rec={hl_copy_rec.exists()}, hist={hl_copy_hist_lines!r}"
+                            )
+                        # After same-host copy + reconcile, `snapshot_portable_storage(hl_copy_sess)`
+                        # must NEVER pull live evolving subagent JSONLs or Windows hardlinked root
+                        # transcripts from `hl_sess`'s host profile into `hl_copy_sess`.
+                        hl_copy_wf_record = json.loads(
+                            (hl_copy_sess / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                        )
+                        hl_copy_wf_record["session_name"] = "claude-hardlink-copy"
+                        write_private_text(
+                            hl_copy_sess / "runtime" / "workflow.json",
+                            json.dumps(hl_copy_wf_record) + "\n",
+                        )
+                        write_private_text(
+                            hl_copy_sess / "runtime" / ".host-location.json",
+                            json.dumps(
+                                {"host_location": f"{current_host_name}:{hl_copy_sess.resolve()}"}
+                            )
+                            + "\n",
+                        )
+                        ClaudeCodeAgentRuntime.snapshot_portable_storage(hl_sess)
+                        hl_copy_owned_active = (
+                            hl_copy_rec.parent
+                            / "projects"
+                            / "agents"
+                            / hl_copy_rec.stem
+                            / f"{hl_active_uuid}.jsonl"
+                        )
+                        hl_copy_subagent = (
+                            hl_copy_rec.parent
+                            / "projects"
+                            / "agents"
+                            / hl_copy_rec.stem
+                            / hl_active_uuid
+                            / "subagents"
+                            / "agent-1.jsonl"
+                        )
+                        live_extra_turn = (
+                            json.dumps(
+                                {
+                                    "type": "assistant",
+                                    "message": {
+                                        "id": "msg_live_only",
+                                        "model": "claude-opus-4-6",
+                                        "usage": {"input_tokens": 900, "output_tokens": 100},
+                                    },
+                                }
+                            )
+                            + "\n"
+                        )
+                        with hl_owned_active.open("a", encoding="utf-8") as live_fh:
+                            live_fh.write(live_extra_turn)
+                        write_private_text(
+                            hl_subagent_dir / "agent-1.jsonl",
+                            turn1_claude + live_extra_turn,
+                        )
+                        write_private_text(
+                            hl_subagent_dir / "agent-2-live-only.jsonl",
+                            live_extra_turn,
+                        )
+                        ClaudeCodeAgentRuntime.snapshot_portable_storage(hl_copy_sess)
+                        hl_copy_subagent_2 = hl_copy_subagent.parent / "agent-2-live-only.jsonl"
+                        if (
+                            "msg_live_only" in hl_copy_owned_active.read_text(encoding="utf-8")
+                            or (
+                                hl_copy_subagent.is_file()
+                                and "msg_live_only" in hl_copy_subagent.read_text(encoding="utf-8")
+                            )
+                            or hl_copy_subagent_2.exists()
+                        ):
+                            raise AssertionError(
+                                "Expected `ClaudeCodeAgentRuntime.snapshot_portable_storage` on a same-host copied session never to contaminate root or subagent transcripts from the live original."
+                            )
+                        await ClaudeCodeAgentRuntime.remove_workflow_storage(hl_sess)
+                        if (
+                            hl_native_active.exists()
+                            or hl_native_hist.exists()
+                            or (hl_native_active.parent / hl_active_uuid).exists()
+                        ):
+                            raise AssertionError(
+                                f"Expected `ClaudeCodeAgentRuntime.remove_workflow_storage` to unlink hardlinked transcripts and remove `subagent_root`: active={hl_native_active.exists()}, hist={hl_native_hist.exists()}, sub={hl_subagent_dir.exists()}"
+                            )
+
+                        # Pre-marker same-host Claude copy (no `.host-location.json`, symlinked
+                        # native link pointing into original session) must be detected as relocated,
+                        # and Windows/POSIX `<file.py>:<Class>` specs must not truncate on `:`.
+                        from forersi.workflow_runtimes.loader import load_workflow_class
+                        from forersi.workflow_runtimes.session_location import (
+                            detect_unmarked_session_relocation,
+                            is_relocated_session_directory,
+                            rebase_workflow_spec,
+                        )
+
+                        multi_class_workflow_source = (
+                            "from forersi import TaskDefaultWorkflow\n\n"
+                            "class AlphaWorkflow(TaskDefaultWorkflow):\n"
+                            "    workflow_name = 'alpha-e2e'\n\n"
+                            "class BetaWorkflow(TaskDefaultWorkflow):\n"
+                            "    workflow_name = 'beta-e2e'\n"
+                        )
+                        local_custom_wf_py = port_root / "standalone_custom_wf.py"
+                        write_private_text(local_custom_wf_py, multi_class_workflow_source)
+                        spec_check_sess = machine_a_outputs / "spec-check-sess"
+                        portable_custom_wf = (
+                            spec_check_sess / "runtime" / "portable_workflow" / "workflow.py"
+                        )
+                        write_private_text(portable_custom_wf, multi_class_workflow_source)
+                        sibling_custom_wf = (
+                            machine_a_outputs
+                            / "owner-wf-sess"
+                            / "workspaces"
+                            / "2-cand"
+                            / "workflow.py"
+                        )
+                        write_private_text(sibling_custom_wf, multi_class_workflow_source)
+                        rebased_class_spec = rebase_workflow_spec(
+                            r"C:\machine_a\outputs\spec-check-sess\runtime\portable_workflow\workflow.py:BetaWorkflow",
+                            fallback_workflow_name="task-default",
+                            session_root=spec_check_sess.resolve(),
+                            output_root=machine_a_outputs.resolve(),
+                        )
+                        rebased_prefer_portable_spec = rebase_workflow_spec(
+                            "/machine-a/custom_wf/workflow.py:BetaWorkflow",
+                            fallback_workflow_name="task-default",
+                            session_root=spec_check_sess.resolve(),
+                            output_root=machine_a_outputs.resolve(),
+                            prefer_portable=True,
+                        )
+                        rebased_sibling_spec = rebase_workflow_spec(
+                            r"C:\machine_a\outputs\owner-wf-sess\workspaces\2-cand\workflow.py:BetaWorkflow",
+                            fallback_workflow_name="task-default",
+                            session_root=spec_check_sess.resolve(),
+                            output_root=machine_a_outputs.resolve(),
+                            prefer_portable=False,
+                        )
+                        rebased_dir_class_spec = rebase_workflow_spec(
+                            "/old-sess/runtime/portable_workflow:BetaWorkflow",
+                            fallback_workflow_name="task-default",
+                            session_root=spec_check_sess.resolve(),
+                            output_root=machine_a_outputs.resolve(),
+                        )
+                        loaded_portable_cls = load_workflow_class(rebased_prefer_portable_spec)
+                        loaded_sibling_cls = load_workflow_class(rebased_sibling_spec)
+                        if (
+                            detect_unmarked_session_relocation(
+                                spec_check_sess,
+                                {"workflow_spec": f"{local_custom_wf_py.resolve()}:BetaWorkflow"},
+                            )
+                            or not detect_unmarked_session_relocation(
+                                spec_check_sess,
+                                {"workflow_spec": "/old-sess/runtime/portable_workflow:BetaWorkflow"},
+                            )
+                            or rebased_class_spec
+                            != f"{portable_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_prefer_portable_spec
+                            != f"{portable_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_sibling_spec
+                            != f"{sibling_custom_wf.resolve()}:BetaWorkflow"
+                            or rebased_dir_class_spec
+                            != f"{portable_custom_wf.resolve()}:BetaWorkflow"
+                            or loaded_portable_cls.workflow_name != "beta-e2e"
+                            or loaded_sibling_cls.workflow_name != "beta-e2e"
+                        ):
+                            raise AssertionError(
+                                f"Expected Windows/POSIX `<file.py>:<Class>` workflow specs to preserve drive letters, class suffixes, and multi-class loading: internal={rebased_class_spec!r}, portable={rebased_prefer_portable_spec!r}, sibling={rebased_sibling_spec!r}, dir_class={rebased_dir_class_spec!r}"
+                            )
+
+                        pre_marker_orig = machine_a_outputs / "claude-premarker-orig"
+                        pre_marker_copy = machine_c_outputs / "claude-premarker-orig"
+                        pre_marker_uuid = "99999999-1111-4222-8333-444444444409"
+                        pre_marker_rec = ClaudeCodeAgentRuntime.member_file_path(
+                            pre_marker_orig, "explorers", "explorer-1", ".session"
+                        )
+                        pre_marker_owned = (
+                            pre_marker_rec.parent
+                            / "projects"
+                            / "agents"
+                            / pre_marker_rec.stem
+                            / f"{pre_marker_uuid}.jsonl"
+                        )
+                        write_private_text(pre_marker_owned, turn1_claude)
+                        pre_marker_link = (
+                            hl_profile / "projects" / "pre-slug" / f"{pre_marker_uuid}.jsonl"
+                        )
+                        pre_marker_link.parent.mkdir(parents=True, exist_ok=True)
+                        pre_marker_link.symlink_to(pre_marker_owned.resolve())
+                        write_private_text(
+                            pre_marker_orig / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "claude-premarker-orig",
+                                    "workflow_name": "task-default",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            pre_marker_rec,
+                            json.dumps(
+                                {
+                                    "id": pre_marker_uuid,
+                                    "native_profile": str(hl_profile.resolve()),
+                                    "transcript_link": str(pre_marker_link),
+                                }
+                            )
+                            + "\n",
+                        )
+                        shutil.copytree(pre_marker_orig, pre_marker_copy)
+                        if is_relocated_session_directory(
+                            pre_marker_orig
+                        ) or not is_relocated_session_directory(pre_marker_copy):
+                            raise AssertionError(
+                                "Expected pre-marker same-host Claude symlink copy to be detected as relocated while original stays owned."
+                            )
+                        pre_marker_link.unlink(missing_ok=True)
+                    finally:
+                        if prev_claude_cfg is None:
+                            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+                        else:
+                            os.environ["CLAUDE_CONFIG_DIR"] = prev_claude_cfg
+
+                    codex_mig_sess = machine_c_outputs / "codex-migrated-delete-sess"
+                    codex_mig_home = codex_mig_sess / "runtime" / "harnesses" / "codex"
+                    codex_mig_home.mkdir(parents=True, exist_ok=True)
+                    codex_mig_tid = "01999999-2222-7333-8444-555555555501"
+                    codex_mig_sub_tid = "01999999-2222-7333-8444-555555555502"
+                    # Test deletion via an unresolved symlinked path (`sym_out / name`) when SQLite
+                    # persisted the resolved path (simulating macOS `/tmp` -> `/private/tmp`).
+                    codex_sym_parent = port_root / "codex-sym-outputs"
+                    if os.name != "nt":
+                        os.symlink(machine_c_outputs, codex_sym_parent)
+                        codex_delete_target = codex_sym_parent / "codex-migrated-delete-sess"
+                    else:
+                        codex_delete_target = codex_mig_sess
+                    with open_thread_index() as mig_idx:
+                        mig_idx.execute(
+                            "INSERT OR REPLACE INTO codex_thread_history "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(codex_mig_sess.resolve()),
+                                "member-explorers-explorer-1.id",
+                                codex_mig_tid,
+                                str(codex_mig_home.resolve()),
+                                str(codex_mig_home.resolve()),
+                                None,
+                            ),
+                        )
+                        mig_idx.execute(
+                            "INSERT OR REPLACE INTO codex_subagent_threads "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(codex_mig_sess.resolve()),
+                                "member-explorers-explorer-1.id",
+                                codex_mig_sub_tid,
+                                str(codex_mig_home.resolve()),
+                                str(codex_mig_home.resolve()),
+                                None,
+                            ),
+                        )
+                    fake_bin_dir = port_root / "fake-codex-bin"
+                    fake_bin_dir.mkdir(parents=True, exist_ok=True)
+                    codex_spawn_sentinel = port_root / "codex-app-server-spawned.flag"
+                    fake_codex_exe = fake_bin_dir / ("codex.cmd" if os.name == "nt" else "codex")
+                    if os.name == "nt":
+                        write_private_text(
+                            fake_codex_exe,
+                            f'@echo spawned>"{codex_spawn_sentinel}"\r\n@exit /b 99\r\n',
+                        )
+                    else:
+                        write_private_text(
+                            fake_codex_exe,
+                            f'#!/bin/sh\necho spawned > "{codex_spawn_sentinel}"\nexit 99\n',
+                        )
+                        fake_codex_exe.chmod(0o755)
+                    prev_path_env = os.environ.get("PATH", "")
+                    os.environ["PATH"] = f"{fake_bin_dir}{os.pathsep}{prev_path_env}"
+                    try:
+                        await CodexAgentRuntime.remove_workflow_storage(codex_delete_target)
+                    finally:
+                        os.environ["PATH"] = prev_path_env
+                    with open_thread_index() as mig_idx:
+                        remaining_mig = (
+                            mig_idx.execute(
+                                "SELECT COUNT(*) FROM codex_thread_history WHERE workflow = ?",
+                                (str(codex_mig_sess.resolve()),),
+                            ).fetchone()[0]
+                            + mig_idx.execute(
+                                "SELECT COUNT(*) FROM codex_subagent_threads WHERE workflow = ?",
+                                (str(codex_mig_sess.resolve()),),
+                            ).fetchone()[0]
+                        )
+                    if remaining_mig != 0 or codex_spawn_sentinel.exists():
+                        raise AssertionError(
+                            f"Expected migrated Codex `remove_workflow_storage` to clean SQLite rows without spawning `CodexAppServer`: remaining={remaining_mig}, spawned={codex_spawn_sentinel.exists()}"
+                        )
+
+                    # Same-host copied Codex session must NEVER overwrite its local rollout snapshot
+                    # or stream the original live session's `$CODEX_HOME` rollout via SSH responder
+                    # (including pre-marker copies without `.host-location.json` whose `working_directory`
+                    # still exists on the remote host).
+                    from forersi.sessions.remote_responder import (
+                        collect_codex_virtual_entries,
+                        is_remote_relocated_session_directory,
+                        reconcile_remote_workflow_record,
+                        should_sync_relative_path,
+                    )
+
+                    codex_iso_home = port_root / "codex-iso-home"
+                    codex_orig_sess = machine_a_outputs / "codex-iso-orig"
+                    codex_copy_sess = machine_c_outputs / "codex-iso-copy"
+                    codex_iso_tid = "01999999-3333-7444-8555-666666666601"
+                    codex_iso_rollout_name = f"rollout-2026-01-01T00-00-01-{codex_iso_tid}.jsonl"
+                    codex_orig_rollout_v1 = (
+                        '{"type":"turn_context","payload":{"model":"gpt-5.4"}}\n'
+                        '{"timestamp":"2026-01-01T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":200,"total_tokens":500}}}}\n'
+                    )
+                    codex_orig_rollout_v2 = (
+                        codex_orig_rollout_v1
+                        + '{"timestamp":"2026-01-01T00:00:09Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":700,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":200,"total_tokens":900}}}}\n'
+                    )
+                    write_private_text(
+                        codex_orig_sess / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "codex-iso-orig",
+                                "workflow_name": "task-default",
+                                "state": "running",
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        codex_orig_sess / "runtime" / ".host-location.json",
+                        json.dumps(
+                            {"host_location": f"{current_host_name}:{codex_orig_sess.resolve()}"}
+                        )
+                        + "\n",
+                    )
+                    codex_orig_sub = codex_orig_sess / "subworkflows" / "sidecar-watchdog"
+                    codex_iso_sub_tid = "01999999-3333-7444-8555-666666666602"
+                    codex_sub_rollout_name = (
+                        f"rollout-2026-01-01T00-00-03-{codex_iso_sub_tid}.jsonl"
+                    )
+                    write_private_text(
+                        codex_orig_sub / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "sidecar-watchdog",
+                                "workflow_name": "sidecar-watchdog",
+                                "state": "running",
+                            }
+                        )
+                        + "\n",
+                    )
+                    write_private_text(
+                        CodexAgentRuntime.member_file_path(
+                            codex_orig_sub, "auditors", "auditor-1", ".id"
+                        ),
+                        f"{codex_iso_sub_tid}\n",
+                    )
+                    write_private_text(
+                        codex_iso_home / "sessions" / codex_sub_rollout_name,
+                        codex_orig_rollout_v1,
+                    )
+                    write_private_text(
+                        CodexAgentRuntime.member_file_path(
+                            codex_orig_sess, "explorers", "explorer-1", ".id"
+                        ),
+                        f"{codex_iso_tid}\n",
+                    )
+                    write_private_text(
+                        codex_iso_home / "sessions" / codex_iso_rollout_name,
+                        codex_orig_rollout_v1,
+                    )
+                    with open_thread_index() as iso_idx:
+                        iso_idx.execute(
+                            "INSERT OR REPLACE INTO codex_threads "
+                            "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (
+                                str(codex_orig_sess.resolve()),
+                                "member-explorers-explorer-1.id",
+                                codex_iso_tid,
+                                str(codex_iso_home),
+                                str(codex_iso_home),
+                                None,
+                            ),
+                        )
+                    prev_codex_home_env = os.environ.get("CODEX_HOME")
+                    os.environ["CODEX_HOME"] = str(codex_iso_home)
+                    try:
+                        CodexAgentRuntime.snapshot_portable_storage(codex_orig_sess)
+                        CodexAgentRuntime.snapshot_portable_storage(codex_orig_sub)
+                        shutil.copytree(codex_orig_sess, codex_copy_sess)
+                        # Also test an unrebased same-name copy (`/machine_c/codex-iso-orig`) +
+                        # its `subworkflows/sidecar-watchdog` where `.host-location.json` still
+                        # points at `machine_a` (even though `session_name == folder.name`).
+                        codex_same_name_copy = machine_c_outputs / "codex-iso-orig"
+                        shutil.copytree(codex_orig_sess, codex_same_name_copy)
+                        write_private_text(
+                            codex_copy_sess / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "codex-iso-copy",
+                                    "workflow_name": "task-default",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            codex_copy_sess / "runtime" / ".host-location.json",
+                            json.dumps(
+                                {
+                                    "host_location": f"{current_host_name}:{codex_copy_sess.resolve()}"
+                                }
+                            )
+                            + "\n",
+                        )
+                        CodexAgentRuntime.reconcile_relocated_storage(codex_copy_sess)
+                        # Live original grows in `$CODEX_HOME` (both root and subworkflow):
+                        write_private_text(
+                            codex_iso_home / "sessions" / codex_iso_rollout_name,
+                            codex_orig_rollout_v2,
+                        )
+                        write_private_text(
+                            codex_iso_home / "sessions" / codex_sub_rollout_name,
+                            codex_orig_rollout_v2,
+                        )
+                        CodexAgentRuntime.snapshot_portable_storage(codex_copy_sess)
+                        CodexAgentRuntime.snapshot_portable_storage(codex_same_name_copy)
+                        copy_mirrored_rollout = (
+                            codex_copy_sess
+                            / "runtime"
+                            / "harnesses"
+                            / "codex"
+                            / "sessions"
+                            / codex_iso_rollout_name
+                        )
+                        same_name_rollout = (
+                            codex_same_name_copy
+                            / "runtime"
+                            / "harnesses"
+                            / "codex"
+                            / "sessions"
+                            / codex_iso_rollout_name
+                        )
+                        same_name_sub_rollout = (
+                            codex_same_name_copy
+                            / "subworkflows"
+                            / "sidecar-watchdog"
+                            / "runtime"
+                            / "harnesses"
+                            / "codex"
+                            / "sessions"
+                            / codex_sub_rollout_name
+                        )
+                        remote_copy_rollouts, _ = collect_codex_virtual_entries(codex_copy_sess, {})
+                        remote_same_name_rollouts, _ = collect_codex_virtual_entries(
+                            codex_same_name_copy, {}
+                        )
+                        expected_virtual_key = (
+                            f"runtime/harnesses/codex/sessions/{codex_iso_rollout_name}"
+                        )
+                        expected_sub_virtual_key = f"subworkflows/sidecar-watchdog/runtime/harnesses/codex/sessions/{codex_sub_rollout_name}"
+                        if (
+                            "900" in copy_mirrored_rollout.read_text(encoding="utf-8")
+                            or "900" in same_name_rollout.read_text(encoding="utf-8")
+                            or remote_copy_rollouts.get(expected_virtual_key)
+                            != copy_mirrored_rollout
+                            or remote_same_name_rollouts.get(expected_virtual_key)
+                            != same_name_rollout
+                            or remote_same_name_rollouts.get(expected_sub_virtual_key)
+                            != same_name_sub_rollout
+                        ):
+                            raise AssertionError(
+                                f"Expected same-host copied Codex root and subworkflow sessions to stay isolated from live original `$CODEX_HOME` rollouts: copy={remote_copy_rollouts!r}, same_name={remote_same_name_rollouts!r}"
+                            )
+                        for excluded_dir in (
+                            "pending_audit_baseline",
+                            "portable_workflow",
+                            "portable_active_workflow",
+                            "ephemeral_subagents",
+                        ):
+                            if should_sync_relative_path(
+                                ("runtime", "workflow", excluded_dir, "x.json")
+                            ):
+                                raise AssertionError(
+                                    f"Expected SSH responder to exclude non-UI snapshot dir {excluded_dir!r}."
+                                )
+
+                        # Pre-marker same-host remote copy (no `.host-location.json`, same folder
+                        # name, existing `working_directory`, `lineage.sqlite3` pointing to source
+                        # workspace): remote responder must classify as relocated (`stopped`) and
+                        # isolate Codex rollouts away from `$CODEX_HOME`.
+                        unmarked_orig = machine_a_outputs / "unmarked-ssh-sess"
+                        unmarked_copy = machine_c_outputs / "unmarked-ssh-sess"
+                        unmarked_tid = "01999999-3333-7444-8555-666666666609"
+                        unmarked_rollout_name = f"rollout-2026-01-01T00-00-08-{unmarked_tid}.jsonl"
+                        ExplorationPool(unmarked_orig).add(
+                            ExplorationItem(
+                                exploration_id="1",
+                                name="Branch 1",
+                                description="Branch workspace",
+                                code_workspace_path=str(
+                                    (unmarked_orig / "workspaces" / "1-branch").resolve()
+                                ),
+                                status="mature",
+                            ),
+                            task_revision_number=1,
+                        )
+                        (unmarked_orig / "workspaces" / "1-branch").mkdir(
+                            parents=True, exist_ok=True
+                        )
+                        unmarked_record = {
+                            "session_name": "unmarked-ssh-sess",
+                            "workflow_name": "task-default",
+                            "working_directory": str(port_root.resolve()),
+                            "state": "running",
+                            "pid": os.getpid(),
+                        }
+                        write_private_text(
+                            unmarked_orig / "runtime" / "workflow.json",
+                            json.dumps(unmarked_record) + "\n",
+                        )
+                        write_private_text(
+                            CodexAgentRuntime.member_file_path(
+                                unmarked_orig, "explorers", "explorer-1", ".id"
+                            ),
+                            f"{unmarked_tid}\n",
+                        )
+                        write_private_text(
+                            unmarked_orig
+                            / "runtime"
+                            / "harnesses"
+                            / "codex"
+                            / "sessions"
+                            / unmarked_rollout_name,
+                            codex_orig_rollout_v1,
+                        )
+                        write_private_text(
+                            codex_iso_home / "sessions" / unmarked_rollout_name,
+                            codex_orig_rollout_v2,
+                        )
+                        shutil.copytree(unmarked_orig, unmarked_copy)
+                        unmarked_reconciled, unmarked_state, _ = reconcile_remote_workflow_record(
+                            unmarked_record,
+                            session_directory=unmarked_copy,
+                        )
+                        unmarked_remote_rollouts, _ = collect_codex_virtual_entries(
+                            unmarked_copy, {}
+                        )
+                        expected_unmarked_local = (
+                            unmarked_copy
+                            / "runtime"
+                            / "harnesses"
+                            / "codex"
+                            / "sessions"
+                            / unmarked_rollout_name
+                        )
+                        if (
+                            is_remote_relocated_session_directory(unmarked_orig, unmarked_record)
+                            or not is_remote_relocated_session_directory(
+                                unmarked_copy, unmarked_record
+                            )
+                            or unmarked_state != "stopped"
+                            or unmarked_reconciled.get("state") != "stopped"
+                            or unmarked_remote_rollouts.get(
+                                f"runtime/harnesses/codex/sessions/{unmarked_rollout_name}"
+                            )
+                            != expected_unmarked_local
+                        ):
+                            raise AssertionError(
+                                f"Expected pre-marker remote copy to be detected as relocated (`stopped`) and stay isolated from `$CODEX_HOME`: state={unmarked_state!r}, rollouts={unmarked_remote_rollouts!r}"
+                            )
+
+                        # Keep `remote_responder.py` strictly compatible with Python 3.8+ hosts.
+                        import ast as py_ast
+                        import inspect as py_inspect
+
+                        import forersi.sessions.remote_responder as remote_responder_mod
+
+                        responder_tree = py_ast.parse(
+                            py_inspect.getsource(remote_responder_mod),
+                            feature_version=(3, 8),
+                        )
+                        forbidden_py39_attrs = {
+                            "removeprefix",
+                            "removesuffix",
+                            "is_relative_to",
+                            "readlink",
+                            "hardlink_to",
+                            "with_stem",
+                        }
+                        py39_hits = [
+                            (node.lineno, node.attr)
+                            for node in py_ast.walk(responder_tree)
+                            if isinstance(node, py_ast.Attribute)
+                            and node.attr in forbidden_py39_attrs
+                        ]
+                        if py39_hits:
+                            raise AssertionError(
+                                f"remote_responder.py must stay Python 3.8+ compatible; found Python 3.9+ attributes: {py39_hits!r}"
+                            )
+
+                        # Live un-relocated pre-marker remote sessions using DevContainer
+                        # `/workspaces/<repo>/task.md`, `/shared/task.md`, or Layer-2 outer RSI
+                        # `/outer-rsi/workspaces/1-evolved` workflow specs must NOT false-positive
+                        # as relocated.
+                        devcontainer_task = port_root / "workspaces" / "my-repo" / "task.md"
+                        shared_task = port_root / "home-user" / "shared" / "task.md"
+                        outer_rsi_wf_dir = port_root / "outer-rsi" / "workspaces" / "1-evolved"
+                        write_private_text(devcontainer_task, "# DevContainer Task\n")
+                        write_private_text(shared_task, "# Shared Task\n")
+                        write_private_text(
+                            outer_rsi_wf_dir / "workflow.py",
+                            "from forersi import TaskDefaultWorkflow\n\n"
+                            "class OuterRsiEvolved(TaskDefaultWorkflow):\n"
+                            "    workflow_name = 'outer-rsi-evolved'\n",
+                        )
+                        live_outer_ref_sess = machine_a_outputs / "live-outer-ref-sess"
+                        live_outer_record = {
+                            "session_name": "live-outer-ref-sess",
+                            "workflow_name": "task-default",
+                            "workflow_spec": str((outer_rsi_wf_dir / "workflow.py").resolve()),
+                            "task": str(devcontainer_task.resolve()),
+                            "working_directory": str(port_root.resolve()),
+                            "state": "running",
+                            "pid": os.getpid(),
+                        }
+                        write_private_text(
+                            live_outer_ref_sess / "runtime" / "workflow.json",
+                            json.dumps(live_outer_record) + "\n",
+                        )
+                        write_private_text(
+                            live_outer_ref_sess / "runtime" / "active_workflow.json",
+                            json.dumps(
+                                {
+                                    "status": "active",
+                                    "workflow_dir": str(outer_rsi_wf_dir.resolve()),
+                                    "host_workflow_spec": str(
+                                        (outer_rsi_wf_dir / "workflow.py").resolve()
+                                    ),
+                                }
+                            )
+                            + "\n",
+                        )
+                        _, live_outer_state, _ = reconcile_remote_workflow_record(
+                            live_outer_record,
+                            session_directory=live_outer_ref_sess,
+                        )
+                        live_shared_task_record = dict(
+                            live_outer_record, task=str(shared_task.resolve())
+                        )
+                        if (
+                            is_remote_relocated_session_directory(
+                                live_outer_ref_sess, live_outer_record
+                            )
+                            or is_remote_relocated_session_directory(
+                                live_outer_ref_sess, live_shared_task_record
+                            )
+                            or live_outer_state != "running"
+                        ):
+                            raise AssertionError(
+                                f"Expected live remote sessions using DevContainer `/workspaces/`, `/shared/`, or outer RSI workspace specs to remain non-relocated (`running`), got state={live_outer_state!r}"
+                            )
+
+                        # In-session `<session>/workspaces/<leaf>` workflow specs and overlays must
+                        # rebase cleanly on both same-host copy+rename and cross-machine move+rename
+                        # instead of staying pinned to the source session or unlinking active_workflow.json.
+                        in_sess_a = machine_a_outputs / "in-sess-wf-a"
+                        in_sess_a_wf = in_sess_a / "workspaces" / "2-evolved"
+                        write_private_text(
+                            in_sess_a_wf / "workflow.py",
+                            "from forersi import TaskDefaultWorkflow\n\n"
+                            "class InSessionEvolvedWorkflow(TaskDefaultWorkflow):\n"
+                            "    workflow_name = 'in-session-evolved'\n",
+                        )
+                        write_private_text(
+                            in_sess_a / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "in-sess-wf-a",
+                                    "workflow_name": "in-session-evolved",
+                                    "workflow_spec": str((in_sess_a_wf / "workflow.py").resolve()),
+                                    "working_directory": str(port_root.resolve()),
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            in_sess_a / "runtime" / "active_workflow.json",
+                            json.dumps(
+                                {
+                                    "status": "active",
+                                    "workflow_dir": str(in_sess_a_wf.resolve()),
+                                    "host_workflow_spec": str(
+                                        (in_sess_a_wf / "workflow.py").resolve()
+                                    ),
+                                }
+                            )
+                            + "\n",
+                        )
+                        sibling_ref_a = machine_a_outputs / "sibling-ref-co-copy"
+                        sibling_ref_c = machine_c_outputs / "sibling-ref-co-copy"
+                        write_private_text(
+                            sibling_ref_a / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "sibling-ref-co-copy",
+                                    "workflow_name": "task-default",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        shutil.copytree(sibling_ref_a, sibling_ref_c)
+                        in_sess_a_record_path = in_sess_a / "runtime" / "workflow.json"
+                        in_sess_a_record_payload = json.loads(
+                            in_sess_a_record_path.read_text(encoding="utf-8")
+                        )
+                        in_sess_a_record_payload["references"] = [
+                            {
+                                "name": "sibling-ref-co-copy",
+                                "directory": str(sibling_ref_a.resolve()),
+                            }
+                        ]
+                        write_private_text(
+                            in_sess_a_record_path,
+                            json.dumps(in_sess_a_record_payload) + "\n",
+                        )
+                        write_private_text(
+                            in_sess_a / "runtime" / ".watchdog-audit-active",
+                            json.dumps(
+                                {
+                                    "pid": 999999,
+                                    "target_session": str(in_sess_a.resolve()),
+                                    "had_workflow_switch": False,
+                                }
+                            )
+                            + "\n",
+                        )
+                        in_sess_b = machine_c_outputs / "in-sess-wf-b"
+                        shutil.copytree(in_sess_a, in_sess_b)
+                        expected_b_dir = (in_sess_b / "workspaces" / "2-evolved").resolve()
+                        pre_rebase_conflicts = WorkflowRunner.conflicting_new_session_options(
+                            in_sess_b / "runtime" / "workflow.json",
+                            WorkflowConfig(
+                                workflow_name=str((expected_b_dir / "workflow.py").resolve()),
+                                references=(str(sibling_ref_c.resolve()),),
+                            ),
+                            {"--workflow", "--reference"},
+                            reference_output_dir=machine_c_outputs,
+                        )
+                        if pre_rebase_conflicts:
+                            raise AssertionError(
+                                f"Expected pre-materialization `conflicting_new_session_options` to accept rebased `--workflow` and co-copied sibling `--reference` on renamed copy: conflicts={pre_rebase_conflicts!r}"
+                            )
+                        rebase_relocated_session_directory(
+                            in_sess_b,
+                            output_dir=machine_c_outputs,
+                            cache_dir=port_root / "machine-c-cache",
+                        )
+                        # Copied foreign `.watchdog-audit-active` (`had_workflow_switch: False`)
+                        # must be cleaned by its single owner (`reconcile_watchdog_audit_marker`)
+                        # without unlinking a fresh `.workflow-switch` placed in the relocated copy.
+                        from forersi.workflows.sidecar.watchdog import SidecarWatchdogWorkflow
+                        from forersi.workflows.sidecar.watchdog.agents.auditor import (
+                            audit_marker as port_watchdog_marker,
+                        )
+                        from forersi.workflows.sidecar.watchdog.agents.auditor import (
+                            baseline_snapshot as port_watchdog_baseline,
+                        )
+
+                        fresh_switch_b = in_sess_b / "runtime" / ".workflow-switch"
+                        write_private_text(fresh_switch_b, f"{expected_b_dir}\n")
+                        audit_live_b, audit_sidecar_b = (
+                            port_watchdog_marker.reconcile_watchdog_audit_marker(in_sess_b)
+                        )
+                        in_sess_b_record = json.loads(
+                            (in_sess_b / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                        )
+                        in_sess_b_active = json.loads(
+                            (in_sess_b / "runtime" / "active_workflow.json").read_text(
+                                encoding="utf-8"
+                            )
+                        )
+                        if (
+                            in_sess_b_record.get("workflow_spec")
+                            != str((expected_b_dir / "workflow.py").resolve())
+                            or in_sess_b_active.get("workflow_dir") != str(expected_b_dir)
+                            or audit_live_b
+                            or audit_sidecar_b is not None
+                            or (in_sess_b / "runtime" / ".watchdog-audit-active").exists()
+                            or not fresh_switch_b.is_file()
+                        ):
+                            raise AssertionError(
+                                f"Expected same-host copy+rename to rebase in-session workspace workflow/overlay and clean foreign `.watchdog-audit-active` without deleting fresh `.workflow-switch`: record={in_sess_b_record!r}, active={in_sess_b_active!r}, switch_exists={fresh_switch_b.is_file()}"
+                            )
+                        fresh_switch_b.unlink(missing_ok=True)
+
+                        # Relocated orphan Watchdog rollback on a same-host copy must roll back
+                        # in-session edits cleanly while NEVER clobbering external `#0` repos
+                        # outside the copied session directory.
+                        ext_host_repo = port_root / "ext-host-baseline-repo"
+                        ext_host_app = ext_host_repo / "app.py"
+                        write_private_text(ext_host_app, "HOST_V1 = 1\n")
+                        ext_orig_sess = machine_a_outputs / "ext-orphan-orig"
+                        ext_copy_sess = machine_c_outputs / "ext-orphan-copy"
+                        write_private_text(ext_orig_sess / "shared" / "note.txt", "NOTE_V1\n")
+                        ExplorationPool(ext_orig_sess).add(
+                            ExplorationItem(
+                                exploration_id="0",
+                                name="External Baseline",
+                                description="External host repo",
+                                code_workspace_path=str(ext_host_repo.resolve()),
+                                status="mature",
+                            ),
+                            task_revision_number=1,
+                        )
+                        ext_orig_wd_dir = ext_orig_sess / "subworkflows" / "sidecar-watchdog"
+                        ext_orig_wd_wf = SidecarWatchdogWorkflow(
+                            WorkflowConfig(workflow_name="sidecar-watchdog"),
+                            ext_orig_wd_dir,
+                        )
+                        port_watchdog_baseline.ensure_pending_watchdog_baseline(
+                            ext_orig_sess,
+                            review_number=1,
+                            workflow=ext_orig_wd_wf,
+                        )
+                        write_private_text(ext_orig_sess / "shared" / "note.txt", "AUDITOR_DIRTY\n")
+                        write_private_text(ext_host_app, "HOST_LIVE_USER_COMMIT = 2\n")
+                        shutil.copytree(ext_orig_sess, ext_copy_sess)
+                        ext_copy_rolled = (
+                            port_watchdog_baseline.rollback_orphaned_watchdog_baseline(
+                                ext_copy_sess / "subworkflows" / "sidecar-watchdog",
+                                ext_copy_sess,
+                            )
+                        )
+                        if (
+                            not ext_copy_rolled
+                            or (ext_copy_sess / "shared" / "note.txt").read_text(encoding="utf-8")
+                            != "NOTE_V1\n"
+                            or ext_host_app.read_text(encoding="utf-8")
+                            != "HOST_LIVE_USER_COMMIT = 2\n"
+                        ):
+                            raise AssertionError(
+                                f"Expected relocated orphan Watchdog rollback to restore in-session files without clobbering external host repo: rolled={ext_copy_rolled!r}, ext_app={ext_host_app.read_text(encoding='utf-8')!r}"
+                            )
+                        in_sess_c = machine_c_outputs / "in-sess-wf-c"
+                        shutil.copytree(in_sess_a, in_sess_c)
+                        shutil.rmtree(in_sess_a)
+                        rebase_relocated_session_directory(
+                            in_sess_c,
+                            output_dir=machine_c_outputs,
+                            cache_dir=port_root / "machine-c-cache",
+                        )
+                        in_sess_c_active_path = in_sess_c / "runtime" / "active_workflow.json"
+                        in_sess_c_record = json.loads(
+                            (in_sess_c / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                        )
+                        expected_c_dir = (in_sess_c / "workspaces" / "2-evolved").resolve()
+                        if (
+                            not in_sess_c_active_path.is_file()
+                            or json.loads(in_sess_c_active_path.read_text(encoding="utf-8")).get(
+                                "workflow_dir"
+                            )
+                            != str(expected_c_dir)
+                            or in_sess_c_record.get("workflow_spec")
+                            != str((expected_c_dir / "workflow.py").resolve())
+                        ):
+                            raise AssertionError(
+                                f"Expected cross-machine move+rename to preserve and rebase in-session workspace workflow/overlay: record={in_sess_c_record!r}, active_exists={in_sess_c_active_path.is_file()}"
+                            )
+
+                        # Re-relocating an already-bound `--reference` session or calling
+                        # `resolve_saved_config` with explicit `cache_dir` must preserve that
+                        # explicit `cache_dir` instead of overwriting it with `output_root.parent/cache`.
+                        explicit_ref_cache = (port_root / "explicit-ref-cache").resolve()
+                        explicit_ref_cache.mkdir(parents=True, exist_ok=True)
+                        bound_ref_parent = port_root / "tmp-ref-root"
+                        bound_ref_dir = bound_ref_parent / "bound-ref-cache-sess"
+                        write_private_text(
+                            bound_ref_dir / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "bound-ref-cache-sess",
+                                    "workflow_name": "task-default",
+                                    "cache_dir": "/foreign/nonexistent/cache",
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        bind_session_storage("bound-ref-cache-sess", bound_ref_parent)
+                        try:
+                            WorkflowRunner.resolve_reference_sessions(
+                                ("bound-ref-cache-sess",),
+                                machine_c_outputs,
+                                cache_dir=explicit_ref_cache,
+                            )
+                            rebased_ref_record = json.loads(
+                                (bound_ref_dir / "runtime" / "workflow.json").read_text(
+                                    encoding="utf-8"
+                                )
+                            )
+                            if rebased_ref_record.get("cache_dir") != str(explicit_ref_cache):
+                                raise AssertionError(
+                                    f"Expected re-relocated bound `--reference` session to adopt explicit cache_dir {explicit_ref_cache}, got {rebased_ref_record.get('cache_dir')!r}"
+                                )
+                            explicit_saved_cache = (port_root / "explicit-saved-cache").resolve()
+                            explicit_saved_cache.mkdir(parents=True, exist_ok=True)
+                            write_private_text(
+                                bound_ref_dir / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "bound-ref-cache-sess",
+                                        "workflow_name": "task-default",
+                                        "cache_dir": "/foreign/nonexistent/cache-2",
+                                        "state": "stopped",
+                                    }
+                                )
+                                + "\n",
+                            )
+                            (bound_ref_dir / "runtime" / ".host-location.json").unlink(
+                                missing_ok=True
+                            )
+                            WorkflowRunner.resolve_saved_config(
+                                bound_ref_dir / "runtime" / "workflow.json",
+                                WorkflowConfig(workflow_name="task-default"),
+                                default_cache_dir=explicit_saved_cache,
+                            )
+                            rebased_saved_record = json.loads(
+                                (bound_ref_dir / "runtime" / "workflow.json").read_text(
+                                    encoding="utf-8"
+                                )
+                            )
+                            if rebased_saved_record.get("cache_dir") != str(explicit_saved_cache):
+                                raise AssertionError(
+                                    f"Expected `resolve_saved_config` to forward `default_cache_dir` into relocation rebase: got {rebased_saved_record.get('cache_dir')!r}"
+                                )
+                        finally:
+                            unbind_session_storage("bound-ref-cache-sess", bound_ref_parent)
+
+                        # Stopping or deleting a session with an active detached host guardian must
+                        # terminate the guardian, settle `workflow.json`, and block unexpected-death
+                        # recovery so `forersi delete` / force-killed `forersi stop` cannot race-revive.
+                        from forersi.utils.process import process_create_time
+                        from forersi.workflow_runtimes.quota_recovery import (
+                            HOST_GUARDIAN_LOCK_NAME,
+                            build_helper_lock_payload,
+                            should_recover_unexpected_host_death,
+                        )
+
+                        guardian_sess = machine_c_outputs / "guardian-stop-race-sess"
+                        dead_host_process = subprocess.Popen(
+                            [sys.executable, "-c", "pass"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        dead_host_created = process_create_time(
+                            psutil.Process(dead_host_process.pid)
+                        )
+                        dead_host_process.wait(timeout=10)
+                        dummy_guardian = subprocess.Popen(
+                            [sys.executable, "-c", "import time; time.sleep(60)"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        try:
+                            write_private_text(
+                                guardian_sess / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "guardian-stop-race-sess",
+                                        "workflow_name": "task-default",
+                                        "auto_resume_on_quota_reset": True,
+                                        "state": "running",
+                                        "pid": dead_host_process.pid,
+                                        "process_created_at": dead_host_created,
+                                    }
+                                )
+                                + "\n",
+                            )
+                            write_private_text(
+                                guardian_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME,
+                                json.dumps(
+                                    build_helper_lock_payload(
+                                        dummy_guardian.pid,
+                                        host_identity=[dead_host_process.pid, dead_host_created],
+                                    )
+                                )
+                                + "\n",
+                            )
+                            await WorkflowRunner.stop_workflow_session(
+                                "guardian-stop-race-sess",
+                                machine_c_outputs,
+                                best_effort=True,
+                            )
+                            dummy_guardian.wait(timeout=5)
+                            settled_guardian_record = json.loads(
+                                (guardian_sess / "runtime" / "workflow.json").read_text(
+                                    encoding="utf-8"
+                                )
+                            )
+                            if (
+                                dummy_guardian.poll() is None
+                                or (guardian_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME).exists()
+                                or settled_guardian_record.get("state") != "stopped"
+                                or "pid" in settled_guardian_record
+                                or should_recover_unexpected_host_death(
+                                    guardian_sess,
+                                    expected_pid=dead_host_process.pid,
+                                    expected_created_at=dead_host_created,
+                                )
+                            ):
+                                raise AssertionError(
+                                    f"Expected `stop_workflow_session(best_effort=True)` to terminate detached guardian, settle `workflow.json`, and block guardian revival: poll={dummy_guardian.poll()!r}, record={settled_guardian_record!r}"
+                                )
+                        finally:
+                            if dummy_guardian.poll() is None:
+                                dummy_guardian.kill()
+                                dummy_guardian.wait(timeout=5)
+
+                        # Disabling `auto_resume_on_quota_reset` via `sync_live_session_record_flags`
+                        # must preserve paused `workflow.json` `mtime` and immediately terminate any
+                        # detached recovery helper, and `copy_portable_directory_atomic` must replace
+                        # existing directories atomically without leaving `.stage-*`/`.previous-*`.
+                        from forersi.workflow_runtimes.session_snapshots import (
+                            copy_portable_directory_atomic,
+                        )
+                        from forersi.workflow_runtimes.task_pool_workflow import (
+                            sync_live_session_record_flags,
+                        )
+
+                        sync_flags_sess = machine_c_outputs / "sync-flags-mtime-sess"
+                        sync_flags_record = sync_flags_sess / "runtime" / "workflow.json"
+                        write_private_text(
+                            sync_flags_record,
+                            json.dumps(
+                                {
+                                    "session_name": "sync-flags-mtime-sess",
+                                    "workflow_name": "task-default",
+                                    "auto_resume_on_quota_reset": True,
+                                    "elastic_slots": False,
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        pinned_epoch = 1_700_000_000.0
+                        os.utime(sync_flags_record, (pinned_epoch, pinned_epoch))
+                        prior_sync_mtime_ns = sync_flags_record.stat().st_mtime_ns
+                        dummy_sync_helper = subprocess.Popen(
+                            [sys.executable, "-c", "import time; time.sleep(60)"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        try:
+                            write_private_text(
+                                sync_flags_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME,
+                                json.dumps(build_helper_lock_payload(dummy_sync_helper.pid)) + "\n",
+                            )
+                            sync_flags_wf = forersi.TaskDefaultWorkflow(
+                                WorkflowConfig(
+                                    workflow_name="task-default",
+                                    auto_resume_on_quota_reset=False,
+                                ),
+                                sync_flags_sess,
+                                cache_directory=port_root / "machine-c-cache",
+                            )
+                            sync_live_session_record_flags(sync_flags_wf)
+                            dummy_sync_helper.wait(timeout=5)
+                            updated_sync_record = json.loads(
+                                sync_flags_record.read_text(encoding="utf-8")
+                            )
+                            if (
+                                updated_sync_record.get("auto_resume_on_quota_reset") is not False
+                                or sync_flags_record.stat().st_mtime_ns != prior_sync_mtime_ns
+                                or dummy_sync_helper.poll() is None
+                                or (sync_flags_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME).exists()
+                            ):
+                                raise AssertionError(
+                                    f"Expected `sync_live_session_record_flags` disable to preserve paused mtime and stop helper immediately: record={updated_sync_record!r}, mtime={sync_flags_record.stat().st_mtime_ns} vs {prior_sync_mtime_ns}, poll={dummy_sync_helper.poll()!r}"
+                                )
+                        finally:
+                            if dummy_sync_helper.poll() is None:
+                                dummy_sync_helper.kill()
+                                dummy_sync_helper.wait(timeout=5)
+
+                        atomic_src = port_root / "atomic-swap-src"
+                        atomic_dst = sync_flags_sess / "runtime" / "portable_workflow"
+                        write_private_text(atomic_src / "workflow.py", "VERSION = 1\n")
+                        copy_portable_directory_atomic(
+                            atomic_src,
+                            atomic_dst,
+                            session_root=sync_flags_sess,
+                            replace_existing=True,
+                            mark_git_pointer=False,
+                        )
+                        write_private_text(atomic_src / "workflow.py", "VERSION = 2\n")
+                        copy_portable_directory_atomic(
+                            atomic_src,
+                            atomic_dst,
+                            session_root=sync_flags_sess,
+                            replace_existing=True,
+                            mark_git_pointer=False,
+                        )
+                        leftover_staging = [
+                            entry.name
+                            for entry in atomic_dst.parent.iterdir()
+                            if entry.name.startswith((".stage-", ".previous-"))
+                        ]
+                        if (
+                            (atomic_dst / "workflow.py").read_text(encoding="utf-8")
+                            != "VERSION = 2\n"
+                            or leftover_staging
+                        ):
+                            raise AssertionError(
+                                f"Expected atomic directory swap to update content cleanly without staging leftovers: leftovers={leftover_staging!r}"
+                            )
+
+                        # Pre-Revision-1 standby host exit must preserve `auto_resume_on_quota_reset`
+                        # toggled externally while the standby session had no saved TaskRevision yet.
+                        from forersi.workflow_runtimes.quota_recovery import (
+                            is_quota_auto_resume_enabled,
+                        )
+
+                        pre_rev1_sess = machine_c_outputs / "pre-rev1-standby-auto-resume"
+                        pre_rev1_record = pre_rev1_sess / "runtime" / "workflow.json"
+                        write_private_text(
+                            pre_rev1_record,
+                            json.dumps(
+                                {
+                                    "session_name": "pre-rev1-standby-auto-resume",
+                                    "workflow_name": "task-default",
+                                    "workflow_spec": "task-default",
+                                    "auto_resume_on_quota_reset": False,
+                                    "elastic_slots": False,
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        set_quota_auto_resume_enabled(pre_rev1_sess, True)
+                        pre_rev1_runner = WorkflowRunner(
+                            forersi.TaskDefaultWorkflow,
+                            WorkflowConfig(
+                                workflow_name="task-default",
+                                auto_resume_on_quota_reset=False,
+                            ),
+                            output_dir=machine_c_outputs,
+                            session_name="pre-rev1-standby-auto-resume",
+                            resume=True,
+                            standby=True,
+                            cache_dir=port_root / "machine-c-cache",
+                        )
+                        pre_rev1_runner.write_session_record(WorkflowState.STOPPED, None)
+                        pre_rev1_after = json.loads(pre_rev1_record.read_text(encoding="utf-8"))
+                        if (
+                            pre_rev1_after.get("auto_resume_on_quota_reset") is not True
+                            or not is_quota_auto_resume_enabled(pre_rev1_sess)
+                        ):
+                            raise AssertionError(
+                                f"Expected pre-Revision-1 standby exit to preserve toggled `auto_resume_on_quota_reset`: record={pre_rev1_after!r}"
+                            )
+
+                        # Regression 1: Same-host copied Antigravity session running `reconcile_relocated_storage`
+                        # and `bind_agy_member_conversations` must NEVER move/delete Session A's live unlinked
+                        # native `brain/<uuid>` directory or create cross-store symlinks for foreign UUIDs.
+                        from forersi.agent_runtimes.antigravity.record_file import (
+                            bind_agy_member_conversations as bind_agy_reloc_conversations,
+                        )
+                        from forersi.agent_runtimes.antigravity.record_file import (
+                            is_link_or_junction as agy_reloc_is_link,
+                        )
+                        from forersi.agent_runtimes.antigravity.record_file import (
+                            link_directory as agy_reloc_link_dir,
+                        )
+                        from forersi.agent_runtimes.antigravity.record_file import (
+                            remove_agy_brain_entry as remove_agy_reloc_brain,
+                        )
+                        from forersi.agent_runtimes.antigravity.runtime import (
+                            AntigravityAgentRuntime as AgyRelocRuntime,
+                        )
+
+                        agy_orig_sess = machine_a_outputs / "agy-samehost-orig"
+                        agy_copy_sess = machine_c_outputs / "agy-samehost-copy"
+                        agy_unlinked_uuid = str(uuid4())
+                        agy_linked_uuid = str(uuid4())
+                        agy_new_copy_uuid = str(uuid4())
+                        agy_native_root = Path.home() / ".gemini"
+                        agy_cli_unlinked_native = (
+                            agy_native_root / "antigravity-cli" / "brain" / agy_unlinked_uuid
+                        )
+                        agy_cli_linked_native = (
+                            agy_native_root / "antigravity-cli" / "brain" / agy_linked_uuid
+                        )
+                        agy_cli_new_copy_native = (
+                            agy_native_root / "antigravity-cli" / "brain" / agy_new_copy_uuid
+                        )
+                        agy_sec_store_root = agy_native_root / "antigravity"
+                        agy_sec_store_created = not agy_sec_store_root.exists()
+                        agy_sec_unlinked_native = agy_sec_store_root / "brain" / agy_unlinked_uuid
+                        agy_sec_linked_native = agy_sec_store_root / "brain" / agy_linked_uuid
+                        agy_sec_new_copy_native = agy_sec_store_root / "brain" / agy_new_copy_uuid
+                        try:
+                            agy_sec_store_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                            write_private_text(
+                                agy_orig_sess / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "agy-samehost-orig",
+                                        "workflow_name": "task-default",
+                                        "workflow_spec": "task-default",
+                                        "state": "stopped",
+                                    }
+                                )
+                                + "\n",
+                            )
+                            agy_orig_member_id = AgyRelocRuntime.member_file_path(
+                                agy_orig_sess, "explorers", "explorer-1", ".id"
+                            )
+                            agy_orig_stem = agy_orig_member_id.stem
+                            write_private_text(agy_orig_member_id, f"{agy_unlinked_uuid}\n")
+                            write_private_text(
+                                agy_orig_member_id.parent / f"{agy_orig_stem}.history-ids",
+                                f"{agy_linked_uuid}\n",
+                            )
+                            # Session A has a live unlinked native brain dir for `agy_unlinked_uuid`
+                            # and a symlinked brain dir in `antigravity-cli` (but NOT `antigravity`)
+                            # for `agy_linked_uuid`.
+                            write_private_text(
+                                agy_cli_unlinked_native
+                                / ".system_generated"
+                                / "logs"
+                                / "transcript.jsonl",
+                                json.dumps({"type": "USER_INPUT", "content": "Session A live"})
+                                + "\n",
+                            )
+                            agy_orig_linked_owned = (
+                                agy_orig_member_id.parent
+                                / "conversations"
+                                / agy_orig_stem
+                                / agy_linked_uuid
+                            )
+                            write_private_text(
+                                agy_orig_linked_owned
+                                / ".system_generated"
+                                / "logs"
+                                / "transcript.jsonl",
+                                json.dumps({"type": "USER_INPUT", "content": "Session A linked"})
+                                + "\n",
+                            )
+                            agy_cli_linked_native.parent.mkdir(
+                                mode=0o700, parents=True, exist_ok=True
+                            )
+                            agy_reloc_link_dir(agy_cli_linked_native, agy_orig_linked_owned)
+                            shutil.copytree(agy_orig_sess, agy_copy_sess)
+                            rebase_relocated_session_directory(
+                                agy_copy_sess,
+                                output_dir=machine_c_outputs,
+                                cache_dir=port_root / "machine-c-cache",
+                            )
+                            agy_copy_member_id = AgyRelocRuntime.member_file_path(
+                                agy_copy_sess, "explorers", "explorer-1", ".id"
+                            )
+                            write_private_text(agy_copy_member_id, f"{agy_new_copy_uuid}\n")
+                            bind_agy_reloc_conversations(
+                                agy_copy_member_id,
+                                agy_new_copy_uuid,
+                                in_flight=True,
+                            )
+                            bind_agy_reloc_conversations(
+                                agy_copy_member_id,
+                                agy_new_copy_uuid,
+                                in_flight=False,
+                            )
+                            agy_copy_new_owned = (
+                                agy_copy_member_id.parent
+                                / "conversations"
+                                / agy_copy_member_id.stem
+                                / agy_new_copy_uuid
+                            )
+                            if (
+                                not agy_cli_unlinked_native.is_dir()
+                                or agy_reloc_is_link(agy_cli_unlinked_native)
+                                or not (
+                                    agy_cli_unlinked_native
+                                    / ".system_generated"
+                                    / "logs"
+                                    / "transcript.jsonl"
+                                ).is_file()
+                                or agy_sec_unlinked_native.exists()
+                                or agy_reloc_is_link(agy_sec_unlinked_native)
+                                or agy_sec_linked_native.exists()
+                                or agy_reloc_is_link(agy_sec_linked_native)
+                                or not agy_copy_new_owned.is_dir()
+                                or not agy_reloc_is_link(agy_cli_new_copy_native)
+                            ):
+                                raise AssertionError(
+                                    "Expected same-host Antigravity copy bind/reconcile to leave Session A's "
+                                    "live unlinked brain dir untouched, never create cross-store symlinks for "
+                                    "foreign UUIDs, and still bind Session B's own new conversation."
+                                )
+                        finally:
+                            for cleanup_brain in (
+                                agy_cli_unlinked_native,
+                                agy_cli_linked_native,
+                                agy_cli_new_copy_native,
+                                agy_sec_unlinked_native,
+                                agy_sec_linked_native,
+                                agy_sec_new_copy_native,
+                            ):
+                                remove_agy_reloc_brain(cleanup_brain)
+                            if agy_sec_store_created:
+                                shutil.rmtree(agy_sec_store_root, ignore_errors=True)
+
+                        # Regression 2 & 3: Multi-turn Codex `snapshot_portable_storage` must keep
+                        # updating on Turn 2+ even when SQLite misses or stores a symlinked workflow
+                        # path, AND `remote_responder.collect_session_delta` must keep streaming live
+                        # Turn-2+ writes from `CODEX_HOME` even when a Turn-1 snapshot with identical
+                        # `mtime` already exists under `runtime/harnesses/codex/sessions/`.
+                        import base64 as py_base64
+                        import zlib as py_zlib
+
+                        from forersi.sessions.remote_responder import (
+                            collect_session_delta as collect_remote_delta,
+                        )
+
+                        codex_mt_sess = machine_c_outputs / "codex-multiturn-live"
+                        codex_mt_tid_unindexed = f"mt-unindexed-{uuid4().hex[:8]}"
+                        codex_mt_tid_symlink = f"mt-symlink-{uuid4().hex[:8]}"
+                        codex_mt_rollout_unindexed = (
+                            codex_iso_home
+                            / "sessions"
+                            / f"rollout-2026-01-01-{codex_mt_tid_unindexed}.jsonl"
+                        )
+                        codex_mt_rollout_symlink = (
+                            codex_iso_home
+                            / "sessions"
+                            / f"rollout-2026-01-01-{codex_mt_tid_symlink}.jsonl"
+                        )
+                        write_private_text(
+                            codex_mt_sess / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "codex-multiturn-live",
+                                    "workflow_name": "task-default",
+                                    "workflow_spec": "task-default",
+                                    "state": "running",
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            CodexAgentRuntime.member_file_path(
+                                codex_mt_sess, "explorers", "explorer-1", ".id"
+                            ),
+                            f"{codex_mt_tid_unindexed}\n",
+                        )
+                        turn1_payload = (
+                            json.dumps({"type": "event_msg", "payload": {"turn": 1}}) + "\n"
+                        )
+                        turn2_payload = (
+                            turn1_payload
+                            + json.dumps({"type": "event_msg", "payload": {"turn": 2}})
+                            + "\n"
+                        )
+                        write_private_text(codex_mt_rollout_unindexed, turn1_payload)
+                        write_private_text(codex_mt_rollout_symlink, turn1_payload)
+                        codex_mt_symlink = port_root / "codex-mt-symlink-alias"
+                        created_mt_symlink = False
+                        if os.name != "nt":
+                            codex_mt_symlink.symlink_to(codex_mt_sess, target_is_directory=True)
+                            created_mt_symlink = True
+                        symlink_db_workflow = str(
+                            codex_mt_symlink if created_mt_symlink else codex_mt_sess
+                        )
+                        try:
+                            with open_thread_index() as mt_idx:
+                                mt_idx.execute(
+                                    "INSERT OR REPLACE INTO codex_threads "
+                                    "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                                    "VALUES (?, ?, ?, ?, ?, ?)",
+                                    (
+                                        symlink_db_workflow,
+                                        CodexAgentRuntime.member_file_path(
+                                            codex_mt_sess, "explorers", "explorer-2", ".id"
+                                        ).name,
+                                        codex_mt_tid_symlink,
+                                        str(codex_iso_home),
+                                        str(codex_iso_home),
+                                        None,
+                                    ),
+                                )
+                            # Turn 1 snapshot writes identical `mtime` copy into session directory
+                            # and appends thread IDs into `*.history-ids`.
+                            CodexAgentRuntime.snapshot_portable_storage(codex_mt_sess)
+                            mt_snap_unindexed = (
+                                codex_mt_sess
+                                / "runtime"
+                                / "harnesses"
+                                / "codex"
+                                / "sessions"
+                                / codex_mt_rollout_unindexed.name
+                            )
+                            mt_snap_symlink = (
+                                codex_mt_sess
+                                / "runtime"
+                                / "harnesses"
+                                / "codex"
+                                / "sessions"
+                                / codex_mt_rollout_symlink.name
+                            )
+                            if (
+                                not mt_snap_unindexed.is_file()
+                                or not mt_snap_symlink.is_file()
+                                or mt_snap_unindexed.read_text(encoding="utf-8") != turn1_payload
+                                or mt_snap_symlink.read_text(encoding="utf-8") != turn1_payload
+                            ):
+                                raise AssertionError(
+                                    "Expected Turn-1 Codex snapshot to copy both unindexed and symlink-indexed rollouts."
+                                )
+                            # Poll 1 over SSH while Turn-1 snapshot on disk has identical `mtime` to `CODEX_HOME`.
+                            mt_known_sigs: dict[str, tuple[int, ...]] = {}
+                            mt_rollout_cache: dict[str, tuple[Path | None, float]] = {}
+                            delta_turn1, _ = collect_remote_delta(
+                                codex_mt_sess,
+                                mt_known_sigs,
+                                mt_rollout_cache,
+                            )
+                            virtual_key_unindexed = (
+                                f"runtime/harnesses/codex/sessions/{codex_mt_rollout_unindexed.name}"
+                            )
+                            virtual_key_symlink = (
+                                f"runtime/harnesses/codex/sessions/{codex_mt_rollout_symlink.name}"
+                            )
+                            cached_live_pair = mt_rollout_cache.get(
+                                f"runtime/harnesses/codex:{codex_mt_tid_unindexed}"
+                            )
+                            cached_symlink_pair = mt_rollout_cache.get(
+                                f"runtime/harnesses/codex:{codex_mt_tid_symlink}"
+                            )
+                            if (
+                                virtual_key_unindexed not in delta_turn1
+                                or virtual_key_symlink not in delta_turn1
+                                or cached_live_pair is None
+                                or cached_live_pair[0] != codex_mt_rollout_unindexed
+                                or cached_symlink_pair is None
+                                or cached_symlink_pair[0] != codex_mt_rollout_symlink
+                            ):
+                                raise AssertionError(
+                                    f"Expected SSH responder to prefer live `CODEX_HOME` rollouts (including symlink-indexed workflow) over equal-mtime snapshots: "
+                                    f"unindexed_cache={cached_live_pair!r}, symlink_cache={cached_symlink_pair!r}, keys={sorted(delta_turn1)!r}"
+                                )
+                            # Live mid-Turn-2 append ONLY into `CODEX_HOME` (before Turn-2 snapshot runs):
+                            # SSH delta stream MUST deliver Turn-2 bytes immediately for both unindexed and symlink-indexed threads!
+                            write_private_text(codex_mt_rollout_unindexed, turn2_payload)
+                            write_private_text(codex_mt_rollout_symlink, turn2_payload)
+                            delta_turn2, _ = collect_remote_delta(
+                                codex_mt_sess,
+                                mt_known_sigs,
+                                mt_rollout_cache,
+                            )
+                            if (
+                                virtual_key_unindexed not in delta_turn2
+                                or virtual_key_symlink not in delta_turn2
+                            ):
+                                raise AssertionError(
+                                    f"Expected live Turn-2 writes in `CODEX_HOME` to stream via SSH delta despite Turn-1 snapshots on disk: delta_keys={sorted(delta_turn2)!r}"
+                                )
+                            streamed_turn2_text = py_zlib.decompress(
+                                py_base64.b64decode(delta_turn2[virtual_key_unindexed])
+                            ).decode("utf-8")
+                            streamed_symlink_turn2_text = py_zlib.decompress(
+                                py_base64.b64decode(delta_turn2[virtual_key_symlink])
+                            ).decode("utf-8")
+                            if (
+                                '"turn": 2' not in streamed_turn2_text
+                                or '"turn": 2' not in streamed_symlink_turn2_text
+                            ):
+                                raise AssertionError(
+                                    f"Expected SSH delta payloads to contain live Turn-2 lines: unindexed={streamed_turn2_text!r}, symlink={streamed_symlink_turn2_text!r}"
+                                )
+                            # Turn 2 snapshot MUST overwrite both local snapshots with Turn-2 bytes
+                            # (must NOT freeze at Turn 1 once `*.history-ids` exists).
+                            CodexAgentRuntime.snapshot_portable_storage(codex_mt_sess)
+                            if (
+                                mt_snap_unindexed.read_text(encoding="utf-8") != turn2_payload
+                                or mt_snap_symlink.read_text(encoding="utf-8") != turn2_payload
+                            ):
+                                raise AssertionError(
+                                    f"Expected Turn-2 `snapshot_portable_storage` to update both unindexed and symlink-indexed snapshots: "
+                                    f"unindexed={mt_snap_unindexed.read_text(encoding='utf-8')!r}, symlink={mt_snap_symlink.read_text(encoding='utf-8')!r}"
+                                )
+
+                            # Regression: `CodexAgentRuntime.reconcile_relocated_storage` must
+                            # canonicalize symlinked `codex_threads.workflow` rows so a session's
+                            # active `.id` file is preserved rather than treated as foreign.
+                            symlink_member_id_file = CodexAgentRuntime.member_file_path(
+                                codex_mt_sess, "explorers", "explorer-2", ".id"
+                            )
+                            write_private_text(symlink_member_id_file, f"{codex_mt_tid_symlink}\n")
+                            CodexAgentRuntime.reconcile_relocated_storage(codex_mt_sess)
+                            if (
+                                not symlink_member_id_file.is_file()
+                                or symlink_member_id_file.read_text(encoding="utf-8").strip()
+                                != codex_mt_tid_symlink
+                            ):
+                                raise AssertionError(
+                                    "Expected `CodexAgentRuntime.reconcile_relocated_storage` to recognize symlink-indexed `codex_threads.workflow` row and keep active `.id` file intact."
+                                )
+
+                            # Regression: Pi `toolResult` records must NOT be classified as mutating
+                            # writes, while quoted/Antigravity `run_command` recursive trailing-slash
+                            # deletions (`rm -rf "shared/sub/"`) MUST attribute child files.
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.write_attribution import (
+                                extract_write_payloads_from_json,
+                                git_head_mutated_in_write_payloads,
+                                path_referenced_in_write_payloads,
+                            )
+
+                            pi_tool_result_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "message",
+                                    "message": {
+                                        "role": "toolResult",
+                                        "toolCallId": "tc1",
+                                        "toolName": "bash",
+                                        "content": [
+                                            {"type": "text", "text": "shared/teammate_probe.py\n"}
+                                        ],
+                                    },
+                                },
+                                pi_tool_result_payloads,
+                            )
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "message",
+                                    "message": {
+                                        "role": "toolResult",
+                                        "toolCallId": "tc2",
+                                        "toolName": "write",
+                                        "content": [
+                                            {"type": "text", "text": "shared/teammate_probe.py"}
+                                        ],
+                                    },
+                                },
+                                pi_tool_result_payloads,
+                            )
+                            if pi_tool_result_payloads or path_referenced_in_write_payloads(
+                                str(codex_mt_sess / "shared" / "teammate_probe.py"),
+                                codex_mt_sess,
+                                pi_tool_result_payloads,
+                            ):
+                                raise AssertionError(
+                                    f"Expected Pi `toolResult` records to be excluded from write attribution: payloads={pi_tool_result_payloads!r}"
+                                )
+                            quoted_rm_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "run_command",
+                                    "args": {"CommandLine": '"rm -rf shared/sub/"'},
+                                },
+                                quoted_rm_payloads,
+                            )
+                            bash_quoted_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "toolCall",
+                                    "name": "bash",
+                                    "arguments": {"command": 'rm -rf "shared/sub/"'},
+                                },
+                                bash_quoted_payloads,
+                            )
+                            child_sub_target = str(
+                                (codex_mt_sess / "shared" / "sub" / "a.py").resolve()
+                            )
+                            if not path_referenced_in_write_payloads(
+                                child_sub_target, codex_mt_sess, quoted_rm_payloads
+                            ) or not path_referenced_in_write_payloads(
+                                child_sub_target, codex_mt_sess, bash_quoted_payloads
+                            ):
+                                raise AssertionError(
+                                    f"Expected quoted trailing-slash recursive deletion to attribute child file: agy={quoted_rm_payloads!r}, bash={bash_quoted_payloads!r}"
+                                )
+                            # Regression: `path_referenced_in_write_payloads` must NOT collide on
+                            # bare filenames in external `#0` repos, cross-subtree `<parent>/<name>`
+                            # matches, or prefix-matching filenames (`probe.py` vs `probe.py.bak`).
+                            ext_readme_path = str((port_root / "external_user_repo" / "README.md").resolve())
+                            shared_readme_payload = json.dumps(
+                                {
+                                    "name": "write_file",
+                                    "path": str((codex_mt_sess / "shared" / "README.md").resolve()),
+                                }
+                            )
+                            ws_shared_notes_payload = json.dumps(
+                                {
+                                    "name": "write_file",
+                                    "path": str(
+                                        (
+                                            codex_mt_sess
+                                            / "workspaces"
+                                            / "1-fix"
+                                            / "shared"
+                                            / "notes.md"
+                                        ).resolve()
+                                    ),
+                                }
+                            )
+                            ws_sub_eval_payload = json.dumps(
+                                {
+                                    "name": "write_file",
+                                    "path": str(
+                                        (
+                                            codex_mt_sess
+                                            / "workspaces"
+                                            / "1-fix"
+                                            / "sub"
+                                            / "eval.py"
+                                        ).resolve()
+                                    ),
+                                }
+                            )
+                            probe_bak_payload = json.dumps(
+                                {
+                                    "name": "write_file",
+                                    "path": str((codex_mt_sess / "shared" / "probe.py.bak").resolve()),
+                                }
+                            )
+                            if (
+                                path_referenced_in_write_payloads(
+                                    ext_readme_path, codex_mt_sess, (shared_readme_payload,)
+                                )
+                                or path_referenced_in_write_payloads(
+                                    str((codex_mt_sess / "shared" / "notes.md").resolve()),
+                                    codex_mt_sess,
+                                    (ws_shared_notes_payload,),
+                                )
+                                or path_referenced_in_write_payloads(
+                                    str((codex_mt_sess / "shared" / "sub" / "eval.py").resolve()),
+                                    codex_mt_sess,
+                                    (ws_sub_eval_payload,),
+                                )
+                                or path_referenced_in_write_payloads(
+                                    str((codex_mt_sess / "shared" / "probe.py").resolve()),
+                                    codex_mt_sess,
+                                    (probe_bak_payload,),
+                                )
+                            ):
+                                raise AssertionError(
+                                    "Expected `path_referenced_in_write_payloads` to reject external bare-filename, cross-subtree, and prefix-filename collisions."
+                                )
+
+                            # Regression: `cwd`-relative writes, external `#0` workspace writes
+                            # (`cwd`-relative and `cd <ext_repo> && ...`), unified-diff `a/`/`b/`
+                            # patches, cross-machine relocated orphan rollback under
+                            # `workers_active_at_snapshot=True`, and `cwd`-relative Watchdog path
+                            # resolution across `auditor/tools.py`, `checker/tools.py`, and
+                            # `rollback_engine.py`.
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
+                                normalize_watchdog_modified_paths,
+                                resolve_existing_watchdog_paths,
+                            )
+                            from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
+                                InterventionCheckDecision as WdRelocCheckDecision,
+                            )
+                            from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
+                                validate_intervention_check,
+                            )
+
+                            cwd_rel_root = port_root / "cwd-rel-project"
+                            cwd_rel_sess = cwd_rel_root / "outputs" / "rel-sess"
+                            cwd_rel_helper = cwd_rel_sess / "shared" / "helper.py"
+                            cwd_rel_sub_child = cwd_rel_sess / "shared" / "sub" / "leaf.py"
+                            cwd_rel_ext_repo = cwd_rel_root / "target_repo"
+                            cwd_rel_ext_model = cwd_rel_ext_repo / "src" / "model.py"
+                            write_private_text(cwd_rel_helper, "HELPER = 1\n")
+                            write_private_text(cwd_rel_sub_child, "LEAF = 1\n")
+                            write_private_text(cwd_rel_ext_model, "MODEL = 1\n")
+                            saved_cwd_for_attr = Path.cwd()
+                            try:
+                                os.chdir(cwd_rel_root)
+                                cwd_write_payload = json.dumps(
+                                    {
+                                        "name": "write_file",
+                                        "path": "outputs/rel-sess/shared/helper.py",
+                                    }
+                                )
+                                cwd_rm_payload = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "rm -rf outputs/rel-sess/shared/sub",
+                                    }
+                                )
+                                ext_cwd_payload = json.dumps(
+                                    {
+                                        "name": "edit_file",
+                                        "path": "target_repo/src/model.py",
+                                    }
+                                )
+                                ext_cd_payload = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "cd target_repo && sed -i s/1/2/ src/model.py",
+                                    }
+                                )
+                                unified_diff_payload = json.dumps(
+                                    {
+                                        "name": "apply_patch",
+                                        "input": "--- a/shared/helper.py\n+++ b/shared/helper.py\n@@ -1 +1 @@\n-HELPER = 1\n+HELPER = 2\n",
+                                    }
+                                )
+                                if (
+                                    not path_referenced_in_write_payloads(
+                                        str(cwd_rel_helper.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (cwd_write_payload,),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_rel_sub_child.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (cwd_rm_payload,),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_rel_ext_model.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (ext_cwd_payload,),
+                                        external_workspace_roots=(cwd_rel_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_rel_ext_model.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (ext_cd_payload,),
+                                        external_workspace_roots=(cwd_rel_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_rel_helper.resolve()),
+                                        cwd_rel_sess.resolve(),
+                                        (unified_diff_payload,),
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected `path_referenced_in_write_payloads` to match cwd-relative, external-workspace, and unified-diff a/b payloads."
+                                    )
+                                norm_cwd_mods = normalize_watchdog_modified_paths(
+                                    [
+                                        "outputs/rel-sess/shared/helper.py",
+                                        "target_repo/src/model.py",
+                                    ],
+                                    detected_paths=(),
+                                    target_dir=cwd_rel_sess,
+                                )
+                                exist_cwd_paths = resolve_existing_watchdog_paths(
+                                    [
+                                        "outputs/rel-sess/shared/helper.py",
+                                        "target_repo/src/model.py",
+                                    ],
+                                    target_dir=cwd_rel_sess,
+                                )
+                                validate_intervention_check(
+                                    decision=WdRelocCheckDecision(
+                                        approved=True,
+                                        inspected_primary_paths=[
+                                            "outputs/rel-sess/shared/helper.py",
+                                            "target_repo/src/model.py",
+                                        ],
+                                        summary="Verified cwd-relative primary files.",
+                                    ),
+                                    target_dir=cwd_rel_sess,
+                                    require_primary_inspection=True,
+                                )
+                                if (
+                                    str(cwd_rel_helper.resolve()) not in norm_cwd_mods
+                                    or str(cwd_rel_ext_model.resolve()) not in norm_cwd_mods
+                                    or str(cwd_rel_helper.resolve()) not in exist_cwd_paths
+                                    or str(cwd_rel_ext_model.resolve()) not in exist_cwd_paths
+                                ):
+                                    raise AssertionError(
+                                        f"Expected Watchdog path helpers to accept cwd-relative paths: norm={norm_cwd_mods!r}, exist={exist_cwd_paths!r}"
+                                    )
+                                # Verify `rollback_unapproved_watchdog_edits` also resolves cwd-relative paths.
+                                from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+                                    snapshot_target_mutable_files as snapshot_cwd_mutable,
+                                )
+                                from forersi.workflows.sidecar.watchdog.agents.auditor.rollback_engine import (
+                                    rollback_unapproved_watchdog_edits as rollback_cwd_edits,
+                                )
+
+                                cwd_snap_backup = cwd_rel_root / "cwd-rollback-backups"
+                                cwd_snap = snapshot_cwd_mutable(
+                                    cwd_rel_sess,
+                                    backup_directory=cwd_snap_backup,
+                                )
+                                write_private_text(cwd_rel_helper, "HELPER = 999\n")
+                                cwd_rolled = rollback_cwd_edits(
+                                    cwd_snap,
+                                    ["outputs/rel-sess/shared/helper.py"],
+                                    cwd_rel_sess,
+                                )
+                                if (
+                                    str(cwd_rel_helper.resolve()) not in cwd_rolled
+                                    or cwd_rel_helper.read_text(encoding="utf-8") != "HELPER = 1\n"
+                                ):
+                                    raise AssertionError(
+                                        f"Expected `rollback_unapproved_watchdog_edits` to resolve cwd-relative paths: rolled={cwd_rolled!r}, text={cwd_rel_helper.read_text(encoding='utf-8')!r}"
+                                    )
+                            finally:
+                                os.chdir(saved_cwd_for_attr)
+
+                            # Cross-machine relocated orphan rollback with `workers_active_at_snapshot=True`:
+                            # Machine A's transcript edited `/Users/alice/work/outputs/reloc-a/shared/broken.py`
+                            # while a concurrent teammate edited `shared/teammate.py`. After relocation to
+                            # Machine B, `rollback_orphaned_watchdog_baseline` must revert `broken.py` via
+                            # `source_target_directory` without clobbering `teammate.py`.
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+                                TargetMutableSnapshot as RelocMutableSnapshot,
+                            )
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+                                save_persisted_baseline,
+                            )
+
+                            reloc_orphan_b = port_root / "machine-b-reloc-orphan"
+                            reloc_orphan_sidecar = reloc_orphan_b / "subworkflows" / "sidecar-watchdog"
+                            reloc_broken_file = reloc_orphan_b / "shared" / "broken.py"
+                            reloc_teammate_file = reloc_orphan_b / "shared" / "teammate.py"
+                            write_private_text(reloc_broken_file, "GOOD_V1 = 1\n")
+                            write_private_text(reloc_teammate_file, "TEAM_V1 = 1\n")
+                            reloc_baseline_root = (
+                                reloc_orphan_sidecar
+                                / "runtime"
+                                / "workflow"
+                                / "pending_audit_baseline"
+                            )
+                            reloc_auditor_transcript = (
+                                reloc_orphan_sidecar
+                                / "runtime"
+                                / "harnesses"
+                                / "pi"
+                                / "auditors"
+                                / "auditor-1"
+                                / "session-1.jsonl"
+                            )
+                            write_private_text(reloc_auditor_transcript, "")
+                            reloc_orig_snap = snapshot_cwd_mutable(
+                                reloc_orphan_b,
+                                review_number=4,
+                                backup_directory=reloc_baseline_root / "backups",
+                            )
+                            reloc_manifest_snap = RelocMutableSnapshot(
+                                target_directory=reloc_orig_snap.target_directory,
+                                source_target_directory="/Users/alice/work/outputs/reloc-a",
+                                review_number=4,
+                                backup_directory=reloc_orig_snap.backup_directory,
+                                digests=reloc_orig_snap.digests,
+                                has_workflow_context=True,
+                                workers_active_at_snapshot=True,
+                                auditor_transcript_offsets={
+                                    str(reloc_auditor_transcript.resolve()): 0
+                                },
+                            )
+                            save_persisted_baseline(
+                                reloc_baseline_root,
+                                reloc_manifest_snap,
+                                sidecar_session_dir=reloc_orphan_sidecar,
+                            )
+                            reloc_manifest_file = reloc_baseline_root / "manifest.json"
+                            reloc_manifest_raw = json.loads(
+                                reloc_manifest_file.read_text(encoding="utf-8")
+                            )
+                            reloc_manifest_raw["host_name"] = "machine-a-alice"
+                            write_private_text(
+                                reloc_manifest_file,
+                                json.dumps(reloc_manifest_raw, indent=2) + "\n",
+                            )
+                            write_private_text(
+                                reloc_auditor_transcript,
+                                json.dumps(
+                                    {
+                                        "type": "message",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": [
+                                                {
+                                                    "type": "toolCall",
+                                                    "id": "call-1",
+                                                    "name": "write",
+                                                    "arguments": {
+                                                        "path": "/Users/alice/work/outputs/reloc-a/shared/broken.py"
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                    }
+                                )
+                                + "\n",
+                            )
+                            write_private_text(reloc_broken_file, "AUDITOR_BROKEN = 99\n")
+                            write_private_text(reloc_teammate_file, "TEAM_V2 = 2\n")
+                            reloc_rolled = port_watchdog_baseline.rollback_orphaned_watchdog_baseline(
+                                reloc_orphan_sidecar,
+                                reloc_orphan_b,
+                            )
+                            if (
+                                str(reloc_broken_file.resolve()) not in reloc_rolled
+                                or reloc_broken_file.read_text(encoding="utf-8") != "GOOD_V1 = 1\n"
+                                or reloc_teammate_file.read_text(encoding="utf-8") != "TEAM_V2 = 2\n"
+                            ):
+                                raise AssertionError(
+                                    f"Expected cross-machine relocated orphan rollback with `workers_active_at_snapshot=True` to revert Machine-A Auditor edit while keeping teammate edit: "
+                                    f"rolled={reloc_rolled!r}, broken={reloc_broken_file.read_text(encoding='utf-8')!r}, team={reloc_teammate_file.read_text(encoding='utf-8')!r}"
+                                )
+
+                            # Regression: (1) `advance_baseline_before_settlement` under concurrent
+                            # activity preserves `source_target_directory` and advances non-Auditor
+                            # external Git HEAD commits; (2) `cd <target>/<bucket|workspace> && ...`
+                            # matches the exact file while protecting concurrent siblings; (3) partial
+                            # rollback of an external Git repo preserves concurrent external commits
+                            # (`HEAD_2`) while reverting only `Auditor`'s unapproved file edit.
+                            cd_shared_payload = json.dumps(
+                                {
+                                    "name": "bash",
+                                    "command": f"cd {cwd_rel_sess.resolve()}/shared && printf 'bad\\n' > helper.py",
+                                }
+                            )
+                            cd_kb_payload = json.dumps(
+                                {
+                                    "name": "bash",
+                                    "command": f"cd {cwd_rel_sess.resolve()}/knowledge_base/knowledge && printf 'bad\\n' > lesson.md",
+                                }
+                            )
+                            cd_meta_payload = json.dumps(
+                                {
+                                    "name": "bash",
+                                    "command": f"cd {cwd_rel_sess.resolve()}/knowledge_base/meta-knowledge && printf 'bad\\n' > rule.md",
+                                }
+                            )
+                            cd_ws_member_payload = json.dumps(
+                                {
+                                    "name": "bash",
+                                    "command": f"cd {cwd_rel_sess.resolve()}/workspaces/1-exp && printf 'bad\\n' > main.py",
+                                }
+                            )
+                            if (
+                                not path_referenced_in_write_payloads(
+                                    str(cwd_rel_helper.resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_shared_payload,),
+                                )
+                                or not path_referenced_in_write_payloads(
+                                    str((cwd_rel_sess / "knowledge_base" / "knowledge" / "lesson.md").resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_kb_payload,),
+                                )
+                                or not path_referenced_in_write_payloads(
+                                    str((cwd_rel_sess / "knowledge_base" / "meta-knowledge" / "rule.md").resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_meta_payload,),
+                                )
+                                or not path_referenced_in_write_payloads(
+                                    str((cwd_rel_sess / "workspaces" / "1-exp" / "main.py").resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_ws_member_payload,),
+                                )
+                                or path_referenced_in_write_payloads(
+                                    str((cwd_rel_sess / "workspaces" / "1-exp" / "teammate.py").resolve()),
+                                    cwd_rel_sess.resolve(),
+                                    (cd_ws_member_payload,),
+                                )
+                            ):
+                                raise AssertionError(
+                                    "Expected `cd <target>/<bucket|workspace> && ... <file>` payloads to attribute exact targets while protecting sibling files."
+                                )
+
+                            ext_git_conc_repo = port_root / "ext-git-concurrent-head"
+                            ext_git_conc_target = ext_git_conc_repo / "target.py"
+                            ext_git_conc_other = ext_git_conc_repo / "other.py"
+                            write_private_text(ext_git_conc_target, "TARGET_V1 = 1\n")
+                            write_private_text(ext_git_conc_other, "OTHER_V1 = 1\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "config", "user.email", "t@local"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "config", "user.name", "Test"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "commit", "-m", "head1"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            ext_head_1 = subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            ext_conc_sess = port_root / "ext-git-conc-sess"
+                            ext_conc_sidecar = ext_conc_sess / "subworkflows" / "sidecar-watchdog"
+                            ExplorationPool(ext_conc_sess).add(
+                                ExplorationItem(
+                                    exploration_id="0",
+                                    name="Ext Git Conc",
+                                    description="External Git repo",
+                                    code_workspace_path=str(ext_git_conc_repo.resolve()),
+                                    status="mature",
+                                ),
+                                task_revision_number=1,
+                            )
+                            ext_conc_wd = SidecarWatchdogWorkflow(
+                                WorkflowConfig(workflow_name="sidecar-watchdog"),
+                                ext_conc_sidecar,
+                            )
+                            ext_conc_snap_1 = RelocMutableSnapshot(
+                                target_directory=str(ext_conc_sess.resolve()),
+                                source_target_directory="/hostA/outputs/ext-git-conc-sess",
+                                review_number=1,
+                                backup_directory=str(
+                                    (
+                                        ext_conc_sidecar
+                                        / "runtime"
+                                        / "workflow"
+                                        / "pending_audit_baseline"
+                                        / "backups"
+                                    ).resolve()
+                                ),
+                                git_workspaces={str(ext_git_conc_repo.resolve()): ext_head_1},
+                                has_workflow_context=True,
+                                workers_active_at_snapshot=True,
+                            )
+                            # Concurrent external commit HEAD_2 happens during Steps 1-4:
+                            write_private_text(ext_git_conc_target, "TARGET_V2 = 2\n")
+                            write_private_text(ext_git_conc_other, "OTHER_V2 = 2\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "commit", "-m", "head2"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            ext_head_2 = subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            ext_conc_auditor = AuditorAgent(
+                                "auditor-1",
+                                ext_conc_wd.workgroups.ensure("auditors"),
+                                AgentConfig(),
+                                workflow=ext_conc_wd,
+                            )
+                            ext_conc_advanced = port_watchdog_baseline.advance_baseline_before_settlement(
+                                ext_conc_snap_1,
+                                ext_conc_sess,
+                                workflow=ext_conc_wd,
+                                auditor=ext_conc_auditor,
+                            )
+                            ext_adv_manifest = json.loads(
+                                (
+                                    ext_conc_sidecar
+                                    / "runtime"
+                                    / "workflow"
+                                    / "pending_audit_baseline"
+                                    / "manifest.json"
+                                ).read_text(encoding="utf-8")
+                            )
+                            if (
+                                ext_conc_advanced.source_target_directory
+                                != "/hostA/outputs/ext-git-conc-sess"
+                                or ext_adv_manifest.get("target_directory")
+                                != "/hostA/outputs/ext-git-conc-sess"
+                                or ext_conc_advanced.git_workspaces.get(
+                                    str(ext_git_conc_repo.resolve())
+                                )
+                                != ext_head_2
+                            ):
+                                raise AssertionError(
+                                    f"Expected concurrent `advance_baseline_before_settlement` to preserve `source_target_directory` and advance external non-Auditor Git HEAD: "
+                                    f"source={ext_conc_advanced.source_target_directory!r}, manifest={ext_adv_manifest.get('target_directory')!r}, git={ext_conc_advanced.git_workspaces!r}"
+                                )
+                            # Even when an external commit HEAD_3 lands AFTER Step-5 settlement lock
+                            # while Auditor edits only `target.py`, rollback must preserve HEAD_3 and
+                            # `other.py`, reverting only `target.py` to HEAD_3.
+                            write_private_text(ext_git_conc_target, "TARGET_V3 = 3\n")
+                            write_private_text(ext_git_conc_other, "OTHER_V3 = 3\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "commit", "-m", "head3"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            ext_head_3 = subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            write_private_text(ext_git_conc_target, "AUDITOR_UNAPPROVED = 999\n")
+                            rollback_cwd_edits(
+                                ext_conc_advanced,
+                                [str(ext_git_conc_target.resolve())],
+                                ext_conc_sess,
+                                allowed_head_reset_roots=(),
+                            )
+                            ext_head_after_partial = subprocess.run(
+                                ["git", "-C", str(ext_git_conc_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            if (
+                                ext_head_after_partial != ext_head_3
+                                or ext_git_conc_target.read_text(encoding="utf-8")
+                                != "TARGET_V3 = 3\n"
+                                or ext_git_conc_other.read_text(encoding="utf-8") != "OTHER_V3 = 3\n"
+                            ):
+                                raise AssertionError(
+                                    f"Expected partial external Git rollback to preserve concurrent commit HEAD_3 and revert only `target.py`: "
+                                    f"head={ext_head_after_partial!r} vs {ext_head_3!r}, target={ext_git_conc_target.read_text(encoding='utf-8')!r}, other={ext_git_conc_other.read_text(encoding='utf-8')!r}"
+                                )
+
+                            # Regression: When `cwd == external_workspace_root` (default `cd /repo && forersi`),
+                            # top-level relative file edits (`edit_file("pyproject.toml")`, `echo x >> ./pyproject.toml`),
+                            # relative subtree removals (`rm -rf src/forersi`), and empty commits
+                            # (`git commit --allow-empty -m test`) MUST all be attributed while
+                            # `cd outputs/sess/shared && echo x > pyproject.toml` must NOT false-match `/repo/pyproject.toml`.
+                            cwd_ext_repo = port_root / "cwd-is-ext-repo"
+                            cwd_ext_pyproject = cwd_ext_repo / "pyproject.toml"
+                            cwd_ext_pkg_file = cwd_ext_repo / "src" / "forersi" / "mod.py"
+                            cwd_ext_sess = cwd_ext_repo / "outputs" / "cwd-ext-sess"
+                            cwd_ext_sidecar = cwd_ext_sess / "subworkflows" / "sidecar-watchdog"
+                            write_private_text(cwd_ext_pyproject, "[project]\nname = 'demo'\n")
+                            write_private_text(cwd_ext_pkg_file, "MOD = 1\n")
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "config", "user.email", "t@local"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "config", "user.name", "Test"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "commit", "-m", "base"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            cwd_ext_base_head = subprocess.run(
+                                ["git", "-C", str(cwd_ext_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            cwd_ext_transcript = (
+                                cwd_ext_sidecar
+                                / "runtime"
+                                / "harnesses"
+                                / "pi"
+                                / "auditors"
+                                / "auditor-1"
+                                / "session-empty.jsonl"
+                            )
+                            write_private_text(
+                                cwd_ext_transcript,
+                                json.dumps(
+                                    {
+                                        "type": "message",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": [
+                                                {
+                                                    "type": "toolCall",
+                                                    "id": "call-empty",
+                                                    "name": "bash",
+                                                    "arguments": {
+                                                        "command": "git commit --allow-empty -m test"
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                    }
+                                )
+                                + "\n",
+                            )
+                            saved_cwd_for_ext_root = Path.cwd()
+                            try:
+                                os.chdir(cwd_ext_repo)
+                                edit_top_payload = json.dumps(
+                                    {"name": "edit_file", "path": "pyproject.toml"}
+                                )
+                                echo_top_payload = json.dumps(
+                                    {"name": "bash", "command": "echo x >> ./pyproject.toml"}
+                                )
+                                rm_rel_sub_payload = json.dumps(
+                                    {"name": "bash", "command": "rm -rf src/forersi"}
+                                )
+                                cd_away_top_payload = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "cd outputs/cwd-ext-sess/shared && echo x > pyproject.toml",
+                                    }
+                                )
+                                edit_with_cd_prose_payload = json.dumps(
+                                    {
+                                        "name": "edit_file",
+                                        "arguments": {
+                                            "path": "pyproject.toml",
+                                            "replacement": "# Run cd docs && make",
+                                        },
+                                    }
+                                )
+                                cd_away_git_commit_payload = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "arguments": {
+                                            "command": "cd outputs/cwd-ext-sess/workspaces/1 && git commit --allow-empty -m branch"
+                                        },
+                                    }
+                                )
+                                if (
+                                    not path_referenced_in_write_payloads(
+                                        str(cwd_ext_pyproject.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (edit_top_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_ext_pyproject.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (edit_with_cd_prose_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_ext_pyproject.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (echo_top_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(cwd_ext_pkg_file.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (rm_rel_sub_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or path_referenced_in_write_payloads(
+                                        str(cwd_ext_pyproject.resolve()),
+                                        cwd_ext_sess.resolve(),
+                                        (cd_away_top_payload,),
+                                        external_workspace_roots=(cwd_ext_repo.resolve(),),
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        cwd_ext_repo.resolve(),
+                                        (cd_away_git_commit_payload,),
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected `cwd == external_workspace_root` attribution to catch top-level edits (including prose with `cd`) and relative subtree removals without false-matching `cd <other_dir>` commands."
+                                    )
+                                subprocess.run(
+                                    ["git", "-C", str(cwd_ext_repo), "commit", "--allow-empty", "-m", "test"],
+                                    check=True,
+                                    capture_output=True,
+                                )
+                                cwd_ext_snap = RelocMutableSnapshot(
+                                    target_directory=str(cwd_ext_sess.resolve()),
+                                    source_target_directory=str(cwd_ext_sess.resolve()),
+                                    review_number=1,
+                                    git_workspaces={str(cwd_ext_repo.resolve()): cwd_ext_base_head},
+                                    has_workflow_context=True,
+                                    auditor_transcript_offsets={
+                                        str(cwd_ext_transcript.resolve()): 0
+                                    },
+                                )
+                                empty_commit_detected = (
+                                    port_watchdog_baseline.detect_changed_target_mutable_files(
+                                        cwd_ext_snap,
+                                        cwd_ext_sess,
+                                        sidecar_session_dir=cwd_ext_sidecar,
+                                    )
+                                )
+                                if str(cwd_ext_repo.resolve()) not in empty_commit_detected:
+                                    raise AssertionError(
+                                        f"Expected empty commit in external `#0` repo (`cwd == repo`) to be attributed by `detect_changed_target_mutable_files`: detected={empty_commit_detected!r}"
+                                    )
+                            finally:
+                                os.chdir(saved_cwd_for_ext_root)
+
+                            # Regression: `--reference <bound-name>` paired with explicit
+                            # `--output-dir <other-dir>` must resolve the live bound reference
+                            # cleanly across validation, conflict checking, and self-reference guards.
+                            from forersi.cli.validation import validate_config
+                            from forersi.config import Config
+                            from forersi.sessions.manager import bind_session_storage
+                            from forersi.workflow_runtimes.session_portability import (
+                                inspect_cli_session_target,
+                            )
+
+                            bound_ref_out = port_root / "bound-ref-home"
+                            other_explicit_out = port_root / "other-explicit-out"
+                            other_explicit_out.mkdir(parents=True, exist_ok=True)
+                            bound_ref_name = f"bound-ref-{uuid4().hex[:8]}"
+                            bound_ref_dir = bound_ref_out / bound_ref_name
+                            write_private_text(
+                                bound_ref_dir / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": bound_ref_name,
+                                        "workflow_name": "task-default",
+                                        "workflow_spec": "task-default",
+                                        "state": "stopped",
+                                    }
+                                )
+                                + "\n",
+                            )
+                            bind_session_storage(bound_ref_name, bound_ref_out)
+                            try:
+                                inspected_bound_ref = inspect_cli_session_target(
+                                    bound_ref_name,
+                                    output_dir=other_explicit_out,
+                                    explicit_output_dir=True,
+                                    bind_storage=False,
+                                    allow_bound_fallback=True,
+                                )
+                                inspected_without_fallback = inspect_cli_session_target(
+                                    bound_ref_name,
+                                    output_dir=other_explicit_out,
+                                    explicit_output_dir=True,
+                                    bind_storage=False,
+                                )
+                                if (
+                                    inspected_without_fallback.saved_record_exists
+                                    or inspected_without_fallback.session_directory
+                                    != (other_explicit_out / bound_ref_name).resolve()
+                                ):
+                                    raise AssertionError(
+                                        "Expected default `inspect_cli_session_target(..., explicit_output_dir=True, bind_storage=False)` "
+                                        f"not to cross into another bound directory: {inspected_without_fallback!r}"
+                                    )
+                                resolved_refs = WorkflowRunner.resolve_reference_sessions(
+                                    (bound_ref_name,),
+                                    other_explicit_out,
+                                    explicit_output_dir=True,
+                                )
+                                existing_consumer_dir = other_explicit_out / "ref-consumer-sess"
+                                consumer_record = existing_consumer_dir / "runtime" / "workflow.json"
+                                write_private_text(
+                                    consumer_record,
+                                    json.dumps(
+                                        {
+                                            "session_name": "ref-consumer-sess",
+                                            "workflow_name": "task-default",
+                                            "workflow_spec": "task-default",
+                                            "references": [
+                                                {
+                                                    "name": bound_ref_name,
+                                                    "directory": str(bound_ref_dir.resolve()),
+                                                }
+                                            ],
+                                            "state": "stopped",
+                                        }
+                                    )
+                                    + "\n",
+                                )
+                                bound_ref_conflicts = WorkflowRunner.conflicting_new_session_options(
+                                    consumer_record,
+                                    WorkflowConfig(
+                                        workflow_name="task-default",
+                                        references=(bound_ref_name,),
+                                    ),
+                                    {"--reference"},
+                                    reference_output_dir=other_explicit_out,
+                                    explicit_output_dir=True,
+                                )
+                                self_ref_blocked = False
+                                try:
+                                    validate_config(
+                                        Config(
+                                            output_dir=other_explicit_out,
+                                            session=str(bound_ref_dir),
+                                            workflow=WorkflowConfig(
+                                                workflow_name="task-default",
+                                                references=(bound_ref_name,),
+                                            ),
+                                        ),
+                                        [
+                                            "--output-dir",
+                                            str(other_explicit_out),
+                                            "--session",
+                                            str(bound_ref_dir),
+                                            "--reference",
+                                            bound_ref_name,
+                                        ],
+                                    )
+                                except SystemExit:
+                                    self_ref_blocked = True
+                                if (
+                                    not inspected_bound_ref.saved_record_exists
+                                    or inspected_bound_ref.session_directory != bound_ref_dir.resolve()
+                                    or len(resolved_refs) != 1
+                                    or resolved_refs[0].directory != bound_ref_dir.resolve()
+                                    or bound_ref_conflicts
+                                    or not self_ref_blocked
+                                ):
+                                    raise AssertionError(
+                                        f"Expected bound `--reference` under explicit `--output-dir` to resolve, avoid false conflicts, and block self-reference: "
+                                        f"inspected={inspected_bound_ref!r}, refs={resolved_refs!r}, conflicts={bound_ref_conflicts!r}, self_ref_blocked={self_ref_blocked!r}"
+                                    )
+                            finally:
+                                from forersi.sessions.manager import open_session_index
+
+                                with open_session_index() as cleanup_idx:
+                                    cleanup_idx.execute(
+                                        "DELETE FROM sessions WHERE session_name = ?",
+                                        (bound_ref_name,),
+                                    )
+
+                            # Regression: Resumed session with prior usage must NOT reset the
+                            # zero-progress crash circuit breaker (`MAX_ZERO_PROGRESS_HOST_RECOVERIES`)
+                            # when startup rewrites `runtime/usage.json` (`active_seconds`) or
+                            # `lineage.sqlite3` `session_progress` without real forward progress.
+                            from forersi.agent_runtimes.usage import (
+                                SessionUsageSummary,
+                                TokenUsage,
+                                save_session_usage,
+                            )
+                            from forersi.workflow_runtimes.quota_recovery import (
+                                should_recover_unexpected_host_death,
+                            )
+
+                            crash_cap_sess = port_root / "crash-cap-resumed-sess"
+                            crash_cap_pool = ExplorationPool(crash_cap_sess)
+                            write_private_text(
+                                crash_cap_sess / "runtime" / "task" / "revision_1.json",
+                                json.dumps({"revision_number": 1, "goal": "bench"}) + "\n",
+                            )
+                            write_private_text(
+                                crash_cap_sess / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "crash-cap-resumed-sess",
+                                        "workflow_name": "task-default",
+                                        "state": "running",
+                                        "pid": 999991,
+                                        "process_created_at": 1700000001.0,
+                                        "auto_resume_on_quota_reset": True,
+                                    }
+                                )
+                                + "\n",
+                            )
+                            base_usage = TokenUsage(input_tokens=500, output_tokens=100, turns=2)
+                            save_session_usage(
+                                crash_cap_sess,
+                                SessionUsageSummary(total=base_usage, active_seconds=10.0),
+                            )
+                            crash_decisions: list[bool] = []
+                            for crash_attempt in range(4):
+                                save_session_usage(
+                                    crash_cap_sess,
+                                    SessionUsageSummary(
+                                        total=base_usage,
+                                        active_seconds=float(20 + crash_attempt * 15),
+                                    ),
+                                )
+                                crash_cap_pool.set_explorer_slots(crash_attempt, 2)
+                                crash_decisions.append(
+                                    should_recover_unexpected_host_death(
+                                        crash_cap_sess,
+                                        expected_pid=999991,
+                                        expected_created_at=1700000001.0,
+                                    )
+                                )
+                            if crash_decisions != [True, True, True, False]:
+                                raise AssertionError(
+                                    f"Expected repeated zero-progress resumed crashes (with active_seconds/session_progress churn) to trip circuit breaker at 3: {crash_decisions!r}"
+                                )
+                            save_session_usage(
+                                crash_cap_sess,
+                                SessionUsageSummary(
+                                    total=TokenUsage(input_tokens=900, output_tokens=200, turns=3),
+                                    active_seconds=120.0,
+                                ),
+                            )
+                            if not should_recover_unexpected_host_death(
+                                crash_cap_sess,
+                                expected_pid=999991,
+                                expected_created_at=1700000001.0,
+                            ):
+                                raise AssertionError(
+                                    "Expected genuine new LLM turn usage to reset crash-loop circuit breaker."
+                                )
+
+                            # Regression: Relocated session renamed to match one of its own prior
+                            # `--reference` names (with foreign Windows/POSIX path or self-bound index)
+                            # must NEVER self-mount via `WorkflowRunner.__init__` or `resolve_saved_config`.
+                            self_ref_outputs = port_root / "renamed-ref-outputs"
+                            renamed_ref_name = f"run-ref-{uuid4().hex[:8]}"
+                            renamed_ref_sess = self_ref_outputs / renamed_ref_name
+                            write_private_text(
+                                renamed_ref_sess / "runtime" / "workflow.json",
+                                json.dumps(
+                                    {
+                                        "session_name": "original-run-2",
+                                        "workflow_name": "task-default",
+                                        "workflow_spec": "task-default",
+                                        "references": [
+                                            {
+                                                "name": renamed_ref_name,
+                                                "directory": f"C:\\machine1\\outputs\\{renamed_ref_name}",
+                                            },
+                                            {
+                                                "name": renamed_ref_name,
+                                                "directory": f"/machine1/outputs/{renamed_ref_name}",
+                                            },
+                                            {
+                                                "name": renamed_ref_name,
+                                                "directory": str(renamed_ref_sess.resolve()),
+                                            },
+                                        ],
+                                        "state": "stopped",
+                                    }
+                                )
+                                + "\n",
+                            )
+                            bind_session_storage(renamed_ref_name, self_ref_outputs)
+                            try:
+                                rebase_relocated_session_directory(
+                                    renamed_ref_sess,
+                                    output_dir=self_ref_outputs,
+                                )
+                                _, _, resolved_renamed_cfg, _ = WorkflowRunner.resolve_saved_config(
+                                    renamed_ref_sess / "runtime" / "workflow.json",
+                                    WorkflowConfig(workflow_name="task-default"),
+                                    set(),
+                                )
+                                from forersi.workflows.task.default.workflow import (
+                                    TaskDefaultWorkflow,
+                                )
+
+                                renamed_runner = WorkflowRunner(
+                                    TaskDefaultWorkflow,
+                                    WorkflowConfig(workflow_name="task-default"),
+                                    renamed_ref_name,
+                                    self_ref_outputs,
+                                    resume=True,
+                                )
+                                if (
+                                    resolved_renamed_cfg.references
+                                    or renamed_runner.reference_sessions
+                                ):
+                                    raise AssertionError(
+                                        f"Expected renamed relocated session matching prior `--reference` name never to self-mount: "
+                                        f"cfg_refs={resolved_renamed_cfg.references!r}, runner_refs={renamed_runner.reference_sessions!r}"
+                                    )
+                            finally:
+                                from forersi.sessions.manager import open_session_index
+
+                                with open_session_index() as cleanup_idx:
+                                    cleanup_idx.execute(
+                                        "DELETE FROM sessions WHERE session_name = ?",
+                                        (renamed_ref_name,),
+                                    )
+
+                            # Regression: Watchdog shell attribution must handle workspace paths
+                            # containing spaces (`cd "/.../My External Project"`, `git -C "/.../My External Project"`)
+                            # and compound `git -C /other/repo status && git commit` pipelines cleanly.
+                            spaced_ext_repo = port_root / "My External Project"
+                            spaced_ext_app = spaced_ext_repo / "app.py"
+                            spaced_ext_sub_file = spaced_ext_repo / "src" / "forersi" / "mod.py"
+                            spaced_ext_sess = spaced_ext_repo / "outputs" / "spaced-sess"
+                            write_private_text(spaced_ext_app, "APP = 1\n")
+                            write_private_text(spaced_ext_sub_file, "SUB = 1\n")
+                            subprocess.run(
+                                ["git", "-C", str(spaced_ext_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            saved_cwd_for_spaced = Path.cwd()
+                            try:
+                                os.chdir(spaced_ext_repo)
+                                spaced_repo_str = str(spaced_ext_repo.resolve())
+                                spaced_cd_edit = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": f'cd "{spaced_repo_str}" && echo bad > app.py',
+                                    }
+                                )
+                                spaced_sub_rm = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "cd src && rm -rf forersi",
+                                    }
+                                )
+                                spaced_cd_session_away = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": f'cd "{spaced_repo_str}/outputs/spaced-sess/shared" && echo x > app.py',
+                                    }
+                                )
+                                spaced_subshell_restore = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "(cd outputs/spaced-sess/shared && echo x > app.py) && echo y > app.py",
+                                    }
+                                )
+                                spaced_git_dash_c = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": f'git -C "{spaced_repo_str}" commit --allow-empty -m x',
+                                    }
+                                )
+                                compound_git_pipeline = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "git -C /other/repo status && git commit --allow-empty -m bad",
+                                    }
+                                )
+                                other_git_dash_c = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": "git -C /other/repo commit --allow-empty -m other",
+                                    }
+                                )
+                                spaced_git_force_branch = json.dumps(
+                                    {
+                                        "name": "bash",
+                                        "command": f'git -C "{spaced_repo_str}" branch --force main HEAD',
+                                    }
+                                )
+                                if (
+                                    not path_referenced_in_write_payloads(
+                                        str(spaced_ext_app.resolve()),
+                                        spaced_ext_sess.resolve(),
+                                        (spaced_cd_edit,),
+                                        external_workspace_roots=(spaced_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(spaced_ext_sub_file.resolve()),
+                                        spaced_ext_sess.resolve(),
+                                        (spaced_sub_rm,),
+                                        external_workspace_roots=(spaced_ext_repo.resolve(),),
+                                    )
+                                    or path_referenced_in_write_payloads(
+                                        str(spaced_ext_app.resolve()),
+                                        spaced_ext_sess.resolve(),
+                                        (spaced_cd_session_away,),
+                                        external_workspace_roots=(spaced_ext_repo.resolve(),),
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(spaced_ext_app.resolve()),
+                                        spaced_ext_sess.resolve(),
+                                        (spaced_subshell_restore,),
+                                        external_workspace_roots=(spaced_ext_repo.resolve(),),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        spaced_ext_repo.resolve(),
+                                        (spaced_git_dash_c,),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        spaced_ext_repo.resolve(),
+                                        (compound_git_pipeline,),
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        spaced_ext_repo.resolve(),
+                                        (other_git_dash_c,),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        spaced_ext_repo.resolve(),
+                                        (spaced_git_force_branch,),
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected Watchdog shell attribution to handle spaced paths, subshell `cd`, and compound `git -C` pipelines accurately."
+                                    )
+                            finally:
+                                os.chdir(saved_cwd_for_spaced)
+
+                            # Regression: External `#0` Git `HEAD` mutations that touch files without
+                            # naming them (`git -C /ext/repo reset --hard HEAD~1`) must be attributed
+                            # and rolled back (resetting `HEAD` and restoring `model.py`) while
+                            # preserving concurrent uncommitted user edits (`unrelated.py`).
+                            ext_head_file_repo = port_root / "ext-head-file-repo"
+                            ext_head_model = ext_head_file_repo / "model.py"
+                            ext_head_unrelated = ext_head_file_repo / "unrelated.py"
+                            ext_head_sess = port_root / "ext-head-file-sess"
+                            ext_head_sidecar = ext_head_sess / "subworkflows" / "sidecar-watchdog"
+                            write_private_text(ext_head_model, "VERSION = 1\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_head_file_repo),
+                                    "config",
+                                    "user.email",
+                                    "t@local",
+                                ],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_head_file_repo),
+                                    "config",
+                                    "user.name",
+                                    "Test",
+                                ],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "commit", "-m", "v1"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            write_private_text(ext_head_model, "VERSION = 2\n")
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "add", "-A"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "commit", "-m", "v2"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            ext_head_v2 = subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            ext_head_transcript = (
+                                ext_head_sidecar
+                                / "runtime"
+                                / "harnesses"
+                                / "pi"
+                                / "auditors"
+                                / "auditor-1"
+                                / "session-head-reset.jsonl"
+                            )
+                            write_private_text(
+                                ext_head_transcript,
+                                json.dumps(
+                                    {
+                                        "type": "message",
+                                        "message": {
+                                            "role": "assistant",
+                                            "content": [
+                                                {
+                                                    "type": "toolCall",
+                                                    "id": "call-reset",
+                                                    "name": "bash",
+                                                    "arguments": {
+                                                        "command": f'git -C "{ext_head_file_repo.resolve()}" reset --hard HEAD~1'
+                                                    },
+                                                }
+                                            ],
+                                        },
+                                    }
+                                )
+                                + "\n",
+                            )
+                            subprocess.run(
+                                [
+                                    "git",
+                                    "-C",
+                                    str(ext_head_file_repo),
+                                    "reset",
+                                    "--hard",
+                                    "HEAD~1",
+                                ],
+                                check=True,
+                                capture_output=True,
+                            )
+                            write_private_text(ext_head_unrelated, "USER_WORK = True\n")
+                            ext_head_snap = RelocMutableSnapshot(
+                                target_directory=str(ext_head_sess.resolve()),
+                                source_target_directory=str(ext_head_sess.resolve()),
+                                review_number=1,
+                                git_workspaces={str(ext_head_file_repo.resolve()): ext_head_v2},
+                                has_workflow_context=True,
+                                auditor_transcript_offsets={
+                                    str(ext_head_transcript.resolve()): 0
+                                },
+                            )
+                            ext_head_detected = (
+                                port_watchdog_baseline.detect_changed_target_mutable_files(
+                                    ext_head_snap,
+                                    ext_head_sess,
+                                    sidecar_session_dir=ext_head_sidecar,
+                                )
+                            )
+                            if (
+                                str(ext_head_model.resolve()) not in ext_head_detected
+                                or str(ext_head_unrelated.resolve()) in ext_head_detected
+                            ):
+                                raise AssertionError(
+                                    f"Expected external `git reset --hard HEAD~1` to attribute `model.py` while excluding concurrent `unrelated.py`: {ext_head_detected!r}"
+                                )
+                            ext_head_reset_roots = (
+                                port_watchdog_baseline.collect_auditor_head_reset_roots(
+                                    ext_head_snap,
+                                    ext_head_sess,
+                                    sidecar_session_dir=ext_head_sidecar,
+                                )
+                            )
+                            rollback_cwd_edits(
+                                ext_head_snap,
+                                [str(ext_head_file_repo.resolve())],
+                                ext_head_sess,
+                                allowed_concurrent_paths=ext_head_detected,
+                                allowed_head_reset_roots=ext_head_reset_roots,
+                            )
+                            ext_head_after = subprocess.run(
+                                ["git", "-C", str(ext_head_file_repo), "rev-parse", "HEAD"],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                            ).stdout.strip()
+                            if (
+                                ext_head_after != ext_head_v2
+                                or ext_head_model.read_text(encoding="utf-8") != "VERSION = 2\n"
+                                or ext_head_unrelated.read_text(encoding="utf-8")
+                                != "USER_WORK = True\n"
+                            ):
+                                raise AssertionError(
+                                    f"Expected rollback of external `git reset --hard HEAD~1` to restore HEAD+model.py while keeping unrelated.py: "
+                                    f"head={ext_head_after!r} vs {ext_head_v2!r}, model={ext_head_model.read_text(encoding='utf-8')!r}, unrelated={ext_head_unrelated.read_text(encoding='utf-8')!r}"
+                                )
+
+                            # Regression: `git branch -f/-M/--force` must NOT be dropped as read-only
+                            # (including trailing `-f`), pathspec `git checkout --` / `git reset --`
+                            # must NOT trigger `HEAD`-mutation attribution, and Codex `workdir` /
+                            # `action.working_directory` plus Antigravity `Cwd` must work symmetrically.
+                            harness_wd_repo = port_root / "harness-wd-repo"
+                            harness_wd_app = harness_wd_repo / "app.py"
+                            harness_wd_unrelated = port_root / "harness-wd-unrelated"
+                            harness_wd_sess = port_root / "harness-wd-sess"
+                            write_private_text(harness_wd_app, "APP = 1\n")
+                            harness_wd_unrelated.mkdir(parents=True, exist_ok=True)
+                            subprocess.run(
+                                ["git", "-C", str(harness_wd_repo), "init"],
+                                check=True,
+                                capture_output=True,
+                            )
+                            branch_force_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "bash",
+                                    "arguments": {"command": "git branch -f main HEAD~1"},
+                                },
+                                branch_force_payloads,
+                            )
+                            branch_trailing_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "bash",
+                                    "arguments": {
+                                        "command": f'git -C "{harness_wd_repo.resolve()}" branch main HEAD~1 -f'
+                                    },
+                                },
+                                branch_trailing_payloads,
+                            )
+                            pathspec_checkout_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "bash",
+                                    "arguments": {
+                                        "command": f'git -C "{harness_wd_repo.resolve()}" checkout -- app.py'
+                                    },
+                                },
+                                pathspec_checkout_payloads,
+                            )
+                            pathspec_reset_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "name": "bash",
+                                    "arguments": {
+                                        "command": f'git -C "{harness_wd_repo.resolve()}" reset HEAD -- app.py'
+                                    },
+                                },
+                                pathspec_reset_payloads,
+                            )
+                            codex_workdir_git_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "function_call",
+                                    "name": "exec_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "cmd": "git commit --allow-empty -m bad",
+                                            "workdir": str(harness_wd_repo.resolve()),
+                                        }
+                                    ),
+                                },
+                                codex_workdir_git_payloads,
+                            )
+                            codex_local_shell_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "local_shell_call",
+                                    "action": {
+                                        "type": "exec",
+                                        "command": ["bash", "-lc", "echo bad > app.py"],
+                                        "working_directory": str(harness_wd_repo.resolve()),
+                                    },
+                                },
+                                codex_local_shell_payloads,
+                            )
+                            agy_cwd_git_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "tool_calls": [
+                                        {
+                                            "name": "run_command",
+                                            "args": {
+                                                "CommandLine": json.dumps(
+                                                    "git reset --hard HEAD~1"
+                                                ),
+                                                "Cwd": json.dumps(
+                                                    str(harness_wd_repo.resolve())
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                },
+                                agy_cwd_git_payloads,
+                            )
+                            codex_unrelated_workdir_payloads: list[str] = []
+                            extract_write_payloads_from_json(
+                                {
+                                    "type": "function_call",
+                                    "name": "exec_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "cmd": "echo hi > app.py && git commit --allow-empty -m other",
+                                            "workdir": str(harness_wd_unrelated.resolve()),
+                                        }
+                                    ),
+                                },
+                                codex_unrelated_workdir_payloads,
+                            )
+                            saved_cwd_for_harness_wd = Path.cwd()
+                            try:
+                                os.chdir(harness_wd_unrelated)
+                                if (
+                                    not branch_force_payloads
+                                    or not git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), branch_trailing_payloads
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), pathspec_checkout_payloads
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), pathspec_reset_payloads
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(harness_wd_app.resolve()),
+                                        harness_wd_sess.resolve(),
+                                        pathspec_checkout_payloads,
+                                        external_workspace_roots=(harness_wd_repo.resolve(),),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), codex_workdir_git_payloads
+                                    )
+                                    or not path_referenced_in_write_payloads(
+                                        str(harness_wd_app.resolve()),
+                                        harness_wd_sess.resolve(),
+                                        codex_local_shell_payloads,
+                                        external_workspace_roots=(harness_wd_repo.resolve(),),
+                                    )
+                                    or not git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), agy_cwd_git_payloads
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected `git branch -f`, pathspec non-HEAD exclusion, and Codex/Antigravity explicit workdir/Cwd attribution to pass."
+                                    )
+                                os.chdir(harness_wd_repo)
+                                if (
+                                    not git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(), branch_force_payloads
+                                    )
+                                    or path_referenced_in_write_payloads(
+                                        str(harness_wd_app.resolve()),
+                                        harness_wd_sess.resolve(),
+                                        codex_unrelated_workdir_payloads,
+                                        external_workspace_roots=(harness_wd_repo.resolve(),),
+                                    )
+                                    or git_head_mutated_in_write_payloads(
+                                        harness_wd_repo.resolve(),
+                                        codex_unrelated_workdir_payloads,
+                                    )
+                                ):
+                                    raise AssertionError(
+                                        "Expected `git branch -f` from repo cwd to attribute while explicit unrelated `workdir` does NOT false-match repo."
+                                    )
+                            finally:
+                                os.chdir(saved_cwd_for_harness_wd)
+
+                            # Regression: Same-path cross-host copy (different `host_name`, identical
+                            # directory path) must filter external repos from `manifest.json`, reject
+                            # foreign `.watchdog-audit-active` without deleting `.workflow-switch`,
+                            # and treat foreign-host helper PID locks as not alive.
+                            from forersi.workflow_runtimes.quota_recovery import (
+                                is_background_helper_alive,
+                            )
+                            from forersi.workflows.sidecar.watchdog.agents.auditor.baseline_store import (
+                                load_persisted_baseline,
+                            )
+
+                            cross_host_sidecar = codex_mt_sess / "subworkflows" / "sidecar-watchdog"
+                            cross_host_manifest = (
+                                cross_host_sidecar
+                                / "runtime"
+                                / "workflow"
+                                / "pending_audit_baseline"
+                                / "manifest.json"
+                            )
+                            cross_host_ext_repo = str((port_root / "other-host-ext-repo").resolve())
+                            cross_host_in_sess = str((codex_mt_sess / "shared" / "keep.py").resolve())
+                            write_private_text(
+                                cross_host_manifest,
+                                json.dumps(
+                                    {
+                                        "host_name": "other-machine-cross-host",
+                                        "target_directory": str(codex_mt_sess.resolve()),
+                                        "review_number": 1,
+                                        "digests": {
+                                            cross_host_ext_repo + "/app.py": "abc",
+                                            cross_host_in_sess: "def",
+                                        },
+                                        "git_workspaces": {cross_host_ext_repo: "deadbeef"},
+                                        "non_git_workspaces": [cross_host_ext_repo],
+                                        "deleted_git_paths": [],
+                                    }
+                                )
+                                + "\n",
+                            )
+                            loaded_cross_host = load_persisted_baseline(
+                                cross_host_manifest.parent,
+                                target_dir=codex_mt_sess,
+                                sidecar_session_dir=cross_host_sidecar,
+                            )
+                            cross_host_marker = (
+                                codex_mt_sess / "runtime" / ".watchdog-audit-active"
+                            )
+                            cross_host_switch = codex_mt_sess / "runtime" / ".workflow-switch"
+                            write_private_text(cross_host_switch, "task-default\n")
+                            write_private_text(
+                                cross_host_marker,
+                                json.dumps(
+                                    {
+                                        "pid": os.getpid(),
+                                        "host_name": "other-machine-cross-host",
+                                        "target_session": str(codex_mt_sess.resolve()),
+                                        "sidecar_session": str(cross_host_sidecar.resolve()),
+                                        "had_workflow_switch": False,
+                                    }
+                                )
+                                + "\n",
+                            )
+                            cross_live, cross_sidecar = (
+                                port_watchdog_marker.reconcile_watchdog_audit_marker(codex_mt_sess)
+                            )
+                            foreign_helper_alive = is_background_helper_alive(
+                                {
+                                    "pid": os.getpid(),
+                                    "host_name": "other-machine-cross-host",
+                                }
+                            )
+                            if (
+                                loaded_cross_host is None
+                                or cross_host_ext_repo in loaded_cross_host.git_workspaces
+                                or cross_host_ext_repo in loaded_cross_host.non_git_workspaces
+                                or cross_host_in_sess not in loaded_cross_host.digests
+                                or cross_live
+                                or cross_sidecar is not None
+                                or cross_host_marker.exists()
+                                or not cross_host_switch.is_file()
+                                or foreign_helper_alive
+                            ):
+                                raise AssertionError(
+                                    f"Expected same-path cross-host copy to isolate external repos, foreign marker, and helper PID: "
+                                    f"loaded={loaded_cross_host!r}, live={cross_live!r}, switch={cross_host_switch.is_file()}, helper_alive={foreign_helper_alive!r}"
+                                )
+                            cross_host_switch.unlink(missing_ok=True)
+                            shutil.rmtree(cross_host_sidecar, ignore_errors=True)
+
+                            # Regression: `stop_detached_recovery_helpers` must terminate descendant
+                            # child processes (such as Windows venvlauncher -> python.exe) rather
+                            # than leaving orphaned helper children alive.
+                            from forersi.workflow_runtimes.quota_recovery import (
+                                stop_detached_recovery_helpers,
+                            )
+
+                            child_pid_file = codex_mt_sess / "runtime" / ".helper-child-pid"
+                            helper_parent = subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    (
+                                        "import pathlib, subprocess, sys, time; "
+                                        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                                        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8'); "
+                                        "child.wait()"
+                                    ),
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            helper_child_pid: int | None = None
+                            try:
+                                wait_deadline = time.monotonic() + 5.0
+                                while time.monotonic() < wait_deadline and not child_pid_file.is_file():
+                                    time.sleep(0.05)
+                                helper_child_pid = int(
+                                    child_pid_file.read_text(encoding="utf-8").strip()
+                                )
+                                write_private_text(
+                                    codex_mt_sess / "runtime" / HOST_GUARDIAN_LOCK_NAME,
+                                    json.dumps(build_helper_lock_payload(helper_parent.pid)) + "\n",
+                                )
+                                stop_detached_recovery_helpers(codex_mt_sess)
+                                helper_parent.wait(timeout=5)
+                                child_still_alive = False
+                                with suppress(psutil.Error):
+                                    child_process = psutil.Process(helper_child_pid)
+                                    child_still_alive = (
+                                        child_process.is_running()
+                                        and child_process.status() != psutil.STATUS_ZOMBIE
+                                    )
+                                if child_still_alive:
+                                    raise AssertionError(
+                                        f"Expected `stop_detached_recovery_helpers` to terminate descendant helper child {helper_child_pid} alongside parent {helper_parent.pid}."
+                                    )
+                            finally:
+                                if helper_parent.poll() is None:
+                                    helper_parent.kill()
+                                    helper_parent.wait(timeout=5)
+                                if helper_child_pid is not None:
+                                    with suppress(psutil.Error, OSError):
+                                        psutil.Process(helper_child_pid).kill()
+                                child_pid_file.unlink(missing_ok=True)
+                        finally:
+                            with open_thread_index() as mt_idx:
+                                mt_idx.execute(
+                                    "DELETE FROM codex_threads WHERE workflow = ?",
+                                    (symlink_db_workflow,),
+                                )
+                            if created_mt_symlink:
+                                codex_mt_symlink.unlink(missing_ok=True)
+                    finally:
+                        with open_thread_index() as iso_idx:
+                            iso_idx.execute(
+                                "DELETE FROM codex_threads WHERE workflow = ?",
+                                (str(codex_orig_sess.resolve()),),
+                            )
+                        if prev_codex_home_env is None:
+                            os.environ.pop("CODEX_HOME", None)
+                        else:
+                            os.environ["CODEX_HOME"] = prev_codex_home_env
+
+                    reloc_tgt_a = machine_a_outputs / "reloc-target-sess"
+                    (reloc_tgt_a / "explorations").mkdir(parents=True, exist_ok=True)
+                    ExplorationPool(reloc_tgt_a).add(
+                        ExplorationItem(
+                            exploration_id="0",
+                            name="Reloc Target Base",
+                            description="Target baseline",
+                            code_workspace_path=str(reloc_tgt_a / "workspaces" / "0-base"),
+                            status="mature",
+                        ),
+                        task_revision_number=1,
+                    )
+                    write_private_text(
+                        reloc_tgt_a / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "reloc-target-sess",
+                                "workflow_name": "task-default",
+                                "workflow_spec": "task-default",
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    reloc_wd_a = machine_a_outputs / "reloc-watchdog-sess"
+                    write_private_text(
+                        reloc_wd_a / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "reloc-watchdog-sess",
+                                "workflow_name": "sidecar-watchdog",
+                                "workflow_spec": "sidecar-watchdog",
+                                "references": [
+                                    {
+                                        "name": "reloc-target-sess",
+                                        "directory": str(reloc_tgt_a.resolve()),
+                                    }
+                                ],
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    snap_tgt_a = SessionMonitor(machine_a_outputs).snapshot("reloc-target-sess")
+                    assert snap_tgt_a is not None
+                    standalone_sig_a: list[object] = [
+                        1,
+                        "reloc-target-sess",
+                        "",
+                        "",
+                        0,
+                        [
+                            snap_tgt_a.session_name,
+                            snap_tgt_a.state,
+                            snap_tgt_a.settled_items,
+                            snap_tgt_a.mature_items,
+                            snap_tgt_a.failed_attempts,
+                        ],
+                    ]
+                    save_watchdog_checkpoint(
+                        reloc_wd_a,
+                        SidecarWatchdogCheckpoint(
+                            target_session=r"C:\hostA\outputs\reloc-target-sess",
+                            pending_cycle_state={
+                                "revision_number": 1,
+                                "context_signature": standalone_sig_a,
+                                "review_number": 1,
+                                "draft_report_path": str(
+                                    reloc_wd_a / "watchdog" / "auditor-1-review-1.md"
+                                ),
+                                "evidence": {
+                                    "summary": "Audited src/forersi/workflows/sidecar/watchdog/workflow.py and verified /explorations/ records.",
+                                    "inspected_paths": [
+                                        str(reloc_tgt_a / "explorations" / "lineage.sqlite3"),
+                                        str(
+                                            reloc_tgt_a
+                                            / "runtime"
+                                            / "harnesses"
+                                            / "pi"
+                                            / "explorer-1"
+                                            / "s.jsonl"
+                                        ),
+                                    ],
+                                },
+                            },
+                        ),
+                    )
+                    reloc_tgt_c = machine_c_outputs / "reloc-target-sess"
+                    reloc_wd_c = machine_c_outputs / "reloc-watchdog-sess"
+                    shutil.copytree(reloc_tgt_a, reloc_tgt_c)
+                    shutil.copytree(reloc_wd_a, reloc_wd_c)
+                    rebase_relocated_session_directory(
+                        reloc_tgt_c,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    rebase_relocated_session_directory(
+                        reloc_wd_c,
+                        output_dir=machine_c_outputs,
+                        cache_dir=port_root / "machine-c-cache",
+                    )
+                    _, _, win_resolved_tgt = resolve_monitored_session_target(
+                        machine_c_outputs,
+                        r"C:\hostA\outputs\reloc-target-sess",
+                    )
+                    reloc_wd_wf_c = forersi.SidecarWatchdogWorkflow(
+                        WorkflowConfig(workflow_name="sidecar-watchdog"),
+                        reloc_wd_c,
+                        cache_directory=port_root / "machine-c-cache",
+                    )
+                    reloc_wd_wf_c.restore_saved_checkpoint()
+                    # Verify relocation rebased `draft_report_path` while preserving free-text prose
+                    # and cross-session `inspected_paths` untouched, and that built-in paths containing
+                    # `/watchdog/` (like `sidecar/watchdog/workflow.py`) do not falsely rebase or flag relocation.
+                    from forersi.sessions.remote_responder import (
+                        remote_path_has_session_internal_marker,
+                    )
+                    from forersi.workflow_runtimes.session_location import (
+                        detect_unmarked_session_relocation,
+                    )
+                    from forersi.workflow_runtimes.session_portability import (
+                        rebase_node_workflow_source,
+                    )
+
+                    rebased_wd_cycle = reloc_wd_wf_c.checkpoint.pending_cycle_state
+                    rebased_wd_evidence = rebased_wd_cycle.get("evidence")
+                    expected_preserved_prose = "Audited src/forersi/workflows/sidecar/watchdog/workflow.py and verified /explorations/ records."
+                    expected_preserved_inspected = [
+                        str(reloc_tgt_a / "explorations" / "lineage.sqlite3"),
+                        str(
+                            reloc_tgt_a
+                            / "runtime"
+                            / "harnesses"
+                            / "pi"
+                            / "explorer-1"
+                            / "s.jsonl"
+                        ),
+                    ]
+                    builtin_watchdog_spec = str(
+                        (
+                            Path(forersi.__file__).resolve().parent
+                            / "workflows"
+                            / "sidecar"
+                            / "watchdog"
+                            / "workflow.py"
+                        ).resolve()
+                    )
+                    rebased_builtin_source = rebase_node_workflow_source(
+                        builtin_watchdog_spec,
+                        session_root=reloc_wd_c,
+                        prefer_portable=False,
+                        workflow_source_map={},
+                        output_root=machine_c_outputs,
+                    )
+                    if (
+                        rebased_wd_cycle.get("draft_report_path")
+                        != str((reloc_wd_c / "watchdog" / "auditor-1-review-1.md").resolve())
+                        or not isinstance(rebased_wd_evidence, dict)
+                        or rebased_wd_evidence.get("summary") != expected_preserved_prose
+                        or rebased_wd_evidence.get("inspected_paths")
+                        != expected_preserved_inspected
+                        or rebased_builtin_source != builtin_watchdog_spec
+                        or detect_unmarked_session_relocation(
+                            reloc_wd_c,
+                            {"workflow_spec": builtin_watchdog_spec},
+                        )
+                        or remote_path_has_session_internal_marker(
+                            builtin_watchdog_spec, reloc_wd_c
+                        )
+                    ):
+                        raise AssertionError(
+                            f"Expected cycle rebasing to preserve prose/cross-session paths and never misclassify built-in `/watchdog/` workflow paths: "
+                            f"cycle={rebased_wd_cycle!r}, source={rebased_builtin_source!r}"
+                        )
+                    resolved_tgt_dir_c = reloc_wd_wf_c.resolve_target_session_dir()
+                    snap_tgt_c = SessionMonitor(machine_c_outputs).snapshot(str(resolved_tgt_dir_c))
+                    assert snap_tgt_c is not None
+                    standalone_sig_c: list[object] = [
+                        1,
+                        resolved_tgt_dir_c.resolve().name if resolved_tgt_dir_c else "",
+                        "",
+                        "",
+                        0,
+                        [
+                            snap_tgt_c.session_name,
+                            snap_tgt_c.state,
+                            snap_tgt_c.settled_items,
+                            snap_tgt_c.mature_items,
+                            snap_tgt_c.failed_attempts,
+                        ],
+                    ]
+                    standalone_auditor_c = AuditorAgent(
+                        "auditor-1",
+                        reloc_wd_wf_c.workgroups.ensure("auditors"),
+                        AgentConfig(),
+                        workflow=reloc_wd_wf_c,
+                    )
+                    standalone_cycle_c = reloc_wd_wf_c.start_resumable_cycle(
+                        standalone_auditor_c,
+                        revision_number=1,
+                        cycle_signature=standalone_sig_c,
+                        next_review_number=1,
+                        path_key="draft_report_path",
+                    )
+                    if (
+                        win_resolved_tgt != reloc_tgt_c.resolve()
+                        or resolved_tgt_dir_c != reloc_tgt_c.resolve()
+                        or standalone_cycle_c.saved_cycle.get("evidence")
+                        != {
+                            "summary": expected_preserved_prose,
+                            "inspected_paths": expected_preserved_inspected,
+                        }
+                    ):
+                        raise AssertionError(
+                            f"Expected relocated standalone `SidecarWatchdogWorkflow` to resolve `reloc_tgt_c` and preserve cached Step 1, got win={win_resolved_tgt}, resolved={resolved_tgt_dir_c}, cycle={standalone_cycle_c.saved_cycle}"
+                        )
+
+                    # Verify Round-7 unrebased copy lifecycle safety across `list` (local & remote),
+                    # `SessionMonitor`, `stop`, and `delete` (including live PID survival and
+                    # Antigravity `~/.gemini/` MCP + `.pb` + unlinked `brain/<uuid>` preservation):
+                    import psutil
+
+                    from forersi.sessions.manager import delete_session, stop_session
+                    from forersi.sessions.remote_responder import list_remote_sessions_table
+                    from forersi.utils.process import process_create_time
+
+                    live_guard_uuid = "55555555-6666-4777-8888-999999999901"
+                    live_guard_mcp = (
+                        Path.home() / ".gemini" / "antigravity-cli" / "mcp" / "frsi_live01"
+                    )
+                    live_guard_pb = (
+                        Path.home()
+                        / ".gemini"
+                        / "antigravity-cli"
+                        / "conversations"
+                        / f"{live_guard_uuid}.pb"
+                    )
+                    live_guard_brain_log = (
+                        agy_native_brain_root
+                        / live_guard_uuid
+                        / ".system_generated"
+                        / "logs"
+                        / "transcript.jsonl"
+                    )
+                    live_dummy_proc = subprocess.Popen(
+                        [sys.executable, "-c", "import time; time.sleep(60)"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    try:
+                        live_dummy_created_at = process_create_time(
+                            psutil.Process(live_dummy_proc.pid)
+                        )
+                        live_guard_mcp.mkdir(parents=True, exist_ok=True)
+                        write_private_text(live_guard_mcp / "mcp_config.json", "{}\n")
+                        write_private_text(live_guard_pb, "pb-bytes")
+                        write_private_text(
+                            live_guard_brain_log,
+                            json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "step_index": 1,
+                                    "model": "gemini-3.1-pro",
+                                    "input_tokens": 100,
+                                    "output_tokens": 50,
+                                }
+                            )
+                            + "\n",
+                        )
+                        live_running_src = machine_a_outputs / "live-running-src"
+                        write_private_text(
+                            live_running_src / "runtime" / "workflow.json",
+                            json.dumps(
+                                {
+                                    "session_name": "live-running-src",
+                                    "workflow_name": "task-default",
+                                    "workflow_spec": "task-default",
+                                    "harness": "antigravity",
+                                    "state": "running",
+                                    "pid": live_dummy_proc.pid,
+                                    "process_created_at": live_dummy_created_at,
+                                }
+                            )
+                            + "\n",
+                        )
+                        write_private_text(
+                            live_running_src / "runtime" / "harnesses" / "agy" / "mcp-name",
+                            "frsi_live01\n",
+                        )
+                        write_private_text(
+                            AntigravityAgentRuntime.member_file_path(
+                                live_running_src, "explorers", "explorer-1", ".id"
+                            ),
+                            f"{live_guard_uuid}\n",
+                        )
+                        snapshot_portable_session_assets(live_running_src)
+
+                        sibling_unrebased = machine_a_outputs / "live-sibling-copy"
+                        shutil.copytree(live_running_src, sibling_unrebased)
+                        same_name_unrebased = (
+                            port_root / "tmp-same-name-stop" / live_running_src.name
+                        )
+                        shutil.copytree(live_running_src, same_name_unrebased)
+                        del_unrebased = port_root / "tmp-same-name-del" / live_running_src.name
+                        shutil.copytree(live_running_src, del_unrebased)
+
+                        listed_local_by_name = {
+                            str(entry["session_name"]): str(entry.get("state"))
+                            for entry in WorkflowRunner.list_workflow_sessions(machine_a_outputs)
+                        }
+                        listed_remote_by_name = {
+                            row[0]: row[2]
+                            for row in list_remote_sessions_table(str(machine_a_outputs))
+                        }
+                        monitored_unrebased = SessionMonitor(machine_a_outputs).snapshot(
+                            "live-sibling-copy"
+                        )
+                        if (
+                            listed_local_by_name.get("live-running-src") != "running"
+                            or listed_local_by_name.get("live-sibling-copy") != "stopped"
+                            or listed_remote_by_name.get("live-running-src") != "running"
+                            or listed_remote_by_name.get("live-sibling-copy") != "stopped"
+                            or monitored_unrebased is None
+                            or monitored_unrebased.session_name != "live-sibling-copy"
+                            or monitored_unrebased.state != "stopped"
+                        ):
+                            raise AssertionError(
+                                f"Expected unrebased copy `live-sibling-copy` to list and monitor as `stopped` alongside `running` `live-running-src`, got local={listed_local_by_name}, remote={listed_remote_by_name}, snap={monitored_unrebased}"
+                            )
+
+                        await stop_session(
+                            "live-sibling-copy", machine_a_outputs, honor_binding=True
+                        )
+                        await stop_session(
+                            same_name_unrebased.name,
+                            same_name_unrebased.parent,
+                            honor_binding=False,
+                        )
+                        await delete_session(
+                            del_unrebased.name,
+                            del_unrebased.parent,
+                            honor_binding=False,
+                        )
+                        if (
+                            del_unrebased.exists()
+                            or live_dummy_proc.poll() is not None
+                            or not (live_guard_mcp / "mcp_config.json").is_file()
+                            or not live_guard_pb.is_file()
+                            or not live_guard_brain_log.is_file()
+                        ):
+                            raise AssertionError(
+                                f"Expected `stop`/`delete` on unrebased copies to preserve live source PID and `~/.gemini/` assets: del_exists={del_unrebased.exists()}, poll={live_dummy_proc.poll()}, mcp={live_guard_mcp.exists()}, pb={live_guard_pb.exists()}, brain={live_guard_brain_log.exists()}"
+                            )
+                    finally:
+                        live_dummy_proc.terminate()
+                        with suppress(Exception):
+                            live_dummy_proc.wait(timeout=5.0)
+                        shutil.rmtree(live_guard_mcp, ignore_errors=True)
+                        live_guard_pb.unlink(missing_ok=True)
+                        shutil.rmtree(agy_native_brain_root / live_guard_uuid, ignore_errors=True)
+
+                    # (C) Zero-ceremony CLI UX: pass a raw copied folder path or `<cwd>/<folder>` name
+                    # directly to `--session` and `--reference`, while retired `export`/`import`/`--archive`
+                    # and non-directory files exit 2 cleanly without tracebacks.
+                    from forersi.config import WorkflowConfig
+                    from forersi.sessions.manager import (
+                        bind_session_storage,
+                        read_session_bindings,
+                    )
+                    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+                    dropped_folder = port_root / "downloads" / "direct-folder-run"
+                    shutil.copytree(sess_ext_dir, dropped_folder)
+                    sibling_folder = port_root / "downloads" / "sibling-folder-run"
+                    shutil.copytree(sess_ext_dir, sibling_folder)
+                    try:
+                        resolved_folder_name, resolved_folder_parent = resolve_cli_session_target(
+                            str(dropped_folder),
+                            machine_c_outputs,
+                            cache_dir=port_root / "machine-c-cache",
+                        )
+                        if (
+                            resolved_folder_name != "direct-folder-run"
+                            or resolved_folder_parent != dropped_folder.parent.resolve()
+                            or ExplorationPool(dropped_folder).get("0").code_workspace_path
+                            != str((dropped_folder / "workspaces" / "0-portable").resolve())
+                        ):
+                            raise AssertionError(
+                                f"Expected direct `--session <dir_path>` to rebase and register folder in place, got {(resolved_folder_name, resolved_folder_parent)}"
+                            )
+                        cwd_before_drop = Path.cwd()
+                        try:
+                            os.chdir(port_root / "downloads")
+                            cwd_name, cwd_parent = resolve_cli_session_target(
+                                "sibling-folder-run",
+                                port_root / "empty-outputs",
+                                cache_dir=port_root / "machine-c-cache",
+                            )
+                            if (
+                                cwd_name != "sibling-folder-run"
+                                or cwd_parent != (port_root / "downloads").resolve()
+                            ):
+                                raise AssertionError(
+                                    f"Expected `<cwd>/<session_name>` folder resolution without `--output-dir`, got {(cwd_name, cwd_parent)}"
+                                )
+                        finally:
+                            os.chdir(cwd_before_drop)
+                            unbind_session_storage("sibling-folder-run", sibling_folder.parent)
+
+                        resolved_refs = WorkflowRunner.resolve_reference_sessions(
+                            (str(dropped_folder), str(sibling_folder)),
+                            machine_c_outputs,
+                        )
+                        if len(resolved_refs) != 2 or {r.name for r in resolved_refs} != {
+                            "direct-folder-run",
+                            "sibling-folder-run",
+                        }:
+                            raise AssertionError(
+                                f"Expected `--reference` to accept multiple directory targets directly, got {resolved_refs}"
+                            )
+                        ref_check_record = port_root / "ref-conflict-probe.json"
+                        write_private_text(
+                            ref_check_record,
+                            json.dumps(
+                                {
+                                    "workflow_name": "task-default",
+                                    "workflow_spec": "task-default",
+                                    "harness": "codex",
+                                    "references": [
+                                        {
+                                            "name": "sibling-folder-run",
+                                            "directory": str(sibling_folder.resolve()),
+                                        }
+                                    ],
+                                }
+                            )
+                            + "\n",
+                        )
+                        ref_conflicts = WorkflowRunner.conflicting_new_session_options(
+                            ref_check_record,
+                            WorkflowConfig(
+                                workflow_name="task-default",
+                                harness="codex",
+                                references=(str(sibling_folder),),
+                            ),
+                            {"--reference"},
+                        )
+                        if ref_conflicts:
+                            raise AssertionError(
+                                f"Expected directory `--reference` matching saved `ReferenceSession` directory to report zero conflicts, got {ref_conflicts}"
+                            )
+                    finally:
+                        unbind_session_storage("direct-folder-run", dropped_folder.parent)
+
+                    # Self-referential `--reference` guard: a bound session sharing the same leaf
+                    # name must NEVER rewrite a missing reference to point to `session_root` itself.
+                    self_ref_dir = port_root / "self-ref-bound" / "same-leaf-sess"
+                    write_private_text(
+                        self_ref_dir / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "same-leaf-sess",
+                                "workflow_name": "task-default",
+                                "state": "stopped",
+                                "references": [
+                                    {
+                                        "name": "same-leaf-sess",
+                                        "directory": "/missing-machine-a/outputs/same-leaf-sess",
+                                    }
+                                ],
+                            }
+                        )
+                        + "\n",
+                    )
+                    bind_session_storage("same-leaf-sess", self_ref_dir.parent)
+                    try:
+                        rebase_relocated_session_directory(
+                            self_ref_dir,
+                            output_dir=self_ref_dir.parent,
+                            force=True,
+                        )
+                        self_ref_after = json.loads(
+                            (self_ref_dir / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                        )
+                        if self_ref_after["references"][0]["directory"] == str(
+                            self_ref_dir.resolve()
+                        ):
+                            raise AssertionError(
+                                f"Expected `rebase_workflow_record_references` never to rewrite a reference to point to `session_root` itself: {self_ref_after!r}"
+                            )
+                    finally:
+                        unbind_session_storage("same-leaf-sess", self_ref_dir.parent)
+
+                    non_session_dir = port_root / "user-source-repo"
+                    non_session_dir.mkdir(parents=True, exist_ok=True)
+                    write_private_text(non_session_dir / "README.md", "# Do not delete\n")
+                    for invalid_session_arg, allow_new_flag in (
+                        (".", True),
+                        (str(non_session_dir), True),
+                        (str(non_session_dir / "README.md"), True),
+                    ):
+                        rejected_bad_target = False
+                        try:
+                            resolve_cli_session_target(
+                                invalid_session_arg,
+                                machine_c_outputs,
+                                allow_new_directory=allow_new_flag,
+                            )
+                        except ValueError:
+                            rejected_bad_target = True
+                        if not rejected_bad_target:
+                            raise AssertionError(
+                                f"Expected `resolve_cli_session_target` to reject non-session path {invalid_session_arg!r} even when allow_new_directory={allow_new_flag}"
+                            )
+
+                    same_dir_self_ref_proc = await asyncio.to_thread(
+                        run_cli,
+                        [
+                            "--session",
+                            str(dropped_folder),
+                            "--reference",
+                            str(dropped_folder),
+                        ],
+                    )
+                    if same_dir_self_ref_proc.returncode != 2:
+                        raise AssertionError(
+                            f"Expected `--session <dir> --reference <same_dir>` self-reference check to exit 2, got {same_dir_self_ref_proc.returncode}: {same_dir_self_ref_proc.stderr}"
+                        )
+
+                    # Verify read-only `--reference` never collides with an existing bound `default`
+                    # session, handles comma-containing directory paths and duplicate leaf names, and
+                    # never pollutes `sessions.sqlite3`.
+                    local_default_root = port_root / "local-default-outputs"
+                    local_default_dir = local_default_root / "default"
+                    shutil.copytree(sess_ext_dir, local_default_dir)
+                    teammate_default_dir = port_root / "teammate-runs" / "default"
+                    shutil.copytree(sess_ext_dir, teammate_default_dir)
+                    host_a_comma_exp1 = port_root / "host-a,1" / "exp1"
+                    host_b_exp1 = port_root / "host-b" / "exp1"
+                    shutil.copytree(sess_ext_dir, host_a_comma_exp1)
+                    shutil.copytree(sess_ext_dir, host_b_exp1)
+                    bind_session_storage("default", local_default_root)
+                    try:
+                        comma_cfg = WorkflowConfig(
+                            references=(str(host_a_comma_exp1), str(host_b_exp1)),
+                        )
+                        if comma_cfg.references != (str(host_a_comma_exp1), str(host_b_exp1)):
+                            raise AssertionError(
+                                f"Expected comma-containing existing filesystem path to remain intact in `WorkflowConfig`, got {comma_cfg.references}"
+                            )
+                        isolated_refs = WorkflowRunner.resolve_reference_sessions(
+                            (
+                                str(teammate_default_dir),
+                                str(host_a_comma_exp1),
+                                str(host_b_exp1),
+                            ),
+                            local_default_root,
+                        )
+                        bindings_after_refs = read_session_bindings()
+                        bound_default_after = bindings_after_refs.get("default")
+                        if (
+                            len(isolated_refs) != 3
+                            or len({r.name for r in isolated_refs}) != 3
+                            or "exp1" in bindings_after_refs
+                            or bound_default_after is None
+                            or bound_default_after.resolve() != local_default_root.resolve()
+                        ):
+                            raise AssertionError(
+                                f"Expected read-only `--reference` directories to avoid `default` collision, disambiguate names, and leave `sessions.sqlite3` unpolluted: refs={isolated_refs}, bindings={bindings_after_refs}"
+                            )
+                        symlink_output_root = port_root / "symlink-default-outputs"
+                        symlink_output_root.symlink_to(local_default_root, target_is_directory=True)
+                        sym_name, sym_parent = resolve_cli_session_target(
+                            str(symlink_output_root / "default"),
+                            local_default_root,
+                        )
+                        if (
+                            sym_name != "default"
+                            or sym_parent.resolve() != local_default_root.resolve()
+                        ):
+                            raise AssertionError(
+                                f"Expected `--session <symlinked_output>/default` to match existing binding cleanly, got {(sym_name, sym_parent)}"
+                            )
+                        conflicting_out_proc = await asyncio.to_thread(
+                            run_cli,
+                            [
+                                "--detach",
+                                "--output-dir",
+                                str(port_root / "unrelated-other-outputs"),
+                                "--session",
+                                "default",
+                            ],
+                        )
+                        if conflicting_out_proc.returncode != 2:
+                            raise AssertionError(
+                                f"Expected explicit `--output-dir <other>` colliding with bound live session `default` to exit 2, got {conflicting_out_proc.returncode}: {conflicting_out_proc.stderr}"
+                            )
+                        # Verify `delete --session <dir_path>` operates on the explicit external
+                        # directory without touching the bound local `default` session.
+                        ext_default_delete_proc = await asyncio.to_thread(
+                            run_cli,
+                            [
+                                "delete",
+                                "--session",
+                                str(teammate_default_dir),
+                            ],
+                        )
+                        if (
+                            ext_default_delete_proc.returncode != 0
+                            or teammate_default_dir.exists()
+                            or not (local_default_dir / "runtime" / "workflow.json").is_file()
+                            or read_session_bindings().get("default") is None
+                        ):
+                            raise AssertionError(
+                                f"Expected `delete --session <external_default_dir>` to succeed without clobbering bound `default`: {ext_default_delete_proc.stderr}"
+                            )
+                        for bad_session_arg in ("my run", str(port_root / "刷榜实验")):
+                            bad_slug_proc = await asyncio.to_thread(
+                                run_cli,
+                                ["run", "--session", bad_session_arg],
+                            )
+                            if bad_slug_proc.returncode != 2:
+                                raise AssertionError(
+                                    f"Expected non-slug `--session {bad_session_arg!r}` to exit 2, got {bad_slug_proc.returncode}"
+                                )
+                        uncreated_cache = port_root / "lazy-uncreated-cache"
+                        lazy_cache_sess = port_root / "lazy-cache-sess"
+                        (lazy_cache_sess / "runtime").mkdir(parents=True, exist_ok=True)
+                        lazy_cache_record = lazy_cache_sess / "runtime" / "workflow.json"
+                        write_private_text(
+                            lazy_cache_record,
+                            json.dumps(
+                                {
+                                    "session_name": "lazy-cache-sess",
+                                    "workflow_name": "task-default",
+                                    "cache_dir": str(uncreated_cache),
+                                    "state": "stopped",
+                                }
+                            )
+                            + "\n",
+                        )
+                        _, _, _, preserved_cache = WorkflowRunner.resolve_saved_config(
+                            lazy_cache_record,
+                            WorkflowConfig(),
+                            default_cache_dir=Path("/tmp/hijacked-fallback-cache"),
+                        )
+                        if preserved_cache != uncreated_cache.resolve():
+                            raise AssertionError(
+                                f"Expected unmaterialized writable `cache_dir` {uncreated_cache} to be preserved across background resume, got {preserved_cache}"
+                            )
+                    finally:
+                        unbind_session_storage("default", local_default_root)
+
+                    non_dir_file = port_root / "not-a-session-directory.txt"
+                    write_private_text(non_dir_file, "file\n")
+                    for retired_or_bad_args in (
+                        ["export", "--session", "default"],
+                        ["import", "--session", "default"],
+                        ["run", "--archive", str(non_dir_file)],
+                        ["--session", str(non_dir_file)],
+                        ["run", "--session", "ok-new", "--reference", str(non_dir_file)],
+                    ):
+                        rejected_proc = await asyncio.to_thread(run_cli, retired_or_bad_args)
+                        if rejected_proc.returncode != 2 or "Traceback" in rejected_proc.stderr:
+                            raise AssertionError(
+                                f"Expected retired/non-directory CLI args {retired_or_bad_args} to exit 2 without traceback, got code={rejected_proc.returncode}: {rejected_proc.stderr}"
+                            )
+
+                    relocated_task_workspace = port_root / "machine-b-repo"
+                    (relocated_task_workspace / "tasks").mkdir(parents=True, exist_ok=True)
+                    relocated_task_md = relocated_task_workspace / "tasks" / "portable.md"
+                    write_private_text(relocated_task_md, "# Task\n")
+                    unrebased_task_session = relocated_task_workspace / "outputs" / "unrebased-task"
+                    (unrebased_task_session / "runtime").mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        unrebased_task_session / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "workflow_name": "task-default",
+                                "harness": "codex",
+                                "task": "/home/alice/repo/tasks/portable.md",
+                            }
+                        )
+                        + "\n",
+                    )
+                    cwd_before_task = Path.cwd()
+                    try:
+                        os.chdir(relocated_task_workspace)
+                        relocated_task_conflicts = WorkflowRunner.conflicting_new_session_options(
+                            unrebased_task_session / "runtime" / "workflow.json",
+                            WorkflowConfig(
+                                workflow_name="task-default",
+                                harness="codex",
+                                task=Path("tasks/portable.md"),
+                            ),
+                            {"--task"},
+                        )
+                        if relocated_task_conflicts:
+                            raise AssertionError(
+                                f"Expected relocated `--task tasks/portable.md` to rebase cleanly via `./tasks/...` with zero conflicts, got {relocated_task_conflicts}"
+                            )
+                    finally:
+                        os.chdir(cwd_before_task)
+
+                    # Verify `snapshot_external_baseline_workspace` when `#0` is the enclosing Git
+                    # repository root containing `./outputs/<session>`, `./cache/`, and `.gitignore`
+                    # exclusions: zero infinite recursion and zero `outputs/` / `cache/` leakage.
+                    from forersi.cli.parser import parse_args
+                    from forersi.workflow_runtimes.session_snapshots import (
+                        snapshot_external_baseline_workspace,
+                    )
+
+                    enclosing_repo = port_root / "enclosing-project-repo"
+                    (enclosing_repo / "src").mkdir(parents=True, exist_ok=True)
+                    (enclosing_repo / "ignored_artifacts").mkdir(parents=True, exist_ok=True)
+                    (enclosing_repo / "cache" / "repos").mkdir(parents=True, exist_ok=True)
+                    (enclosing_repo / "outputs" / "sibling-run").mkdir(parents=True, exist_ok=True)
+                    subprocess.run(
+                        ["git", "-C", str(enclosing_repo), "init", "-q"],
+                        check=True,
+                        capture_output=True,
+                    )
+                    write_private_text(enclosing_repo / ".gitignore", "ignored_artifacts/\n")
+                    write_private_text(enclosing_repo / "src" / "solver.py", "FAST = 1\n")
+                    write_private_text(
+                        enclosing_repo / "ignored_artifacts" / "scratch.bin",
+                        "skip-me\n",
+                    )
+                    write_private_text(enclosing_repo / "cache" / "repos" / "blob", "skip-cache\n")
+                    write_private_text(
+                        enclosing_repo / "outputs" / "sibling-run" / "note.md",
+                        "skip-sibling\n",
+                    )
+                    inrepo_session = enclosing_repo / "outputs" / "inrepo-run"
+                    (inrepo_session / "runtime").mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        inrepo_session / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": "inrepo-run",
+                                "workflow_name": "task-default",
+                                "cache_dir": str((enclosing_repo / "cache").resolve()),
+                                "state": "stopped",
+                            }
+                        )
+                        + "\n",
+                    )
+                    inrepo_pool = ExplorationPool(inrepo_session)
+                    inrepo_pool.add(
+                        ExplorationItem(
+                            exploration_id="0",
+                            name="Repo Root Baseline",
+                            description="Baseline pointing to enclosing repo root",
+                            code_workspace_path=str(enclosing_repo),
+                            status="mature",
+                        ),
+                        task_revision_number=1,
+                    )
+                    portable_inrepo = snapshot_external_baseline_workspace(inrepo_session)
+                    if (
+                        portable_inrepo is None
+                        or not (portable_inrepo / "src" / "solver.py").is_file()
+                        or (portable_inrepo / "outputs").exists()
+                        or (portable_inrepo / "cache").exists()
+                        or (portable_inrepo / "ignored_artifacts").exists()
+                    ):
+                        raise AssertionError(
+                            f"Expected `0-portable` snapshot of enclosing repo `#0` to honor `.gitignore` and exclude `outputs/` & `cache/` without recursion, got {portable_inrepo}"
+                        )
+
+                    # Verify invalid CLI invocations (`--detach --session <existing_dir>` and
+                    # `conflicting_new_session_options` with relocated folder `--reference`) never mutate
+                    # relocated folders or bind `sessions.sqlite3` before `exit 2`.
+                    untouched_relocated = port_root / "downloads" / "untouched-relocated"
+                    shutil.copytree(sess_ext_dir, untouched_relocated)
+                    (untouched_relocated / "runtime" / ".host-location.json").unlink(
+                        missing_ok=True
+                    )
+                    workflow_bytes_before = (
+                        untouched_relocated / "runtime" / "workflow.json"
+                    ).read_bytes()
+                    detach_dir_proc = await asyncio.to_thread(
+                        run_cli,
+                        [
+                            "--detach",
+                            "--session",
+                            str(untouched_relocated),
+                        ],
+                    )
+                    readonly_ref_conflicts = WorkflowRunner.conflicting_new_session_options(
+                        untouched_relocated / "runtime" / "workflow.json",
+                        WorkflowConfig(
+                            workflow_name="task-default",
+                            harness="codex",
+                            references=(str(sibling_folder),),
+                        ),
+                        {"--reference"},
+                    )
+                    if (
+                        detach_dir_proc.returncode != 2
+                        or readonly_ref_conflicts != ["--reference"]
+                        or (untouched_relocated / "runtime" / "workflow.json").read_bytes()
+                        != workflow_bytes_before
+                        or (untouched_relocated / "runtime" / ".host-location.json").exists()
+                        or "untouched-relocated" in read_session_bindings()
+                    ):
+                        raise AssertionError(
+                            "Expected failed CLI pre-launch validation to exit 2 with zero directory rebasing and zero SQLite binding mutations."
+                        )
+
+                    cwd_before_sub = Path.cwd()
+                    try:
+                        os.chdir(enclosing_repo / "src")
+                        caught_subdir_self_ref = False
+                        try:
+                            parse_args(
+                                [
+                                    "run",
+                                    "--session",
+                                    "sub-self",
+                                    "--reference",
+                                    "../outputs/sub-self",
+                                ]
+                            )
+                        except SystemExit as exc:
+                            caught_subdir_self_ref = exc.code == 2
+                        if not caught_subdir_self_ref:
+                            raise AssertionError(
+                                "Expected Git-subdirectory self-reference (`--session sub-self --reference ../outputs/sub-self`) to exit with status 2."
+                            )
+                        os.chdir(dropped_folder.parent)
+                        # With explicit `--output-dir`, `./direct-folder-run` in cwd is distinct from `<custom_out>/direct-folder-run`.
+                        parsed_distinct = parse_args(
+                            [
+                                "run",
+                                "--output-dir",
+                                str(port_root / "distinct-custom-outputs"),
+                                "--session",
+                                "direct-folder-run",
+                                "--reference",
+                                "./direct-folder-run",
+                            ]
+                        )
+                        if parsed_distinct.session != "direct-folder-run":
+                            raise AssertionError(
+                                f"Expected `--output-dir` session to remain distinct from `./direct-folder-run`, got {parsed_distinct}"
+                            )
+                    finally:
+                        os.chdir(cwd_before_sub)
+
+                    cwd_before = Path.cwd()
+                    try:
+                        os.chdir(dropped_folder.parent)
+                        cwd_name, cwd_parent = resolve_cli_session_target(
+                            "direct-folder-run",
+                            port_root / "other-outputs",
+                            cache_dir=port_root / "machine-c-cache",
+                            explicit_output_dir=False,
+                        )
+                        if (
+                            cwd_name != "direct-folder-run"
+                            or cwd_parent != dropped_folder.parent.resolve()
+                        ):
+                            raise AssertionError(
+                                f"Expected `--session direct-folder-run` to auto-discover `./direct-folder-run` in cwd, got {(cwd_name, cwd_parent)}"
+                            )
+                    finally:
+                        os.chdir(cwd_before)
+                        unbind_session_storage("direct-folder-run", dropped_folder.parent)
+                finally:
+                    unbind_session_storage("external-git-migrated", machine_c_outputs)
 
                 # Verify `--ssh` validation, remote stdio delta mirroring, SQLite snapshot sync,
                 # and bidirectional control forwarding against isolated `machine_b_outputs` (so
@@ -21269,15 +30391,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         dup_stop_item = node_1.model_copy(
             update={
                 "analysis_summary": "Kernel width overflowed on bs=2.",
-                "branch_stop_reason": "3 consecutive rounds without progress: Kernel width overflowed on bs=2.",
+                "branch_stop_reason": "Stopped by task revision: Kernel width overflowed on bs=2.",
             }
         )
-        if (
-            format_branch_stop_reason(app.details, dup_stop_item)
-            != "3 consecutive rounds without progress"
-        ):
+        if format_branch_stop_reason(dup_stop_item) != "Stopped by task revision":
             raise AssertionError(
-                f"Expected deduplicated branch_stop_reason, got {format_branch_stop_reason(app.details, dup_stop_item)!r}"
+                f"Expected deduplicated branch_stop_reason, got {format_branch_stop_reason(dup_stop_item)!r}"
             )
 
         from forersi.agent_runtimes.saved_transcript import (
@@ -21394,7 +30513,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             audience="explorers/explorer-2",
             message="Sync fused kernel tile width.",
         )
-        app.shared_entries = app.shared_docs.list_entries()
+        await app.refresh_items()
         app.query_one("#detail-tabs", Tabs).active = "shared-tab"
         await pilot.pause()
         await app.action_toggle_shared_entry("shared/target_profile.md")
@@ -21680,6 +30799,12 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ):
             raise AssertionError(
                 f"Unexpected milestone Kitty `.charts-overlay.json` payload: {overlay_data}"
+            )
+        write_private_text(overlay_file, '{"visible": false, "charts": []}\n')
+        _ = app.charts_view.render()
+        if not json.loads(overlay_file.read_text(encoding="utf-8")).get("visible"):
+            raise AssertionError(
+                "Expected `publish_overlay` to rewrite `.charts-overlay.json` when disk state changed."
             )
         app.action_set_chart_kind("search")
         _ = app.charts_view.render()

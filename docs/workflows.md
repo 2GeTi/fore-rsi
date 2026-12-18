@@ -55,9 +55,9 @@ Within a workflow, `AgentScheduler` tracks role quotas (`AgentAllocation`, inclu
 | --- | --- | --- | --- |
 | `Coordinator` | `global` entry workgroup | Converts `--task` or live user instructions into typed `TaskRevision` updates, manages quotas and budgets, and controls pause, stop, or resume. | `submit_task`, `resume_workflow`, `stop_workflow`, `request_exploration_direction`, `relay_experiment_result`, `confirm_experiment_cleanup` |
 | `Explorer` | `explorers` pool | Establishes baseline `#0` (or imports compatible `--reference` frontier nodes), maintains one continuous auto-compacted conversation across nodes, implements one cohesive hypothesis per isolated worktree, analyzes async results in warm context, and submits metric or foundation milestones for `mature` review. | `announce_exploration_focus`, `submit_exploration_item`, `submit_reference_adoption`, `report_no_viable_direction`, `switch_primary_parent`, `submit_exploration_update`, `submit_next_action` |
-| `Experimenter` | `experimenters` pool | Live-verifies shared locks, warm environments, progressive fast-screening, and `experiment_runbook.md` upfront, independently assesses pre-run expected frontier gains and prunes low-ceiling/duplicate queue entries (including while execution resources are busy), claims top-ranked runs in a continuous conversation, fast-bounces pre-measurement startup faults, aborts clear early regressions, verifies cleanup, and submits structured metrics. | `assess_queued_experiment`, `claim_experiment`, `return_queued_experiment`, `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`, `list_experiments`, `confirm_experiment_cleanup`, `submit_experiment_report` |
+| `Experimenter` | `experimenters` pool | Live-verifies shared locks, warm environments, progressive fast-screening, and `experiment_runbook.md` upfront and continuously evolves `shared/` fast screens, micro-probes, and evaluation harnesses across later waves as deeper bottlenecks emerge; independently assesses pre-run expected frontier gains and prunes low-ceiling/duplicate queue entries (including while execution resources are busy), claims top-ranked runs in a continuous conversation, fast-bounces pre-measurement startup faults, aborts clear early regressions, verifies cleanup, and submits structured metrics. | `assess_queued_experiment`, `claim_experiment`, `return_queued_experiment`, `set_experiment_resources`, `set_experiment_capacity`, `track_experiment`, `list_experiments`, `confirm_experiment_cleanup`, `submit_experiment_report` |
 | `Checker` (`sidecar-checker`) | `<session>/subworkflows/sidecar-checker/` | Runs fast 1-step blind `Checker` audits for `--reference` imports and `#0` baseline, and 2-step verification for candidate `#1+` (`Verifier` in an isolated workspace bouncing clear defects in 1 turn, escalating clean candidates to coalesced cross-family blind `Checker` batches). | `submit_verification_probe`, `submit_publication_check`, `submit_reference_check` |
-| `Watchdog` (`sidecar-watchdog`) | `<session>/subworkflows/sidecar-watchdog/` | Wakes reactively on progress deltas or stagnation anomalies in a continuous `Auditor` conversation and runs a 4-step state machine (`WatchdogEvidenceAudit` -> `WatchdogDynamicsDiagnosis` -> `WatchdogDeepIssueExcavation` whenever any issue is spotted -> `WatchdogAuditDecision`); publishes `observe` reviews, peer nudges, and `requested_directions` directly, and routes state-mutating `intervene` actions through blind `Checker` verification before committing. | `submit_watchdog_evidence_audit`, `submit_watchdog_dynamics_diagnosis`, `submit_watchdog_deep_issue_excavation`, `stage_knowledge_intervention`, `submit_watchdog_audit`, `submit_intervention_check` |
+| `Watchdog` (`sidecar-watchdog`) | `<session>/subworkflows/sidecar-watchdog/` | Wakes reactively on progress deltas or stagnation anomalies in a continuous `Auditor` conversation with full direct file-modification authority across `<session>/` (`shared/`, `knowledge_base/`, `workspaces/`, and `.workflow-switch`), running a 5-step strategic brain and quality-gate state machine (`WatchdogEvidenceAudit` -> `WatchdogCeilingAndExternalBenchmark` -> `WatchdogDynamicsDiagnosis` -> `WatchdogDeepIssueExcavation` whenever any issue is spotted -> `WatchdogAuditDecision`); checks `task_file` and `operator_intent.md` compliance, benchmarks the live frontier against external SOTA and physical/design ceilings, protects deep multi-step breakthroughs while closing unstaffed objectives, publishes `observe` reviews, peer nudges, and front-prioritized `requested_directions` directly, and routes direct file edits (`modified_paths`) and state-mutating `intervene` actions (`invalidate_measurements`, `demote_mature_nodes`, queue cancellations, and quota rebalancing) through primary-source-verified blind `Checker` review before finalizing. | `submit_watchdog_evidence_audit`, `submit_watchdog_ceiling_benchmark`, `submit_watchdog_dynamics_diagnosis`, `submit_watchdog_deep_issue_excavation`, `submit_watchdog_audit`, `submit_intervention_check` |
 
 #### Execution Flow
 
@@ -94,9 +94,9 @@ The default task workflow executes in four coordinated stages:
 
 1. Task publication and live revisions: `Coordinator` publishes the initial `TaskRevision` and launches exploration, experiment, Watchdog, and reporting subflows concurrently. Requirement changes steer active turns immediately, while quota or budget updates queue cleanly without interrupting running benchmarks.
 2. Baseline setup, continuous sessions, and asynchronous exploration: The lead `Explorer` adopts verified `--reference` nodes or registers `#0` and writes `shared/target_profile.md` while opening `explorers` concurrency. Each `Explorer` keeps one continuous auto-compacted conversation across nodes, implements one cohesive hypothesis per isolated worktree, frees its slot immediately after queuing `experiment_spec`, and prioritizes concluding its own completed experiments in warm context before `Checker` audits `mature` promotions.
-3. Live harness bring-up, menu-based selection, and early abort: The lead `Experimenter` live-verifies atomic locks, warm reuse, and progressive fast-screening upfront before Wave 1, then claims high-value runs from the pending menu in a continuous conversation. Duplicate ideas retire immediately, pre-measurement startup errors bounce back to the author `Explorer`, and clear early regressions abort early to free execution resources.
+3. Live harness evolution, menu-based selection, and early abort: The lead `Experimenter` live-verifies atomic locks, warm reuse, and progressive fast-screening before Wave 1, continuously refines `shared/` fast screens, probes, and harnesses across later waves whenever new bottlenecks or rising evaluation latency emerge, and claims high-value runs from the pending menu in a continuous conversation. Duplicate ideas retire immediately, pre-measurement startup errors bounce back to the author `Explorer`, and clear early regressions abort early to free execution resources.
    A rejected return preserves the assignment for retry. The pool restores missing completion watchers and recovers validated reports for interrupted runs. Overdue checks never interrupt an active turn. After two consecutive stalls, an idle peer can take over the run and its exclusive leases between turns. Unverified resources stay reserved until an `Experimenter` confirms release. After ten minutes, the pool requests a `Watchdog` review without interrupting cleanup.
-4. Live reporting and anomaly-driven oversight: Store updates refresh `report.md`, `frontier_brief.md`, and progress charts automatically. `Watchdog` wakes on milestones and anomalies to audit full source files and raw transcripts, invalidate truncated measurements (`invalidate_measurements`), trigger cross-branch syntheses, rebalance quotas, and compact `knowledge_base/`.
+4. Live reporting and anomaly-driven oversight: Store updates refresh `report.md`, `frontier_brief.md`, and progress charts automatically. `Watchdog` wakes on milestones and anomalies with full direct file-modification authority across `<session>/` (`shared/`, `knowledge_base/`, `workspaces/`, and `.workflow-switch`), inspecting full source files, `operator_intent.md`, and raw transcripts, benchmarking remaining headroom against external SOTA and physical/design ceilings, directly repairing broken `shared/` harnesses or `knowledge_base/` articles, invalidating truncated measurements (`invalidate_measurements`) or demoting tainted `mature` nodes (`demote_mature_nodes`), triggering cross-branch syntheses, and rebalancing quotas.
 
 ### Inference Optimization Task Workflow (`task-inference`)
 
@@ -120,7 +120,7 @@ It extends `TaskDefaultWorkflow` with three domain capabilities:
 Sidecar workflows under `forersi/workflows/sidecar/` encapsulate verification, oversight, and knowledge curation as modular subworkflows:
 
 - `SidecarCheckerWorkflow` (`--workflow sidecar-checker` in `forersi/workflows/sidecar/checker/`): Lazily attached by `TaskDefaultWorkflow` under `<session>/subworkflows/sidecar-checker/`, or runnable standalone against saved `--reference` sessions to audit nodes without mutating target checkouts.
-- `SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog` in `forersi/workflows/sidecar/watchdog/`): Lazily attached under `<session>/subworkflows/sidecar-watchdog/` (or standalone via `--reference`), running a 4-step `Auditor` diagnosis and deep-excavation pipeline that combines `observe` nudges/directions with blind-`Checker`-verified `intervene` actions.
+- `SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog` in `forersi/workflows/sidecar/watchdog/`): Lazily attached under `<session>/subworkflows/sidecar-watchdog/` (or standalone via `--reference`), running a 5-step highest-authority `Auditor` strategic-brain, external-ceiling, and quality-gate pipeline with full direct file-modification permissions across `<session>/` (`shared/`, `knowledge_base/`, `workspaces/`, and `.workflow-switch`), combining `observe` nudges and front-prioritized directions with primary-source-verified blind-`Checker` `intervene` repairs.
 - `SidecarKnowledgeWorkflow` (`--workflow sidecar-knowledge` in `forersi/workflows/sidecar/knowledge/`): Coordinates `Coordinator`, `Curator`, and `Checker` on `LeadCheckerPoolWorkflow` to curate offline community research and consolidate empirical findings from prior sessions or evolved workflows into formal `knowledge_base/` trees:
 
 ```bash
@@ -181,8 +181,14 @@ import asyncio
 from pathlib import Path
 from typing import Literal
 from forersi import (
-    AgentConfig, BaseAgent, BaseWorkflow, ExpectedToolCalls,
-    Workgroup, WorkflowConfig, WorkflowState, register_agent_tool,
+    AgentConfig,
+    BaseAgent,
+    BaseWorkflow,
+    ExpectedToolCalls,
+    Workgroup,
+    WorkflowConfig,
+    WorkflowState,
+    register_agent_tool,
 )
 
 
@@ -195,7 +201,9 @@ async def submit_draft(summary: str, *, author: "AuthorAgent") -> dict[str, obje
     return {"submitted": True}
 
 
-async def submit_verdict(approved: bool, summary: str, *, reviewer: "ReviewerAgent") -> dict[str, object]:
+async def submit_verdict(
+    approved: bool, summary: str, *, reviewer: "ReviewerAgent"
+) -> dict[str, object]:
     """Record whether the reviewed changes are approved and summarize findings."""
     reviewer.require_tool_submission("submit_verdict")
     reviewer.verdict = (approved, summary)
@@ -205,29 +213,59 @@ async def submit_verdict(approved: bool, summary: str, *, reviewer: "ReviewerAge
 class AuthorAgent(BaseAgent):
     role_name = "Author"
 
-    def __init__(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: "ReviewWorkflow") -> None:
+    def __init__(
+        self,
+        agent_name: str,
+        workgroup: Workgroup,
+        agent_config: AgentConfig,
+        *,
+        workflow: "ReviewWorkflow",
+    ) -> None:
         self.draft_ready = asyncio.Event()
         self.latest_summary = ""
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=[register_agent_tool(submit_draft, author=self)])
+        super().__init__(
+            agent_name,
+            workgroup,
+            agent_config,
+            workflow=workflow,
+            tools=[register_agent_tool(submit_draft, author=self)],
+        )
         self.system_prompt = "You are the Author. Implement the request or review feedback, then call submit_draft with a concise summary."
 
     async def revise(self, prompt: str) -> bool:
         self.draft_ready.clear()
-        return await self.request_submission(prompt, ExpectedToolCalls(step="draft", tools=frozenset({"submit_draft"})))
+        return await self.request_submission(
+            prompt, ExpectedToolCalls(step="draft", tools=frozenset({"submit_draft"}))
+        )
 
 
 class ReviewerAgent(BaseAgent):
     role_name = "Reviewer"
 
-    def __init__(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: "ReviewWorkflow") -> None:
+    def __init__(
+        self,
+        agent_name: str,
+        workgroup: Workgroup,
+        agent_config: AgentConfig,
+        *,
+        workflow: "ReviewWorkflow",
+    ) -> None:
         self.verdict: tuple[bool, str] | None = None
-        super().__init__(agent_name, workgroup, agent_config, workflow=workflow, tools=[register_agent_tool(submit_verdict, reviewer=self)])
+        super().__init__(
+            agent_name,
+            workgroup,
+            agent_config,
+            workflow=workflow,
+            tools=[register_agent_tool(submit_verdict, reviewer=self)],
+        )
         self.system_prompt = "You are the Reviewer. Inspect the workspace diff and tests, then call submit_verdict with your decision."
 
     async def review(self, summary: str) -> tuple[bool, str] | None:
         self.verdict = None
         prompt = f"Review the current workspace changes.\n\nAuthor summary:\n{summary}"
-        ok = await self.request_submission(prompt, ExpectedToolCalls(step="review", tools=frozenset({"submit_verdict"})))
+        ok = await self.request_submission(
+            prompt, ExpectedToolCalls(step="review", tools=frozenset({"submit_verdict"}))
+        )
         return self.verdict if ok else None
 
 
@@ -235,17 +273,27 @@ class ReviewWorkflow(BaseWorkflow):
     workflow_name = "code-review"
     agent_roles = {AuthorAgent.role_name: AuthorAgent, ReviewerAgent.role_name: ReviewerAgent}
 
-    def __init__(self, config: WorkflowConfig, session_directory: Path, *, cache_directory: Path | None = None) -> None:
+    def __init__(
+        self,
+        config: WorkflowConfig,
+        session_directory: Path,
+        *,
+        cache_directory: Path | None = None,
+    ) -> None:
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.review_log = session_directory / "latest_review.md"
         self.checkpoint_file = self.workflow_runtime_directory / "checkpoint.json"
 
     async def run_workflow(self, workspace_id: str) -> Literal[WorkflowState.STOPPED] | None:
         author = await self.start_entry_agent(AuthorAgent, workspace_id)
-        review_group = await self.workgroups.create(workspace_id=workspace_id, agents=(ReviewerAgent,))
+        review_group = await self.workgroups.create(
+            workspace_id=workspace_id, agents=(ReviewerAgent,)
+        )
         reviewer = review_group.member(ReviewerAgent)
         if self.config.task is not None:
-            if not await author.revise(f"Implement the task in {self.config.task} and call submit_draft."):
+            if not await author.revise(
+                f"Implement the task in {self.config.task} and call submit_draft."
+            ):
                 return WorkflowState.STOPPED
         else:
             await author.draft_ready.wait()
@@ -258,7 +306,9 @@ class ReviewWorkflow(BaseWorkflow):
             self.review_log.write_text(summary + "\n", encoding="utf-8")
             if approved:
                 return None
-            if not await author.revise(f"Address this review feedback and call submit_draft:\n\n{summary}"):
+            if not await author.revise(
+                f"Address this review feedback and call submit_draft:\n\n{summary}"
+            ):
                 return WorkflowState.STOPPED
         return WorkflowState.STOPPED
 ```
@@ -329,4 +379,4 @@ Custom workflows can reuse ForeRSI's built-in persistence, reporting, and defaul
 
 - Extend `TaskDefaultWorkflow`: Import `TaskDefaultWorkflow` from `forersi` and subclass it when you want the task exploration loop (with attached `sidecar-checker` and `sidecar-watchdog`) plus custom `agent_roles`, `effective_team_roles`, `extra_role_tools`, `effective_watchdog_interval_seconds`, layered `prompts_dirs` (using `{% extends "task-default/<role>/<step>.j2" %}` to override only domain `{% block %}`s), `knowledge_base_dirs`, `extra_prompt_context()` overrides, deterministic submission policy hooks (`validate_direction_submission`, `validate_exploration_submission`, `validate_experiment_report`, `validate_conclusion_submission`), or additional lifecycle hooks in `run_workflow` and `close_workflow`.
 - Invoke subordinate workflows via `BaseWorkflow.run_subworkflow`: Any workflow can call `await self.run_subworkflow(workflow, task=..., node_id=...)` (passing a built-in workflow name such as `"sidecar-knowledge"`, a workflow directory path, or a `BaseWorkflow` subclass) to run a headless child workflow under `<session>/subworkflows/<name>/`. Subworkflows share the parent session's loopback `ToolMcpHost` and `SharedCache`, fold token and USD spend into the parent session and owning `node_id`, and appear directly in the `Subworkflows` section of the owning node's `Proposal` page for 1-click drill-down.
-- Populate `Work progress` and `report.md` from a custom `BaseWorkflow`: Import `ExplorationPool`, `ExplorationItem`, `Task`, `ExperimentReport`, `WatchdogReports`, and `KnowledgeBase` from `forersi.workflow_runtimes`, and `write_task_report` from `forersi.reporting.task_report`. Because the built-in `Work progress` TUI reads `explorations/lineage.sqlite3`, `runtime/agent_states.json`, `runtime/task/stop.json`, `watchdog/published.json`, and `knowledge_base/` directly from `self.session_directory`—and lays out `Agent team` columns dynamically from active workgroups plus optional `BaseWorkflow.team_graph_metadata()` (`pool_queues`, `active_links`, and `control_pools`)—any custom workflow or meta-workflow automatically gains interactive lineage and team topology graphs, measurement comparisons, report browsing, and inline knowledge inspection without UI changes.
+- Populate `Work progress` and `report.md` from a custom `BaseWorkflow`: Import `ExplorationPool`, `ExplorationItem`, `Task`, `ExperimentReport`, `WatchdogReports`, and `KnowledgeBase` from `forersi.workflow_runtimes`, and `write_task_report` from `forersi.reporting.task_report`. Because the built-in `Work progress` TUI reads `explorations/lineage.sqlite3`, `runtime/agent_states.json`, `runtime/task/stop.json`, `watchdog/published.json`, and `knowledge_base/` directly from `self.session_directory` (and lays out `Agent team` columns dynamically from active workgroups plus optional `BaseWorkflow.team_graph_metadata()` keys `pool_queues`, `active_links`, and `control_pools`), any custom workflow or meta-workflow automatically gains interactive lineage and team topology graphs, measurement comparisons, report browsing, and inline knowledge inspection without UI changes.

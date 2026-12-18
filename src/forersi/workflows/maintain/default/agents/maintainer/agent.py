@@ -15,6 +15,7 @@ from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
     coordinator_transcript_paths,
+    operator_intent_digest,
     operator_intent_file_path,
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -134,12 +135,12 @@ class MaintainerAgent(BaseAgent):
     ) -> MaintenanceTurnDecision:
         """Execute all sequential steps of one repository consolidation or PR review cycle."""
         intent_path = operator_intent_file_path(self.workflow.session_directory)
-        intent_mtime_ns = intent_path.stat().st_mtime_ns if intent_path.is_file() else 0
+        intent_digest = operator_intent_digest(intent_path)
         started_steering_revision = int(self.workflow.checkpoint.steering_revision)
         cycle_signature: list[object] = [
             int(revision.revision_number),
             feedback or "",
-            intent_mtime_ns,
+            intent_digest,
             started_steering_revision,
         ]
         cycle = self.workflow.start_resumable_cycle(

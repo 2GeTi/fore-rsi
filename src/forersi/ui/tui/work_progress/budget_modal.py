@@ -56,7 +56,9 @@ from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 from forersi.workflow_runtimes.quota_recovery import (
     is_quota_auto_resume_enabled,
+    spawn_detached_host_guardian,
     spawn_detached_quota_resume_watcher,
+    stop_detached_recovery_helpers,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.task import HarnessBudget, Task
@@ -1291,7 +1293,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     capture_output=True,
                 )
             notice_text = (
-                f"已打开 {badge} 登录窗格，完成后将自动返回「工作进展」。"
+                f"已打开 {badge} 登录窗格，完成后将自动返回工作进展。"
                 if self.is_zh
                 else f"Opened {badge} sign-in pane; returns automatically when done."
             )
@@ -1501,17 +1503,23 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             revision = fresh_task.publish_task(updated_submission, allow_clear_stop=True)
             self.sync_session_record_flags()
             self.sync_entry_harness_if_migrated(new_roles)
-            if (
-                self.auto_resume_on_quota
-                and not resume_after
-                and self.workflow_state != WorkflowState.RUNNING
-                and self.pause_diag is not None
-                and self.pause_diag.kind == "quota"
-            ):
-                spawn_detached_quota_resume_watcher(
-                    self.session_directory.name,
-                    self.session_directory,
-                )
+            if self.auto_resume_on_quota:
+                if self.workflow_state == WorkflowState.RUNNING:
+                    spawn_detached_host_guardian(
+                        self.session_directory.name,
+                        self.session_directory,
+                    )
+                elif (
+                    not resume_after
+                    and self.pause_diag is not None
+                    and self.pause_diag.kind == "quota"
+                ):
+                    spawn_detached_quota_resume_watcher(
+                        self.session_directory.name,
+                        self.session_directory,
+                    )
+            else:
+                stop_detached_recovery_helpers(self.session_directory)
         except Exception as exc:
             error_widget.update(str(exc))
             return

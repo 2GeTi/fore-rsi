@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 __all__ = [
     "EphemeralSubagentResult",
     "delegate_subagent",
-    "record_ephemeral_subagent_usage",
 ]
 
 EPHEMERAL_DIR_NAME = "ephemeral_subagents"
@@ -94,8 +93,8 @@ async def delegate_subagent(
     if not await runtime_class.can_open_standby(model=clean_model):
         if any(
             member.agent_runtime.harness_name == short_harness
-            for wg in caller.base_workflow.workgroups.values()
-            for member in wg.agents.values()
+            for workgroup in caller.base_workflow.workgroups.values()
+            for member in workgroup.agents.values()
         ):
             caller.base_workflow.set_harness_auth_required(short_harness, True)
         raise ToolError(
@@ -113,6 +112,8 @@ async def delegate_subagent(
                 model=clean_model,
                 effort=effective_effort,
                 timeout_seconds=float(timeout_seconds),
+                full_filesystem_access=caller.full_filesystem_access,
+                extra_directories=caller.agent_runtime.accessible_directories(),
             )
     except ToolError as error:
         from forersi.workflow_runtimes.base_agent import (
@@ -155,12 +156,12 @@ def record_ephemeral_subagent_usage(
     result: EphemeralSubagentResult,
 ) -> TokenUsage:
     """Fold `result` into `<session>/runtime/usage.json` and `caller`'s active `by_node_usage`."""
-    inp = max(0, result.input_tokens)
-    cr = max(0, result.cache_read_tokens)
-    cw = max(0, result.cache_write_tokens)
-    out = max(0, result.output_tokens)
-    total_tok = inp + cr + cw + out
-    if total_tok == 0 and not (result.provider_cost_usd and result.provider_cost_usd > 0.0):
+    input_tokens = max(0, result.input_tokens)
+    cache_read_tokens = max(0, result.cache_read_tokens)
+    cache_write_tokens = max(0, result.cache_write_tokens)
+    output_tokens = max(0, result.output_tokens)
+    total_tokens = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
+    if total_tokens == 0 and not (result.provider_cost_usd and result.provider_cost_usd > 0.0):
         return TokenUsage()
 
     overrides = load_pricing_overrides()
@@ -168,22 +169,22 @@ def record_ephemeral_subagent_usage(
     model_label = clean_model or f"{result.harness}:default"
     cost_usd, is_priced = estimate_call_cost(
         clean_model,
-        input_tokens=inp,
-        cache_read_tokens=cr,
-        cache_write_tokens=cw,
-        output_tokens=out,
+        input_tokens=input_tokens,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        output_tokens=output_tokens,
         provider_cost_usd=result.provider_cost_usd,
         custom_pricing=overrides,
     )
     call_usage = TokenUsage(
         turns=1,
-        input_tokens=inp,
-        cache_read_tokens=cr,
-        cache_write_tokens=cw,
-        output_tokens=out,
+        input_tokens=input_tokens,
+        cache_read_tokens=cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        output_tokens=output_tokens,
         cost_usd=cost_usd,
-        priced_tokens=total_tok if is_priced else 0,
-        unpriced_tokens=0 if is_priced else total_tok,
+        priced_tokens=total_tokens if is_priced else 0,
+        unpriced_tokens=0 if is_priced else total_tokens,
     )
     caller.base_workflow.record_ephemeral_member_usage(
         caller,

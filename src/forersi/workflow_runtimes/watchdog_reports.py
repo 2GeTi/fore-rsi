@@ -32,7 +32,7 @@ class WatchdogReports:
     def __init__(self, session_directory: Path) -> None:
         """Bind `<session_directory>/watchdog` without touching disk on construction.
 
-        Instantiated by `WatchdogAgent` for writing and by `WorkProgressApp` for read-only
+        Instantiated by `sidecar-watchdog` `AuditorAgent` for writing and by `WorkProgressApp` for read-only
         inspection so opening a session viewer never creates directories in saved sessions.
         """
         self.directory = session_directory.resolve() / WATCHDOG_DIR_NAME
@@ -41,7 +41,7 @@ class WatchdogReports:
     def start_review(self, member_name: str, number: int) -> Path:
         """Allocate and return `<session>/watchdog/<member_name>-review-<number>.md` for one review turn.
 
-        Called by `WatchdogAgent.review_progress` before prompting the Watchdog; rejects
+        Called by `sidecar-watchdog` before prompting the Watchdog; rejects
         names that traverse outside `self.directory` and reuses an unpublished path if an
         earlier run interrupted mid-review.
         """
@@ -89,7 +89,7 @@ class WatchdogReports:
     def list(self) -> builtins.list[Path]:
         """Return resolved paths of published `.md` reports in submission order, skipping missing/linked files.
 
-        Consumed by `WatchdogAgent.review_progress` (prior review context) and `WorkProgressApp`.
+        Consumed by `sidecar-watchdog` (prior review context) and `WorkProgressApp`.
         """
         paths = (self.directory / name for name in self.published_names())
         return [

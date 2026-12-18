@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import ClassVar, cast
 
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
@@ -93,6 +94,17 @@ class SidecarKnowledgeWorkflow(LeadCheckerPoolWorkflow[KnowledgeCheckpoint]):
         """Drive the continuous `Curator` + blind `Checker` curation loop."""
         await run_curation_subflow(self, workspace_id)
 
+    def workflow_accessible_directories(self) -> tuple[Path, ...]:
+        """Include `checkpoint.sync_target_dir` when curating into an external formal knowledge tree."""
+        base_dirs = list(super().workflow_accessible_directories())
+        raw_sync = (self.checkpoint.sync_target_dir or "").strip()
+        if raw_sync:
+            sync_path = Path(raw_sync).expanduser().resolve()
+            target_root = sync_path if sync_path.is_dir() else sync_path.parent
+            if target_root.is_dir() and target_root not in base_dirs:
+                base_dirs.append(target_root)
+        return prune_covered_directories(base_dirs)
+
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
         """Clear `active_candidate_id` when a paused curation session is finalized offline."""
@@ -109,10 +121,6 @@ class SidecarKnowledgeWorkflow(LeadCheckerPoolWorkflow[KnowledgeCheckpoint]):
     async def ensure_checker_member(self, workspace_id: str) -> CheckerAgent:
         """Ensure one live quota-eligible `CheckerAgent` in `checkers` (preferring cross-family)."""
         return cast("CheckerAgent", await super().ensure_checker_member(workspace_id))
-
-    async def deliver_curator_steering(self, note: str) -> None:
-        """Deliver live steering from `Coordinator` to `Curator` via mid-turn steer or inbox."""
-        await self.deliver_lead_steering(note)
 
     def baseline_item(self) -> ExplorationItem | None:
         """Return `#0` from `ExplorationPool` when registered, else `None`."""

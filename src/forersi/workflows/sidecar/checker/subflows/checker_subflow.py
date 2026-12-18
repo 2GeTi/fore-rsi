@@ -13,21 +13,23 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
+from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
-from forersi.workflow_runtimes.session_monitor import (
-    resolve_monitored_session_target,
-    summarize_session_agent_conversations,
-)
-from forersi.workflow_runtimes.task import Task
+from forersi.workflow_runtimes.session_monitor import summarize_session_agent_conversations
+from forersi.workflow_runtimes.task import Task, TaskRevision
 from forersi.workflow_runtimes.workspace_provisioning import provision_workspace_checkout
 
 from ..agents.checker import CheckerAgent, PublicationCandidateSpec
-from ..agents.checker.tools import validate_publication_check
+from ..agents.checker.tools import PublicationCheck, validate_publication_check
 from ..agents.verifier import VerifierAgent
+from ..agents.verifier.agent import (
+    describe_workspace_verification,
+    resolve_parent_workspaces,
+)
 
 if TYPE_CHECKING:
     from ..workflow import SidecarCheckerWorkflow
@@ -52,16 +54,11 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
     if revision is None:
         return
 
-    raw_target = (workflow.checkpoint.target_session or "").strip()
-    if not raw_target and workflow.reference_sessions:
-        raw_target = str(workflow.reference_sessions[0].directory)
-    target_dir: Path | None = None
-    if raw_target:
-        _, _, target_dir = resolve_monitored_session_target(
-            workflow.session_directory.parent,
-            raw_target,
-        )
-    if target_dir is None or not (target_dir / "explorations" / "lineage.sqlite3").is_file():
+    target_dir = workflow.resolve_target_session_dir()
+    if (
+        target_dir == workflow.session_directory.resolve()
+        or not (target_dir / "explorations" / "lineage.sqlite3").is_file()
+    ):
         workflow.report_outcome = "Attach a target session via `--reference <session>` to run standalone `sidecar-checker` audits."
         return
 
@@ -186,6 +183,30 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
     )
 
 
+async def provision_verification_workspace(
+    workflow: SidecarCheckerWorkflow,
+    candidate: ExplorationItem,
+) -> Path | None:
+    """Clone `candidate.code_workspace_path` into `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
+    if not candidate.code_workspace_path:
+        return None
+    source_workspace = Path(candidate.code_workspace_path).expanduser()
+    if not source_workspace.is_dir() or source_workspace.is_symlink():
+        return None
+    workflow.checkpoint.verification_count += 1
+    verification_index = workflow.checkpoint.verification_count
+    candidate_id = candidate.exploration_id or "node"
+    destination_workspace = (
+        workflow.workspaces_directory / f"{verification_index}-verify-node-{candidate_id}"
+    ).resolve()
+    if destination_workspace.exists():
+        shutil.rmtree(destination_workspace, ignore_errors=True)
+    await asyncio.to_thread(
+        provision_workspace_checkout, source_workspace.resolve(), destination_workspace
+    )
+    return destination_workspace
+
+
 async def run_standalone_verifier_turn(
     workflow: SidecarCheckerWorkflow,
     *,
@@ -197,8 +218,6 @@ async def run_standalone_verifier_turn(
     conversation_records: dict[str, tuple[str, tuple[Path, ...]]],
 ):
     """Run one `Verifier` probe with transient retry and quota failover in standalone mode."""
-    from forersi.workflow_runtimes.task import TaskRevision
-
     assert isinstance(target_revision, TaskRevision)
     assert candidate.exploration_id is not None
     transient_failures = 0
@@ -249,15 +268,6 @@ async def run_readonly_publication_audit(
     conversation_records: dict[str, tuple[str, tuple[Path, ...]]],
 ):
     """Run blind `Checker` publication verification without mutating a read-only `--reference` DB."""
-    from forersi.utils.prompt_renderer import merge_prompts
-    from forersi.workflow_runtimes.task import TaskRevision
-
-    from ..agents.checker.tools import PublicationCheck
-    from ..agents.verifier.agent import (
-        describe_workspace_verification,
-        resolve_parent_workspaces,
-    )
-
     assert isinstance(target_revision, TaskRevision)
     await checker.agent_runtime.reset_conversation()
     item = target_pool.get(spec.item_id)
@@ -324,26 +334,6 @@ async def run_readonly_publication_audit(
         ),
         retry_prompt=f"Complete your audit and submit via `{PublicationCheck.tool_name}`.",
     )
-
-
-async def provision_verification_workspace(
-    workflow: SidecarCheckerWorkflow,
-    candidate: ExplorationItem,
-) -> Path | None:
-    """Clone `candidate.code_workspace_path` into `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
-    if not candidate.code_workspace_path:
-        return None
-    src = Path(candidate.code_workspace_path).expanduser()
-    if not src.is_dir() or src.is_symlink():
-        return None
-    workflow.checkpoint.verification_count += 1
-    seq = workflow.checkpoint.verification_count
-    cid = candidate.exploration_id or "node"
-    dest = (workflow.workspaces_directory / f"{seq}-verify-node-{cid}").resolve()
-    if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
-    await asyncio.to_thread(provision_workspace_checkout, src.resolve(), dest)
-    return dest
 
 
 def record_standalone_audit_item(

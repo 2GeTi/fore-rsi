@@ -34,6 +34,7 @@ from forersi.agent_runtimes.saved_transcript import (
     workgroup_order,
 )
 from forersi.config import UiLanguage, WorkflowConfig
+from forersi.sessions.manager import resolve_session_storage
 from forersi.ui.tui.tui_runner import inside_forersi_pane
 from forersi.utils.terminal import (
     call_terminal_rpc,
@@ -105,29 +106,7 @@ class InnerSessionSummary:
     summary: str = ""
 
 
-@dataclass(frozen=True, slots=True)
-class CachedChildStats:
-    """Cached SQLite pool counts, session knowledge count, and 1-line outcome for a child directory."""
-
-    db_sig: tuple[int, int] | None
-    kb_sig: tuple[tuple[str, int, int], ...] | None
-    total_nodes: int
-    mature_nodes: int
-    knowledge_count: int
-    outcome_summary: str
-
-
 type ChildSessionStatsCache = dict[Path, CachedChildStats]
-
-
-@dataclass(slots=True)
-class MountedInnerSessionPanes:
-    """Incremental terminal-pane mount state owned for one subordinate inner session."""
-
-    session_signature: object = None
-    pane_terminals: dict[str, str] = field(default_factory=dict)
-    member_signatures: dict[tuple[str, str], object] = field(default_factory=dict)
-    live_coordinator_pane_id: str | None = None
 
 
 class InnerSessionPaneRegistry:
@@ -648,9 +627,42 @@ def format_inner_session_catalog_token(summaries: Sequence[InnerSessionSummary])
     return ";".join(parts)
 
 
+def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
+    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
+    if path is None:
+        return None
+    try:
+        stat_result = path.stat()
+    except OSError:
+        return None
+    return (stat_result.st_mtime_ns, stat_result.st_size)
+
+
 # ----------------------------------------------------------------------
 # Child-directory inspection, mtime_ns caching, and lineage matching
 # ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class CachedChildStats:
+    """Cached SQLite pool counts, session knowledge count, and 1-line outcome for a child directory."""
+
+    db_sig: tuple[int, int] | None
+    kb_sig: tuple[tuple[str, int, int], ...] | None
+    total_nodes: int
+    mature_nodes: int
+    knowledge_count: int
+    outcome_summary: str
+
+
+@dataclass(slots=True)
+class MountedInnerSessionPanes:
+    """Incremental terminal-pane mount state owned for one subordinate inner session."""
+
+    session_signature: object = None
+    pane_terminals: dict[str, str] = field(default_factory=dict)
+    member_signatures: dict[tuple[str, str], object] = field(default_factory=dict)
+    live_coordinator_pane_id: str | None = None
 
 
 def index_node_workspaces(
@@ -707,7 +719,16 @@ def resolve_session_ref_dir(
             ):
                 target_dir = mirror_sibling
             else:
-                target_dir = (output_root / leaf_name).resolve()
+                bound_candidate: Path | None = None
+                with suppress(OSError):
+                    bound_root = resolve_session_storage(leaf_name, output_root).resolve()
+                    if (candidate_bound := (bound_root / leaf_name).resolve()).is_dir():
+                        bound_candidate = candidate_bound
+                target_dir = (
+                    bound_candidate
+                    if bound_candidate is not None
+                    else (output_root / leaf_name).resolve()
+                )
     if target_dir is None or target_dir == session_root or not target_dir.name:
         return None
     return target_dir
@@ -1071,17 +1092,6 @@ def read_observed_workflow_session(target_dir: Path) -> dict[str, Any] | None:
     with suppress(Exception):
         return WorkflowRunner.read_workflow_session(target_dir)
     return None
-
-
-def file_stat_signature(path: Path | None) -> tuple[int, int] | None:
-    """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
-    if path is None:
-        return None
-    try:
-        stat_result = path.stat()
-    except OSError:
-        return None
-    return (stat_result.st_mtime_ns, stat_result.st_size)
 
 
 def harnesses_tree_signature(harnesses_directory: Path) -> tuple[int, int, int] | None:

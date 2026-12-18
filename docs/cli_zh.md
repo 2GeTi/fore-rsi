@@ -14,12 +14,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 ```text
 forersi [SESSION_OPTIONS] [--ssh HOST] [LOGGING_OPTIONS]
 forersi [SESSION_OPTIONS] [--detach] [WORKFLOW_OPTIONS] [LOGGING_OPTIONS] [run]
-forersi [SESSION_OPTIONS] [--ssh HOST] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--max-rounds-without-progress N] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
+forersi [SESSION_OPTIONS] [--ssh HOST] [--detach] [--workflow SPEC] [--cache-dir PATH] [--model STR] [--effort LEVEL] [--max-attempts INT] [--[no-]elastic-slots] [--[no-]auto-resume-on-quota-reset] [LOGGING_OPTIONS] resume
 forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] list
-forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] stop --session NAME
-forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME
-forersi [LOGGING_OPTIONS] [--output-dir PATH] [--archive PATH] export --session NAME
-forersi [LOGGING_OPTIONS] [--output-dir PATH] [--cache-dir PATH] [--session NAME] import --archive PATH
+forersi [LOGGING_OPTIONS] [--ssh HOST] [--output-dir PATH] stop --session NAME | DIR
+forersi [LOGGING_OPTIONS] [--output-dir PATH] delete --session NAME | DIR
 forersi -h | --help
 forersi --version
 ```
@@ -113,7 +111,7 @@ forersi list
 forersi stop --session sglang-throughput
 ```
 
-- 支持交互式与非交互式 Shell，必须传入 `--session NAME`（默认会话传 `--session default`）。
+- 支持交互式与非交互式 Shell，必须传入 `--session NAME | DIR`（默认会话传 `--session default`，配合 `--ssh` 时传远程单层会话名称）。
 - 按绑定的产物目录定位工作流，等工作流清理完毕后再停终端服务，并向 `stdout` 输出 `stopped session NAME`。
 - 对已停止的会话重复执行返回退出码 `0`；会话不存在时返回退出码 `1`。
 
@@ -125,27 +123,26 @@ forersi stop --session sglang-throughput
 forersi delete --session sglang-throughput
 ```
 
-- 支持交互式与非交互式 Shell，必须传入 `--session NAME`。
+- 支持交互式与非交互式 Shell，必须传入 `--session NAME | DIR`（默认会话传 `--session default`）。
 - 依次停止工作流、删除终端会话、清理该会话创建的 Agent 对话文件、删除 `<output-dir>/<session>/`、移除 `sessions.sqlite3` 绑定记录，并清理 `<cache-dir>/repos/` 中指向该会话的失效 `git worktree` 登记，最后向 `stdout` 输出 `deleted session NAME`。
 - 只有工作流记录或只有终端记录的半残留会话也能正常清理；若工作流停止失败，命令会报错并保留目录。
 - 不会删除 `--cache-dir` 中的跨会话共享缓存，也不会影响你在 ForeRSI 之外使用的个人 CLI 配置与历史聊天记录。
 
-### `export` 与 `import`
+### 跨机器会话迁移与继续运行
 
-将会话打包为自包含的 `.forersi.tar.gz` 归档包，或在另一台机器上导入并继续运行：
+每个 `<output-dir>/<session>/` 会话目录在运行中与暂停后始终保持完整自包含。把会话文件夹直接复制到另一台电脑（通过 `scp -r`、`rsync`、`cp -r` 或文件管理器），再把文件夹名或文件夹路径直接传给 `--session` 或 `--reference` 即可打开或继续运行，无需额外的 `export` 或 `import` 命令：
 
 ```bash
-# 在机器 A 导出便携归档包（省略 --archive 时默认写出 ./<session>.forersi.tar.gz）
-forersi export --session sglang-throughput --archive sglang-throughput.forersi.tar.gz
+# 直接传入复制过来的会话目录路径打开或继续运行
+forersi --session ~/Downloads/sglang-throughput
+forersi resume --session ~/Downloads/sglang-throughput
 
-# 在机器 B 导入、自动重定位路径并继续运行
-forersi import --archive sglang-throughput.forersi.tar.gz
+# 或把文件夹放到 ./outputs/（或当前工作目录）下，直接传文件夹名
 forersi resume --session sglang-throughput
 ```
 
-- `export` 会在打包前自动将外部任务 Markdown 与外部目录型工作流定义收入 `<session>/runtime/`，并剔除本机锁文件、套接字与临时启停控制标记。
-- `import` 会校验归档路径安全性，解压至 `<output-dir>/<session>/`（可通过 `--session NEW_NAME` 在导入时重命名），自动将任务、工作流、缓存、子工作流、SQLite 工作区路径与 Git worktree 元数据重定位到目标机器，将源机器独有的原生 CLI 会话句柄归入 `.history-ids`（完整保留对话记录与 Token 账本），并写入 `sessions.sqlite3`。
-- 直接用 `rsync` 或 `scp` 将 `<output-dir>/<session>/` 目录复制到新机器时，首次执行 `forersi --session NAME`、`forersi resume --session NAME` 或 `--reference NAME` 也会自动完成上述路径、SQLite 工作区与 Git 元数据重定位（`forersi list` 保持纯只读扫描，不改写磁盘文件）。
+- 会话在运行过程中会自动将外部任务 Markdown、外部目录型工作流定义、外部 `#0` 基线工作区（`workspaces/0-portable`）与外部原生 CLI 对话记录增量保存在 `<output-dir>/<session>/` 内部，即使运行中途或意外中断后直接拷走文件夹也不会丢失上下文。
+- 向 `forersi --session ...`、`forersi resume --session ...` 或 `--reference ...` 传入迁移后的文件夹名或文件夹路径时，会自动清理源机器残留的锁文件与临时启停控制标记，将任务、工作流、缓存、子工作流、SQLite 工作区路径与 Git worktree 元数据重定位到当前机器，并将源机器独有的原生 CLI 会话句柄归入 `.history-ids`（完整保留对话记录与 Token 账本）。通过 `--session` 打开的主会话会注册到 `sessions.sqlite3`，而 `--reference` 仅以只读方式挂载历史会话目录而不修改 `sessions.sqlite3`（`forersi list` 保持纯只读扫描，不改写磁盘文件）。
 
 ### 使用 `--ssh` 本地渲染查看远程服务器会话
 
@@ -174,36 +171,34 @@ forersi stop --ssh user@gpu-server --session sglang-throughput
 | --- | --- | --- |
 | `-h`, `--help` | — | 打印帮助信息并以退出码 `0` 退出 |
 | `--version` | — | 向 `stdout` 输出 `forersi <version>` 并以退出码 `0` 退出 |
-| `--session STR` | `default`（`stop`、`delete` 与 `export` 必填，`list` 禁用） | 工作流与终端共用的单层会话名称 |
+| `--session NAME \| DIR` | `default`（`stop` 与 `delete` 必填，`list` 禁用） | 会话名称或本地会话目录路径（自动重定位路径并就地注册；配合 `--ssh` 时为远程单层会话名称） |
 | `--ssh HOST` | — | 远程 SSH 主机（`[user@]host` 或 SSH 配置别名），增量同步远程会话数据并在本机渲染界面（支持默认查看、`list`、`resume` 与 `stop`） |
-| `--archive PATH` | `export` 默认 `./<session>.forersi.tar.gz`（`import` 必填） | `forersi export` 导出或 `forersi import` 导入的 `.tar.gz` 会话归档路径 |
 | `--output-dir PATH` | `./outputs` | 会话产物根目录（`<output-dir>/<session>/`）及 `list` 的默认扫描目录。相对路径优先按当前 Git 仓库根目录解析（非 Git 目录按当前工作目录）。会话创建后，该名称在当前用户下固定绑定首次解析出的产物路径 |
-| `--cache-dir PATH` | `./cache` | 跨分支、跨会话复用的共享缓存根目录（`repos/`、`build/`、`envs/`、`workflows/<workflow>/`）；支持新建会话、`resume` 与 `import`，删除单个会话时保留 |
-| `--detach` | `false` | 后台启动或恢复终端服务与工作流宿主，不进入前台界面（仅用于新建会话、`run` 和 `resume`；与 `list`、`stop`、`delete`、`export`、`import` 同传时报错；后台恢复已有会话请用 `forersi resume --detach --session NAME`） |
+| `--cache-dir PATH` | `./cache` | 跨分支、跨会话复用的共享缓存根目录（`repos/`、`build/`、`envs/`、`workflows/<workflow>/`）；支持新建会话与 `resume`，删除单个会话时保留 |
+| `--detach` | `false` | 后台启动或恢复终端服务与工作流宿主，不进入前台界面（仅用于新建会话、`run` 和 `resume`；与 `list`、`stop`、`delete` 同传时报错；后台恢复已有会话请用 `forersi resume --detach --session NAME`） |
 
 ### 工作流参数
 
-`--task`、`--harness`、`--reference` 仅用于新建会话；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--max-rounds-without-progress`、`--elastic-slots`、`--auto-resume-on-quota-reset` 与 `--cache-dir` 也支持在 `resume` 时传入以覆盖原值（`--cache-dir` 亦可用于 `import`）。工作流参数与 `list`、`stop`、`delete`、`export`、`import` 同传时以退出码 `2` 报错。
+`--task`、`--harness`、`--reference` 仅用于新建会话；`--workflow`、`--model`、`--effort`、`--max-attempts`、`--elastic-slots`、`--auto-resume-on-quota-reset` 与 `--cache-dir` 也支持在 `resume` 时传入以覆盖原值。工作流参数与 `list`、`stop`、`delete` 同传时以退出码 `2` 报错。
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | 自声明内置工作流名（`task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）、`forersi.workflows` 插件名、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 文件路径或 `module:ClassName` 类路径 |
 | `--task PATH` | 无 | 按当前工作目录解析的 Markdown 任务文件路径，启动后交由入口 Agent 读取执行 |
-| `--reference SESSION [SESSION ...]` | 无 | 以只读方式挂载一个或多个历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/`。约束兼容时可直接把前序最强节点立为 `mature` `#0`（目录已回收时从 `workspace.patch` 自动还原，免重测 `#0`）并迁入前沿节点与知识条目。支持 `--reference s1 s2` 或重复传参 |
+| `--reference SESSION [SESSION ...]` | 无 | 以只读方式挂载一个或多个历史会话名称或历史会话目录路径的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/`。约束兼容时可直接把前序最强节点立为 `mature` `#0`（目录已回收时从 `workspace.patch` 自动还原，免重测 `#0`）并迁入前沿节点与知识条目。支持 `--reference s1 s2` 或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定后端的角色默认使用的 CLI 后端（兼容 `antigravity` 别名） |
 | `--model STR` | 后端默认 | 入口 Agent（如 Coordinator）使用的模型名称 |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 入口 Agent 的推理强度档位 |
 | `--max-attempts INT` | `3` | 单步工具提交、方向提议、实现审查与工作组结项审查的最大尝试次数（最小 `1`） |
-| `--max-rounds-without-progress N` | `3` | 分支连续多少轮未取得经确认的实质进展后自动停止（正整数） |
 | `--elastic-slots` | `false` | 允许成员在被动等待下游执行时将角色槽位弹性扩展至 `2 * quota`（也可在任务声明中按团队设置 `agent_team.elastic_slots` 或按单角色设置 `AgentAllocation.elastic_slots`） |
-| `--auto-resume-on-quota-reset` | `false` | 模型达到滚动额度上限暂停后，在预计重置时间到达时自动从断点恢复运行（默认关闭，避免后台自动消耗新重置额度；也可在「账号与预算」弹窗或 `constraints.auto_resume_on_quota_reset` 中随时开关） |
+| `--auto-resume-on-quota-reset` | `false` | 模型达到额度上限暂停后，按服务商实际重置窗口（跨小时、跨多天或月度账期重置）在到期时自动从断点恢复运行，并在启用期间对宿主机意外进程强杀（`SIGKILL` / OOM）执行带防死循环保护的自动拉起恢复（默认关闭，`--no-auto-resume-on-quota-reset` 可显式保持关闭以避免后台自动消耗新重置额度；也可在 `账号与预算` 弹窗或 `constraints.auto_resume_on_quota_reset` 中随时开关） |
 
 ### 日志参数
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--log-level {TRACE,DEBUG,INFO,SUCCESS,WARNING,ERROR,CRITICAL}` | `INFO` | Python 诊断日志最低级别 |
-| `--log-file PATH` | 工作流宿主默认写 `<output-dir>/<session>/runtime/workflow.log`；前台 CLI 默认不写文件 | 以 UTF-8 追加写入诊断日志的文件路径，自动创建父目录 |
+| `--log-file PATH` | 工作流宿主默认写 `<output-dir>/<session>/runtime/workflow.log`；前台 CLI 默认不写文件 | 以 UTF-8 追加写入诊断日志的文件路径，按 `64 MB` 自动轮转并保留最近 `5` 份，自动创建父目录 |
 | `--log-format {text,json}` | `text` | `stderr` 与 `--log-file` 的日志格式；正式命令输出始终写 `stdout` |
 
 ## 退出码
@@ -211,8 +206,8 @@ forersi stop --ssh user@gpu-server --session sglang-throughput
 | 状态码 | 触发条件 |
 | --- | --- |
 | `0` | 命令正常完成，或 `--help` / `--version` 输出完毕 |
-| `1` | 运行或停机错误、取消登录或目录信任、同名会话锁冲突、`stop`/`delete`/`export` 目标不存在、`import` 归档缺失或重名冲突，或多个子进程同时失败 |
-| `2` | 参数或校验错误：未知参数、子命令与参数冲突、`import` 缺少 `--archive` 或 `export` 缺少 `--session`、`--task` 文件不存在、`--workflow` 或 `--harness` 无效、非交互终端未加 `--detach` 打开会话，或对已有会话执行 `run` |
+| `1` | 运行或停机错误、取消登录或目录信任、同名会话锁冲突、`stop`/`delete` 目标不存在，或多个子进程同时失败 |
+| `2` | 参数或校验错误：未知参数、子命令与参数冲突、`stop`/`delete` 缺少 `--session`、`--task` 文件不存在、`--workflow` 或 `--harness` 无效、非交互终端未加 `--detach` 打开会话，或对已有会话执行 `run` |
 | `130` / `128 + N` | 收到 `Ctrl+C`（`SIGINT`，返回 `130`）或系统终止信号 `N` |
 | 子进程退出码 | 单个原生子进程失败时原样返回其退出码 |
 

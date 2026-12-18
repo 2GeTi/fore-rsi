@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-owned `.session` bindings and transcript symlinks for Claude Code conversations."""
+"""Workflow-owned `.session` bindings and transcript links for Claude Code conversations."""
 
 import json
 import os
@@ -13,6 +13,7 @@ from forersi.utils.paths import write_private_text
 
 __all__ = [
     "bind_session_transcript",
+    "is_bound_claude_transcript",
     "prepare_claude_session",
     "remove_project_link",
     "session_directory",
@@ -51,11 +52,12 @@ def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]
 
 
 def bind_session_transcript(member: Path, native: Path) -> None:
-    """Symlink Claude's profile transcript path `native` to the workflow-owned `<uuid>.jsonl`.
+    """Link Claude's profile transcript path `native` to the workflow-owned `<uuid>.jsonl`.
 
     Called by `ClaudeCodeAgentRuntime.on_turn_event` on `"session"` events and by
     `prepare_claude_session` on resume. Persists `transcript_link` in `<member>.session`
-    before creating the symlink so `remove_workflow_storage` can always clean it up after crashes.
+    before creating the symlink (or Windows hardlink fallback) so `remove_workflow_storage`
+    can always clean it up after crashes.
     """
     record = member.with_suffix(".session")
     binding = json.loads(record.read_bytes())
@@ -77,13 +79,15 @@ def bind_session_transcript(member: Path, native: Path) -> None:
         raise ValueError(f"Claude changed the transcript location for session {conversation}.")
 
     native.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if native.exists() and not native.is_symlink() and not owned.exists():
+    if native.exists() and not native.is_symlink():
+        if is_bound_claude_transcript(native, owned):
+            return
         owned.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         shutil.move(str(native), str(owned))
     try:
         native.symlink_to(owned)
     except FileExistsError:
-        if not native.is_symlink() or native.resolve() != owned.resolve():
+        if not is_bound_claude_transcript(native, owned):
             raise
     except OSError as error:
         if os.name != "nt" or getattr(error, "winerror", None) != 1314:
@@ -95,12 +99,24 @@ def bind_session_transcript(member: Path, native: Path) -> None:
             os.link(owned, native)
 
 
+def remove_project_link(link: Path, target: Path) -> None:
+    """Unlink `link` only if it is bound to `target` via symlink or same-inode hardlink."""
+    if is_bound_claude_transcript(link, target):
+        link.unlink(missing_ok=True)
+
+
+def is_bound_claude_transcript(link_path: Path, owned_path: Path) -> bool:
+    """Return whether `link_path` points to `owned_path` via symlink or same-inode hardlink."""
+    try:
+        if link_path.is_symlink():
+            return link_path.resolve() == owned_path.resolve()
+        return (
+            link_path.is_file() and owned_path.is_file() and os.path.samefile(link_path, owned_path)
+        )
+    except OSError:
+        return False
+
+
 def session_directory(member: Path) -> Path:
     """Return the workflow-owned project directory storing `<uuid>.jsonl` for `member`."""
     return member.parent / "projects" / "agents" / member.stem
-
-
-def remove_project_link(link: Path, target: Path) -> None:
-    """Unlink `link` only if it is still a symlink resolving to `target`."""
-    if link.is_symlink() and link.resolve() == target.resolve():
-        link.unlink()

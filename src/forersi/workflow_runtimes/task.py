@@ -56,7 +56,6 @@ if TYPE_CHECKING:
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
 
 __all__ = [
-    "DEFAULT_WATCHDOG_INTERVAL_SECONDS",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
@@ -74,7 +73,6 @@ __all__ = [
     "TaskSubmission",
     "check_team_backends_ready",
     "find_unpriced_budget_models",
-    "format_usd_bound",
     "parse_task_budgets",
     "read_task_budgets",
     "read_task_stop",
@@ -192,15 +190,6 @@ class AgentTeam(BaseModel):
         description=(
             "Seconds between Watchdog progress reviews (defaults to 1800 when Watchdog is enabled; "
             "use null only when Watchdog is disabled or paused with quota 0)."
-        ),
-    )
-    max_rounds_without_progress: PositiveInt | None = Field(
-        default=None,
-        description=(
-            "Consecutive unadopted (retired) single-parent continuation rounds or Explorer nodes "
-            "before ending a stalled continuation chain and surfacing an explicit cross-node pivot "
-            "reflection inside the Explorer's continuous conversation "
-            "(defaults to workflow config `--max-rounds-without-progress`, 3 when omitted or null)."
         ),
     )
     elastic_slots: Annotated[bool, Field(strict=True)] | None = Field(
@@ -604,18 +593,10 @@ class Task:
             return None
         return monotonic() + (budget - self.elapsed_seconds)
 
-    @property
-    def remaining_time_seconds(self) -> float | None:
-        """Return remaining seconds in `constraints.time_budget`, or `None` when unbounded."""
-        revision = self.current_task
-        if revision is None or (budget := revision.task_submission.constraints.time_budget) is None:
-            return None
-        return max(0.0, float(budget) - self.elapsed_seconds)
-
     def budget_status(self) -> dict[str, object] | None:
         """Return live elapsed and remaining time, token, and USD budget telemetry when configured.
 
-        Consumed by strategic oversight roles (`WatchdogAgent`) without exposing countdown fields
+        Consumed by strategic oversight roles (`sidecar-watchdog` `AuditorAgent`) without exposing countdown fields
         to frontline workers; returns `None` before revision 1 is published or without budget caps.
         """
         revision = self.current_task
@@ -755,15 +736,6 @@ class Task:
         )
 
 
-def format_usd_bound(amount: float) -> str:
-    """Format `amount` without rounding down so values strictly above the text exceed `amount`."""
-    for decimals in (2, 4, 6):
-        rounded = round(amount, decimals)
-        if rounded >= amount:
-            return f"{rounded:.{decimals}f}"
-    return f"{amount:.6g}"
-
-
 async def check_team_backends_ready(
     workflow: "BaseWorkflow",
     roles: Mapping[str, Sequence[AgentAllocation]] | None = None,
@@ -841,3 +813,12 @@ def find_unpriced_budget_models(
             unpriced.append(model_name)
             seen_slugs.update(slugs)
     return tuple(unpriced)
+
+
+def format_usd_bound(amount: float) -> str:
+    """Format `amount` without rounding down so values strictly above the text exceed `amount`."""
+    for decimals in (2, 4, 6):
+        rounded = round(amount, decimals)
+        if rounded >= amount:
+            return f"{rounded:.{decimals}f}"
+    return f"{amount:.6g}"

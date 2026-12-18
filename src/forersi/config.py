@@ -77,7 +77,7 @@ class WorkflowConfig:
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
     # Markdown task file to start with. Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
-    # Prior session name(s) exposed read-only as references for this new session.
+    # Prior session name(s) or session directory path(s) exposed read-only as references.
     references: Annotated[
         tuple[str, ...],
         arg(name="reference", prefix_name=False, help_behavior_hint=""),
@@ -97,25 +97,23 @@ class WorkflowConfig:
 
     # Maximum attempts per required tool call, direction proposal round, implementation review, or finish review.
     max_attempts: Annotated[int, arg(prefix_name=False)] = 3
-    # Stop an exploration branch after N consecutive rounds without verified progress.
-    max_rounds_without_progress: Annotated[int, arg(prefix_name=False, metavar="N")] = 3
     # Allow opening up to 2x role slots while earlier members passively await queued or running downstream work.
     elastic_slots: Annotated[bool, arg(prefix_name=False)] = False
-    # Automatically resume a quota-paused session once the provider's rolling quota reset window elapses.
+    # Automatically resume a quota-paused session on rolling quota reset and recover unexpected host kills.
     auto_resume_on_quota_reset: Annotated[bool, arg(prefix_name=False)] = False
 
     def __post_init__(self) -> None:
-        """Validate positive retry/progress thresholds and normalize comma-separated `--reference` names."""
+        """Validate positive retry threshold and normalize comma-separated `--reference` names."""
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("--max-attempts must be at least 1.")
-        if (
-            type(self.max_rounds_without_progress) is not int
-            or self.max_rounds_without_progress < 1
-        ):
-            raise ValueError("--max-rounds-without-progress must be a positive integer.")
         normalized_refs: list[str] = []
         for entry in self.references:
-            for part in entry.split(","):
+            parts = (
+                (entry,)
+                if "," not in entry or Path(entry).expanduser().exists()
+                else entry.split(",")
+            )
+            for part in parts:
                 cleaned = part.strip()
                 if cleaned and cleaned not in normalized_refs:
                     normalized_refs.append(cleaned)
@@ -158,20 +156,16 @@ class Config:
     # Start or resume a workflow, open Work progress for an existing session, or manage sessions.
     session_action: Positional[
         Annotated[
-            Literal["run", "resume", "list", "stop", "delete", "export", "import"] | None,
+            Literal["run", "resume", "list", "stop", "delete"] | None,
             arg(help_behavior_hint=""),
         ]
     ] = None
-    # Session name shared by the workflow and terminal workspace.
+    # Session name or local session directory path.
     session: Annotated[
         str | None, arg(prefix_name=False, help_behavior_hint="(default: default)")
     ] = None
     # Remote SSH host (`[user@]host` or SSH config alias) streamed as data deltas and rendered locally.
     ssh: Annotated[str | None, arg(name="ssh", prefix_name=False, help_behavior_hint="")] = None
-    # Portable `.forersi.tar.gz` archive file path used by `forersi export` and `forersi import`.
-    archive: Annotated[
-        Path | None, arg(name="archive", prefix_name=False, help_behavior_hint="")
-    ] = None
     # Output directory storing per-session deliverables and runtime records (<output-dir>/<session>/).
     output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")
     # Shared reusable cache directory across branches and sessions (repos, builds, environments).
