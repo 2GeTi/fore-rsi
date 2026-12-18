@@ -574,19 +574,19 @@ def remap_relocated_workspace_patch_heads(
     for patch_file in sorted(explorations_root.glob("*/workspace.patch")):
         if patch_file.is_symlink():
             continue
-        with suppress(OSError, UnicodeError):
-            raw_patch = patch_file.read_text(encoding="utf-8")
+        with suppress(OSError):
+            raw_patch = patch_file.read_bytes()
             lines = raw_patch.splitlines(keepends=True)
             hinted_parent_id: str | None = None
             head_line_index: int | None = None
             has_git_snapshot_header = False
             is_clean_patch = False
             diff_start_index: int | None = None
-            for index, line in enumerate(lines):
-                if line.startswith("diff --git "):
+            for index, raw_line in enumerate(lines):
+                if raw_line.startswith(b"diff --git "):
                     diff_start_index = index
                     break
-                stripped_line = line.strip()
+                stripped_line = raw_line.decode("utf-8", errors="replace").strip()
                 if stripped_line.startswith(
                     ("# git-snapshot-ref:", "# git-snapshot-commit:", "# git-parent-ref:")
                 ):
@@ -609,7 +609,7 @@ def remap_relocated_workspace_patch_heads(
                     candidate_queue.append(lineage_parent)
             visited_ids: set[str] = {item_prefix} if item_prefix in parents_by_id else set()
             chosen_head: str | None = None
-            diff_body = "".join(lines[diff_start_index:]) if diff_start_index is not None else ""
+            diff_body = b"".join(lines[diff_start_index:]) if diff_start_index is not None else b""
 
             while candidate_queue:
                 ancestor_id = candidate_queue.popleft()
@@ -637,41 +637,26 @@ def remap_relocated_workspace_patch_heads(
                 ):
                     chosen_head = baseline_head
 
-            if (
-                chosen_head is not None
-                and lines[head_line_index].strip() != f"# base-git-head: {chosen_head}"
-            ):
-                lines[head_line_index] = f"# base-git-head: {chosen_head}\n"
-                write_private_text(patch_file, "".join(lines))
+            expected_head_line = f"# base-git-head: {chosen_head}".encode()
+            if chosen_head is not None and lines[head_line_index].strip() != expected_head_line:
+                from forersi.utils.paths import write_private_bytes
+
+                lines[head_line_index] = expected_head_line + b"\n"
+                write_private_bytes(patch_file, b"".join(lines))
 
 
 def patch_applies_on_git_ancestor(
     ancestor_checkout: Path,
     *,
     is_clean_patch: bool,
-    diff_body: str,
+    diff_body: bytes,
 ) -> bool:
     """Return `True` when `diff_body` (or a clean-checkout header) applies onto `ancestor_checkout`."""
     if is_clean_patch and not diff_body:
         return True
     if not diff_body:
         return False
-    check_result = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(ancestor_checkout),
-            "apply",
-            "--check",
-            "--whitespace=nowarn",
-            "-",
-        ],
-        input=diff_body,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=15,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
+    from forersi.workflow_runtimes.workspace_patches import run_archived_patch
+
+    check_result = run_archived_patch(ancestor_checkout, diff_body, check_only=True)
     return check_result.returncode == 0

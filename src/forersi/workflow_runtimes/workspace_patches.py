@@ -14,6 +14,7 @@ from collections import deque
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -21,7 +22,7 @@ from uuid import uuid4
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -78,13 +79,14 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import SharedCache
 
 __all__ = [
+    "WorkspaceReplacement",
     "apply_archived_workspace_patch",
     "archive_retired_workspace",
     "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
-    "replace_provisioned_workspace_from_parent",
     "resolve_live_item_checkout",
     "resolve_parent_checkout_source",
+    "run_archived_patch",
 ]
 
 DEFAULT_RECENT_MATURE_WORKSPACE_RETENTION = 8
@@ -119,58 +121,103 @@ RECLAIMING_CHECKOUT_PATHS: set[Path] = set()
 # ------------------------------------------------------------------
 
 
-def replace_provisioned_workspace_from_parent(
-    pool: ExplorationPool,
-    parent_id: str,
-    dest_workspace: Path,
-) -> bool:
-    """Replace `dest_workspace` with a clean checkout of `parent_id`, restoring the old tree on failure.
+@dataclass(frozen=True)
+class WorkspaceReplacement:
+    """Hold a displaced checkout until its replacement and corresponding lineage have committed."""
 
-    Called by `switch_primary_parent` so failed provisioning, OS file-lock conflicts, or Git
-    worktrees with initialized submodules never leave an active candidate without its workspace
-    or vacate `<common_dir>/worktrees/<name>` while sibling sessions share `common_dir`.
-    """
-    if dest_workspace.is_symlink():
-        return False
-    checkout = dest_workspace.resolve()
-    if not checkout.exists():
-        return provision_workspace_from_parent(pool, parent_id, checkout)
-
-    backup = checkout.with_name(f".{checkout.name}.switch-backup-{uuid4().hex[:8]}")
+    checkout: Path
+    backup: Path | None = None
     common_dir: Path | None = None
-    with track_active_switch_temp_paths(backup):
-        if (checkout / ".git").is_file():
-            common_dir = resolve_git_common_dir(checkout)
-            if common_dir is None or not move_git_worktree(common_dir, checkout, backup):
-                return False
-        else:
-            try:
-                replace_path(checkout, backup)
-            except OSError:
-                return False
 
+    @classmethod
+    def prepare(
+        cls,
+        pool: ExplorationPool,
+        parent_id: str,
+        dest_workspace: Path,
+    ) -> WorkspaceReplacement | None:
+        """Install a clean checkout of `parent_id` and return the pending replacement to settle.
+
+        Replacement flow:
+            verify `parent_id` source --> move old checkout aside in place --> provision new tree
+                +-- failure --> restore old tree and Git registration
+                +-- success --> retain backup until `discard()` or `restore()`
+        """
+        if dest_workspace.is_symlink():
+            return None
+        checkout = dest_workspace.resolve()
+        if checkout.exists() and not checkout.is_dir():
+            return None
+        if resolve_parent_checkout_source(pool, parent_id, exclude_workspace=checkout) is None:
+            return None
+        replacement = cls.move_aside(checkout)
+        if replacement is None:
+            return None
         ready = False
         try:
             ready = provision_workspace_from_parent(pool, parent_id, checkout)
+            return replacement if ready else None
         finally:
             if not ready:
-                if checkout.exists():
-                    remove_provisioned_workspace(checkout)
-                if common_dir is None:
-                    with suppress(OSError):
-                        replace_path(backup, checkout)
-                elif not move_git_worktree(common_dir, backup, checkout):
-                    logger.warning("Could not restore worktree {} from {}", checkout, backup)
-                    with suppress(OSError):
-                        replace_path(backup, checkout)
+                replacement.restore()
 
-        if not ready:
-            return False
-        if common_dir is None:
-            remove_directory_tree(backup, ignore_errors=True)
-        else:
-            remove_git_worktree(common_dir, backup)
-        return True
+    def discard(self) -> None:
+        """Release the displaced backup checkout after the caller has committed the replacement."""
+        try:
+            if self.backup is None:
+                return
+            if self.common_dir is None:
+                remove_directory_tree(self.backup, ignore_errors=True)
+            else:
+                remove_git_worktree(self.common_dir, self.backup)
+        finally:
+            if self.backup is not None:
+                unregister_active_switch_temp_path(self.backup)
+
+    def restore(self) -> None:
+        """Roll back a failed switch, retaining recovery files if the OS refuses restoration."""
+        try:
+            if self.checkout.exists():
+                remove_provisioned_workspace(self.checkout)
+            if self.checkout.exists():
+                raise OSError(f"Cannot clear {self.checkout} for rollback. Backup: {self.backup}")
+            if self.backup is None:
+                return
+            if self.common_dir is None:
+                replace_path(self.backup, self.checkout)
+            elif not move_git_worktree(self.common_dir, self.backup, self.checkout):
+                logger.warning(
+                    "Could not restore worktree {} via git, renaming backup", self.checkout
+                )
+                replace_path(self.backup, self.checkout)
+        finally:
+            if self.backup is not None and not self.backup.exists():
+                unregister_active_switch_temp_path(self.backup)
+
+    @classmethod
+    def move_aside(cls, checkout: Path) -> WorkspaceReplacement | None:
+        """Displace a linked Git worktree, standalone repo, plain directory, or absent checkout."""
+        if not checkout.exists():
+            return cls(checkout)
+        backup = checkout.with_name(f".{checkout.name}.switch-backup-{uuid4().hex[:8]}")
+        register_active_switch_temp_path(backup)
+        moved = False
+        try:
+            if not (checkout / ".git").is_file():
+                try:
+                    replace_path(checkout, backup)
+                except OSError:
+                    return None
+                moved = True
+                return cls(checkout, backup)
+            common_dir = resolve_git_common_dir(checkout)
+            if common_dir is None or not move_git_worktree(common_dir, checkout, backup):
+                return None
+            moved = True
+            return cls(checkout, backup, common_dir)
+        finally:
+            if not moved:
+                unregister_active_switch_temp_path(backup)
 
 
 def provision_workspace_from_parent(
@@ -617,7 +664,7 @@ def archive_retired_workspace(
             else None
         )
         status_header = ""
-        diff_blocks: list[str] = []
+        diff_blocks: list[bytes] = []
         untracked_rel_paths: list[str] = []
         use_parent_dir_diff = False
 
@@ -701,22 +748,7 @@ def apply_archived_workspace_patch(
     if has_git and patch_metadata.is_git_head_diff:
         with suppress(OSError, subprocess.SubprocessError):
             reset_git_checkout_to_head(resolved)
-    env = (
-        None
-        if has_git
-        else {**os.environ, "GIT_CEILING_DIRECTORIES": str(resolved.parent.resolve())}
-    )
-    proc = subprocess.run(
-        ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
-        input=diff_body,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=30,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
+    proc = run_archived_patch(resolved, diff_body)
     if (
         proc.returncode != 0
         and has_git
@@ -725,18 +757,9 @@ def apply_archived_workspace_patch(
     ):
         with suppress(OSError, subprocess.SubprocessError):
             reset_git_checkout_to_head(resolved)
-            proc = subprocess.run(
-                ["git", "-C", str(resolved), "apply", "--whitespace=nowarn", "-"],
-                input=diff_body,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=30,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
+            proc = run_archived_patch(resolved, diff_body)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
         raise ValueError(f"Failed to reconstruct checkout from {patch_file}: {detail}")
     if commit_message:
         commit_dirty_git_checkout(resolved, commit_message)
@@ -1242,17 +1265,18 @@ def acquire_reclaim_workspace_lock(workspaces_root: Path) -> Generator[None]:
         yield
 
 
-@contextmanager
-def track_active_switch_temp_paths(*paths: Path) -> Generator[None]:
-    """Register in-flight `switch_primary_parent` backup/admin paths so reclamation skips them."""
-    resolved_paths = tuple(path.resolve() for path in paths)
+def register_active_switch_temp_path(path: Path) -> None:
+    """Register an in-flight `switch_primary_parent` backup path so reclamation skips it."""
+    resolved = path.resolve()
     with ACTIVE_SWITCH_TEMP_GUARD:
-        ACTIVE_SWITCH_TEMP_PATHS.update(resolved_paths)
-    try:
-        yield
-    finally:
-        with ACTIVE_SWITCH_TEMP_GUARD:
-            ACTIVE_SWITCH_TEMP_PATHS.difference_update(resolved_paths)
+        ACTIVE_SWITCH_TEMP_PATHS.add(resolved)
+
+
+def unregister_active_switch_temp_path(path: Path) -> None:
+    """Unregister a settled `switch_primary_parent` backup path."""
+    resolved = path.resolve()
+    with ACTIVE_SWITCH_TEMP_GUARD:
+        ACTIVE_SWITCH_TEMP_PATHS.discard(resolved)
 
 
 def is_checkout_reclaiming(candidate: Path) -> bool:
@@ -1423,7 +1447,7 @@ def write_git_snapshot_patch_file(
     if base_parent_id:
         header_lines.append(f"# base-git-parent-id: {base_parent_id}")
 
-    diff_blocks: list[str] = []
+    diff_blocks: list[bytes] = []
     truncated_early = False
     if diff_base_commit is not None:
         name_status_proc = subprocess.run(
@@ -1452,6 +1476,8 @@ def write_git_snapshot_patch_file(
                 "git",
                 "-c",
                 "core.quotepath=false",
+                "-c",
+                "core.autocrlf=false",
                 "-C",
                 str(common_dir),
                 "diff",
@@ -1461,9 +1487,6 @@ def write_git_snapshot_patch_file(
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=30,
             check=False,
             creationflags=BACKGROUND_PROCESS_FLAGS,
@@ -1474,33 +1497,31 @@ def write_git_snapshot_patch_file(
         elif diff_proc.returncode == 0 and not diff_proc.stdout.strip():
             header_lines.append("# clean-checkout: true")
 
-        status_header = "\n".join(header_lines) + "\n"
-        truncation_marker = "\n# [truncated]\n"
-        reserved_bytes = 1 + len(truncation_marker.encode("utf-8"))
-        budget_bytes = len(status_header.encode("utf-8"))
-        if diff_proc.returncode == 0 and diff_proc.stdout.strip():
-            full_diff = diff_proc.stdout.rstrip() + "\n"
-            for file_patch in split_git_diff_blocks(full_diff):
+        header = ("\n".join(header_lines) + "\n").encode("utf-8")
+        truncation_marker = b"\n# [truncated]\n"
+        reserved_bytes = 1 + len(truncation_marker)
+        budget_bytes = len(header)
+        if diff_proc.returncode == 0 and diff_proc.stdout:
+            for file_patch in split_git_diff_blocks(diff_proc.stdout):
                 if is_binary_git_diff_block(file_patch):
                     continue
-                entry_bytes = len(file_patch.encode("utf-8"))
-                if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+                if budget_bytes + len(file_patch) + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
                     truncated_early = True
                     continue
                 diff_blocks.append(file_patch)
-                budget_bytes += entry_bytes
+                budget_bytes += len(file_patch)
     else:
-        status_header = "\n".join(header_lines) + "\n"
-        truncation_marker = "\n# [truncated]\n"
+        header = ("\n".join(header_lines) + "\n").encode("utf-8")
+        truncation_marker = b"\n# [truncated]\n"
 
-    combined = f"{status_header}\n{''.join(diff_blocks)}" if diff_blocks else status_header
-    encoded = combined.encode("utf-8")
-    if len(encoded) > MAX_ARCHIVED_DIFF_BYTES:
-        limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker.encode("utf-8"))
-        combined = encoded[:limit].decode("utf-8", errors="ignore").rstrip("\n") + truncation_marker
-    elif truncated_early:
-        combined = combined.rstrip("\n") + truncation_marker
-    write_private_text(patch_file, combined, newline="\n")
+    combined = (header + b"\n" + b"".join(diff_blocks)) if diff_blocks else header
+    if len(combined) > MAX_ARCHIVED_DIFF_BYTES:
+        limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker)
+        combined = combined[:limit].decode("utf-8", errors="ignore").encode("utf-8")
+        truncated_early = True
+    if truncated_early:
+        combined = combined.rstrip(b"\n") + truncation_marker
+    write_private_bytes(patch_file, combined)
 
 
 def collect_git_fallback_diff(
@@ -1509,10 +1530,10 @@ def collect_git_fallback_diff(
     valid_base_checkout: Path | None,
     base_parent_id: str | None,
     checkout_is_populated: bool,
-) -> tuple[str, list[str], list[str], bool]:
+) -> tuple[str, list[bytes], list[str], bool]:
     """Collect unified diffs and untracked paths for a Git checkout without snapshot refs."""
     status_header = ""
-    diff_blocks: list[str] = []
+    diff_blocks: list[bytes] = []
     untracked_rel_paths: list[str] = []
     use_parent_dir_diff = False
     used_parent_git_head = False
@@ -1572,15 +1593,14 @@ def collect_git_fallback_diff(
             "core.quotepath=false",
             "-C",
             str(checkout_root),
+            "-c",
+            "core.autocrlf=false",
             "diff",
             diff_target,
             "--no-ext-diff",
         ],
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=10,
         check=False,
         creationflags=BACKGROUND_PROCESS_FLAGS,
@@ -1601,8 +1621,8 @@ def collect_git_fallback_diff(
         check=False,
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
-    if diff_proc.stdout.strip():
-        diff_blocks.append(diff_proc.stdout.rstrip() + "\n")
+    if diff_proc.stdout:
+        diff_blocks.extend(split_git_diff_blocks(diff_proc.stdout))
     if ls_proc.returncode == 0 and ls_proc.stdout:
         for raw_entry in ls_proc.stdout.split(b"\x00"):
             if raw_entry:
@@ -1635,7 +1655,7 @@ def build_git_fallback_status_header(
     checkout_is_populated: bool,
     has_valid_base: bool,
     status_proc: subprocess.CompletedProcess[str],
-    diff_proc: subprocess.CompletedProcess[str],
+    diff_proc: subprocess.CompletedProcess[bytes],
     ls_proc: subprocess.CompletedProcess[bytes],
     has_changes: bool,
 ) -> str:
@@ -1698,12 +1718,12 @@ def collect_directory_fallback_diff(
     valid_base_checkout: Path,
     base_parent_id: str | None,
     checkout_is_populated: bool,
-) -> tuple[str, list[str], list[str]]:
+) -> tuple[str, list[bytes], list[str]]:
     """Collect directory-to-directory unified diffs for non-Git or cross-repo checkouts."""
     base_files = set(list_workspace_relative_paths(valid_base_checkout))
     current_files = set(list_workspace_relative_paths(checkout_root))
     status_lines: list[str] = []
-    parent_diffs: list[str] = []
+    parent_diffs: list[bytes] = []
     added_paths: list[str] = []
     skipped_diff_entry = False
 
@@ -1715,9 +1735,8 @@ def collect_directory_fallback_diff(
             if old_entry is None:
                 skipped_diff_entry = True
                 continue
-            old_text, old_exec = old_entry
             status_lines.append(f"D  {rel_str}")
-            parent_diffs.append(format_deleted_file_diff(rel_str, old_text, executable=old_exec))
+            parent_diffs.append(format_workspace_file_diff(rel_str, old_entry, None))
         elif not in_base and in_current:
             status_lines.append(f"A  {rel_str}")
             added_paths.append(rel_str)
@@ -1747,22 +1766,10 @@ def collect_directory_fallback_diff(
             if old_entry is None or new_entry is None:
                 skipped_diff_entry = True
                 continue
-            old_text, old_exec = old_entry
-            new_text, new_exec = new_entry
-            old_norm = old_text.replace("\r\n", "\n")
-            new_norm = new_text.replace("\r\n", "\n")
-            if old_norm == new_norm and old_exec == new_exec:
+            if old_entry == new_entry:
                 continue
             status_lines.append(f"M  {rel_str}")
-            parent_diffs.append(
-                format_modified_file_diff(
-                    rel_str,
-                    old_norm,
-                    new_norm,
-                    old_executable=old_exec,
-                    new_executable=new_exec,
-                )
-            )
+            parent_diffs.append(format_workspace_file_diff(rel_str, old_entry, new_entry))
 
     status_header = ""
     base_prefix = f"# base-parent-id: {base_parent_id}\n" if base_parent_id else ""
@@ -1772,7 +1779,7 @@ def collect_directory_fallback_diff(
         )
     elif checkout_is_populated and not skipped_diff_entry and not parent_diffs and not added_paths:
         status_header = f"{base_prefix}# clean-checkout: true\n"
-    return status_header, (["".join(parent_diffs)] if parent_diffs else []), added_paths
+    return status_header, parent_diffs, added_paths
 
 
 def assemble_and_write_patch(
@@ -1780,24 +1787,23 @@ def assemble_and_write_patch(
     patch_file: Path,
     *,
     status_header: str,
-    diff_blocks: Sequence[str],
+    diff_blocks: Sequence[bytes],
     untracked_rel_paths: Sequence[str],
 ) -> None:
     """Enforce the 512 KiB archive byte cap across tracked/untracked diffs and write `patch_file`."""
-    truncation_marker = "\n# [truncated]\n"
-    reserved_bytes = (1 if status_header else 0) + len(truncation_marker.encode("utf-8"))
+    truncation_marker = b"\n# [truncated]\n"
+    header = status_header.encode("utf-8")
+    reserved_bytes = (1 if header else 0) + len(truncation_marker)
     truncated_early = False
-    kept_blocks: list[str] = []
-    budget_bytes = len(status_header.encode("utf-8")) if status_header else 0
+    kept_blocks: list[bytes] = []
+    budget_bytes = len(header)
 
-    for full_tracked in diff_blocks:
-        for file_patch in split_git_diff_blocks(full_tracked):
-            entry_bytes = len(file_patch.encode("utf-8"))
-            if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
-                truncated_early = True
-                continue
-            kept_blocks.append(file_patch)
-            budget_bytes += entry_bytes
+    for file_patch in diff_blocks:
+        if budget_bytes + len(file_patch) + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+            truncated_early = True
+            continue
+        kept_blocks.append(file_patch)
+        budget_bytes += len(file_patch)
 
     for rel_str in untracked_rel_paths:
         if budget_bytes + reserved_bytes >= MAX_ARCHIVED_DIFF_BYTES:
@@ -1815,37 +1821,31 @@ def assemble_and_write_patch(
         entry_data = read_utf8_archive_file(checkout_root, rel_str)
         if entry_data is None:
             continue
-        text, executable = entry_data
-        patch_entry = format_untracked_file_diff(rel_str, text, executable=executable)
-        entry_bytes = len(patch_entry.encode("utf-8"))
-        if budget_bytes + entry_bytes + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
+        patch_entry = format_workspace_file_diff(rel_str, None, entry_data)
+        if budget_bytes + len(patch_entry) + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
             truncated_early = True
             continue
         kept_blocks.append(patch_entry)
-        budget_bytes += entry_bytes
+        budget_bytes += len(patch_entry)
 
-    if status_header and kept_blocks:
-        combined = f"{status_header}\n{''.join(kept_blocks)}"
-    elif kept_blocks:
-        combined = "".join(kept_blocks)
-    elif status_header:
-        combined = status_header
-    else:
+    if not header and not kept_blocks:
         return
+    separator = b"\n" if header and kept_blocks else b""
+    combined = header + separator + b"".join(kept_blocks)
+    if len(combined) > MAX_ARCHIVED_DIFF_BYTES:
+        limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker)
+        combined = combined[:limit].decode("utf-8", errors="ignore").encode("utf-8")
+        truncated_early = True
+    if truncated_early:
+        combined = combined.rstrip(b"\n") + truncation_marker
+    write_private_bytes(patch_file, combined)
 
-    encoded = combined.encode("utf-8")
-    if len(encoded) > MAX_ARCHIVED_DIFF_BYTES:
-        limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker.encode("utf-8"))
-        combined = encoded[:limit].decode("utf-8", errors="ignore").rstrip("\n") + truncation_marker
-    elif truncated_early:
-        combined = combined.rstrip("\n") + truncation_marker
-    write_private_text(patch_file, combined, newline="\n")
 
-
-def is_binary_git_diff_block(file_patch: str) -> bool:
+def is_binary_git_diff_block(file_patch: bytes) -> bool:
     """Return True when a per-file `git diff` block is a non-applicable binary placeholder."""
     return any(
-        line.startswith(("Binary files ", "GIT binary patch")) for line in file_patch.splitlines()
+        line.startswith((b"Binary files ", b"GIT binary patch"))
+        for line in file_patch.splitlines()
     )
 
 
@@ -1987,23 +1987,8 @@ def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) ->
         return False
     if has_git and patch_metadata.is_git_head_diff and is_git_working_tree_dirty(resolved):
         return can_apply_patch_to_git_head(resolved, diff_body)
-    env = (
-        None
-        if has_git
-        else {**os.environ, "GIT_CEILING_DIRECTORIES": str(resolved.parent.resolve())}
-    )
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(resolved), "apply", "--check", "--whitespace=nowarn", "-"],
-            input=diff_body,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        proc = run_archived_patch(resolved, diff_body, check_only=True)
     except (OSError, subprocess.SubprocessError):
         return False
     if proc.returncode == 0:
@@ -2013,7 +1998,7 @@ def can_apply_archived_workspace_patch(base_checkout: Path, patch_file: Path) ->
     return can_apply_patch_to_git_head(resolved, diff_body)
 
 
-def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: str) -> bool:
+def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: bytes) -> bool:
     """Return True if `diff_body` applies cleanly onto a temporary detached worktree at `HEAD`."""
     common_dir = resolve_git_common_dir(repo_checkout)
     if common_dir is None:
@@ -2041,21 +2026,41 @@ def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: str) -> bool:
             )
         if add_proc.returncode != 0:
             return False
-        check_proc = subprocess.run(
-            ["git", "-C", str(temp_worktree), "apply", "--check", "--whitespace=nowarn", "-"],
-            input=diff_body,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        check_proc = run_archived_patch(temp_worktree, diff_body, check_only=True)
         return check_proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
     finally:
         remove_provisioned_workspace(temp_worktree, repo_checkout)
+
+
+def run_archived_patch(
+    checkout: Path,
+    diff_body: bytes,
+    *,
+    check_only: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    """Check or replay raw diff bytes, independent of the host's checkout newline defaults."""
+    env = None
+    if not (checkout / ".git").exists():
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(checkout.parent.resolve())}
+    arguments = ["apply", "--whitespace=nowarn"]
+    if check_only:
+        arguments.append("--check")
+
+    def apply(autocrlf: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", str(checkout), "-c", f"core.autocrlf={autocrlf}", *arguments, "-"],
+            input=diff_body,
+            capture_output=True,
+            env=env,
+            timeout=15 if check_only else 30,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+
+    result = apply("false")
+    return result if result.returncode == 0 else apply("input")
 
 
 def reset_git_checkout_to_head(checkout: Path) -> None:
@@ -2128,23 +2133,27 @@ def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
     )
 
 
-def extract_archived_patch_diff(patch_file: Path) -> str | None:
-    """Extract the untruncated `diff --git ...` body from an archived `workspace.patch` file."""
+def extract_archived_patch_diff(patch_file: Path) -> bytes | None:
+    """Extract untruncated diff bytes without universal-newline `\\r` stripping."""
     if not patch_file.is_file() or patch_file.is_symlink():
         return None
     try:
-        raw = patch_file.read_text(encoding="utf-8")
+        raw = patch_file.read_bytes()
     except OSError:
         return None
-    if not raw or "\n# [truncated]" in raw or raw.rstrip().endswith("# [truncated]"):
+    if (
+        not raw
+        or raw.startswith(b"# [truncated]")
+        or b"\n# [truncated]" in raw
+        or raw.rstrip().endswith(b"# [truncated]")
+    ):
         return None
-    if raw.startswith("diff --git "):
-        return raw if raw.endswith("\n") else f"{raw}\n"
-    diff_start = raw.find("\ndiff --git ")
-    if diff_start < 0:
-        return None
-    diff_body = raw[diff_start + 1 :]
-    return diff_body if diff_body.endswith("\n") else f"{diff_body}\n"
+    if not raw.startswith(b"diff --git "):
+        diff_start = raw.find(b"\ndiff --git ")
+        if diff_start < 0:
+            return None
+        raw = raw[diff_start + 1 :]
+    return raw if raw.endswith(b"\n") else raw + b"\n"
 
 
 # ------------------------------------------------------------------
@@ -2244,101 +2253,54 @@ def read_utf8_archive_file(root: Path, rel_str: str) -> tuple[str, bool] | None:
     return text, (os.name != "nt" and bool(file_stat.st_mode & 0o111))
 
 
-def split_git_diff_blocks(tracked_diff: str) -> list[str]:
+def split_git_diff_blocks(tracked_diff: bytes) -> list[bytes]:
     """Split `git diff` output into complete per-file unified diff blocks."""
     if not tracked_diff:
         return []
-    blocks: list[str] = []
+    blocks: list[bytes] = []
     start = 0
-    marker = "\ndiff --git "
+    marker = b"\ndiff --git "
     while (pos := tracked_diff.find(marker, start)) != -1:
         blocks.append(tracked_diff[start : pos + 1])
         start = pos + 1
-    blocks.append(tracked_diff[start:])
+    tail = tracked_diff[start:]
+    blocks.append(tail if tail.endswith(b"\n") else tail + b"\n")
     return blocks
 
 
-def format_untracked_file_diff(rel_posix: str, text: str, *, executable: bool = False) -> str:
-    """Format a `git apply`-compatible unified new-file diff for `rel_posix`."""
-    mode = "100755" if executable else "100644"
-    a_path = format_git_patch_path("a", rel_posix)
-    b_path = format_git_patch_path("b", rel_posix)
-    header = f"diff --git {a_path} {b_path}\nnew file mode {mode}\n"
-    normalized = text.replace("\r\n", "\n")
-    if not normalized:
-        return header
-    has_trailing_newline = normalized.endswith("\n")
-    lines = normalized[:-1].split("\n") if has_trailing_newline else normalized.split("\n")
-    count_spec = "1" if len(lines) == 1 else f"1,{len(lines)}"
-    body = "".join(f"+{line}\n" for line in lines)
-    if not has_trailing_newline:
-        body += "\\ No newline at end of file\n"
-    return f"{header}--- /dev/null\n+++ {b_path}\n@@ -0,0 +{count_spec} @@\n{body}"
-
-
-def format_deleted_file_diff(rel_posix: str, text: str, *, executable: bool = False) -> str:
-    """Format a `git apply`-compatible unified deleted-file diff for `rel_posix`."""
-    mode = "100755" if executable else "100644"
-    a_path = format_git_patch_path("a", rel_posix)
-    b_path = format_git_patch_path("b", rel_posix)
-    header = f"diff --git {a_path} {b_path}\ndeleted file mode {mode}\n"
-    normalized = text.replace("\r\n", "\n")
-    if not normalized:
-        return header
-    has_trailing_newline = normalized.endswith("\n")
-    lines = normalized[:-1].split("\n") if has_trailing_newline else normalized.split("\n")
-    count_spec = "1" if len(lines) == 1 else f"1,{len(lines)}"
-    body = "".join(f"-{line}\n" for line in lines)
-    if not has_trailing_newline:
-        body += "\\ No newline at end of file\n"
-    return f"{header}--- {a_path}\n+++ /dev/null\n@@ -{count_spec} +0,0 @@\n{body}"
-
-
-def format_modified_file_diff(
+def format_workspace_file_diff(
     rel_posix: str,
-    old_text: str,
-    new_text: str,
-    *,
-    old_executable: bool = False,
-    new_executable: bool = False,
-) -> str:
-    """Format a `git apply`-compatible unified modified-file diff for `rel_posix`."""
+    before: tuple[str, bool] | None,
+    after: tuple[str, bool] | None,
+) -> bytes:
+    """Format an added, deleted, or modified UTF-8 file diff, preserving exact line endings and mode."""
     a_path = format_git_patch_path("a", rel_posix)
     b_path = format_git_patch_path("b", rel_posix)
     header = f"diff --git {a_path} {b_path}\n"
-    if old_executable != new_executable:
-        old_mode = "100755" if old_executable else "100644"
-        new_mode = "100755" if new_executable else "100644"
+    old_text, old_executable = before or ("", False)
+    new_text, new_executable = after or ("", False)
+    old_mode = "100755" if old_executable else "100644"
+    new_mode = "100755" if new_executable else "100644"
+    if before is None:
+        header += f"new file mode {new_mode}\n"
+        a_path = "/dev/null"
+    elif after is None:
+        header += f"deleted file mode {old_mode}\n"
+        b_path = "/dev/null"
+    elif old_mode != new_mode:
         header += f"old mode {old_mode}\nnew mode {new_mode}\n"
-    old_norm = old_text.replace("\r\n", "\n")
-    new_norm = new_text.replace("\r\n", "\n")
-    if old_norm == new_norm:
-        return header
-    hunks = list(
-        difflib.unified_diff(
-            split_normalized_diff_lines(old_norm),
-            split_normalized_diff_lines(new_norm),
-            fromfile=a_path,
-            tofile=b_path,
-            lineterm="\n",
-        )
+
+    # Split strictly on LF so `\r` stays in the file payload for CRLF lines.
+    hunks = difflib.unified_diff(
+        StringIO(old_text, newline="\n").readlines(),
+        StringIO(new_text, newline="\n").readlines(),
+        fromfile=a_path,
+        tofile=b_path,
     )
-    if not hunks:
-        return header
-    adjusted = [
+    body = "".join(
         line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n" for line in hunks
-    ]
-    return header + "".join(adjusted)
-
-
-def split_normalized_diff_lines(normalized: str) -> list[str]:
-    """Split LF-normalized text strictly on `'\\n'`, keeping `'\\n'` only on terminated lines."""
-    if not normalized:
-        return []
-    parts = normalized.split("\n")
-    if parts[-1] == "":
-        return [f"{part}\n" for part in parts[:-1]]
-    return [*[f"{part}\n" for part in parts[:-1]], parts[-1]]
+    )
+    return (header + body).encode("utf-8")
 
 
 def format_git_patch_path(prefix: str, rel_posix: str) -> str:

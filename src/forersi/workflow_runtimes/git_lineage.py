@@ -1589,30 +1589,32 @@ def rewrite_session_patch_namespaces(
     new_namespace: str,
 ) -> None:
     """Update `# git-snapshot-ref:` / `# git-parent-ref:` namespace prefixes inside `explorations/*/workspace.patch`."""
+    from forersi.utils.paths import write_private_bytes
+
     explorations_root = session_root / "explorations"
     if not explorations_root.is_dir():
         return
-    old_prefix = f"{SESSION_SNAPSHOT_REF_PREFIX}{old_namespace}/"
-    new_prefix = f"{SESSION_SNAPSHOT_REF_PREFIX}{new_namespace}/"
+    old_prefix = f"{SESSION_SNAPSHOT_REF_PREFIX}{old_namespace}/".encode()
+    new_prefix = f"{SESSION_SNAPSHOT_REF_PREFIX}{new_namespace}/".encode()
     for patch_file in sorted(explorations_root.glob("*/workspace.patch")):
         if patch_file.is_symlink() or not patch_file.is_file():
             continue
-        with suppress(OSError, UnicodeError):
-            raw = patch_file.read_text(encoding="utf-8")
+        with suppress(OSError):
+            raw = patch_file.read_bytes()
             if old_prefix not in raw:
                 continue
             lines = raw.splitlines(keepends=True)
             changed = False
             for idx, line in enumerate(lines):
-                if line.startswith("diff --git "):
+                if line.startswith(b"diff --git "):
                     break
-                if line.startswith(("# git-snapshot-ref:", "# git-parent-ref:")) and (
+                if line.startswith((b"# git-snapshot-ref:", b"# git-parent-ref:")) and (
                     old_prefix in line
                 ):
                     lines[idx] = line.replace(old_prefix, new_prefix)
                     changed = True
             if changed:
-                write_private_text(patch_file, "".join(lines))
+                write_private_bytes(patch_file, b"".join(lines))
 
 
 def standalone_repo_holds_surviving_refs(

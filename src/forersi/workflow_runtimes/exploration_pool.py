@@ -26,6 +26,7 @@ from textwrap import indent
 from typing import Literal
 from urllib.parse import quote
 
+from loguru import logger
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -1909,7 +1910,9 @@ class ExplorationPool:
                 else:
                     self.last_experiment_blocker_token = None
         if notify and self.on_update is not None:
-            self.on_update()
+            # A report hook runs after COMMIT. Its failure must never trigger a caller's rollback.
+            with logger.catch(message="Exploration committed but update notification failed"):
+                self.on_update()
 
     def refresh_snapshot_cache(self, *, require_db: bool) -> tuple[ExplorationItem, ...]:
         """Refresh `cached_all_items` and `cached_items_by_id` when the SQLite/WAL commit token changes."""

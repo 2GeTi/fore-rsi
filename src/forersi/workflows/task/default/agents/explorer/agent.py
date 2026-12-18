@@ -10,11 +10,15 @@ external research, and probe findings compound over the session, reading `fronti
 `shared/`, and `knowledge_base/` via native file tools and submitting typed metadata via MCP tools.
 """
 
+import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import anyio
+
+from forersi.agent_runtimes.base_runtime import MessageDeliveryMode
 from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     register_agent_tool,
@@ -74,6 +78,7 @@ class ExplorerAgent(BaseAgent):
         self.workspaces_directory = workflow.workspaces_directory
         self.drafts_directory = workflow.workflow_runtime_directory / "drafts"
         self.current_exploration_item_id: str | None = None
+        self.primary_parent_lock = asyncio.Lock()
         self.required_parent_exploration_id: str | None = None
         self.reported_no_viable_direction = False
         self.record_draft_path: Path | None = None
@@ -270,20 +275,26 @@ class ExplorerAgent(BaseAgent):
             return None
         finally:
             self.required_parent_exploration_id = None
+            await self.drain_primary_parent_switch()
 
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
         """Implement or revise `exploration_item_id` and submit its `.md` notes + optional spec."""
         self.current_exploration_item_id = exploration_item_id
         self.submitted_evaluation_mode = None
         self.turn_submitted_update_id = None
-        return await self.request_step(
-            "exploration",
-            submit_exploration_update,
-            record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-record.md",
-            spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
-            feedback=feedback,
-            exploration_item_id=exploration_item_id,
-        )
+        try:
+            return await self.request_step(
+                "exploration",
+                submit_exploration_update,
+                record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-record.md",
+                spec_draft_path=self.drafts_directory / f"item-{exploration_item_id}-spec.md",
+                feedback=feedback,
+                exploration_item_id=exploration_item_id,
+            )
+        finally:
+            # A tool request may still be provisioning a checkout after its native turn exits.
+            # Disarm it before the subflow can retire, reclaim, or reassign this item.
+            await self.drain_primary_parent_switch()
 
     async def conclude_exploration(
         self, exploration_item_id: str, feedback: str | None
@@ -304,6 +315,41 @@ class ExplorerAgent(BaseAgent):
         ):
             return self.next_action
         return None
+
+    async def send_message(
+        self,
+        message: str,
+        mode: MessageDeliveryMode = "queue",
+        *,
+        sender: BaseAgent | str | None = None,
+        expected_tool_calls: ExpectedToolCalls | None = None,
+        completion_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Wait for any in-flight parent switch to settle before a retry can edit the checkout."""
+        if mode == "queue" and self.primary_parent_lock.locked():
+            await self.drain_primary_parent_switch()
+        return await super().send_message(
+            message,
+            mode,
+            sender=sender,
+            expected_tool_calls=expected_tool_calls,
+            completion_check=completion_check,
+        )
+
+    async def close(self) -> None:
+        """Finish any pending checkout rollback before failover releases this Explorer."""
+        try:
+            await self.drain_primary_parent_switch()
+        finally:
+            await super().close()
+
+    async def drain_primary_parent_switch(self) -> None:
+        """Disarm a late tool call and wait until its workspace has been committed or restored."""
+        if self.active_step_calls is not None:
+            self.step_tool_calls = None
+        with anyio.CancelScope(shield=True):
+            async with self.primary_parent_lock:
+                pass
 
     # ------------------------------------------------------------------
     # Shared Markdown-draft + MCP submission step runner
