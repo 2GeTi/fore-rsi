@@ -9,10 +9,12 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
+from forersi.utils.paths import remove_directory_tree
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.base_workflow import ReferenceSession
@@ -29,10 +31,12 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.workgroup import Workgroup
+from forersi.workflow_runtimes.workspace_patches import provision_workspace_from_parent
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
     frontier_leader_exploration_ids,
     is_populated_checkout_directory,
+    remove_provisioned_workspace,
 )
 from forersi.workflows.principles import PrincipleTopic, resolve_principle_paths
 
@@ -264,6 +268,9 @@ class CheckerAgent(BaseAgent):
         self.sync_accessible_directories()
         await self.reset_conversation()
         self.active_node_ids = tuple(spec.item_id for spec in specs)
+        batch_parents_dir = (
+            self.workflow.workspaces_directory / f".checker-parents-{uuid4().hex[:8]}"
+        ).resolve()
         try:
             candidates_ctx: list[dict[str, object]] = []
             for spec in specs:
@@ -276,18 +283,34 @@ class CheckerAgent(BaseAgent):
                     if verification_workspaces is not None
                     else None
                 )
+                parent_workspaces = await asyncio.to_thread(
+                    resolve_parent_workspaces,
+                    target_pool,
+                    item,
+                    materialize_root=batch_parents_dir,
+                    read_only_source=target_pool.read_only,
+                )
+                live_checkout_path = (
+                    str(Path(item.code_workspace_path).resolve())
+                    if is_populated_checkout_directory(item.code_workspace_path)
+                    and item.code_workspace_path is not None
+                    else None
+                )
                 candidates_ctx.append(
                     {
                         "spec": spec,
                         "item": item,
+                        "live_checkout_path": live_checkout_path,
                         "record_path": record_path,
                         "artifacts_dir": artifacts_dir if artifacts_dir.is_dir() else None,
                         "verification_workspace": (
                             verify_ws.resolve() if verify_ws is not None else None
                         ),
-                        "parent_workspaces": resolve_parent_workspaces(target_pool, item),
+                        "parent_workspaces": parent_workspaces,
                         "workspace_verification": await asyncio.to_thread(
-                            describe_workspace_verification, item
+                            describe_workspace_verification,
+                            item,
+                            fallback_workspace=verify_ws,
                         ),
                         "comparison_catalog": target_pool.comparison_catalog(),
                     }
@@ -404,6 +427,8 @@ class CheckerAgent(BaseAgent):
             )
         finally:
             self.active_node_ids = ()
+            if batch_parents_dir.is_dir():
+                await asyncio.to_thread(cleanup_materialized_parent_workspaces, batch_parents_dir)
 
     async def review_publication_batch(
         self,
@@ -451,16 +476,32 @@ class CheckerAgent(BaseAgent):
         )
 
 
-def describe_workspace_verification(item: ExplorationItem) -> dict[str, object] | None:
-    """Compare `item`'s live checkout fingerprint against its submitted and measured fingerprints."""
+def describe_workspace_verification(
+    item: ExplorationItem,
+    *,
+    fallback_workspace: Path | None = None,
+) -> dict[str, object] | None:
+    """Compare `item`'s live or materialized checkout fingerprint against submitted and measured hashes."""
     submitted_fp = item.submitted_workspace_fingerprint
     verified_fp = item.verified_workspace_fingerprint
     if submitted_fp is None and verified_fp is None:
         return None
-    current_fp = (
-        compute_workspace_fingerprint(Path(item.code_workspace_path))
-        if item.code_workspace_path
+    live_checkout = (
+        Path(item.code_workspace_path)
+        if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
         else None
+    )
+    target_checkout = (
+        live_checkout
+        if live_checkout is not None
+        else (
+            fallback_workspace
+            if fallback_workspace is not None and fallback_workspace.is_dir()
+            else None
+        )
+    )
+    current_fp = (
+        compute_workspace_fingerprint(target_checkout) if target_checkout is not None else None
     )
     return {
         "submitted": submitted_fp,
@@ -483,8 +524,16 @@ def describe_workspace_verification(item: ExplorationItem) -> dict[str, object] 
 def resolve_parent_workspaces(
     pool: ExplorationPool,
     item: ExplorationItem,
+    *,
+    materialize_root: Path | None = None,
+    read_only_source: bool = False,
 ) -> list[tuple[str, str]]:
-    """Return `(parent_id, workspace_or_patch_path)` pairs for all declared parents and any provisioned fallback base."""
+    """Return `(parent_id, checkout_or_patch_path)` for all declared parents and fallback bases.
+
+    When `materialize_root` is provided and a parent checkout has been reclaimed, materializes the
+    full parent tree from its Git snapshot ref or archived patch into `materialize_root/parent-<id>`
+    so `Checker` can diff full parent files rather than falling back to 1-hop `workspace.patch`.
+    """
     parent_ids = list(
         dict.fromkeys(
             [
@@ -502,11 +551,32 @@ def resolve_parent_workspaces(
         if is_populated_checkout_directory(parent_item.code_workspace_path):
             assert parent_item.code_workspace_path is not None
             resolved.append((parent_id, str(Path(parent_item.code_workspace_path).resolve())))
-        else:
-            patch_path = pool.item_directory(parent_id, parent_item.name) / "workspace.patch"
-            if patch_path.is_file():
-                resolved.append((parent_id, str(patch_path.resolve())))
+            continue
+        if materialize_root is not None:
+            materialized_dir = (materialize_root / f"parent-{parent_id}").resolve()
+            if is_populated_checkout_directory(materialized_dir) or provision_workspace_from_parent(
+                pool,
+                parent_id,
+                materialized_dir,
+                overwrite_non_empty=True,
+                read_only_source=read_only_source,
+            ):
+                resolved.append((parent_id, str(materialized_dir)))
+                continue
+        patch_path = pool.item_directory(parent_id, parent_item.name) / "workspace.patch"
+        if patch_path.is_file():
+            resolved.append((parent_id, str(patch_path.resolve())))
     return resolved
+
+
+def cleanup_materialized_parent_workspaces(batch_parents_dir: Path) -> None:
+    """Remove temporary parent checkouts materialized for one `CheckerAgent` batch."""
+    if not batch_parents_dir.is_dir():
+        return
+    for child in sorted(batch_parents_dir.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            remove_provisioned_workspace(child)
+    remove_directory_tree(batch_parents_dir, ignore_errors=True)
 
 
 def select_relevant_pool_items(

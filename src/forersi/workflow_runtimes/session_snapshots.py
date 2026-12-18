@@ -29,6 +29,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.git_lineage import snapshot_portable_git_lineage
 from forersi.workflow_runtimes.session_location import (
     HOST_LOCATION_MARKER_NAME,
     PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
@@ -100,6 +101,7 @@ def snapshot_portable_session_assets(
 
     snapshot_active_workflow_overlay(session_root)
     snapshot_external_baseline_workspace(session_root)
+    snapshot_portable_git_lineage(session_root)
     snapshot_portable_harness_storage(session_root)
     with suppress(OSError):
         runtime_directory.mkdir(mode=0o700, parents=True, exist_ok=True)

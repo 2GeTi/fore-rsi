@@ -47,6 +47,11 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.git_lineage import (
+    NodeSnapshotRef,
+    materialize_snapshot_ref_readonly,
+    resolve_node_snapshot_ref,
+)
 from forersi.workflow_runtimes.knowledge_base import import_reference_knowledge
 from forersi.workflow_runtimes.shared_docs import (
     EPHEMERAL_SHARED_DIRS,
@@ -59,11 +64,12 @@ from forersi.workflow_runtimes.shared_docs import (
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 from forersi.workflow_runtimes.workspace_patches import (
     apply_archived_workspace_patch,
+    resolve_live_item_checkout,
     resolve_parent_checkout_source,
 )
 from forersi.workflow_runtimes.workspace_provisioning import (
     commit_dirty_git_checkout,
-    provision_workspace_checkout,
+    provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
 
@@ -144,6 +150,7 @@ class PlannedReferenceNode:
     source_workspace: Path
     original_workspace: Path | None = None
     patch_path: Path | None = None
+    snapshot_ref: NodeSnapshotRef | None = None
 
 
 @dataclass(frozen=True)
@@ -274,7 +281,29 @@ def plan_reference_adoption(
                 "include '0' as the common root."
             )
 
-    resolved_sources: dict[str, tuple[Path, Path | None]] = {}
+    def resolve_reference_node_source(
+        target_id: str,
+    ) -> tuple[Path, Path | None, NodeSnapshotRef | None] | None:
+        if live_ws := resolve_live_item_checkout(ref_pool, target_id):
+            return live_ws, None, None
+        target_item = ref_pool.get(target_id)
+        target_patch = ref_pool.item_directory(target_id, target_item.name) / "workspace.patch"
+        real_patch = (
+            target_patch.resolve()
+            if target_patch.is_file() and not target_patch.is_symlink()
+            else None
+        )
+        if node_snapshot := resolve_node_snapshot_ref(ref_pool, target_id):
+            real_source = (
+                node_snapshot.repo_checkout or node_snapshot.bundle_path or node_snapshot.common_dir
+            )
+            if real_source is not None and real_source.exists():
+                return real_source, real_patch, node_snapshot
+        if resolved := resolve_parent_checkout_source(ref_pool, target_id):
+            return resolved[0], resolved[1], None
+        return None
+
+    resolved_sources: dict[str, tuple[Path, Path | None, NodeSnapshotRef | None]] = {}
     for item in ordered_selected:
         assert item.exploration_id is not None
         old_id = item.exploration_id
@@ -289,7 +318,7 @@ def plan_reference_adoption(
                 "can be adopted into the new pool."
             )
         item_dir = ref_pool.item_directory(old_id, item.name)
-        resolved_source = resolve_parent_checkout_source(ref_pool, old_id)
+        resolved_source = resolve_reference_node_source(old_id)
         if resolved_source is not None:
             resolved_sources[old_id] = resolved_source
             continue
@@ -304,8 +333,8 @@ def plan_reference_adoption(
                     if anc.exploration_id in anc_ids
                     and anc.exploration_id is not None
                     and (
-                        resolved_ancestor_source := resolve_parent_checkout_source(
-                            ref_pool, anc.exploration_id
+                        resolved_ancestor_source := resolve_reference_node_source(
+                            anc.exploration_id
                         )
                     )
                     is not None
@@ -335,7 +364,7 @@ def plan_reference_adoption(
     for idx, item in enumerate(ordered_selected):
         old_id = item.exploration_id
         assert old_id is not None
-        src_ws, patch_path = resolved_sources[old_id]
+        src_ws, patch_path, snapshot_ref = resolved_sources[old_id]
         if idx == 0:
             projected_parents: list[str] = []
         else:
@@ -386,6 +415,7 @@ def plan_reference_adoption(
                     Path(item.code_workspace_path).resolve() if item.code_workspace_path else src_ws
                 ),
                 patch_path=patch_path,
+                snapshot_ref=snapshot_ref,
             )
         )
 
@@ -429,11 +459,18 @@ def format_adoption_plan_for_review(plan: ReferenceAdoptionPlan) -> str:
         valid_count = sum(1 for m in item.measurements if m.status == "valid")
         ref_count = sum(1 for m in item.measurements if m.status == "reference")
         patch_note = f" + patch `{node.patch_path}`" if node.patch_path is not None else ""
+        if node.snapshot_ref is not None:
+            source_desc = (
+                f"git snapshot: `{node.snapshot_ref.ref_name}` "
+                f"({node.snapshot_ref.commit_sha[:12]}) from `{node.source_workspace}`{patch_note}"
+            )
+        else:
+            source_desc = f"checkout: `{node.source_workspace}`{patch_note}"
         lines.append(
             f"- `{ref.name}` `#{node.source_id}` (`{item.status}`) -> `#{node.new_id}` **{item.name}** "
             f"(projected parents: {parents_str}; adopted_conditions: [{adopted_str}]; "
             f"measurements: {valid_count} valid, {ref_count} reference; "
-            f"record: `{node.source_item_dir / 'record.md'}`; checkout: `{node.source_workspace}`{patch_note})"
+            f"record: `{node.source_item_dir / 'record.md'}`; {source_desc})"
         )
     return "\n".join(lines)
 
@@ -491,21 +528,39 @@ def commit_reference_adoption(
             src_item = node.source_item
             target_dir = pool.item_directory(node.new_id, src_item.name)
             dest_ws = reserve_workspace_directory(workspaces_root, target_dir.name)
-            provision_workspace_checkout(node.source_workspace, dest_ws, overwrite_non_empty=True)
-            rollback.callback(remove_provisioned_workspace, dest_ws, node.source_workspace)
             seed_commit_msg = (
                 f"Seed from {node.reference.name} #{node.source_id}: {src_item.name}"
                 if node.new_id == BASELINE_ID and node.source_id != BASELINE_ID
                 else None
             )
-            if node.patch_path is not None:
-                apply_archived_workspace_patch(
-                    dest_ws,
-                    node.patch_path,
-                    commit_message=seed_commit_msg,
-                )
-            elif seed_commit_msg is not None:
-                commit_dirty_git_checkout(dest_ws, seed_commit_msg)
+            if node.snapshot_ref is not None:
+                if not materialize_snapshot_ref_readonly(
+                    node.snapshot_ref, dest_ws, overwrite_non_empty=True
+                ):
+                    raise RuntimeError(
+                        f"Failed to materialize Git snapshot `{node.snapshot_ref.ref_name}` "
+                        f"for reference node #{node.source_id}."
+                    )
+                rollback.callback(remove_provisioned_workspace, dest_ws)
+                if seed_commit_msg is not None:
+                    commit_dirty_git_checkout(dest_ws, seed_commit_msg)
+            else:
+                if not provision_workspace_checkout_readonly(
+                    node.source_workspace, dest_ws, overwrite_non_empty=True
+                ):
+                    raise RuntimeError(
+                        f"Failed to clone reference checkout `{node.source_workspace}` "
+                        f"for reference node #{node.source_id}."
+                    )
+                rollback.callback(remove_provisioned_workspace, dest_ws)
+                if node.patch_path is not None:
+                    apply_archived_workspace_patch(
+                        dest_ws,
+                        node.patch_path,
+                        commit_message=seed_commit_msg,
+                    )
+                elif seed_commit_msg is not None:
+                    commit_dirty_git_checkout(dest_ws, seed_commit_msg)
 
             remapped_measurements = remap_measurements(
                 src_item.measurements,

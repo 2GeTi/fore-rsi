@@ -24,7 +24,14 @@ from loguru import logger
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
-from forersi.workflow_runtimes.session_location import is_inside
+from forersi.workflow_runtimes.git_lineage import (
+    hydrate_relocated_git_lineage_refs,
+    rotate_isolated_session_lineage_namespace,
+)
+from forersi.workflow_runtimes.session_location import (
+    PORTABLE_BASELINE_WORKSPACE_NAME,
+    is_inside,
+)
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
     is_ignored_fingerprint_rel_path,
@@ -66,6 +73,8 @@ def repair_relocated_git_workspaces(
     """
     workspaces_root = session_root / WorkflowConfig.WORKSPACES_DIR_NAME
     if not workspaces_root.is_dir():
+        if isolate_external_worktrees:
+            rotate_isolated_session_lineage_namespace(session_root)
         return
     topology = read_lineage_workspace_topology(session_root)
     dangling_workspaces: list[Path] = []
@@ -169,9 +178,60 @@ def repair_relocated_git_workspaces(
         )
         materialized_dirs.append(workspace_dir)
 
+    primary_standalone_common = select_primary_standalone_common_dir(session_root, workspaces_root)
+    if primary_standalone_common is not None:
+        hydrate_relocated_git_lineage_refs(session_root, (primary_standalone_common,))
+    if isolate_external_worktrees:
+        rotate_isolated_session_lineage_namespace(
+            session_root,
+            local_common_dirs=(
+                (primary_standalone_common,) if primary_standalone_common is not None else ()
+            ),
+        )
+
     if materialized_dirs:
         remap_relocated_workspace_patch_heads(session_root, materialized_dirs)
         rebase_materialized_workspace_fingerprints(session_root, set(materialized_dirs))
+
+
+def select_primary_standalone_common_dir(
+    session_root: Path,
+    workspaces_root: Path,
+) -> Path | None:
+    """Return the primary standalone `.git` directory (`#0` / `0-portable` / first local repo)."""
+    database_path = session_root / "explorations" / "lineage.sqlite3"
+    if database_path.is_file():
+        with (
+            suppress(sqlite3.Error, OSError),
+            closing(sqlite3.connect(database_path, timeout=5.0)) as connection,
+        ):
+            row = connection.execute(
+                "SELECT code_workspace_path FROM explorations WHERE exploration_id = '0'"
+            ).fetchone()
+            if row and isinstance(row[0], str) and row[0].strip():
+                baseline_ws = Path(row[0].strip())
+                if (
+                    baseline_ws.is_dir()
+                    and not baseline_ws.is_symlink()
+                    and is_inside(baseline_ws, session_root)
+                    and (baseline_ws / ".git").is_dir()
+                ):
+                    return (baseline_ws / ".git").resolve()
+    portable_base = workspaces_root / PORTABLE_BASELINE_WORKSPACE_NAME
+    if (
+        portable_base.is_dir()
+        and not portable_base.is_symlink()
+        and (portable_base / ".git").is_dir()
+    ):
+        return (portable_base / ".git").resolve()
+    for workspace_dir in sorted(workspaces_root.iterdir()):
+        if (
+            workspace_dir.is_dir()
+            and not workspace_dir.is_symlink()
+            and (workspace_dir / ".git").is_dir()
+        ):
+            return (workspace_dir / ".git").resolve()
+    return None
 
 
 def read_lineage_workspace_topology(
@@ -519,6 +579,7 @@ def remap_relocated_workspace_patch_heads(
             lines = raw_patch.splitlines(keepends=True)
             hinted_parent_id: str | None = None
             head_line_index: int | None = None
+            has_git_snapshot_header = False
             is_clean_patch = False
             diff_start_index: int | None = None
             for index, line in enumerate(lines):
@@ -526,13 +587,17 @@ def remap_relocated_workspace_patch_heads(
                     diff_start_index = index
                     break
                 stripped_line = line.strip()
-                if stripped_line.startswith(("# base-git-parent-id:", "# base-parent-id:")):
+                if stripped_line.startswith(
+                    ("# git-snapshot-ref:", "# git-snapshot-commit:", "# git-parent-ref:")
+                ):
+                    has_git_snapshot_header = True
+                elif stripped_line.startswith(("# base-git-parent-id:", "# base-parent-id:")):
                     hinted_parent_id = stripped_line.split(":", 1)[1].strip() or None
                 elif stripped_line.startswith("# base-git-head:"):
                     head_line_index = index
                 elif stripped_line == "# clean-checkout: true":
                     is_clean_patch = True
-            if head_line_index is None:
+            if head_line_index is None or has_git_snapshot_header:
                 continue
 
             item_prefix = patch_file.parent.name.split("-", 1)[0].strip()

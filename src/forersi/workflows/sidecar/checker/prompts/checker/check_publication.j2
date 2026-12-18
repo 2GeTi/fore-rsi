@@ -18,7 +18,7 @@ Audit the active publication / completion batch ({{ candidates | length }} item(
 {% for entry in candidates %}
 ### Candidate `#{{ entry.spec.item_id }}`: `{{ entry.item.name }}`
 - Claim: `publish={{ entry.spec.publish | tojson }}`, `is_finish={{ entry.spec.is_finish | tojson }}`, `is_baseline={{ entry.spec.is_baseline | tojson }}`, proposed `adopted_conditions={{ entry.item.adopted_conditions | tojson }}`, adoptable=`{{ entry.item.adoptable_conditions | tojson }}`, parents={{ entry.item.parent_exploration_ids }}
-- Checkout (primary audit target): `{{ entry.item.code_workspace_path or "(none)" }}`
+- Checkout (primary audit target): {% if entry.live_checkout_path is defined and entry.live_checkout_path %}`{{ entry.live_checkout_path }}`{% elif entry.verification_workspace is defined and entry.verification_workspace %}`{{ entry.verification_workspace }}` (reclaimed on disk; materialized from Git snapshot){% else %}`{{ entry.item.code_workspace_path or "(none)" }}`{% endif %}
 {% if entry.item.provisioned_from_parent_id %}- Provisioned workspace base: `#{{ entry.item.provisioned_from_parent_id }}`{% if entry.item.parent_exploration_ids and entry.item.provisioned_from_parent_id != entry.item.parent_exploration_ids[0] %} (fallback from primary `#{{ entry.item.parent_exploration_ids[0] }}`){% endif %}
 {% endif %}{% if entry.parent_workspaces %}- Parent checkouts/patches: {% for parent_id, parent_path in entry.parent_workspaces %}`#{{ parent_id }}`=`{{ parent_path }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if entry.workspace_verification is defined and entry.workspace_verification %}- Workspace fingerprint parity: `{{ entry.workspace_verification | tojson }}`

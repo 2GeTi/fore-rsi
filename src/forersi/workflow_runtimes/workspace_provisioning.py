@@ -11,10 +11,13 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Generator
+from collections import Counter
+from collections.abc import Collection, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
+
+from loguru import logger
 
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import remove_directory_tree
@@ -28,6 +31,7 @@ __all__ = [
     "commit_dirty_git_checkout",
     "compute_workspace_fingerprint",
     "frontier_leader_exploration_ids",
+    "has_nested_git_marker",
     "inside_directory",
     "is_git_commit_ancestor",
     "is_git_working_tree_dirty",
@@ -35,6 +39,7 @@ __all__ = [
     "is_populated_checkout_directory",
     "move_git_worktree",
     "provision_workspace_checkout",
+    "provision_workspace_checkout_readonly",
     "prune_git_common_dir",
     "prune_git_worktrees",
     "read_git_worktree_admin_dir",
@@ -42,6 +47,7 @@ __all__ = [
     "repair_git_worktree",
     "resolve_git_common_dir",
     "resolve_git_head",
+    "safe_checkout_entry",
     "safe_regular_checkout_file",
     "same_directory",
     "validate_deliverable_workspace_fingerprint",
@@ -88,6 +94,11 @@ FINGERPRINT_SKIPPED_DIRS = frozenset(
         ".torch_inductor",
         ".triton",
         "target",
+        ".tox",
+        ".nox",
+        ".ccache",
+        ".hypothesis",
+        "htmlcov",
     }
 )
 
@@ -135,6 +146,49 @@ def provision_workspace_checkout(
             return False
 
     if (src / ".git").exists() and clone_git_worktree_with_overlay(src, dest):
+        return True
+
+    if dest.exists():
+        remove_directory_tree(dest, ignore_errors=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not (src / ".git").exists() and clone_cow_directory(src, dest):
+        return True
+    if dest.exists():
+        remove_directory_tree(dest, ignore_errors=True)
+    shutil.copytree(
+        src,
+        dest,
+        symlinks=False,
+        ignore_dangling_symlinks=True,
+        ignore=shutil.ignore_patterns(*IGNORED_OVERLAY_PARTS),
+    )
+    return True
+
+
+def provision_workspace_checkout_readonly(
+    source_workspace: Path,
+    dest_workspace: Path,
+    *,
+    overwrite_non_empty: bool = False,
+) -> bool:
+    """Materialize a standalone checkout at `dest_workspace` without mutating `source_workspace` or its `.git`."""
+    if (
+        not source_workspace.is_dir()
+        or source_workspace.is_symlink()
+        or dest_workspace.is_symlink()
+    ):
+        return False
+    src = source_workspace.resolve()
+    dest = dest_workspace.resolve()
+    if src == dest or dest.is_relative_to(src) or src.is_relative_to(dest):
+        return False
+    if dest.exists():
+        if not dest.is_dir():
+            return False
+        if not overwrite_non_empty and any(dest.iterdir()):
+            return False
+
+    if (src / ".git").exists() and clone_standalone_git_with_overlay(src, dest):
         return True
 
     if dest.exists():
@@ -442,7 +496,7 @@ def same_directory(left: Path, right: Path) -> bool:
         return True
     try:
         return left.samefile(right)
-    except FileNotFoundError:
+    except OSError:
         return False
 
 
@@ -572,18 +626,62 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
                 check=True,
                 creationflags=BACKGROUND_PROCESS_FLAGS,
             )
-        status_proc = subprocess.run(
-            ["git", "-C", str(src), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        copy_git_dirty_overlay(src, dest)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        remove_provisioned_workspace(dest, src)
+        return False
+
+
+def clone_standalone_git_with_overlay(src: Path, dest: Path) -> bool:
+    """Clone `src` into a standalone Git repo at `dest` via read-only `git fetch`, replaying dirty files."""
+    if resolve_git_head(src) is None:
+        return False
+    try:
+        if dest.exists():
+            remove_directory_tree(dest, ignore_errors=True)
+        dest.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "-C", str(dest), "init", "--quiet"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=30,
             check=True,
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
+        subprocess.run(
+            ["git", "-C", str(dest), "fetch", "--no-tags", "--quiet", str(src), "HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        subprocess.run(
+            ["git", "-C", str(dest), "checkout", "--detach", "--force", "-q", "FETCH_HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            check=True,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        copy_git_dirty_overlay(src, dest)
+        return True
     except (OSError, subprocess.SubprocessError):
-        remove_provisioned_workspace(dest, src)
+        remove_directory_tree(dest, ignore_errors=True)
         return False
 
+
+def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
+    """Replay dirty, deleted, and untracked entries from Git checkout `src` onto `dest`."""
+    status_proc = subprocess.run(
+        ["git", "-C", str(src), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+        check=True,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
     tokens = status_proc.stdout.split(b"\x00")
     idx = 0
     while idx < len(tokens):
@@ -628,7 +726,6 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
             shutil.copy2(src_entry, dest_entry)
         elif not src_entry.exists() and (dest_entry.is_symlink() or dest_entry.is_file()):
             dest_entry.unlink(missing_ok=True)
-    return True
 
 
 def clone_cow_git_worktree(
@@ -838,6 +935,7 @@ def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | No
     if not dirty_paths:
         return f"git:{head_rev[:12]}"
     if len(dirty_paths) > MAX_FINGERPRINT_FILES:
+        log_fingerprint_file_overflow(resolved, dirty_paths, is_git_workspace=True)
         return None
 
     hasher = hashlib.sha256()
@@ -870,11 +968,47 @@ def compute_tree_workspace_fingerprint(resolved: Path) -> str | None:
                     continue
                 rel_paths.append(rel)
                 if len(rel_paths) > MAX_FINGERPRINT_FILES:
+                    log_fingerprint_file_overflow(resolved, rel_paths, is_git_workspace=False)
                     return None
     hasher = hashlib.sha256()
     for rel_posix in sorted(rel_paths):
         hash_workspace_entry(hasher, resolved, rel_posix)
     return f"tree:{hasher.hexdigest()[:16]}"
+
+
+def log_fingerprint_file_overflow(
+    checkout: Path,
+    candidate_paths: Collection[str],
+    *,
+    is_git_workspace: bool,
+) -> None:
+    """Emit an actionable warning naming the directories that overflowed `MAX_FINGERPRINT_FILES`."""
+    dir_counts: Counter[str] = Counter()
+    for rel_posix in candidate_paths:
+        parts = [part for part in rel_posix.split("/") if part]
+        if len(parts) <= 1:
+            bucket = "(root)"
+        elif len(parts) == 2:
+            bucket = f"{parts[0]}/"
+        else:
+            bucket = f"{parts[0]}/{parts[1]}/"
+        dir_counts[bucket] += 1
+    top_dirs = ", ".join(f"`{folder}` ({count})" for folder, count in dir_counts.most_common(5))
+    guidance = (
+        "Add generated outputs or cache directories to `.gitignore` so drift detection stays active."
+        if is_git_workspace
+        else "Move or clean large generated output directories outside the workspace so drift "
+        "detection stays active."
+    )
+    logger.warning(
+        "Workspace fingerprint overflow for {}: {} candidate files exceed MAX_FINGERPRINT_FILES ({}); "
+        "top directories: {}. {}",
+        checkout,
+        len(candidate_paths),
+        MAX_FINGERPRINT_FILES,
+        top_dirs or "(none)",
+        guidance,
+    )
 
 
 def hash_workspace_entry(hasher: BytesHasher, root: Path, rel_posix: str) -> None:

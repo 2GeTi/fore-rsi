@@ -102,6 +102,7 @@ async def verify_end_to_end(
     await verify_layer1_scheduling_oversight_and_checker_pool()
     await verify_directory_workflow_and_live_switching()
     await verify_layer2_rsi_watchdog_and_layer3_gate_integrity()
+    await verify_git_native_lineage_and_workspace_lifecycle()
 
     session_name = "e2e-session"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -36212,6 +36213,1709 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
         ):
             raise AssertionError(
                 f"Expected `sidecar-knowledge` blind Checker to omit `analysis_summary` and `record_path`:\n{captured_kb_prompts}"
+            )
+
+
+async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
+    """Verify Git-native session lineage refs, portable bundles, safe reclamation, and live callers."""
+    from loguru import logger
+
+    from forersi.config import WorkflowConfig
+    from forersi.reporting.frontier_brief import write_frontier_brief
+    from forersi.sessions.remote_responder import EXCLUDED_DIRECTORY_NAMES, EXCLUDED_SUFFIXES
+    from forersi.utils.paths import remove_directory_tree, write_private_text
+    from forersi.workflow_runtimes import workspace_provisioning as provisioning_mod
+    from forersi.workflow_runtimes.base_workflow import ReferenceSession
+    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.git_lineage import (
+        GIT_LINEAGE_DIR_NAME,
+        LINEAGE_BUNDLE_FILENAME,
+        MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
+        SESSION_NAMESPACE_FILENAME,
+        SNAPSHOT_CACHE_FILENAME,
+        clone_git_workspace_from_bundle,
+        commit_workspace_snapshot_ref,
+        list_git_bundle_node_refs,
+        list_git_node_snapshot_refs,
+        load_snapshot_cache,
+        materialize_snapshot_ref_readonly,
+        node_snapshot_ref_name,
+        resolve_git_ref_commit,
+        resolve_node_snapshot_ref,
+        sync_external_lineage_bundles,
+    )
+    from forersi.workflow_runtimes.session_git_repair import repair_relocated_git_workspaces
+    from forersi.workflow_runtimes.session_location import (
+        HOST_LOCATION_MARKER_NAME,
+        current_host_name,
+    )
+    from forersi.workflow_runtimes.session_snapshots import snapshot_portable_session_assets
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+    from forersi.workflow_runtimes.workspace_patches import (
+        apply_archived_workspace_patch,
+        provision_workspace_from_parent,
+        read_archived_patch_metadata,
+        reclaim_retired_workspaces,
+        resolve_parent_checkout_source,
+    )
+    from forersi.workflow_runtimes.workspace_provisioning import (
+        compute_workspace_fingerprint,
+        provision_workspace_checkout,
+        remove_provisioned_workspace,
+        resolve_git_common_dir,
+        resolve_git_head,
+        validate_deliverable_workspace_fingerprint,
+    )
+    from forersi.workflows.sidecar.checker.agents.checker.agent import (
+        PublicationCandidateSpec,
+        describe_workspace_verification,
+        resolve_parent_workspaces,
+    )
+    from forersi.workflows.sidecar.checker.subflows.checker_subflow import (
+        provision_verification_workspace,
+    )
+    from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
+    from forersi.workflows.task.default.reference_adoption import (
+        ReferenceAdoptionSubmission,
+        ReferenceNodeSelection,
+        commit_reference_adoption,
+        format_adoption_plan_for_review,
+        plan_reference_adoption,
+    )
+    from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
+    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+
+    def snapshot_tree_stats(directory: Path) -> dict[str, tuple[int, int]]:
+        stats: dict[str, tuple[int, int]] = {}
+        for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+            dirnames.sort()
+            current = Path(dirpath)
+            for fname in sorted(filenames):
+                fpath = current / fname
+                st = fpath.lstat()
+                stats[fpath.relative_to(directory).as_posix()] = (st.st_size, st.st_mtime_ns)
+        return stats
+
+    def set_tree_writable(directory: Path, *, writable: bool) -> None:
+        if os.name == "nt":
+            return
+        for dirpath, dirnames, filenames in os.walk(directory, topdown=writable, followlinks=False):
+            current = Path(dirpath)
+            for fname in filenames:
+                fpath = current / fname
+                if not fpath.is_symlink():
+                    mode = fpath.stat().st_mode
+                    fpath.chmod((mode | 0o200) if writable else (mode & ~0o222))
+            for dname in dirnames:
+                dpath = current / dname
+                if not dpath.is_symlink():
+                    mode = dpath.stat().st_mode
+                    dpath.chmod((mode | 0o200) if writable else (mode & ~0o222))
+        root_mode = directory.stat().st_mode
+        directory.chmod((root_mode | 0o200) if writable else (root_mode & ~0o222))
+
+    with tempfile.TemporaryDirectory(prefix="forersi-git-lineage-") as raw_tmp:
+        root = Path(raw_tmp).resolve()
+        session_dir = root / "lineage-session"
+        workspaces_dir = session_dir / "workspaces"
+        workspaces_dir.mkdir(parents=True, exist_ok=True)
+        task_file = root / "lineage_task.md"
+        write_private_text(task_file, "# Lineage Task\n\nOptimize throughput and latency.\n")
+
+        # Stage 1: Build a depth-17 `mature`-only Git lineage (`#0 -> #1 -> ... -> #17`, 0 retired)
+        # where every node adds ~55 KiB (>900 KiB cumulative vs `#0`) without `git commit`, matching
+        # live Explorer dirty-worktree edits, and drive reclamation through live
+        # `ExplorationSubflow.reclaim_workspaces_if_needed()`.
+        base_repo = root / "base-repo"
+        base_repo.mkdir(parents=True, exist_ok=True)
+        write_private_text(base_repo / ".gitignore", "*.tmp\nignored_out/\n")
+        write_private_text(base_repo / "base.py", "GENERATION = 0\n")
+        for git_args in (
+            ["init", "-q"],
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@local"],
+            ["add", "-A"],
+            ["commit", "-q", "-m", "baseline commit"],
+        ):
+            subprocess.run(["git", "-C", str(base_repo), *git_args], check=True)
+
+        lineage_task_submission = TaskSubmission(
+            goal="Optimize throughput and latency.",
+            constraints=TaskConstraints(
+                common_constraints={},
+                resources=Resource(
+                    deployment_resources={"cpu": "1"},
+                    experiment_resources=ExperimentResources(units={"cpu0": "local"}),
+                ),
+                stop_conditions=["Throughput >= 300"],
+                time_budget=None,
+            ),
+            agent_team=AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
+            environment_variables={},
+            task_comments=[],
+        )
+        lineage_wf = TaskDefaultWorkflow(
+            WorkflowConfig(workflow_name="task-default"),
+            session_dir,
+            cache_directory=root / "cache",
+        )
+        lineage_wf.task.publish_task(lineage_task_submission)
+        pool = lineage_wf.exploration_pool
+        fp_0 = compute_workspace_fingerprint(base_repo)
+        pool.add(
+            ExplorationItem(
+                name="Git Baseline",
+                description="Git root #0",
+                code_workspace_path=str(base_repo),
+                submitted_workspace_fingerprint=fp_0,
+                verified_workspace_fingerprint=fp_0,
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=100.0,
+                        evidence="m0.json",
+                    ),
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="latency",
+                        unit="ms",
+                        direction="lower",
+                        status="valid",
+                        value=50.0,
+                        evidence="m0_lat.json",
+                    ),
+                ],
+            ),
+            task_revision_number=1,
+            record_entry="## Baseline\n",
+        )
+
+        layer_payload_unit = "X" * 100 + "\n"
+        ws_by_id: dict[str, Path] = {"0": base_repo}
+        fp_by_id: dict[str, str | None] = {"0": fp_0}
+        for depth in range(1, 18):
+            parent_id = str(depth - 1)
+            node_ws = workspaces_dir / f"{depth}-gen-{depth}"
+            if not provision_workspace_from_parent(pool, parent_id, node_ws):
+                raise AssertionError(
+                    f"Failed to provision depth-{depth} workspace from #{parent_id}."
+                )
+            write_private_text(node_ws / "base.py", f"GENERATION = {depth}\n")
+            write_private_text(
+                node_ws / f"layer_{depth:02d}.py",
+                f"# depth {depth}\nDATA_{depth} = '''\n{layer_payload_unit * 550}'''\n",
+            )
+            node_fp = compute_workspace_fingerprint(node_ws)
+            measurements: list[ExperimentMetricResult] = []
+            if depth == 3:
+                measurements.append(
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="latency",
+                        unit="ms",
+                        direction="lower",
+                        status="valid",
+                        value=25.0,
+                        evidence="m3_lat.json",
+                    )
+                )
+            elif depth == 17:
+                measurements.append(
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        value=240.0,
+                        evidence="m17.json",
+                    )
+                )
+            assigned_id = pool.add(
+                ExplorationItem(
+                    name=f"Gen {depth}",
+                    description=f"Generation {depth} incremental change",
+                    parent_exploration_ids=[parent_id],
+                    provisioned_from_parent_id=parent_id,
+                    code_workspace_path=str(node_ws),
+                    submitted_workspace_fingerprint=node_fp,
+                    verified_workspace_fingerprint=node_fp,
+                    status="mature",
+                    measurements=measurements,
+                ),
+                task_revision_number=1,
+                record_entry=f"## Gen {depth}\n",
+            )
+            if assigned_id != str(depth):
+                raise AssertionError(f"Expected sequential ID {depth}, got {assigned_id!r}")
+            ws_by_id[assigned_id] = node_ws
+            fp_by_id[assigned_id] = node_fp
+
+        # Verify `snapshot_portable_session_assets` exports `<session>/runtime/git_lineage/lineage.bundle`
+        # even when a session has only `<= 8` `mature` nodes and 0 retired nodes!
+        small_session_dir = root / "small-mature-session"
+        (small_session_dir / "workspaces").mkdir(parents=True, exist_ok=True)
+        small_pool = ExplorationPool(small_session_dir)
+        small_pool.add(
+            ExplorationItem(
+                name="Small Baseline",
+                description="External #0",
+                code_workspace_path=str(base_repo),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Small 0\n",
+        )
+        small_ws_1 = small_session_dir / "workspaces" / "1-small-mature"
+        if not provision_workspace_checkout(base_repo, small_ws_1):
+            raise AssertionError("Failed to provision small-session mature #1.")
+        write_private_text(small_ws_1 / "small.py", "SMALL = 1\n")
+        small_pool.add(
+            ExplorationItem(
+                name="Small Mature 1",
+                description="Single mature node under retention cap",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(small_ws_1),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Small 1\n",
+        )
+        snapshot_portable_session_assets(small_session_dir, task_path=task_file)
+        small_lineage_dir = small_session_dir / "runtime" / GIT_LINEAGE_DIR_NAME
+        small_bundle = small_lineage_dir / LINEAGE_BUNDLE_FILENAME
+        if (
+            not small_bundle.is_file()
+            or "1" not in list_git_bundle_node_refs(small_bundle)
+            or not small_ws_1.is_dir()
+        ):
+            raise AssertionError(
+                "Expected `snapshot_portable_session_assets` to export `runtime/git_lineage/lineage.bundle` "
+                "for `<= 8` mature nodes backed by an external repo."
+            )
+        await WorkflowRunner.delete_workflow_session("small-mature-session", root)
+
+        # Keep an active child referencing `#2` so `#2` stays protected alongside leader `#3`
+        # and recent mature window `#10..#17`.
+        active_child_ws = workspaces_dir / "18-active-child"
+        if not provision_workspace_from_parent(pool, "2", active_child_ws):
+            raise AssertionError("Failed to provision active child from #2.")
+        pool.add(
+            ExplorationItem(
+                name="Active Child On #2",
+                description="In-flight exploration reading #2",
+                parent_exploration_ids=["2"],
+                provisioned_from_parent_id="2",
+                code_workspace_path=str(active_child_ws),
+                status="exploring",
+            ),
+            task_revision_number=1,
+            record_entry="## Active Child\n",
+        )
+
+        # Drive live `ExplorationSubflow.reclaim_workspaces_if_needed()` with ZERO retired items!
+        ws_17 = ws_by_id["17"]
+        head_17_before = resolve_git_head(ws_17)
+        fp_17_before = compute_workspace_fingerprint(ws_17)
+        status_17_before = subprocess.run(
+            ["git", "-C", str(ws_17), "status", "--porcelain=v1", "--untracked-files=all"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+        exploration_subflow = ExplorationSubflow(lineage_wf, "w1")
+        await exploration_subflow.reclaim_workspaces_if_needed()
+        expected_reclaimed = {"1", "4", "5", "6", "7", "8", "9"}
+        for kept_id in ("0", "2", "3", "10", "11", "12", "13", "14", "15", "16", "17"):
+            if not ws_by_id[kept_id].is_dir():
+                raise AssertionError(
+                    f"Expected protected/recent workspace #{kept_id} to remain on disk."
+                )
+        for gone_id in expected_reclaimed:
+            if ws_by_id[gone_id].exists():
+                raise AssertionError(
+                    f"Expected historical mature workspace #{gone_id} to be reclaimed via "
+                    "`ExplorationSubflow.reclaim_workspaces_if_needed()` with 0 retired items."
+                )
+
+        head_17_after = resolve_git_head(ws_17)
+        fp_17_after = compute_workspace_fingerprint(ws_17)
+        status_17_after = subprocess.run(
+            ["git", "-C", str(ws_17), "status", "--porcelain=v1", "--untracked-files=all"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        if (
+            head_17_after != head_17_before
+            or fp_17_after != fp_17_before
+            or status_17_after != status_17_before
+        ):
+            raise AssertionError(
+                "Expected Git snapshot refs to leave live HEAD, index, status, and fingerprint untouched."
+            )
+
+        # Verify lineage metadata lives under `<session>/runtime/git_lineage/` (not `<session>/workspaces/`)
+        # and verify `O(1)` snapshot cache skips rewriting `.bundle` on repeat reclaim passes.
+        lineage_dir = session_dir / "runtime" / GIT_LINEAGE_DIR_NAME
+        lineage_id_file = lineage_dir / SESSION_NAMESPACE_FILENAME
+        lineage_bundle_file = lineage_dir / LINEAGE_BUNDLE_FILENAME
+        lineage_cache_file = lineage_dir / SNAPSHOT_CACHE_FILENAME
+        if (
+            not lineage_id_file.is_file()
+            or not lineage_bundle_file.is_file()
+            or not lineage_cache_file.is_file()
+            or (workspaces_dir / ".forersi-lineage.bundle").exists()
+            or (workspaces_dir / ".forersi-lineage-id").exists()
+        ):
+            raise AssertionError(
+                "Expected lineage metadata (`session-id`, `lineage.bundle`, `snapshot-cache.json`) "
+                "under `<session>/runtime/git_lineage/`, not `<session>/workspaces/`."
+            )
+        bundle_mtime_before = lineage_bundle_file.stat().st_mtime_ns
+        if reclaim_retired_workspaces(pool, workspaces_dir) != []:
+            raise AssertionError("Expected repeat `reclaim_retired_workspaces` pass to return [].")
+        if lineage_bundle_file.stat().st_mtime_ns != bundle_mtime_before:
+            raise AssertionError(
+                "Expected `O(1)` cached reclaim pass not to rewrite `lineage.bundle`."
+            )
+
+        session_ns = lineage_id_file.read_text(encoding="utf-8").strip()
+        for node_id in (str(idx) for idx in range(18)):
+            snap_ref = resolve_node_snapshot_ref(pool, node_id)
+            expected_ref = node_snapshot_ref_name(node_id, namespace=session_ns)
+            if snap_ref is None or snap_ref.ref_name != expected_ref:
+                raise AssertionError(
+                    f"Missing session-scoped Git snapshot ref for #{node_id}: {snap_ref!r} != {expected_ref!r}"
+                )
+
+        patch_8 = pool.item_directory("8", "Gen 8") / "workspace.patch"
+        patch_8_text = patch_8.read_text(encoding="utf-8")
+        expected_ref_8 = node_snapshot_ref_name("8", namespace=session_ns)
+        expected_ref_7 = node_snapshot_ref_name("7", namespace=session_ns)
+        if (
+            f"# git-snapshot-ref: {expected_ref_8}" not in patch_8_text
+            or f"# git-parent-ref: {expected_ref_7}" not in patch_8_text
+            or "# [truncated]" in patch_8_text
+            or "layer_08.py" not in patch_8_text
+            or "layer_01.py" in patch_8_text
+        ):
+            raise AssertionError(
+                f"Expected #8 workspace.patch to be untruncated incremental diff vs #7:\n{patch_8_text[:800]}"
+            )
+
+        # Verify `--ssh` remote responder excludes `git_lineage/` and `.bundle` binary packfiles,
+        # `# base-git-parent-id:` is parsed, mismatched `# base-git-head:` refuses diff replay,
+        # and an in-place `verified_workspace_fingerprint` update triggers re-snapshotting.
+        if (
+            GIT_LINEAGE_DIR_NAME not in EXCLUDED_DIRECTORY_NAMES
+            or ".bundle" not in EXCLUDED_SUFFIXES
+        ):
+            raise AssertionError(
+                f"Expected `remote_responder` to exclude `{GIT_LINEAGE_DIR_NAME}` and `.bundle`: "
+                f"dirs={EXCLUDED_DIRECTORY_NAMES!r}, suffixes={EXCLUDED_SUFFIXES!r}"
+            )
+        patch_8_meta = read_archived_patch_metadata(patch_8)
+        if patch_8_meta.base_parent_id != "7" or not patch_8_meta.base_git_head:
+            raise AssertionError(
+                f"Expected `read_archived_patch_metadata` to parse `# base-git-parent-id: 7` and "
+                f"`# base-git-head:`: {patch_8_meta!r}"
+            )
+        mismatched_diff_patch = root / "mismatched_one_hop.patch"
+        write_private_text(
+            mismatched_diff_patch,
+            "\n".join(
+                [
+                    "# mode: git-diff",
+                    "# base-git-head: " + ("a" * 40),
+                    "# base-git-parent-id: 7",
+                    "diff --git a/base.py b/base.py",
+                    "--- a/base.py",
+                    "+++ b/base.py",
+                    "@@ -1 +1 @@",
+                    "-GENERATION = 0",
+                    "+GENERATION = 8",
+                    "",
+                ]
+            ),
+        )
+        replay_guard_ws = root / "replay-guard-ws"
+        if not provision_workspace_checkout(base_repo, replay_guard_ws):
+            raise AssertionError("Failed to provision workspace for base_git_head replay guard.")
+        replay_rejected = False
+        try:
+            apply_archived_workspace_patch(replay_guard_ws, mismatched_diff_patch)
+        except ValueError as exc:
+            replay_rejected = "requires Git HEAD" in str(exc)
+        finally:
+            remove_provisioned_workspace(replay_guard_ws, base_repo)
+            mismatched_diff_patch.unlink(missing_ok=True)
+        if not replay_rejected:
+            raise AssertionError(
+                "Expected `apply_archived_workspace_patch` to reject diff replay when checkout "
+                "HEAD does not match `# base-git-head:`."
+            )
+
+        snap_17_before = resolve_node_snapshot_ref(pool, "17")
+        assert snap_17_before is not None
+        write_private_text(ws_17 / "inplace_refresh.py", "REFRESHED = True\n")
+        fp_17_refreshed = compute_workspace_fingerprint(ws_17)
+        pool.update("17", verified_workspace_fingerprint=fp_17_refreshed)
+        reclaim_retired_workspaces(pool, workspaces_dir)
+        snap_17_after = resolve_node_snapshot_ref(pool, "17")
+        if snap_17_after is None or snap_17_after.commit_sha == snap_17_before.commit_sha:
+            raise AssertionError(
+                f"Expected in-place `verified_workspace_fingerprint` change on #17 to trigger "
+                f"re-snapshotting: before={snap_17_before!r}, after={snap_17_after!r}"
+            )
+        (ws_17 / "inplace_refresh.py").unlink(missing_ok=True)
+        pool.update("17", verified_workspace_fingerprint=fp_by_id["17"])
+        reclaim_retired_workspaces(pool, workspaces_dir)
+
+        # Non-code milestone without `code_workspace_path` or `workspace.patch` must never resolve a ref.
+        non_code_id = pool.add(
+            ExplorationItem(
+                name="Pure Analysis Note",
+                description="No code checkout attached",
+                parent_exploration_ids=["0"],
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Analysis\n",
+        )
+        if (
+            resolve_node_snapshot_ref(pool, non_code_id) is not None
+            or resolve_parent_checkout_source(pool, non_code_id) is not None
+        ):
+            raise AssertionError(
+                f"Expected non-code milestone #{non_code_id} not to resolve a Git snapshot ref."
+            )
+
+        # Reconstruct reclaimed depth-8 ancestor and verify EXACT `verified_workspace_fingerprint`
+        # parity (`validate_deliverable_workspace_fingerprint`)!
+        source_8 = resolve_parent_checkout_source(pool, "8")
+        if (
+            source_8 is None
+            or not source_8[0].exists()
+            or (source_8[1] is not None and not source_8[1].is_file())
+        ):
+            raise AssertionError(
+                f"Expected `resolve_parent_checkout_source` to return real paths for #8, got {source_8!r}"
+            )
+        rebuilt_8 = workspaces_dir / "rebuilt-depth-8"
+        if (
+            not provision_workspace_from_parent(pool, "8", rebuilt_8)
+            or (rebuilt_8 / "base.py").read_text(encoding="utf-8") != "GENERATION = 8\n"
+            or not (rebuilt_8 / "layer_01.py").is_file()
+            or not (rebuilt_8 / "layer_08.py").is_file()
+            or (rebuilt_8 / "layer_09.py").exists()
+        ):
+            raise AssertionError(
+                "Failed exact depth-8 reconstruction from session Git snapshot ref."
+            )
+        rebuilt_8_fp = compute_workspace_fingerprint(rebuilt_8)
+        if rebuilt_8_fp != fp_by_id["8"]:
+            raise AssertionError(
+                f"Fingerprint parity mismatch on reconstructed #8: {rebuilt_8_fp!r} != {fp_by_id['8']!r}"
+            )
+        validate_deliverable_workspace_fingerprint(pool.get("8"), rebuilt_8, rebuilt_8_fp)
+        remove_provisioned_workspace(rebuilt_8, base_repo)
+
+        # Stage 1b: Cross-session isolation on shared external `base_repo` + `forersi delete`
+        # (`WorkflowRunner.delete_workflow_session`) external ref cleanup!
+        session_b_dir = root / "exp..v2"
+        ws_b_dir = session_b_dir / "workspaces"
+        ws_b_dir.mkdir(parents=True, exist_ok=True)
+        pool_b = ExplorationPool(session_b_dir)
+        pool_b.add(
+            ExplorationItem(
+                name="Session B Baseline",
+                description="Shared base_repo #0",
+                code_workspace_path=str(base_repo),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## B Baseline\n",
+        )
+        b_ws_1 = ws_b_dir / "1-b-one"
+        if not provision_workspace_from_parent(pool_b, "0", b_ws_1):
+            raise AssertionError("Failed to provision Session B #1.")
+        write_private_text(b_ws_1 / "base.py", "SESSION = 'B1'\n")
+        pool_b.add(
+            ExplorationItem(
+                name="B One",
+                description="Session B child #1",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(b_ws_1),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## B1\n",
+        )
+        b_ws_2 = ws_b_dir / "2-b-two"
+        if not provision_workspace_from_parent(pool_b, "1", b_ws_2):
+            raise AssertionError("Failed to provision Session B #2.")
+        write_private_text(b_ws_2 / "base.py", "SESSION = 'B2'\n")
+        pool_b.add(
+            ExplorationItem(
+                name="B Two",
+                description="Session B retired #2",
+                parent_exploration_ids=["1"],
+                provisioned_from_parent_id="1",
+                code_workspace_path=str(b_ws_2),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## B2\n",
+        )
+        session_b_id_file = (
+            session_b_dir / "runtime" / GIT_LINEAGE_DIR_NAME / SESSION_NAMESPACE_FILENAME
+        )
+        if (
+            reclaim_retired_workspaces(pool_b, ws_b_dir) != ["2"]
+            or not session_b_id_file.is_file()
+            or ".." in session_b_id_file.read_text(encoding="utf-8")
+            or resolve_node_snapshot_ref(pool_b, "2") is None
+        ):
+            raise AssertionError(
+                "Expected Session B (`exp..v2`) to sanitize namespace and reclaim #2."
+            )
+        session_b_ns = session_b_id_file.read_text(encoding="utf-8").strip()
+        if (
+            commit_workspace_snapshot_ref(
+                b_ws_1,
+                ref_name=node_snapshot_ref_name("1", namespace="foreign-session-ns"),
+                message="foreign session ref",
+            )
+            is None
+        ):
+            raise AssertionError("Failed to seed foreign session ref in shared base_repo.")
+        session_c_dir = root / "lineage-session-c"
+        (session_c_dir / "workspaces").mkdir(parents=True, exist_ok=True)
+        pool_c = ExplorationPool(session_c_dir)
+        pool_c.add(
+            ExplorationItem(
+                name="Session C Baseline",
+                description="Shared base_repo #0",
+                code_workspace_path=str(base_repo),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## C Baseline\n",
+        )
+        pool_c.add(
+            ExplorationItem(
+                name="C Missing Checkout",
+                description="Missing checkout with no snapshot header",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(session_c_dir / "workspaces" / "1-missing"),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## C1\n",
+        )
+        rebuilt_a_1 = workspaces_dir / "rebuilt-a-1"
+        rebuilt_b_2 = ws_b_dir / "rebuilt-b-2"
+        if (
+            resolve_node_snapshot_ref(pool_c, "1") is not None
+            or not provision_workspace_from_parent(pool, "1", rebuilt_a_1)
+            or (rebuilt_a_1 / "base.py").read_text(encoding="utf-8") != "GENERATION = 1\n"
+            or not provision_workspace_from_parent(pool_b, "2", rebuilt_b_2)
+            or (rebuilt_b_2 / "base.py").read_text(encoding="utf-8") != "SESSION = 'B2'\n"
+        ):
+            raise AssertionError("Cross-session Git snapshot ref leak or collision detected!")
+        remove_provisioned_workspace(rebuilt_a_1, base_repo)
+        remove_provisioned_workspace(rebuilt_b_2, base_repo)
+
+        # Delete Session B via `WorkflowRunner.delete_workflow_session` and verify external
+        # `refs/forersi/sessions/<session_b_ns>/*` are cleaned out of `base_repo/.git` while
+        # Session A's refs remain completely intact!
+        base_common = resolve_git_common_dir(base_repo)
+        assert base_common is not None
+        if not list_git_node_snapshot_refs(base_common, namespace=session_b_ns):
+            raise AssertionError(
+                "Expected Session B snapshot refs in external base_repo before delete."
+            )
+        await WorkflowRunner.delete_workflow_session("exp..v2", root)
+        if (
+            session_b_dir.exists()
+            or list_git_node_snapshot_refs(base_common, namespace=session_b_ns)
+            or not list_git_node_snapshot_refs(base_common, namespace=session_ns)
+        ):
+            raise AssertionError(
+                "Expected `WorkflowRunner.delete_workflow_session` to delete Session B's external "
+                "Git snapshot refs without affecting Session A."
+            )
+
+        # Verify copied sessions NEVER delete Session A's external refs on `forersi delete`,
+        # whether deleted immediately (`owns_native_harness_storage == False`) OR after resuming
+        # with `repair_relocated_git_workspaces(..., isolate_external_worktrees=True)` (rotated ns).
+        session_a_refs_before_copies = list_git_node_snapshot_refs(
+            base_common, namespace=session_ns
+        )
+        copied_unresumed = root / "copied-unresumed"
+        shutil.copytree(session_dir, copied_unresumed)
+        write_private_text(
+            copied_unresumed / "runtime" / HOST_LOCATION_MARKER_NAME,
+            json.dumps({"host_location": f"{current_host_name()}:{session_dir.resolve()}"}),
+        )
+        await WorkflowRunner.delete_workflow_session("copied-unresumed", root)
+        if (
+            copied_unresumed.exists()
+            or list_git_node_snapshot_refs(base_common, namespace=session_ns)
+            != session_a_refs_before_copies
+        ):
+            raise AssertionError(
+                "Deleting an unresumed copied session mutated Session A's external Git snapshot refs!"
+            )
+
+        copied_relocated = root / "copied-relocated"
+        shutil.copytree(session_dir, copied_relocated)
+        write_private_text(
+            copied_relocated / "runtime" / HOST_LOCATION_MARKER_NAME,
+            json.dumps({"host_location": f"{current_host_name()}:{session_dir.resolve()}"}),
+        )
+        repair_relocated_git_workspaces(
+            copied_relocated,
+            cache_dir=root / "cache",
+            isolate_external_worktrees=True,
+        )
+        copied_relocated_ns = (
+            (copied_relocated / "runtime" / GIT_LINEAGE_DIR_NAME / SESSION_NAMESPACE_FILENAME)
+            .read_text(encoding="utf-8")
+            .strip()
+        )
+        write_private_text(
+            copied_relocated / "runtime" / HOST_LOCATION_MARKER_NAME,
+            json.dumps({"host_location": f"{current_host_name()}:{copied_relocated.resolve()}"}),
+        )
+        await WorkflowRunner.delete_workflow_session("copied-relocated", root)
+        if (
+            copied_relocated.exists()
+            or copied_relocated_ns == session_ns
+            or list_git_node_snapshot_refs(base_common, namespace=session_ns)
+            != session_a_refs_before_copies
+        ):
+            raise AssertionError(
+                "Deleting an isolated relocated copy mutated Session A's external Git snapshot refs!"
+            )
+
+        # Verify `frontier_brief.py` (EN & ZH) labels reclaimed Git-snapshot-backed mature leaves
+        # as `git snapshot` / `Git 快照可重建` instead of `patch only` / `仅补丁`.
+        brief_session = root / "frontier-brief-snapshot-label"
+        brief_ws_root = brief_session / "workspaces"
+        brief_ws_root.mkdir(parents=True, exist_ok=True)
+        brief_pool = ExplorationPool(brief_session)
+        brief_pool.add(
+            ExplorationItem(
+                name="Brief Baseline",
+                description="Baseline #0",
+                code_workspace_path=str(base_repo),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Brief 0\n",
+        )
+        leaf_1_ws = brief_ws_root / "1-reclaimed-leaf"
+        leaf_2_ws = brief_ws_root / "2-live-leaf"
+        if not provision_workspace_checkout(base_repo, leaf_1_ws) or not (
+            provision_workspace_checkout(base_repo, leaf_2_ws)
+        ):
+            raise AssertionError("Failed to provision frontier_brief test leaves.")
+        write_private_text(leaf_1_ws / "leaf_one.py", "LEAF = 1\n")
+        write_private_text(leaf_2_ws / "leaf_two.py", "LEAF = 2\n")
+        brief_pool.add(
+            ExplorationItem(
+                name="Leaf Reclaimed",
+                description="Independent branch #1",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(leaf_1_ws),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Leaf 1\n",
+        )
+        brief_pool.add(
+            ExplorationItem(
+                name="Leaf Live",
+                description="Independent branch #2",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(leaf_2_ws),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Leaf 2\n",
+        )
+        if reclaim_retired_workspaces(brief_pool, brief_ws_root, recent_mature_retention=1) != [
+            "1"
+        ]:
+            raise AssertionError("Expected frontier_brief test to reclaim #1 while keeping #2.")
+        brief_en = write_frontier_brief(brief_pool, "Optimize throughput and latency.").read_text(
+            encoding="utf-8"
+        )
+        brief_zh = write_frontier_brief(brief_pool, "优化吞吐量与延迟。").read_text(
+            encoding="utf-8"
+        )
+        if (
+            "`#1` (Leaf Reclaimed, milestone, git snapshot)" not in brief_en
+            or "patch only" in brief_en
+            or "`#1` (Leaf Reclaimed, 里程碑, Git 快照可重建)" not in brief_zh
+            or "仅补丁" in brief_zh
+        ):
+            raise AssertionError(
+                f"Expected `frontier_brief.py` to label reclaimed Git-snapshot leaf in EN & ZH:\n"
+                f"EN:\n{brief_en}\nZH:\n{brief_zh}"
+            )
+        await WorkflowRunner.delete_workflow_session("frontier-brief-snapshot-label", root)
+
+        # Stage 1c: Session relocation (`repair_relocated_git_workspaces`) + read-only `--reference`
+        # adoption from a relocated bundle-only session (`repos == []`) + `sidecar-checker` on
+        # reclaimed `mature` candidates and parents!
+        relocated_dir = root / "relocated-lineage-session"
+        shutil.copytree(session_dir, relocated_dir)
+        portable_0 = relocated_dir / "workspaces" / "0-portable"
+        portable_0.mkdir(parents=True, exist_ok=True)
+        write_private_text(portable_0 / ".gitignore", "*.tmp\nignored_out/\n")
+        write_private_text(portable_0 / "base.py", "GENERATION = 0\n")
+        write_private_text(portable_0 / ".git", "gitdir: ./portable-external-baseline\n")
+
+        relocated_pool = ExplorationPool(relocated_dir)
+        relocated_pool.update("0", code_workspace_path=str(portable_0))
+        for rel_item in relocated_pool.list():
+            if (
+                rel_item.exploration_id is not None
+                and rel_item.exploration_id != "0"
+                and rel_item.code_workspace_path
+            ):
+                old_ws_path = Path(rel_item.code_workspace_path)
+                relocated_pool.update(
+                    rel_item.exploration_id,
+                    code_workspace_path=str(relocated_dir / "workspaces" / old_ws_path.name),
+                )
+
+        patch_8_rel = relocated_pool.item_directory("8", "Gen 8") / "workspace.patch"
+        patch_8_base_head_before = next(
+            line.strip()
+            for line in patch_8_rel.read_text(encoding="utf-8").splitlines()
+            if line.strip().startswith("# base-git-head:")
+        )
+
+        hidden_base_repo = root / "base-repo-hidden"
+        base_repo.rename(hidden_base_repo)
+        try:
+            repair_relocated_git_workspaces(
+                relocated_dir,
+                cache_dir=root / "cache",
+                isolate_external_worktrees=True,
+            )
+            patch_8_base_head_after = next(
+                line.strip()
+                for line in patch_8_rel.read_text(encoding="utf-8").splitlines()
+                if line.strip().startswith("# base-git-head:")
+            )
+            if patch_8_base_head_after != patch_8_base_head_before:
+                raise AssertionError(
+                    f"`remap_relocated_workspace_patch_heads` clobbered incremental snapshot "
+                    f"`# base-git-head:`: {patch_8_base_head_before!r} -> {patch_8_base_head_after!r}"
+                )
+            # Verify `isolate_external_worktrees=True` rotated `session-id`, cleared external
+            # common dirs in `snapshot-cache.json`, remapped patch/bundle headers, and hydrated
+            # ONLY the primary baseline repo (`0-portable/.git`) rather than every standalone checkout.
+            relocated_ns = (
+                (relocated_dir / "runtime" / GIT_LINEAGE_DIR_NAME / SESSION_NAMESPACE_FILENAME)
+                .read_text(encoding="utf-8")
+                .strip()
+            )
+            relocated_cache = load_snapshot_cache(relocated_dir)
+            expected_rel_ref_8 = node_snapshot_ref_name("8", namespace=relocated_ns)
+            node_0_ref = node_snapshot_ref_name("0", namespace=relocated_ns)
+            relocated_17 = relocated_dir / "workspaces" / "17-gen-17"
+            if (
+                relocated_ns == session_ns
+                or relocated_cache.get("external_common_dirs")
+                or relocated_cache.get("namespace") != relocated_ns
+                or f"# git-snapshot-ref: {expected_rel_ref_8}"
+                not in patch_8_rel.read_text(encoding="utf-8")
+                or resolve_git_ref_commit(portable_0 / ".git", expected_rel_ref_8) is None
+                or list_git_node_snapshot_refs(relocated_17 / ".git", namespace=relocated_ns)
+            ):
+                raise AssertionError(
+                    "Expected `repair_relocated_git_workspaces(isolate_external_worktrees=True)` "
+                    f"to rotate namespace ({session_ns!r} -> {relocated_ns!r}), clear external "
+                    "cache entries, and hydrate only primary `0-portable/.git`."
+                )
+            write_private_text(portable_0 / "post_reloc_base.py", "V = 2\n")
+            newer_node_0_sha = commit_workspace_snapshot_ref(
+                portable_0,
+                ref_name=node_0_ref,
+                message="post-relocation #0 update",
+            )
+            rel_rebuilt_8 = relocated_dir / "workspaces" / "relocated-depth-8"
+            rebuilt_8_ok = provision_workspace_from_parent(relocated_pool, "8", rel_rebuilt_8)
+            node_0_after_bundle_fetch = resolve_git_ref_commit(portable_0 / ".git", node_0_ref)
+            (portable_0 / "post_reloc_base.py").unlink(missing_ok=True)
+
+            # Verify standalone zero-live-repo bundle reconstruction preserves fingerprint parity too!
+            bundle_only_dest = root / "bundle-only-rebuilt-8"
+            bundle_only_ok = clone_git_workspace_from_bundle(
+                relocated_dir / "runtime" / GIT_LINEAGE_DIR_NAME / LINEAGE_BUNDLE_FILENAME,
+                expected_rel_ref_8,
+                bundle_only_dest,
+            )
+            bundle_only_fp = (
+                compute_workspace_fingerprint(bundle_only_dest) if bundle_only_ok else None
+            )
+            if (
+                newer_node_0_sha is None
+                or not rebuilt_8_ok
+                or node_0_after_bundle_fetch != newer_node_0_sha
+                or not bundle_only_ok
+                or bundle_only_fp != fp_by_id["8"]
+                or (rel_rebuilt_8 / "base.py").read_text(encoding="utf-8") != "GENERATION = 8\n"
+                or not (rel_rebuilt_8 / "layer_08.py").is_file()
+                or (rel_rebuilt_8 / "layer_09.py").exists()
+            ):
+                raise AssertionError(
+                    f"Failed relocated reconstruction or fingerprint parity: "
+                    f"rebuilt_8_ok={rebuilt_8_ok!r}, bundle_only_fp={bundle_only_fp!r} vs {fp_by_id['8']!r}"
+                )
+            validate_deliverable_workspace_fingerprint(
+                relocated_pool.get("8"), bundle_only_dest, bundle_only_fp
+            )
+
+            # Verify `overwrite_non_empty=True` wipes stale untracked files cleanly (while
+            # `overwrite_non_empty=False` refuses non-empty destinations) for both
+            # `clone_git_workspace_from_bundle` and repo-backed `materialize_snapshot_ref_readonly`.
+            rel_bundle_path = (
+                relocated_dir / "runtime" / GIT_LINEAGE_DIR_NAME / LINEAGE_BUNDLE_FILENAME
+            )
+            write_private_text(bundle_only_dest / "stale_untracked.py", "STALE = 1\n")
+            if (
+                clone_git_workspace_from_bundle(
+                    rel_bundle_path, expected_rel_ref_8, bundle_only_dest, overwrite_non_empty=False
+                )
+                or not clone_git_workspace_from_bundle(
+                    rel_bundle_path, expected_rel_ref_8, bundle_only_dest, overwrite_non_empty=True
+                )
+                or (bundle_only_dest / "stale_untracked.py").exists()
+                or compute_workspace_fingerprint(bundle_only_dest) != fp_by_id["8"]
+            ):
+                raise AssertionError(
+                    "Expected `clone_git_workspace_from_bundle(..., overwrite_non_empty=True)` to "
+                    "wipe stale untracked files and preserve exact fingerprint parity."
+                )
+
+            repo_snap_8 = resolve_node_snapshot_ref(relocated_pool, "8")
+            readonly_overwrite_dest = root / "readonly-overwrite-rebuilt-8"
+            write_private_text(readonly_overwrite_dest / "stale_untracked.py", "STALE = 2\n")
+            if (
+                repo_snap_8 is None
+                or repo_snap_8.bundle_path is not None
+                or materialize_snapshot_ref_readonly(
+                    repo_snap_8, readonly_overwrite_dest, overwrite_non_empty=False
+                )
+                or not materialize_snapshot_ref_readonly(
+                    repo_snap_8, readonly_overwrite_dest, overwrite_non_empty=True
+                )
+                or (readonly_overwrite_dest / "stale_untracked.py").exists()
+                or compute_workspace_fingerprint(readonly_overwrite_dest) != fp_by_id["8"]
+            ):
+                raise AssertionError(
+                    "Expected repo-backed `materialize_snapshot_ref_readonly(..., overwrite_non_empty=True)` "
+                    "to wipe stale untracked files and preserve exact fingerprint parity."
+                )
+            remove_directory_tree(readonly_overwrite_dest, ignore_errors=True)
+
+            # Build a strictly READ-ONLY relocated BUNDLE-ONLY `--reference` session (`repos == []`:
+            # zero live directories under `workspaces/`) and test:
+            #   1) `plan_reference_adoption` + `format_adoption_plan_for_review` + `commit_reference_adoption`
+            #   2) `sidecar-checker` `provision_verification_workspace`, `describe_workspace_verification`,
+            #      and `resolve_parent_workspaces` on reclaimed `mature` `#8` and `#9`!
+            def snapshot_non_wal_tree_stats(directory: Path) -> dict[str, tuple[int, int]]:
+                return {
+                    rel: stat
+                    for rel, stat in snapshot_tree_stats(directory).items()
+                    if not rel.endswith((".sqlite3-shm", ".sqlite3-wal"))
+                }
+
+            readonly_ref_dir = root / "readonly-bundle-only-ref"
+            shutil.copytree(relocated_dir, readonly_ref_dir)
+            remove_directory_tree(readonly_ref_dir / "workspaces", ignore_errors=True)
+            (readonly_ref_dir / "workspaces").mkdir(parents=True, exist_ok=True)
+            readonly_ref_rw = ExplorationPool(readonly_ref_dir)
+            for item in readonly_ref_rw.list():
+                if item.exploration_id is not None and item.code_workspace_path:
+                    readonly_ref_rw.update(
+                        item.exploration_id,
+                        code_workspace_path=str(
+                            readonly_ref_dir / "workspaces" / Path(item.code_workspace_path).name
+                        ),
+                    )
+            readonly_ref_pool = ExplorationPool(readonly_ref_dir, read_only=True)
+            _ = readonly_ref_pool.list()
+            ref_stats_before = snapshot_non_wal_tree_stats(readonly_ref_dir)
+            set_tree_writable(readonly_ref_dir / "runtime", writable=False)
+            set_tree_writable(readonly_ref_dir / "workspaces", writable=False)
+            try:
+                bundle_only_source_8 = resolve_parent_checkout_source(readonly_ref_pool, "8")
+                if (
+                    bundle_only_source_8 is None
+                    or not bundle_only_source_8[0].is_file()
+                    or bundle_only_source_8[0].name != LINEAGE_BUNDLE_FILENAME
+                    or (
+                        bundle_only_source_8[1] is not None
+                        and not bundle_only_source_8[1].is_file()
+                    )
+                ):
+                    raise AssertionError(
+                        f"Expected bundle-only `resolve_parent_checkout_source` to succeed with "
+                        f"real paths when `repos == []`, got {bundle_only_source_8!r}"
+                    )
+
+                ref_session = ReferenceSession(name="prior-bundle-ref", directory=readonly_ref_dir)
+                adopt_dest_dir = root / "adopted-from-readonly-bundle"
+                adopt_wf = TaskDefaultWorkflow(
+                    WorkflowConfig(workflow_name="task-default"),
+                    adopt_dest_dir,
+                    cache_directory=root / "cache",
+                )
+                adopt_wf.bind_reference_sessions([ref_session])
+                adopt_wf.task.publish_task(lineage_task_submission)
+                adoption_plan = plan_reference_adoption(
+                    ReferenceAdoptionSubmission(
+                        nodes=[
+                            ReferenceNodeSelection(session="prior-bundle-ref", exploration_id="8"),
+                            ReferenceNodeSelection(session="prior-bundle-ref", exploration_id="12"),
+                        ],
+                        knowledge_sessions=[],
+                        rationale="Seed #0 from reclaimed #8 and keep #12 frontier.",
+                    ),
+                    workflow=adopt_wf,
+                )
+                review_md = format_adoption_plan_for_review(adoption_plan)
+                if (
+                    f"{LINEAGE_BUNDLE_FILENAME}/refs/" in review_md
+                    or "git snapshot:" not in review_md
+                ):
+                    raise AssertionError(
+                        f"Expected `format_adoption_plan_for_review` to render real bundle paths "
+                        f"without synthetic `<bundle>/refs/...` ENOTDIR paths:\n{review_md}"
+                    )
+                adopted_ids = commit_reference_adoption(
+                    adoption_plan,
+                    workflow=adopt_wf,
+                    workgroup_name="explorers",
+                    explorer_name="explorer-1",
+                    checker_name="checker-1",
+                    checker_reason="Verified bundle-only adoption.",
+                )
+                adopted_0_ws = Path(adopt_wf.exploration_pool.get("0").code_workspace_path or "")
+                adopted_1_ws = Path(adopt_wf.exploration_pool.get("1").code_workspace_path or "")
+                if (
+                    adopted_ids != ["0", "1"]
+                    or (adopted_0_ws / "base.py").read_text(encoding="utf-8") != "GENERATION = 8\n"
+                    or not (adopted_0_ws / "layer_08.py").is_file()
+                    or (adopted_1_ws / "base.py").read_text(encoding="utf-8") != "GENERATION = 12\n"
+                    or not (adopted_1_ws / "layer_12.py").is_file()
+                ):
+                    raise AssertionError(
+                        f"Failed read-only bundle-only reference adoption: ids={adopted_ids!r}"
+                    )
+
+                # Verify `sidecar-checker` materializes reclaimed `mature` candidate `#8` (with
+                # fingerprint parity) AND full parent checkout `#8` when auditing `#9`!
+                checker_session_dir = root / "checker-reclaimed-audit"
+                checker_wf = SidecarCheckerWorkflow(
+                    WorkflowConfig(workflow_name="sidecar-checker"),
+                    checker_session_dir,
+                    cache_directory=root / "cache",
+                )
+                checker_wf.bind_reference_sessions([ref_session])
+                verify_ws_8 = await provision_verification_workspace(
+                    checker_wf,
+                    readonly_ref_pool.get("8"),
+                    target_pool=readonly_ref_pool,
+                )
+                checker_verif_8 = describe_workspace_verification(
+                    readonly_ref_pool.get("8"),
+                    fallback_workspace=verify_ws_8,
+                )
+                checker_parents_dir = checker_wf.workspaces_directory / ".test-checker-parents"
+                parent_pairs_9 = resolve_parent_workspaces(
+                    readonly_ref_pool,
+                    readonly_ref_pool.get("9"),
+                    materialize_root=checker_parents_dir,
+                    read_only_source=True,
+                )
+                parent_8_path = Path(dict(parent_pairs_9).get("8", ""))
+                if (
+                    verify_ws_8 is None
+                    or (verify_ws_8 / "base.py").read_text(encoding="utf-8") != "GENERATION = 8\n"
+                    or checker_verif_8 is None
+                    or checker_verif_8.get("matches_verified") is not True
+                    or not parent_8_path.is_dir()
+                    or (parent_8_path / "base.py").read_text(encoding="utf-8") != "GENERATION = 8\n"
+                    or not (parent_8_path / "layer_01.py").is_file()
+                    or not (parent_8_path / "layer_08.py").is_file()
+                ):
+                    raise AssertionError(
+                        f"Expected `sidecar-checker` to materialize full reclaimed candidate/parent "
+                        f"with fingerprint parity: verify_ws={verify_ws_8!r}, verif={checker_verif_8!r}, "
+                        f"parents_9={parent_pairs_9!r}"
+                    )
+                item_8_ro = readonly_ref_pool.get("8")
+                rendered_check_prompt = checker_wf.render_role_prompt(
+                    "checker/check_publication.j2",
+                    {
+                        "revision": 1,
+                        "task_file": task_file.resolve(),
+                        "target_session_dir": readonly_ref_dir.resolve(),
+                        "exploration_database": readonly_ref_pool.database_path.resolve(),
+                        "frontier_brief_path": None,
+                        "candidates": [
+                            {
+                                "spec": PublicationCandidateSpec(
+                                    item_id="8", publish=True, is_finish=False, is_baseline=False
+                                ),
+                                "item": item_8_ro,
+                                "live_checkout_path": None,
+                                "record_path": (
+                                    readonly_ref_pool.item_directory("8", item_8_ro.name)
+                                    / item_8_ro.exploration_record_path
+                                ).resolve(),
+                                "artifacts_dir": None,
+                                "verification_workspace": verify_ws_8.resolve(),
+                                "parent_workspaces": [],
+                                "workspace_verification": checker_verif_8,
+                                "comparison_catalog": [],
+                            }
+                        ],
+                        "stop_conditions": (),
+                        "has_finish_claim": False,
+                        "target_profile_path": None,
+                        "runbook_path": None,
+                        "operator_intent_path": None,
+                        "operator_intent_paths": [],
+                        "operator_feedback": None,
+                        "principle_paths": [],
+                        "conversation_records": {},
+                        "pool_items": [item_8_ro],
+                        "total_pool_item_count": 1,
+                        "tool": "submit_publication_check",
+                    },
+                )
+                expected_checkout_line = (
+                    f"- Checkout (primary audit target): `{verify_ws_8.resolve()}` "
+                    "(reclaimed on disk; materialized from Git snapshot)"
+                )
+                if expected_checkout_line not in rendered_check_prompt or (
+                    item_8_ro.code_workspace_path
+                    and f"Checkout (primary audit target): `{item_8_ro.code_workspace_path}`"
+                    in rendered_check_prompt
+                ):
+                    raise AssertionError(
+                        "Expected `checker/check_publication.j2` to point reclaimed candidates at "
+                        f"their materialized verification workspace:\n{rendered_check_prompt[:1200]}"
+                    )
+                remove_provisioned_workspace(verify_ws_8)
+                remove_directory_tree(checker_parents_dir, ignore_errors=True)
+                remove_directory_tree(checker_session_dir, ignore_errors=True)
+                remove_directory_tree(adopt_dest_dir, ignore_errors=True)
+
+                ref_stats_after = snapshot_non_wal_tree_stats(readonly_ref_dir)
+                if ref_stats_after != ref_stats_before:
+                    raise AssertionError(
+                        "Read-only `--reference` session was mutated during adoption or checker audit!"
+                    )
+            finally:
+                set_tree_writable(readonly_ref_dir / "runtime", writable=True)
+                set_tree_writable(readonly_ref_dir / "workspaces", writable=True)
+                remove_directory_tree(readonly_ref_dir, ignore_errors=True)
+
+            # Also verify a repo-backed `--reference` session with strictly read-only `.git/`
+            # (`0-portable/.git` chmod a-w) succeeds without mutating `.git/worktrees` or refs!
+            repo_ref_dir = root / "readonly-repo-ref"
+            shutil.copytree(relocated_dir, repo_ref_dir)
+            repo_ref_rw = ExplorationPool(repo_ref_dir)
+            for item in repo_ref_rw.list():
+                if item.exploration_id is not None and item.code_workspace_path:
+                    repo_ref_rw.update(
+                        item.exploration_id,
+                        code_workspace_path=str(
+                            repo_ref_dir / "workspaces" / Path(item.code_workspace_path).name
+                        ),
+                    )
+            repo_ref_pool = ExplorationPool(repo_ref_dir, read_only=True)
+            _ = repo_ref_pool.list()
+            repo_ref_stats_before = snapshot_non_wal_tree_stats(repo_ref_dir)
+            set_tree_writable(repo_ref_dir / "runtime", writable=False)
+            set_tree_writable(repo_ref_dir / "workspaces", writable=False)
+            try:
+                repo_ref_session = ReferenceSession(name="prior-repo-ref", directory=repo_ref_dir)
+                repo_adopt_dir = root / "adopted-from-readonly-repo"
+                repo_adopt_wf = TaskDefaultWorkflow(
+                    WorkflowConfig(workflow_name="task-default"),
+                    repo_adopt_dir,
+                    cache_directory=root / "cache",
+                )
+                repo_adopt_wf.bind_reference_sessions([repo_ref_session])
+                repo_adopt_wf.task.publish_task(lineage_task_submission)
+                repo_plan = plan_reference_adoption(
+                    ReferenceAdoptionSubmission(
+                        nodes=[
+                            ReferenceNodeSelection(session="prior-repo-ref", exploration_id="8"),
+                        ],
+                        knowledge_sessions=[],
+                        rationale="Adopt reclaimed #8 from read-only repo-backed reference session.",
+                    ),
+                    workflow=repo_adopt_wf,
+                )
+                repo_ids = commit_reference_adoption(
+                    repo_plan,
+                    workflow=repo_adopt_wf,
+                    workgroup_name="explorers",
+                    explorer_name="explorer-1",
+                    checker_name="checker-1",
+                    checker_reason="Verified read-only repo-backed adoption.",
+                )
+                repo_0_ws = Path(repo_adopt_wf.exploration_pool.get("0").code_workspace_path or "")
+                if (
+                    repo_ids != ["0"]
+                    or (repo_0_ws / "base.py").read_text(encoding="utf-8") != "GENERATION = 8\n"
+                    or not (repo_0_ws / "layer_08.py").is_file()
+                ):
+                    raise AssertionError(
+                        f"Failed read-only repo-backed reference adoption: ids={repo_ids!r}"
+                    )
+                remove_directory_tree(repo_adopt_dir, ignore_errors=True)
+                if snapshot_non_wal_tree_stats(repo_ref_dir) != repo_ref_stats_before:
+                    raise AssertionError(
+                        "Read-only repo-backed `--reference` session `.git/` was mutated during adoption!"
+                    )
+            finally:
+                set_tree_writable(repo_ref_dir / "runtime", writable=True)
+                set_tree_writable(repo_ref_dir / "workspaces", writable=True)
+                remove_directory_tree(repo_ref_dir, ignore_errors=True)
+        finally:
+            hidden_base_repo.rename(base_repo)
+        remove_directory_tree(relocated_dir, ignore_errors=True)
+        remove_directory_tree(root / "bundle-only-rebuilt-8", ignore_errors=True)
+
+        # Verify `.git/worktrees` has zero stale entries for reclaimed historical mature nodes.
+        wt_list_out = subprocess.run(
+            ["git", "-C", str(base_common), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for gone_id in expected_reclaimed:
+            if f"/{gone_id}-gen-{gone_id}" in wt_list_out.replace("\\", "/"):
+                raise AssertionError(
+                    f"Expected pruned worktree for reclaimed #{gone_id}, still in:\n{wt_list_out}"
+                )
+
+        # Stage 2: Data-safety guards (nested `.git`, escaping/absolute symlinks, oversized
+        # untracked binary) must refuse Git snapshotting and refuse deleting the checkout!
+        safety_session = root / "safety-guards-session"
+        safety_ws_root = safety_session / "workspaces"
+        safety_ws_root.mkdir(parents=True, exist_ok=True)
+        safety_pool = ExplorationPool(safety_session)
+        safety_pool.add(
+            ExplorationItem(
+                name="Safety Base",
+                description="Shared base_repo #0",
+                code_workspace_path=str(base_repo),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Safety 0\n",
+        )
+
+        # 2a. Nested `.git` repository inside a mature checkout and a retired checkout.
+        nested_mature_ws = safety_ws_root / "1-nested-git-mature"
+        nested_retired_ws = safety_ws_root / "2-nested-git-retired"
+        if not provision_workspace_checkout(base_repo, nested_mature_ws) or not (
+            provision_workspace_checkout(base_repo, nested_retired_ws)
+        ):
+            raise AssertionError("Failed to provision nested-git safety test checkouts.")
+        for target_ws in (nested_mature_ws, nested_retired_ws):
+            nested_vendor = target_ws / "vendor" / "subrepo"
+            nested_vendor.mkdir(parents=True, exist_ok=True)
+            write_private_text(nested_vendor / "lib.py", "VENDOR_DIRTY = 1\n")
+            subprocess.run(["git", "-C", str(nested_vendor), "init", "-q"], check=True)
+        safety_pool.add(
+            ExplorationItem(
+                name="Nested Git Mature",
+                description="Contains untracked nested git repo",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(nested_mature_ws),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Nested Mature\n",
+        )
+        safety_pool.add(
+            ExplorationItem(
+                name="Nested Git Retired",
+                description="Retired node with nested git repo",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(nested_retired_ws),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Nested Retired\n",
+        )
+
+        # 2b. Oversized untracked binary (> MAX_SNAPSHOT_UNTRACKED_FILE_BYTES) on mature checkout.
+        oversized_ws = safety_ws_root / "3-oversized-mature"
+        if not provision_workspace_checkout(base_repo, oversized_ws):
+            raise AssertionError("Failed to provision oversized binary safety test checkout.")
+        huge_file = oversized_ws / "checkpoint_weights.bin"
+        with huge_file.open("wb") as handle:
+            handle.seek(MAX_SNAPSHOT_UNTRACKED_FILE_BYTES + 1024)
+            handle.write(b"\x01")
+        safety_pool.add(
+            ExplorationItem(
+                name="Oversized Mature",
+                description="Contains >32 MiB untracked checkpoint",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(oversized_ws),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Oversized\n",
+        )
+
+        # 2c. Escaping symlink on mature checkout (POSIX).
+        symlink_ws = safety_ws_root / "4-symlink-mature"
+        if os.name != "nt":
+            if not provision_workspace_checkout(base_repo, symlink_ws):
+                raise AssertionError("Failed to provision escaping symlink safety test checkout.")
+            os.symlink("../../outside_secret.txt", symlink_ws / "escape_link")
+            safety_pool.add(
+                ExplorationItem(
+                    name="Escaping Symlink Mature",
+                    description="Contains escaping symlink",
+                    parent_exploration_ids=["0"],
+                    code_workspace_path=str(symlink_ws),
+                    status="mature",
+                ),
+                task_revision_number=1,
+                record_entry="## Symlink\n",
+            )
+
+        reclaimed_safety_1 = reclaim_retired_workspaces(
+            safety_pool, safety_ws_root, recent_mature_retention=0
+        )
+        reclaimed_safety_2 = reclaim_retired_workspaces(
+            safety_pool, safety_ws_root, recent_mature_retention=0
+        )
+        if (
+            reclaimed_safety_1 != []
+            or reclaimed_safety_2 != []
+            or not (nested_mature_ws / "vendor" / "subrepo" / "lib.py").is_file()
+            or not (nested_retired_ws / "vendor" / "subrepo" / "lib.py").is_file()
+            or not oversized_ws.is_dir()
+            or (os.name != "nt" and not symlink_ws.is_dir())
+            or commit_workspace_snapshot_ref(
+                nested_mature_ws, ref_name="refs/forersi/test-nested", message="should refuse"
+            )
+            is not None
+            or commit_workspace_snapshot_ref(
+                oversized_ws, ref_name="refs/forersi/test-oversized", message="should refuse"
+            )
+            is not None
+            or (
+                os.name != "nt"
+                and commit_workspace_snapshot_ref(
+                    symlink_ws, ref_name="refs/forersi/test-symlink", message="should refuse"
+                )
+                is not None
+            )
+        ):
+            raise AssertionError(
+                f"Expected safety guards to refuse snapshotting and deleting nested-git, oversized, "
+                f"or escaping-symlink checkouts: pass1={reclaimed_safety_1!r}, pass2={reclaimed_safety_2!r}"
+            )
+
+        # 2d. Force-staged `.gitignore`-matched file (`git add -f`) and staged-then-deleted (`AD`)
+        # index state must be rejected by `commit_workspace_snapshot_ref` so `restore_snapshot_base_head`
+        # never loses staged files or breaks fingerprint parity.
+        ignored_stage_ws = safety_ws_root / "5-ignored-staged"
+        staged_ad_ws = safety_ws_root / "6-staged-ad"
+        if not provision_workspace_checkout(base_repo, ignored_stage_ws) or not (
+            provision_workspace_checkout(base_repo, staged_ad_ws)
+        ):
+            raise AssertionError("Failed to provision staged-index safety test checkouts.")
+        write_private_text(ignored_stage_ws / "force_staged.tmp", "FORCE_IGNORED = 1\n")
+        subprocess.run(
+            ["git", "-C", str(ignored_stage_ws), "add", "-f", "force_staged.tmp"],
+            check=True,
+        )
+        write_private_text(staged_ad_ws / "staged_then_deleted.py", "GONE = 1\n")
+        subprocess.run(
+            ["git", "-C", str(staged_ad_ws), "add", "staged_then_deleted.py"],
+            check=True,
+        )
+        (staged_ad_ws / "staged_then_deleted.py").unlink()
+        if (
+            commit_workspace_snapshot_ref(
+                ignored_stage_ws,
+                ref_name=node_snapshot_ref_name("5", namespace="safety-stage-ns"),
+                message="should refuse force-staged gitignored",
+            )
+            is not None
+            or commit_workspace_snapshot_ref(
+                staged_ad_ws,
+                ref_name=node_snapshot_ref_name("6", namespace="safety-stage-ns"),
+                message="should refuse AD index state",
+            )
+            is not None
+        ):
+            raise AssertionError(
+                "Expected `commit_workspace_snapshot_ref` to reject force-staged `.gitignore` "
+                "files and `AD` staged-then-deleted index entries."
+            )
+
+        # 2e. `sync_external_lineage_bundles` must persist `primary_common_dir` so adding an
+        # alphabetically earlier external repo never swaps `lineage.bundle` ownership or cross-fetches.
+        bundle_pin_session = root / "bundle-pin-session"
+        bundle_pin_session.mkdir(parents=True, exist_ok=True)
+        zebra_repo = root / "zebra-repo"
+        alpha_repo = root / "alpha-repo"
+        for repo_path, marker in ((zebra_repo, "ZEBRA = 1\n"), (alpha_repo, "ALPHA = 1\n")):
+            repo_path.mkdir(parents=True, exist_ok=True)
+            write_private_text(repo_path / "mod.py", marker)
+            for git_args in (
+                ["init", "-q"],
+                ["config", "user.name", "Test"],
+                ["config", "user.email", "test@local"],
+                ["add", "-A"],
+                ["commit", "-q", "-m", "init"],
+            ):
+                subprocess.run(["git", "-C", str(repo_path), *git_args], check=True)
+        zebra_common = resolve_git_common_dir(zebra_repo)
+        alpha_common = resolve_git_common_dir(alpha_repo)
+        assert zebra_common is not None and alpha_common is not None
+        pin_ns = "bundle-pin-ns"
+        commit_workspace_snapshot_ref(
+            zebra_repo, ref_name=node_snapshot_ref_name("0", namespace=pin_ns), message="z0"
+        )
+        commit_workspace_snapshot_ref(
+            alpha_repo, ref_name=node_snapshot_ref_name("1", namespace=pin_ns), message="a1"
+        )
+        pin_cache: dict[str, Any] = {
+            "version": 1,
+            "namespace": pin_ns,
+            "nodes": {},
+            "skipped": {},
+            "bundles": {},
+            "failed_bundles": {},
+            "external_common_dirs": [],
+            "primary_common_dir": None,
+        }
+        failed_z, _ = sync_external_lineage_bundles(
+            bundle_pin_session,
+            external_common_dirs=[zebra_common],
+            session_namespace=pin_ns,
+            cache=pin_cache,
+        )
+        failed_both, _ = sync_external_lineage_bundles(
+            bundle_pin_session,
+            external_common_dirs=[alpha_common, zebra_common],
+            session_namespace=pin_ns,
+            cache=pin_cache,
+        )
+        pin_lineage_dir = bundle_pin_session / "runtime" / GIT_LINEAGE_DIR_NAME
+        primary_bundle_path = pin_lineage_dir / LINEAGE_BUNDLE_FILENAME
+        zebra_bundle_recorded = pin_cache["bundles"][str(zebra_common.resolve())]["bundle_path"]
+        alpha_bundle_recorded = pin_cache["bundles"][str(alpha_common.resolve())]["bundle_path"]
+        if (
+            failed_z
+            or failed_both
+            or pin_cache.get("primary_common_dir") != str(zebra_common.resolve())
+            or zebra_bundle_recorded != str(primary_bundle_path)
+            or alpha_bundle_recorded == str(primary_bundle_path)
+            or not Path(alpha_bundle_recorded).is_file()
+            or "0" in list_git_node_snapshot_refs(alpha_common, namespace=pin_ns)
+            or "1" in list_git_node_snapshot_refs(zebra_common, namespace=pin_ns)
+        ):
+            raise AssertionError(
+                f"Expected `primary_common_dir` to stay pinned to zebra_repo without cross-fetch: "
+                f"cache={pin_cache!r}"
+            )
+        remove_directory_tree(bundle_pin_session, ignore_errors=True)
+        remove_directory_tree(zebra_repo, ignore_errors=True)
+        remove_directory_tree(alpha_repo, ignore_errors=True)
+        await WorkflowRunner.delete_workflow_session("safety-guards-session", root)
+
+        # Stage 3: Concurrent `reclaim_retired_workspaces` + concurrent `provision_workspace_from_parent`
+        # synchronization, orphaned `.switch-backup-*`/`.switch-admin-*` sweep, `MAX_FINGERPRINT_FILES`
+        # diagnostics, standalone repo owner protection, and retired-parent non-leak!
+        retired_ids: list[str] = []
+        retired_dirs: list[Path] = []
+        for idx in range(4):
+            ret_ws = workspaces_dir / f"ret-concurrent-{idx}"
+            if not provision_workspace_checkout(ws_17, ret_ws):
+                raise AssertionError(f"Failed to provision retired concurrent checkout {idx}.")
+            write_private_text(ret_ws / f"ret_{idx}.py", f"RET = {idx}\n")
+            ret_id = pool.add(
+                ExplorationItem(
+                    name=f"Concurrent Retired {idx}",
+                    description="Retired workspace for concurrent reclamation",
+                    parent_exploration_ids=["17"],
+                    provisioned_from_parent_id="17",
+                    code_workspace_path=str(ret_ws),
+                    status="retired",
+                ),
+                task_revision_number=1,
+                record_entry=f"## Retired {idx}\n",
+            )
+            retired_ids.append(ret_id)
+            retired_dirs.append(ret_ws)
+
+        orphan_backup = workspaces_dir / ".99-crashed.switch-backup-deadbeef"
+        orphan_admin = workspaces_dir / ".99-crashed.switch-admin-deadbeef"
+        if not provision_workspace_checkout(base_repo, orphan_backup):
+            raise AssertionError("Failed to create simulated orphaned switch-backup worktree.")
+        orphan_admin.mkdir(parents=True, exist_ok=True)
+        write_private_text(orphan_admin / "gitdir", "/stale/path\n")
+
+        race_clone_dest = workspaces_dir / "race-clone-10"
+        barrier = threading.Barrier(7)
+        thread_results: list[list[str]] = []
+        clone_ok_flag: list[bool] = []
+        thread_errors: list[BaseException] = []
+        results_lock = threading.Lock()
+
+        def run_reclaim_worker() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                reclaimed = reclaim_retired_workspaces(
+                    pool,
+                    workspaces_dir,
+                    recent_mature_retention=4,
+                )
+                with results_lock:
+                    thread_results.append(reclaimed)
+            except BaseException as exc:
+                with results_lock:
+                    thread_errors.append(exc)
+
+        def run_clone_worker() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                ok = provision_workspace_from_parent(pool, "10", race_clone_dest)
+                with results_lock:
+                    clone_ok_flag.append(ok)
+            except BaseException as exc:
+                with results_lock:
+                    thread_errors.append(exc)
+
+        workers = [threading.Thread(target=run_reclaim_worker) for _ in range(6)]
+        workers.append(threading.Thread(target=run_clone_worker))
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30.0)
+
+        flattened = [item_id for batch in thread_results for item_id in batch]
+        if (
+            thread_errors
+            or not clone_ok_flag
+            or not clone_ok_flag[0]
+            or (race_clone_dest / "base.py").read_text(encoding="utf-8") != "GENERATION = 10\n"
+            or not (race_clone_dest / "layer_10.py").is_file()
+            or not set(retired_ids).issubset(set(flattened))
+            or any(path.exists() for path in retired_dirs)
+            or orphan_backup.exists()
+            or orphan_admin.exists()
+            or not ws_17.is_dir()
+        ):
+            raise AssertionError(
+                f"Concurrent reclamation/clone race failed: errors={thread_errors!r}, "
+                f"clone_ok={clone_ok_flag!r}, reclaimed={thread_results!r}, "
+                f"orphan_backup={orphan_backup.exists()}, orphan_admin={orphan_admin.exists()}"
+            )
+        remove_provisioned_workspace(race_clone_dest, base_repo)
+        reclaim_retired_workspaces(pool, workspaces_dir, recent_mature_retention=4)
+        if reclaim_retired_workspaces(pool, workspaces_dir, recent_mature_retention=4) != []:
+            raise AssertionError("Expected second reclaim_retired_workspaces pass to return [].")
+
+        # Verify `MAX_FINGERPRINT_FILES` overflow logs the overflowing subdirectory clearly without
+        # suggesting `.gitignore` for non-Git workspaces, while ignoring common build/cache dirs.
+        overflow_ws = root / "overflow-plain-ws"
+        for cache_dir in ("__pycache__", "node_modules", "target", ".mypy_cache", ".ruff_cache"):
+            for idx in range(8):
+                write_private_text(overflow_ws / cache_dir / f"cached_{idx}.py", "x = 1\n")
+        for idx in range(3):
+            write_private_text(overflow_ws / "src" / f"mod_{idx}.py", "y = 1\n")
+        for idx in range(10):
+            write_private_text(overflow_ws / "generated_shards" / f"shard_{idx}.txt", "z\n")
+
+        captured_warnings: list[str] = []
+        sink_id = logger.add(
+            lambda message: captured_warnings.append(str(message)),
+            level="WARNING",
+        )
+        saved_max_files = provisioning_mod.MAX_FINGERPRINT_FILES
+        try:
+            provisioning_mod.MAX_FINGERPRINT_FILES = 8
+            overflow_fp = compute_workspace_fingerprint(overflow_ws)
+            remove_directory_tree(overflow_ws / "generated_shards", ignore_errors=True)
+            clean_fp_with_caches = compute_workspace_fingerprint(overflow_ws)
+        finally:
+            provisioning_mod.MAX_FINGERPRINT_FILES = saved_max_files
+            logger.remove(sink_id)
+        if (
+            overflow_fp is not None
+            or not any(
+                "generated_shards/" in msg and ".gitignore" not in msg for msg in captured_warnings
+            )
+            or clean_fp_with_caches is None
+        ):
+            raise AssertionError(
+                f"Expected MAX_FINGERPRINT_FILES overflow warning naming `generated_shards/` without "
+                f"non-Git `.gitignore` copy: overflow_fp={overflow_fp!r}, clean_fp={clean_fp_with_caches!r}, "
+                f"warnings={captured_warnings!r}"
+            )
+
+        # Verify a retired standalone Git checkout whose `.git/` backs a live `mature` linked
+        # worktree (or holds reclaimed `mature` snapshot refs) is NEVER deleted during reclamation.
+        standalone_session = root / "standalone-owner-session"
+        standalone_ws_root = standalone_session / "workspaces"
+        standalone_ws_root.mkdir(parents=True, exist_ok=True)
+        standalone_pool = ExplorationPool(standalone_session)
+        standalone_0 = standalone_ws_root / "0-root"
+        standalone_0.mkdir(parents=True, exist_ok=True)
+        write_private_text(standalone_0 / "a.py", "A = 0\n")
+        standalone_pool.add(
+            ExplorationItem(
+                name="Root",
+                description="Plain root",
+                code_workspace_path=str(standalone_0),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Root\n",
+        )
+        standalone_1 = standalone_ws_root / "1-standalone-owner"
+        standalone_1.mkdir(parents=True, exist_ok=True)
+        write_private_text(standalone_1 / "a.py", "A = 1\n")
+        for git_args in (
+            ["init", "-q"],
+            ["config", "user.name", "Test"],
+            ["config", "user.email", "test@local"],
+            ["add", "-A"],
+            ["commit", "-q", "-m", "standalone owner"],
+        ):
+            subprocess.run(["git", "-C", str(standalone_1), *git_args], check=True)
+        standalone_pool.add(
+            ExplorationItem(
+                name="Standalone Owner",
+                description="Retired standalone repo backing #2",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(standalone_1),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Owner\n",
+        )
+        linked_2 = standalone_ws_root / "2-linked-mature"
+        if not provision_workspace_checkout(standalone_1, linked_2):
+            raise AssertionError("Failed to provision linked worktree #2 from standalone #1.")
+        standalone_pool.add(
+            ExplorationItem(
+                name="Linked Mature",
+                description="Live mature worktree sharing #1/.git",
+                parent_exploration_ids=["1"],
+                provisioned_from_parent_id="1",
+                code_workspace_path=str(linked_2),
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Linked\n",
+        )
+        reclaimed_standalone = reclaim_retired_workspaces(standalone_pool, standalone_ws_root)
+        if reclaimed_standalone or not standalone_1.is_dir() or resolve_git_head(linked_2) is None:
+            raise AssertionError(
+                f"Expected retired standalone owner #1 backing live mature #2 to survive reclamation: "
+                f"reclaimed={reclaimed_standalone!r}"
+            )
+        reclaimed_after_mature_evict = reclaim_retired_workspaces(
+            standalone_pool,
+            standalone_ws_root,
+            recent_mature_retention=0,
+        )
+        reclaimed_standalone_pass2 = reclaim_retired_workspaces(
+            standalone_pool,
+            standalone_ws_root,
+            recent_mature_retention=0,
+        )
+        if (
+            reclaimed_after_mature_evict != ["2"]
+            or reclaimed_standalone_pass2 != []
+            or not standalone_1.is_dir()
+            or resolve_node_snapshot_ref(standalone_pool, "2") is None
+        ):
+            raise AssertionError(
+                f"Expected retired standalone owner #1 holding reclaimed mature #2 snapshot ref to "
+                f"survive reclamation: pass1={reclaimed_after_mature_evict!r}, pass2={reclaimed_standalone_pass2!r}"
+            )
+        remove_directory_tree(standalone_session, ignore_errors=True)
+
+        # Verify a retired parent of a non-code mature milestone is reclaimed cleanly without leaking.
+        leak_check_ws = workspaces_dir / "95-retired-parent-of-reclaimed"
+        if not provision_workspace_checkout(base_repo, leak_check_ws):
+            raise AssertionError("Failed to provision retired parent for leak regression check.")
+        write_private_text(leak_check_ws / "leak_check.py", "LEAK = 1\n")
+        leak_parent_id = pool.add(
+            ExplorationItem(
+                name="Retired Parent Of Reclaimed",
+                description="Retired node referenced by a non-code mature milestone",
+                parent_exploration_ids=["0"],
+                provisioned_from_parent_id="0",
+                code_workspace_path=str(leak_check_ws),
+                status="retired",
+            ),
+            task_revision_number=1,
+            record_entry="## Retired Parent\n",
+        )
+        pool.add(
+            ExplorationItem(
+                name="Non Code Child Of Retired",
+                description="Non-code mature milestone referencing retired parent",
+                parent_exploration_ids=[leak_parent_id],
+                status="mature",
+            ),
+            task_revision_number=1,
+            record_entry="## Non Code Child\n",
+        )
+        reclaimed_leak = reclaim_retired_workspaces(
+            pool, workspaces_dir, recent_mature_retention=20
+        )
+        if leak_parent_id not in reclaimed_leak or leak_check_ws.exists():
+            raise AssertionError(
+                f"Expected retired parent #{leak_parent_id} of non-code mature milestone to be "
+                f"reclaimed cleanly without leaking: reclaimed={reclaimed_leak!r}"
             )
 
 

@@ -1111,11 +1111,14 @@ class WorkflowRunner:
             EXPLORATIONS_DIR_NAME,
             ExplorationPool,
         )
+        from forersi.workflow_runtimes.git_lineage import cleanup_deleted_session_git_refs
+        from forersi.workflow_runtimes.session_location import owns_native_harness_storage
         from forersi.workflow_runtimes.workspace_provisioning import (
             prune_git_common_dir,
             resolve_git_common_dir,
         )
 
+        owned_cleanup_targets: list[Path] = []
         external_git_common_dirs: set[Path] = set()
         for target_dir in cleanup_targets:
             harnesses_root = WorkflowRunner.harnesses_directory(target_dir)
@@ -1123,6 +1126,9 @@ class WorkflowRunner:
                 for harness_key, storage_dir in HARNESS_STORAGE_DIRS.items():
                     if (harnesses_root / storage_dir).is_dir():
                         runtime_classes.add(get_agent_runtime_class(harness_key))
+            if not owns_native_harness_storage(target_dir):
+                continue
+            owned_cleanup_targets.append(target_dir)
             if (target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
                 with suppress(OSError, ValueError):
                     for item in ExplorationPool(target_dir, read_only=True).list():
@@ -1132,12 +1138,6 @@ class WorkflowRunner:
                                 session_dir.resolve()
                             ):
                                 external_git_common_dirs.add(common)
-        for target_dir in cleanup_targets:
-            for runtime_class in runtime_classes:
-                await runtime_class.remove_workflow_storage(target_dir)
-        remove_directory_tree(session_dir)
-        for common_dir in external_git_common_dirs:
-            prune_git_common_dir(common_dir)
         cache_root = (
             Path(saved_cache_dir).expanduser().resolve()
             if isinstance(saved_cache_dir, str)
@@ -1145,7 +1145,20 @@ class WorkflowRunner:
             and is_directory_usable_for_cache(saved_cache_dir)
             else resolve_project_path(Path("./cache"))
         )
-        SharedCache(cache_root).prune_worktrees()
+        if owned_cleanup_targets:
+            cleanup_deleted_session_git_refs(
+                owned_cleanup_targets,
+                external_common_dirs=external_git_common_dirs,
+                cache_root=cache_root,
+            )
+        for target_dir in cleanup_targets:
+            for runtime_class in runtime_classes:
+                await runtime_class.remove_workflow_storage(target_dir)
+        remove_directory_tree(session_dir)
+        for common_dir in external_git_common_dirs:
+            prune_git_common_dir(common_dir)
+        if owned_cleanup_targets:
+            SharedCache(cache_root).prune_worktrees()
 
     # ------------------------------------------------------------------
     # Canonical session directory and process identity helpers

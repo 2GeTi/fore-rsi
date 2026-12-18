@@ -384,7 +384,9 @@ class AttachedCheckerSidecar:
             try:
                 if not spec.is_baseline and (spec.publish or spec.is_finish):
                     candidate = self.parent.exploration_pool.get(spec.item_id)
-                    verify_dir = await provision_verification_workspace(sub_wf, candidate)
+                    verify_dir = await provision_verification_workspace(
+                        sub_wf, candidate, target_pool=self.parent.exploration_pool
+                    )
                     if verify_dir is not None:
                         verify_dirs[spec.item_id] = verify_dir
                 review_started = monotonic()

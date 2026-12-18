@@ -1385,11 +1385,16 @@ def render_synthesis_reference_lines(
         if is_populated_checkout_directory(leaf.code_workspace_path):
             parts.append("代码可用" if is_zh else "live checkout")
         elif pool is not None and leaf.exploration_id is not None:
-            patch_path = pool.item_directory(leaf.exploration_id, leaf.name) / "workspace.patch"
-            if patch_path.is_file():
-                parts.append("仅补丁" if is_zh else "patch only")
-            elif not is_foundation_milestone(leaf):
-                parts.append("无独立代码" if is_zh else "no checkout")
+            from forersi.workflow_runtimes.git_lineage import resolve_node_snapshot_ref
+
+            if resolve_node_snapshot_ref(pool, leaf.exploration_id) is not None:
+                parts.append("Git 快照可重建" if is_zh else "git snapshot")
+            else:
+                patch_path = pool.item_directory(leaf.exploration_id, leaf.name) / "workspace.patch"
+                if patch_path.is_file():
+                    parts.append("仅补丁" if is_zh else "patch only")
+                elif not is_foundation_milestone(leaf):
+                    parts.append("无独立代码" if is_zh else "no checkout")
         return f", {', '.join(parts)}" if parts else ""
 
     out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]

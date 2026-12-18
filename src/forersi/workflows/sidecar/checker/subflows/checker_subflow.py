@@ -13,8 +13,10 @@ from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.session_monitor import summarize_session_agent_conversations
 from forersi.workflow_runtimes.task import Task, TaskRevision
+from forersi.workflow_runtimes.workspace_patches import provision_workspace_from_parent
 from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout,
+    provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
 
@@ -138,7 +140,9 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             bound_feedback: str | None = pending_feedback,
         ):
             verify_dir = (
-                await provision_verification_workspace(workflow, bound_cand)
+                await provision_verification_workspace(
+                    workflow, bound_cand, target_pool=target_pool
+                )
                 if bound_cand.exploration_id != BASELINE_ID
                 else None
             )
@@ -200,13 +204,30 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
 async def provision_verification_workspace(
     workflow: SidecarCheckerWorkflow,
     candidate: ExplorationItem,
+    *,
+    target_pool: ExplorationPool | None = None,
 ) -> Path | None:
-    """Clone `candidate.code_workspace_path` into `<sidecar>/workspaces/<n>-verify-node-<id>/`."""
-    if not candidate.code_workspace_path:
-        return None
-    source_workspace = Path(candidate.code_workspace_path).expanduser()
-    if not source_workspace.is_dir() or source_workspace.is_symlink():
-        return None
+    """Materialize `candidate`'s checkout (live or reclaimed Git snapshot) into `<sidecar>/workspaces/`."""
+    pool = target_pool if target_pool is not None else workflow.effective_target_pool()
+    read_only_source = pool.read_only if pool is not None else False
+    use_pool_provision = pool is not None and candidate.exploration_id is not None
+
+    live_source: Path | None = None
+    if not use_pool_provision:
+        if not candidate.code_workspace_path:
+            return None
+        raw_source = Path(candidate.code_workspace_path).expanduser()
+        if not raw_source.is_dir() or raw_source.is_symlink():
+            return None
+        live_source = raw_source.resolve()
+    elif not candidate.code_workspace_path:
+        assert pool is not None and candidate.exploration_id is not None
+        patch_candidate = (
+            pool.item_directory(candidate.exploration_id, candidate.name) / "workspace.patch"
+        )
+        if not patch_candidate.is_file():
+            return None
+
     workflow.checkpoint.verification_count += 1
     verification_index = workflow.checkpoint.verification_count
     candidate_id = candidate.exploration_id or "node"
@@ -215,9 +236,25 @@ async def provision_verification_workspace(
     ).resolve()
     if destination_workspace.exists():
         await asyncio.to_thread(remove_provisioned_workspace, destination_workspace)
-    provisioned = await asyncio.to_thread(
-        provision_workspace_checkout, source_workspace.resolve(), destination_workspace
-    )
+
+    if use_pool_provision:
+        assert pool is not None and candidate.exploration_id is not None
+        provisioned = await asyncio.to_thread(
+            provision_workspace_from_parent,
+            pool,
+            candidate.exploration_id,
+            destination_workspace,
+            overwrite_non_empty=True,
+            read_only_source=read_only_source,
+        )
+    else:
+        assert live_source is not None
+        clone_fn = (
+            provision_workspace_checkout_readonly
+            if read_only_source
+            else provision_workspace_checkout
+        )
+        provisioned = await asyncio.to_thread(clone_fn, live_source, destination_workspace)
     if not provisioned:
         await asyncio.to_thread(remove_provisioned_workspace, destination_workspace)
         return None
