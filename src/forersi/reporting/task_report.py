@@ -475,6 +475,10 @@ def build_metric_progress_rows(
             if isinstance(raw_settled, int | float | str) and raw_settled != ""
             else 0
         )
+        raw_mature = entry.get("mature_since_best")
+        mature_since = (
+            int(raw_mature) if isinstance(raw_mature, int | float | str) and raw_mature != "" else 0
+        )
         ref_val = entry.get("best_reference_value")
         ref_src = entry.get("best_reference_source")
         ref_vs_base = entry.get("best_reference_vs_baseline")
@@ -493,11 +497,18 @@ def build_metric_progress_rows(
             if best_vs_base:
                 parts.append(str(best_vs_base))
             if settled_since >= 3:
-                parts.append(
-                    f"此后 {settled_since} 个结项节点未刷新"
-                    if is_zh
-                    else f"unbeaten for {settled_since} nodes"
-                )
+                if is_zh:
+                    parts.append(
+                        f"此后 {settled_since} 个结项、{mature_since} 个成熟节点未刷新"
+                        if mature_since > 0
+                        else f"此后 {settled_since} 个结项节点未刷新"
+                    )
+                else:
+                    parts.append(
+                        f"unbeaten for {settled_since} settled / {mature_since} mature nodes"
+                        if mature_since > 0
+                        else f"unbeaten for {settled_since} nodes"
+                    )
             best_cell = f"{best_val_str} ({', '.join(parts)}{ref_suffix})"
         elif ref_val is not None and ref_src is not None:
             ref_val_str = format_report_metric_value(ref_val)

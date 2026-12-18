@@ -1510,6 +1510,9 @@ class ExplorationPool:
                 and item.reused_from is None
                 and item.status in ("mature", "retired")
             ]
+            mature_session_non_base_indices = [
+                idx for idx in settled_session_non_base_indices if items[idx].status == "mature"
+            ]
             status_by_id = {
                 item.exploration_id: item.status
                 for item in items
@@ -1604,16 +1607,23 @@ class ExplorationPool:
                     )
                 if best_obs is None:
                     settled_since_best = 0
+                    mature_since_best = 0
                 elif (
                     best_obs.exploration_id == BASELINE_ID
                     or items[best_obs.index].reused_from is not None
                 ):
                     settled_since_best = len(settled_session_non_base_indices)
+                    mature_since_best = len(mature_session_non_base_indices)
                 else:
                     best_key = completion_order_key(best_obs.index)
                     settled_since_best = sum(
                         1
                         for idx in settled_session_non_base_indices
+                        if idx != best_obs.index and completion_order_key(idx) > best_key
+                    )
+                    mature_since_best = sum(
+                        1
+                        for idx in mature_session_non_base_indices
                         if idx != best_obs.index and completion_order_key(idx) > best_key
                     )
                 row: dict[str, object] = {
@@ -1636,6 +1646,7 @@ class ExplorationPool:
                     "best_source": best_source,
                     "best_vs_baseline": best_vs_baseline,
                     "settled_since_best": settled_since_best,
+                    "mature_since_best": mature_since_best,
                     "best_reference_value": best_ref_value,
                     "best_reference_source": best_ref_source,
                     "best_reference_vs_baseline": best_ref_vs_baseline,
