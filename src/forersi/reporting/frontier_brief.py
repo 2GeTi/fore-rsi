@@ -47,12 +47,47 @@ from . import (
     relative_improvement_percent,
 )
 
-__all__ = ["FRONTIER_BRIEF_FILENAME", "write_frontier_brief"]
+__all__ = [
+    "FRONTIER_BRIEF_FILENAME",
+    "MATURE_ARCHIVE_FILENAME",
+    "write_frontier_brief",
+]
 
 FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
-MAX_FRONTIER_ACTIVE_ITEMS = 32
-MAX_FRONTIER_RECENT_SETTLED = 12
-MAX_FRONTIER_KNOWLEDGE_ENTRIES = 16
+MATURE_ARCHIVE_FILENAME = "mature_archive.md"
+MAX_FRONTIER_BRIEF_BYTES = 16_384
+MAX_FRONTIER_CATALOG_ITEMS = 16
+MAX_FRONTIER_MATURE_UNBOUNDED = 24
+MAX_FRONTIER_MATURE_CAPPED = 14
+MAX_FRONTIER_GRAPH_NODES = 40
+MAX_FRONTIER_GRAPH_LINES = 40
+MIN_FOLDED_CHAIN_INTERIOR = 5
+MAX_FRONTIER_ACTIVE_ITEMS = 12
+MAX_FRONTIER_RECENT_SETTLED = 8
+MAX_FRONTIER_PINNED_LEADERS = 6
+MAX_FRONTIER_UNMERGED_LEAVES = 10
+MAX_FRONTIER_REFERENCE_LEADERS = 6
+MAX_FRONTIER_SYNTHESIS_ATTEMPTS = 8
+MAX_FRONTIER_KNOWLEDGE_ENTRIES = 10
+
+
+@dataclass(frozen=True)
+class BriefBudgetProfile:
+    """Section sizing limits used to fit `frontier_brief.md` inside `MAX_FRONTIER_BRIEF_BYTES`."""
+
+    catalog_limit: int
+    graph_line_limit: int
+    mature_limit: int
+    mature_desc_chars: int
+    mature_metrics_chars: int
+    active_limit: int
+    active_desc_chars: int
+    settled_limit: int
+    settled_note_chars: int
+    include_synthesis: bool
+    include_shared: bool
+    kb_limit: int
+    goal_max_chars: int | None = None
 
 
 @dataclass(frozen=True)
@@ -120,125 +155,6 @@ def write_frontier_brief(
         usage=usage,
         is_zh=is_zh,
     )
-    if is_zh:
-        lines: list[str] = [
-            "# 会话前沿简报",
-            "",
-            f"目标：{goal.strip()}",
-            (
-                f"探索池汇总：共 {len(resolved_items)} 个节点"
-                f"（成熟 {counts['mature']}、在途 {active_count}、"
-                f"未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
-            ),
-            "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、成熟代码目录 `workspaces/<id>-<slug>/`、共享脚手架 `shared/`、分类知识库 `knowledge_base/`（直接用文件工具或 `git diff` 按需读取）。",
-        ]
-        if budget_line:
-            lines.append(budget_line)
-        if outcome:
-            lines.append(f"当前状态：{compact_report_cell(outcome, max_chars=180)}")
-        lines.append("")
-    else:
-        lines = [
-            "# Session Frontier Brief",
-            "",
-            f"Goal: {goal.strip()}",
-            (
-                f"Pool summary: {len(resolved_items)} total "
-                f"({counts['mature']} mature, {active_count} active, "
-                f"{counts['retired']} retired, {counts['rejected']} rejected)"
-            ),
-            "Directory layout: node records `explorations/<id>-<slug>/record.md`, mature checkouts `workspaces/<id>-<slug>/`, shared tools `shared/`, knowledge base `knowledge_base/` (inspect directly via file tools or `git diff`).",
-        ]
-        if budget_line:
-            lines.append(budget_line)
-        if outcome:
-            lines.append(f"Outcome: {compact_report_cell(outcome, max_chars=180)}")
-        lines.append("")
-
-    if catalog:
-        lines.append("## 核心指标进展" if is_zh else "## Metric Progress")
-        lines.append("")
-        for entry in catalog:
-            unit = str(entry["unit"])
-            bval = entry.get("baseline_value")
-            bsrc = entry.get("baseline_source")
-            best_val = entry.get("best_value")
-            best_src = entry.get("best_source")
-            best_vs_base = entry.get("best_vs_baseline")
-            raw_settled = entry.get("settled_since_best")
-            settled_since = (
-                int(raw_settled)
-                if isinstance(raw_settled, int | float | str) and raw_settled != ""
-                else 0
-            )
-            raw_mature = entry.get("mature_since_best")
-            mature_since = (
-                int(raw_mature)
-                if isinstance(raw_mature, int | float | str) and raw_mature != ""
-                else 0
-            )
-            ref_val = entry.get("best_reference_value")
-            ref_src = entry.get("best_reference_source")
-            ref_vs_base = entry.get("best_reference_vs_baseline")
-            if is_zh:
-                dir_note = "越高越好" if entry["direction"] == "higher" else "越低越好"
-                base_note = f"{bval} {unit}（{bsrc}）".strip() if bval is not None else "待 #0 实验"
-                ref_clause = ""
-                if ref_val is not None and ref_src is not None:
-                    ref_delta = f"，较基线 {ref_vs_base}" if ref_vs_base else ""
-                    ref_clause = (
-                        f"；另有快筛待全量转正 {ref_val} {unit}".strip()
-                        + f"（{ref_src}{ref_delta}）"
-                    )
-                if best_val is not None and best_src is not None:
-                    delta_clause = f"，较基线 {best_vs_base}" if best_vs_base else ""
-                    if settled_since >= 3:
-                        streak_clause = (
-                            f"，此后 {settled_since} 个结项、{mature_since} 个成熟节点未刷新"
-                            if mature_since > 0
-                            else f"，此后 {settled_since} 个结项节点未刷新"
-                        )
-                    else:
-                        streak_clause = ""
-                    best_note = (
-                        f"{best_val} {unit}（{best_src}{delta_clause}{streak_clause}）".strip()
-                        + ref_clause
-                    )
-                else:
-                    best_note = "暂无有效实验结果" + ref_clause
-                lines.append(
-                    f"- `{entry['condition']} / {entry['metric']}`（{unit}，{dir_note}）："
-                    f"初始基线 {base_note} | 当前最强 {best_note}"
-                )
-            else:
-                base_note = f"{bval} {unit} ({bsrc})".strip() if bval is not None else "pending #0"
-                ref_clause = ""
-                if ref_val is not None and ref_src is not None:
-                    ref_delta = f", {ref_vs_base} vs baseline" if ref_vs_base else ""
-                    ref_clause = (
-                        f"; unverified reference {ref_val} {unit}".strip()
-                        + f" ({ref_src}{ref_delta})"
-                    )
-                if best_val is not None and best_src is not None:
-                    delta_clause = f", {best_vs_base} vs baseline" if best_vs_base else ""
-                    mature_clause = f", {mature_since} mature" if mature_since > 0 else ""
-                    streak_clause = (
-                        f", unbeaten across {settled_since} subsequent settled nodes{mature_clause}"
-                        if settled_since >= 3
-                        else ""
-                    )
-                    best_note = (
-                        f"{best_val} {unit} ({best_src}{delta_clause}{streak_clause})".strip()
-                        + ref_clause
-                    )
-                else:
-                    best_note = "no valid run yet" + ref_clause
-                lines.append(
-                    f"- `{entry['condition']} / {entry['metric']}` ({unit}, {entry['direction']} is better): "
-                    f"Baseline {base_note} | Strongest {best_note}"
-                )
-        lines.append("")
-
     valid_leader_ids = {
         norm
         for entry in catalog
@@ -255,216 +171,42 @@ def write_frontier_brief(
         and norm not in valid_leader_ids
     }
     catalog_leader_ids = valid_leader_ids | reference_leader_ids
-    lineage_lines = render_frontier_lineage_graph(
-        resolved_items,
-        ancestors_by_id=ancestors_by_id,
-        pareto_ids=metrics.pareto_ids,
-        leader_ids=valid_leader_ids,
-        reference_leader_ids=reference_leader_ids,
-        is_zh=is_zh,
+
+    baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
+    non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
+
+    def mature_sort_key(
+        it: ExplorationItem,
+    ) -> tuple[int, int, int, float, float, int, float, int]:
+        eid = it.exploration_id or ""
+        node_metrics = metrics.by_node.get(eid)
+        gains = [g for g, _ in node_metrics.gains] if node_metrics is not None else []
+        is_frontier = int(eid in metrics.pareto_ids or bool(it.adopted_conditions))
+        is_foundation = int(is_foundation_milestone(it))
+        no_regression = int((bool(gains) and min(gains) >= -0.5) or not gains)
+        mean_g = sum(gains) / len(gains) if gains else (0.0 if is_foundation else float("-inf"))
+        min_g = min(gains) if gains else (0.0 if is_foundation else float("-inf"))
+        cov = len(node_metrics.oriented) if node_metrics is not None else 0
+        max_g = max(gains) if gains else (0.0 if is_foundation else float("-inf"))
+        num_id = int(eid) if eid.isdecimal() else -1
+        return (is_frontier, is_foundation, no_regression, mean_g, min_g, cov, max_g, num_id)
+
+    selected_mature = [
+        *baseline_nodes,
+        *sorted(non_baseline, key=mature_sort_key, reverse=True),
+    ]
+    ranked_mature_ids = tuple(
+        item.exploration_id for item in selected_mature if item.exploration_id is not None
     )
-    if lineage_lines:
-        lines.extend(lineage_lines)
-
-    if mature_items:
-        baseline_nodes = [item for item in mature_items if item.exploration_id == BASELINE_ID]
-        non_baseline = [item for item in mature_items if item.exploration_id != BASELINE_ID]
-
-        def mature_sort_key(
-            it: ExplorationItem,
-        ) -> tuple[int, int, int, float, float, int, float, int]:
-            eid = it.exploration_id or ""
-            node_metrics = metrics.by_node.get(eid)
-            gains = [g for g, _ in node_metrics.gains] if node_metrics is not None else []
-            is_frontier = int(eid in metrics.pareto_ids or bool(it.adopted_conditions))
-            is_foundation = int(is_foundation_milestone(it))
-            no_regression = int((bool(gains) and min(gains) >= -0.5) or not gains)
-            mean_g = sum(gains) / len(gains) if gains else (0.0 if is_foundation else float("-inf"))
-            min_g = min(gains) if gains else (0.0 if is_foundation else float("-inf"))
-            cov = len(node_metrics.oriented) if node_metrics is not None else 0
-            max_g = max(gains) if gains else (0.0 if is_foundation else float("-inf"))
-            num_id = int(eid) if eid.isdecimal() else -1
-            return (is_frontier, is_foundation, no_regression, mean_g, min_g, cov, max_g, num_id)
-
-        selected_mature = [
-            *baseline_nodes,
-            *sorted(non_baseline, key=mature_sort_key, reverse=True),
-        ]
-        lines.append(
-            f"## 成熟节点（全量 {len(selected_mature)} 个）"
-            if is_zh
-            else f"## Mature Nodes ({len(selected_mature)} total)"
-        )
-        lines.append("")
-        for item in selected_mature:
-            eid = item.exploration_id or ""
-            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
-                "根节点" if is_zh else "root"
-            )
-            badges: list[str] = []
-            if eid in metrics.pareto_ids:
-                badges.append("Pareto")
-            if item.adopted_conditions:
-                badges.append(
-                    f"已采纳: {', '.join(item.adopted_conditions)}"
-                    if is_zh
-                    else f"adopted: {', '.join(item.adopted_conditions)}"
-                )
-            elif is_foundation_milestone(item):
-                badges.append("里程碑" if is_zh else "milestone")
-            badge_str = f" [{' | '.join(badges)}]" if badges else ""
-            metrics_text = format_mature_brief_metrics(
-                eid,
-                item=item,
-                metrics=metrics,
-                is_zh=is_zh,
-            )
-            brief_desc = compact_report_cell(
-                item.analysis_summary or item.description, max_chars=150
-            )
-            rel_record = (
-                pool.item_directory(eid, item.name).relative_to(directory)
-                / EXPLORATION_RECORD_FILENAME
-            )
-            ws_label = ""
-            if is_populated_checkout_directory(item.code_workspace_path):
-                assert item.code_workspace_path is not None
-                ws_path = Path(item.code_workspace_path)
-                rel_ws = (
-                    ws_path.relative_to(directory).as_posix()
-                    if ws_path.is_relative_to(directory)
-                    else ws_path.as_posix()
-                )
-                ws_label = f" | code: `{rel_ws}`"
-            else:
-                patch_path = pool.item_directory(eid, item.name) / "workspace.patch"
-                if patch_path.is_file():
-                    ws_label = f" | patch: `{patch_path.relative_to(directory).as_posix()}`"
-            parent_lbl = f"{'父节点' if is_zh else 'parents'}: {parents}"
-            lines.append(
-                f"- `#{eid}` {item.name} ({parent_lbl}){badge_str}: "
-                f"{compact_report_cell(metrics_text, max_chars=150)}; {brief_desc} "
-                f"[record: `{rel_record.as_posix()}`{ws_label}]"
-            )
-        lines.append("")
-
     active_items = [item for item in resolved_items if item.status in ACTIVE_EXPLORATION_STATUSES]
     clean_focuses = [f.strip() for f in selecting_focuses if f and f.strip()]
-    if active_items or clean_focuses:
-        lines.append("## 在途活跃分支" if is_zh else "## Live In-Flight Branches")
-        lines.append("")
-        for item in active_items[-MAX_FRONTIER_ACTIVE_ITEMS:]:
-            eid = item.exploration_id or ""
-            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
-                "根节点" if is_zh else "root"
-            )
-            owner = item.explorer_name or item.workgroup_name or "unassigned"
-            lookahead_note = ""
-            if item.prior_stage_evaluations and is_populated_checkout_directory(
-                item.code_workspace_path
-            ):
-                assert item.code_workspace_path is not None
-                latest_stage = item.prior_stage_evaluations[-1]
-                measured_stage_vals = [
-                    f"{m.condition}/{m.metric}={m.value:g} {m.unit}".strip()
-                    for m in latest_stage.measurements
-                    if m.value is not None
-                ]
-                stage_vals = "; ".join(measured_stage_vals[:3])
-                ws_p = Path(item.code_workspace_path)
-                rel_ws = (
-                    ws_p.relative_to(directory).as_posix()
-                    if ws_p.is_relative_to(directory)
-                    else ws_p.as_posix()
-                )
-                lookahead_lbl = (
-                    f"阶段{latest_stage.stage}已筛查可前瞻分支"
-                    if is_zh
-                    else f"lookahead stage {latest_stage.stage}"
-                )
-                lookahead_note = f" [{lookahead_lbl}{f': {stage_vals}' if stage_vals else ''} | code: `{rel_ws}`]"
-            lines.append(
-                f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}){lookahead_note}: "
-                f"{compact_report_cell(item.description, max_chars=140)}"
-            )
-        focus_tag = "选方向调研中" if is_zh else "selecting direction"
-        for focus_entry in clean_focuses:
-            lines.append(f"- [{focus_tag}] {compact_report_cell(focus_entry, max_chars=180)}")
-        lines.append("")
-
     settled_items = [
         item
         for item in resolved_items
         if item.status in ("retired", "rejected") and item.exploration_id is not None
     ]
-    if settled_items:
-        recent_settled = settled_items[-MAX_FRONTIER_RECENT_SETTLED:]
-        recent_ids = {item.exploration_id for item in recent_settled}
-        pinned_leaders = [
-            item
-            for item in settled_items
-            if item.exploration_id in catalog_leader_ids and item.exploration_id not in recent_ids
-        ]
-        displayed_settled = [*pinned_leaders, *recent_settled]
-        lines.append(
-            f"## 最近结项与驳回分支（显示 {len(displayed_settled)} / {len(settled_items)}）"
-            if is_zh
-            else f"## Recent Retired / Rejected Attempts (showing {len(displayed_settled)} of {len(settled_items)})"
-        )
-        lines.append("")
-        for item in reversed(displayed_settled):
-            eid = item.exploration_id or ""
-            parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
-                "根节点" if is_zh else "root"
-            )
-            leader_badge = ""
-            if eid in catalog_leader_ids:
-                rel_rec = (
-                    pool.item_directory(eid, item.name).relative_to(directory)
-                    / EXPLORATION_RECORD_FILENAME
-                )
-                code_hint = ""
-                if is_populated_checkout_directory(item.code_workspace_path):
-                    assert item.code_workspace_path is not None
-                    ws_p = Path(item.code_workspace_path)
-                    rel_ws = (
-                        ws_p.relative_to(directory).as_posix()
-                        if ws_p.is_relative_to(directory)
-                        else ws_p.as_posix()
-                    )
-                    code_hint = f" | code: `{rel_ws}`"
-                else:
-                    patch_p = pool.item_directory(eid, item.name) / "workspace.patch"
-                    if patch_p.is_file():
-                        code_hint = f" | patch: `{patch_p.relative_to(directory).as_posix()}`"
-                if eid in valid_leader_ids:
-                    leader_tag = "单项最强纪录" if is_zh else "metric leader"
-                else:
-                    leader_tag = "快筛领先待转正" if is_zh else "reference leader (needs valid)"
-                leader_badge = f" [{leader_tag} | record: `{rel_rec.as_posix()}`{code_hint}]"
-            elif item.status == "retired" and not item.measurements and item.checker_name is None:
-                unverified_tag = "未复核单方退役" if is_zh else "unverified self-retirement"
-                leader_badge = f" [{unverified_tag}]"
-            note = (
-                item.experiment_summary
-                or item.analysis_summary
-                or item.branch_stop_reason
-                or item.description
-            )
-            lines.append(
-                f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}){leader_badge}: "
-                f"{compact_report_cell(note, max_chars=160)}"
-            )
-        if len(settled_items) > len(displayed_settled):
-            omitted = len(settled_items) - len(displayed_settled)
-            lines.append(
-                f"- （其余 {omitted} 个较早结项节点已折叠；可按目录约定查看 `explorations/<id>-<slug>/record.md` 或 `report.md`。）"
-                if is_zh
-                else f"- ({omitted} older settled nodes omitted; inspect `explorations/<id>-<slug>/record.md` or `report.md` on demand.)"
-            )
-        lines.append("")
-
-    synthesis_lines = render_synthesis_reference_lines(
+    resolved_kb = knowledge_base if knowledge_base is not None else KnowledgeBase(directory)
+    full_synthesis_lines = render_synthesis_reference_lines(
         resolved_items,
         mature_items=mature_items,
         leader_ids=valid_leader_ids,
@@ -473,26 +215,547 @@ def write_frontier_brief(
         pool=pool,
         is_zh=is_zh,
     )
-    if synthesis_lines:
-        lines.extend(synthesis_lines)
-
-    shared_infra_lines = render_shared_infrastructure_lines(
+    full_shared_lines = render_shared_infrastructure_lines(
         directory,
         is_zh=is_zh,
     )
-    if shared_infra_lines:
-        lines.extend(shared_infra_lines)
 
-    resolved_kb = knowledge_base if knowledge_base is not None else KnowledgeBase(directory)
-    kb_lines = render_knowledge_digest_lines(
-        resolved_kb,
-        session_directory=directory,
-        is_zh=is_zh,
+    def format_mature_bullet(
+        item: ExplorationItem,
+        *,
+        max_metrics_chars: int,
+        max_desc_chars: int,
+    ) -> str:
+        eid = item.exploration_id or ""
+        parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
+            "根节点" if is_zh else "root"
+        )
+        badges: list[str] = []
+        if eid in metrics.pareto_ids:
+            badges.append("Pareto")
+        if item.adopted_conditions:
+            badges.append(
+                f"已采纳: {', '.join(item.adopted_conditions)}"
+                if is_zh
+                else f"adopted: {', '.join(item.adopted_conditions)}"
+            )
+        elif is_foundation_milestone(item):
+            badges.append("里程碑" if is_zh else "milestone")
+        badge_str = f" [{' | '.join(badges)}]" if badges else ""
+        metrics_text = format_mature_brief_metrics(
+            eid,
+            item=item,
+            metrics=metrics,
+            is_zh=is_zh,
+        )
+        brief_desc = compact_report_cell(
+            item.analysis_summary or item.description, max_chars=max_desc_chars
+        )
+        rel_record = (
+            pool.item_directory(eid, item.name).relative_to(directory) / EXPLORATION_RECORD_FILENAME
+        )
+        ws_label = ""
+        if is_populated_checkout_directory(item.code_workspace_path):
+            assert item.code_workspace_path is not None
+            ws_path = Path(item.code_workspace_path)
+            rel_ws = (
+                ws_path.relative_to(directory).as_posix()
+                if ws_path.is_relative_to(directory)
+                else ws_path.as_posix()
+            )
+            ws_label = f" | code: `{rel_ws}`"
+        else:
+            patch_path = pool.item_directory(eid, item.name) / "workspace.patch"
+            if patch_path.is_file():
+                ws_label = f" | patch: `{patch_path.relative_to(directory).as_posix()}`"
+        parent_lbl = f"{'父节点' if is_zh else 'parents'}: {parents}"
+        return (
+            f"- `#{eid}` {item.name} ({parent_lbl}){badge_str}: "
+            f"{compact_report_cell(metrics_text, max_chars=max_metrics_chars)}; {brief_desc} "
+            f"[record: `{rel_record.as_posix()}`{ws_label}]"
+        )
+
+    def render_for_profile(profile: BriefBudgetProfile) -> tuple[str, bool]:
+        goal_text = (
+            compact_report_cell(goal.strip(), max_chars=profile.goal_max_chars)
+            if profile.goal_max_chars is not None
+            else goal.strip()
+        )
+        if is_zh:
+            lines: list[str] = [
+                "# 会话前沿简报",
+                "",
+                f"目标：{goal_text}",
+                (
+                    f"探索池汇总：共 {len(resolved_items)} 个节点"
+                    f"（成熟 {counts['mature']}、在途 {active_count}、"
+                    f"未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
+                ),
+                "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、成熟代码目录 `workspaces/<id>-<slug>/`、共享脚手架 `shared/`、分类知识库 `knowledge_base/`（直接用文件工具或 `git diff` 按需读取）。",
+            ]
+            if budget_line:
+                lines.append(budget_line)
+            if outcome:
+                lines.append(f"当前状态：{compact_report_cell(outcome, max_chars=180)}")
+            lines.append("")
+        else:
+            lines = [
+                "# Session Frontier Brief",
+                "",
+                f"Goal: {goal_text}",
+                (
+                    f"Pool summary: {len(resolved_items)} total "
+                    f"({counts['mature']} mature, {active_count} active, "
+                    f"{counts['retired']} retired, {counts['rejected']} rejected)"
+                ),
+                "Directory layout: node records `explorations/<id>-<slug>/record.md`, mature checkouts `workspaces/<id>-<slug>/`, shared tools `shared/`, knowledge base `knowledge_base/` (inspect directly via file tools or `git diff`).",
+            ]
+            if budget_line:
+                lines.append(budget_line)
+            if outcome:
+                lines.append(f"Outcome: {compact_report_cell(outcome, max_chars=180)}")
+            lines.append("")
+
+        if catalog:
+            lines.append("## 核心指标进展" if is_zh else "## Metric Progress")
+            lines.append("")
+            shown_catalog = catalog[: profile.catalog_limit]
+            for entry in shown_catalog:
+                unit = str(entry["unit"])
+                bval = entry.get("baseline_value")
+                bsrc = entry.get("baseline_source")
+                best_val = entry.get("best_value")
+                best_src = entry.get("best_source")
+                best_vs_base = entry.get("best_vs_baseline")
+                raw_settled = entry.get("settled_since_best")
+                settled_since = (
+                    int(raw_settled)
+                    if isinstance(raw_settled, int | float | str) and raw_settled != ""
+                    else 0
+                )
+                raw_mature = entry.get("mature_since_best")
+                mature_since = (
+                    int(raw_mature)
+                    if isinstance(raw_mature, int | float | str) and raw_mature != ""
+                    else 0
+                )
+                ref_val = entry.get("best_reference_value")
+                ref_src = entry.get("best_reference_source")
+                ref_vs_base = entry.get("best_reference_vs_baseline")
+                if is_zh:
+                    dir_note = "越高越好" if entry["direction"] == "higher" else "越低越好"
+                    base_note = (
+                        f"{bval} {unit}（{bsrc}）".strip() if bval is not None else "待 #0 实验"
+                    )
+                    ref_clause = ""
+                    if ref_val is not None and ref_src is not None:
+                        ref_delta = f"，较基线 {ref_vs_base}" if ref_vs_base else ""
+                        ref_clause = (
+                            f"；另有快筛待全量转正 {ref_val} {unit}".strip()
+                            + f"（{ref_src}{ref_delta}）"
+                        )
+                    if best_val is not None and best_src is not None:
+                        delta_clause = f"，较基线 {best_vs_base}" if best_vs_base else ""
+                        if settled_since >= 3:
+                            streak_clause = (
+                                f"，此后 {settled_since} 个结项、{mature_since} 个成熟节点未刷新"
+                                if mature_since > 0
+                                else f"，此后 {settled_since} 个结项节点未刷新"
+                            )
+                        else:
+                            streak_clause = ""
+                        best_note = (
+                            f"{best_val} {unit}（{best_src}{delta_clause}{streak_clause}）".strip()
+                            + ref_clause
+                        )
+                    else:
+                        best_note = "暂无有效实验结果" + ref_clause
+                    lines.append(
+                        f"- `{entry['condition']} / {entry['metric']}`（{unit}，{dir_note}）："
+                        f"初始基线 {base_note} | 当前最强 {best_note}"
+                    )
+                else:
+                    base_note = (
+                        f"{bval} {unit} ({bsrc})".strip() if bval is not None else "pending #0"
+                    )
+                    ref_clause = ""
+                    if ref_val is not None and ref_src is not None:
+                        ref_delta = f", {ref_vs_base} vs baseline" if ref_vs_base else ""
+                        ref_clause = (
+                            f"; unverified reference {ref_val} {unit}".strip()
+                            + f" ({ref_src}{ref_delta})"
+                        )
+                    if best_val is not None and best_src is not None:
+                        delta_clause = f", {best_vs_base} vs baseline" if best_vs_base else ""
+                        mature_clause = f", {mature_since} mature" if mature_since > 0 else ""
+                        streak_clause = (
+                            f", unbeaten across {settled_since} subsequent settled nodes{mature_clause}"
+                            if settled_since >= 3
+                            else ""
+                        )
+                        best_note = (
+                            f"{best_val} {unit} ({best_src}{delta_clause}{streak_clause})".strip()
+                            + ref_clause
+                        )
+                    else:
+                        best_note = "no valid run yet" + ref_clause
+                    lines.append(
+                        f"- `{entry['condition']} / {entry['metric']}` ({unit}, {entry['direction']} is better): "
+                        f"Baseline {base_note} | Strongest {best_note}"
+                    )
+            if len(catalog) > len(shown_catalog):
+                omitted_metrics = len(catalog) - len(shown_catalog)
+                lines.append(
+                    f"- （其余 {omitted_metrics} 项指标已折叠，完整结果详见 `report.md` 与 `explorations/lineage.sqlite3`。）"
+                    if is_zh
+                    else f"- ({omitted_metrics} more metrics omitted; see `report.md` and `explorations/lineage.sqlite3`.)"
+                )
+            lines.append("")
+
+        lineage_lines = render_frontier_lineage_graph(
+            resolved_items,
+            ancestors_by_id=ancestors_by_id,
+            pareto_ids=metrics.pareto_ids,
+            leader_ids=valid_leader_ids,
+            reference_leader_ids=reference_leader_ids,
+            ranked_mature_ids=ranked_mature_ids,
+            is_zh=is_zh,
+            max_tree_lines=profile.graph_line_limit,
+        )
+        if lineage_lines:
+            lines.extend(lineage_lines)
+
+        truncated_mature = len(selected_mature) > profile.mature_limit
+        if selected_mature:
+            displayed_mature = selected_mature[: profile.mature_limit]
+            if truncated_mature:
+                lines.append(
+                    f"## 成熟节点（精选 {len(displayed_mature)} / {len(selected_mature)} 个）"
+                    if is_zh
+                    else f"## Mature Nodes (top {len(displayed_mature)} of {len(selected_mature)})"
+                )
+            else:
+                lines.append(
+                    f"## 成熟节点（全量 {len(selected_mature)} 个）"
+                    if is_zh
+                    else f"## Mature Nodes ({len(selected_mature)} total)"
+                )
+            lines.append("")
+            for item in displayed_mature:
+                lines.append(
+                    format_mature_bullet(
+                        item,
+                        max_metrics_chars=profile.mature_metrics_chars,
+                        max_desc_chars=profile.mature_desc_chars,
+                    )
+                )
+            if truncated_mature:
+                omitted_mature = len(selected_mature) - len(displayed_mature)
+                lines.append(
+                    f"- （其余 {omitted_mature} 个成熟节点已归档至 `explorations/{MATURE_ARCHIVE_FILENAME}`，完整记录见 `explorations/lineage.sqlite3`。）"
+                    if is_zh
+                    else f"- ({omitted_mature} more mature nodes archived in `explorations/{MATURE_ARCHIVE_FILENAME}`; query `explorations/lineage.sqlite3` for full history.)"
+                )
+            lines.append("")
+
+        if active_items or clean_focuses:
+            lines.append("## 在途活跃分支" if is_zh else "## Live In-Flight Branches")
+            lines.append("")
+            shown_active = active_items[-profile.active_limit :] if profile.active_limit > 0 else []
+            for item in shown_active:
+                eid = item.exploration_id or ""
+                parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
+                    "根节点" if is_zh else "root"
+                )
+                owner = item.explorer_name or item.workgroup_name or "unassigned"
+                lookahead_note = ""
+                if item.prior_stage_evaluations and is_populated_checkout_directory(
+                    item.code_workspace_path
+                ):
+                    assert item.code_workspace_path is not None
+                    latest_stage = item.prior_stage_evaluations[-1]
+                    measured_stage_vals = [
+                        f"{m.condition}/{m.metric}={m.value:g} {m.unit}".strip()
+                        for m in latest_stage.measurements
+                        if m.value is not None
+                    ]
+                    stage_vals = "; ".join(measured_stage_vals[:3])
+                    ws_p = Path(item.code_workspace_path)
+                    rel_ws = (
+                        ws_p.relative_to(directory).as_posix()
+                        if ws_p.is_relative_to(directory)
+                        else ws_p.as_posix()
+                    )
+                    lookahead_lbl = (
+                        f"阶段{latest_stage.stage}已筛查可前瞻分支"
+                        if is_zh
+                        else f"lookahead stage {latest_stage.stage}"
+                    )
+                    lookahead_note = f" [{lookahead_lbl}{f': {stage_vals}' if stage_vals else ''} | code: `{rel_ws}`]"
+                lines.append(
+                    f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}){lookahead_note}: "
+                    f"{compact_report_cell(item.description, max_chars=profile.active_desc_chars)}"
+                )
+            if len(active_items) > len(shown_active):
+                omitted_active = len(active_items) - len(shown_active)
+                lines.append(
+                    f"- （其余 {omitted_active} 个在途分支详见 `explorations/lineage.sqlite3`。）"
+                    if is_zh
+                    else f"- ({omitted_active} earlier active branches omitted; see `explorations/lineage.sqlite3`.)"
+                )
+            focus_tag = "选方向调研中" if is_zh else "selecting direction"
+            for focus_entry in clean_focuses[:6]:
+                lines.append(f"- [{focus_tag}] {compact_report_cell(focus_entry, max_chars=160)}")
+            lines.append("")
+
+        if settled_items and profile.settled_limit > 0:
+            recent_settled = settled_items[-profile.settled_limit :]
+            recent_ids = {item.exploration_id for item in recent_settled}
+            pinned_leaders = [
+                item
+                for item in settled_items
+                if item.exploration_id in catalog_leader_ids
+                and item.exploration_id not in recent_ids
+            ][-MAX_FRONTIER_PINNED_LEADERS:]
+            displayed_settled = [*pinned_leaders, *recent_settled]
+            lines.append(
+                f"## 最近结项与驳回分支（显示 {len(displayed_settled)} / {len(settled_items)}）"
+                if is_zh
+                else f"## Recent Retired / Rejected Attempts (showing {len(displayed_settled)} of {len(settled_items)})"
+            )
+            lines.append("")
+            for item in reversed(displayed_settled):
+                eid = item.exploration_id or ""
+                parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
+                    "根节点" if is_zh else "root"
+                )
+                leader_badge = ""
+                if eid in catalog_leader_ids:
+                    rel_rec = (
+                        pool.item_directory(eid, item.name).relative_to(directory)
+                        / EXPLORATION_RECORD_FILENAME
+                    )
+                    code_hint = ""
+                    if is_populated_checkout_directory(item.code_workspace_path):
+                        assert item.code_workspace_path is not None
+                        ws_p = Path(item.code_workspace_path)
+                        rel_ws = (
+                            ws_p.relative_to(directory).as_posix()
+                            if ws_p.is_relative_to(directory)
+                            else ws_p.as_posix()
+                        )
+                        code_hint = f" | code: `{rel_ws}`"
+                    else:
+                        patch_p = pool.item_directory(eid, item.name) / "workspace.patch"
+                        if patch_p.is_file():
+                            code_hint = f" | patch: `{patch_p.relative_to(directory).as_posix()}`"
+                    if eid in valid_leader_ids:
+                        leader_tag = "单项最强纪录" if is_zh else "metric leader"
+                    else:
+                        leader_tag = "快筛领先待转正" if is_zh else "reference leader (needs valid)"
+                    leader_badge = f" [{leader_tag} | record: `{rel_rec.as_posix()}`{code_hint}]"
+                elif (
+                    item.status == "retired" and not item.measurements and item.checker_name is None
+                ):
+                    unverified_tag = "未复核单方退役" if is_zh else "unverified self-retirement"
+                    leader_badge = f" [{unverified_tag}]"
+                note = (
+                    item.experiment_summary
+                    or item.analysis_summary
+                    or item.branch_stop_reason
+                    or item.description
+                )
+                lines.append(
+                    f"- `#{eid}` {item.name} (`{item.status}`, {'父节点' if is_zh else 'parents'}: {parents}){leader_badge}: "
+                    f"{compact_report_cell(note, max_chars=profile.settled_note_chars)}"
+                )
+            if len(settled_items) > len(displayed_settled):
+                omitted = len(settled_items) - len(displayed_settled)
+                lines.append(
+                    f"- （其余 {omitted} 个较早结项节点已折叠；可按目录约定查看 `explorations/<id>-<slug>/record.md` 或 `report.md`。）"
+                    if is_zh
+                    else f"- ({omitted} older settled nodes omitted; inspect `explorations/<id>-<slug>/record.md` or `report.md` on demand.)"
+                )
+            lines.append("")
+        elif settled_items:
+            lines.append(
+                f"（共 {len(settled_items)} 个结项/驳回分支已折叠，详见 `report.md` 与 `explorations/lineage.sqlite3`。）"
+                if is_zh
+                else f"({len(settled_items)} retired/rejected branches omitted; see `report.md` and `explorations/lineage.sqlite3`.)"
+            )
+            lines.append("")
+
+        if full_synthesis_lines and profile.include_synthesis:
+            lines.extend(full_synthesis_lines)
+        if full_shared_lines:
+            if profile.include_shared:
+                lines.extend(full_shared_lines)
+            else:
+                lines.append(
+                    "（共享工具与脚手架索引详见 `shared/`。）"
+                    if is_zh
+                    else "(Shared infrastructure index omitted to stay compact; inspect `shared/` directly.)"
+                )
+                lines.append("")
+
+        kb_lines = render_knowledge_digest_lines(
+            resolved_kb,
+            session_directory=directory,
+            is_zh=is_zh,
+            max_entries=profile.kb_limit,
+        )
+        if kb_lines:
+            lines.extend(kb_lines)
+
+        return "\n".join(lines).rstrip() + "\n", truncated_mature
+
+    default_truncated_mature = len(selected_mature) > MAX_FRONTIER_MATURE_UNBOUNDED
+    default_mature_limit = (
+        MAX_FRONTIER_MATURE_CAPPED if default_truncated_mature else len(selected_mature)
     )
-    if kb_lines:
-        lines.extend(kb_lines)
+    default_settled_limit = (
+        6 if len(resolved_items) > MAX_FRONTIER_GRAPH_NODES else MAX_FRONTIER_RECENT_SETTLED
+    )
+    profiles = (
+        BriefBudgetProfile(
+            catalog_limit=MAX_FRONTIER_CATALOG_ITEMS,
+            graph_line_limit=MAX_FRONTIER_GRAPH_LINES,
+            mature_limit=default_mature_limit,
+            mature_desc_chars=110 if default_truncated_mature else 150,
+            mature_metrics_chars=115 if default_truncated_mature else 150,
+            active_limit=MAX_FRONTIER_ACTIVE_ITEMS,
+            active_desc_chars=120,
+            settled_limit=default_settled_limit,
+            settled_note_chars=160,
+            include_synthesis=True,
+            include_shared=True,
+            kb_limit=MAX_FRONTIER_KNOWLEDGE_ENTRIES,
+        ),
+        BriefBudgetProfile(
+            catalog_limit=14,
+            graph_line_limit=30,
+            mature_limit=min(len(selected_mature), MAX_FRONTIER_MATURE_CAPPED),
+            mature_desc_chars=100,
+            mature_metrics_chars=105,
+            active_limit=8,
+            active_desc_chars=90,
+            settled_limit=5,
+            settled_note_chars=110,
+            include_synthesis=True,
+            include_shared=True,
+            kb_limit=4,
+        ),
+        BriefBudgetProfile(
+            catalog_limit=12,
+            graph_line_limit=22,
+            mature_limit=min(len(selected_mature), 10),
+            mature_desc_chars=85,
+            mature_metrics_chars=95,
+            active_limit=6,
+            active_desc_chars=80,
+            settled_limit=3,
+            settled_note_chars=90,
+            include_synthesis=False,
+            include_shared=False,
+            kb_limit=0,
+        ),
+        BriefBudgetProfile(
+            catalog_limit=8,
+            graph_line_limit=16,
+            mature_limit=min(len(selected_mature), 7),
+            mature_desc_chars=70,
+            mature_metrics_chars=80,
+            active_limit=4,
+            active_desc_chars=65,
+            settled_limit=2,
+            settled_note_chars=70,
+            include_synthesis=False,
+            include_shared=False,
+            kb_limit=0,
+            goal_max_chars=500,
+        ),
+        BriefBudgetProfile(
+            catalog_limit=5,
+            graph_line_limit=10,
+            mature_limit=min(len(selected_mature), 4),
+            mature_desc_chars=55,
+            mature_metrics_chars=65,
+            active_limit=2,
+            active_desc_chars=55,
+            settled_limit=0,
+            settled_note_chars=0,
+            include_synthesis=False,
+            include_shared=False,
+            kb_limit=0,
+            goal_max_chars=300,
+        ),
+    )
 
-    write_private_text(brief_path, "\n".join(lines).rstrip() + "\n")
+    rendered_text = ""
+    wrote_truncated_mature = False
+    for profile in profiles:
+        rendered_text, wrote_truncated_mature = render_for_profile(profile)
+        if len(rendered_text.encode("utf-8")) <= MAX_FRONTIER_BRIEF_BYTES:
+            break
+
+    if len(rendered_text.encode("utf-8")) > MAX_FRONTIER_BRIEF_BYTES:
+        if selected_mature:
+            wrote_truncated_mature = True
+        footer = (
+            f"\n（完整前沿记录详见 `explorations/{MATURE_ARCHIVE_FILENAME}` 与 `explorations/lineage.sqlite3`。）\n"
+            if is_zh and selected_mature
+            else (
+                "\n（完整记录详见 `explorations/lineage.sqlite3`。）\n"
+                if is_zh
+                else (
+                    f"\n(Full frontier archived in `explorations/{MATURE_ARCHIVE_FILENAME}` and `explorations/lineage.sqlite3`.)\n"
+                    if selected_mature
+                    else "\n(Query `explorations/lineage.sqlite3` for full history.)\n"
+                )
+            )
+        )
+        max_body_bytes = max(256, MAX_FRONTIER_BRIEF_BYTES - len(footer.encode("utf-8")))
+        trimmed_lines: list[str] = []
+        used_bytes = 0
+        for line in rendered_text.splitlines():
+            line_bytes = len((line + "\n").encode("utf-8"))
+            if used_bytes + line_bytes > max_body_bytes:
+                break
+            trimmed_lines.append(line)
+            used_bytes += line_bytes
+        if trimmed_lines.count("```text") > trimmed_lines.count("```"):
+            while trimmed_lines and trimmed_lines[-1] != "```text":
+                trimmed_lines.pop()
+            if trimmed_lines and trimmed_lines[-1] == "```text":
+                trimmed_lines.pop()
+        rendered_text = "\n".join(trimmed_lines).rstrip() + footer
+        if len(rendered_text.encode("utf-8")) > MAX_FRONTIER_BRIEF_BYTES:
+            head_budget = max(0, MAX_FRONTIER_BRIEF_BYTES - len(footer.encode("utf-8")))
+            rendered_text = (
+                rendered_text.encode("utf-8")[:head_budget]
+                .decode("utf-8", errors="ignore")
+                .rstrip()
+                + footer
+            )
+
+    mature_archive_path = pool.directory / MATURE_ARCHIVE_FILENAME
+    if selected_mature and wrote_truncated_mature:
+        archive_lines = [
+            f"# 完整成熟节点归档（共 {len(selected_mature)} 个）"
+            if is_zh
+            else f"# Complete Mature Node Archive ({len(selected_mature)} total)",
+            "",
+            *(
+                format_mature_bullet(item, max_metrics_chars=180, max_desc_chars=180)
+                for item in selected_mature
+            ),
+            "",
+        ]
+        write_private_text(mature_archive_path, "\n".join(archive_lines))
+    else:
+        mature_archive_path.unlink(missing_ok=True)
+
+    write_private_text(brief_path, rendered_text)
     return brief_path
 
 
@@ -686,20 +949,24 @@ def render_frontier_lineage_graph(
     pareto_ids: frozenset[str],
     leader_ids: AbstractSet[str] = frozenset(),
     reference_leader_ids: AbstractSet[str] = frozenset(),
+    ranked_mature_ids: Sequence[str] = (),
     is_zh: bool,
+    max_tree_lines: int = MAX_FRONTIER_GRAPH_LINES,
 ) -> list[str]:
-    """Render a compact multi-hop ASCII lineage DAG for `explorations/frontier_brief.md`.
+    """Render a compact, depth-folded ASCII exploration DAG for `explorations/frontier_brief.md`.
 
     Called by `write_frontier_brief` ahead of `Mature Nodes` so Explorers and Checkers can inspect
-    full multi-hop ancestry, `retired` continuation bridges (`#0 -> #3 [retired bridge] -> #5`),
+    multi-hop ancestry, `retired` continuation bridges (`#0 -> #3 [retired bridge] -> #5`),
     multi-parent synthesis edges (`merge: #4 + #2` and `merged into #12`), and live active branches
-    in one scannable block without repeating 1-hop `(parents; children)` text on every mature row.
+    in one scannable block while keeping long 100-500 node pools compact via chain folding and
+    excess mature-leaf summarization.
 
     Graph construction flow:
-        seed `{#0 (if present)} | mature | active` --> expand transitive `ancestors_by_id`
-            --> fold terminal non-backbone `retired` / `rejected` leaves as `(+N retired)` counts
+        seed `{#0} | mature | active | leaders` --> expand transitive `ancestors_by_id`
+            --> prune excess non-frontier mature leaves when `backbone > MAX_FRONTIER_GRAPH_NODES`
+            --> fold non-backbone terminal `retired` / `rejected` / pruned `mature` leaves onto parents
             --> attach each backbone node under its primary cycle-free backbone parent
-            --> annotate multi-parent merges on both child (`merge: ...`) and secondary parents
+            --> depth-fold interior linear chains (`>= MIN_FOLDED_CHAIN_INTERIOR`) into 1 summary line
             --> emit deterministic iterative DFS tree inside a fenced ```text block
     """
     items_in_order = [item for item in resolved_items if item.exploration_id is not None]
@@ -729,14 +996,46 @@ def render_frontier_lineage_graph(
     if not seed_ids:
         return []
 
-    backbone_ids = set(seed_ids)
+    full_backbone_ids = set(seed_ids)
     for sid in seed_ids:
-        backbone_ids.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in items_by_id)
+        full_backbone_ids.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in items_by_id)
 
-    # Stage: fold non-backbone terminal `retired`/`rejected` attempts onto their parent counts so
-    # dead-end probes never bloat the tree while `retired` continuation bridges stay expanded once.
+    backbone_ids = set(full_backbone_ids)
+    if len(full_backbone_ids) > MAX_FRONTIER_GRAPH_NODES:
+        core_seeds: list[str] = []
+        if BASELINE_ID in items_by_id:
+            core_seeds.append(BASELINE_ID)
+        for sid in sorted(pareto_ids | set(leader_ids) | set(reference_leader_ids)):
+            if sid in items_by_id and sid not in core_seeds:
+                core_seeds.append(sid)
+        secondary_seeds: list[str] = []
+        active_recent = [
+            item.exploration_id
+            for item in items_in_order
+            if item.exploration_id is not None and item.status in ACTIVE_EXPLORATION_STATUSES
+        ][-MAX_FRONTIER_ACTIVE_ITEMS:]
+        for sid in [*active_recent, *ranked_mature_ids]:
+            if sid in items_by_id and sid not in core_seeds and sid not in secondary_seeds:
+                secondary_seeds.append(sid)
+        kept_ids: set[str] = set(core_seeds)
+        for sid in core_seeds:
+            kept_ids.update(aid for aid in ancestors_by_id.get(sid, ()) if aid in items_by_id)
+        if len(kept_ids) < MAX_FRONTIER_GRAPH_NODES:
+            for sid in secondary_seeds:
+                if sid in kept_ids:
+                    continue
+                extra = {sid, *(aid for aid in ancestors_by_id.get(sid, ()) if aid in items_by_id)}
+                if len(kept_ids | extra) > MAX_FRONTIER_GRAPH_NODES:
+                    continue
+                kept_ids.update(extra)
+                if len(kept_ids) >= MAX_FRONTIER_GRAPH_NODES:
+                    break
+        backbone_ids = kept_ids
+
+    # Stage: fold non-backbone terminal `retired`/`rejected` and pruned `mature` leaves onto parents.
     folded_retired_by_parent: Counter[str] = Counter()
     folded_rejected_by_parent: Counter[str] = Counter()
+    folded_mature_by_parent: Counter[str] = Counter()
     for item in items_in_order:
         eid = item.exploration_id
         if eid is None or eid in backbone_ids:
@@ -746,6 +1045,8 @@ def render_frontier_lineage_graph(
                 folded_retired_by_parent[pid] += 1
             elif item.status == "rejected":
                 folded_rejected_by_parent[pid] += 1
+            elif item.status == "mature":
+                folded_mature_by_parent[pid] += 1
 
     backbone_items = [
         item
@@ -843,9 +1144,12 @@ def render_frontier_lineage_graph(
             targets = ", ".join(merging_into_active[nid][:4])
             tags.append(f"合流中 {targets}" if is_zh else f"merging in {targets}")
 
+        mat_cnt = folded_mature_by_parent.get(nid, 0)
         ret_cnt = folded_retired_by_parent.get(nid, 0)
         rej_cnt = folded_rejected_by_parent.get(nid, 0)
         folded_parts: list[str] = []
+        if mat_cnt:
+            folded_parts.append(f"+{mat_cnt} 个成熟" if is_zh else f"+{mat_cnt} mature")
         if ret_cnt:
             folded_parts.append(f"+{ret_cnt} 未采纳" if is_zh else f"+{ret_cnt} retired")
         if rej_cnt:
@@ -855,8 +1159,26 @@ def render_frontier_lineage_graph(
         clean_name = compact_report_cell(node.name, max_chars=48)
         return f"#{nid} {clean_name}{origin} [{', '.join(tags)}]{folded_suffix}"
 
-    # Stage: emit the primary-parent forest iteratively so arbitrarily deep continuation chains
-    # never hit Python's call-stack recursion limit.
+    def is_foldable_interior_node(node: ExplorationItem, visited_ids: set[str]) -> bool:
+        nid = node.exploration_id
+        if nid is None or nid in visited_ids or nid == BASELINE_ID:
+            return False
+        if (
+            nid in pareto_ids
+            or nid in leader_ids
+            or nid in reference_leader_ids
+            or node.status in ACTIVE_EXPLORATION_STATUSES
+            or len(dict.fromkeys(node.parent_exploration_ids)) >= 2
+            or bool(merged_into_mature.get(nid))
+            or bool(merging_into_active.get(nid))
+        ):
+            return False
+        unvisited_children = [
+            ch for ch in children_by_parent.get(nid, ()) if ch.exploration_id not in visited_ids
+        ]
+        return len(unvisited_children) == 1
+
+    # Stage: emit the primary-parent forest iteratively, collapsing long interior linear chains.
     tree_lines: list[str] = []
     visited: set[str] = set()
     for candidate_root in [*roots, *backbone_items]:
@@ -873,11 +1195,79 @@ def render_frontier_lineage_graph(
             children = [
                 ch for ch in children_by_parent.get(nid, ()) if ch.exploration_id not in visited
             ]
+            if len(children) == 1 and is_foldable_interior_node(children[0], visited):
+                chain: list[ExplorationItem] = []
+                cursor = children[0]
+                seen_in_chain: set[str] = set()
+                while is_foldable_interior_node(cursor, visited) and (
+                    cursor.exploration_id is not None and cursor.exploration_id not in seen_in_chain
+                ):
+                    chain.append(cursor)
+                    seen_in_chain.add(cursor.exploration_id)
+                    next_candidates = [
+                        ch
+                        for ch in children_by_parent.get(cursor.exploration_id, ())
+                        if ch.exploration_id not in visited
+                        and ch.exploration_id not in seen_in_chain
+                    ]
+                    if len(next_candidates) != 1:
+                        break
+                    cursor = next_candidates[0]
+                if len(chain) >= MIN_FOLDED_CHAIN_INTERIOR:
+                    for skipped in chain:
+                        if skipped.exploration_id is not None:
+                            visited.add(skipped.exploration_id)
+                    chain_ids = [s.exploration_id for s in chain if s.exploration_id is not None]
+                    sum_mat = sum(folded_mature_by_parent.get(cid, 0) for cid in chain_ids)
+                    sum_ret = sum(folded_retired_by_parent.get(cid, 0) for cid in chain_ids)
+                    sum_rej = sum(folded_rejected_by_parent.get(cid, 0) for cid in chain_ids)
+                    extra_parts: list[str] = []
+                    if sum_mat:
+                        extra_parts.append(f"+{sum_mat} 个成熟" if is_zh else f"+{sum_mat} mature")
+                    if sum_ret:
+                        extra_parts.append(f"+{sum_ret} 未采纳" if is_zh else f"+{sum_ret} retired")
+                    if sum_rej:
+                        extra_parts.append(
+                            f"+{sum_rej} 已驳回" if is_zh else f"+{sum_rej} rejected"
+                        )
+                    extra_clause = f", {', '.join(extra_parts)}" if extra_parts else ""
+                    fold_label = (
+                        f"...（折叠 {len(chain)} 个中间节点：#{chain_ids[0]} -> ... -> #{chain_ids[-1]}{extra_clause}）"
+                        if is_zh
+                        else f"... ({len(chain)} intermediate nodes: #{chain_ids[0]} -> ... -> #{chain_ids[-1]}{extra_clause})"
+                    )
+                    tree_lines.append(f"{child_prefix}└── {fold_label}")
+                    tail_next = [
+                        ch
+                        for ch in children_by_parent.get(chain_ids[-1], ())
+                        if ch.exploration_id not in visited
+                    ]
+                    next_prefix = f"{child_prefix}    "
+                    for idx in range(len(tail_next) - 1, -1, -1):
+                        is_last = idx == len(tail_next) - 1
+                        next_connector = "└── " if is_last else "├── "
+                        next_child_prefix = f"{next_prefix}{'    ' if is_last else '│   '}"
+                        stack.append(
+                            (tail_next[idx], next_prefix, next_connector, next_child_prefix)
+                        )
+                    continue
+
             for idx in range(len(children) - 1, -1, -1):
                 is_last = idx == len(children) - 1
                 next_connector = "└── " if is_last else "├── "
                 next_child_prefix = f"{child_prefix}{'    ' if is_last else '│   '}"
                 stack.append((children[idx], child_prefix, next_connector, next_child_prefix))
+
+    if len(tree_lines) > max_tree_lines:
+        omitted_lines = len(tree_lines) - max(1, max_tree_lines - 1)
+        tree_lines = [
+            *tree_lines[: max(1, max_tree_lines - 1)],
+            (
+                f"...（另有 {omitted_lines} 行探索图已折叠，详见 explorations/lineage.sqlite3）"
+                if is_zh
+                else f"... (+{omitted_lines} more graph lines omitted; query explorations/lineage.sqlite3)"
+            ),
+        ]
 
     return [
         "## 探索图" if is_zh else "## Exploration Graph",
@@ -1004,9 +1394,13 @@ def render_synthesis_reference_lines(
 
     out: list[str] = ["## 合流参考" if is_zh else "## Synthesis Reference", ""]
     if len(unmerged_leaves) >= 2:
+        shown_leaves = unmerged_leaves[-MAX_FRONTIER_UNMERGED_LEAVES:]
         leaf_tags = ", ".join(
-            f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)})" for it in unmerged_leaves
+            f"`#{it.exploration_id}` ({it.name}{leaf_source_tag(it)})" for it in shown_leaves
         )
+        if len(unmerged_leaves) > len(shown_leaves):
+            extra_leaves = len(unmerged_leaves) - len(shown_leaves)
+            leaf_tags += f" 等另 {extra_leaves} 个分支" if is_zh else f" (+{extra_leaves} more)"
         if is_zh:
             out.append(
                 f"- 尚未合流的独立成熟分支：{leaf_tags}。若机制互补且便于集成可考虑合流（将选定的开发起点排在 `parent_exploration_ids` 第一位）；若路线互斥或不便合并无需强求。"
@@ -1018,7 +1412,11 @@ def render_synthesis_reference_lines(
                 "in `parent_exploration_ids`); skip when mutually exclusive or awkward to merge."
             )
     if unpromoted_ref_leaders:
-        ref_tags = ", ".join(f"`#{it.exploration_id}` ({it.name})" for it in unpromoted_ref_leaders)
+        shown_refs = unpromoted_ref_leaders[-MAX_FRONTIER_REFERENCE_LEADERS:]
+        ref_tags = ", ".join(f"`#{it.exploration_id}` ({it.name})" for it in shown_refs)
+        if len(unpromoted_ref_leaders) > len(shown_refs):
+            extra_refs = len(unpromoted_ref_leaders) - len(shown_refs)
+            ref_tags += f" 等另 {extra_refs} 个" if is_zh else f" (+{extra_refs} more)"
         if is_zh:
             out.append(
                 f"- 快筛/单工况领先但尚未完成全量 `valid` 转正的分支：{ref_tags}。代码目录已保留，可直接派生修复兄弟工况并跑完整 `valid` 评测晋级 `mature`。"
@@ -1034,7 +1432,7 @@ def render_synthesis_reference_lines(
             if is_zh
             else "- Recorded multi-parent synthesis attempts (first parent = primary base; including retired no-gain sets; avoid re-testing identical parent sets):"
         )
-        for item in synthesis_attempts[-MAX_FRONTIER_RECENT_SETTLED:]:
+        for item in synthesis_attempts[-MAX_FRONTIER_SYNTHESIS_ATTEMPTS:]:
             eid = item.exploration_id or ""
             dedup_parents = list(dict.fromkeys(item.parent_exploration_ids))
             primary = dedup_parents[0]
@@ -1125,6 +1523,7 @@ def render_knowledge_digest_lines(
     *,
     session_directory: Path,
     is_zh: bool,
+    max_entries: int = MAX_FRONTIER_KNOWLEDGE_ENTRIES,
 ) -> list[str]:
     """Render an always-visible digest of session and built-in `knowledge_base/` entries."""
     session_domain = knowledge_base.list_session(KNOWLEDGE_KIND)
@@ -1133,6 +1532,18 @@ def render_knowledge_digest_lines(
     builtin_meta = knowledge_base.list_builtin(META_KNOWLEDGE_KIND)
     if not (session_domain or session_meta or builtin_domain or builtin_meta):
         return []
+    if max_entries <= 0:
+        total_entries = (
+            len(session_domain) + len(session_meta) + len(builtin_domain) + len(builtin_meta)
+        )
+        return [
+            (
+                f"（知识库共 {total_entries} 条记录已折叠，详见 `knowledge_base/`。）"
+                if is_zh
+                else f"(Knowledge base digest of {total_entries} entries omitted to stay compact; inspect `knowledge_base/` directly.)"
+            ),
+            "",
+        ]
 
     out: list[str] = [
         "## 知识库摘要索引" if is_zh else "## Knowledge Base Digest",
@@ -1144,7 +1555,7 @@ def render_knowledge_digest_lines(
     ):
         if not entries:
             continue
-        shown = entries[-MAX_FRONTIER_KNOWLEDGE_ENTRIES:]
+        shown = entries[-max_entries:]
         tag = tag_zh if is_zh else tag_en
         for entry in shown:
             rel_entry = (

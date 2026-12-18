@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -163,6 +164,8 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.resume_guidance_sent = False
         self.report_requested = asyncio.Event()
         self.report_lock = asyncio.Lock()
+        self.frontier_brief_lock = asyncio.Lock()
+        self.report_publisher_active = False
         self.report_dirty_seq = 0
         self.report_flushed_seq = 0
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
@@ -307,6 +310,31 @@ class TaskPoolWorkflow(BaseWorkflow):
     def paused_checkpoint_members(self) -> set[tuple[str, str]]:
         """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
         return set()
+
+    def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
+        """Return existing task-pool session reference files for non-blind roles after compaction."""
+        if agent.role_name == "Checker":
+            return ()
+        paths: list[Path] = []
+        intent_path = operator_intent_file_path(self.session_directory)
+        if intent_path.is_file():
+            paths.append(intent_path)
+        shared_dir = intent_path.parent
+        if shared_dir.is_dir():
+            with suppress(OSError):
+                for doc in sorted(shared_dir.glob("*.md")):
+                    if (
+                        doc.is_file()
+                        and not doc.name.startswith(".")
+                        and doc.name != OPERATOR_INTENT_FILENAME
+                        and doc not in paths
+                    ):
+                        paths.append(doc)
+                        if len(paths) >= 4:
+                            break
+        if self.frontier_brief_path.is_file() and self.frontier_brief_path not in paths:
+            paths.append(self.frontier_brief_path)
+        return tuple(paths)
 
     def effective_team_roles(
         self,
@@ -810,30 +838,53 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     def request_report_refresh(self) -> None:
         """Mark `<session>/report.md` dirty and wake the background report publisher."""
-        self.report_dirty_seq += 1
+        self.report_dirty_seq = max(self.report_dirty_seq, self.report_flushed_seq) + 1
         self.report_requested.set()
 
-    async def ensure_fresh_report(self) -> Path:
-        """Flush `<session>/report.md` and `explorations/frontier_brief.md` when dirty or missing."""
-        if self.task.current_task is not None and (
+    async def ensure_fresh_report(self, *, wait_for_full_report: bool | None = None) -> Path:
+        """Refresh `frontier_brief.md` immediately and flush or wake `report.md` publication.
+
+        When the background `publish_task_reports` loop is active (and `wait_for_full_report` is
+        not `True`), updates `explorations/frontier_brief.md` under its lightweight
+        `frontier_brief_lock` (`<20ms`) and wakes `publish_task_reports` asynchronously so
+        agent turns and MCP tools never block behind Matplotlib/APNG chart rendering. When no
+        background publisher is active or during shutdown/finalization, flushes `publish_task_report`
+        synchronously.
+        """
+        kb_dirty = self.knowledge_base.session_signature() != self.last_published_kb_sig
+        report_missing = not self.overview_report_path.is_file()
+        is_dirty = self.task.current_task is not None and (
             self.report_requested.is_set()
             or self.report_flushed_seq < self.report_dirty_seq
-            or self.knowledge_base.session_signature() != self.last_published_kb_sig
-            or not self.overview_report_path.is_file()
+            or kb_dirty
+            or report_missing
             or not self.frontier_brief_path.is_file()
-        ):
-            needed_seq = max(1, self.report_dirty_seq + 1)
-            self.report_dirty_seq = needed_seq
-            self.report_requested.clear()
-            await self.publish_task_report(min_seq=needed_seq)
+        )
+        if is_dirty:
+            use_fast_brief = wait_for_full_report is False or (
+                wait_for_full_report is None
+                and self.report_publisher_active
+                and not self.shutting_down
+            )
+            if use_fast_brief:
+                await self.refresh_frontier_brief()
+                if kb_dirty or report_missing or self.report_flushed_seq >= self.report_dirty_seq:
+                    self.request_report_refresh()
+                else:
+                    self.report_requested.set()
+            else:
+                needed_seq = max(self.report_dirty_seq, self.report_flushed_seq) + 1
+                self.report_dirty_seq = needed_seq
+                self.report_requested.clear()
+                await self.publish_task_report(min_seq=needed_seq)
         return self.overview_report_path
 
     def live_selecting_focuses(self) -> tuple[str, ...]:
         """Return live pre-registration focus announcements from active direction-selecting agents."""
         return ()
 
-    async def refresh_frontier_brief(self) -> None:
-        """Refresh `explorations/frontier_brief.md` serialized under `report_lock`."""
+    async def refresh_frontier_brief(self, *, outcome: str | None = None) -> None:
+        """Refresh `explorations/frontier_brief.md` under `frontier_brief_lock` (decoupled from charts)."""
         from forersi.reporting.frontier_brief import write_frontier_brief
 
         if self.storage_abandoned:
@@ -841,30 +892,44 @@ class TaskPoolWorkflow(BaseWorkflow):
         revision = self.task.current_task
         if revision is None:
             return
-        async with self.report_lock:
+        effective_outcome = outcome if outcome is not None else self.report_outcome
+        async with self.frontier_brief_lock:
             focuses = self.live_selecting_focuses()
-            with suppress(OSError, ValueError):
-                await asyncio.to_thread(
+            brief_task = asyncio.create_task(
+                asyncio.to_thread(
                     write_frontier_brief,
                     self.exploration_pool,
                     revision.task_submission.goal,
-                    outcome=self.report_outcome,
+                    outcome=effective_outcome,
                     usage=self.cached_usage_summary,
                     knowledge_base=self.knowledge_base,
                     selecting_focuses=focuses,
                 )
+            )
+            # Invariant: Wait for any in-flight brief/archive write before releasing `frontier_brief_lock`.
+            try:
+                await asyncio.shield(brief_task)
+            except asyncio.CancelledError:
+                await asyncio.gather(brief_task, return_exceptions=True)
+                raise
+            except (OSError, sqlite3.Error, ValueError) as error:
+                logger.warning("Could not refresh {}: {}", self.frontier_brief_path, error)
 
     async def publish_task_reports(self) -> None:
         """Coalesce `ExplorationPool` update signals and refresh `report.md` in the background."""
-        while not self.shutting_down:
-            self.report_requested.clear()
-            ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
-            if self.shutting_down:
-                return
-            if (not ok and not self.report_requested.is_set()) or (
-                self.report_flushed_seq >= self.report_dirty_seq
-            ):
-                await self.report_requested.wait()
+        self.report_publisher_active = True
+        try:
+            while not self.shutting_down:
+                self.report_requested.clear()
+                ok = await self.publish_task_report(min_seq=max(1, self.report_dirty_seq))
+                if self.shutting_down:
+                    return
+                if (not ok and not self.report_requested.is_set()) or (
+                    self.report_flushed_seq >= self.report_dirty_seq
+                ):
+                    await self.report_requested.wait()
+        finally:
+            self.report_publisher_active = False
 
     async def publish_task_report(
         self,
@@ -904,6 +969,14 @@ class TaskPoolWorkflow(BaseWorkflow):
             )
             role_names = tuple(self.agent_roles.keys())
 
+            should_snapshot_harnesses = (
+                effective_outcome is not None
+                or self.shutting_down
+                or self.last_portable_snapshot_at is None
+                or (time.monotonic() - self.last_portable_snapshot_at)
+                >= self.PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS
+            )
+
             def render_snapshot() -> SessionUsageSummary:
                 items = self.exploration_pool.list()
                 usage = collect_session_usage(
@@ -930,9 +1003,11 @@ class TaskPoolWorkflow(BaseWorkflow):
                     usage=usage,
                     knowledge_base=self.knowledge_base,
                     selecting_focuses=focuses,
+                    write_brief=False,
                 )
                 snapshot_external_baseline_workspace(self.session_directory)
-                snapshot_portable_harness_storage(self.session_directory)
+                if should_snapshot_harnesses:
+                    snapshot_portable_harness_storage(self.session_directory)
                 return usage
 
             captured_seq = max(1, self.report_dirty_seq)
@@ -1000,9 +1075,12 @@ class TaskPoolWorkflow(BaseWorkflow):
                     experiment_unit_seconds=usage_snapshot.experiment_unit_seconds,
                 )
                 self.cached_usage_summary = merged_summary
+                if should_snapshot_harnesses:
+                    self.last_portable_snapshot_at = time.monotonic()
                 if not self.storage_abandoned and not merged_summary.is_empty:
                     with suppress(OSError):
                         save_session_usage(self.session_directory, merged_summary)
+                await self.refresh_frontier_brief(outcome=effective_outcome)
                 self.report_flushed_seq = max(self.report_flushed_seq, captured_seq)
                 self.last_published_kb_sig = self.knowledge_base.session_signature()
                 self.notify_usage_listeners(merged_summary)

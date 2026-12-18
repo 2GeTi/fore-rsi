@@ -78,6 +78,9 @@ __all__ = [
 REPORT_TEMPLATE = Path(__file__).with_name("templates") / "task_report.md.j2"
 REPORT_ASSETS_DIRECTORY = Path("report_assets")
 MAX_REPORT_METRIC_COLUMNS = 6
+MAX_REPORT_EXPLORATIONS_ROWS = 60
+MAX_REPORT_CONDITION_ROWS = 40
+MAX_REPORT_USAGE_NODE_ROWS = 25
 
 ZH_STATUS_NAMES: dict[str, str] = {
     "pending_confirmation": "待确认",
@@ -99,6 +102,7 @@ def write_task_report(
     usage: SessionUsageSummary | None = None,
     knowledge_base: KnowledgeBase | None = None,
     selecting_focuses: Sequence[str] = (),
+    write_brief: bool = True,
 ) -> Path:
     """Render `report.md` and PNG progress charts from one `pool` and usage snapshot.
 
@@ -178,15 +182,16 @@ def write_task_report(
         else ""
     )
     resolved_kb = knowledge_base if knowledge_base is not None else KnowledgeBase(directory)
-    write_frontier_brief(
-        pool,
-        goal,
-        outcome=outcome,
-        items=items,
-        usage=usage,
-        knowledge_base=resolved_kb,
-        selecting_focuses=selecting_focuses,
-    )
+    if write_brief:
+        write_frontier_brief(
+            pool,
+            goal,
+            outcome=outcome,
+            items=items,
+            usage=usage,
+            knowledge_base=resolved_kb,
+            selecting_focuses=selecting_focuses,
+        )
 
     needs_assets = bool(groups)
     assets_directory = directory / REPORT_ASSETS_DIRECTORY
@@ -216,8 +221,24 @@ def write_task_report(
             if staging is not None and groups
             else []
         )
-        condition_tables = build_condition_tables(comparisons, explorations)
-        metric_progress = build_metric_progress_rows(pool.comparison_catalog(), is_zh=is_zh)
+        catalog = pool.comparison_catalog()
+        leader_ids = {
+            norm
+            for entry in catalog
+            for key in ("best_source", "best_reference_source")
+            if isinstance(entry.get(key), str) and (norm := str(entry[key]).strip().lstrip("#"))
+        }
+        displayed_explorations = select_bounded_report_explorations(
+            explorations,
+            items=items,
+            leader_ids=leader_ids,
+        )
+        condition_tables = build_condition_tables(
+            comparisons,
+            explorations,
+            leader_ids=leader_ids,
+        )
+        metric_progress = build_metric_progress_rows(catalog, is_zh=is_zh)
         efficiency_cost = build_efficiency_cost_context(
             usage,
             is_zh=is_zh,
@@ -248,7 +269,8 @@ def write_task_report(
                 "latest_watchdog": latest_watchdog,
                 "metric_progress": metric_progress,
                 "efficiency_cost": efficiency_cost,
-                "explorations": explorations,
+                "explorations": displayed_explorations,
+                "total_explorations_count": len(explorations),
                 "knowledge_entries": knowledge_entries,
                 "meta_knowledge_entries": meta_knowledge_entries,
                 "comparisons": comparisons,
@@ -531,15 +553,65 @@ def build_metric_progress_rows(
     return rows
 
 
+def select_bounded_report_explorations(
+    explorations: Sequence[dict[str, object]],
+    *,
+    items: Sequence[ExplorationItem],
+    leader_ids: set[str],
+    limit: int = MAX_REPORT_EXPLORATIONS_ROWS,
+) -> list[dict[str, object]]:
+    """Keep `report.md` readable at 300-500 nodes by retaining baseline, active, leaders, mature, and recent rows."""
+    if len(explorations) <= limit:
+        return list(explorations)
+    status_by_id = {
+        item.exploration_id: item.status for item in items if item.exploration_id is not None
+    }
+    must_keep: set[str] = set()
+    recent_stopped_ids = {
+        str(row["id"]) for row in [r for r in explorations if r.get("branch_stop_reason")][-12:]
+    }
+    for row in explorations:
+        eid = str(row["id"])
+        status = status_by_id.get(eid)
+        if (
+            row.get("is_baseline")
+            or row.get("cleanup_pending")
+            or eid in recent_stopped_ids
+            or eid in leader_ids
+            or status in ACTIVE_EXPLORATION_STATUSES
+        ):
+            must_keep.add(eid)
+    selected_ids = set(must_keep)
+    # Fill remaining budget with recent adopted/mature nodes, then most recent nodes overall.
+    for row in reversed(explorations):
+        if len(selected_ids) >= limit:
+            break
+        eid = str(row["id"])
+        if eid not in selected_ids and (
+            row.get("adopted_conditions") or status_by_id.get(eid) == "mature"
+        ):
+            selected_ids.add(eid)
+    for row in reversed(explorations):
+        if len(selected_ids) >= limit:
+            break
+        eid = str(row["id"])
+        if eid not in selected_ids:
+            selected_ids.add(eid)
+    return [row for row in explorations if str(row["id"]) in selected_ids]
+
+
 def build_condition_tables(
     comparisons: list[dict[str, object]],
     explorations: list[dict[str, object]],
+    *,
+    leader_ids: set[str] | None = None,
 ) -> list[dict[str, object]]:
-    """Group `comparisons` by `condition` and chunk columns so Markdown tables stay readable."""
+    """Group `comparisons` by `condition` and chunk columns/rows so Markdown tables stay readable."""
     by_condition: dict[str, list[dict[str, object]]] = {}
     for group in comparisons:
         cond = str(group["condition"])
         by_condition.setdefault(cond, []).append(group)
+    pinned_leaders = leader_ids or set()
 
     tables: list[dict[str, object]] = []
     for cond, cond_groups in by_condition.items():
@@ -556,6 +628,23 @@ def build_condition_tables(
         if not measured_ids:
             continue
         rows = [item for item in explorations if item["is_baseline"] or item["id"] in measured_ids]
+        total_rows = len(rows)
+        if total_rows > MAX_REPORT_CONDITION_ROWS:
+            keep_ids = {
+                str(row["id"])
+                for row in rows
+                if row.get("is_baseline") or str(row["id"]) in pinned_leaders
+            }
+            for row in reversed(rows):
+                if len(keep_ids) >= MAX_REPORT_CONDITION_ROWS:
+                    break
+                if row.get("adopted_conditions"):
+                    keep_ids.add(str(row["id"]))
+            for row in reversed(rows):
+                if len(keep_ids) >= MAX_REPORT_CONDITION_ROWS:
+                    break
+                keep_ids.add(str(row["id"]))
+            rows = [row for row in rows if str(row["id"]) in keep_ids]
         chunks = [
             ordered[idx : idx + MAX_REPORT_METRIC_COLUMNS]
             for idx in range(0, len(ordered), MAX_REPORT_METRIC_COLUMNS)
@@ -565,6 +654,7 @@ def build_condition_tables(
                 "condition": cond,
                 "group_chunks": chunks,
                 "rows": rows,
+                "total_rows": total_rows,
             }
         )
     return tables
@@ -697,7 +787,20 @@ def build_efficiency_cost_context(
             for entry in explorations
             if entry.get("id") is not None
         }
-        for node_id, node_usage in usage.by_node.items():
+        node_items = list(usage.by_node.items())
+        if len(node_items) <= MAX_REPORT_USAGE_NODE_ROWS:
+            shown_nodes = node_items
+            tail_nodes: list[tuple[str, TokenUsage]] = []
+        else:
+            shown_nodes = node_items[:MAX_REPORT_USAGE_NODE_ROWS]
+            tail_nodes = node_items[MAX_REPORT_USAGE_NODE_ROWS:]
+            if BASELINE_ID in usage.by_node and all(nid != BASELINE_ID for nid, _ in shown_nodes):
+                baseline_pair = (BASELINE_ID, usage.by_node[BASELINE_ID])
+                tail_nodes = [pair for pair in tail_nodes if pair[0] != BASELINE_ID] + [
+                    shown_nodes[-1]
+                ]
+                shown_nodes = [*shown_nodes[:-1], baseline_pair]
+        for node_id, node_usage in shown_nodes:
             node_name = names_by_id.get(node_id, "")
             label = f"#{node_id} {node_name}".strip()
             node_rows.append(
@@ -707,6 +810,14 @@ def build_efficiency_cost_context(
                     duration_label=durations_by_id.get(node_id, "—"),
                 )
             )
+        if tail_nodes:
+            tail_total = TokenUsage()
+            for _, tail_usage in tail_nodes:
+                tail_total = tail_total.add(tail_usage)
+            tail_label = (
+                f"其余 {len(tail_nodes)} 个节点" if is_zh else f"Other {len(tail_nodes)} nodes"
+            )
+            node_rows.append(format_usage_row(tail_label, tail_total))
         overhead = session_overhead_usage(usage)
         if overhead.total_tokens > 0 or overhead.cost_usd > 0.0:
             node_rows.append(

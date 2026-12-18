@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
 
-from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent, InboxMessage
+from forersi.workflow_runtimes.base_agent import (
+    AgentState,
+    BaseAgent,
+    InboxMessage,
+    coalesce_inbox_messages,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,6 +38,7 @@ class InboxNoticeCheckpoint(BaseModel):
 
     sender: str = "workflow"
     message: str
+    coalesce_key: str | None = None
 
 
 class Workgroup:
@@ -111,19 +117,27 @@ class Workgroup:
         *,
         prepend: bool = False,
     ) -> None:
-        """Preserve unread inbox notices for `agent_name` across member replacement or resume."""
-        cleaned: list[InboxMessage] = [
-            {"sender": str(entry["sender"]), "message": str(entry["message"])}
-            for entry in messages
-            if entry.get("message")
-        ]
+        """Preserve and coalesce unread inbox notices for `agent_name` across replacement or resume."""
+        cleaned: list[InboxMessage] = []
+        for entry in messages:
+            if not entry.get("message"):
+                continue
+            item: InboxMessage = {
+                "sender": str(entry["sender"]),
+                "message": str(entry["message"]),
+            }
+            raw_key = entry.get("coalesce_key")
+            if isinstance(raw_key, str) and raw_key.strip():
+                item["coalesce_key"] = raw_key.strip()
+            cleaned.append(item)
         if not cleaned:
             return
-        existing = self.saved_inboxes.setdefault(agent_name, [])
-        if prepend:
-            existing[:0] = cleaned
-        else:
-            existing.extend(cleaned)
+        existing = self.saved_inboxes.get(agent_name, [])
+        combined = [*cleaned, *existing] if prepend else [*existing, *cleaned]
+        self.saved_inboxes[agent_name] = coalesce_inbox_messages(
+            combined,
+            max_messages=BaseAgent.MAX_INBOX_MESSAGES,
+        )
 
     async def start_members(
         self,
@@ -332,27 +346,41 @@ class Workgroups(Mapping[str, Workgroup]):
 
     def snapshot_pending_inboxes(self) -> dict[str, list[InboxNoticeCheckpoint]]:
         """Snapshot unread notices across saved workgroup buffers and live agents for checkpointing."""
-        snapshots: dict[str, list[InboxNoticeCheckpoint]] = {}
+        combined_by_member: dict[str, list[InboxMessage]] = {}
         for group in self.values():
             for agent_name, saved_entries in group.saved_inboxes.items():
-                items = [
-                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
-                    for e in saved_entries
-                    if e.get("message")
-                ]
-                if items:
-                    snapshots[f"{group.workgroup_name}/{agent_name}"] = items
-            for agent_name, agent in group.agents.items():
-                if not (pending := agent.pending_inbox()):
-                    continue
-                items = [
-                    InboxNoticeCheckpoint(sender=str(e["sender"]), message=str(e["message"]))
-                    for e in pending
-                    if e.get("message")
-                ]
-                if items:
+                valid_saved = [entry for entry in saved_entries if entry.get("message")]
+                if valid_saved:
                     key = f"{group.workgroup_name}/{agent_name}"
-                    snapshots.setdefault(key, []).extend(items)
+                    combined_by_member.setdefault(key, []).extend(valid_saved)
+            for agent_name, agent in group.agents.items():
+                valid_live = [entry for entry in agent.pending_inbox() if entry.get("message")]
+                if valid_live:
+                    key = f"{group.workgroup_name}/{agent_name}"
+                    combined_by_member.setdefault(key, []).extend(valid_live)
+
+        snapshots: dict[str, list[InboxNoticeCheckpoint]] = {}
+        for key, raw_entries in combined_by_member.items():
+            coalesced = coalesce_inbox_messages(
+                raw_entries,
+                max_messages=BaseAgent.MAX_INBOX_MESSAGES,
+            )
+            items = [
+                InboxNoticeCheckpoint(
+                    sender=str(entry["sender"]),
+                    message=str(entry["message"]),
+                    coalesce_key=(
+                        str(entry["coalesce_key"]).strip()
+                        if isinstance(entry.get("coalesce_key"), str)
+                        and str(entry["coalesce_key"]).strip()
+                        else None
+                    ),
+                )
+                for entry in coalesced
+                if entry.get("message")
+            ]
+            if items:
+                snapshots[key] = items
         return snapshots
 
     def restore_pending_inboxes(
@@ -365,10 +393,13 @@ class Workgroups(Mapping[str, Workgroup]):
             if not sep or not group_name or not member_name or not notices:
                 continue
             group = self.ensure(group_name)
-            group.stash_saved_inbox(
-                member_name,
-                [{"sender": notice.sender, "message": notice.message} for notice in notices],
-            )
+            restored: list[InboxMessage] = []
+            for notice in notices:
+                item: InboxMessage = {"sender": notice.sender, "message": notice.message}
+                if notice.coalesce_key:
+                    item["coalesce_key"] = notice.coalesce_key
+                restored.append(item)
+            group.stash_saved_inbox(member_name, restored)
 
     def clear_pending_inboxes(self) -> None:
         """Clear saved and live unread agent inbox buffers when a workflow concludes."""

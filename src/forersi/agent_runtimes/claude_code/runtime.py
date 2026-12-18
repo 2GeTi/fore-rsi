@@ -59,7 +59,11 @@ from forersi.agent_runtimes.tool_mcp import (
     AgentTool,
     ToolMcpHost,
 )
-from forersi.agent_runtimes.usage_store import decode_member_entry, encode_member_stem
+from forersi.agent_runtimes.usage_store import (
+    decode_member_entry,
+    encode_member_stem,
+    mirror_transcript_file,
+)
 from forersi.config import AgentConfig, ReasoningEffort
 from forersi.utils.paths import stage_runtime_asset, write_private_text
 from forersi.workflow_runtimes.session_location import owns_native_harness_storage
@@ -451,7 +455,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.headless_subagent_tool_ids.clear()
                     if had_subs and self.on_model_selection_changed is not None:
                         self.on_model_selection_changed()
-                    self.sync_headless_transcript(profile)
+                    await asyncio.to_thread(self.sync_headless_transcript, profile)
 
                 rc = process.returncode or 0
                 result_error = self.last_headless_result_error
@@ -593,9 +597,6 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             if event.get("is_error") is True:
                 detail = str(event.get("result") or "Claude Code headless turn returned an error.")
                 self.last_headless_result_error = detail
-        if kind in ("assistant", "user", "result"):
-            with suppress(OSError):
-                self.snapshot_portable_storage(self.workflow_directory)
 
     def sync_headless_transcript(self, profile: Path) -> None:
         """Bind `<profile>/projects/*/<conversation_id>.jsonl` into workflow storage once written."""
@@ -622,7 +623,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             bind_session_transcript(member_base, candidate)
                         break
         with suppress(OSError):
-            self.snapshot_portable_storage(self.workflow_directory)
+            self.snapshot_active_transcript(profile)
 
     async def stop_headless_turn(self) -> None:
         """Cancel any active headless Claude turn runner and reap its subprocess tree."""
@@ -967,6 +968,41 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if subagent_root.is_dir() and not subagent_root.is_symlink():
                         shutil.rmtree(subagent_root, ignore_errors=True)
 
+    def snapshot_active_transcript(self, profile: Path | None = None) -> None:
+        """Mirror only this member's active Claude session and its active subagents."""
+        resolved_workflow = self.workflow_directory.resolve()
+        if not owns_native_harness_storage(resolved_workflow):
+            return
+        claude_directory = self.harness_dir(resolved_workflow)
+        if not claude_directory.is_dir():
+            return
+        member_base = self.get_agent_file_path("")
+        record_file = member_base.with_suffix(".session")
+        member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
+        binding: dict[str, object] | None = None
+        if record_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed_binding = json.loads(record_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_binding, dict):
+                    binding = parsed_binding
+        if binding is None:
+            if not self.conversation_id:
+                return
+            binding = {"id": self.conversation_id}
+        default_profile = (
+            profile.expanduser()
+            if profile is not None
+            else Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")).expanduser()
+        )
+        mirror_claude_binding(
+            claude_directory,
+            resolved_workflow,
+            member_stem,
+            binding,
+            default_profile=default_profile,
+            is_history=False,
+        )
+
     @classmethod
     def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
         """Mirror unbound turn-1 headless transcripts and native subagent JSONLs into `workflow_directory`."""
@@ -999,92 +1035,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                             bindings_by_stem.append((member_stem, parsed_history, True))
 
         for member_stem, binding, is_history in bindings_by_stem:
-            conversation_id = str(binding.get("id") or "").strip()
-            if not conversation_id:
-                continue
-            raw_link = str(binding.get("transcript_link") or "").strip()
-            # Relocated/copied history entries have `transcript_link` stripped; never re-probe
-            # host `~/.claude` for them or we could mirror another live session's subagents/hardlinks.
-            if is_history and not raw_link:
-                continue
-            owned_dir = claude_directory / "projects" / "agents" / member_stem
-            owned_transcript = owned_dir / f"{conversation_id}.jsonl"
-            if (
-                raw_link
-                and owned_transcript.is_file()
-                and not is_bound_claude_transcript(Path(raw_link), owned_transcript)
-            ):
-                continue
-            raw_profile = str(binding.get("native_profile") or "").strip()
-            profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
-            native_candidates: list[Path] = []
-            if raw_link:
-                native_candidates.append(Path(raw_link))
-            projects_root = profile_dir / "projects"
-            if projects_root.is_dir():
-                with suppress(OSError):
-                    for candidate in sorted(projects_root.glob(f"*/{conversation_id}.jsonl")):
-                        if candidate not in native_candidates:
-                            native_candidates.append(candidate)
-                    for subagent_root in sorted(projects_root.glob(f"*/{conversation_id}")):
-                        synthetic_root = subagent_root.parent / f"{conversation_id}.jsonl"
-                        if synthetic_root not in native_candidates:
-                            native_candidates.append(synthetic_root)
-
-            for native_transcript in native_candidates:
-                foreign_native = False
-                with suppress(OSError):
-                    if native_transcript.is_symlink():
-                        foreign_native = not native_transcript.resolve().is_relative_to(
-                            resolved_workflow
-                        )
-                    elif (
-                        native_transcript.is_file()
-                        and owned_transcript.is_file()
-                        and not is_bound_claude_transcript(native_transcript, owned_transcript)
-                        and native_transcript.stat().st_nlink > 1
-                    ):
-                        foreign_native = True
-                if foreign_native:
-                    continue
-                with suppress(OSError):
-                    if (
-                        native_transcript.is_file()
-                        and not native_transcript.is_symlink()
-                        and not is_bound_claude_transcript(native_transcript, owned_transcript)
-                    ):
-                        source_stat = native_transcript.stat()
-                        should_copy_root = not owned_transcript.is_file() or (
-                            owned_transcript.stat().st_size != source_stat.st_size
-                            or owned_transcript.stat().st_mtime_ns < source_stat.st_mtime_ns
-                        )
-                        if should_copy_root:
-                            owned_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                            shutil.copy2(native_transcript, owned_transcript)
-
-                native_subagents = native_transcript.parent / conversation_id / "subagents"
-                if not native_subagents.is_dir():
-                    continue
-                owned_subagents = owned_dir / conversation_id / "subagents"
-                with suppress(OSError):
-                    for subagent_file in sorted(native_subagents.glob("*.jsonl")):
-                        if not subagent_file.is_file() or subagent_file.is_symlink():
-                            continue
-                        target_subagent = owned_subagents / subagent_file.name
-                        if target_subagent.is_file() and (
-                            target_subagent.resolve() == subagent_file.resolve()
-                            or os.path.samefile(target_subagent, subagent_file)
-                        ):
-                            continue
-                        subagent_stat = subagent_file.stat()
-                        if (
-                            target_subagent.is_file()
-                            and target_subagent.stat().st_size == subagent_stat.st_size
-                            and target_subagent.stat().st_mtime_ns >= subagent_stat.st_mtime_ns
-                        ):
-                            continue
-                        owned_subagents.mkdir(mode=0o700, parents=True, exist_ok=True)
-                        shutil.copy2(subagent_file, target_subagent)
+            mirror_claude_binding(
+                claude_directory,
+                resolved_workflow,
+                member_stem,
+                binding,
+                default_profile=default_profile,
+                is_history=is_history,
+            )
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
@@ -1325,7 +1283,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.on_model_selection_changed()
         if kind in ("subagent_complete", "complete", "failed"):
             with suppress(OSError):
-                await asyncio.to_thread(self.snapshot_portable_storage, self.workflow_directory)
+                await asyncio.to_thread(self.snapshot_active_transcript)
         return Response(status_code=200)
 
     async def disconnect(self, stream_token: object | None = None) -> None:
@@ -1453,6 +1411,96 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise ToolError(f"Ephemeral `claude -p` failed: {detail}")
         return parsed
+
+
+def mirror_claude_binding(
+    claude_directory: Path,
+    resolved_workflow: Path,
+    member_stem: str,
+    binding: dict[str, object],
+    *,
+    default_profile: Path,
+    is_history: bool,
+) -> None:
+    """Mirror one Claude session transcript and its native subagents into `claude_directory`."""
+    conversation_id = str(binding.get("id") or "").strip()
+    if not conversation_id:
+        return
+    raw_link = str(binding.get("transcript_link") or "").strip()
+    # Relocated/copied history entries have `transcript_link` stripped; never re-probe
+    # host `~/.claude` for them or we could mirror another live session's subagents/hardlinks.
+    if is_history and not raw_link:
+        return
+    owned_dir = claude_directory / "projects" / "agents" / member_stem
+    owned_transcript = owned_dir / f"{conversation_id}.jsonl"
+    if (
+        raw_link
+        and owned_transcript.is_file()
+        and not is_bound_claude_transcript(Path(raw_link), owned_transcript)
+    ):
+        return
+    raw_profile = str(binding.get("native_profile") or "").strip()
+    profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
+    native_candidates: list[Path] = []
+    bound_link_present = False
+    if raw_link:
+        link_candidate = Path(raw_link)
+        native_candidates.append(link_candidate)
+        with suppress(OSError):
+            bound_link_present = (
+                link_candidate.is_file() or (link_candidate.parent / conversation_id).is_dir()
+            )
+    if not bound_link_present:
+        projects_root = profile_dir / "projects"
+        if projects_root.is_dir():
+            with suppress(OSError):
+                for candidate in sorted(projects_root.glob(f"*/{conversation_id}.jsonl")):
+                    if candidate not in native_candidates:
+                        native_candidates.append(candidate)
+                for subagent_root in sorted(projects_root.glob(f"*/{conversation_id}")):
+                    synthetic_root = subagent_root.parent / f"{conversation_id}.jsonl"
+                    if synthetic_root not in native_candidates:
+                        native_candidates.append(synthetic_root)
+
+    for native_transcript in native_candidates:
+        foreign_native = False
+        with suppress(OSError):
+            if native_transcript.is_symlink():
+                foreign_native = not native_transcript.resolve().is_relative_to(resolved_workflow)
+            elif (
+                native_transcript.is_file()
+                and owned_transcript.is_file()
+                and not is_bound_claude_transcript(native_transcript, owned_transcript)
+                and native_transcript.stat().st_nlink > 1
+            ):
+                foreign_native = True
+        if foreign_native:
+            continue
+        with suppress(OSError):
+            if (
+                native_transcript.is_file()
+                and not native_transcript.is_symlink()
+                and not is_bound_claude_transcript(native_transcript, owned_transcript)
+            ):
+                owned_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                mirror_transcript_file(native_transcript, owned_transcript)
+
+        native_subagents = native_transcript.parent / conversation_id / "subagents"
+        if not native_subagents.is_dir():
+            continue
+        owned_subagents = owned_dir / conversation_id / "subagents"
+        with suppress(OSError):
+            for subagent_file in sorted(native_subagents.glob("*.jsonl")):
+                if not subagent_file.is_file() or subagent_file.is_symlink():
+                    continue
+                target_subagent = owned_subagents / subagent_file.name
+                if target_subagent.is_file() and (
+                    target_subagent.resolve() == subagent_file.resolve()
+                    or os.path.samefile(target_subagent, subagent_file)
+                ):
+                    continue
+                owned_subagents.mkdir(mode=0o700, parents=True, exist_ok=True)
+                mirror_transcript_file(subagent_file, target_subagent)
 
 
 def parse_claude_ephemeral_json(

@@ -16,6 +16,8 @@ import asyncio
 import json
 import shutil
 import sqlite3
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -29,12 +31,13 @@ from forersi.agent_runtimes.saved_transcript import (
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
-from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
+from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME, MATURE_ARCHIVE_FILENAME
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
+    database_commit_token,
 )
 from forersi.workflow_runtimes.session_location import is_foreign_os_path
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
@@ -55,14 +58,33 @@ __all__ = [
 ]
 
 MONITOR_POLL_SECONDS = 0.5
+MAX_CACHED_POOL_SNAPSHOTS = 128
+POOL_SNAPSHOT_CACHE_LOCK = threading.Lock()
+POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[tuple[object, ...], PoolCounters]] = OrderedDict()
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
         FRONTIER_BRIEF_FILENAME,
+        MATURE_ARCHIVE_FILENAME,
         "record.md",
         "report.md",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class PoolCounters:
+    """Cached WAL-token-keyed `ExplorationPool` counters reused across unchanged `SessionMonitor` polls."""
+
+    experiment_blocker: str | None = None
+    baseline_settled: bool = False
+    total_items: int = 0
+    queued_items: int = 0
+    experimenting_items: int = 0
+    settled_items: int = 0
+    mature_items: int = 0
+    stage_evaluations_count: int = 0
+    failed_attempts: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +145,12 @@ class SessionMonitor:
         name, out_root, _ = resolve_monitored_session_target(self.output_dir, session_ref.strip())
         return capture_session_snapshot(out_root, name)
 
+    async def snapshot_async(self, session_ref: str | None) -> SessionSnapshot | None:
+        """Capture `SessionSnapshot` off the event loop via `asyncio.to_thread`."""
+        if not session_ref or not session_ref.strip():
+            return None
+        return await asyncio.to_thread(self.snapshot, session_ref)
+
     async def wait_for_wakeup(
         self,
         session_ref: str | None,
@@ -145,7 +173,7 @@ class SessionMonitor:
 
         baselines: dict[str, SessionSnapshot] = {}
         for ref in targets:
-            snap = self.snapshot(ref)
+            snap = await self.snapshot_async(ref)
             if snap is not None:
                 baselines[ref] = snap
                 if snap.baseline_settled:
@@ -161,13 +189,13 @@ class SessionMonitor:
             if on_poll is not None:
                 on_poll()
             if interrupt_event is not None and interrupt_event.is_set():
-                return self.snapshot(session_ref), ["operator_or_stop_signal"]
+                return await self.snapshot_async(session_ref), ["operator_or_stop_signal"]
 
             now = monotonic()
             allow_routine = now >= routine_ready_at
             for ref in targets:
                 baseline = baselines.get(ref)
-                current = self.snapshot(ref)
+                current = await self.snapshot_async(ref)
                 if baseline is None or current is None:
                     continue
                 reasons = evaluate_wakeup_reasons(
@@ -192,13 +220,13 @@ class SessionMonitor:
                     return current, tagged
 
             if now >= deadline:
-                return self.snapshot(session_ref), ["scheduled_check_window"]
+                return await self.snapshot_async(session_ref), ["scheduled_check_window"]
 
             sleep_slice = min(MONITOR_POLL_SECONDS, max(0.05, deadline - now))
             if interrupt_event is not None:
                 try:
                     await asyncio.wait_for(interrupt_event.wait(), timeout=sleep_slice)
-                    return self.snapshot(session_ref), ["operator_or_stop_signal"]
+                    return await self.snapshot_async(session_ref), ["operator_or_stop_signal"]
                 except TimeoutError:
                     pass
             else:
@@ -328,40 +356,7 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     )
     running_agents = sum(1 for row in live_agents if row.get("state") in ("running", "queued"))
 
-    total_items = 0
-    queued_items = 0
-    experimenting_items = 0
-    settled_items = 0
-    mature_items = 0
-    stage_evaluations_count = 0
-    failed_attempts = 0
-    baseline_settled = False
-    experiment_blocker: str | None = None
-    db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
-    if db_path.is_file():
-        with suppress(Exception):
-            pool = ExplorationPool(session_dir, read_only=True)
-            items, session_progress = pool.read_progress()
-            experiment_blocker = session_progress.experiment_blocker
-            total_items = len(items)
-            for item in items:
-                exploration_id = item.exploration_id or ""
-                if exploration_id == BASELINE_ID and item.status in ("mature", "retired"):
-                    baseline_settled = True
-                if item.status == "queued_for_experiment":
-                    queued_items += 1
-                elif item.status == "experimenting":
-                    experimenting_items += 1
-                elif item.status == "mature":
-                    mature_items += 1
-                    if exploration_id != BASELINE_ID:
-                        settled_items += 1
-                elif item.status in ("retired", "rejected"):
-                    settled_items += 1
-                stage_evaluations_count += len(item.prior_stage_evaluations)
-                if exploration_id:
-                    failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
-
+    counters = read_cached_pool_counters(session_dir)
     watchdog_store = WatchdogReports(session_dir)
     watchdog_reports_count = len(watchdog_store.published_names())
     watchdog_interventions_count = len(watchdog_store.intervention_names())
@@ -375,8 +370,73 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         active_workflow_status=active_workflow_status,
         active_workflow_dir=active_workflow_dir,
         active_workflow_error=active_workflow_error,
-        experiment_blocker=experiment_blocker,
+        experiment_blocker=counters.experiment_blocker,
         live_running_agents=running_agents,
+        baseline_settled=counters.baseline_settled,
+        total_items=counters.total_items,
+        queued_items=counters.queued_items,
+        experimenting_items=counters.experimenting_items,
+        settled_items=counters.settled_items,
+        mature_items=counters.mature_items,
+        stage_evaluations_count=counters.stage_evaluations_count,
+        failed_attempts=counters.failed_attempts,
+        watchdog_reports_count=watchdog_reports_count,
+        watchdog_interventions_count=watchdog_interventions_count,
+    )
+
+
+def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
+    """Read `ExplorationPool` snapshot counters gated on SQLite DB+WAL `(ino, mtime_ns, size)`."""
+    db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+    token = database_commit_token(db_path)
+    if token is None:
+        with POOL_SNAPSHOT_CACHE_LOCK:
+            POOL_SNAPSHOT_CACHE.pop(db_path, None)
+        return PoolCounters()
+
+    with POOL_SNAPSHOT_CACHE_LOCK:
+        cached = POOL_SNAPSHOT_CACHE.get(db_path)
+        if cached is not None and cached[0] == token:
+            POOL_SNAPSHOT_CACHE.move_to_end(db_path)
+            return cached[1]
+
+    total_items = 0
+    queued_items = 0
+    experimenting_items = 0
+    settled_items = 0
+    mature_items = 0
+    stage_evaluations_count = 0
+    failed_attempts = 0
+    baseline_settled = False
+    experiment_blocker: str | None = None
+    try:
+        pool = ExplorationPool(session_dir, read_only=True)
+        items, session_progress = pool.read_progress()
+        post_token = database_commit_token(db_path)
+        experiment_blocker = session_progress.experiment_blocker
+        total_items = len(items)
+        for item in items:
+            exploration_id = item.exploration_id or ""
+            if exploration_id == BASELINE_ID and item.status in ("mature", "retired"):
+                baseline_settled = True
+            if item.status == "queued_for_experiment":
+                queued_items += 1
+            elif item.status == "experimenting":
+                experimenting_items += 1
+            elif item.status == "mature":
+                mature_items += 1
+                if exploration_id != BASELINE_ID:
+                    settled_items += 1
+            elif item.status in ("retired", "rejected"):
+                settled_items += 1
+            stage_evaluations_count += len(item.prior_stage_evaluations)
+            if exploration_id:
+                failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
+    except Exception:
+        return PoolCounters()
+
+    counters = PoolCounters(
+        experiment_blocker=experiment_blocker,
         baseline_settled=baseline_settled,
         total_items=total_items,
         queued_items=queued_items,
@@ -385,9 +445,14 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         mature_items=mature_items,
         stage_evaluations_count=stage_evaluations_count,
         failed_attempts=failed_attempts,
-        watchdog_reports_count=watchdog_reports_count,
-        watchdog_interventions_count=watchdog_interventions_count,
     )
+    if post_token is not None and post_token == token:
+        with POOL_SNAPSHOT_CACHE_LOCK:
+            POOL_SNAPSHOT_CACHE[db_path] = (post_token, counters)
+            POOL_SNAPSHOT_CACHE.move_to_end(db_path)
+            while len(POOL_SNAPSHOT_CACHE) > MAX_CACHED_POOL_SNAPSHOTS:
+                POOL_SNAPSHOT_CACHE.popitem(last=False)
+    return counters
 
 
 def is_derived_summary_report_path(candidate_path: str | Path) -> bool:

@@ -9,19 +9,22 @@ import json
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
 from forersi.agent_runtimes.usage_store import (
+    IncrementalFileLedger,
     MemberAccumulator,
     MemberUsage,
+    PromptTokenTrace,
     can_use_claude_transcript_link,
     decode_member_entry,
     infer_role_name,
-    iter_jsonl_dicts,
     lookup_cached_member,
     stat_sig,
     store_cached_member,
+    update_incremental_jsonl_ledger,
 )
 
 __all__ = [
@@ -104,11 +107,14 @@ def collect_single_claude_member(
                     parsed_history = json.loads(raw_line)
                     if isinstance(parsed_history, dict):
                         bindings.append(parsed_history)
+    active_conversation_id = ""
     if entry.is_file():
         with suppress(OSError, ValueError):
             raw_binding = json.loads(entry.read_text(encoding="utf-8"))
             if isinstance(raw_binding, dict):
                 bindings.append(raw_binding)
+                if isinstance(raw_id := raw_binding.get("id"), str):
+                    active_conversation_id = raw_id.strip()
     scope_entries = tuple(sorted(claude_dir.glob(f"{member_stem}.scope-*.session")))
     for scope_entry in scope_entries:
         with suppress(OSError, ValueError):
@@ -186,33 +192,36 @@ def collect_single_claude_member(
     if found:
         return cached_member
 
-    # Claude streams multiple JSONL rows per API response sharing `message.id`; retain the last row.
-    responses: dict[tuple[str, str], tuple[dict[str, object], dict[str, object]]] = {}
-    for tpath in (*root_transcripts, *subagent_transcripts):
-        for idx, record in enumerate(iter_jsonl_dicts(tpath, slim_claude_record)):
-            msg = record.get("message")
-            if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
-                continue
-            msg_id = str(msg.get("id") or record.get("uuid") or f"{tpath.name}:line-{idx}")
-            responses[(tpath.name, msg_id)] = (record, msg)
-
+    # Claude streams multiple JSONL rows per API response sharing `message.id`; ledger upserts in O(1).
     acc = MemberAccumulator(workgroup, agent, role, "claude")
-    for record, msg in responses.values():
-        usage = msg["usage"]
-        assert isinstance(usage, dict)
-        cost_val = record.get("costUSD")
-        raw_cost = float(cost_val) if isinstance(cost_val, int | float) else None
-        model_str = str(msg["model"]) if isinstance(msg.get("model"), str) else None
-        acc.add_call(
-            model_str,
-            input_tokens=int_field(usage, "input_tokens"),
-            cache_read_tokens=int_field(usage, "cache_read_input_tokens"),
-            cache_write_tokens=int_field(usage, "cache_creation_input_tokens"),
-            output_tokens=int_field(usage, "output_tokens"),
-            provider_cost_usd=raw_cost,
+    active_filename = f"{active_conversation_id}.jsonl" if active_conversation_id else ""
+    active_prompt_trace: PromptTokenTrace | None = None
+    state_key = ("claude", pricing_sig)
+    for tpath in root_transcripts:
+        snap = update_incremental_jsonl_ledger(
+            tpath,
+            state_key=state_key,
+            harness="claude",
             pricing_overrides=pricing_overrides,
+            apply_record=apply_claude_record,
         )
-    built = acc.build()
+        acc.merge_model_usage(snap.by_model, snap.model_order)
+        if active_filename and tpath.name == active_filename:
+            active_prompt_trace = replace(
+                snap.prompt_trace,
+                conversation_key=f"claude:{active_conversation_id}",
+            )
+    for sub_path in subagent_transcripts:
+        snap = update_incremental_jsonl_ledger(
+            sub_path,
+            state_key=state_key,
+            harness="claude",
+            pricing_overrides=pricing_overrides,
+            apply_record=apply_claude_record,
+        )
+        acc.merge_model_usage(snap.by_model, snap.model_order)
+
+    built = acc.build(active_prompt_trace=active_prompt_trace)
     kept = built if (built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0) else None
     store_cached_member(cache_key, kept)
     return kept
@@ -235,40 +244,53 @@ def latest_claude_prompt_tokens(claude_dir: Path, stem: str) -> int:
         return 0
     owned = claude_dir / "projects" / "agents" / stem / f"{conv_id}.jsonl"
     link = binding.get("transcript_link")
-    transcript = (
-        owned
-        if owned.is_file()
-        else (
-            Path(link)
-            if isinstance(link, str)
-            and Path(link).is_file()
-            and can_use_claude_transcript_link(Path(link), claude_dir=claude_dir)
-            else None
-        )
+    link_path = (
+        Path(link)
+        if isinstance(link, str)
+        and link
+        and Path(link).is_file()
+        and can_use_claude_transcript_link(Path(link), claude_dir=claude_dir)
+        else None
     )
+    transcript: Path | None = owned if owned.is_file() else None
+    if link_path is not None:
+        if transcript is None:
+            transcript = link_path
+        else:
+            with suppress(OSError):
+                if link_path.stat().st_size > transcript.stat().st_size:
+                    transcript = link_path
     if transcript is None:
         return 0
-    latest = 0
-    for record in iter_jsonl_dicts(transcript, slim_claude_record):
-        msg = record.get("message")
-        if isinstance(msg, dict) and isinstance(usage := msg.get("usage"), dict):
-            latest = (
-                int_field(usage, "input_tokens")
-                + int_field(usage, "cache_read_input_tokens")
-                + int_field(usage, "cache_creation_input_tokens")
-            )
-    return max(0, latest)
+    snap = update_incremental_jsonl_ledger(
+        transcript,
+        state_key=("claude", ()),
+        harness="claude",
+        pricing_overrides={},
+        apply_record=apply_claude_record,
+    )
+    return max(0, snap.prompt_trace.latest_prompt_tokens)
 
 
-def slim_claude_record(parsed: dict[str, object]) -> dict[str, object] | None:
-    """Retain only `uuid`, `costUSD`, and `message` id/model/usage fields from a Claude JSONL row."""
-    slim: dict[str, object] = {}
-    for scalar_key in ("uuid", "costUSD"):
-        if scalar_key in parsed:
-            slim[scalar_key] = parsed[scalar_key]
+def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
+    """Fold one Claude Code JSONL row into `ledger` in O(1), deduplicating streaming `message.id`."""
     msg = parsed.get("message")
-    if isinstance(msg, dict):
-        slim_msg = {key: msg[key] for key in ("id", "model", "usage") if key in msg}
-        if slim_msg:
-            slim["message"] = slim_msg
-    return slim if slim else None
+    if not isinstance(msg, dict) or not isinstance(usage := msg.get("usage"), dict):
+        return
+    msg_id = str(msg.get("id") or parsed.get("uuid") or f"line-{ledger.line_index}")
+    cost_val = parsed.get("costUSD")
+    raw_cost = float(cost_val) if isinstance(cost_val, int | float) else None
+    model_str = str(msg["model"]) if isinstance(msg.get("model"), str) else None
+    input_tokens = int_field(usage, "input_tokens")
+    cache_read = int_field(usage, "cache_read_input_tokens")
+    cache_write = int_field(usage, "cache_creation_input_tokens")
+    ledger.upsert_call(
+        msg_id,
+        model_str,
+        input_tokens=input_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        output_tokens=int_field(usage, "output_tokens"),
+        provider_cost_usd=raw_cost,
+        prompt_tokens=input_tokens + cache_read + cache_write,
+    )

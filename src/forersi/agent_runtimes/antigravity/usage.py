@@ -16,15 +16,17 @@ from pathlib import Path
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
 from forersi.agent_runtimes.usage_store import (
     JSONL_CACHE_LOCK,
+    IncrementalFileLedger,
     MemberAccumulator,
     MemberUsage,
+    PromptTokenTrace,
     decode_member_entry,
     encode_member_stem,
     infer_role_name,
-    iter_jsonl_dicts,
     lookup_cached_member,
     stat_sig,
     store_cached_member,
+    update_incremental_jsonl_ledger,
 )
 
 from .record_file import AGY_BRAIN_STORES, can_use_native_agy_brain, is_link_or_junction
@@ -138,7 +140,12 @@ def collect_single_agy_member(
     ]
     sub_sources = [
         (subagent_id, subagent_transcript)
-        for subagent_id in discover_agy_descendant_ids(root_conversation_ids, agy_dir=agy_dir)
+        for subagent_id in discover_agy_descendant_ids(
+            root_conversation_ids,
+            agy_dir=agy_dir,
+            pricing_overrides=pricing_overrides,
+            pricing_sig=pricing_sig,
+        )
         if (
             subagent_transcript := find_agy_transcript(
                 subagent_id, agy_dir=agy_dir, member_stem=member_stem
@@ -176,10 +183,12 @@ def collect_single_agy_member(
         workgroup=workgroup,
         agent=agent,
         role=role,
+        active_conversation_id=active_conversation_id,
         root_sources=root_sources,
         sub_sources=sub_sources,
         acp_cost_usd=acp_cost_usd,
         pricing_overrides=pricing_overrides,
+        pricing_sig=pricing_sig,
     )
     kept = built if (built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0) else None
     store_cached_member(cache_key, kept)
@@ -205,15 +214,14 @@ def latest_agy_prompt_tokens(agy_dir: Path, stem: str) -> int:
         is None
     ):
         return 0
-    latest = 0
-    for record in iter_jsonl_dicts(transcript_path, slim_agy_record):
-        if record.get("type") == "PLANNER_RESPONSE":
-            latest = (
-                int_field(record, "input_tokens")
-                + int_field(record, "cache_read_tokens")
-                + int_field(record, "cache_write_tokens")
-            )
-    return max(0, latest)
+    snap = update_incremental_jsonl_ledger(
+        transcript_path,
+        state_key=("agy", ()),
+        harness="agy",
+        pricing_overrides={},
+        apply_record=apply_agy_record,
+    )
+    return max(0, snap.prompt_trace.latest_prompt_tokens)
 
 
 def find_agy_transcript(
@@ -259,8 +267,12 @@ def discover_agy_descendant_ids(
     root_ids: Iterable[str],
     *,
     agy_dir: Path | None = None,
+    pricing_overrides: Mapping[str, ModelPricing] | None = None,
+    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> tuple[str, ...]:
     """Return unique descendant subagent conversation UUIDs spawned via `invoke_subagent`."""
+    resolved_overrides = pricing_overrides or {}
+    state_key = ("agy", pricing_sig)
     seen: set[str] = {cid.lower() for cid in root_ids if cid}
     descendants: list[str] = []
     frontier = [cid for cid in root_ids if cid]
@@ -269,18 +281,19 @@ def discover_agy_descendant_ids(
         tp = find_agy_transcript(current, agy_dir=agy_dir)
         if tp is None:
             continue
-        for record in iter_jsonl_dicts(tp, slim_agy_record):
-            raw_children = record.get("subagent_ids")
-            if not isinstance(raw_children, list):
-                continue
-            for child in raw_children:
-                if not isinstance(child, str):
-                    continue
-                norm = child.lower()
-                if norm not in seen:
-                    seen.add(norm)
-                    descendants.append(norm)
-                    frontier.append(norm)
+        snap = update_incremental_jsonl_ledger(
+            tp,
+            state_key=state_key,
+            harness="agy",
+            pricing_overrides=resolved_overrides,
+            apply_record=apply_agy_record,
+        )
+        for child in snap.subagent_ids:
+            norm = child.lower()
+            if norm not in seen:
+                seen.add(norm)
+                descendants.append(norm)
+                frontier.append(norm)
     return tuple(descendants)
 
 
@@ -289,51 +302,53 @@ def build_agy_member_usage(
     workgroup: str,
     agent: str,
     role: str,
+    active_conversation_id: str = "",
     root_sources: list[tuple[str, Path]],
     sub_sources: list[tuple[str, Path]],
     acp_cost_usd: float | None,
     pricing_overrides: Mapping[str, ModelPricing],
+    pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> MemberUsage:
     """Aggregate deduplicated `PLANNER_RESPONSE` steps across root and descendant transcripts."""
     acc = MemberAccumulator(workgroup, agent, role, "agy")
-    if root_sources or sub_sources:
-        steps: dict[tuple[object, ...], dict[str, object]] = {}
-        for cid, tp in root_sources:
-            norm_cid = cid.lower()
-            for idx, record in enumerate(iter_jsonl_dicts(tp, slim_agy_record)):
-                if record.get("type") != "PLANNER_RESPONSE":
-                    continue
-                steps[
-                    (
-                        "member",
-                        norm_cid,
-                        record.get("step_index", idx),
-                        record.get("created_at", idx),
-                    )
-                ] = record
-        for sub_id, sub_tp in sub_sources:
-            for idx, record in enumerate(iter_jsonl_dicts(sub_tp, slim_agy_record)):
-                if record.get("type") != "PLANNER_RESPONSE":
-                    continue
-                steps[
-                    (
-                        "subagent",
-                        sub_id,
-                        record.get("step_index", idx),
-                        record.get("created_at", idx),
-                    )
-                ] = record
-        for record in steps.values():
-            model_str = str(record["model"]) if isinstance(record.get("model"), str) else None
-            acc.add_call(
-                model_str,
-                input_tokens=int_field(record, "input_tokens"),
-                cache_read_tokens=int_field(record, "cache_read_tokens"),
-                cache_write_tokens=int_field(record, "cache_write_tokens"),
-                output_tokens=int_field(record, "output_tokens"),
-                pricing_overrides=pricing_overrides,
+    active_norm = active_conversation_id.strip().lower()
+    active_prompt_trace: PromptTokenTrace | None = None
+    state_key = ("agy", pricing_sig)
+    seen_root_cids: set[str] = set()
+    for cid, tp in root_sources:
+        norm_cid = cid.lower()
+        if norm_cid in seen_root_cids:
+            continue
+        seen_root_cids.add(norm_cid)
+        snap = update_incremental_jsonl_ledger(
+            tp,
+            state_key=state_key,
+            harness="agy",
+            pricing_overrides=pricing_overrides,
+            apply_record=apply_agy_record,
+        )
+        acc.merge_model_usage(snap.by_model, snap.model_order)
+        if active_norm and norm_cid == active_norm:
+            active_prompt_trace = replace(
+                snap.prompt_trace,
+                conversation_key=f"agy:{active_norm}",
             )
-    built = acc.build()
+    seen_sub_cids: set[str] = set()
+    for sub_id, sub_tp in sub_sources:
+        norm_sub = sub_id.lower()
+        if norm_sub in seen_sub_cids:
+            continue
+        seen_sub_cids.add(norm_sub)
+        snap = update_incremental_jsonl_ledger(
+            sub_tp,
+            state_key=state_key,
+            harness="agy",
+            pricing_overrides=pricing_overrides,
+            apply_record=apply_agy_record,
+        )
+        acc.merge_model_usage(snap.by_model, snap.model_order)
+
+    built = acc.build(active_prompt_trace=active_prompt_trace)
     if (
         acp_cost_usd is not None
         and not built.usage.fully_priced
@@ -447,23 +462,28 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
     return tuple(entries)
 
 
-def slim_agy_record(parsed: dict[str, object]) -> dict[str, object] | None:
-    """Retain only `PLANNER_RESPONSE` token fields and `invoke_subagent` child IDs from Agy JSONL."""
+def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
+    """Fold one Antigravity JSONL row into `ledger` in O(1)."""
     rec_type = parsed.get("type")
     if rec_type == "PLANNER_RESPONSE":
-        slim: dict[str, object] = {"type": "PLANNER_RESPONSE"}
-        for key in (
-            "step_index",
-            "created_at",
-            "model",
-            "input_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens",
-            "output_tokens",
-        ):
-            if key in parsed:
-                slim[key] = parsed[key]
-        return slim
+        step_key = (
+            parsed.get("step_index", ledger.line_index),
+            parsed.get("created_at", ledger.line_index),
+        )
+        model_str = str(parsed["model"]) if isinstance(parsed.get("model"), str) else None
+        input_tokens = int_field(parsed, "input_tokens")
+        cache_read = int_field(parsed, "cache_read_tokens")
+        cache_write = int_field(parsed, "cache_write_tokens")
+        ledger.upsert_call(
+            step_key,
+            model_str,
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            output_tokens=int_field(parsed, "output_tokens"),
+            prompt_tokens=input_tokens + cache_read + cache_write,
+        )
+        return
     if (
         rec_type == "GENERIC"
         and isinstance(content := parsed.get("content"), str)
@@ -471,5 +491,4 @@ def slim_agy_record(parsed: dict[str, object]) -> dict[str, object] | None:
     ):
         ids = AGY_SUBAGENT_CREATED_RE.findall(content)
         if ids:
-            return {"type": "GENERIC", "subagent_ids": ids}
-    return None
+            ledger.add_subagent_ids(ids)

@@ -96,6 +96,7 @@ async def verify_end_to_end(
     await verify_multi_gpu_experimenter_dispatch()
     await verify_experiment_recovery()
     await verify_scalable_pool_usage_and_reporting()
+    await verify_runtime_io_compaction_and_context_scaling()
     await verify_budget_account_quota()
     await verify_checker_pool_and_subagents()
     await verify_directory_workflow_and_live_switching()
@@ -8979,7 +8980,14 @@ def verify_builtin_starter_tasks() -> None:
     try:
         os.chdir(clean_directory)
         parsed_en = parse_args(
-            ["--session", "house-prices", "--workflow", "task-default", "--task", "house-prices-cpu"]
+            [
+                "--session",
+                "house-prices",
+                "--workflow",
+                "task-default",
+                "--task",
+                "house-prices-cpu",
+            ]
         )
         parsed_zh = parse_args(
             [
@@ -9050,7 +9058,11 @@ def verify_builtin_starter_tasks() -> None:
         staged_task = session_dir / "runtime" / "task" / "source_task.md"
         staged_dataset = session_dir / "runtime" / "task" / "data" / "ames_housing.csv.gz"
         staged_license = session_dir / "runtime" / "task" / "data" / "LICENSE-MODELDATA-MIT.txt"
-        if not staged_task.is_file() or not staged_dataset.is_file() or not staged_license.is_file():
+        if (
+            not staged_task.is_file()
+            or not staged_dataset.is_file()
+            or not staged_license.is_file()
+        ):
             raise AssertionError(
                 "Built-in starter snapshot did not stage source_task.md, dataset, and MIT license."
             )
@@ -9071,7 +9083,9 @@ def verify_builtin_starter_tasks() -> None:
 
         # Verify zero false `--task` conflicts across reopen, alias-vs-path, CRLF/LF, and relocation.
         record_path = session_dir / "runtime" / "workflow.json"
-        crlf_task_bytes = staged_task.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
+        crlf_task_bytes = (
+            staged_task.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
+        )
         staged_task.write_bytes(crlf_task_bytes)
         for saved_task_value in (
             str(task_en),
@@ -9146,9 +9160,8 @@ def verify_builtin_starter_tasks() -> None:
             raise AssertionError(
                 "Modified local `tasks/kaggle/house-prices-cpu.md` was misclassified as built-in."
             )
-        if (
-            builtin_task_data_dir(custom_suffix_task) is not None
-            or builtin_task_data_files(custom_suffix_task)
+        if builtin_task_data_dir(custom_suffix_task) is not None or builtin_task_data_files(
+            custom_suffix_task
         ):
             raise AssertionError(
                 "Modified local `tasks/kaggle/house-prices-cpu.md` exposed a built-in data dir."
@@ -9256,7 +9269,10 @@ def verify_builtin_starter_tasks() -> None:
             (relocated_nested / "runtime" / "workflow.json").read_text(encoding="utf-8")
         )
         expected_rebased_wd = (relocated_nested / "runtime" / "starter_cwd").resolve()
-        if Path(str(rebased_record.get("working_directory") or "")).resolve() != expected_rebased_wd:
+        if (
+            Path(str(rebased_record.get("working_directory") or "")).resolve()
+            != expected_rebased_wd
+        ):
             raise AssertionError(
                 f"Expected rebased starter working_directory {expected_rebased_wd}, got: {rebased_record.get('working_directory')}"
             )
@@ -31334,6 +31350,1761 @@ def verify_atomic_replace_retry() -> None:
             raise AssertionError(
                 f"Leftover staging files after atomic replace checks: {sorted(remaining - expected_entries)}"
             )
+
+
+async def verify_runtime_io_compaction_and_context_scaling() -> None:
+    """Verify incremental usage/mirroring, compaction/overflow recovery, decoupled brief, chart cache, bounded reports, pool & monitor."""
+    import re
+    import sqlite3
+    from collections import deque
+    from collections.abc import Callable, Sequence
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import suppress
+    from dataclasses import replace
+    from tempfile import TemporaryDirectory
+
+    import forersi.reporting.progress_charts as progress_charts_mod
+    import forersi.workflow_runtimes.session_snapshots as session_snapshots_mod
+    from forersi.agent_runtimes.antigravity.record_file import (
+        link_directory,
+        snapshot_agy_active_conversation,
+    )
+    from forersi.agent_runtimes.antigravity.runtime import AntigravityAgentRuntime
+    from forersi.agent_runtimes.antigravity.usage import discover_agy_descendant_ids
+    from forersi.agent_runtimes.base_runtime import AgentRuntime, MessageDeliveryMode
+    from forersi.agent_runtimes.claude_code.runtime import ClaudeCodeAgentRuntime
+    from forersi.agent_runtimes.codex.runtime import CodexAgentRuntime
+    from forersi.agent_runtimes.codex.threads import (
+        CodexThread,
+        find_mirrored_codex_rollouts,
+        open_thread_index,
+    )
+    from forersi.agent_runtimes.pricing import ModelPricing, PricingTier
+    from forersi.agent_runtimes.tool_mcp import ToolMcpHost
+    from forersi.agent_runtimes.usage import (
+        SessionUsageSummary,
+        TokenUsage,
+        collect_single_member_usage,
+        latest_member_prompt_tokens,
+    )
+    from forersi.agent_runtimes.usage_store import (
+        INCREMENTAL_FILE_STATE_CACHE,
+        encode_member_stem,
+        mirror_transcript_file,
+    )
+    from forersi.config import AgentConfig, WorkflowConfig
+    from forersi.reporting import MeasuredBaseline, Observation
+    from forersi.reporting.chart_layout import ChartSessionMeta, NodeResourceEntry
+    from forersi.reporting.frontier_brief import MATURE_ARCHIVE_FILENAME, write_frontier_brief
+    from forersi.reporting.progress_charts import (
+        render_alternate_axis_charts,
+        render_progress_charts,
+    )
+    from forersi.reporting.task_report import write_task_report
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.base_agent import (
+        AgentContextOverflowError,
+        AgentNonRetryableTurnError,
+        AgentState,
+        BaseAgent,
+        ExpectedToolCalls,
+        classify_turn_error,
+        format_bounded_inbox_json,
+    )
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from forersi.workflow_runtimes.exploration_pool import (
+        ExplorationItem,
+        ExplorationPool,
+        database_commit_token,
+    )
+    from forersi.workflow_runtimes.session_monitor import (
+        SessionMonitor,
+        filter_non_report_primary_paths,
+        is_derived_summary_report_path,
+    )
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        Task,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
+    from forersi.workflow_runtimes.workgroup import Workgroup
+
+    with TemporaryDirectory(prefix="forersi-runtime-scaling-") as tmp_root_str:
+        tmp_root = Path(tmp_root_str).resolve()
+
+        # 1. Incremental `usage_store` across Pi/Claude/Codex/Agy + tiered pricing + strict-prefix mirroring.
+        session_u = tmp_root / "usage-session"
+        harnesses_u = session_u / "runtime" / "harnesses"
+
+        # 1a. Pi: intra-step compaction (120K -> 25K -> 95K, avg 80K!) + tiered pricing + append-only growth.
+        pi_stem = encode_member_stem("explorers", "explorer-1")
+        pi_dir = harnesses_u / "pi" / pi_stem
+        pi_dir.mkdir(parents=True, exist_ok=True)
+        pi_log = pi_dir / "session.jsonl"
+        pi_lines = [
+            json.dumps({"type": "session", "id": "pi-sess-1"}),
+            json.dumps(
+                {
+                    "id": "call-1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "tier-model",
+                        "usage": {"input": 120_000, "cacheRead": 0, "cacheWrite": 0, "output": 500},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "id": "call-2",
+                    "message": {
+                        "role": "assistant",
+                        "model": "tier-model",
+                        "usage": {"input": 25_000, "cacheRead": 0, "cacheWrite": 0, "output": 400},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "id": "call-3",
+                    "message": {
+                        "role": "assistant",
+                        "model": "tier-model",
+                        "usage": {"input": 95_000, "cacheRead": 0, "cacheWrite": 0, "output": 300},
+                    },
+                }
+            ),
+        ]
+        pi_log.write_text("\n".join(pi_lines) + "\n", encoding="utf-8")
+        tiered_pricing = {
+            "tier-model": ModelPricing(
+                input=1.0,
+                output=2.0,
+                tiers=(
+                    PricingTier(
+                        input_tokens_above=100_000,
+                        input=10.0,
+                        output=20.0,
+                    ),
+                ),
+            )
+        }
+        pi_member = collect_single_member_usage(
+            session_u,
+            workgroup="explorers",
+            agent="explorer-1",
+            harness="pi",
+            custom_pricing=tiered_pricing,
+        )
+        if (
+            pi_member is None
+            or pi_member.usage.turns != 3
+            or pi_member.usage.input_tokens != 240_000
+            or pi_member.active_prompt_trace is None
+            or pi_member.active_prompt_trace.compaction_events != 1
+            or pi_member.active_prompt_trace.latest_prompt_tokens != 95_000
+            or latest_member_prompt_tokens(session_u, "explorers", "explorer-1", "pi") != 95_000
+        ):
+            raise AssertionError(f"Unexpected Pi incremental usage/trace: {pi_member!r}")
+        # Verify per-call tiered pricing (call-1 hits >100K tier; call-2 & call-3 stay in base tier).
+        expected_tier_cost = (
+            (120_000 / 1_000_000 * 10.0 + 500 / 1_000_000 * 20.0)
+            + (25_000 / 1_000_000 * 1.0 + 400 / 1_000_000 * 2.0)
+            + (95_000 / 1_000_000 * 1.0 + 300 / 1_000_000 * 2.0)
+        )
+        if abs(pi_member.usage.cost_usd - expected_tier_cost) > 1e-6:
+            raise AssertionError(
+                f"Tiered pricing mismatch: got {pi_member.usage.cost_usd}, expected {expected_tier_cost}"
+            )
+        # Append streaming update to `call-3` + a new `call-4` and confirm incremental delta updates exact totals.
+        with pi_log.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "id": "call-3",
+                        "message": {
+                            "role": "assistant",
+                            "model": "tier-model",
+                            "usage": {
+                                "input": 95_000,
+                                "cacheRead": 0,
+                                "cacheWrite": 0,
+                                "output": 600,
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "id": "call-4",
+                        "message": {
+                            "role": "assistant",
+                            "model": "tier-model",
+                            "usage": {
+                                "input": 100_000,
+                                "cacheRead": 0,
+                                "cacheWrite": 0,
+                                "output": 200,
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            )
+        pi_member_after = collect_single_member_usage(
+            session_u,
+            workgroup="explorers",
+            agent="explorer-1",
+            harness="pi",
+            custom_pricing=tiered_pricing,
+        )
+        if (
+            pi_member_after is None
+            or pi_member_after.usage.turns != 4
+            or pi_member_after.usage.output_tokens != 1700
+            or pi_member_after.active_prompt_trace is None
+            or pi_member_after.active_prompt_trace.latest_prompt_tokens != 100_000
+        ):
+            raise AssertionError(f"Unexpected Pi appended usage: {pi_member_after!r}")
+
+        # 1b. Claude: subagent small prompt must NOT pollute root `active_prompt_trace`.
+        claude_dir = harnesses_u / "claude"
+        claude_stem = encode_member_stem("explorers", "explorer-c")
+        conv_uuid = "11111111-1111-4111-8111-111111111111"
+        claude_proj = claude_dir / "projects" / "agents" / claude_stem
+        (claude_proj / conv_uuid / "subagents").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            claude_dir / f"{claude_stem}.session",
+            json.dumps({"id": conv_uuid}) + "\n",
+        )
+        write_private_text(
+            claude_proj / f"{conv_uuid}.jsonl",
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "message": {
+                                "id": "msg-1",
+                                "model": "claude-sonnet-4-6",
+                                "usage": {
+                                    "input_tokens": 20_000,
+                                    "cache_read_input_tokens": 70_000,
+                                    "cache_creation_input_tokens": 0,
+                                    "output_tokens": 500,
+                                },
+                            }
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "message": {
+                                "id": "msg-1",
+                                "model": "claude-sonnet-4-6",
+                                "usage": {
+                                    "input_tokens": 20_000,
+                                    "cache_read_input_tokens": 70_000,
+                                    "cache_creation_input_tokens": 0,
+                                    "output_tokens": 900,
+                                },
+                            }
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+        )
+        write_private_text(
+            claude_proj / conv_uuid / "subagents" / "sub-1.jsonl",
+            json.dumps(
+                {
+                    "message": {
+                        "id": "sub-msg-1",
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input_tokens": 4_000,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation_input_tokens": 0,
+                            "output_tokens": 100,
+                        },
+                    }
+                }
+            )
+            + "\n",
+        )
+        claude_member = collect_single_member_usage(
+            session_u, workgroup="explorers", agent="explorer-c", harness="claude"
+        )
+        if (
+            claude_member is None
+            or claude_member.usage.turns != 2
+            or claude_member.usage.output_tokens != 1000
+            or claude_member.active_prompt_trace is None
+            or claude_member.active_prompt_trace.latest_prompt_tokens != 90_000
+            or claude_member.active_prompt_trace.compaction_events != 0
+        ):
+            raise AssertionError(
+                f"Expected Claude root trace isolated from subagent prompt: {claude_member!r}"
+            )
+
+        # 1c. `mirror_transcript_file` strict-prefix append + no-op skip + Codex `WHERE workflow` filtering.
+        src_rollout = tmp_root / "src-rollout.jsonl"
+        dst_rollout = tmp_root / "dst-rollout.jsonl"
+        src_rollout.write_text('{"line":1,"pad":"' + ("x" * 32) + '"}\n' * 300, encoding="utf-8")
+        if not mirror_transcript_file(src_rollout, dst_rollout):
+            raise AssertionError("Expected initial `mirror_transcript_file` to copy bytes.")
+        dst_ino_before = dst_rollout.stat().st_ino
+        if mirror_transcript_file(src_rollout, dst_rollout):
+            raise AssertionError("Expected unchanged `mirror_transcript_file` to return False.")
+        with src_rollout.open("a", encoding="utf-8") as fh:
+            fh.write('{"line":2}\n')
+        if not mirror_transcript_file(src_rollout, dst_rollout):
+            raise AssertionError("Expected append-only growth to mirror delta bytes.")
+        if dst_rollout.stat().st_ino != dst_ino_before or mirror_transcript_file(
+            src_rollout, dst_rollout
+        ):
+            raise AssertionError(
+                "Expected >8 KB append mirror to preserve target inode and hit unchanged mtime fast path."
+            )
+        if dst_rollout.read_bytes() != src_rollout.read_bytes():
+            raise AssertionError("Incremental mirrored transcript bytes diverged from source.")
+        src_rollout.write_text('{"rewritten":true}\n', encoding="utf-8")
+        if not mirror_transcript_file(src_rollout, dst_rollout):
+            raise AssertionError("Expected rewritten non-prefix file to trigger fallback copy.")
+        if dst_rollout.read_bytes() != src_rollout.read_bytes():
+            raise AssertionError("Fallback copied transcript bytes diverged from source.")
+
+        # Codex `WHERE workflow` filtering with symlink alias + foreign thread isolation.
+        codex_real_sess = tmp_root / "codex-real-sess"
+        codex_link_sess = tmp_root / "codex-link-sess"
+        codex_foreign_sess = tmp_root / "codex-foreign-sess"
+        codex_real_sess.mkdir(parents=True, exist_ok=True)
+        codex_foreign_sess.mkdir(parents=True, exist_ok=True)
+        codex_workflow_ref = codex_real_sess
+        try:
+            link_directory(codex_link_sess, codex_real_sess)
+            codex_workflow_ref = codex_link_sess
+        except OSError:
+            codex_workflow_ref = codex_real_sess
+        fake_codex_home = tmp_root / "fake-codex-home"
+        (fake_codex_home / "sessions").mkdir(parents=True, exist_ok=True)
+        own_tid = "0196e2e0-aaaa-7000-8000-000000000001"
+        foreign_tid = "0196e2e0-bbbb-7000-8000-000000000002"
+        (fake_codex_home / "sessions" / f"rollout-2026-{own_tid}.jsonl").write_text(
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}}) + "\n",
+            encoding="utf-8",
+        )
+        (fake_codex_home / "sessions" / f"rollout-2026-{foreign_tid}.jsonl").write_text(
+            json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}}) + "\n",
+            encoding="utf-8",
+        )
+        with open_thread_index() as tidx:
+            tidx.execute(
+                "INSERT OR REPLACE INTO codex_threads "
+                "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(codex_workflow_ref),
+                    f"{encode_member_stem('explorers', 'explorer-1')}.id",
+                    own_tid,
+                    str(fake_codex_home),
+                    str(fake_codex_home),
+                    None,
+                ),
+            )
+            tidx.execute(
+                "INSERT OR REPLACE INTO codex_threads "
+                "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(codex_foreign_sess),
+                    f"{encode_member_stem('explorers', 'explorer-1')}.id",
+                    foreign_tid,
+                    str(fake_codex_home),
+                    str(fake_codex_home),
+                    None,
+                ),
+            )
+        try:
+            # Verify per-turn active-only Codex mirroring touches only the active member's thread.
+            other_own_tid = "0196e2e0-cccc-7000-8000-000000000003"
+            (fake_codex_home / "sessions" / f"rollout-2026-{other_own_tid}.jsonl").write_text(
+                json.dumps({"type": "turn_context", "payload": {"model": "gpt-5.4"}}) + "\n",
+                encoding="utf-8",
+            )
+            with open_thread_index() as tidx:
+                tidx.execute(
+                    "INSERT OR REPLACE INTO codex_threads "
+                    "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        str(codex_workflow_ref),
+                        f"{encode_member_stem('explorers', 'explorer-2')}.id",
+                        other_own_tid,
+                        str(fake_codex_home),
+                        str(fake_codex_home),
+                        None,
+                    ),
+                )
+            codex_active_rt = CodexAgentRuntime(
+                AgentConfig(harness="codex"),
+                workflow_directory=codex_real_sess,
+                workgroup_name="explorers",
+                agent_name="explorer-1",
+                tool_mcp_host=ToolMcpHost(),
+                tools=(),
+            )
+            codex_active_rt.thread = CodexThread(
+                id=own_tid,
+                rollout=fake_codex_home / "sessions" / f"rollout-2026-{own_tid}.jsonl",
+                home=fake_codex_home,
+                sqlite_home=fake_codex_home,
+                log_dir=None,
+            )
+            codex_active_rt.snapshot_active_thread()
+            codex_hdir = CodexAgentRuntime.harness_dir(codex_real_sess)
+            mirrored_own = codex_hdir / "sessions" / f"rollout-2026-{own_tid}.jsonl"
+            mirrored_other = codex_hdir / "sessions" / f"rollout-2026-{other_own_tid}.jsonl"
+            if not mirrored_own.is_file() or mirrored_other.exists():
+                raise AssertionError(
+                    f"Expected active-only Codex snapshot to mirror only explorer-1: own={mirrored_own.is_file()}, other={mirrored_other.exists()}"
+                )
+            if find_mirrored_codex_rollouts(codex_hdir / "sessions", (own_tid,)) != [
+                mirrored_own.resolve()
+            ]:
+                raise AssertionError(
+                    "Expected `find_mirrored_codex_rollouts` to resolve mirrored Codex rollout in O(R)."
+                )
+            # Confirm `collect_single_codex_member` caches rollout path resolution across unchanged polls.
+            import forersi.agent_runtimes.codex.threads as codex_threads_mod
+
+            orig_member_record_files = codex_threads_mod.member_record_files
+            member_record_calls = 0
+
+            def spy_member_record_files(wf_dir: Path, rec: Path) -> tuple[Path, ...]:
+                nonlocal member_record_calls
+                member_record_calls += 1
+                return orig_member_record_files(wf_dir, rec)
+
+            codex_threads_mod.member_record_files = spy_member_record_files
+            try:
+                collect_single_member_usage(
+                    codex_real_sess, workgroup="explorers", agent="explorer-1", harness="codex"
+                )
+                collect_single_member_usage(
+                    codex_real_sess, workgroup="explorers", agent="explorer-1", harness="codex"
+                )
+            finally:
+                codex_threads_mod.member_record_files = orig_member_record_files
+            if member_record_calls != 1:
+                raise AssertionError(
+                    f"Expected Codex rollout-path cache hit on repeated unchanged poll, got {member_record_calls} calls."
+                )
+            # Place a stale foreign ID in our session's .history-ids to confirm full snapshot foreign guard holds.
+            write_private_text(
+                codex_hdir / f"{encode_member_stem('explorers', 'explorer-1')}.history-ids",
+                f"{foreign_tid}\n",
+            )
+            CodexAgentRuntime.snapshot_portable_storage(codex_real_sess)
+            mirrored_foreign = codex_hdir / "sessions" / f"rollout-2026-{foreign_tid}.jsonl"
+            if (
+                not mirrored_own.is_file()
+                or not mirrored_other.is_file()
+                or mirrored_foreign.exists()
+            ):
+                raise AssertionError(
+                    f"Codex WHERE-filtered snapshot failed: own={mirrored_own.is_file()}, other={mirrored_other.is_file()}, foreign={mirrored_foreign.exists()}"
+                )
+        finally:
+            with suppress(sqlite3.Error), open_thread_index() as tidx:
+                for tbl in ("codex_threads", "codex_thread_history", "codex_subagent_threads"):
+                    tidx.execute(
+                        f"DELETE FROM {tbl} WHERE thread_id IN (?, ?, ?)",
+                        (own_tid, foreign_tid, "0196e2e0-cccc-7000-8000-000000000003"),
+                    )
+
+        # Verify per-turn active-only Claude mirroring leaves sibling members' unmirrored files untouched.
+        claude_active_sess = tmp_root / "claude-active-sess"
+        claude_profile = tmp_root / "claude-profile"
+        claude_proj_src = claude_profile / "projects" / "demo-proj"
+        claude_proj_src.mkdir(parents=True, exist_ok=True)
+        claude_hdir = ClaudeCodeAgentRuntime.harness_dir(claude_active_sess)
+        c_stem_1 = encode_member_stem("explorers", "explorer-1")
+        c_stem_2 = encode_member_stem("explorers", "explorer-2")
+        c_cid_1 = "44444444-4444-4444-8444-444444444441"
+        c_cid_2 = "44444444-4444-4444-8444-444444444442"
+        write_private_text(
+            claude_hdir / f"{c_stem_1}.session",
+            json.dumps({"id": c_cid_1, "native_profile": str(claude_profile)}) + "\n",
+        )
+        write_private_text(
+            claude_hdir / f"{c_stem_2}.session",
+            json.dumps({"id": c_cid_2, "native_profile": str(claude_profile)}) + "\n",
+        )
+        (claude_proj_src / f"{c_cid_1}.jsonl").write_text('{"id":"c1"}\n', encoding="utf-8")
+        (claude_proj_src / f"{c_cid_2}.jsonl").write_text('{"id":"c2"}\n', encoding="utf-8")
+        claude_active_rt = ClaudeCodeAgentRuntime(
+            AgentConfig(harness="claude"),
+            workflow_directory=claude_active_sess,
+            workgroup_name="explorers",
+            agent_name="explorer-1",
+            tool_mcp_host=ToolMcpHost(),
+            tools=(),
+        )
+        claude_active_rt.conversation_id = c_cid_1
+        claude_active_rt.snapshot_active_transcript(claude_profile)
+        owned_c1 = claude_hdir / "projects" / "agents" / c_stem_1 / f"{c_cid_1}.jsonl"
+        owned_c2 = claude_hdir / "projects" / "agents" / c_stem_2 / f"{c_cid_2}.jsonl"
+        if not owned_c1.is_file() or owned_c2.exists():
+            raise AssertionError(
+                f"Expected active-only Claude snapshot to mirror only explorer-1: c1={owned_c1.is_file()}, c2={owned_c2.exists()}"
+            )
+
+        # 1d. Antigravity incremental ledger + descendant discovery + incremental portable mirroring.
+        agy_dir = harnesses_u / "agy"
+        agy_stem = encode_member_stem("explorers", "explorer-a")
+        agy_root_cid = "22222222-2222-4222-8222-222222222222"
+        agy_sub_cid = "33333333-3333-4333-8333-333333333333"
+        write_private_text(agy_dir / f"{agy_stem}.id", f"{agy_root_cid}\n")
+        agy_root_log = (
+            agy_dir
+            / "conversations"
+            / agy_stem
+            / agy_root_cid
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        agy_sub_log = (
+            agy_dir
+            / "conversations"
+            / agy_stem
+            / agy_sub_cid
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        write_private_text(
+            agy_root_log,
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "step_index": 1,
+                            "created_at": "t1",
+                            "model": "gemini-2.5-pro",
+                            "input_tokens": 80_000,
+                            "cache_read_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "output_tokens": 300,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "GENERIC",
+                            "content": f'Created the following subagent: {{"conversationId": "{agy_sub_cid}"}}',
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+        )
+        write_private_text(
+            agy_sub_log,
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "step_index": 1,
+                    "created_at": "t2",
+                    "model": "gemini-2.5-pro",
+                    "input_tokens": 5_000,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 100,
+                }
+            )
+            + "\n",
+        )
+        agy_custom_pricing = {"gemini-2.5-pro": ModelPricing(input=2.0, output=8.0)}
+        agy_pricing_sig = tuple(sorted(agy_custom_pricing.items()))
+        if discover_agy_descendant_ids(
+            [agy_root_cid],
+            agy_dir=agy_dir,
+            pricing_overrides=agy_custom_pricing,
+            pricing_sig=agy_pricing_sig,
+        ) != (agy_sub_cid,):
+            raise AssertionError("Expected `discover_agy_descendant_ids` to discover child UUID.")
+        agy_member = collect_single_member_usage(
+            session_u,
+            workgroup="explorers",
+            agent="explorer-a",
+            harness="agy",
+            custom_pricing=agy_custom_pricing,
+        )
+        agy_root_keys = [
+            key for key in INCREMENTAL_FILE_STATE_CACHE if key[0] == agy_root_log.resolve()
+        ]
+        if (
+            agy_member is None
+            or agy_member.usage.turns != 2
+            or agy_member.active_prompt_trace is None
+            or agy_member.active_prompt_trace.latest_prompt_tokens != 80_000
+            or agy_member.active_prompt_trace.compaction_events != 0
+            or agy_root_keys != [(agy_root_log.resolve(), ("agy", agy_pricing_sig))]
+        ):
+            raise AssertionError(
+                f"Unexpected Agy incremental member usage or duplicate pricing cache key: {agy_member!r}, keys={agy_root_keys!r}"
+            )
+        snapshot_agy_active_conversation(agy_dir / f"{agy_stem}.id", agy_root_cid)
+        AntigravityAgentRuntime.snapshot_portable_storage(session_u)
+
+        # 1e. Concurrent `mirror_transcript_file` stress test: zero null-byte holes and exact final parity.
+        concurrent_src = tmp_root / "concurrent-src.jsonl"
+        concurrent_dst = tmp_root / "concurrent-dst.jsonl"
+        concurrent_src.write_bytes(b'{"seq":0}\n')
+        mirror_transcript_file(concurrent_src, concurrent_dst)
+        for seq in range(1, 25):
+            with concurrent_src.open("ab") as src_fh:
+                src_fh.write(f'{{"seq":{seq},"payload":"{"a" * 512}"}}\n'.encode())
+            with ThreadPoolExecutor(max_workers=4) as pool_exec:
+                futs = [
+                    pool_exec.submit(mirror_transcript_file, concurrent_src, concurrent_dst)
+                    for _ in range(4)
+                ]
+                for fut in futs:
+                    fut.result()
+        expected_concurrent = concurrent_src.read_bytes()
+        actual_concurrent = concurrent_dst.read_bytes()
+        if b"\x00" in actual_concurrent or actual_concurrent != expected_concurrent:
+            raise AssertionError(
+                f"Concurrent mirror_transcript_file corrupted target (expected {len(expected_concurrent)}B, got {len(actual_concurrent)}B)."
+            )
+        # Verify atomic inode-swap on a cached transcript never mixes old and new ledger counts.
+        swap_log = tmp_root / "swap-transcript.jsonl"
+        swap_tmp = tmp_root / "swap-transcript.new.jsonl"
+        swap_log.write_text(
+            json.dumps(
+                {
+                    "id": "swap-1",
+                    "message": {
+                        "role": "assistant",
+                        "model": "tier-model",
+                        "usage": {"input": 1000, "cacheRead": 0, "cacheWrite": 0, "output": 10},
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        from forersi.agent_runtimes.pi.usage import apply_pi_record
+        from forersi.agent_runtimes.usage_store import update_incremental_jsonl_ledger
+
+        snap_a = update_incremental_jsonl_ledger(
+            swap_log,
+            state_key=("pi", ()),
+            harness="pi",
+            pricing_overrides={},
+            apply_record=apply_pi_record,
+        )
+        swap_tmp.write_text(
+            json.dumps(
+                {
+                    "id": "swap-2",
+                    "message": {
+                        "role": "assistant",
+                        "model": "tier-model",
+                        "usage": {"input": 5000, "cacheRead": 0, "cacheWrite": 0, "output": 50},
+                    },
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "id": "swap-3",
+                    "message": {
+                        "role": "assistant",
+                        "model": "tier-model",
+                        "usage": {"input": 2000, "cacheRead": 0, "cacheWrite": 0, "output": 20},
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.replace(swap_tmp, swap_log)
+        snap_b = update_incremental_jsonl_ledger(
+            swap_log,
+            state_key=("pi", ()),
+            harness="pi",
+            pricing_overrides={},
+            apply_record=apply_pi_record,
+        )
+        if (
+            sum(u.input_tokens for u in snap_a.by_model.values()) != 1000
+            or sum(u.input_tokens for u in snap_b.by_model.values()) != 7000
+        ):
+            raise AssertionError(
+                f"Expected atomic inode replacement to reset incremental ledger cleanly: a={snap_a!r}, b={snap_b!r}"
+            )
+
+        # 2. Non-blocking `flush_pending_usage()` + compaction re-anchoring + `AgentContextOverflowError` auto-rotation + coalesced inbox.
+        class OverflowTestRuntime(AgentRuntime):
+            harness_name = "pi"
+
+            def __init__(self, wf_dir: Path, wg: str, name: str) -> None:
+                self.agent_config = AgentConfig(harness="pi", model="fake-model")
+                self.workflow_directory = wf_dir
+                self.workgroup_name = wg
+                self.agent_name = name
+                self.tools = ()
+                self.is_entry_pane = False
+                self.closed = False
+                self.dormant = False
+                self.config_restart_pending = False
+                self.last_prompt_accepted = True
+                self.queue = deque()
+                self.steers = deque()
+                self.pending_delivery = None
+                self.step_completed = False
+                self.failure = None
+                self.on_model_selection_changed = None
+                self.on_auth_required_changed = None
+                self.on_entry_pane_activated = None
+                self.ephemeral_subagent_count = None
+                self.sent_messages: list[str] = []
+                self.fail_errors: list[Exception] = []
+                self.resets = 0
+                self.on_turn_settle: Callable[[], None] | None = None
+
+            async def start_agent_runtime(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            async def stop_agent_runtime(self, *, fast: bool = False) -> None:
+                self.closed = True
+
+            async def send_message(
+                self,
+                message: str,
+                mode: MessageDeliveryMode = "queue",
+                *,
+                sender: str | None = None,
+            ) -> None:
+                _ = (mode, sender)
+                self.last_prompt_accepted = True
+                self.sent_messages.append(message)
+
+            async def wait_for_settle(self) -> None:
+                if self.fail_errors:
+                    raise self.fail_errors.pop(0)
+                if self.on_turn_settle is not None:
+                    self.on_turn_settle()
+
+            async def is_healthy(self) -> bool:
+                return True
+
+            async def reconnect(self, *, initial_state: str = "ready") -> bool:
+                return True
+
+            async def reset_conversation(self) -> bool:
+                self.resets += 1
+                return True
+
+            def has_saved_conversation(self) -> bool:
+                return True
+
+            async def wait_for_operator_turn(self) -> None:
+                pass
+
+            def reset_step_completion(self) -> None:
+                pass
+
+            async def settle_lingering_completed_turn(self) -> None:
+                pass
+
+            def drain_unconsumed_steers(self) -> list[str]:
+                return []
+
+            async def publish_agent_state_to_pane(self, state: str) -> None:
+                pass
+
+            def model_selection(self) -> tuple[str | None, str | None]:
+                return ("fake-model", None)
+
+            def conversation_files(self) -> tuple[Path, ...]:
+                return ()
+
+            def native_session_id(self) -> str | None:
+                return None
+
+            def native_active_subagents(self) -> int:
+                return 0
+
+            def set_extra_directories(self, extra_directories: Sequence[Path]) -> None:
+                pass
+
+            def refresh_agent_config(self) -> None:
+                pass
+
+            def build_launch_command(self, *args: object, **kwargs: object) -> list[str]:
+                return ["fake"]
+
+            @classmethod
+            async def ensure_installed(cls) -> Path:
+                return Path("fake")
+
+            @classmethod
+            async def ensure_authenticated(cls, executable: Path) -> None:
+                pass
+
+            @classmethod
+            async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
+                pass
+
+        class MinimalWorkflow(BaseWorkflow):
+            workflow_name = "runtime-scaling-test"
+
+            async def run_workflow(self, workspace_id: str) -> None:
+                return None
+
+        class MinimalAgent(BaseAgent):
+            role_name = "Explorer"
+
+        class BlindCheckerAgent(BaseAgent):
+            role_name = "Checker"
+
+        wf_session = session_u
+        write_private_text(wf_session / "shared" / "operator_intent.md", "Keep latency low.\n")
+        write_private_text(wf_session / "shared" / "target_profile.md", "# Target profile\n")
+        write_private_text(wf_session / "explorations" / "frontier_brief.md", "# Frontier\n")
+        write_private_text(
+            wf_session / "runtime" / "workflow" / "cycle_state_card.md", "# Author state card\n"
+        )
+        wf = MinimalWorkflow(WorkflowConfig(workflow_name="runtime-scaling-test"), wf_session)
+        wg = wf.workgroups.ensure("explorers")
+        agent = MinimalAgent("explorer-1", wg, AgentConfig(harness="pi"), workflow=wf)
+        fake_rt = OverflowTestRuntime(wf_session, "explorers", "explorer-1")
+        agent.agent_runtime = fake_rt  # type: ignore[assignment]
+        wg.agents["explorer-1"] = agent
+
+        # 2a. Verify `flush_pending_usage()` does NOT block on synchronous `snapshot_portable_harness_storage`.
+        snap_calls: list[Path] = []
+        orig_snapshot_fn = session_snapshots_mod.snapshot_portable_harness_storage
+
+        def spy_snapshot(directory: Path) -> None:
+            snap_calls.append(directory)
+
+        session_snapshots_mod.snapshot_portable_harness_storage = spy_snapshot
+        try:
+            wf.last_portable_snapshot_at = time.monotonic()
+            wf.pending_usage_summary = SessionUsageSummary(
+                total=TokenUsage(turns=1, input_tokens=100, output_tokens=50)
+            )
+            wf.flush_pending_usage()
+            if snap_calls:
+                raise AssertionError(
+                    "Expected `flush_pending_usage` not to invoke portable snapshotting within throttle interval."
+                )
+            # When never snapshotted (`None`), it schedules an off-thread background task even at uptime < 180s.
+            wf.last_portable_snapshot_at = None
+            wf.pending_usage_summary = SessionUsageSummary(
+                total=TokenUsage(turns=2, input_tokens=200, output_tokens=80)
+            )
+            wf.flush_pending_usage()
+            if snap_calls:
+                raise AssertionError(
+                    "Expected `flush_pending_usage` to schedule portable snapshot asynchronously, not inline."
+                )
+            if wf.portable_snapshot_task is None:
+                raise AssertionError("Expected `portable_snapshot_task` to be scheduled.")
+            await wf.portable_snapshot_task
+            if len(snap_calls) != 1:
+                raise AssertionError(f"Expected 1 async portable snapshot call, got {snap_calls!r}")
+        finally:
+            session_snapshots_mod.snapshot_portable_harness_storage = orig_snapshot_fn
+
+        # 2b. Verify `classify_turn_error` splits `AgentContextOverflowError` from `AgentNonRetryableTurnError`.
+        for phrase in (
+            "Error 400: context_length_exceeded",
+            "prompt is too long: 210000 tokens > 200000",
+            "turn ended: MAX_TOKENS",
+        ):
+            classified, _ = classify_turn_error("explorers/explorer-1", RuntimeError(phrase))
+            if not isinstance(classified, AgentContextOverflowError):
+                raise AssertionError(
+                    f"Expected AgentContextOverflowError for {phrase!r}, got {classified!r}"
+                )
+        canceled_err, _ = classify_turn_error(
+            "explorers/explorer-1", RuntimeError("turn ended: USER_CANCELED")
+        )
+        if not isinstance(canceled_err, AgentNonRetryableTurnError):
+            raise AssertionError(
+                f"Expected AgentNonRetryableTurnError for USER_CANCELED, got {canceled_err!r}"
+            )
+
+        # 2c. Verify intra-step compaction detection via `record_member_turn_usage` + universal BaseAgent re-anchor.
+        wf.task = Task(wf_session)  # type: ignore[attr-defined]
+        wf.task.publish_task(  # type: ignore[attr-defined]
+            TaskSubmission(
+                goal="Keep latency low",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={}),
+                    ),
+                    stop_conditions=[],
+                ),
+                agent_team=AgentTeam(roles={}, team_comments=[]),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        wf.record_member_turn_usage(agent)
+        if not agent.compaction_detected_since_last_step:
+            raise AssertionError(
+                "Expected intra-step Pi compaction (120K -> 25K -> 95K) to arm `compaction_detected_since_last_step`."
+            )
+        await agent.send_message("Continue exploring kernel fusion.")
+        first_sent = fake_rt.sent_messages[-1]
+        if (
+            "[Context compacted]" not in first_sent
+            or "task revision r1" not in first_sent
+            or "Re-read raw files directly from the paths given in your step prompt."
+            not in first_sent
+            or "Primary truth files" in first_sent
+            or "frontier_brief.md" in first_sent
+            or "cycle_state_card.md" in first_sent
+            or agent.compaction_detected_since_last_step
+        ):
+            raise AssertionError(
+                f"Expected workflow-neutral BaseAgent compaction re-anchor note, got:\n{first_sent}"
+            )
+        # Verify ResumableCycleSession compatibility: pre-consuming clears flag -> no duplicate note.
+        agent.compaction_detected_since_last_step = True
+        if not agent.consume_compaction_notice():
+            raise AssertionError("Expected `consume_compaction_notice` to return True.")
+        await agent.send_message("Cycle step already anchored.")
+        if "[Context compacted]" in fake_rt.sent_messages[-1]:
+            raise AssertionError(
+                "Expected pre-consumed compaction notice not to duplicate re-anchor."
+            )
+
+        # 2d. Verify `AgentContextOverflowError` auto-rotation recovery in submission & unstructured turns.
+        agent.state = AgentState.READY
+        fake_rt.sent_messages.clear()
+        fake_rt.resets = 0
+        expected_step = ExpectedToolCalls(step="implement", tools=frozenset({"submit_impl"}))
+
+        def complete_submission() -> None:
+            assert agent.step_tool_calls is not None
+            agent.step_tool_calls.successful_tools.add("submit_impl")
+
+        fake_rt.fail_errors = [RuntimeError("prompt is too long: 220000 tokens")]
+        fake_rt.on_turn_settle = complete_submission
+        agent.add_to_inbox(
+            "Watchdog steering: keep latency under 10ms",
+            sender="watchdog",
+            coalesce_key="wd-overflow-preserve",
+        )
+        ok_sub = await agent.request_submission("Full step instructions for #1.", expected_step)
+        if (
+            not ok_sub
+            or fake_rt.resets != 1
+            or agent.state == AgentState.FAILED
+            or len(fake_rt.sent_messages) != 2
+            or "[Context rotated after overflow]" not in fake_rt.sent_messages[1]
+            or "Full step instructions for #1." not in fake_rt.sent_messages[1]
+            or "Watchdog steering: keep latency under 10ms" not in fake_rt.sent_messages[1]
+        ):
+            raise AssertionError(
+                f"Expected seamless context-overflow rotation preserving inbox notices: ok={ok_sub}, resets={fake_rt.resets}, msgs={fake_rt.sent_messages!r}"
+            )
+        # Unstructured turn overflow recovery + inbox preservation + bounded limit failure.
+        fake_rt.on_turn_settle = None
+        fake_rt.sent_messages.clear()
+        fake_rt.resets = 0
+        fake_rt.fail_errors = [RuntimeError("turn ended: MAX_TOKENS")]
+        agent.add_to_inbox(
+            "Unstructured overflow notice",
+            sender="workflow",
+            coalesce_key="unstructured-preserve",
+        )
+        await agent.run_unstructured_turn("Study codebase thoroughly.", step="study")
+        if (
+            fake_rt.resets != 1
+            or "[Context rotated after overflow]" not in fake_rt.sent_messages[-1]
+            or "Unstructured overflow notice" not in fake_rt.sent_messages[-1]
+        ):
+            raise AssertionError(
+                "Expected seamless context-overflow rotation preserving inbox in unstructured turn."
+            )
+        fake_rt.resets = 0
+        fake_rt.fail_errors = [
+            RuntimeError("context_length_exceeded"),
+            RuntimeError("context_length_exceeded"),
+            RuntimeError("context_length_exceeded"),
+        ]
+        try:
+            await agent.run_unstructured_turn("Still too huge.", step="study")
+        except AgentContextOverflowError:
+            pass
+        else:
+            raise AssertionError(
+                "Expected repeated overflow beyond limit to raise AgentContextOverflowError."
+            )
+        if (
+            fake_rt.resets != agent.CONTEXT_OVERFLOW_RECOVERY_LIMIT
+            or agent.state != AgentState.FAILED
+        ):
+            raise AssertionError(
+                f"Expected exact recovery limit ({agent.CONTEXT_OVERFLOW_RECOVERY_LIMIT}) and FAILED state, got resets={fake_rt.resets}, state={agent.state}"
+            )
+
+        # 2e. Verify coalesced keyed inbox, byte cap, and Workgroups checkpoint round-trip.
+        agent.state = AgentState.READY
+        agent.inbox.clear()
+        for idx in range(25):
+            agent.add_to_inbox(
+                f"Frontier updated to #{idx}",
+                sender="workflow",
+                coalesce_key="frontier-broadcast",
+            )
+        agent.add_to_inbox("Unique note A", sender="watchdog", coalesce_key="wd-1")
+        agent.add_to_inbox("Exact duplicate", sender="explorer-2")
+        agent.add_to_inbox("Exact duplicate", sender="explorer-2")
+        if len(agent.inbox) != 3 or agent.inbox[0]["message"] != "Frontier updated to #24":
+            raise AssertionError(f"Expected coalesced inbox of length 3, got: {agent.inbox!r}")
+        snap_inboxes = wf.workgroups.snapshot_pending_inboxes()
+        restored_group = Workgroup("explorers")
+        wf_copy = MinimalWorkflow(WorkflowConfig(workflow_name="runtime-scaling-test"), wf_session)
+        wf_copy.workgroups.workgroups_by_name["explorers"] = restored_group
+        wf_copy.workgroups.restore_pending_inboxes(snap_inboxes)
+        restored_entries = restored_group.pop_saved_inbox("explorer-1")
+        if (
+            len(restored_entries) != 3
+            or restored_entries[0].get("coalesce_key") != "frontier-broadcast"
+        ):
+            raise AssertionError(
+                f"Expected checkpoint round-trip to preserve coalesce_key: {restored_entries!r}"
+            )
+        # Verify drained inbox byte cap strips `coalesce_key` and bounds serialized payload.
+        for idx in range(10):
+            agent.add_to_inbox("X" * 2000, sender=f"peer-{idx}", coalesce_key=f"big-{idx}")
+        fake_rt.sent_messages.clear()
+        await agent.send_message("Run next task.")
+        dispatched = fake_rt.sent_messages[-1]
+        if (
+            "coalesce_key" in dispatched
+            or "omitted to keep inbox compact" not in dispatched
+            or "check current on-disk session state for full history." not in dispatched
+            or "frontier_brief.md" in dispatched
+            or "shared/messages/" in dispatched
+            or len(dispatched.encode("utf-8")) > agent.MAX_DRAINED_INBOX_BYTES + 256
+        ):
+            raise AssertionError(
+                f"Expected bounded workflow-neutral inbox without internal keys (len={len(dispatched.encode('utf-8'))}): {dispatched[:400]!r}"
+            )
+        # Verify `format_bounded_inbox_json` enforces `max_bytes` even under heavy JSON escaping (`"` and ANSI `\x1b`).
+        for escaped_payload in ('"' * 6000, "\x1b" * 3000):
+            bounded_escaped = format_bounded_inbox_json(
+                [{"sender": "workflow", "message": escaped_payload}],
+                max_bytes=8192,
+            )
+            if len(bounded_escaped.encode("utf-8")) > 8192:
+                raise AssertionError(
+                    f"Escaped inbox payload exceeded 8192B: {len(bounded_escaped.encode('utf-8'))}B"
+                )
+        # Verify rollback (`restore_dispatched_inbox`) and `snapshot_pending_inboxes` preserve coalescing & cap.
+        agent.inbox.clear()
+        agent.last_dispatched_inbox = [
+            {"sender": "workflow", "message": "Old frontier", "coalesce_key": "frontier"},
+        ]
+        agent.add_to_inbox("New frontier", sender="workflow", coalesce_key="frontier")
+        agent.restore_dispatched_inbox()
+        if len(agent.inbox) != 1 or agent.inbox[0]["message"] != "New frontier":
+            raise AssertionError(
+                f"Expected restore_dispatched_inbox to keep newer coalesced notice: {agent.inbox!r}"
+            )
+        wg.stash_saved_inbox(
+            "explorer-1",
+            [{"sender": "workflow", "message": "Stale saved frontier", "coalesce_key": "frontier"}],
+        )
+        merged_snap = wf.workgroups.snapshot_pending_inboxes()["explorers/explorer-1"]
+        if len(merged_snap) != 1 or merged_snap[0].message != "New frontier":
+            raise AssertionError(
+                f"Expected snapshot_pending_inboxes to coalesce saved+live notices: {merged_snap!r}"
+            )
+        wg.saved_inboxes.clear()
+        agent.inbox.clear()
+
+        # 3. Decoupled `frontier_brief_lock` and role-scoped compaction re-anchor hook in `TaskPoolWorkflow`.
+        class DummyTaskPoolWorkflow(TaskPoolWorkflow):
+            workflow_name = "runtime-scaling-pool"
+
+            async def run_workflow(self, workspace_id: str) -> None:
+                return None
+
+        tp_session = tmp_root / "task-pool-sess"
+        tp_wf = DummyTaskPoolWorkflow(
+            WorkflowConfig(workflow_name="runtime-scaling-pool"), tp_session
+        )
+        tp_wf.task.publish_task(
+            TaskSubmission(
+                goal="Maximize throughput",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={}),
+                    ),
+                    stop_conditions=[],
+                ),
+                agent_team=AgentTeam(roles={}, team_comments=[]),
+                environment_variables={},
+                task_comments=[],
+            )
+        )
+        tp_wf.exploration_pool.add(
+            ExplorationItem(name="Baseline", description="Base", status="mature"),
+            task_revision_number=1,
+        )
+        tp_wf.report_publisher_active = True
+        lock_acquired = asyncio.Event()
+        release_lock = asyncio.Event()
+
+        async def hold_report_lock() -> None:
+            async with tp_wf.report_lock:
+                lock_acquired.set()
+                await release_lock.wait()
+
+        holder = asyncio.create_task(hold_report_lock())
+        await lock_acquired.wait()
+        try:
+            t0 = time.monotonic()
+            await asyncio.wait_for(tp_wf.refresh_frontier_brief(), timeout=2.0)
+            dirty_before = tp_wf.report_dirty_seq
+            await asyncio.wait_for(tp_wf.ensure_fresh_report(), timeout=2.0)
+            elapsed_brief = time.monotonic() - t0
+            if (
+                elapsed_brief > 1.5
+                or not tp_wf.frontier_brief_path.is_file()
+                or tp_wf.report_dirty_seq <= dirty_before
+            ):
+                raise AssertionError(
+                    f"Expected decoupled frontier_brief refresh while report_lock held: elapsed={elapsed_brief:.2f}s"
+                )
+        finally:
+            release_lock.set()
+            await holder
+        # Verify `request_report_refresh` & `ensure_fresh_report` advance past initial `report_flushed_seq == 1`.
+        tp_wf.report_dirty_seq = 0
+        tp_wf.report_flushed_seq = 1
+        tp_wf.request_report_refresh()
+        if tp_wf.report_dirty_seq <= tp_wf.report_flushed_seq:
+            raise AssertionError(
+                f"Expected request_report_refresh to advance report_dirty_seq past report_flushed_seq: dirty={tp_wf.report_dirty_seq}, flushed={tp_wf.report_flushed_seq}"
+            )
+        # Verify TaskPoolWorkflow supplies session reference files for Explorers, never for blind Checkers.
+        write_private_text(tp_session / "shared" / "operator_intent.md", "Keep latency low.\n")
+        write_private_text(tp_session / "shared" / "target_profile.md", "# Target profile\n")
+        write_private_text(
+            tp_session / "runtime" / "workflow" / "cycle_state_card.md", "# Author state card\n"
+        )
+        tp_wg = tp_wf.workgroups.ensure("explorers")
+        tp_explorer = MinimalAgent("explorer-1", tp_wg, AgentConfig(harness="pi"), workflow=tp_wf)
+        tp_checker = BlindCheckerAgent(
+            "checker-1", tp_wg, AgentConfig(harness="pi"), workflow=tp_wf
+        )
+        explorer_note = tp_explorer.build_compaction_reanchor_note(reason="compaction")
+        checker_note = tp_checker.build_compaction_reanchor_note(reason="compaction")
+        if (
+            "Session reference files on disk:" not in explorer_note
+            or "Primary truth files" in explorer_note
+            or "operator_intent.md" not in explorer_note
+            or "target_profile.md" not in explorer_note
+            or "frontier_brief.md" not in explorer_note
+            or "cycle_state_card.md" in explorer_note
+            or tp_checker.compaction_reanchor_paths() != ()
+            or "frontier_brief.md" in checker_note
+            or "cycle_state_card.md" in checker_note
+            or "operator_intent.md" in checker_note
+            or "Primary truth files" in checker_note
+        ):
+            raise AssertionError(
+                f"Unexpected TaskPoolWorkflow/Checker re-anchor notes:\nexplorer={explorer_note}\nchecker={checker_note}"
+            )
+
+        # 4. Chart LRU cache stability across ticking `active_seconds`, `total_turns`, `total_cost_usd`, `total_explorations`.
+        chart_dir = tmp_root / "charts"
+        chart_dir.mkdir(parents=True, exist_ok=True)
+        obs_base = Observation(
+            exploration_id="0",
+            index=0,
+            measurement=ExperimentMetricResult(
+                condition="c16",
+                metric="throughput",
+                value=100.0,
+                unit="tok/s",
+                direction="higher",
+                status="valid",
+                evidence="bench.log",
+            ),
+            adopted=True,
+            parent_ids=(),
+            item_name="Baseline",
+            measured_at_seconds=10.0,
+            evaluation_step=1,
+        )
+        obs_1 = Observation(
+            exploration_id="1",
+            index=1,
+            measurement=ExperimentMetricResult(
+                condition="c16",
+                metric="throughput",
+                value=145.0,
+                unit="tok/s",
+                direction="higher",
+                status="valid",
+                evidence="bench.log",
+            ),
+            adopted=True,
+            parent_ids=("0",),
+            ancestor_ids=frozenset({"0"}),
+            item_name="Kernel Fusion",
+            measured_at_seconds=150.0,
+            evaluation_step=2,
+        )
+        chart_obs = [obs_base, obs_1]
+        chart_base = MeasuredBaseline(value=100.0, source=obs_base)
+        meta_v1 = ChartSessionMeta(
+            condition="c16",
+            metric="throughput",
+            unit="tok/s",
+            is_zh=False,
+            is_evolving=True,
+            total_explorations=5,
+            active_seconds=305.0,
+            total_turns=42,
+            total_cost_usd=1.25,
+            baseline_name="Baseline",
+        )
+        render_progress_charts(
+            chart_dir, "c16", "c16 · throughput", "higher", chart_obs, 0, chart_base, meta=meta_v1
+        )
+        orig_render_m = progress_charts_mod.render_milestones_chart
+        orig_render_s = progress_charts_mod.render_search_chart
+
+        def fail_if_re_rendered(*args: object, **kwargs: object) -> tuple[bytes, bytes]:
+            raise AssertionError("Chart LRU cache unexpectedly busted on non-visual metadata tick.")
+
+        progress_charts_mod.render_milestones_chart = fail_if_re_rendered  # type: ignore[assignment]
+        progress_charts_mod.render_search_chart = fail_if_re_rendered  # type: ignore[assignment]
+        try:
+            meta_v2 = replace(
+                meta_v1,
+                active_seconds=340.0,  # Same 120s bucket [240, 360)
+                total_turns=99,
+                total_cost_usd=9.87,
+                total_explorations=20,
+            )
+            render_progress_charts(
+                chart_dir,
+                "c16",
+                "c16 · throughput",
+                "higher",
+                chart_obs,
+                0,
+                chart_base,
+                meta=meta_v2,
+            )
+        finally:
+            progress_charts_mod.render_milestones_chart = orig_render_m
+            progress_charts_mod.render_search_chart = orig_render_s
+        meta_cost = replace(
+            meta_v2,
+            resource_ledger=(
+                NodeResourceEntry(
+                    exploration_id="0",
+                    cost_usd=0.25,
+                    turns=4,
+                    tokens=5000,
+                    compute_unit_seconds=10,
+                ),
+                NodeResourceEntry(
+                    exploration_id="1",
+                    cost_usd=1.0,
+                    turns=12,
+                    tokens=20000,
+                    compute_unit_seconds=30,
+                ),
+            ),
+        )
+        for res_axis in ("cost", "calls", "tokens", "compute"):
+            render_progress_charts(
+                chart_dir,
+                f"c16-{res_axis}",
+                "c16 · throughput",
+                "higher",
+                chart_obs,
+                0,
+                chart_base,
+                meta=meta_cost,
+                x_axis=res_axis,
+                animate=False,
+            )
+        # Verify `time` axis invalidates when cross-condition `resource_ledger` grows, and SVG `scope_key` isolates stems.
+        meta_time_a = replace(
+            meta_v1,
+            active_seconds=400.0,
+            resource_ledger=(
+                NodeResourceEntry(exploration_id="0", index=0, measured_at_seconds=10.0),
+                NodeResourceEntry(exploration_id="1", index=1, measured_at_seconds=150.0),
+            ),
+        )
+        render_progress_charts(
+            chart_dir,
+            "c16-time-check",
+            "c16 · throughput",
+            "higher",
+            chart_obs,
+            0,
+            chart_base,
+            meta=meta_time_a,
+            x_axis="time",
+            animate=False,
+        )
+        png_time_before = (chart_dir / "c16-time-check-search.png").read_bytes()
+        meta_time_b = replace(
+            meta_time_a,
+            resource_ledger=(
+                *meta_time_a.resource_ledger,
+                NodeResourceEntry(exploration_id="2", index=2, measured_at_seconds=390.0),
+            ),
+        )
+        render_progress_charts(
+            chart_dir,
+            "c16-time-check",
+            "c16 · throughput",
+            "higher",
+            chart_obs,
+            0,
+            chart_base,
+            meta=meta_time_b,
+            x_axis="time",
+            animate=False,
+        )
+        png_time_after = (chart_dir / "c16-time-check-search.png").read_bytes()
+        if png_time_before == png_time_after:
+            raise AssertionError(
+                "Expected `time` chart cache to invalidate when cross-condition resource_ledger extends timeline."
+            )
+        alt_dir_warm = tmp_root / "charts-alt-warm"
+        alt_dir_cold = tmp_root / "charts-alt-cold"
+        alt_dir_warm.mkdir(parents=True, exist_ok=True)
+        alt_dir_cold.mkdir(parents=True, exist_ok=True)
+        render_progress_charts(
+            alt_dir_warm,
+            "c16-alt",
+            "c16 · throughput",
+            "higher",
+            chart_obs,
+            0,
+            chart_base,
+            meta=meta_time_b,
+            x_axis="time",
+            animate=True,
+        )
+        render_alternate_axis_charts(
+            alt_dir_warm,
+            "c16-alt",
+            "c16 · throughput",
+            "higher",
+            chart_obs,
+            0,
+            chart_base,
+            meta=meta_time_b,
+        )
+        with progress_charts_mod.CHART_CACHE_LOCK:
+            progress_charts_mod.CHART_BUNDLE_CACHE.clear()
+        render_alternate_axis_charts(
+            alt_dir_cold,
+            "c16-alt",
+            "c16 · throughput",
+            "higher",
+            chart_obs,
+            0,
+            chart_base,
+            meta=meta_time_b,
+        )
+        main_scope_ids = set(
+            re.findall(
+                r"forersi-sweep-clip-[0-9a-f]+",
+                (alt_dir_warm / "c16-alt-milestones.svg").read_text(encoding="utf-8"),
+            )
+        )
+        warm_alt_scope_ids = set(
+            re.findall(
+                r"forersi-sweep-clip-[0-9a-f]+",
+                (alt_dir_warm / "c16-alt-time-milestones.svg").read_text(encoding="utf-8"),
+            )
+        )
+        cold_alt_scope_ids = set(
+            re.findall(
+                r"forersi-sweep-clip-[0-9a-f]+",
+                (alt_dir_cold / "c16-alt-time-milestones.svg").read_text(encoding="utf-8"),
+            )
+        )
+        if (
+            not warm_alt_scope_ids
+            or warm_alt_scope_ids != cold_alt_scope_ids
+            or warm_alt_scope_ids == main_scope_ids
+        ):
+            raise AssertionError(
+                f"Expected alternate-axis SVG scope_key to isolate stems cleanly: main={main_scope_ids}, warm={warm_alt_scope_ids}, cold={cold_alt_scope_ids}"
+            )
+        if progress_charts_mod.MAX_CACHED_CHART_BUNDLES < 256:
+            raise AssertionError(
+                f"Expected MAX_CACHED_CHART_BUNDLES >= 256 for multi-condition suites, got {progress_charts_mod.MAX_CACHED_CHART_BUNDLES}"
+            )
+        with progress_charts_mod.CHART_CACHE_LOCK:
+            progress_charts_mod.CHART_BUNDLE_CACHE.clear()
+        for pair_idx in range(20):
+            for bundle_idx in range(4):
+                progress_charts_mod.store_cached_chart_bundle(
+                    ("multi-cond-check", pair_idx, bundle_idx),
+                    (b"png", b"svg"),
+                )
+        if (
+            progress_charts_mod.lookup_cached_chart_bundle(("multi-cond-check", 0, 0)) is None
+            or len(progress_charts_mod.CHART_BUNDLE_CACHE) != 80
+        ):
+            raise AssertionError(
+                "Expected 20 (condition, metric) pairs x 4 chart bundles to remain resident without cyclic LRU eviction."
+            )
+
+        # 5. Bounded `frontier_brief.md` (<= 16 KB), `mature_archive.md`, depth-folded graph, and bounded `report.md` at 130 nodes.
+        big_sess = tmp_root / "big-pool-sess"
+        big_pool = ExplorationPool(big_sess)
+        big_pool.add(
+            ExplorationItem(
+                name="Baseline",
+                description="Initial baseline configuration",
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition="c16",
+                        metric="throughput",
+                        value=100.0,
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        evidence="bench.log",
+                    )
+                ],
+                measured_at_seconds=5.0,
+                completed_at_seconds=5.0,
+            ),
+            task_revision_number=1,
+        )
+        # 45-deep linear mature chain `#0 -> #1 -> ... -> #45`.
+        for step in range(1, 46):
+            big_pool.add(
+                ExplorationItem(
+                    name=f"Chain Opt {step}",
+                    description=f"Linear refinement step {step} with detailed notes",
+                    status="mature",
+                    parent_exploration_ids=[str(step - 1)],
+                    adopted_conditions=["c16"] if step == 45 else [],
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="c16",
+                            metric="throughput",
+                            value=100.0 + step * 2.0,
+                            unit="tok/s",
+                            direction="higher",
+                            status="valid",
+                            evidence="bench.log",
+                        )
+                    ],
+                    measured_at_seconds=float(step * 10),
+                    completed_at_seconds=float(step * 10),
+                ),
+                task_revision_number=1,
+            )
+        # 85 wide fanout mature/retired nodes.
+        for extra in range(46, 131):
+            is_mature = extra < 100
+            big_pool.add(
+                ExplorationItem(
+                    name=f"Fanout Branch {extra}",
+                    description=f"Wide candidate branch {extra} exploring alternate schedule",
+                    status="mature" if is_mature else "retired",
+                    parent_exploration_ids=["0"],
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="c16",
+                            metric="throughput",
+                            value=105.0 + (extra % 20),
+                            unit="tok/s",
+                            direction="higher",
+                            status="valid",
+                            evidence="bench.log",
+                        )
+                    ],
+                    measured_at_seconds=float(extra * 10),
+                    completed_at_seconds=float(extra * 10),
+                ),
+                task_revision_number=1,
+            )
+
+        en_brief_path = write_frontier_brief(big_pool, "Maximize c16 throughput")
+        en_brief_bytes = en_brief_path.read_bytes()
+        en_brief_text = en_brief_bytes.decode("utf-8")
+        archive_path = big_pool.directory / MATURE_ARCHIVE_FILENAME
+        if (
+            len(en_brief_bytes) > 16_384
+            or not archive_path.is_file()
+            or MATURE_ARCHIVE_FILENAME not in en_brief_text
+            or "lineage.sqlite3" not in en_brief_text
+            or "-> ... ->" not in en_brief_text
+            or "`#45`" not in archive_path.read_text(encoding="utf-8")
+            or not is_derived_summary_report_path(archive_path)
+            or filter_non_report_primary_paths(
+                [
+                    str(archive_path),
+                    str(big_pool.directory / "frontier_brief.md"),
+                    "artifacts/bench.log",
+                ]
+            )
+            != ["artifacts/bench.log"]
+        ):
+            raise AssertionError(
+                f"Bounded EN frontier_brief or derived archive filter check failed (size={len(en_brief_bytes)}B, archive={archive_path.is_file()}):\n{en_brief_text[:600]}"
+            )
+        zh_brief_bytes = write_frontier_brief(big_pool, "最大化 c16 吞吐率").read_bytes()
+        if len(zh_brief_bytes) > 16_384:
+            raise AssertionError(
+                f"Bounded ZH frontier_brief exceeded 16 KB: {len(zh_brief_bytes)}B"
+            )
+        # Verify realistic heavy ZH pool (24 mature + 8 retired + 6 active + 4 metrics) stays <= 16 KB and writes archive.
+        heavy_zh_sess = tmp_root / "heavy-zh-sess"
+        heavy_zh_pool = ExplorationPool(heavy_zh_sess)
+        zh_conditions = ("c1", "c4", "c16", "c64")
+        heavy_zh_pool.add(
+            ExplorationItem(
+                name="官方初始基线配置",
+                description="用于多并发吞吐量与延迟对比的完整基线方案",
+                status="mature",
+                measurements=[
+                    ExperimentMetricResult(
+                        condition=cond,
+                        metric="output_token_throughput",
+                        value=100.0 + i * 10.0,
+                        unit="tok/s",
+                        direction="higher",
+                        status="valid",
+                        evidence="bench.log",
+                    )
+                    for i, cond in enumerate(zh_conditions)
+                ],
+                measured_at_seconds=5.0,
+                completed_at_seconds=5.0,
+            ),
+            task_revision_number=1,
+        )
+        for idx in range(1, 24):
+            heavy_zh_pool.add(
+                ExplorationItem(
+                    name=f"多级融合调度优化方案 {idx}",
+                    description=f"结合共享内存重排、指令级并行与异步预取的第 {idx} 轮联合优化策略，同时降低显存带宽压力",
+                    analysis_summary=f"第 {idx} 轮验证在多个并发档位上稳定提升，已记录完整性能剖析与寄存器占用数据",
+                    status="mature",
+                    parent_exploration_ids=["0"] if idx < 5 else [str(idx - 1), str(idx % 4)],
+                    adopted_conditions=["c16"] if idx == 23 else [],
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition=cond,
+                            metric="output_token_throughput",
+                            value=110.0 + idx * 3.0 + i * 5.0,
+                            unit="tok/s",
+                            direction="higher",
+                            status="valid",
+                            evidence="bench.log",
+                        )
+                        for i, cond in enumerate(zh_conditions)
+                    ],
+                    measured_at_seconds=float(idx * 15),
+                    completed_at_seconds=float(idx * 15),
+                ),
+                task_revision_number=1,
+            )
+        for idx in range(24, 32):
+            heavy_zh_pool.add(
+                ExplorationItem(
+                    name=f"备选未采纳探测分支 {idx}",
+                    description=f"尝试替换内核分块策略但尾延迟回退的实验记录 {idx}",
+                    status="retired",
+                    parent_exploration_ids=["23"],
+                ),
+                task_revision_number=1,
+            )
+        for idx in range(32, 38):
+            heavy_zh_pool.add(
+                ExplorationItem(
+                    name=f"在途探索分支 {idx}",
+                    description=f"正在验证的寄存器分片与双缓冲流水线协同方案 {idx}",
+                    status="exploring",
+                    explorer_name=f"explorer-{idx - 31}",
+                    parent_exploration_ids=["23"],
+                ),
+                task_revision_number=1,
+            )
+        heavy_zh_path = write_frontier_brief(
+            heavy_zh_pool,
+            "全面最大化 c1/c4/c16/c64 四档并发输出吞吐量并保持精度稳定",
+        )
+        heavy_zh_bytes = heavy_zh_path.read_bytes()
+        heavy_zh_archive = heavy_zh_pool.directory / MATURE_ARCHIVE_FILENAME
+        if len(heavy_zh_bytes) > 16_384 or not heavy_zh_archive.is_file():
+            raise AssertionError(
+                f"Heavy 24-node ZH frontier_brief failed budget/archive invariant: {len(heavy_zh_bytes)}B, archive={heavy_zh_archive.is_file()}"
+            )
+
+        by_node_60 = {
+            str(idx): TokenUsage(turns=2, input_tokens=1000 * (idx + 1), output_tokens=200)
+            for idx in range(60)
+        }
+        big_usage = SessionUsageSummary(
+            total=TokenUsage(turns=140, input_tokens=2_000_000, output_tokens=20_000, cost_usd=4.5),
+            by_node=by_node_60,
+            active_seconds=1500.0,
+        )
+        big_report_text = write_task_report(
+            big_pool, "Maximize c16 throughput", usage=big_usage
+        ).read_text(encoding="utf-8")
+        if "Other 35 nodes" not in big_report_text or "Session overhead" not in big_report_text:
+            raise AssertionError(
+                "Expected bounded `report.md` node usage table with aggregated tail row."
+            )
+        exp_section = big_report_text.split("## Explorations", 1)[1].split("## Measurements", 1)[0]
+        exp_table_rows = [line for line in exp_section.splitlines() if line.startswith("| [#")]
+        if (
+            len(exp_table_rows) > 60
+            or "Showing 60 of 131 explorations" not in exp_section
+            or "explorations/lineage.sqlite3" not in exp_section
+            or "Showing 40 of 131 measured explorations" not in big_report_text
+        ):
+            raise AssertionError(
+                f"Expected bounded EN report Explorations/Measurements tables with truncation notes (rows={len(exp_table_rows)})."
+            )
+        big_zh_report_text = write_task_report(
+            big_pool, "最大化 c16 吞吐率", usage=big_usage
+        ).read_text(encoding="utf-8")
+        if (
+            "以上展示 60 / 131 个节点" not in big_zh_report_text
+            or "以上展示 40 / 131 条对比记录" not in big_zh_report_text
+            or "explorations/lineage.sqlite3" not in big_zh_report_text
+        ):
+            raise AssertionError(
+                "Expected localized ZH truncation notes with `explorations/lineage.sqlite3` pointer in `report.md`."
+            )
+
+        # 6. `ExplorationPool` `session_progress` cache preservation & no-op skip + WAL-gated async `SessionMonitor`.
+        _ = big_pool.list()
+        _ = big_pool.comparison_catalog()
+        catalog_before = big_pool.cached_catalog
+        if catalog_before is None or big_pool.cached_token is None:
+            raise AssertionError("Expected warm ExplorationPool item & catalog caches.")
+        big_pool.set_explorer_slots(2, 4)
+        big_pool.set_experiment_blocker("waiting on GPU", {"1"})
+        if big_pool.cached_catalog is not catalog_before or big_pool.cached_token is None:
+            raise AssertionError(
+                "Expected `set_explorer_slots`/`set_experiment_blocker` to preserve `cached_token` and `cached_catalog`."
+            )
+        token_after_first = database_commit_token(big_pool.database_path)
+        big_pool.set_explorer_slots(2, 4)
+        big_pool.set_experiment_blocker("waiting on GPU", {"1"})
+        if database_commit_token(big_pool.database_path) != token_after_first:
+            raise AssertionError(
+                "Expected unchanged `session_progress` updates to skip SQLite write."
+            )
+        # Verify an external writer's commit is never masked by a subsequent `session_progress` write.
+        external_pool = ExplorationPool(big_sess)
+        external_pool.update("1", analysis_summary="External watchdog demotion check")
+        big_pool.set_explorer_slots(3, 4)
+        refreshed_item = big_pool.get("1")
+        if (
+            refreshed_item is None
+            or refreshed_item.analysis_summary != "External watchdog demotion check"
+        ):
+            raise AssertionError(
+                f"Expected external commit to invalidate ExplorationPool cache after session_progress write, got: {refreshed_item!r}"
+            )
+        # Verify concurrent RO reader never blocks `set_explorer_slots` (no 30s WAL truncate stall),
+        # and an external `session_progress` mutation is never masked by a sibling setter.
+        ro_pool = ExplorationPool(big_sess, read_only=True)
+        with ro_pool.connection() as ro_db:
+            ro_db.execute("BEGIN")
+            ro_db.execute("SELECT count(*) FROM explorations").fetchone()
+            t_slot = time.monotonic()
+            big_pool.set_explorer_slots(1, 2)
+            slot_elapsed = time.monotonic() - t_slot
+            if slot_elapsed > 2.0:
+                raise AssertionError(
+                    f"Expected non-blocking WAL checkpoint under concurrent RO reader, took {slot_elapsed:.2f}s."
+                )
+        with sqlite3.connect(big_pool.database_path) as ext_conn:
+            ext_conn.execute("UPDATE session_progress SET active_explorers = 9")
+            ext_conn.commit()
+        big_pool.set_experiment_blocker("gpu busy", {"0"})
+        big_pool.set_explorer_slots(1, 2)
+        _, prog_after = big_pool.read_progress()
+        if prog_after.explorer_slots != (1, 2):
+            raise AssertionError(
+                f"Expected set_explorer_slots to overwrite external progress edit even after sibling blocker write, got {prog_after!r}"
+            )
+
+        monitor_out = tmp_root
+        monitor = SessionMonitor(monitor_out)
+        read_progress_calls = 0
+        orig_read_progress = ExplorationPool.read_progress
+
+        def spy_read_progress(self_pool: ExplorationPool):
+            nonlocal read_progress_calls
+            read_progress_calls += 1
+            return orig_read_progress(self_pool)
+
+        ExplorationPool.read_progress = spy_read_progress  # type: ignore[method-assign]
+        try:
+            snap_1 = await monitor.snapshot_async(big_sess.name)
+            snap_2 = await monitor.snapshot_async(big_sess.name)
+            if (
+                snap_1 is None
+                or snap_2 is None
+                or snap_1.total_items != 131
+                or read_progress_calls != 1
+            ):
+                raise AssertionError(
+                    f"Expected WAL-gated SessionMonitor cache hit (calls={read_progress_calls}, snap={snap_2!r})."
+                )
+            big_pool.add(
+                ExplorationItem(name="After Monitor", description="New node", status="exploring"),
+                task_revision_number=1,
+            )
+            snap_3 = await monitor.snapshot_async(big_sess.name)
+            if snap_3 is None or snap_3.total_items != 132 or read_progress_calls != 2:
+                raise AssertionError(
+                    f"Expected WAL mutation to refresh SessionMonitor snapshot (calls={read_progress_calls}, snap={snap_3!r})."
+                )
+        finally:
+            ExplorationPool.read_progress = orig_read_progress  # type: ignore[method-assign]
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

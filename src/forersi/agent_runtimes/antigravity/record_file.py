@@ -23,6 +23,7 @@ __all__ = [
     "link_directory",
     "read_agy_foreign_host_ids",
     "remove_agy_brain_entry",
+    "snapshot_agy_active_conversation",
     "snapshot_agy_member_conversations",
 ]
 
@@ -167,6 +168,45 @@ def agy_member_conversations_dir(member_id_file: Path) -> Path:
     return member_id_file.parent / "conversations" / member_id_file.stem
 
 
+def snapshot_agy_active_conversation(
+    member_id_file: Path,
+    conversation_id: str | None = None,
+) -> None:
+    """Mirror only this member's active Antigravity conversation and its active subagents."""
+    # Break import cycle with `.usage`.
+    from .usage import discover_agy_descendant_ids
+
+    agy_dir = member_id_file.parent.resolve()
+    session_root = agy_dir.parent.parent.parent
+    if not owns_native_harness_storage(session_root):
+        return
+    foreign_ids: set[str] = set()
+    for raw_foreign in read_agy_foreign_host_ids(agy_dir):
+        with suppress(ValueError):
+            foreign_ids.add(str(UUID(raw_foreign)))
+
+    raw_active = conversation_id.strip() if isinstance(conversation_id, str) else ""
+    if not raw_active and member_id_file.is_file():
+        with suppress(OSError):
+            raw_active = member_id_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw_active:
+        return
+    try:
+        active_uuid = str(UUID(raw_active))
+    except ValueError:
+        return
+    if active_uuid in foreign_ids:
+        return
+
+    all_ids = [active_uuid]
+    for subagent_id in discover_agy_descendant_ids((active_uuid,), agy_dir=agy_dir):
+        with suppress(ValueError):
+            normalized_subagent = str(UUID(subagent_id))
+            if normalized_subagent not in foreign_ids and normalized_subagent not in all_ids:
+                all_ids.append(normalized_subagent)
+    mirror_agy_conversation_ids(member_id_file, agy_dir, all_ids)
+
+
 def snapshot_agy_member_conversations(
     member_id_file: Path,
     *conversation_ids: str | None,
@@ -213,9 +253,18 @@ def snapshot_agy_member_conversations(
             normalized_subagent = str(UUID(subagent_id))
             if normalized_subagent not in foreign_ids and normalized_subagent not in all_ids:
                 all_ids.append(normalized_subagent)
+    mirror_agy_conversation_ids(member_id_file, agy_dir, all_ids)
+
+
+def mirror_agy_conversation_ids(
+    member_id_file: Path,
+    agy_dir: Path,
+    conversation_ids: list[str],
+) -> None:
+    """Mirror unlinked native `brain/<uuid>` logs for `conversation_ids` into workflow storage."""
     member_conv_root = agy_member_conversations_dir(member_id_file)
     native_root = Path.home() / ".gemini"
-    for conversation_id in all_ids:
+    for conversation_id in conversation_ids:
         owned = member_conv_root / conversation_id
         for store in AGY_BRAIN_STORES:
             native = native_root / store / "brain" / conversation_id
@@ -307,6 +356,9 @@ def remove_agy_brain_entry(brain_entry: Path) -> None:
 
 def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:
     """Non-destructively mirror `transcript*.jsonl` from an unlinked `native_brain` into `owned_brain`."""
+    # Break import cycle with `usage_store` -> `agent_runtimes`.
+    from forersi.agent_runtimes.usage_store import mirror_transcript_file
+
     native_logs = native_brain / ".system_generated" / "logs"
     if not native_logs.is_dir():
         return
@@ -316,13 +368,4 @@ def mirror_agy_brain_logs(native_brain: Path, owned_brain: Path) -> None:
         for log_file in sorted(native_logs.glob("transcript*.jsonl")):
             if log_file.is_symlink() or not log_file.is_file():
                 continue
-            target_log = owned_logs / log_file.name
-            source_stat = log_file.stat()
-            if target_log.is_file():
-                target_stat = target_log.stat()
-                if (
-                    target_stat.st_size >= source_stat.st_size
-                    and target_stat.st_mtime_ns >= source_stat.st_mtime_ns
-                ):
-                    continue
-            shutil.copy2(log_file, target_log)
+            mirror_transcript_file(log_file, owned_logs / log_file.name)

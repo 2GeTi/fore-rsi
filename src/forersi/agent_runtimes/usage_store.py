@@ -1,24 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Shared token-usage value models, member-stem encoding, and incremental JSONL/member LRU caches.
+"""Shared token-usage value models, incremental JSONL ledgers, and append-only transcript mirroring.
 
-Provides harness-neutral building blocks (`TokenUsage`, `MemberUsage`, `MemberAccumulator`,
-`iter_jsonl_dicts`, and stat-keyed `MEMBER_USAGE_CACHE`) consumed by per-adapter usage modules
-(`pi/usage.py`, `claude_code/usage.py`, `codex/usage.py`, `antigravity/usage.py`) and aggregated
-by `forersi.agent_runtimes.usage`.
+Provides harness-neutral building blocks (`TokenUsage`, `PromptTokenTrace`, `MemberUsage`,
+`MemberAccumulator`, `IncrementalFileLedger`, `update_incremental_jsonl_ledger`,
+`mirror_transcript_file`, and stat-keyed `MEMBER_USAGE_CACHE`) consumed by per-adapter usage
+and runtime modules (`pi/`, `claude_code/`, `codex/`, `antigravity/`) and aggregated by
+`forersi.agent_runtimes.usage`.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import secrets
+import shutil
 import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 from forersi.agent_runtimes.pricing import (
     ModelPricing,
@@ -27,33 +32,44 @@ from forersi.agent_runtimes.pricing import (
     int_field,
 )
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import replace_path
 from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
-type JsonRecordSlimmer = Callable[[dict[str, object]], dict[str, object] | None]
+type LedgerRecordApplier = Callable[["IncrementalFileLedger", dict[str, object]], None]
 
 __all__ = [
     "AGENT_NUMBER_SUFFIX_RE",
+    "COMPACTION_DROP_RATIO",
+    "COMPACTION_PEAK_FLOOR_TOKENS",
     "JSONL_CACHE_LOCK",
     "MEMBER_USAGE_CACHE",
+    "FileUsageSnapshot",
+    "IncrementalFileLedger",
     "MemberAccumulator",
     "MemberUsage",
+    "PromptTokenTrace",
     "TokenUsage",
     "can_use_claude_transcript_link",
     "decode_member_entry",
     "encode_member_stem",
     "infer_role_name",
-    "iter_jsonl_dicts",
     "lookup_cached_member",
     "merge_codex_rollout_files",
+    "mirror_transcript_file",
     "parse_usage_map",
     "sort_usage_map",
     "stat_sig",
     "store_cached_member",
+    "update_incremental_jsonl_ledger",
     "workgroup_rank",
 ]
 
 MEMBER_ENTRY_RE = re.compile(r"^member-([0-9a-f]+)-([0-9a-f]+)(?:\.(.+))?$")
 AGENT_NUMBER_SUFFIX_RE = re.compile(r"-(\d+)$")
+COMPACTION_PEAK_FLOOR_TOKENS = 60_000
+COMPACTION_DROP_RATIO = 0.65
+MIRROR_PREFIX_CHECK_BYTES = 4096
+MIRROR_CHUNK_BYTES = 262_144
 BUILTIN_ROLE_NAMES: dict[str, str] = {
     "coordinator": "Coordinator",
     "supervisor": "Supervisor",
@@ -69,10 +85,110 @@ BUILTIN_ROLE_NAMES: dict[str, str] = {
 
 MAX_CACHED_TRANSCRIPTS = 16_384
 JSONL_CACHE_LOCK = threading.Lock()
-JSONL_USAGE_CACHE: OrderedDict[
-    tuple[Path, JsonRecordSlimmer], tuple[int, int, list[dict[str, object]]]
+FILE_STATE_LOCKS: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
+MIRROR_TARGET_LOCKS: tuple[threading.Lock, ...] = tuple(threading.Lock() for _ in range(64))
+INCREMENTAL_FILE_STATE_CACHE: OrderedDict[
+    tuple[Path, tuple[object, ...]],
+    tuple[int, int, int, IncrementalFileLedger, FileUsageSnapshot],
 ] = OrderedDict()
 MEMBER_USAGE_CACHE: OrderedDict[tuple[object, ...], MemberUsage | None] = OrderedDict()
+
+
+@dataclass(frozen=True, slots=True)
+class PromptTokenTrace:
+    """Single-call prompt-token progression and compaction count for one active conversation."""
+
+    call_count: int = 0
+    latest_prompt_tokens: int = 0
+    peak_prompt_tokens: int = 0
+    compaction_events: int = 0
+    conversation_key: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class FileUsageSnapshot:
+    """Immutable per-file incremental usage, prompt trace, and descendant-subagent summary."""
+
+    by_model: dict[str, TokenUsage] = field(default_factory=dict)
+    model_order: tuple[str, ...] = ()
+    prompt_trace: PromptTokenTrace = field(default_factory=PromptTokenTrace)
+    subagent_ids: tuple[str, ...] = ()
+    current_model: str | None = None
+    seen_events: frozenset[tuple[str, int]] = frozenset()
+
+
+class PromptTracker:
+    """Track single-call prompt-token watermarks without masking intra-step drops via averaging."""
+
+    def __init__(self) -> None:
+        """Initialize an empty prompt-token compaction state machine."""
+        self.call_count: int = 0
+        self.committed_peak: int = 0
+        self.committed_compactions: int = 0
+        self.active_call_id: object | None = None
+        self.active_prompt_tokens: int = 0
+        self.seen_call_ids: set[object] = set()
+
+    def record_call(self, call_id: object, prompt_tokens: int) -> None:
+        """Record one API call's prompt size; repeated streaming chunks for `call_id` update in place."""
+        if prompt_tokens <= 0:
+            return
+        if self.active_call_id is not None and call_id == self.active_call_id:
+            self.active_prompt_tokens = prompt_tokens
+            return
+        if call_id in self.seen_call_ids:
+            return
+        if self.active_call_id is not None:
+            self.commit_active()
+        self.active_call_id = call_id
+        self.active_prompt_tokens = prompt_tokens
+        self.seen_call_ids.add(call_id)
+        self.call_count += 1
+
+    def commit_active(self) -> None:
+        """Fold `active_prompt_tokens` into `(committed_peak, committed_compactions)`."""
+        prompt = self.active_prompt_tokens
+        if prompt <= 0:
+            return
+        if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
+            self.committed_peak * COMPACTION_DROP_RATIO
+        ):
+            self.committed_compactions += 1
+            self.committed_peak = prompt
+        elif prompt > self.committed_peak:
+            self.committed_peak = prompt
+
+    def snapshot(self, *, conversation_key: str = "") -> PromptTokenTrace:
+        """Return an immutable `PromptTokenTrace` reflecting all recorded calls including the active one."""
+        peak = self.committed_peak
+        compactions = self.committed_compactions
+        active_prompt = self.active_prompt_tokens
+        if active_prompt > 0:
+            if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
+                peak * COMPACTION_DROP_RATIO
+            ):
+                compactions += 1
+                peak = active_prompt
+            elif active_prompt > peak:
+                peak = active_prompt
+        return PromptTokenTrace(
+            call_count=self.call_count,
+            latest_prompt_tokens=max(0, active_prompt),
+            peak_prompt_tokens=max(0, peak),
+            compaction_events=compactions,
+            conversation_key=conversation_key,
+        )
+
+    def clone(self) -> PromptTracker:
+        """Return a shallow copy used only when folding an incomplete non-newline-terminated EOF line."""
+        copied = PromptTracker()
+        copied.call_count = self.call_count
+        copied.committed_peak = self.committed_peak
+        copied.committed_compactions = self.committed_compactions
+        copied.active_call_id = self.active_call_id
+        copied.active_prompt_tokens = self.active_prompt_tokens
+        copied.seen_call_ids = set(self.seen_call_ids)
+        return copied
 
 
 @dataclass(frozen=True)
@@ -204,6 +320,7 @@ class MemberUsage:
     models: tuple[str, ...]
     usage: TokenUsage
     by_model: dict[str, TokenUsage] = field(default_factory=dict)
+    active_prompt_trace: PromptTokenTrace | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize member usage for `runtime/usage.json`."""
@@ -241,6 +358,51 @@ class MemberUsage:
         )
 
 
+def build_normalized_call_usage(
+    harness: str,
+    model: str | None,
+    *,
+    input_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    output_tokens: int,
+    provider_cost_usd: float | None = None,
+    pricing_overrides: Mapping[str, ModelPricing],
+) -> tuple[str, TokenUsage] | None:
+    """Normalize and price one unique LLM API call, returning `(model_label, TokenUsage)` or `None`."""
+    clamped_input = max(0, input_tokens)
+    clamped_cache_read = max(0, cache_read_tokens)
+    clamped_cache_write = max(0, cache_write_tokens)
+    clamped_output = max(0, output_tokens)
+    total_tokens = clamped_input + clamped_cache_read + clamped_cache_write + clamped_output
+    if total_tokens == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
+        return None
+    clean_model = model.strip() if model and model.strip() else None
+    label = clean_model or f"{harness}:default"
+    cost, is_priced = estimate_call_cost(
+        clean_model,
+        input_tokens=clamped_input,
+        cache_read_tokens=clamped_cache_read,
+        cache_write_tokens=clamped_cache_write,
+        output_tokens=clamped_output,
+        provider_cost_usd=provider_cost_usd,
+        custom_pricing=pricing_overrides,
+    )
+    return (
+        label,
+        TokenUsage(
+            turns=1,
+            input_tokens=clamped_input,
+            cache_read_tokens=clamped_cache_read,
+            cache_write_tokens=clamped_cache_write,
+            output_tokens=clamped_output,
+            cost_usd=cost,
+            priced_tokens=total_tokens if is_priced else 0,
+            unpriced_tokens=0 if is_priced else total_tokens,
+        ),
+    )
+
+
 class MemberAccumulator:
     """Accumulate normalized model calls into an immutable `MemberUsage` snapshot."""
 
@@ -265,39 +427,42 @@ class MemberAccumulator:
         pricing_overrides: Mapping[str, ModelPricing],
     ) -> None:
         """Record one unique model call if it consumed tokens or reported positive cost."""
-        clamped_input = max(0, input_tokens)
-        clamped_cache_read = max(0, cache_read_tokens)
-        clamped_cache_write = max(0, cache_write_tokens)
-        clamped_output = max(0, output_tokens)
-        total_tokens = clamped_input + clamped_cache_read + clamped_cache_write + clamped_output
-        if total_tokens == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
-            return
-        clean_model = model.strip() if model and model.strip() else None
-        label = clean_model or f"{self.harness}:default"
-        cost, is_priced = estimate_call_cost(
-            clean_model,
-            input_tokens=clamped_input,
-            cache_read_tokens=clamped_cache_read,
-            cache_write_tokens=clamped_cache_write,
-            output_tokens=clamped_output,
+        built = build_normalized_call_usage(
+            self.harness,
+            model,
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
             provider_cost_usd=provider_cost_usd,
-            custom_pricing=pricing_overrides,
+            pricing_overrides=pricing_overrides,
         )
-        call_usage = TokenUsage(
-            turns=1,
-            input_tokens=clamped_input,
-            cache_read_tokens=clamped_cache_read,
-            cache_write_tokens=clamped_cache_write,
-            output_tokens=clamped_output,
-            cost_usd=cost,
-            priced_tokens=total_tokens if is_priced else 0,
-            unpriced_tokens=0 if is_priced else total_tokens,
-        )
+        if built is None:
+            return
+        label, call_usage = built
         if label not in self.by_model:
             self.model_order.append(label)
         self.by_model[label] = self.by_model[label].add(call_usage)
 
-    def build(self) -> MemberUsage:
+    def merge_model_usage(
+        self,
+        by_model: Mapping[str, TokenUsage],
+        model_order: Sequence[str] = (),
+    ) -> None:
+        """Merge pre-aggregated per-model `TokenUsage` maps in O(models) instead of replaying calls."""
+        ordered_labels = list(model_order)
+        for label in by_model:
+            if label not in ordered_labels:
+                ordered_labels.append(label)
+        for label in ordered_labels:
+            usage = by_model.get(label)
+            if usage is None or (usage.total_tokens == 0 and usage.cost_usd <= 0.0):
+                continue
+            if label not in self.by_model:
+                self.model_order.append(label)
+            self.by_model[label] = self.by_model[label].add(usage)
+
+    def build(self, *, active_prompt_trace: PromptTokenTrace | None = None) -> MemberUsage:
         """Finalize accumulated calls into a `MemberUsage`."""
         total = TokenUsage()
         for usage in self.by_model.values():
@@ -310,85 +475,429 @@ class MemberAccumulator:
             models=tuple(self.model_order),
             usage=total,
             by_model=dict(self.by_model),
+            active_prompt_trace=active_prompt_trace,
         )
 
 
-def iter_jsonl_dicts(
+class IncrementalFileLedger:
+    """Per-transcript incremental state updated strictly on newly appended JSONL lines."""
+
+    def __init__(
+        self,
+        harness: str,
+        pricing_overrides: Mapping[str, ModelPricing],
+        *,
+        initial_model: str | None = None,
+        conversation_key: str = "",
+    ) -> None:
+        """Initialize incremental per-file token, prompt-trace, and subagent accumulators."""
+        self.harness = harness
+        self.pricing_overrides = pricing_overrides
+        self.conversation_key = conversation_key
+        self.by_model: dict[str, TokenUsage] = {}
+        self.model_order: list[str] = []
+        self.calls_by_key: dict[object, tuple[str, TokenUsage]] = {}
+        self.prompt_tracker = PromptTracker()
+        self.subagent_ids: list[str] = []
+        self.subagent_id_set: set[str] = set()
+        self.current_model: str | None = initial_model
+        self.prev_counts: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
+        self.seen_events: set[tuple[str, int]] = set()
+        self.frozen_seen_events: frozenset[tuple[str, int]] = frozenset()
+        self.frozen_seen_events_len: int = 0
+        self.line_index: int = 0
+
+    def upsert_call(
+        self,
+        call_key: object,
+        model: str | None,
+        *,
+        input_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int,
+        provider_cost_usd: float | None = None,
+        prompt_tokens: int = 0,
+    ) -> None:
+        """Insert or replace one streaming API call in O(1), adjusting per-model totals in place."""
+        if prompt_tokens > 0:
+            self.prompt_tracker.record_call(call_key, prompt_tokens)
+        built = build_normalized_call_usage(
+            self.harness,
+            model,
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
+            provider_cost_usd=provider_cost_usd,
+            pricing_overrides=self.pricing_overrides,
+        )
+        if built is None:
+            return
+        prior = self.calls_by_key.get(call_key)
+        if prior == built:
+            return
+        if prior is not None:
+            prior_label, prior_usage = prior
+            remaining = self.by_model[prior_label].subtract(prior_usage)
+            if remaining.turns == 0 and remaining.total_tokens == 0 and remaining.cost_usd <= 1e-12:
+                del self.by_model[prior_label]
+                if prior_label in self.model_order:
+                    self.model_order.remove(prior_label)
+            else:
+                self.by_model[prior_label] = remaining
+        label, call_usage = built
+        self.calls_by_key[call_key] = built
+        if label not in self.by_model:
+            self.model_order.append(label)
+            self.by_model[label] = call_usage
+        else:
+            self.by_model[label] = self.by_model[label].add(call_usage)
+
+    def append_call(
+        self,
+        model: str | None,
+        *,
+        input_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        output_tokens: int,
+        provider_cost_usd: float | None = None,
+        prompt_tokens: int = 0,
+        call_id: object | None = None,
+    ) -> None:
+        """Append one unique sequential API call (Codex cumulative deltas) in O(1)."""
+        resolved_call_id = self.line_index if call_id is None else call_id
+        if prompt_tokens > 0:
+            self.prompt_tracker.record_call(resolved_call_id, prompt_tokens)
+        built = build_normalized_call_usage(
+            self.harness,
+            model,
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
+            provider_cost_usd=provider_cost_usd,
+            pricing_overrides=self.pricing_overrides,
+        )
+        if built is None:
+            return
+        label, call_usage = built
+        if label not in self.by_model:
+            self.model_order.append(label)
+            self.by_model[label] = call_usage
+        else:
+            self.by_model[label] = self.by_model[label].add(call_usage)
+
+    def add_subagent_ids(self, raw_ids: Sequence[str]) -> None:
+        """Record unique lowercase descendant subagent conversation IDs discovered in this file."""
+        for raw_id in raw_ids:
+            norm = raw_id.strip().lower()
+            if norm and norm not in self.subagent_id_set:
+                self.subagent_id_set.add(norm)
+                self.subagent_ids.append(norm)
+
+    def snapshot(self) -> FileUsageSnapshot:
+        """Return an immutable `FileUsageSnapshot` of all committed records in this ledger."""
+        if len(self.seen_events) != self.frozen_seen_events_len:
+            self.frozen_seen_events = frozenset(self.seen_events)
+            self.frozen_seen_events_len = len(self.seen_events)
+        return FileUsageSnapshot(
+            by_model=dict(self.by_model),
+            model_order=tuple(self.model_order),
+            prompt_trace=self.prompt_tracker.snapshot(conversation_key=self.conversation_key),
+            subagent_ids=tuple(self.subagent_ids),
+            current_model=self.current_model,
+            seen_events=self.frozen_seen_events,
+        )
+
+    def clone_for_transient_tail(self) -> IncrementalFileLedger:
+        """Clone ledger state when folding a non-newline-terminated EOF line without mutating cache."""
+        copied = IncrementalFileLedger(
+            self.harness,
+            self.pricing_overrides,
+            initial_model=self.current_model,
+            conversation_key=self.conversation_key,
+        )
+        copied.by_model = dict(self.by_model)
+        copied.model_order = list(self.model_order)
+        copied.calls_by_key = dict(self.calls_by_key)
+        copied.prompt_tracker = self.prompt_tracker.clone()
+        copied.subagent_ids = list(self.subagent_ids)
+        copied.subagent_id_set = set(self.subagent_id_set)
+        copied.prev_counts = self.prev_counts
+        copied.seen_events = set(self.seen_events)
+        copied.line_index = self.line_index
+        return copied
+
+
+def update_incremental_jsonl_ledger(
     path: Path,
-    slimmer: JsonRecordSlimmer,
-) -> Sequence[dict[str, object]]:
-    """Return slimmed JSON object rows from `path`, incrementally reading only newly appended bytes."""
+    *,
+    state_key: tuple[object, ...],
+    harness: str,
+    pricing_overrides: Mapping[str, ModelPricing],
+    apply_record: LedgerRecordApplier,
+    initial_model: str | None = None,
+    conversation_key: str = "",
+) -> FileUsageSnapshot:
+    """Incrementally fold only newly appended bytes of `path` into a cached `FileUsageSnapshot`.
+
+    Read & cache flow:
+        stat(path) --> O(1) cache hit when `(ino, mtime_ns, size)` matches committed offset
+            |
+            v (on growth / new inode / truncation)
+        striped per-file lock --> seek committed offset --> parse complete lines only
+            --> fold into `IncrementalFileLedger` in O(delta) --> store immutable snapshot
+            --> fold any non-newline-terminated EOF JSON line onto a transient clone
+    """
     try:
         resolved = path.resolve()
-        stat = resolved.stat()
+        file_stat = resolved.stat()
     except OSError:
-        return ()
+        return FileUsageSnapshot()
 
-    cache_key = (resolved, slimmer)
+    cache_key = (resolved, state_key)
     with JSONL_CACHE_LOCK:
-        cached = JSONL_USAGE_CACHE.get(cache_key)
-        if cached is not None and cached[0] == stat.st_ino and cached[1] == stat.st_size:
-            JSONL_USAGE_CACHE.move_to_end(cache_key)
-            return cached[2]
+        cached = INCREMENTAL_FILE_STATE_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == file_stat.st_ino
+            and cached[1] == file_stat.st_mtime_ns
+            and cached[2] == file_stat.st_size
+        ):
+            INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+            return cached[4]
 
-    start_offset = 0
-    prior_rows: list[dict[str, object]] = []
-    if cached is not None and cached[0] == stat.st_ino and stat.st_size > cached[1]:
-        start_offset = cached[1]
-        prior_rows = list(cached[2])
+    file_lock = FILE_STATE_LOCKS[hash(cache_key) % len(FILE_STATE_LOCKS)]
+    with file_lock:
+        try:
+            with resolved.open("rb") as stream:
+                file_stat = os.fstat(stream.fileno())
+                with JSONL_CACHE_LOCK:
+                    cached = INCREMENTAL_FILE_STATE_CACHE.get(cache_key)
+                    if (
+                        cached is not None
+                        and cached[0] == file_stat.st_ino
+                        and cached[1] == file_stat.st_mtime_ns
+                        and cached[2] == file_stat.st_size
+                    ):
+                        INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+                        return cached[4]
 
+                if (
+                    cached is not None
+                    and file_stat.st_ino != 0
+                    and cached[0] == file_stat.st_ino
+                    and file_stat.st_size > cached[2]
+                ):
+                    start_offset = cached[2]
+                    ledger = cached[3]
+                else:
+                    start_offset = 0
+                    ledger = IncrementalFileLedger(
+                        harness,
+                        pricing_overrides,
+                        initial_model=initial_model,
+                        conversation_key=conversation_key or f"{harness}:{file_stat.st_ino}",
+                    )
+
+                if start_offset > 0:
+                    stream.seek(start_offset)
+                chunk = stream.read()
+                end_stat = os.fstat(stream.fileno())
+                if end_stat.st_size < start_offset:
+                    start_offset = 0
+                    ledger = IncrementalFileLedger(
+                        harness,
+                        pricing_overrides,
+                        initial_model=initial_model,
+                        conversation_key=conversation_key or f"{harness}:{end_stat.st_ino}",
+                    )
+                    stream.seek(0)
+                    chunk = stream.read()
+                    end_stat = os.fstat(stream.fileno())
+        except OSError:
+            return FileUsageSnapshot()
+
+        if not chunk:
+            snapshot = ledger.snapshot()
+            with JSONL_CACHE_LOCK:
+                INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
+                    end_stat.st_ino,
+                    end_stat.st_mtime_ns,
+                    start_offset,
+                    ledger,
+                    snapshot,
+                )
+                INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+                while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
+                    INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
+            return snapshot
+
+        last_newline = chunk.rfind(b"\n")
+        if last_newline >= 0:
+            complete_bytes = chunk[: last_newline + 1]
+            new_offset = start_offset + len(complete_bytes)
+            for raw_line in complete_bytes.decode("utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    ledger.line_index += 1
+                    apply_record(ledger, parsed)
+            committed_snapshot = ledger.snapshot()
+            with JSONL_CACHE_LOCK:
+                INCREMENTAL_FILE_STATE_CACHE[cache_key] = (
+                    end_stat.st_ino,
+                    end_stat.st_mtime_ns,
+                    new_offset,
+                    ledger,
+                    committed_snapshot,
+                )
+                INCREMENTAL_FILE_STATE_CACHE.move_to_end(cache_key)
+                while len(INCREMENTAL_FILE_STATE_CACHE) > MAX_CACHED_TRANSCRIPTS:
+                    INCREMENTAL_FILE_STATE_CACHE.popitem(last=False)
+            tail = chunk[last_newline + 1 :].strip()
+        else:
+            committed_snapshot = ledger.snapshot()
+            tail = chunk.strip()
+
+        if tail:
+            try:
+                tail_parsed = json.loads(tail.decode("utf-8", errors="replace"))
+            except ValueError:
+                tail_parsed = None
+            if isinstance(tail_parsed, dict):
+                transient = ledger.clone_for_transient_tail()
+                transient.line_index += 1
+                apply_record(transient, tail_parsed)
+                return transient.snapshot()
+        return committed_snapshot
+
+
+def mirror_transcript_file(source: Path, target: Path) -> bool:
+    """Mirror append-only transcript `source` into `target`, serialized per target with atomic fallback.
+
+    Returns `True` when `target` bytes were written and `False` when `target` was already current.
+    """
     try:
-        with resolved.open("rb") as stream:
-            if start_offset > 0:
-                stream.seek(start_offset)
-            chunk = stream.read()
+        resolved_target = target.resolve(strict=False)
     except OSError:
-        return prior_rows
-
-    if not chunk:
-        return prior_rows
-
-    last_newline = chunk.rfind(b"\n")
-    if last_newline == -1:
-        # Avoid advancing past a partial line still being flushed by a live CLI process.
+        resolved_target = target.absolute()
+    target_lock = MIRROR_TARGET_LOCKS[hash(resolved_target) % len(MIRROR_TARGET_LOCKS)]
+    with target_lock:
         try:
-            parsed = json.loads(chunk.decode("utf-8", errors="replace").strip())
-        except ValueError:
-            return prior_rows
-        if isinstance(parsed, dict) and (slim := slimmer(parsed)) is not None:
-            return [*prior_rows, slim]
-        return prior_rows
-
-    complete_bytes = chunk[: last_newline + 1]
-    new_offset = start_offset + len(complete_bytes)
-    new_rows = prior_rows
-    for raw_line in complete_bytes.decode("utf-8", errors="replace").splitlines():
-        stripped = raw_line.strip()
-        if not stripped:
-            continue
+            src_stat = source.stat()
+        except OSError:
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            parsed = json.loads(stripped)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and (slim := slimmer(parsed)) is not None:
-            new_rows.append(slim)
+            tgt_stat = target.stat()
+        except OSError:
+            tgt_stat = None
 
-    tail = chunk[last_newline + 1 :].strip()
-    transient_tail: list[dict[str, object]] = []
-    if tail:
+        if tgt_stat is not None:
+            if os.path.samestat(src_stat, tgt_stat):
+                return False
+            if (
+                tgt_stat.st_size == src_stat.st_size
+                and tgt_stat.st_mtime_ns == src_stat.st_mtime_ns
+            ):
+                return False
+            if 0 < tgt_stat.st_size < src_stat.st_size:
+                try:
+                    written = 0
+                    did_append = False
+                    appended_utime: tuple[int, int] | None = None
+                    with source.open("rb") as src_fh, target.open("r+b") as tgt_fh:
+                        open_src_stat = os.fstat(src_fh.fileno())
+                        open_tgt_stat = os.fstat(tgt_fh.fileno())
+                        if (
+                            open_src_stat.st_ino == src_stat.st_ino
+                            and 0 < open_tgt_stat.st_size < open_src_stat.st_size
+                            and handles_match_strict_prefix(src_fh, tgt_fh, open_tgt_stat.st_size)
+                        ):
+                            src_fh.seek(open_tgt_stat.st_size)
+                            tgt_fh.seek(open_tgt_stat.st_size)
+                            tgt_fh.truncate(open_tgt_stat.st_size)
+                            while buf := src_fh.read(MIRROR_CHUNK_BYTES):
+                                tgt_fh.write(buf)
+                                written += len(buf)
+                            tgt_fh.flush()
+                            end_stat = os.fstat(src_fh.fileno())
+                            if open_tgt_stat.st_size + written == end_stat.st_size:
+                                appended_utime = (end_stat.st_atime_ns, end_stat.st_mtime_ns)
+                            did_append = True
+                    if did_append:
+                        # Update mtime strictly after closing `tgt_fh` so Windows NTFS does not
+                        # overwrite `LastWriteTime` with handle-close time on exit from `with`.
+                        if appended_utime is not None:
+                            with suppress(OSError):
+                                os.utime(target, ns=appended_utime)
+                        return written > 0
+                except OSError:
+                    pass
+            if (
+                tgt_stat.st_size == src_stat.st_size
+                and 0 < tgt_stat.st_size <= MIRROR_PREFIX_CHECK_BYTES * 2
+                and target_is_strict_prefix(source, target, tgt_stat.st_size)
+            ):
+                with suppress(OSError):
+                    os.utime(target, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+                return False
+
+        temp_target = target.with_name(
+            f".{target.name}.mirror-{os.getpid()}-{threading.get_ident()}-{secrets.token_hex(4)}.tmp"
+        )
         try:
-            tail_parsed = json.loads(tail.decode("utf-8", errors="replace"))
-        except ValueError:
-            tail_parsed = None
-        if isinstance(tail_parsed, dict) and (slim_tail := slimmer(tail_parsed)) is not None:
-            transient_tail.append(slim_tail)
+            shutil.copy2(source, temp_target)
+            replace_path(temp_target, target)
+        except OSError:
+            with suppress(OSError):
+                temp_target.unlink(missing_ok=True)
+            return False
+        return True
 
-    with JSONL_CACHE_LOCK:
-        JSONL_USAGE_CACHE[cache_key] = (stat.st_ino, new_offset, new_rows)
-        JSONL_USAGE_CACHE.move_to_end(cache_key)
-        while len(JSONL_USAGE_CACHE) > MAX_CACHED_TRANSCRIPTS:
-            JSONL_USAGE_CACHE.popitem(last=False)
-    return [*new_rows, *transient_tail] if transient_tail else new_rows
+
+def handles_match_strict_prefix(
+    src_fh: BinaryIO,
+    tgt_fh: BinaryIO,
+    target_size: int,
+) -> bool:
+    """Verify the head and tail windows (`<= 4 KB` each) match byte-for-byte on already-open FDs."""
+    if target_size <= 0:
+        return False
+    check_len = min(target_size, MIRROR_PREFIX_CHECK_BYTES)
+    try:
+        src_fh.seek(0)
+        tgt_fh.seek(0)
+        if src_fh.read(check_len) != tgt_fh.read(check_len):
+            return False
+        if target_size > check_len:
+            tail_offset = target_size - check_len
+            src_fh.seek(tail_offset)
+            tgt_fh.seek(tail_offset)
+            if src_fh.read(check_len) != tgt_fh.read(check_len):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def target_is_strict_prefix(source: Path, target: Path, target_size: int) -> bool:
+    """Verify the head and tail windows (`<= 4 KB` each) of `target` match `source` byte-for-byte."""
+    if target_size <= 0:
+        return False
+    try:
+        with source.open("rb") as src_fh, target.open("rb") as tgt_fh:
+            return handles_match_strict_prefix(src_fh, tgt_fh, target_size)
+    except OSError:
+        return False
 
 
 def stat_sig(path: Path) -> tuple[int, int] | None:

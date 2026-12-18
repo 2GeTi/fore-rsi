@@ -68,6 +68,7 @@ __all__ = [
     "ExplorationPool",
     "ExplorationSubmission",
     "SessionProgress",
+    "database_commit_token",
     "format_compact_duration",
     "format_seconds",
     "read_submission",
@@ -494,6 +495,10 @@ class ExplorationPool:
         self.cached_all_items: tuple[ExplorationItem, ...] = ()
         self.cached_items_by_id: dict[str, ExplorationItem] = {}
         self.cached_catalog: tuple[dict[str, object], ...] | None = None
+        self.last_explorer_slots: tuple[int, int | Literal["unlimited"]] | None = None
+        self.last_explorer_slots_token: tuple[object, ...] | None = None
+        self.last_experiment_blocker: tuple[str | None, str] | None = None
+        self.last_experiment_blocker_token: tuple[object, ...] | None = None
         if not read_only:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.initialize_schema()
@@ -785,9 +790,9 @@ class ExplorationPool:
 
         Called by `ExplorationSubflow`, `ExperimentSubflow`, and `CheckerAgent` to log
         review verdicts, resource grants, and stop-condition evaluations in place without
-        triggering `report.md` rebuilds.
+        triggering `report.md` rebuilds or invalidating in-memory item caches.
         """
-        with self.write_transaction(notify=False) as (database, undo):
+        with self.write_transaction(notify=False, invalidate_items=False) as (database, undo):
             item = self.fetch_item(database, exploration_id)
             path = self.item_directory(exploration_id, item.name) / EXPLORATION_RECORD_FILENAME
             self.append_record_file(path, record_entry, undo)
@@ -1685,11 +1690,25 @@ class ExplorationPool:
             return [], SessionProgress()
 
     def set_explorer_slots(self, active: int, quota: int | Literal["unlimited"]) -> None:
-        """Publish active Explorer/Checker workgroup occupancy and quota without triggering `report.md` rebuilds.
+        """Publish active Explorer/Checker workgroup occupancy and quota without invalidating item caches.
 
         Invoked via `AgentScheduler.on_capacity_change` (`ExplorationSubflow.publish_explorer_slots`).
+        Skips no-op writes when unchanged and preserves `cached_token`/`cached_catalog`.
         """
-        with self.write_transaction(notify=False) as (database, _):
+        next_slots = (active, quota)
+        with self.cache_lock:
+            if (
+                self.last_explorer_slots == next_slots
+                and self.last_explorer_slots_token is not None
+                and database_commit_token(self.database_path) == self.last_explorer_slots_token
+            ):
+                return
+        with self.write_transaction(
+            notify=False,
+            invalidate_items=False,
+            progress_field="explorer_slots",
+            progress_value=next_slots,
+        ) as (database, _):
             database.execute(
                 """UPDATE session_progress SET active_explorers = ?, explorer_quota = ?
                    WHERE active_explorers IS NOT ? OR explorer_quota IS NOT ?""",
@@ -1697,12 +1716,26 @@ class ExplorationPool:
             )
 
     def set_experiment_blocker(self, reason: str | None, queued_items: set[str]) -> None:
-        """Publish an experiment-team coordination blocker and waiting item IDs for live viewers.
+        """Publish an experiment-team coordination blocker and waiting item IDs without invalidating item caches.
 
         Called by `ExperimentSubflow.run` on each dispatch cycle and cleared on subflow exit.
+        Skips no-op writes when unchanged and preserves `cached_token`/`cached_catalog`.
         """
         blocked = json.dumps(sorted(queued_items) if reason is not None else [])
-        with self.write_transaction(notify=False) as (database, _):
+        next_blocker = (reason, blocked)
+        with self.cache_lock:
+            if (
+                self.last_experiment_blocker == next_blocker
+                and self.last_experiment_blocker_token is not None
+                and database_commit_token(self.database_path) == self.last_experiment_blocker_token
+            ):
+                return
+        with self.write_transaction(
+            notify=False,
+            invalidate_items=False,
+            progress_field="experiment_blocker",
+            progress_value=next_blocker,
+        ) as (database, _):
             database.execute(
                 """UPDATE session_progress SET experiment_blocker = ?, blocked_experiments = ?
                    WHERE experiment_blocker IS NOT ? OR blocked_experiments != ?""",
@@ -1792,22 +1825,89 @@ class ExplorationPool:
         self,
         *,
         notify: bool = True,
+        invalidate_items: bool = True,
+        progress_field: Literal["explorer_slots", "experiment_blocker"] | None = None,
+        progress_value: object = None,
     ) -> Generator[tuple[sqlite3.Connection, ExitStack]]:
         """Run a `BEGIN IMMEDIATE` transaction paired with an `ExitStack` that rolls back file edits on error.
 
         Fires `self.on_update()` after both the SQLite commit and filesystem changes succeed
-        unless `notify=False` (used for live slot/blocker badges and working-note appends).
+        unless `notify=False`. Passing `invalidate_items=False` (used by `session_progress` and
+        `append_record` writes that never modify the `explorations` table) advances `cached_token`
+        across the WAL commit when no external writer intervened so `cached_all_items` and
+        `cached_catalog` remain warm.
         """
         if self.read_only:
             raise PermissionError("Cannot modify a read-only exploration pool.")
+        pre_token: tuple[object, ...] | None = None
+        post_token: tuple[object, ...] | None = None
+        external_write_seen = False
         with self.connection() as database, ExitStack() as undo:
             database.execute("BEGIN IMMEDIATE")
+            pre_data_version: int | None = None
+            if not invalidate_items:
+                pre_token = database_commit_token(self.database_path)
+                pre_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
             yield database, undo
             database.commit()
             undo.pop_all()
+            if not invalidate_items:
+                # Non-blocking WAL truncate (`busy_timeout = 0`) keeps `post_token` aligned with
+                # post-close disk state when idle without ever blocking on concurrent readers.
+                try:
+                    database.execute("PRAGMA busy_timeout = 0")
+                    with suppress(sqlite3.OperationalError):
+                        database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    with suppress(sqlite3.OperationalError):
+                        database.execute(
+                            f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_SECONDS * 1000)}"
+                        )
+                post_token = database_commit_token(self.database_path)
+                post_data_version = int(database.execute("PRAGMA data_version").fetchone()[0])
+                external_write_seen = (
+                    pre_data_version is None or post_data_version != pre_data_version
+                )
         with self.cache_lock:
-            self.cached_token = None
-            self.cached_catalog = None
+            if invalidate_items or external_write_seen:
+                self.cached_token = None
+                self.cached_catalog = None
+                self.last_explorer_slots_token = None
+                self.last_experiment_blocker_token = None
+            else:
+                if (
+                    self.cached_token is not None
+                    and pre_token is not None
+                    and self.cached_token == pre_token
+                    and post_token is not None
+                ):
+                    self.cached_token = post_token
+                if progress_field == "explorer_slots":
+                    if isinstance(progress_value, tuple) and len(progress_value) == 2:
+                        self.last_explorer_slots = progress_value
+                    self.last_explorer_slots_token = post_token
+                elif (
+                    self.last_explorer_slots_token is not None
+                    and pre_token is not None
+                    and self.last_explorer_slots_token == pre_token
+                    and post_token is not None
+                ):
+                    self.last_explorer_slots_token = post_token
+                else:
+                    self.last_explorer_slots_token = None
+                if progress_field == "experiment_blocker":
+                    if isinstance(progress_value, tuple) and len(progress_value) == 2:
+                        self.last_experiment_blocker = progress_value
+                    self.last_experiment_blocker_token = post_token
+                elif (
+                    self.last_experiment_blocker_token is not None
+                    and pre_token is not None
+                    and self.last_experiment_blocker_token == pre_token
+                    and post_token is not None
+                ):
+                    self.last_experiment_blocker_token = post_token
+                else:
+                    self.last_experiment_blocker_token = None
         if notify and self.on_update is not None:
             self.on_update()
 
@@ -2308,10 +2408,13 @@ def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
     try:
         wal_stat = wal_path.stat()
         wal_size = wal_stat.st_size
-        wal_mtime = wal_stat.st_mtime_ns
-        if wal_size >= 24:
-            with wal_path.open("rb") as wal_stream:
-                wal_header = wal_stream.read(24)[12:24]
+        # An empty 0-byte `-wal` file carries zero uncommitted frames; normalize its mtime to 0 so
+        # merely opening a read connection never perturbs the commit token.
+        if wal_size > 0:
+            wal_mtime = wal_stat.st_mtime_ns
+            if wal_size >= 24:
+                with wal_path.open("rb") as wal_stream:
+                    wal_header = wal_stream.read(24)[12:24]
     except OSError:
         pass
     return (

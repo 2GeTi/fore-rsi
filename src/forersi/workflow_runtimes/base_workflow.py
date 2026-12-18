@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -187,6 +188,7 @@ class BaseWorkflow(ABC):
     # Opening a saved session runs `run_workflow` in standby only when the workflow keeps its
     # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
     supports_standby: ClassVar[bool] = False
+    PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
 
     def __init__(
         self,
@@ -240,6 +242,8 @@ class BaseWorkflow(ABC):
         self.pending_usage_summary: SessionUsageSummary | None = None
         self.pending_usage_handle: asyncio.TimerHandle | None = None
         self.last_usage_written_at: float = 0.0
+        self.last_portable_snapshot_at: float | None = None
+        self.portable_snapshot_task: asyncio.Task[None] | None = None
         self.last_published_states_entry: tuple[tuple[int, int] | None, str] | None = None
         self.standby_started_at: float = time.monotonic()
         self.standby_last_client_check: float = 0.0
@@ -260,6 +264,11 @@ class BaseWorkflow(ABC):
 
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
+        _ = agent
+        return ()
+
+    def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
+        """Return optional workflow reference files to re-read after compaction or context rotation."""
         _ = agent
         return ()
 
@@ -565,14 +574,22 @@ class BaseWorkflow(ABC):
             self.member_usage_watermarks[wm_key] = matched.usage
             observe_prompt = getattr(agent, "observe_turn_prompt_tokens", None)
             if callable(observe_prompt):
-                prompt_tokens = latest_member_prompt_tokens(
-                    self.session_directory,
-                    workgroup_name,
-                    agent_name,
-                    short_harness,
-                )
-                if prompt_tokens > 0:
-                    observe_prompt(prompt_tokens)
+                trace = matched.active_prompt_trace
+                if trace is not None and trace.latest_prompt_tokens > 0:
+                    observe_prompt(
+                        trace.latest_prompt_tokens,
+                        compaction_events=trace.compaction_events,
+                        conversation_key=trace.conversation_key,
+                    )
+                else:
+                    latest_prompt = latest_member_prompt_tokens(
+                        self.session_directory,
+                        workgroup_name,
+                        agent_name,
+                        short_harness,
+                    )
+                    if latest_prompt > 0:
+                        observe_prompt(latest_prompt)
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
             if clean_ids:
                 for node_id, share in zip(clean_ids, delta.split(len(clean_ids)), strict=True):
@@ -747,6 +764,7 @@ class BaseWorkflow(ABC):
         *,
         sender: BaseAgent | str | None = None,
         steer: bool = True,
+        coalesce_key: str | None = None,
     ) -> bool:
         """Deliver `message` via bounded mid-turn `steer` when `agent` is `RUNNING`, else via `inbox`."""
         from forersi.workflow_runtimes.base_agent import (
@@ -771,7 +789,7 @@ class BaseWorkflow(ABC):
             and (agent.state != AgentState.RETIRED or agent in self.agent_scheduler.dormant_agents)
         )
         if can_queue:
-            agent.add_to_inbox(message, sender=sender)
+            agent.add_to_inbox(message, sender=sender, coalesce_key=coalesce_key)
             self.save_checkpoint()
             return True
         return False
@@ -1216,12 +1234,48 @@ class BaseWorkflow(ABC):
         with suppress(OSError):
             save_session_usage(self.session_directory, summary)
             self.last_usage_written_at = time.monotonic()
-            # Break import cycle with session_snapshots -> agent_runtimes.
-            from forersi.workflow_runtimes.session_snapshots import (
-                snapshot_portable_harness_storage,
-            )
+        self.schedule_portable_harness_snapshot()
 
-            snapshot_portable_harness_storage(self.session_directory)
+    def schedule_portable_harness_snapshot(
+        self, *, force: bool = False
+    ) -> asyncio.Task[None] | None:
+        """Offload throttled portable harness transcript mirroring to a background worker thread."""
+        if self.storage_abandoned or self.standby or self.shutting_down:
+            return None
+        existing = self.portable_snapshot_task
+        if existing is not None and not existing.done():
+            return existing
+        now = time.monotonic()
+        if (
+            not force
+            and self.last_portable_snapshot_at is not None
+            and (now - self.last_portable_snapshot_at) < self.PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS
+        ):
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        self.last_portable_snapshot_at = now
+
+        async def run_snapshot() -> None:
+            try:
+                # Break import cycle with session_snapshots -> agent_runtimes.
+                from forersi.workflow_runtimes.session_snapshots import (
+                    snapshot_portable_harness_storage,
+                )
+
+                await asyncio.to_thread(snapshot_portable_harness_storage, self.session_directory)
+                self.last_portable_snapshot_at = time.monotonic()
+            except (OSError, sqlite3.Error):
+                pass
+            finally:
+                if self.portable_snapshot_task is task:
+                    self.portable_snapshot_task = None
+
+        task = loop.create_task(run_snapshot())
+        self.portable_snapshot_task = task
+        return task
 
     def flush_usage(
         self,
@@ -1243,6 +1297,7 @@ class BaseWorkflow(ABC):
             )
 
             snapshot_portable_harness_storage(self.session_directory)
+            self.last_portable_snapshot_at = time.monotonic()
         summary = self.collect_usage(active_seconds=active_seconds, items=items)
         if not summary.is_empty:
             save_session_usage(self.session_directory, summary)
@@ -1470,6 +1525,21 @@ class BaseWorkflow(ABC):
                             "Workgroup member cleanup failed during shutdown: {}", result
                         )
             if not self.standby and not self.storage_abandoned:
+                if (
+                    self.portable_snapshot_task is not None
+                    and not self.portable_snapshot_task.done()
+                ):
+                    with suppress(OSError, sqlite3.Error, asyncio.CancelledError):
+                        await self.portable_snapshot_task
+                with suppress(OSError, sqlite3.Error):
+                    from forersi.workflow_runtimes.session_snapshots import (
+                        snapshot_portable_harness_storage,
+                    )
+
+                    await asyncio.to_thread(
+                        snapshot_portable_harness_storage, self.session_directory
+                    )
+                    self.last_portable_snapshot_at = time.monotonic()
                 await self.mount_post_run_transcript_panes(workspace_id, paused=final_paused)
         return outcome or WorkflowState.COMPLETED
 

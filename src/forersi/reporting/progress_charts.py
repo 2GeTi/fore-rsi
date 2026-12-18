@@ -17,10 +17,12 @@ editorial axes with luminous sapphire-cyan vertical gradient fills and external 
 from __future__ import annotations
 
 import io
+import math
 import threading
 import warnings
 from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -46,7 +48,6 @@ from .chart_layout import (
     clip_by_visual_units,
     compute_inflection_weights,
     compute_search_frontier,
-    format_compact_number,
     format_mathtext_scientific,
     format_milestone_step_tick,
     has_meaningful_time_axis,
@@ -197,29 +198,40 @@ def render_chart_pair(
     base_sig = build_chart_series_key(
         title, direction, observations, baseline_index, baseline, meta
     )
-    if meta.active_seconds is None:
-        time_cap = None
-    elif animate:
-        time_cap = round(meta.active_seconds)
-    else:
-        time_cap = round(meta.active_seconds / 60.0) * 60
-    turns_cap = meta.total_turns if (animate or "calls" in (milestones_axis, search_axis)) else 0
+    quantized_active_sec = quantize_chart_active_seconds(
+        meta.active_seconds, observations, baseline, meta.resource_ledger
+    )
+    render_meta = (
+        replace(meta, active_seconds=quantized_active_sec)
+        if quantized_active_sec is not None and meta.active_seconds != quantized_active_sec
+        else meta
+    )
     mode_tag = f"{'kinetic' if animate else 'static'}-{dpi}-{'svg' if write_svg else 'nosvg'}"
     milestones_key = (
-        f"milestones-{mode_tag}-v16",
+        f"milestones-{mode_tag}-v17",
+        milestones_path.stem if write_svg else "",
         milestones_axis,
         base_sig,
-        meta.total_explorations,
-        turns_cap,
-        time_cap if milestones_axis == "time" else None,
+        build_axis_budget_key(
+            milestones_axis,
+            render_meta,
+            observations,
+            quantized_active_sec,
+            is_search=False,
+        ),
     )
     search_key = (
-        f"search-{mode_tag}-v16",
+        f"search-{mode_tag}-v17",
+        search_path.stem if write_svg else "",
         search_axis,
         base_sig,
-        meta.total_explorations,
-        turns_cap,
-        time_cap if search_axis == "time" else None,
+        build_axis_budget_key(
+            search_axis,
+            render_meta,
+            observations,
+            quantized_active_sec,
+            is_search=True,
+        ),
     )
 
     from matplotlib import rc_context
@@ -243,7 +255,7 @@ def render_chart_pair(
             return milestones_name, search_name
 
         families = resolve_chart_fonts()
-        scale = build_chart_scale(direction, observations, baseline, meta)
+        scale = build_chart_scale(direction, observations, baseline, render_meta)
         with (
             rc_context(
                 {
@@ -271,7 +283,7 @@ def render_chart_pair(
                     baseline_index,
                     baseline,
                     scale,
-                    meta,
+                    render_meta,
                     x_axis=milestones_axis,
                     animate=animate,
                     write_svg=write_svg,
@@ -295,7 +307,7 @@ def render_chart_pair(
                     observations,
                     baseline,
                     scale,
-                    meta,
+                    render_meta,
                     x_axis=search_axis,
                     animate=animate,
                     write_svg=write_svg,
@@ -1504,7 +1516,7 @@ def resolve_chart_fonts() -> list[str]:
     return [*(name for name in preferred if name in available), "DejaVu Sans"]
 
 
-MAX_CACHED_CHART_BUNDLES = 64
+MAX_CACHED_CHART_BUNDLES = 512
 CHART_CACHE_LOCK = threading.Lock()
 CHART_BUNDLE_CACHE: OrderedDict[tuple[object, ...], tuple[bytes, bytes]] = OrderedDict()
 
@@ -1535,6 +1547,7 @@ def build_chart_series_key(
             round(obs.measured_at_seconds, 2) if obs.measured_at_seconds is not None else None,
             obs.evaluation_step,
             obs.node_duration_seconds,
+            obs.experiment_unit_seconds,
             obs.reused_from,
             obs.stage,
         )
@@ -1544,6 +1557,10 @@ def build_chart_series_key(
         (
             baseline.value,
             baseline.source.exploration_id,
+            baseline.source.index,
+            baseline.source.stage,
+            baseline.source.item_name,
+            baseline.source.reused_from,
             baseline.source.measurement.status,
             round(baseline.source.measured_at_seconds, 2)
             if baseline.source.measured_at_seconds is not None
@@ -1565,8 +1582,172 @@ def build_chart_series_key(
         meta.is_evolving,
         meta.baseline_name,
         meta.reference_lines,
-        format_compact_number(meta.total_cost_usd),
         obs_tuple,
+    )
+
+
+def quantize_chart_active_seconds(
+    active_seconds: float | None,
+    observations: Sequence[Observation],
+    baseline: MeasuredBaseline | None,
+    resource_ledger: Sequence[object] = (),
+) -> float | None:
+    """Coarsely bucket trailing `active_seconds` so 1-second clock ticks do not bust chart caches."""
+    if active_seconds is None or active_seconds <= 0.0:
+        return active_seconds
+    obs_times = [
+        float(obs.measured_at_seconds)
+        for obs in observations
+        if obs.measured_at_seconds is not None and obs.measured_at_seconds > 0.0
+    ]
+    if (
+        baseline is not None
+        and baseline.source.measured_at_seconds is not None
+        and baseline.source.measured_at_seconds > 0.0
+    ):
+        obs_times.append(float(baseline.source.measured_at_seconds))
+    for entry in resource_ledger:
+        if getattr(entry, "placed", False):
+            entry_sec = getattr(entry, "measured_at_seconds", None)
+            if isinstance(entry_sec, int | float) and entry_sec > 0.0:
+                obs_times.append(float(entry_sec))
+    max_obs_sec = max(obs_times, default=0.0)
+    if active_seconds <= max_obs_sec:
+        return max_obs_sec
+    if active_seconds < 120.0:
+        bucket = math.floor(active_seconds / 30.0) * 30.0
+        return max(max_obs_sec, bucket)
+    if active_seconds < 7200.0:
+        bucket = math.floor(active_seconds / 120.0) * 120.0
+        return max(max_obs_sec, 120.0, bucket)
+    bucket = math.floor(active_seconds / 600.0) * 600.0
+    return max(max_obs_sec, 7200.0, bucket)
+
+
+def build_axis_budget_key(
+    axis: ResolvedXAxis,
+    meta: ChartSessionMeta,
+    observations: Sequence[Observation],
+    quantized_active_sec: float | None,
+    *,
+    is_search: bool,
+) -> tuple[object, ...]:
+    """Return strictly the axis-specific inputs that affect plotted coordinates on `axis`."""
+    quantized_time = round(quantized_active_sec, 1) if quantized_active_sec is not None else None
+    if axis == "time":
+        return (
+            "time",
+            quantized_time,
+            tuple(
+                (
+                    entry.exploration_id,
+                    entry.index,
+                    entry.stage,
+                    round(entry.measured_at_seconds, 2)
+                    if entry.measured_at_seconds is not None
+                    else None,
+                    entry.evaluation_step,
+                    entry.node_duration_seconds,
+                    entry.reused_from,
+                )
+                for entry in meta.resource_ledger
+                if entry.placed
+            ),
+        )
+    if axis == "step":
+        has_completion = any(
+            obs.evaluation_step is not None
+            or obs.measured_at_seconds is not None
+            or obs.stage is not None
+            for obs in observations
+        )
+        return ("step", meta.total_explorations if (is_search and not has_completion) else None)
+    if axis == "cost":
+        return (
+            "cost",
+            quantized_time,
+            round(meta.total_cost_usd, 4),
+            tuple(
+                (
+                    entry.exploration_id,
+                    entry.index,
+                    entry.stage,
+                    entry.placed,
+                    round(entry.measured_at_seconds, 2)
+                    if entry.measured_at_seconds is not None
+                    else None,
+                    entry.evaluation_step,
+                    entry.node_duration_seconds,
+                    entry.reused_from,
+                    round(entry.cost_usd, 6),
+                )
+                for entry in meta.resource_ledger
+            ),
+        )
+    if axis == "calls":
+        return (
+            "calls",
+            quantized_time,
+            meta.total_turns,
+            tuple(
+                (
+                    entry.exploration_id,
+                    entry.index,
+                    entry.stage,
+                    entry.placed,
+                    round(entry.measured_at_seconds, 2)
+                    if entry.measured_at_seconds is not None
+                    else None,
+                    entry.evaluation_step,
+                    entry.node_duration_seconds,
+                    entry.reused_from,
+                    entry.turns,
+                )
+                for entry in meta.resource_ledger
+            ),
+        )
+    if axis == "tokens":
+        return (
+            "tokens",
+            quantized_time,
+            meta.total_tokens,
+            tuple(
+                (
+                    entry.exploration_id,
+                    entry.index,
+                    entry.stage,
+                    entry.placed,
+                    round(entry.measured_at_seconds, 2)
+                    if entry.measured_at_seconds is not None
+                    else None,
+                    entry.evaluation_step,
+                    entry.node_duration_seconds,
+                    entry.reused_from,
+                    entry.tokens,
+                )
+                for entry in meta.resource_ledger
+            ),
+        )
+    return (
+        "compute",
+        quantized_time,
+        meta.experiment_unit_seconds,
+        tuple(
+            (
+                entry.exploration_id,
+                entry.index,
+                entry.stage,
+                entry.placed,
+                round(entry.measured_at_seconds, 2)
+                if entry.measured_at_seconds is not None
+                else None,
+                entry.evaluation_step,
+                entry.node_duration_seconds,
+                entry.reused_from,
+                entry.compute_unit_seconds,
+            )
+            for entry in meta.resource_ledger
+        ),
     )
 
 

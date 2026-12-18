@@ -16,7 +16,7 @@ from enum import StrEnum
 from functools import wraps
 from pathlib import Path
 from subprocess import CalledProcessError
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, TypeVar, overload
 
 import httpx2
 from loguru import logger
@@ -29,11 +29,17 @@ from forersi.agent_runtimes import (
     create_agent_runtime,
 )
 from forersi.agent_runtimes.base_runtime import (
-    InboxMessage,
+    InboxMessage as RuntimeInboxMessage,
+)
+from forersi.agent_runtimes.base_runtime import (
     MessageDeliveryMode,
     PromptStartTimeout,
 )
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
+from forersi.agent_runtimes.usage_store import (
+    COMPACTION_DROP_RATIO,
+    COMPACTION_PEAK_FLOOR_TOKENS,
+)
 from forersi.config import AgentConfig
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
 from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
@@ -46,6 +52,7 @@ __all__ = [
     "INVALID_API_KEY_RE",
     "SESSION_AUTH_EXPIRED_RE",
     "TURN_RUNTIME_EXCEPTIONS",
+    "AgentContextOverflowError",
     "AgentNonRetryableTurnError",
     "AgentQuotaExhaustedError",
     "AgentState",
@@ -57,6 +64,7 @@ __all__ = [
     "StepToolCalls",
     "build_step_retry_prompt",
     "classify_turn_error",
+    "coalesce_inbox_messages",
     "extract_quota_errors",
     "first_recoverable_fault",
     "list_team_members",
@@ -75,6 +83,12 @@ class AgentState(StrEnum):
     PAUSED = "paused"
     RETIRED = "retired"
     FAILED = "failed"
+
+
+class InboxMessage(RuntimeInboxMessage):
+    """Workflow notice queued for native delivery on an agent's next turn."""
+
+    coalesce_key: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -175,14 +189,22 @@ INVALID_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+CONTEXT_OVERFLOW_RE = re.compile(
+    r"context[_ ]length[_ ]exceeded"
+    r"|maximum context length"
+    r"|prompt is too long"
+    r"|request too large"
+    r"|input(?: is)? too long"
+    r"|context window[^\n]{0,60}(?:exceeded|full|limit)"
+    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED)\b",
+    re.IGNORECASE,
+)
+
 NON_RETRYABLE_TURN_RE = re.compile(
     r"turn ended: USER_CANCELED"
     r"|paused on an interactive tool confirmation"
     r"|\binput_required\b"
-    r"|context[_ ]length[_ ]exceeded"
-    r"|maximum context length"
-    r"|prompt is too long"
-    r"|turn ended: (?:MAX_TOKENS|MAX_TOKEN_BUDGET_EXCEEDED|SAFETY|RECITATION|TERMINAL_CUSTOM_HOOK)\b"
+    r"|turn ended: (?:SAFETY|RECITATION|TERMINAL_CUSTOM_HOOK)\b"
     r"|\b(?:thread|conversation|trajectory|session)\s+(?:id\s+)?['\"]?[0-9a-f-]{8,}['\"]?\s+not found\b"
     r"|no conversation found with session id",
     re.IGNORECASE,
@@ -203,8 +225,12 @@ class AgentTransientTurnError(AgentTurnError):
     """Raised when transient network, stream, or rate-limit errors exhaust turn recovery attempts."""
 
 
+class AgentContextOverflowError(AgentTurnError):
+    """Raised when a native turn overflows its context window and requires conversation rotation."""
+
+
 class AgentNonRetryableTurnError(AgentTurnError):
-    """Raised immediately when a turn aborts due to operator cancellation, confirmation, or context limits."""
+    """Raised immediately when a turn aborts due to operator cancellation, confirmation, or invalid IDs."""
 
 
 class AgentQuotaExhaustedError(AgentTurnError):
@@ -256,7 +282,11 @@ class BaseAgent:
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
+    CONTEXT_OVERFLOW_RECOVERY_LIMIT: ClassVar[int] = 2
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
+    MAX_INBOX_MESSAGES: ClassVar[int] = 16
+    MAX_DRAINED_INBOX_BYTES: ClassVar[int] = 8192
+    MAX_REANCHOR_NOTE_BYTES: ClassVar[int] = 1024
 
     def __init__(
         self,
@@ -279,7 +309,11 @@ class BaseAgent:
         self.state = AgentState.READY
         self.active_step_name: str | None = None
         self.last_observed_prompt_tokens: int = 0
+        self.peak_prompt_tokens: int = 0
+        self.observed_compaction_events: int = 0
+        self.observed_conversation_key: str = ""
         self.compaction_detected_since_last_step: bool = False
+        self.last_dispatched_compaction_reanchor: bool = False
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
@@ -566,6 +600,8 @@ class BaseAgent:
         prompt_accepted = False
         transient_failures = 0
         sent_this_attempt = False
+        overflow_recoveries = 0
+        dispatched_inbox_for_overflow: list[InboxMessage] = []
         status: ToolSubmissionStatus = "not_submitted"
         self.active_step_name = expected.step
         self.base_workflow.publish_agent_states()
@@ -579,8 +615,10 @@ class BaseAgent:
                             expected_tool_calls=expected,
                             completion_check=is_step_complete,
                         )
+                        dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
                         sent_this_attempt = True
                     await self.wait_for_settle()
+                    dispatched_inbox_for_overflow.clear()
                     self.model_verified = True
                     self.base_workflow.set_harness_auth_required(
                         self.agent_runtime.harness_name, False
@@ -614,12 +652,50 @@ class BaseAgent:
                         if self.state == AgentState.RUNNING:
                             await self.set_state(target_idle)
                         return True
-                    transient_failures, resume = await self.recover_after_turn_error(
-                        error,
-                        attempt=transient_failures + 1,
-                        limit=self.TRANSIENT_TURN_RETRY_LIMIT,
-                        step=expected.step,
-                    )
+                    try:
+                        transient_failures, resume = await self.recover_after_turn_error(
+                            error,
+                            attempt=transient_failures + 1,
+                            limit=self.TRANSIENT_TURN_RETRY_LIMIT,
+                            step=expected.step,
+                        )
+                    except AgentContextOverflowError as overflow_error:
+                        if (
+                            sent_this_attempt
+                            and calls is not None
+                            and calls.expected is expected
+                            and calls.outcome is None
+                        ):
+                            calls.outcome = "interrupted"
+                        sent_this_attempt = False
+                        if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
+                            self.inbox = coalesce_inbox_messages(
+                                [
+                                    *dispatched_inbox_for_overflow,
+                                    *self.last_dispatched_inbox,
+                                    *self.inbox,
+                                ],
+                                max_messages=self.MAX_INBOX_MESSAGES,
+                            )
+                            dispatched_inbox_for_overflow.clear()
+                            self.last_dispatched_inbox.clear()
+                        self.last_dispatched_compaction_reanchor = False
+                        if await self.try_recover_context_overflow(
+                            overflow_error,
+                            recoveries=overflow_recoveries,
+                            step=expected.step,
+                        ):
+                            overflow_recoveries += 1
+                            transient_failures = 0
+                            prompt_accepted = False
+                            reanchor = self.build_compaction_reanchor_note(
+                                reason="context_overflow"
+                            ).strip()
+                            recovered_prompt = f"{reanchor}\n\n{prompt}" if reanchor else prompt
+                            active_prompt = recovered_prompt
+                            settled_prompt_after_turn = recovered_prompt
+                            continue
+                        raise
                     if sent_this_attempt and resume:
                         continue
                     # Disarm the interrupted turn without consuming a tool-validation attempt.
@@ -632,6 +708,7 @@ class BaseAgent:
                         calls.outcome = "interrupted"
                     if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
                         prompt_accepted = True
+                    dispatched_inbox_for_overflow.clear()
                     sent_this_attempt = False
                     if (
                         prompt_accepted
@@ -682,6 +759,8 @@ class BaseAgent:
         prompt_accepted = False
         transient_failures = 0
         sent_this_attempt = False
+        overflow_recoveries = 0
+        dispatched_inbox_for_overflow: list[InboxMessage] = []
         self.active_step_name = step
         self.base_workflow.publish_agent_states()
         try:
@@ -689,24 +768,56 @@ class BaseAgent:
                 try:
                     if not sent_this_attempt:
                         await self.send_message(active_prompt)
+                        dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
                         sent_this_attempt = True
                     await self.wait_for_settle()
+                    dispatched_inbox_for_overflow.clear()
                     self.model_verified = True
                     self.base_workflow.set_harness_auth_required(
                         self.agent_runtime.harness_name, False
                     )
                     return
                 except TURN_RUNTIME_EXCEPTIONS as error:
-                    transient_failures, resume = await self.recover_after_turn_error(
-                        error,
-                        attempt=transient_failures + 1,
-                        limit=self.TRANSIENT_TURN_RETRY_LIMIT,
-                        step=step,
-                    )
+                    try:
+                        transient_failures, resume = await self.recover_after_turn_error(
+                            error,
+                            attempt=transient_failures + 1,
+                            limit=self.TRANSIENT_TURN_RETRY_LIMIT,
+                            step=step,
+                        )
+                    except AgentContextOverflowError as overflow_error:
+                        sent_this_attempt = False
+                        if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
+                            self.inbox = coalesce_inbox_messages(
+                                [
+                                    *dispatched_inbox_for_overflow,
+                                    *self.last_dispatched_inbox,
+                                    *self.inbox,
+                                ],
+                                max_messages=self.MAX_INBOX_MESSAGES,
+                            )
+                            dispatched_inbox_for_overflow.clear()
+                            self.last_dispatched_inbox.clear()
+                        self.last_dispatched_compaction_reanchor = False
+                        if await self.try_recover_context_overflow(
+                            overflow_error,
+                            recoveries=overflow_recoveries,
+                            step=step,
+                        ):
+                            overflow_recoveries += 1
+                            transient_failures = 0
+                            prompt_accepted = False
+                            reanchor = self.build_compaction_reanchor_note(
+                                reason="context_overflow"
+                            ).strip()
+                            active_prompt = f"{reanchor}\n\n{prompt}" if reanchor else prompt
+                            continue
+                        raise
                     if sent_this_attempt and resume:
                         continue
                     if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
                         prompt_accepted = True
+                    dispatched_inbox_for_overflow.clear()
                     sent_this_attempt = False
                     if prompt_accepted and self.agent_runtime.has_saved_conversation():
                         active_prompt = (
@@ -719,6 +830,40 @@ class BaseAgent:
             if self.active_step_name == step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
+
+    async def try_recover_context_overflow(
+        self,
+        overflow_error: AgentContextOverflowError,
+        *,
+        recoveries: int,
+        step: str,
+    ) -> bool:
+        """Rotate to a fresh conversation on context overflow up to `CONTEXT_OVERFLOW_RECOVERY_LIMIT`."""
+        can_rotate = (
+            recoveries < self.CONTEXT_OVERFLOW_RECOVERY_LIMIT
+            and not self.base_workflow.shutting_down
+            and not self.agent_runtime.is_entry_pane
+            and self.state not in (AgentState.RETIRED, AgentState.FAILED)
+        )
+        if can_rotate:
+            reset_ok = False
+            with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                reset_ok = await self.reset_conversation()
+            if reset_ok:
+                if self.state == AgentState.RUNNING:
+                    await self.set_state(AgentState.READY)
+                logger.warning(
+                    "{agent} hit context window overflow during {step} (rotation {attempt}/{limit}); "
+                    "reset conversation and retrying with on-disk re-anchor: {error}",
+                    agent=self.get_full_name(),
+                    step=step,
+                    attempt=recoveries + 1,
+                    limit=self.CONTEXT_OVERFLOW_RECOVERY_LIMIT,
+                    error=overflow_error,
+                )
+                return True
+        await self.set_state(AgentState.FAILED)
+        return False
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Return exploration ID(s) owning tokens consumed in the current turn, or `()` for session overhead."""
@@ -765,6 +910,8 @@ class BaseAgent:
             typed_error, base_delay = classify_turn_error(
                 label, error, model_verified=self.model_verified
             )
+            if isinstance(typed_error, AgentContextOverflowError):
+                raise typed_error from error
             if isinstance(typed_error, (AgentQuotaExhaustedError, AgentNonRetryableTurnError)):
                 if isinstance(typed_error, AgentQuotaExhaustedError):
                     typed_error.agent = self
@@ -822,26 +969,66 @@ class BaseAgent:
             self.state = AgentState.READY
             return attempt, False
 
-    def observe_turn_prompt_tokens(self, current_prompt_tokens: int) -> bool:
-        """Detect harness-agnostic context compaction when per-turn prompt tokens drop sharply.
+    def observe_turn_prompt_tokens(
+        self,
+        current_prompt_tokens: int,
+        *,
+        compaction_events: int | None = None,
+        conversation_key: str | None = None,
+    ) -> bool:
+        """Detect harness-agnostic context compaction across single calls and multi-tool steps.
 
-        Returns `True` and arms `compaction_detected_since_last_step` whenever `last_observed_prompt_tokens`
-        was at least 60,000 and `current_prompt_tokens` drops below 65% of that watermark.
+        Tracks per-conversation peak prompt tokens and cumulative single-call `compaction_events`
+        from the active root transcript so intra-step compactions are never masked by turn
+        averaging and subagent calls or intentional `reset_conversation()` rotations do not
+        false-trigger compaction notices.
         """
         if current_prompt_tokens <= 0:
             return False
-        prior = self.last_observed_prompt_tokens
-        compacted = prior >= 60_000 and current_prompt_tokens < int(prior * 0.65)
+        if conversation_key and conversation_key != self.observed_conversation_key:
+            self.observed_conversation_key = conversation_key
+            self.last_observed_prompt_tokens = current_prompt_tokens
+            self.peak_prompt_tokens = current_prompt_tokens
+            new_events = max(0, compaction_events or 0)
+            self.observed_compaction_events = new_events
+            if new_events > 0:
+                self.compaction_detected_since_last_step = True
+                logger.info(
+                    "Detected intra-step context compaction on {} (events={}, latest={} prompt tokens); "
+                    "re-anchoring on next step.",
+                    self.get_full_name(),
+                    new_events,
+                    current_prompt_tokens,
+                )
+                return True
+            return False
+
+        prior_peak = max(self.peak_prompt_tokens, self.last_observed_prompt_tokens)
+        event_compacted = (
+            compaction_events is not None and compaction_events > self.observed_compaction_events
+        )
+        ratio_compacted = prior_peak >= COMPACTION_PEAK_FLOOR_TOKENS and (
+            current_prompt_tokens < int(prior_peak * COMPACTION_DROP_RATIO)
+        )
+        compacted = event_compacted or ratio_compacted
         self.last_observed_prompt_tokens = current_prompt_tokens
+        if compaction_events is not None:
+            self.observed_compaction_events = max(
+                self.observed_compaction_events, compaction_events
+            )
         if compacted:
+            self.peak_prompt_tokens = current_prompt_tokens
             self.compaction_detected_since_last_step = True
             logger.info(
-                "Detected likely context compaction on {} ({} -> {} prompt tokens); "
-                "re-anchoring state card on next step.",
+                "Detected likely context compaction on {} (peak {} -> {} prompt tokens, events={}); "
+                "re-anchoring on next step.",
                 self.get_full_name(),
-                prior,
+                prior_peak,
                 current_prompt_tokens,
+                self.observed_compaction_events,
             )
+        else:
+            self.peak_prompt_tokens = max(prior_peak, current_prompt_tokens)
         return compacted
 
     def consume_compaction_notice(self) -> bool:
@@ -849,6 +1036,65 @@ class BaseAgent:
         was_compacted = self.compaction_detected_since_last_step
         self.compaction_detected_since_last_step = False
         return was_compacted
+
+    def compaction_reanchor_paths(self) -> tuple[Path, ...]:
+        """Return workflow reference files this role may re-read after compaction or rotation.
+
+        Blind `Checker` roles always return `()` so derived briefs or author state cards never
+        leak into fresh zero-poisoning verification passes.
+        """
+        if self.role_name == "Checker":
+            return ()
+        return tuple(
+            path for path in self.base_workflow.compaction_reanchor_paths(self) if path.is_file()
+        )
+
+    def build_compaction_reanchor_note(
+        self,
+        *,
+        reason: Literal["compaction", "context_overflow"] = "compaction",
+    ) -> str:
+        """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or context rotation."""
+        reanchor_paths = self.compaction_reanchor_paths()
+        headline = (
+            "[Context rotated after overflow] Previous conversation hit the context limit and was "
+            "reset cleanly; do not guess prior details from memory."
+            if reason == "context_overflow"
+            else "[Context compacted] Earlier conversation history was compacted or reconnected; "
+            "re-read raw on-disk files before acting."
+        )
+        lines = [headline]
+        context_bits: list[str] = []
+        task_store = getattr(self.base_workflow, "task", None)
+        current_rev = getattr(task_store, "current_task", None) if task_store is not None else None
+        rev_number = (
+            getattr(current_rev, "revision_number", None) if current_rev is not None else None
+        )
+        if rev_number is not None:
+            context_bits.append(f"task revision r{rev_number}")
+        if self.active_step_name:
+            context_bits.append(f"step `{self.active_step_name}`")
+        active_nodes = tuple(nid for nid in self.active_usage_node_ids() if nid)
+        if active_nodes:
+            context_bits.append(
+                "active node(s) " + ", ".join(f"#{nid}" for nid in active_nodes[:4])
+            )
+        if context_bits:
+            lines.append("Current focus: " + "; ".join(context_bits) + ".")
+        if reanchor_paths:
+            lines.append(
+                "Session reference files on disk: " + ", ".join(f"`{p}`" for p in reanchor_paths)
+            )
+        else:
+            lines.append("Re-read raw files directly from the paths given in your step prompt.")
+        note = "\n".join(lines)
+        encoded = note.encode("utf-8")
+        if len(encoded) <= self.MAX_REANCHOR_NOTE_BYTES:
+            return note
+        return (
+            encoded[: self.MAX_REANCHOR_NOTE_BYTES - 3].decode("utf-8", errors="ignore").rstrip()
+            + "..."
+        )
 
     async def send_message(
         self,
@@ -921,24 +1167,42 @@ class BaseAgent:
 
         pending = self.take_inbox() if mode == "queue" else []
         previous_prompt_accepted = self.agent_runtime.last_prompt_accepted
+        reanchor_triggered = False
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
+            if not self.agent_runtime.is_entry_pane:
+                reanchor_triggered = self.consume_compaction_notice()
+            self.last_dispatched_compaction_reanchor = reanchor_triggered
         try:
+            composed = message
+            if reanchor_triggered:
+                reanchor_note = self.build_compaction_reanchor_note(reason="compaction").strip()
+                if reanchor_note:
+                    composed = f"{reanchor_note}\n\n{composed}"
             if pending:
                 now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
-                inbox_json = json.dumps(pending, ensure_ascii=False)
-                message = f"Workflow notices:\n{inbox_json}\n\n[Current time: {now}]\n{message}"
+                inbox_json = format_bounded_inbox_json(
+                    pending,
+                    max_bytes=self.MAX_DRAINED_INBOX_BYTES,
+                )
+                composed = f"Workflow notices:\n{inbox_json}\n\n[Current time: {now}]\n{composed}"
             await self.agent_runtime.send_message(
-                message, mode=mode, sender=self.sender_label(sender)
+                composed, mode=mode, sender=self.sender_label(sender)
             )
         except BaseException:
-            # Restore step tracking and prepend unsent inbox items ahead of newer arrivals.
+            # Restore step tracking, compaction re-anchor flag, and unsent inbox items ahead of newer arrivals.
             self.step_tool_calls = previous_step_tool_calls
             if mode == "queue":
                 self.last_dispatched_inbox = []
                 self.agent_runtime.last_prompt_accepted = previous_prompt_accepted
-            self.inbox[:0] = pending
+                self.last_dispatched_compaction_reanchor = False
+                if reanchor_triggered:
+                    self.compaction_detected_since_last_step = True
+            self.inbox = coalesce_inbox_messages(
+                [*pending, *self.inbox],
+                max_messages=self.MAX_INBOX_MESSAGES,
+            )
             raise
 
         if mode == "queue" and self.state in (
@@ -949,6 +1213,20 @@ class BaseAgent:
         ):
             await self.set_state(AgentState.RUNNING)
         return True
+
+    def restore_dispatched_inbox(self, *, restore_compaction_flag: bool = True) -> None:
+        """Re-prepend `last_dispatched_inbox` and optional compaction flag after dropped/rotated turns."""
+        pending, self.last_dispatched_inbox = self.last_dispatched_inbox, []
+        if pending:
+            self.inbox = coalesce_inbox_messages(
+                [*pending, *self.inbox],
+                max_messages=self.MAX_INBOX_MESSAGES,
+            )
+        if restore_compaction_flag and self.last_dispatched_compaction_reanchor:
+            self.compaction_detected_since_last_step = True
+            self.last_dispatched_compaction_reanchor = False
+        elif not restore_compaction_flag:
+            self.last_dispatched_compaction_reanchor = False
 
     async def wait_for_settle(self) -> None:
         """Wait for the active native turn to complete, settling orphaned post-submission waiters in place."""
@@ -1037,7 +1315,11 @@ class BaseAgent:
         self.collect_undelivered_messages()
         if reset:
             self.last_observed_prompt_tokens = 0
+            self.peak_prompt_tokens = 0
+            self.observed_compaction_events = 0
+            self.observed_conversation_key = ""
             self.compaction_detected_since_last_step = False
+            self.last_dispatched_compaction_reanchor = False
             self.base_workflow.publish_agent_states()
         return reset
 
@@ -1124,9 +1406,40 @@ class BaseAgent:
         message: str,
         *,
         sender: "BaseAgent | str | None" = None,
+        coalesce_key: str | None = None,
     ) -> None:
-        """Append a workflow or teammate notice without interrupting an active turn."""
-        self.inbox.append({"sender": self.sender_label(sender), "message": message})
+        """Append or coalesce a workflow/teammate notice without interrupting an active turn."""
+        sender_label = self.sender_label(sender)
+        clean_key = (
+            coalesce_key.strip() if isinstance(coalesce_key, str) and coalesce_key.strip() else None
+        )
+        entry: InboxMessage
+        if clean_key is not None:
+            self.inbox = [
+                existing for existing in self.inbox if existing.get("coalesce_key") != clean_key
+            ]
+            entry = {
+                "sender": sender_label,
+                "message": message,
+                "coalesce_key": clean_key,
+            }
+        else:
+            self.inbox = [
+                existing
+                for existing in self.inbox
+                if not (
+                    existing.get("sender") == sender_label
+                    and existing.get("message") == message
+                    and not existing.get("coalesce_key")
+                )
+            ]
+            entry = {
+                "sender": sender_label,
+                "message": message,
+            }
+        self.inbox.append(entry)
+        if len(self.inbox) > self.MAX_INBOX_MESSAGES:
+            del self.inbox[: -self.MAX_INBOX_MESSAGES]
         self.on_inbox_message(sender=sender if isinstance(sender, BaseAgent) else None)
 
     def on_inbox_message(self, *, sender: "BaseAgent | None") -> None:
@@ -1135,7 +1448,14 @@ class BaseAgent:
     def pending_inbox(self) -> list[InboxMessage]:
         """Snapshot unread messages without taking ownership from an active dispatch."""
         pending = [] if self.agent_runtime.last_prompt_accepted else self.last_dispatched_inbox
-        return [*pending, *self.agent_runtime.steers, *self.inbox]
+        steers: list[InboxMessage] = [
+            {"sender": str(entry["sender"]), "message": str(entry["message"])}
+            for entry in self.agent_runtime.steers
+        ]
+        return coalesce_inbox_messages(
+            [*pending, *steers, *self.inbox],
+            max_messages=self.MAX_INBOX_MESSAGES,
+        )
 
     def clear_pending_inbox(self) -> None:
         """Discard the same unread notices that a checkpoint would save."""
@@ -1147,6 +1467,9 @@ class BaseAgent:
         """Move unresolved notices back to the inbox once native delivery has ended."""
         if self.agent_runtime.has_pending_prompt:
             return
+        if not self.agent_runtime.last_prompt_accepted and self.last_dispatched_compaction_reanchor:
+            self.compaction_detected_since_last_step = True
+        self.last_dispatched_compaction_reanchor = False
         pending = self.pending_inbox()
         self.clear_pending_inbox()
         self.inbox = pending
@@ -1276,6 +1599,122 @@ class BaseAgent:
         )
 
 
+def coalesce_inbox_messages(
+    entries: Sequence[InboxMessage],
+    *,
+    max_messages: int,
+) -> list[InboxMessage]:
+    """Deduplicate keyed or identical inbox entries keeping the latest copy, capped at `max_messages`."""
+    coalesced: list[InboxMessage] = []
+    for entry in entries:
+        key = entry.get("coalesce_key")
+        if key:
+            coalesced = [existing for existing in coalesced if existing.get("coalesce_key") != key]
+        else:
+            coalesced = [
+                existing
+                for existing in coalesced
+                if not (
+                    existing.get("sender") == entry["sender"]
+                    and existing.get("message") == entry["message"]
+                    and not existing.get("coalesce_key")
+                )
+            ]
+        coalesced.append(entry)
+    if len(coalesced) > max_messages:
+        return coalesced[-max_messages:]
+    return coalesced
+
+
+def format_bounded_inbox_json(
+    pending: Sequence[InboxMessage],
+    *,
+    max_bytes: int,
+) -> str:
+    """Serialize `pending` notices without internal keys while staying within `max_bytes` UTF-8."""
+    public_entries = [
+        {"sender": str(entry["sender"]), "message": str(entry["message"])}
+        for entry in pending
+        if entry.get("message")
+    ]
+    serialized = json.dumps(public_entries, ensure_ascii=False)
+    if len(serialized.encode("utf-8")) <= max_bytes or not public_entries:
+        return serialized
+
+    kept: list[dict[str, str]] = []
+    for candidate in reversed(public_entries):
+        trial_omitted = len(public_entries) - (len(kept) + 1)
+        trial = (
+            [
+                {
+                    "sender": "workflow",
+                    "message": (
+                        f"({trial_omitted} earlier notice(s) omitted to keep inbox compact; "
+                        "check current on-disk session state for full history.)"
+                    ),
+                },
+                candidate,
+                *kept,
+            ]
+            if trial_omitted > 0
+            else [candidate, *kept]
+        )
+        if len(json.dumps(trial, ensure_ascii=False).encode("utf-8")) <= max_bytes:
+            kept.insert(0, candidate)
+        else:
+            break
+
+    if not kept:
+        newest = public_entries[-1]
+        omitted = len(public_entries) - 1
+        marker: list[dict[str, str]] = (
+            [
+                {
+                    "sender": "workflow",
+                    "message": f"({omitted} earlier notice(s) omitted to keep inbox compact.)",
+                }
+            ]
+            if omitted > 0
+            else []
+        )
+        text = newest["message"]
+
+        def encode_clipped(prefix_len: int) -> str:
+            clipped_msg = text[:prefix_len].rstrip() + "..."
+            return json.dumps(
+                [*marker, {"sender": newest["sender"], "message": clipped_msg}],
+                ensure_ascii=False,
+            )
+
+        if len(encode_clipped(0).encode("utf-8")) > max_bytes:
+            marker = []
+        lo, hi = 0, len(text)
+        best = encode_clipped(0)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate_json = encode_clipped(mid)
+            if len(candidate_json.encode("utf-8")) <= max_bytes:
+                best = candidate_json
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    omitted = len(public_entries) - len(kept)
+    if omitted > 0:
+        kept.insert(
+            0,
+            {
+                "sender": "workflow",
+                "message": (
+                    f"({omitted} earlier notice(s) omitted to keep inbox compact; "
+                    "check current on-disk session state for full history.)"
+                ),
+            },
+        )
+    return json.dumps(kept, ensure_ascii=False)
+
+
 def classify_turn_error(
     agent_label: str,
     error: BaseException,
@@ -1287,16 +1726,20 @@ def classify_turn_error(
     Error taxonomy:
       1. `AgentQuotaExhaustedError` (`0.0s`): billing/credits/plan capacity (`402`) or static
          invalid API key, excluding per-minute/per-second burst rate limits.
-      2. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
-         context/token-budget overflow, safety/recitation stop, missing conversation/thread ID,
-         or explicit invalid/unknown model error before `model_verified` is established.
-      3. `AgentTransientTurnError` (`5.0s` base): recoverable CLI session login expiry / account
+      2. `AgentContextOverflowError` (`0.0s`): prompt/context window overflow (`context_length_exceeded`,
+         `prompt is too long`, `turn ended: MAX_TOKENS`) eligible for automatic conversation rotation.
+      3. `AgentNonRetryableTurnError` (`0.0s`): operator cancellation, interactive prompt block,
+         safety/recitation stop, missing conversation/thread ID, or explicit invalid/unknown model
+         error before `model_verified` is established.
+      4. `AgentTransientTurnError` (`5.0s` base): recoverable CLI session login expiry / account
          switch (`401` / `not logged in` / `auth timed out`), upstream `404 Requested entity was
          not found`, `408`/`429`/`500`/`502`/`503`/`504`/`529`, overload, or burst
          `RESOURCE_EXHAUSTED`.
-      4. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
+      5. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
     """
     if isinstance(error, AgentQuotaExhaustedError):
+        return error, 0.0
+    if isinstance(error, AgentContextOverflowError):
         return error, 0.0
     if isinstance(error, AgentNonRetryableTurnError):
         return error, 0.0
@@ -1317,6 +1760,8 @@ def classify_turn_error(
             AgentQuotaExhaustedError(f"Authentication key rejected on {agent_label}: {detail}"),
             0.0,
         )
+    if CONTEXT_OVERFLOW_RE.search(detail):
+        return AgentContextOverflowError(f"{agent_label} context window exceeded: {detail}"), 0.0
     if NON_RETRYABLE_TURN_RE.search(detail) or (
         not model_verified and INVALID_MODEL_RE.search(detail)
     ):

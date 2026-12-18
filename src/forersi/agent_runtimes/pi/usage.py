@@ -10,14 +10,16 @@ from pathlib import Path
 
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
 from forersi.agent_runtimes.usage_store import (
+    IncrementalFileLedger,
     MemberAccumulator,
     MemberUsage,
+    PromptTokenTrace,
     decode_member_entry,
     infer_role_name,
-    iter_jsonl_dicts,
     lookup_cached_member,
     stat_sig,
     store_cached_member,
+    update_incremental_jsonl_ledger,
 )
 
 __all__ = [
@@ -70,7 +72,7 @@ def collect_single_pi_member(
     *,
     pricing_sig: tuple[tuple[str, ModelPricing], ...] = (),
 ) -> MemberUsage | None:
-    """Scan one Pi member directory (`archive-*.jsonl` + `session.jsonl`)."""
+    """Scan one Pi member directory (`archive-*.jsonl` + `session.jsonl`) incrementally."""
     if not entry.is_dir():
         return None
     role = infer_role_name(agent, role_lookup)
@@ -88,48 +90,24 @@ def collect_single_pi_member(
     if found:
         return cached_member
 
+    active_transcript = resolve_active_pi_transcript(entry)
+    active_resolved = active_transcript.resolve() if active_transcript is not None else None
+    active_prompt_trace: PromptTokenTrace | None = None
     acc = MemberAccumulator(workgroup, agent, role, "pi")
-    by_id: dict[tuple[str, str], dict[str, object]] = {}
+    state_key = ("pi", pricing_sig)
     for transcript in transcripts:
-        for idx, record in enumerate(iter_jsonl_dicts(transcript, slim_pi_record)):
-            entry_id = str(record.get("id") or f"line-{idx}")
-            msg = record.get("message")
-            if (
-                isinstance(msg, dict)
-                and msg.get("role") == "assistant"
-                and isinstance(msg.get("usage"), dict)
-            ):
-                by_id[(transcript.name, entry_id)] = msg
-
-    for msg in by_id.values():
-        usage = msg["usage"]
-        assert isinstance(usage, dict)
-        cost_obj = usage.get("cost")
-        raw_cost = (
-            float(cost_obj["total"])
-            if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float))
-            else None
-        )
-        model_id, provider = msg.get("model"), msg.get("provider")
-        model_str = (
-            f"{provider}/{model_id}"
-            if isinstance(provider, str)
-            and provider
-            and isinstance(model_id, str)
-            and model_id
-            and "/" not in model_id
-            else (str(model_id) if isinstance(model_id, str) else None)
-        )
-        acc.add_call(
-            model_str,
-            input_tokens=int_field(usage, "input"),
-            cache_read_tokens=int_field(usage, "cacheRead"),
-            cache_write_tokens=int_field(usage, "cacheWrite"),
-            output_tokens=int_field(usage, "output"),
-            provider_cost_usd=raw_cost,
+        snap = update_incremental_jsonl_ledger(
+            transcript,
+            state_key=state_key,
+            harness="pi",
             pricing_overrides=pricing_overrides,
+            apply_record=apply_pi_record,
         )
-    built = acc.build()
+        acc.merge_model_usage(snap.by_model, snap.model_order)
+        if active_resolved is not None and transcript.resolve() == active_resolved:
+            active_prompt_trace = snap.prompt_trace
+
+    built = acc.build(active_prompt_trace=active_prompt_trace)
     kept = built if (built.usage.total_tokens > 0 or built.usage.cost_usd > 0.0) else None
     store_cached_member(cache_key, kept)
     return kept
@@ -140,20 +118,14 @@ def latest_pi_prompt_tokens(member_dir: Path) -> int:
     transcript = resolve_active_pi_transcript(member_dir)
     if transcript is None:
         return 0
-    latest = 0
-    for record in iter_jsonl_dicts(transcript, slim_pi_record):
-        msg = record.get("message")
-        if (
-            isinstance(msg, dict)
-            and msg.get("role") == "assistant"
-            and isinstance(usage := msg.get("usage"), dict)
-        ):
-            latest = (
-                int_field(usage, "input")
-                + int_field(usage, "cacheRead")
-                + int_field(usage, "cacheWrite")
-            )
-    return max(0, latest)
+    snap = update_incremental_jsonl_ledger(
+        transcript,
+        state_key=("pi", ()),
+        harness="pi",
+        pricing_overrides={},
+        apply_record=apply_pi_record,
+    )
+    return max(0, snap.prompt_trace.latest_prompt_tokens)
 
 
 def resolve_active_pi_transcript(member_dir: Path) -> Path | None:
@@ -171,14 +143,47 @@ def resolve_pi_transcripts(member_dir: Path) -> tuple[Path, ...]:
     return tuple(p for p in sorted(member_dir.glob("*.jsonl")) if p.is_file())
 
 
-def slim_pi_record(parsed: dict[str, object]) -> dict[str, object] | None:
-    """Retain only entry `id` and assistant `message` usage metadata from one Pi JSONL row."""
-    slim: dict[str, object] = {}
-    if "id" in parsed:
-        slim["id"] = parsed["id"]
+def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
+    """Fold one Pi JSONL entry into `ledger` in O(1)."""
+    if parsed.get("type") == "session" and isinstance(session_id := parsed.get("id"), str):
+        clean_session_id = session_id.strip()
+        if clean_session_id:
+            ledger.conversation_key = f"pi:{clean_session_id}"
+        return
     msg = parsed.get("message")
-    if isinstance(msg, dict):
-        slim_msg = {key: msg[key] for key in ("role", "model", "provider", "usage") if key in msg}
-        if slim_msg:
-            slim["message"] = slim_msg
-    return slim if slim else None
+    if (
+        not isinstance(msg, dict)
+        or msg.get("role") != "assistant"
+        or not isinstance(usage := msg.get("usage"), dict)
+    ):
+        return
+    entry_id = str(parsed.get("id") or f"line-{ledger.line_index}")
+    cost_obj = usage.get("cost")
+    raw_cost = (
+        float(cost_obj["total"])
+        if isinstance(cost_obj, dict) and isinstance(cost_obj.get("total"), (int, float))
+        else None
+    )
+    model_id, provider = msg.get("model"), msg.get("provider")
+    model_str = (
+        f"{provider}/{model_id}"
+        if isinstance(provider, str)
+        and provider
+        and isinstance(model_id, str)
+        and model_id
+        and "/" not in model_id
+        else (str(model_id) if isinstance(model_id, str) else None)
+    )
+    input_tokens = int_field(usage, "input")
+    cache_read = int_field(usage, "cacheRead")
+    cache_write = int_field(usage, "cacheWrite")
+    ledger.upsert_call(
+        entry_id,
+        model_str,
+        input_tokens=input_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        output_tokens=int_field(usage, "output"),
+        provider_cost_usd=raw_cost,
+        prompt_tokens=input_tokens + cache_read + cache_write,
+    )

@@ -3,9 +3,12 @@
 
 """Persistent ownership bindings and rollout lookup for workflow-managed Codex threads."""
 
+import os
 import re
 import sqlite3
-from collections.abc import Generator
+import threading
+from collections import OrderedDict
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,16 +19,39 @@ from forersi.utils.paths import write_private_text
 __all__ = [
     "CodexThread",
     "archive_member_thread",
+    "dir_tree_sig_matches",
+    "find_codex_home_rollouts",
+    "find_mirrored_codex_rollouts",
     "member_record_files",
     "member_subagent_files",
     "member_thread_id",
     "open_thread_index",
     "register_subagent_thread",
+    "snapshot_codex_dir_tree_sig",
 ]
 
 EXPECTED_THREAD_COLUMNS = frozenset(
     {"workflow", "member", "thread_id", "codex_home", "sqlite_home", "log_dir"}
 )
+CODEX_ROLLOUT_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+CODEX_ROLLOUT_INDEX_LOCK = threading.Lock()
+MAX_CACHED_CODEX_DIR_INDEXES = 128
+
+type DirStatEntry = tuple[Path, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class CodexRolloutDirIndex:
+    """Cached `O(R)` rollout filename index for one `sessions/` or `archived_sessions/` tree."""
+
+    tree_sig: tuple[DirStatEntry, ...]
+    by_uuid: dict[str, tuple[Path, ...]]
+    all_files: tuple[Path, ...]
+
+
+CODEX_ROLLOUT_DIR_INDEX_CACHE: OrderedDict[tuple[Path, bool], CodexRolloutDirIndex] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -67,25 +93,200 @@ class CodexThread:
         native revert writes a replacement rollout file for the same thread UUID; when both `.jsonl`
         and `.jsonl.zst` exist for the same stem, prefers the uncompressed `.jsonl`.
         """
-        pattern = f"rollout-*-{self.id}*.jsonl*"
-        candidates = {
-            self.rollout,
-            *(self.home / "sessions").glob(pattern),
-            *(self.home / "sessions").glob(f"*/*/*/{pattern}"),
-            *(self.home / "archived_sessions").glob(pattern),
-        }
-        filename = re.compile(
-            rf"rollout-[\dT-]+-{re.escape(self.id)}(?:_[\da-f-]+)?\.jsonl(?:\.zst)?"
-        )
-        return tuple(
-            sorted(
+        return find_codex_home_rollouts(
+            self.home,
+            (self.id,),
+            explicit_rollouts={self.id: self.rollout},
+        ).get(self.id, ())
+
+
+def dir_stat_entry(directory: Path) -> DirStatEntry | None:
+    """Return `(directory, mtime_ns, ctime_ns, size)` for an existing directory, else `None`."""
+    try:
+        st = directory.stat()
+    except OSError:
+        return None
+    return (directory, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def dir_tree_sig_matches(tree_sig: tuple[DirStatEntry, ...]) -> bool:
+    """Return whether every tracked directory in `tree_sig` still has identical metadata."""
+    for directory, mtime_ns, ctime_ns, size in tree_sig:
+        current = dir_stat_entry(directory)
+        if current is None or current[1:] != (mtime_ns, ctime_ns, size):
+            return False
+    return True
+
+
+def snapshot_codex_dir_tree_sig(
+    root: Path, *, include_zst: bool = False
+) -> tuple[DirStatEntry, ...]:
+    """Return the cached or freshly scanned directory-tree signature for `root` (`()` if missing)."""
+    if not root.is_dir():
+        return ()
+    index, _ = load_codex_rollout_dir_index(root, include_zst=include_zst, force_rescan=False)
+    return index.tree_sig
+
+
+def scan_codex_rollout_dir(root: Path, *, include_zst: bool) -> CodexRolloutDirIndex:
+    """Walk `root` once in `O(R)` to index every `rollout-*.jsonl` (and optional `.jsonl.zst`)."""
+    tree_entries: list[DirStatEntry] = []
+    matched_paths: list[Path] = []
+    for current_root, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        dir_path = Path(current_root)
+        entry = dir_stat_entry(dir_path)
+        if entry is not None:
+            tree_entries.append(entry)
+        for name in filenames:
+            if not name.startswith("rollout-"):
+                continue
+            if name.endswith(".jsonl") or (include_zst and name.endswith(".jsonl.zst")):
+                matched_paths.append(dir_path / name)
+
+    all_set = set(matched_paths)
+    filtered = sorted(
+        path
+        for path in matched_paths
+        if not (path.suffix == ".zst" and path.with_suffix("") in all_set)
+    )
+    by_uuid_lists: dict[str, list[Path]] = {}
+    for path in filtered:
+        for match in CODEX_ROLLOUT_UUID_RE.finditer(path.name):
+            uid = match.group(0).lower()
+            bucket = by_uuid_lists.setdefault(uid, [])
+            if not bucket or bucket[-1] != path:
+                bucket.append(path)
+    return CodexRolloutDirIndex(
+        tree_sig=tuple(tree_entries),
+        by_uuid={uid: tuple(paths) for uid, paths in by_uuid_lists.items()},
+        all_files=tuple(filtered),
+    )
+
+
+def load_codex_rollout_dir_index(
+    root: Path,
+    *,
+    include_zst: bool,
+    force_rescan: bool = False,
+) -> tuple[CodexRolloutDirIndex, bool]:
+    """Return `(index, freshly_scanned)` for `root`, reusing the cached index when dir mtimes match."""
+    resolved_root = root.resolve()
+    cache_key = (resolved_root, include_zst)
+    if not force_rescan:
+        with CODEX_ROLLOUT_INDEX_LOCK:
+            cached = CODEX_ROLLOUT_DIR_INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                CODEX_ROLLOUT_DIR_INDEX_CACHE.move_to_end(cache_key)
+        if cached is not None and dir_tree_sig_matches(cached.tree_sig):
+            return cached, False
+
+    scanned = scan_codex_rollout_dir(resolved_root, include_zst=include_zst)
+    with CODEX_ROLLOUT_INDEX_LOCK:
+        CODEX_ROLLOUT_DIR_INDEX_CACHE[cache_key] = scanned
+        CODEX_ROLLOUT_DIR_INDEX_CACHE.move_to_end(cache_key)
+        while len(CODEX_ROLLOUT_DIR_INDEX_CACHE) > MAX_CACHED_CODEX_DIR_INDEXES:
+            CODEX_ROLLOUT_DIR_INDEX_CACHE.popitem(last=False)
+    return scanned, True
+
+
+def lookup_thread_ids_in_index(
+    index: CodexRolloutDirIndex,
+    thread_ids: Sequence[str],
+) -> dict[str, tuple[Path, ...]]:
+    """Resolve `thread_ids` against an in-memory `CodexRolloutDirIndex` in `O(1)` per UUID."""
+    results: dict[str, tuple[Path, ...]] = {}
+    for thread_id in thread_ids:
+        if thread_id in results:
+            continue
+        if CODEX_ROLLOUT_UUID_RE.fullmatch(thread_id):
+            results[thread_id] = index.by_uuid.get(thread_id.lower(), ())
+        else:
+            results[thread_id] = tuple(path for path in index.all_files if thread_id in path.name)
+    return results
+
+
+def find_mirrored_codex_rollouts(
+    sessions_dir: Path,
+    thread_ids: Sequence[str],
+) -> list[Path]:
+    """Resolve mirrored `rollout-*{thread_id}*.jsonl` files under `sessions_dir` in one `O(R)` pass."""
+    ordered_ids = [tid.strip() for tid in thread_ids if tid and tid.strip()]
+    if not ordered_ids or not sessions_dir.is_dir():
+        return []
+    index, fresh = load_codex_rollout_dir_index(sessions_dir, include_zst=False)
+    matched = lookup_thread_ids_in_index(index, ordered_ids)
+    # Guard against same-tick creation on coarse-clock filesystems: rescan once if any ID missed.
+    if not fresh and any(not matched.get(tid) for tid in ordered_ids):
+        index, _ = load_codex_rollout_dir_index(sessions_dir, include_zst=False, force_rescan=True)
+        matched = lookup_thread_ids_in_index(index, ordered_ids)
+    found: list[Path] = []
+    for tid in ordered_ids:
+        found.extend(matched.get(tid, ()))
+    return found
+
+
+def find_codex_home_rollouts(
+    home: Path,
+    thread_ids: Sequence[str],
+    *,
+    explicit_rollouts: Mapping[str, Path] | None = None,
+) -> dict[str, tuple[Path, ...]]:
+    """Resolve native Codex rollouts under `home/sessions` and `home/archived_sessions` in `O(R)`."""
+    ordered_ids = list(dict.fromkeys(tid.strip() for tid in thread_ids if tid and tid.strip()))
+    if not ordered_ids:
+        return {}
+    search_dirs = [d for d in (home / "sessions", home / "archived_sessions") if d.is_dir()]
+    indexed_dirs: list[tuple[Path, CodexRolloutDirIndex, bool]] = []
+    for search_dir in search_dirs:
+        dir_index, fresh = load_codex_rollout_dir_index(search_dir, include_zst=True)
+        indexed_dirs.append((search_dir, dir_index, fresh))
+
+    def collect_for_ids(
+        dirs_state: list[tuple[Path, CodexRolloutDirIndex, bool]],
+    ) -> dict[str, tuple[Path, ...]]:
+        candidates_by_id: dict[str, set[Path]] = {tid: set() for tid in ordered_ids}
+        if explicit_rollouts:
+            for tid in ordered_ids:
+                explicit = explicit_rollouts.get(tid)
+                if explicit is not None and explicit.is_file():
+                    candidates_by_id[tid].add(explicit)
+        for _, dir_index, _ in dirs_state:
+            hits = lookup_thread_ids_in_index(dir_index, ordered_ids)
+            for tid, paths in hits.items():
+                candidates_by_id[tid].update(paths)
+        resolved: dict[str, tuple[Path, ...]] = {}
+        for tid in ordered_ids:
+            filename_re = re.compile(
+                rf"rollout-[\dT-]+-{re.escape(tid)}(?:_[\da-f-]+)?\.jsonl(?:\.zst)?"
+            )
+            valid = sorted(
                 path
-                for path in candidates
-                if filename.fullmatch(path.name)
+                for path in candidates_by_id[tid]
+                if filename_re.fullmatch(path.name)
                 and path.is_file()
                 and not (path.suffix == ".zst" and path.with_suffix("").is_file())
             )
-        )
+            resolved[tid] = tuple(valid)
+        return resolved
+
+    resolved = collect_for_ids(indexed_dirs)
+    if any(not fresh for _, _, fresh in indexed_dirs) and any(
+        not resolved.get(tid) for tid in ordered_ids
+    ):
+        rescanned = [
+            (
+                search_dir,
+                *(
+                    load_codex_rollout_dir_index(search_dir, include_zst=True, force_rescan=True)
+                    if not fresh
+                    else (dir_index, True)
+                ),
+            )
+            for search_dir, dir_index, fresh in indexed_dirs
+        ]
+        resolved = collect_for_ids(rescanned)
+    return resolved
 
 
 def member_thread_id(workflow: Path, record: Path) -> str | None:
@@ -174,32 +375,14 @@ def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
             "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
             (str(workflow), exact_member, scoped_pattern),
         ).fetchall()
-    files: list[Path] = []
-    for thread_id, codex_home, sqlite_home, log_dir in history_rows:
-        home = Path(codex_home)
-        for path in CodexThread(
-            id=thread_id,
-            rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
-            home=home,
-            sqlite_home=Path(sqlite_home),
-            log_dir=log_dir,
-        ).record_files():
-            if path not in files:
-                files.append(path)
-    for member_col, thread_id, codex_home, sqlite_home, log_dir in active_rows:
+    ordered_pairs: list[tuple[str, Path]] = [
+        (thread_id, Path(codex_home)) for thread_id, codex_home, _, _ in history_rows
+    ]
+    for member_col, thread_id, codex_home, _, _ in active_rows:
         id_candidate = record.parent / str(member_col)
         if id_candidate.is_file() and id_candidate.read_text(encoding="utf-8").strip() == thread_id:
-            home = Path(codex_home)
-            for path in CodexThread(
-                id=thread_id,
-                rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
-                home=home,
-                sqlite_home=Path(sqlite_home),
-                log_dir=log_dir,
-            ).record_files():
-                if path not in files:
-                    files.append(path)
-    return tuple(files)
+            ordered_pairs.append((thread_id, Path(codex_home)))
+    return resolve_ordered_home_rollouts(ordered_pairs)
 
 
 def member_subagent_files(workflow: Path, record: Path) -> tuple[Path, ...]:
@@ -213,17 +396,33 @@ def member_subagent_files(workflow: Path, record: Path) -> tuple[Path, ...]:
             "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
             (str(workflow), exact_member, scoped_pattern),
         ).fetchall()
+    ordered_pairs = [(thread_id, Path(codex_home)) for thread_id, codex_home, _, _ in subagent_rows]
+    return resolve_ordered_home_rollouts(ordered_pairs)
+
+
+def resolve_ordered_home_rollouts(ordered_pairs: Sequence[tuple[str, Path]]) -> tuple[Path, ...]:
+    """Batch-resolve `(thread_id, codex_home)` pairs in one `O(R)` index lookup per unique home."""
+    if not ordered_pairs:
+        return ()
+    ids_by_home: dict[Path, list[str]] = {}
+    for thread_id, home in ordered_pairs:
+        ids_by_home.setdefault(home, []).append(thread_id)
+    resolved_by_home = {
+        home: find_codex_home_rollouts(
+            home,
+            thread_ids,
+            explicit_rollouts={
+                tid: home / "sessions" / f"rollout-{tid}.jsonl" for tid in thread_ids
+            },
+        )
+        for home, thread_ids in ids_by_home.items()
+    }
     files: list[Path] = []
-    for thread_id, codex_home, sqlite_home, log_dir in subagent_rows:
-        home = Path(codex_home)
-        for path in CodexThread(
-            id=thread_id,
-            rollout=home / "sessions" / f"rollout-{thread_id}.jsonl",
-            home=home,
-            sqlite_home=Path(sqlite_home),
-            log_dir=log_dir,
-        ).record_files():
-            if path not in files:
+    seen: set[Path] = set()
+    for thread_id, home in ordered_pairs:
+        for path in resolved_by_home[home].get(thread_id, ()):
+            if path not in seen:
+                seen.add(path)
                 files.append(path)
     return tuple(files)
 

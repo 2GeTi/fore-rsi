@@ -72,6 +72,7 @@ from .record_file import (
     link_directory,
     read_agy_foreign_host_ids,
     remove_agy_brain_entry,
+    snapshot_agy_active_conversation,
     snapshot_agy_member_conversations,
 )
 from .transcript_view import decode_transcript_arg
@@ -665,7 +666,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         preempt_proc: asyncio.subprocess.Process | None = None
         preempt_job: WindowsProcessJob | None = None
         async with self.changed:
-            if mode == "steer" and (self.dormant or self.step_completed or self.failure is not None):
+            if mode == "steer" and (
+                self.dormant or self.step_completed or self.failure is not None
+            ):
                 raise RuntimeError("Antigravity member has no active workflow turn to steer.")
             if self.headless_active:
                 if (
@@ -832,7 +835,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 f"{self.START_ACK_TIMEOUT_SECONDS:.0f}s."
                             )
                         timeout = min(0.5, remaining)
-                    elif self.awaiting_background_tasks and self.background_wait_deadline is not None:
+                    elif (
+                        self.awaiting_background_tasks and self.background_wait_deadline is not None
+                    ):
                         remaining = max(0.0, self.background_wait_deadline - time.monotonic())
                         timeout = min(0.5, remaining)
                     elif self.idle_since is not None or self.error_since is not None:
@@ -843,7 +848,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                         await asyncio.wait_for(self.changed.wait(), timeout=timeout)
         finally:
             with suppress(OSError):
-                await asyncio.to_thread(self.snapshot_portable_storage, self.workflow_directory)
+                await asyncio.to_thread(self.snapshot_active_conversation)
 
     def has_active_foreground_work(self) -> bool:
         """Return whether native `agy` is running an active invocation or foreground tool call."""
@@ -1023,6 +1028,10 @@ class AntigravityAgentRuntime(AgentRuntime):
             *extra_ids,
             in_flight=in_flight,
         )
+
+    def snapshot_active_conversation(self) -> None:
+        """Mirror only this member's active Antigravity conversation and its subagents."""
+        snapshot_agy_active_conversation(self.id_file, self.conversation_id)
 
     def bind_conversation_id(self, raw_id: object) -> bool:
         """Normalize, persist, and immediately link a newly reported `conversation_id` UUID."""
@@ -1350,6 +1359,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 +-- operator draft in composer --> sleep 0.4s & re-check without clobbering
                 +-- idle `queue` --> arm `workflow_turn_active` & `awaiting_turn_start` --> `agent prompt`
         """
+
         def queue_ready() -> bool:
             return (
                 bool(self.queue)
@@ -1374,13 +1384,18 @@ class AntigravityAgentRuntime(AgentRuntime):
         while not self.closed:
             async with self.changed:
                 await self.changed.wait_for(
-                    lambda: self.closed
-                    or (
-                        self.status_ready
-                        and self.mcp_ready
-                        and self.terminal_id is not None
-                        and not self.awaiting_turn_start
-                        and ((self.workflow_turn_active and self.has_ready_steers) or queue_ready())
+                    lambda: (
+                        self.closed
+                        or (
+                            self.status_ready
+                            and self.mcp_ready
+                            and self.terminal_id is not None
+                            and not self.awaiting_turn_start
+                            and (
+                                (self.workflow_turn_active and self.has_ready_steers)
+                                or queue_ready()
+                            )
+                        )
                     )
                 )
                 if self.closed or self.terminal_id is None:
@@ -1429,7 +1444,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                     # If Stop won the race, the submitted steer starts the next invocation.
                     self.awaiting_turn_start = self.workflow_turn_active and not self.active_turn
                     if self.awaiting_turn_start:
-                        self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                        self.awaiting_start_deadline = (
+                            time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                        )
                     self.changed.notify_all()
 
     def acknowledge_turn_start(self) -> None:

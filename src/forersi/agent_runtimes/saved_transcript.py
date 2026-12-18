@@ -438,18 +438,19 @@ def render_saved_member_transcript(
                 return text
         elif runtime_cls.harness_name == "codex":
             # Break import cycle with agent_runtimes.codex.
-            from forersi.agent_runtimes.codex.threads import member_record_files
+            from forersi.agent_runtimes.codex.threads import (
+                find_mirrored_codex_rollouts,
+                member_record_files,
+            )
 
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
             )
             native_rollouts = list(member_record_files(session_directory, id_path))
-            mirrored_rollouts: list[Path] = []
-            if id_path.parent.is_dir() and (id_path.parent / "sessions").is_dir():
-                for thread_id in collect_mirrored_codex_thread_ids(id_path):
-                    mirrored_rollouts.extend(
-                        sorted((id_path.parent / "sessions").rglob(f"rollout-*{thread_id}*.jsonl"))
-                    )
+            mirrored_rollouts = find_mirrored_codex_rollouts(
+                id_path.parent / "sessions",
+                collect_mirrored_codex_thread_ids(id_path),
+            )
             rollouts = merge_codex_rollout_files(native_rollouts, mirrored_rollouts)
             if text := format_jsonl_sequence(rollouts):
                 return text
@@ -707,7 +708,10 @@ def list_saved_member_transcript_files(
                 add_path(claude_root)
         elif runtime_cls.harness_name == "codex":
             # Break import cycle with agent_runtimes.codex.
-            from forersi.agent_runtimes.codex.threads import member_record_files
+            from forersi.agent_runtimes.codex.threads import (
+                find_mirrored_codex_rollouts,
+                member_record_files,
+            )
 
             id_path = runtime_cls.member_file_path(
                 session_directory, workgroup_name, agent_name, ".id"
@@ -715,12 +719,10 @@ def list_saved_member_transcript_files(
             native_rollouts = [
                 r for r in member_record_files(session_directory, id_path) if r.suffix == ".jsonl"
             ]
-            mirrored_rollouts = []
-            if id_path.parent.is_dir() and (id_path.parent / "sessions").is_dir():
-                for thread_id in collect_mirrored_codex_thread_ids(id_path):
-                    mirrored_rollouts.extend(
-                        sorted((id_path.parent / "sessions").rglob(f"rollout-*{thread_id}*.jsonl"))
-                    )
+            mirrored_rollouts = find_mirrored_codex_rollouts(
+                id_path.parent / "sessions",
+                collect_mirrored_codex_thread_ids(id_path),
+            )
             for rollout in merge_codex_rollout_files(native_rollouts, mirrored_rollouts):
                 add_path(rollout)
 
