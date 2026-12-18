@@ -120,32 +120,32 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
 
 def coalesce_repeated_option(arguments: list[str], option_name: str) -> list[str]:
     """Merge repeated multi-value `option_name` occurrences so both `--reference a b` and `--reference a --reference b` work."""
+    passthrough_cutoff = arguments.index("--") if "--" in arguments else len(arguments)
+    if any(token in ("-h", "--help") for token in arguments[:passthrough_cutoff]):
+        return arguments
     normalized_target = option_name.replace("_", "-")
     groups: list[tuple[int, int, list[str]]] = []
-    idx = 0
+    index = 0
     limit = len(arguments)
-    while idx < limit:
-        token = arguments[idx]
+    while index < limit:
+        token = arguments[index]
         if token == "--":
             break
-        normalized = token.replace("_", "-")
-        if normalized == normalized_target:
-            start = idx
-            idx += 1
-            values: list[str] = []
-            while idx < limit and arguments[idx] != "--" and not arguments[idx].startswith("-"):
-                values.append(arguments[idx])
-                idx += 1
-            if values:
-                groups.append((start, idx, values))
+        option, separator, inline_value = token.partition("=")
+        start = index
+        index += 1
+        if option.replace("_", "-") != normalized_target:
             continue
-        if normalized.startswith(f"{normalized_target}="):
-            value = token.partition("=")[2]
-            if value:
-                groups.append((idx, idx + 1, [value]))
-            idx += 1
-            continue
-        idx += 1
+        if separator:
+            values = [inline_value]
+        else:
+            while index < limit and not arguments[index].startswith("-"):
+                index += 1
+            values = arguments[start + 1 : index]
+        if not any(part.strip() for value in values for part in value.split(",")):
+            print(f"forersi: {option_name} requires at least one session name.", file=sys.stderr)
+            raise SystemExit(2)
+        groups.append((start, index, values))
 
     if len(groups) <= 1:
         return arguments
@@ -158,7 +158,7 @@ def coalesce_repeated_option(arguments: list[str], option_name: str) -> list[str
     while cursor < limit:
         if cursor in span_by_start:
             if cursor == first_start:
-                result.extend((option_name, *merged_values))
+                result.append(f"{option_name}={','.join(merged_values)}")
             cursor = span_by_start[cursor]
         else:
             result.append(arguments[cursor])

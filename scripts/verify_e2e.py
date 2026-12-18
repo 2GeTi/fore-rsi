@@ -1934,8 +1934,32 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     ):
         raise AssertionError(f"Unexpected process_create_time result: {self_created!r}")
 
+    for incomplete in (
+        ["--reference"],
+        ["--reference="],
+        ["--reference", "s1", "--reference"],
+        ["--reference", "--reference", "s2"],
+        ["--reference=s1", "--reference", " , "],
+    ):
+        result = run_cli(["run", *incomplete])
+        if result.returncode != 2 or "--reference requires" not in result.stderr:
+            raise AssertionError(
+                f"Expected a missing session name error for {incomplete!r}: {result}"
+            )
+
+    help_with_incomplete_ref = run_cli(["--help", "--reference"])
+    if help_with_incomplete_ref.returncode != 0:
+        raise AssertionError(
+            f"Expected `--help` to take precedence over incomplete `--reference`: {help_with_incomplete_ref}"
+        )
+
     parsed_multi = parse_args(["--session", "exp-v2", "--reference", "s1", "s2"])
     parsed_repeat = parse_args(["--session", "exp-v2", "--reference", "s1", "--reference", "s2"])
+    parsed_dash_repeat = parse_args(["--session", "exp-v2", "--reference=s1", "--reference=-exp"])
+    if parsed_dash_repeat.workflow.references != ("s1", "-exp"):
+        raise AssertionError(
+            f"Expected inline `-`-prefixed `--reference=-exp` to survive repeated coalescing: {parsed_dash_repeat.workflow.references}"
+        )
     parsed_comma = parse_args(["--session", "exp-v2", "--reference", "s1,s2,s1"])
     if (
         parsed_multi.workflow.references != ("s1", "s2")
@@ -33132,7 +33156,6 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             ExplorationPool.read_progress = orig_read_progress  # type: ignore[method-assign]
 
 
-
 async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
     """Verify Layer-1 Socratic challenges, Experimenter resilience/calibration, family-pooled Checker, and hygiene."""
     from mcp.server.mcpserver.exceptions import ToolError as McpToolError
@@ -34408,7 +34431,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         await wf.checker_sidecar.release_checker_member(conc_c1)
         await wf.checker_sidecar.release_checker_member(conc_c2)
         if conc_c1 is conc_c2:
-            raise AssertionError("Expected concurrent single-family reviews to scale up 2nd Checker.")
+            raise AssertionError(
+                "Expected concurrent single-family reviews to scale up 2nd Checker."
+            )
         sidecar_wf.agent_scheduler.quotas[SidecarCheckerAgent] = orig_sc_quotas
         await wf.checker_sidecar.prune_idle_pool(sidecar_wf)
 
@@ -34639,8 +34664,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             )
         for idx in range(1, 4):
             write_private_text(
-                harness_dir
-                / f"{encode_member_stem('experimenters', f'experimenter-{idx}')}.jsonl",
+                harness_dir / f"{encode_member_stem('experimenters', f'experimenter-{idx}')}.jsonl",
                 "{}\n",
             )
         save_checkpoint(
@@ -34734,7 +34758,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         async with wd_sub_wf.agent_scheduler.role_quota_update(
             {
                 "Auditor": [
-                    AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+                    AgentAllocation(
+                        harness="claude", model="claude-opus-4-6", effort="high", quota=1
+                    ),
                     AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0),
                 ],
                 "Checker": [
@@ -34754,7 +34780,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         )
         await asyncio.sleep(0.05)
         if cooldown_trigger_task.done():
-            raise AssertionError("Expected Watchdog trigger waiter to stay in min_cooldown before urgent wake.")
+            raise AssertionError(
+                "Expected Watchdog trigger waiter to stay in min_cooldown before urgent wake."
+            )
         wf.request_watchdog_review("Urgent pre-idle-exit check", urgent=True)
         urgent_reasons = await asyncio.wait_for(cooldown_trigger_task, timeout=2.0)
         if "Urgent pre-idle-exit check" not in urgent_reasons:
@@ -35113,12 +35141,11 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         wd_sub_wf.synced_parent_revision = wf.task.current_task.revision_number
         await wd_sub_wf.sync_from_attached_parent()
         if (
-            ("claude", "claude-opus-4-6") not in wd_sub_wf.agent_scheduler.exhausted_models
-            or wd_sub_wf.agent_scheduler.quotas[SidecarAuditorAgent].get(
-                ("codex", "gpt-5.4", "high")
-            )
-            != 1
-        ):
+            "claude",
+            "claude-opus-4-6",
+        ) not in wd_sub_wf.agent_scheduler.exhausted_models or wd_sub_wf.agent_scheduler.quotas[
+            SidecarAuditorAgent
+        ].get(("codex", "gpt-5.4", "high")) != 1:
             raise AssertionError(
                 f"Expected `SidecarWatchdogWorkflow.sync_from_attached_parent` to mirror parent exhaustion and transfer standbys: "
                 f"exhausted={wd_sub_wf.agent_scheduler.exhausted_models!r}, quotas={wd_sub_wf.agent_scheduler.quotas!r}"
