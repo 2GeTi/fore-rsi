@@ -207,10 +207,24 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
 
     # Stage 2: verify task file existence and pluggable workflow / harness names early.
     if config.workflow.task is not None:
-        config.workflow.task = config.workflow.task.expanduser()
-        if not config.workflow.task.is_file():
-            print(f"forersi: Task file not found: {config.workflow.task}", file=sys.stderr)
+        # Lazy import to keep `--help`/`--version` CLI startup lightweight.
+        from forersi.workflow_runtimes.starter_tasks import (
+            available_builtin_task_names,
+            resolve_task_path,
+        )
+
+        resolved_task = resolve_task_path(config.workflow.task)
+        if resolved_task is None:
+            builtin_names = available_builtin_task_names()
+            builtin_hint = (
+                f" (built-in starter tasks: {', '.join(builtin_names)})" if builtin_names else ""
+            )
+            print(
+                f"forersi: Task file not found: {config.workflow.task}{builtin_hint}",
+                file=sys.stderr,
+            )
             raise SystemExit(2)
+        config.workflow.task = resolved_task
 
     if "--workflow" in supplied_options:
         # Lazy import to avoid scanning workflow plugins during fast CLI parsing.

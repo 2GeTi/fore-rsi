@@ -2,25 +2,23 @@
 
 [English](README.md) | 简体中文
 
-可直接传给 `--task` 运行的任务模板。无 GPU 的本地机器可直接运行 Kaggle 房价预测任务；GPU 环境可复制并按实际硬件与路径调整推理优化或工作流演进模板。
+可直接传给 `--task` 运行的任务模板。安装 `forersi` 后可在任意目录直接运行内置本地 CPU 房价预测示例（`--task house-prices-cpu_zh`，无需克隆仓库、无需 GPU 或注册网页）；GPU 环境可复制并按实际硬件与路径调整推理优化或工作流演进模板。
 
 ## 启动方式
 
 ```bash
-forersi --session sglang-throughput \
-  --workflow task-inference \
-  --harness pi \
-  --model gpt-5.4 \
-  --task tasks/inference/sglang-throughput_zh.md
+forersi --session house-prices \
+  --workflow task-default \
+  --task house-prices-cpu_zh
 ```
 
-`--harness`（`pi`、`codex`、`claude` 或 `agy`）与 `--model` 可按需调整或省略。硬件配额、权重路径与预算可在启动前编辑任务文件，也可在启动后直接在 Coordinator 窗格调整。自定义任务写法见[编写任务说明](../docs/guide_zh.md#编写任务说明)。
+可按需附加 `--harness`（`pi`、`codex`、`claude` 或 `agy`）与 `--model`。硬件配额、权重路径与预算可在启动前编辑任务文件，也可在启动后直接在 Coordinator 窗格调整。自定义任务写法见[编写任务说明](../docs/guide_zh.md#编写任务说明)。
 
 ## 表格数据建模（`--workflow task-default`）
 
 | 任务 | 目标与硬件 | 团队与预算 |
 | --- | --- | --- |
-| [Kaggle 房价回归预测](kaggle/house-prices-cpu_zh.md) | 在本机 CPU（4 线程）上降低 `house-prices-advanced-regression-techniques` 的 5 折与留出集对数均方根误差，交付防泄漏建模代码与 `submission.csv` | 2 Explorer、1 Experimenter、1 Checker、1 Watchdog · 10 分钟 |
+| [房价回归预测（本地 CPU）](kaggle/house-prices-cpu_zh.md) | 在本机 CPU（4 线程）上基于随包内置的 MIT 许可 `tidymodels/modeldata` Ames 房价数据集（`--task house-prices-cpu_zh`，免克隆仓库、免注册下载）降低 5 折与留出集对数均方根误差，支持可选切换 Kaggle 提交模式 | 2 Explorer、1 Experimenter、1 Checker、1 Watchdog · 10 分钟 |
 
 ## 推理优化（`--workflow task-inference`）
 

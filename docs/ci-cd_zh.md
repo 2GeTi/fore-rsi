@@ -38,7 +38,7 @@ uv run --no-sync python scripts/verify_e2e.py
 pull_request / push (main)
   |
   --> pre-commit（YAML/JSON/TOML、actionlint、Python 语法、ruff、三平台 ty 类型检查、scripts/verify_local.py --hygiene-only 仓库卫生检查；改动涉及 terminal/ 或 docs/assets/ 时加跑 Linux、macOS、Windows 三平台 rustfmt/clippy）
-  --> [仅修改 Markdown 文档、tasks/*.md 或 site/ 时自动跳过构建]
+  --> [仅修改 Markdown 文档、非随包 tasks/*.md 或 site/ 时自动跳过构建]
         uv build --wheel --> twine check --strict
           --> 仓库外独立环境执行 `uv run --isolated --no-project --with dist/*.whl python -P scripts/verify_e2e.py`
 ```

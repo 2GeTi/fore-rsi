@@ -11,6 +11,7 @@ requires-python = ">=3.13"
 license = "Apache-2.0"
 license-files = [
     "LICENSE",
+    "tasks/kaggle/data/LICENSE-MODELDATA-MIT.txt",
     "terminal/LICENSE",
     "terminal/vendor/libghostty-vt/LICENSE",
     "terminal/vendor/portable-pty/LICENSE.md",

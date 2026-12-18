@@ -569,13 +569,29 @@ def rebase_workflow_record_fields(
             record_changed = True
 
     saved_working_dir = record.get("working_directory")
-    if (
-        isinstance(saved_working_dir, str)
-        and saved_working_dir
-        and not Path(saved_working_dir).is_dir()
-    ):
-        record["working_directory"] = str(Path.cwd().resolve())
-        record_changed = True
+    if isinstance(saved_working_dir, str) and saved_working_dir:
+        rebased_working_dir = rebase_session_internal_path(saved_working_dir, session_root)
+        if rebased_working_dir != saved_working_dir:
+            rebased_working_path = Path(rebased_working_dir)
+            if rebased_working_path.is_dir():
+                resolved_working_dir = str(rebased_working_path.resolve())
+                if resolved_working_dir != saved_working_dir:
+                    record["working_directory"] = resolved_working_dir
+                    record_changed = True
+            else:
+                from forersi.workflow_runtimes.starter_tasks import (
+                    prepare_builtin_starter_working_directory,
+                )
+
+                starter_working_dir = str(
+                    prepare_builtin_starter_working_directory(session_root)
+                )
+                if starter_working_dir != saved_working_dir:
+                    record["working_directory"] = starter_working_dir
+                    record_changed = True
+        elif not Path(saved_working_dir).is_dir():
+            record["working_directory"] = str(Path.cwd().resolve())
+            record_changed = True
 
     saved_cache = record.get("cache_dir")
     effective_cache = fallback_cache

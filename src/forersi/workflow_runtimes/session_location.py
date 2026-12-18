@@ -27,6 +27,7 @@ __all__ = [
     "PORTABLE_BASELINE_WORKSPACE_NAME",
     "PORTABLE_TASK_FILENAME",
     "PORTABLE_WORKFLOW_DIR_NAME",
+    "STARTER_CWD_DIR_NAME",
     "current_host_name",
     "detect_unmarked_session_relocation",
     "is_directory_usable_for_cache",
@@ -51,6 +52,7 @@ PORTABLE_WORKFLOW_DIR_NAME = "portable_workflow"
 PORTABLE_ACTIVE_WORKFLOW_DIR_NAME = "portable_active_workflow"
 PORTABLE_BASELINE_WORKSPACE_NAME = "0-portable"
 PORTABLE_BASELINE_META_NAME = ".portable-baseline.json"
+STARTER_CWD_DIR_NAME = "starter_cwd"
 WORKSPACES_SEGMENT_RE = re.compile(r"(?:^|[/\\])workspaces[/\\]([^/\\]+)$")
 
 
@@ -259,7 +261,11 @@ def rebase_session_internal_path(
             tail = normalized.rsplit(marker, 1)[1]
             if tail:
                 return str((session_root / relative_prefix / tail).resolve())
-    for portable_dir in (PORTABLE_ACTIVE_WORKFLOW_DIR_NAME, PORTABLE_WORKFLOW_DIR_NAME):
+    for portable_dir in (
+        PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
+        PORTABLE_WORKFLOW_DIR_NAME,
+        STARTER_CWD_DIR_NAME,
+    ):
         exact_marker = f"/{WorkflowConfig.RUNTIME_DIR_NAME}/{portable_dir}"
         if normalized.endswith(exact_marker):
             return str((session_root / WorkflowConfig.RUNTIME_DIR_NAME / portable_dir).resolve())
@@ -364,6 +370,15 @@ def rebase_task_file_path(
         working_candidate = (Path.cwd() / "tasks" / relative_tail).resolve()
         if working_candidate.is_file():
             return working_candidate
+    from forersi.workflow_runtimes.starter_tasks import (
+        builtin_task_name_for_path,
+        discover_builtin_tasks,
+    )
+
+    if (builtin_name := builtin_task_name_for_path(raw_task)) is not None and (
+        builtin_path := discover_builtin_tasks().get(builtin_name)
+    ) is not None:
+        return builtin_path
     if portable_task.is_file():
         return portable_task.resolve()
     return None
@@ -546,12 +561,14 @@ def detect_unmarked_session_relocation(
                     return True
 
     saved_working_dir = record.get("working_directory")
-    if (
-        isinstance(saved_working_dir, str)
-        and saved_working_dir.strip()
-        and not Path(saved_working_dir).expanduser().is_dir()
-    ):
-        return True
+    if isinstance(saved_working_dir, str) and saved_working_dir.strip():
+        working_dir_candidate = Path(saved_working_dir).expanduser()
+        if not working_dir_candidate.is_dir():
+            return True
+        if rebase_session_internal_path(
+            saved_working_dir, session_root
+        ) != saved_working_dir and not is_inside(working_dir_candidate, session_root):
+            return True
     saved_cache = record.get("cache_dir")
     if (
         isinstance(saved_cache, str)

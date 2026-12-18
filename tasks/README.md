@@ -2,25 +2,23 @@
 
 English | [简体中文](README_zh.md)
 
-Ready-to-run task definitions for `--task`. Run the CPU-only Kaggle task on any laptop, or copy and adapt the GPU inference and workflow evolution templates to your cluster.
+Ready-to-run task definitions for `--task`. Start from any directory with the built-in CPU-only House Prices starter task (`--task house-prices-cpu`, no repository clone, GPU, or website signup required), or copy and adapt the GPU inference and workflow evolution templates to your cluster.
 
 ## Run a task
 
 ```bash
-forersi --session sglang-throughput \
-  --workflow task-inference \
-  --harness pi \
-  --model gpt-5.4 \
-  --task tasks/inference/sglang-throughput.md
+forersi --session house-prices \
+  --workflow task-default \
+  --task house-prices-cpu
 ```
 
-Adjust or omit `--harness` (`pi`, `codex`, `claude`, or `agy`) and `--model`. Edit a copy of the task file before launch or steer the Coordinator in chat to change hardware limits, paths, or budgets. For custom tasks, see [Write a task](../docs/guide.md#write-a-task).
+Optionally add `--harness` (`pi`, `codex`, `claude`, or `agy`) and `--model`. Edit a copy of the task file before launch or steer the Coordinator in chat to change hardware limits, paths, or budgets. For custom tasks, see [Write a task](../docs/guide.md#write-a-task).
 
 ## Tabular modeling (`--workflow task-default`)
 
 | Task | Goal and hardware | Team and budget |
 | --- | --- | --- |
-| [Kaggle House Prices Regression](kaggle/house-prices-cpu.md) | Minimize 5-fold and locked-holdout log-RMSE on `house-prices-advanced-regression-techniques` using local CPU (4 threads), delivering a leak-free pipeline and `submission.csv` | 2 Explorers, 1 Experimenter, 1 Checker, 1 Watchdog · 10 min |
+| [House Prices Regression (Local CPU)](kaggle/house-prices-cpu.md) | Minimize 5-fold and locked-holdout log-RMSE on the bundled MIT-licensed `tidymodels/modeldata` Ames Housing dataset (`--task house-prices-cpu`, no clone or signup required) using local CPU (4 threads), with optional Kaggle `submission.csv` support | 2 Explorers, 1 Experimenter, 1 Checker, 1 Watchdog · 10 min |
 
 ## Inference optimization (`--workflow task-inference`)
 

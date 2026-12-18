@@ -115,31 +115,30 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### Start a task
 
-Open an interactive terminal in your target project directory and launch a named session with your workflow, backend, model, and Markdown task file. For example, run the [SGLang throughput task](tasks/inference/sglang-throughput.md) with the built-in `task-inference` workflow from the ForeRSI root:
+Run the built-in CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter task directly from any directory on any laptop with no GPU, no repository clone, and no website signup required:
 
 ```bash
-forersi --session sglang-throughput \
-  --workflow task-inference \
-  --harness pi \
-  --model gpt-5.4 \
-  --task tasks/inference/sglang-throughput.md
+forersi --session house-prices \
+  --workflow task-default \
+  --task house-prices-cpu
 ```
 
-Each startup option can be customized or omitted to use its default:
+Common startup options can be added or omitted to use their defaults:
 
 - `--workflow`: Workflow to run (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`, or a custom workflow path; defaults to `task-default`).
+- `--task`: Built-in starter task name (`house-prices-cpu`, `house-prices-cpu_zh`) or a local Markdown task file.
 - `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
 - `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
 
 Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
 
-To run a self-contained tabular modeling benchmark locally without GPUs, see [Kaggle House Prices Regression](tasks/kaggle/house-prices-cpu.md) (`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu.md`). To describe your task interactively instead of passing a file, omit `--task`:
+To run ForeRSI on your own repository without a task file, open that project directory and omit `--task`:
 
 ```bash
 forersi --session my-task
 ```
 
-This opens a new session focused on the entry chat pane so you can state your objective, constraints, and evaluation commands directly. See the [User Guide](docs/guide.md) for task templates, mixing harnesses and models, and runtime steering.
+This opens a new session focused on the entry chat pane so you can state your objective, constraints, and evaluation commands directly. For GPU workloads, see the [SGLang throughput task](tasks/inference/sglang-throughput.md) (`forersi --session sglang-throughput --workflow task-inference --task tasks/inference/sglang-throughput.md`) and [Example Tasks](tasks/README.md). See the [User Guide](docs/guide.md) for task templates, mixing harnesses and models, and runtime steering.
 
 ### Detach and inspect progress
 
@@ -149,10 +148,10 @@ Check session status or reopen the workspace from your shell:
 
 ```bash
 forersi list
-forersi --session sglang-throughput
+forersi --session house-prices
 ```
 
-When `sglang-throughput` already exists, `forersi --session sglang-throughput` opens `Work progress` in the terminal while continuously updating `outputs/sglang-throughput/report.md`.
+When `house-prices` already exists, `forersi --session house-prices` opens `Work progress` in the terminal while continuously updating `outputs/house-prices/report.md`.
 
 ### Stop, resume, or delete a session
 
@@ -160,13 +159,13 @@ Pause a running session while retaining its checkpoints, reports, and logs, resu
 
 ```bash
 # Stop the workflow and terminal server, keeping checkpoints and session data
-forersi stop --session sglang-throughput
+forersi stop --session house-prices
 
 # Resume a stopped, interrupted, failed, or completed session
-forersi resume --session sglang-throughput
+forersi resume --session house-prices
 
 # Stop the session and remove its session outputs and agent conversations (preserving shared cache)
-forersi delete --session sglang-throughput
+forersi delete --session house-prices
 ```
 
 ## How ForeRSI works
@@ -238,7 +237,7 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 | [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
 | [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
 | [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
-| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering Kaggle House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
+| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering bundled CPU House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
 | [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 
 ## Community and Contributing

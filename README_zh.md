@@ -115,31 +115,30 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 ### 启动任务
 
-在终端进入目标项目目录，指定会话名、工作流、后端、模型和 Markdown 任务文件即可启动。例如在 ForeRSI 根目录使用内置 `task-inference` 工作流运行 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)：
+在普通笔记本 CPU 上从任意目录直接运行内置的[房价回归预测（本地 CPU）](tasks/kaggle/house-prices-cpu_zh.md)示例任务，无需 GPU、无需克隆仓库，也无需注册网页或手动下载数据：
 
 ```bash
-forersi --session sglang-throughput \
-  --workflow task-inference \
-  --harness pi \
-  --model gpt-5.4 \
-  --task tasks/inference/sglang-throughput_zh.md
+forersi --session house-prices \
+  --workflow task-default \
+  --task house-prices-cpu_zh
 ```
 
-以上参数均可按需调整，省略时使用默认值：
+常用启动参数可按需指定，省略时使用默认值：
 
 - `--workflow`：要运行的工作流，可选 `task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` 或自定义工作流路径，默认为 `task-default`。
+- `--task`：内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`）或本地 Markdown 任务文件路径。
 - `--harness`：Agent CLI 后端，默认为 `pi`，可选 `codex`、`claude` 或 `agy`。
 - `--model`（及可选 `--effort`）：入口 Coordinator 使用的模型与推理强度，默认沿用所选后端的配置。
 
 启动新会话前，如果本机尚未安装所选后端 CLI，ForeRSI 会自动完成安装、检查凭据并在终端内引导登录，随后启动团队。
 
-若需在无 GPU 的本地环境运行完整的表格数据建模任务，可使用 [Kaggle 房价回归预测](tasks/kaggle/house-prices-cpu_zh.md)（`forersi --session kaggle-house-prices --task tasks/kaggle/house-prices-cpu_zh.md`）。如果不传 `--task`，也可以直接在对话中交代任务：
+如果要在你自己的项目目录里直接对话交代任务，无需准备任务文件，省略 `--task` 即可：
 
 ```bash
 forersi --session my-task
 ```
 
-这会打开入口对话窗格，你可以直接输入优化目标、约束条件与评测命令。任务模板、多后端混搭以及运行中调整团队的方法见[用户指南](docs/guide_zh.md)。
+这会打开入口对话窗格，你可以直接输入优化目标、约束条件与评测命令。若有 GPU 环境，可继续尝试 [SGLang 吞吐优化任务](tasks/inference/sglang-throughput_zh.md)（`forersi --session sglang-throughput --workflow task-inference --task tasks/inference/sglang-throughput_zh.md`）以及更多[示例任务](tasks/README_zh.md)。任务模板、多后端混搭以及运行中调整团队的方法见[用户指南](docs/guide_zh.md)。
 
 ### 后台运行与查看进展
 
@@ -149,10 +148,10 @@ forersi --session my-task
 
 ```bash
 forersi list
-forersi --session sglang-throughput
+forersi --session house-prices
 ```
 
-当会话已存在时，`forersi --session sglang-throughput` 会打开终端内的工作进展页，同时在 `outputs/sglang-throughput/report.md` 持续更新汇总报告。
+当会话已存在时，`forersi --session house-prices` 会打开终端内的工作进展页，同时在 `outputs/house-prices/report.md` 持续更新汇总报告。
 
 ### 停止、恢复或删除会话
 
@@ -160,13 +159,13 @@ forersi --session sglang-throughput
 
 ```bash
 # 停止工作流与终端服务，保留断点与会话数据
-forersi stop --session sglang-throughput
+forersi stop --session house-prices
 
 # 从保存的断点恢复会话继续运行
-forersi resume --session sglang-throughput
+forersi resume --session house-prices
 
 # 停止会话并删除产物目录与关联的 Agent 对话记录（保留跨会话共享缓存）
-forersi delete --session sglang-throughput
+forersi delete --session house-prices
 ```
 
 ## 工作原理
@@ -238,7 +237,7 @@ forersi delete --session sglang-throughput
 | [用户指南](docs/guide_zh.md) | 编写任务文件、配置 `pi` / `codex` / `claude` / `agy` 后端、运行中调控团队、查看工作进展与 `report.md` |
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态说明、启动与日志参数、退出码及目录结构 |
 | [工作流架构与自定义扩展](docs/workflows_zh.md) | 内置工作流机制、自定义工作流编写、角色与 MCP 工具接口 |
-| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的 Kaggle 房价预测、SGLang 推理优化与工作流演进示例 |
+| [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的内置本地 CPU 房价预测、SGLang 推理优化与工作流演进示例 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码开发配置、代码检查、发行包构建与 Pull Request 规范 |
 
 ## 社区与参与贡献

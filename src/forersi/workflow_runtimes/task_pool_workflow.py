@@ -1077,6 +1077,19 @@ class BaseCoordinatorAgent(BaseAgent):
             await self.workflow.wait_until_active()
         if self.workflow.shutting_down or self.task.current_task is not None:
             return
+        from forersi.workflow_runtimes.session_location import PORTABLE_TASK_FILENAME
+        from forersi.workflow_runtimes.starter_tasks import builtin_task_data_dir
+
+        startup_task_file = task_file
+        if builtin_task_data_dir(task_file) is not None:
+            portable_task = (
+                self.workflow.session_directory
+                / WorkflowConfig.RUNTIME_DIR_NAME
+                / "task"
+                / PORTABLE_TASK_FILENAME
+            )
+            if portable_task.is_file() and (portable_task.parent / "data").is_dir():
+                startup_task_file = portable_task.resolve()
         prompt = merge_prompts(
             [
                 self.workflow.render_role_prompt(
@@ -1089,7 +1102,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 ),
                 self.workflow.render_role_prompt(
                     "coordinator/parse_task.j2",
-                    {"startup_task_file": str(task_file)},
+                    {"startup_task_file": str(startup_task_file)},
                 ),
             ]
         )
@@ -1099,7 +1112,7 @@ class BaseCoordinatorAgent(BaseAgent):
                 self.parse_task_tools,
                 max_attempts=2,
                 retry_prompt=(
-                    f"Using the task declaration you already read at `{task_file}`, call "
+                    f"Using the task declaration you already read at `{startup_task_file}`, call "
                     "`submit_task` now without repeating prior reads."
                 ),
             )
@@ -1110,7 +1123,7 @@ class BaseCoordinatorAgent(BaseAgent):
         if not submitted:
             attempts = min(self.workflow_config.max_attempts, 2)
             raise RuntimeError(
-                f"{self.agent_name} did not submit {task_file} after {attempts} attempts."
+                f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts."
             )
 
 

@@ -32,10 +32,14 @@ from forersi.sessions.manager import (
     stop_workflow_and_terminal,
     unbind_session_storage,
 )
-from forersi.utils.paths import resolve_project_path, write_private_text
+from forersi.utils.paths import remove_directory_tree, resolve_project_path, write_private_text
 from forersi.utils.process import process_create_time
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes.run_state import WorkflowState
+from forersi.workflow_runtimes.session_location import (
+    resolve_local_workflow_spec_dir,
+    split_workflow_spec_class_suffix,
+)
 from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -78,6 +82,10 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         # Stage 1: serialize startup for `name` and reject existing workflow or terminal records.
         startup.enter_context(session_startup(name))
         config.output_dir = resolve_session_storage(name, config.output_dir)
+        config.cache_dir = resolve_project_path(config.cache_dir)
+        if config.logging.file is not None:
+            config.logging.file = resolve_project_path(config.logging.file)
+        session_dir = WorkflowRunner.session_directory(config.output_dir, name)
         record = WorkflowRunner.session_record_path(config.output_dir, name)
         if record.exists():
             raise ValueError(
@@ -96,8 +104,29 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
         needs_runtime = workflow_requires_agent_runtime(config.workflow.workflow_name)
         runtime_class = get_agent_runtime_class(config.workflow.harness_or_default)
         executable = await runtime_class.ensure_installed() if needs_runtime else Path()
+        starter_cwd: Path | None = None
+        previous_cwd = Path.cwd()
         if (task := config.workflow.task) is not None:
-            config.workflow.task = task.resolve()
+            from forersi.workflow_runtimes.starter_tasks import (
+                builtin_task_name_for_path,
+                prepare_builtin_starter_working_directory,
+                resolve_task_path,
+            )
+
+            resolved_task = resolve_task_path(task) or task.resolve()
+            config.workflow.task = resolved_task
+            if builtin_task_name_for_path(resolved_task) is not None:
+                config.workflow.workflow_name = resolve_local_workflow_spec_for_host(
+                    config.workflow.workflow_name
+                )
+                config.workflow.references = tuple(
+                    str(Path(reference).expanduser().resolve())
+                    if Path(reference).expanduser().is_dir()
+                    else reference
+                    for reference in config.workflow.references
+                )
+                starter_cwd = prepare_builtin_starter_working_directory(session_dir)
+                os.chdir(starter_cwd)
 
         # Stage 3: launch the terminal workspace and hand off execution to the detached host.
         started = False
@@ -126,12 +155,16 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
             startup.close()
         finally:
             if not started:
+                if starter_cwd is not None:
+                    with suppress(OSError):
+                        os.chdir(previous_cwd)
                 await rollback_failed_launch(
                     name,
                     config.output_dir,
                     record=record,
                     snapshot=snapshot,
                     bound=bound,
+                    starter_cwd=starter_cwd,
                 )
 
 
@@ -534,7 +567,19 @@ async def run_interactive_host(
             record, config.workflow, supplied_options, default_cache_dir=config.cache_dir
         )
     elif (task := config.workflow.task) is not None:
-        config.workflow.task = task.resolve()
+        from forersi.workflow_runtimes.starter_tasks import (
+            builtin_task_name_for_path,
+            prepare_builtin_starter_working_directory,
+            resolve_task_path,
+        )
+
+        resolved_task = resolve_task_path(task) or task.resolve()
+        config.workflow.task = resolved_task
+        if builtin_task_name_for_path(resolved_task) is not None:
+            config.workflow.workflow_name = resolve_local_workflow_spec_for_host(
+                config.workflow.workflow_name
+            )
+            os.chdir(prepare_builtin_starter_working_directory(session_dir))
     current_resume = resume
     current_standby = mode == "standby"
     try:
@@ -718,6 +763,17 @@ def deserialize_host_config(payload: str) -> Config:
     )
 
 
+def resolve_local_workflow_spec_for_host(workflow_spec: str) -> str:
+    """Resolve a relative local `--workflow` directory before switching `cwd` to a starter boundary."""
+    local_dir = resolve_local_workflow_spec_dir(workflow_spec)
+    if local_dir is None:
+        return workflow_spec
+    _, class_suffix = split_workflow_spec_class_suffix(workflow_spec)
+    if class_suffix:
+        return f"{(local_dir / 'workflow.py').resolve()}{class_suffix}"
+    return str(local_dir)
+
+
 async def rollback_failed_launch(
     name: str,
     output_dir: Path,
@@ -725,6 +781,7 @@ async def rollback_failed_launch(
     record: Path,
     snapshot: Path,
     bound: bool,
+    starter_cwd: Path | None = None,
 ) -> None:
     """Stop a terminal started by this failed launch and release any unpopulated storage binding."""
     try:
@@ -733,6 +790,12 @@ async def rollback_failed_launch(
             await run_terminal(["session", "stop", "--", name], capture_output=True)
         if not record.exists():
             snapshot.unlink(missing_ok=True)
+            if starter_cwd is not None:
+                remove_directory_tree(starter_cwd, ignore_errors=True)
+                with suppress(OSError):
+                    starter_cwd.parent.rmdir()
+                with suppress(OSError):
+                    starter_cwd.parent.parent.rmdir()
             if bound:
                 unbind_session_storage(name, output_dir)
     except (OSError, subprocess.CalledProcessError):

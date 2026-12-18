@@ -102,18 +102,28 @@ setup(
     distclass=DataDistribution,
     long_description=build_pypi_readme(root / "README.md", project["version"]),
     long_description_content_type="text/markdown",
-    data_files=[("libexec/forersi", [
-        "terminal/src/integration/assets/pi/herdr-agent-state.ts",
-        # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
-        "src/forersi/agent_runtimes/pi/tool_mcp.ts",
-        "src/forersi/agent_runtimes/pi/ipc.ts",
-        "src/forersi/agent_runtimes/pi/context_window.ts",
-        "src/forersi/agent_runtimes/pi/login.ts",
-        "src/forersi/agent_runtimes/tool_stdio.py",
-        "src/forersi/agent_runtimes/antigravity/agy_launch.py",
-        "src/forersi/agent_runtimes/antigravity/native_status.py",
-        "src/forersi/agent_runtimes/antigravity/turn_events.py",
-    ])],
+    data_files=[
+        ("libexec/forersi", [
+            "terminal/src/integration/assets/pi/herdr-agent-state.ts",
+            # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
+            "src/forersi/agent_runtimes/pi/tool_mcp.ts",
+            "src/forersi/agent_runtimes/pi/ipc.ts",
+            "src/forersi/agent_runtimes/pi/context_window.ts",
+            "src/forersi/agent_runtimes/pi/login.ts",
+            "src/forersi/agent_runtimes/tool_stdio.py",
+            "src/forersi/agent_runtimes/antigravity/agy_launch.py",
+            "src/forersi/agent_runtimes/antigravity/native_status.py",
+            "src/forersi/agent_runtimes/antigravity/turn_events.py",
+        ]),
+        ("share/forersi/tasks/kaggle", [
+            "tasks/kaggle/house-prices-cpu.md",
+            "tasks/kaggle/house-prices-cpu_zh.md",
+        ]),
+        ("share/forersi/tasks/kaggle/data", [
+            "tasks/kaggle/data/ames_housing.csv.gz",
+            "tasks/kaggle/data/LICENSE-MODELDATA-MIT.txt",
+        ]),
+    ],
     rust_extensions=[
         RustExtension(
             target="forersi-terminal",

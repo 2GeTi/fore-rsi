@@ -94,8 +94,8 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "tasks/kaggle-house-prices",
         "Example Tasks",
         "示例任务模板",
-        "Kaggle House Prices",
-        "Kaggle 房价预测",
+        "House Prices (CPU)",
+        "房价回归预测（本地 CPU）",
         "tasks/kaggle/house-prices-cpu.md",
         "tasks/kaggle/house-prices-cpu_zh.md",
     ),
@@ -191,8 +191,8 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "next": "Next",
         "q1_t": "Quickstart →",
         "q1_d": "Install ForeRSI with uv and launch your first multi-agent session.",
-        "q2_t": "Kaggle House Prices →",
-        "q2_d": "Run multi-branch feature engineering, anti-leakage review, and model ensembling locally.",
+        "q2_t": "House Prices (CPU) →",
+        "q2_d": "Run multi-branch feature engineering, anti-leakage review, and ensembling locally with the bundled MIT dataset.",
         "q3_t": "User Guide →",
         "q3_d": "Write task specs, mix CLI backends, and steer running teams.",
         "q4_t": "Custom Workflows →",
@@ -215,8 +215,8 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "next": "下一篇",
         "q1_t": "快速开始 →",
         "q1_d": "使用 uv 安装 ForeRSI 并启动第一个多 Agent 协作会话。",
-        "q2_t": "Kaggle 房价预测 →",
-        "q2_d": "在本地跑通多分支特征工程、防数据泄漏独立审查与模型融合。",
+        "q2_t": "房价回归预测（本地 CPU） →",
+        "q2_d": "直接基于内置 MIT 许可数据集在本地跑通多分支特征工程、防数据泄漏独立审查与模型融合。",
         "q3_t": "用户指南 →",
         "q3_d": "编写任务文件、按角色混搭 CLI 后端并在运行中调控团队。",
         "q4_t": "自定义工作流 →",
@@ -586,7 +586,7 @@ def highlight_code(code_html: str, lang: str) -> str:
                 out_lines.append(f'<span class="tok-com">{line}</span>')
                 continue
             line = re.sub(
-                r"^(\s*)(forersi|fore-rsi|frsi|uv|uvx|pip|python|python3|pytest|git|mkdir|kaggle|unzip|pre-commit)\b",
+                r"^(\s*)(forersi|fore-rsi|frsi|uv|uvx|pip|python|python3|pytest|git|cd|mkdir|pre-commit)\b",
                 r'\1<span class="tok-kw">\2</span>',
                 line,
             )

@@ -75,7 +75,7 @@ class WorkflowConfig:
 
     # Built-in workflow (task-default, task-inference, rsi-default, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
-    # Markdown task file to start with. Omit to describe the task in the conversation.
+    # Markdown task file or built-in starter task (house-prices-cpu, house-prices-cpu_zh). Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
     # Prior session name(s) or session directory path(s) exposed read-only as references.
     references: Annotated[

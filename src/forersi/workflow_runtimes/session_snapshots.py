@@ -22,7 +22,12 @@ from pathlib import Path
 
 from forersi.agent_runtimes import HARNESS_STORAGE_DIRS, get_agent_runtime_class
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.paths import (
+    remove_directory_tree,
+    replace_path,
+    write_private_bytes,
+    write_private_text,
+)
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.session_location import (
     HOST_LOCATION_MARKER_NAME,
@@ -35,6 +40,7 @@ from forersi.workflow_runtimes.session_location import (
     is_inside,
     resolve_local_workflow_spec_dir,
 )
+from forersi.workflow_runtimes.starter_tasks import builtin_task_data_files
 
 __all__ = [
     "snapshot_active_workflow_overlay",
@@ -73,7 +79,12 @@ def snapshot_portable_session_assets(
             with suppress(OSError):
                 if not portable_task.is_file() or source_task.resolve() != portable_task.resolve():
                     portable_task.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    write_private_text(portable_task, source_task.read_text(encoding="utf-8"))
+                    write_private_text(
+                        portable_task,
+                        source_task.read_text(encoding="utf-8"),
+                        newline="\n",
+                    )
+            snapshot_builtin_task_data(source_task, portable_task.parent / "data")
 
     if workflow_spec:
         spec_directory = resolve_local_workflow_spec_dir(workflow_spec)
@@ -273,6 +284,31 @@ def snapshot_portable_harness_storage(session_directory: Path) -> None:
             if harness_key == "codex" or (harnesses_root / storage_subdir).is_dir():
                 with suppress(Exception):
                     get_agent_runtime_class(harness_key).snapshot_portable_storage(target_dir)
+
+
+def snapshot_builtin_task_data(source_task: Path, target_data_dir: Path) -> None:
+    """Copy declared packaged starter-task `data/` files into `<session>/runtime/task/data/` idempotently.
+
+    Scoped strictly to declared packaged starter files (`builtin_task_data_files`) so arbitrary
+    user `data/` files are never copied, and skips files whose contents already match on disk.
+    """
+    packaged_files = builtin_task_data_files(source_task)
+    if not packaged_files:
+        return
+    with suppress(OSError):
+        resolved_target = target_data_dir.resolve()
+        for child in packaged_files:
+            if child.parent.resolve() == resolved_target:
+                continue
+            destination = target_data_dir / child.name
+            source_bytes = child.read_bytes()
+            if (
+                destination.is_file()
+                and destination.stat().st_size == len(source_bytes)
+                and destination.read_bytes() == source_bytes
+            ):
+                continue
+            write_private_bytes(destination, source_bytes)
 
 
 def collect_portable_excluded_roots(resolved_source: Path, session_root: Path) -> list[Path]:

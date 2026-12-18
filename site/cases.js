@@ -115,7 +115,7 @@ window.FORERSI_SITE_COPY = {
     mmOpenWf: "Open Workflows & SDK →",
     ctaTitle: "Start from a built-in template or your own repository",
     ctaDesc:
-      "Run Kaggle ML, SGLang GPU inference, or workflow RSI out of the box, or point straight at your repo.",
+      "Run bundled CPU ML, SGLang GPU inference, or workflow RSI out of the box, or point straight at your repo.",
     ctaBtn1: "Explore Example Tasks →",
     ctaBtn3: "Star on GitHub",
     howTitle: "Three-layer recursive self-improvement",
@@ -174,7 +174,7 @@ window.FORERSI_SITE_COPY = {
     beTitle: "Mix local coding agent CLIs per role",
     qsTitle: "Launch an automated RSI session in one command",
     qsDesc:
-      "Pass a Markdown task spec via --task or steer live in the Coordinator pane; detach anytime.",
+      "Run a built-in starter task or Markdown spec via --task, or steer live in the Coordinator pane; detach anytime.",
     d1Title: "User Guide",
     d1Desc: "Workflow choice, task specs, live steering & reports.",
     d2Title: "Workflows & SDK",
@@ -182,8 +182,8 @@ window.FORERSI_SITE_COPY = {
     d3Title: "CLI Reference",
     d3Desc: "Commands, per-role model flags & session states.",
     d4Title: "Example Tasks",
-    d4Desc: "Kaggle CPU ML, SGLang GPU inference & workflow RSI.",
-    qCpu: "Kaggle House Prices",
+    d4Desc: "Bundled CPU ML, SGLang GPU inference & workflow RSI.",
+    qCpu: "House Prices (CPU)",
     qInf: "SGLang Inference",
     qRsi: "Workflow RSI",
     qSess: "SSH & Migration",
@@ -217,18 +217,12 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run multi-branch feature engineering, anti-leakage review, and ensembling on Kaggle House Prices:",
+        summary: "Run in any clean folder with the bundled MIT Ames Housing dataset (no clone, GPU, or signup):",
         code:
-`# Download dataset & launch Kaggle House Prices session
-mkdir -p data/house-prices
-kaggle competitions download \\
-  -c house-prices-advanced-regression-techniques \\
-  -p data/house-prices
-unzip -o data/house-prices/*.zip -d data/house-prices
-
-forersi --session kaggle-house-prices \\
+`# Built-in CPU dataset (no GPU/signup)
+forersi --session house-prices \\
   --workflow task-default \\
-  --task tasks/kaggle/house-prices-cpu.md`,
+  --task house-prices-cpu`,
       },
       inference: {
         summary: "Launch an SGLang throughput & P95 interactivity optimization session on GPU:",
@@ -373,7 +367,7 @@ forersi stop --session sglang-throughput`,
     mmOpenWf: "查看工作流文档 →",
     ctaTitle: "从示例任务或自有代码库开始",
     ctaDesc:
-      "开箱运行 Kaggle 建模、SGLang 推理优化或工作流演进模板，也可直接指向你的代码库。",
+      "开箱运行内置本地 CPU 建模、SGLang 推理优化或工作流演进模板，也可直接指向你的代码库。",
     ctaBtn1: "浏览示例任务 →",
     ctaBtn3: "在 GitHub 点亮 Star",
     howTitle: "三层递进的自我改进闭环",
@@ -432,7 +426,7 @@ forersi stop --session sglang-throughput`,
     beTitle: "支持按角色混搭本地 Coding Agent CLI",
     qsTitle: "一条命令启动自动化演进会话",
     qsDesc:
-      "通过 --task 传入任务文件或在窗格直接交互，随时退至后台持续运行。",
+      "通过 --task 运行内置示例或本地任务文件，或在窗格直接交互，随时退至后台持续运行。",
     d1Title: "用户指南",
     d1Desc: "工作流选型、任务编写、运行调控与报告解读。",
     d2Title: "工作流与 Python SDK",
@@ -440,8 +434,8 @@ forersi stop --session sglang-throughput`,
     d3Title: "CLI 参考",
     d3Desc: "命令行参数、角色模型混搭与会话目录结构。",
     d4Title: "示例任务模板",
-    d4Desc: "Kaggle 建模、SGLang 推理优化与工作流演进模板。",
-    qCpu: "Kaggle 房价预测",
+    d4Desc: "内置本地 CPU 建模、SGLang 推理优化与工作流演进模板。",
+    qCpu: "本地 CPU 房价预测",
     qInf: "SGLang 推理优化",
     qRsi: "工作流演进",
     qSess: "SSH 与跨机迁移",
@@ -475,18 +469,12 @@ forersi stop --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "在本地环境运行 Kaggle 房价预测的多分支特征探索、防泄漏审查与模型融合：",
+        summary: "在任意干净目录用内置 MIT 许可 Ames 数据集启动（免克隆、免 GPU、免注册）：",
         code:
-`# 下载数据并启动 Kaggle 房价预测任务会话
-mkdir -p data/house-prices
-kaggle competitions download \\
-  -c house-prices-advanced-regression-techniques \\
-  -p data/house-prices
-unzip -o data/house-prices/*.zip -d data/house-prices
-
-forersi --session kaggle-house-prices \\
+`# 内置 CPU 数据集，免 GPU 与注册
+forersi --session house-prices \\
   --workflow task-default \\
-  --task tasks/kaggle/house-prices-cpu_zh.md`,
+  --task house-prices-cpu_zh`,
       },
       inference: {
         summary: "在 GPU 环境启动 SGLang 推理吞吐与流式尾延迟优化工作流：",

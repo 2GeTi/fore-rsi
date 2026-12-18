@@ -1974,6 +1974,7 @@ def verify_cli_and_fault_contracts(*, expect_version: str | None) -> None:
     if load_workflow_class("sidecar-knowledge") is not forersi.SidecarKnowledgeWorkflow:
         raise AssertionError("Failed to resolve built-in `SidecarKnowledgeWorkflow`.")
     verify_builtin_workflows_and_prompts()
+    verify_builtin_starter_tasks()
     for harness_name in AGENT_ENTRY_POINTS:
         get_agent_runtime_class(harness_name)
     verify_windows_launcher_resolution()
@@ -8947,6 +8948,321 @@ async def verify_experiment_recovery() -> None:
         team.confirm_cleanup(live, "Independent cleanup confirmed")
         await asyncio.gather(*exploration.in_flight_experiments.values())
         assert live in exploration.ready_to_conclude
+
+
+def verify_builtin_starter_tasks() -> None:
+    """Verify packaged starter tasks, MIT Ames dataset integrity, portable staging, and reopen parity."""
+    import csv
+    import gzip
+
+    from forersi.cli.parser import parse_args
+    from forersi.config import WorkflowConfig
+    from forersi.utils.paths import remove_directory_tree, write_private_text
+    from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
+    from forersi.workflow_runtimes.session_snapshots import snapshot_portable_session_assets
+    from forersi.workflow_runtimes.starter_tasks import (
+        available_builtin_task_names,
+        builtin_task_data_dir,
+        builtin_task_data_files,
+        builtin_task_name_for_path,
+        prepare_builtin_starter_working_directory,
+        resolve_task_path,
+    )
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    discovered_tasks = available_builtin_task_names()
+    if set(discovered_tasks) != {"house-prices-cpu", "house-prices-cpu_zh"}:
+        raise AssertionError(f"Unexpected built-in starter tasks: {discovered_tasks}")
+
+    clean_directory = Path(tempfile.mkdtemp(prefix="forersi-starter-e2e-")).resolve()
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(clean_directory)
+        parsed_en = parse_args(
+            ["--session", "house-prices", "--workflow", "task-default", "--task", "house-prices-cpu"]
+        )
+        parsed_zh = parse_args(
+            [
+                "--session",
+                "house-prices-zh",
+                "--workflow",
+                "task-default",
+                "--task",
+                "house-prices-cpu_zh",
+            ]
+        )
+        task_en = parsed_en.workflow.task
+        task_zh = parsed_zh.workflow.task
+        if task_en is None or not task_en.is_file() or task_en.name != "house-prices-cpu.md":
+            raise AssertionError(f"Expected resolved EN starter task, got: {task_en}")
+        if task_zh is None or not task_zh.is_file() or task_zh.name != "house-prices-cpu_zh.md":
+            raise AssertionError(f"Expected resolved ZH starter task, got: {task_zh}")
+
+        # Verify local file always takes precedence over a built-in starter task name.
+        local_override = clean_directory / "house-prices-cpu"
+        write_private_text(local_override, "# Custom local override\n")
+        try:
+            if resolve_task_path(Path("house-prices-cpu")) != local_override.resolve():
+                raise AssertionError("Local file did not override built-in starter task name.")
+        finally:
+            local_override.unlink(missing_ok=True)
+
+        # Verify nonexistent starter task name exits with CLI usage status 2.
+        missing_exited_with_2 = False
+        try:
+            parse_args(["--session", "missing", "--task", "nonexistent-starter-task"])
+        except SystemExit as exc:
+            missing_exited_with_2 = exc.code == 2
+        if not missing_exited_with_2:
+            raise AssertionError("Expected exit code 2 for nonexistent `--task` name.")
+
+        # Verify bundled MIT Ames dataset provenance and schema (2,930 rows x 74 cols).
+        data_directory = builtin_task_data_dir(task_en)
+        if data_directory is None or not data_directory.is_dir():
+            raise AssertionError(f"Missing sibling data directory for built-in task {task_en}")
+        license_path = data_directory / "LICENSE-MODELDATA-MIT.txt"
+        dataset_path = data_directory / "ames_housing.csv.gz"
+        if not license_path.is_file() or not dataset_path.is_file():
+            raise AssertionError(
+                f"Expected bundled MIT license and Ames dataset inside {data_directory}"
+            )
+        license_text = license_path.read_text(encoding="utf-8")
+        if "MIT License" not in license_text or "modeldata authors" not in license_text:
+            raise AssertionError("Bundled dataset license file is missing MIT modeldata notice.")
+        with gzip.open(dataset_path, "rt", encoding="utf-8", newline="") as handle:
+            rows = list(csv.reader(handle))
+        header, body = rows[0], rows[1:]
+        if len(header) != 74 or len(body) != 2930 or "Sale_Price" not in header:
+            raise AssertionError(
+                f"Unexpected bundled Ames schema: {len(body)} rows x {len(header)} cols"
+            )
+        mas_idx = header.index("Mas_Vnr_Type")
+        misc_idx = header.index("Misc_Feature")
+        if sum(1 for row in body if row[mas_idx] == "None") != 1775:
+            raise AssertionError("Unexpected literal 'None' count in Mas_Vnr_Type.")
+        if sum(1 for row in body if row[misc_idx] == "None") != 2824:
+            raise AssertionError("Unexpected literal 'None' count in Misc_Feature.")
+
+        # Verify portable snapshot copies built-in starter data inside `<session>/runtime/task/data/`
+        # while ignoring arbitrary user `data/` directories.
+        session_dir = clean_directory / "outputs" / "house-prices"
+        snapshot_portable_session_assets(session_dir, task_path=task_en)
+        staged_task = session_dir / "runtime" / "task" / "source_task.md"
+        staged_dataset = session_dir / "runtime" / "task" / "data" / "ames_housing.csv.gz"
+        staged_license = session_dir / "runtime" / "task" / "data" / "LICENSE-MODELDATA-MIT.txt"
+        if not staged_task.is_file() or not staged_dataset.is_file() or not staged_license.is_file():
+            raise AssertionError(
+                "Built-in starter snapshot did not stage source_task.md, dataset, and MIT license."
+            )
+        if staged_dataset.read_bytes() != dataset_path.read_bytes():
+            raise AssertionError("Staged session dataset bytes do not match packaged dataset.")
+        if staged_license.read_bytes() != license_path.read_bytes():
+            raise AssertionError("Staged MIT license bytes do not match packaged license.")
+
+        custom_root = clean_directory / "custom-user-task"
+        (custom_root / "data").mkdir(parents=True, exist_ok=True)
+        custom_task = custom_root / "my_task.md"
+        write_private_text(custom_task, "# User custom task\n")
+        (custom_root / "data" / "large.bin").write_bytes(b"custom-user-data")
+        custom_session = clean_directory / "outputs" / "custom-session"
+        snapshot_portable_session_assets(custom_session, task_path=custom_task)
+        if (custom_session / "runtime" / "task" / "data").exists():
+            raise AssertionError("Non-builtin custom `--task` unexpectedly copied sibling data/.")
+
+        # Verify zero false `--task` conflicts across reopen, alias-vs-path, CRLF/LF, and relocation.
+        record_path = session_dir / "runtime" / "workflow.json"
+        crlf_task_bytes = staged_task.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
+        staged_task.write_bytes(crlf_task_bytes)
+        for saved_task_value in (
+            str(task_en),
+            "/foreign-machine/venv/share/forersi/tasks/kaggle/house-prices-cpu.md",
+            str(staged_task),
+        ):
+            write_private_text(
+                record_path,
+                json.dumps(
+                    {
+                        "workflow_name": "task-default",
+                        "harness": "pi",
+                        "task": saved_task_value,
+                    }
+                )
+                + "\n",
+            )
+            reopen_conflicts = WorkflowRunner.conflicting_new_session_options(
+                record_path,
+                WorkflowConfig(workflow_name="task-default", task=Path("house-prices-cpu")),
+                {"--task"},
+            )
+            if reopen_conflicts:
+                raise AssertionError(
+                    f"Unexpected `--task` conflict reopening saved {saved_task_value!r}: {reopen_conflicts}"
+                )
+        # Verify local-file override conflicts with a session created from the built-in starter.
+        write_private_text(local_override, "# Different local task\n")
+        try:
+            write_private_text(
+                record_path,
+                json.dumps(
+                    {
+                        "workflow_name": "task-default",
+                        "harness": "pi",
+                        "task": str(task_en),
+                    }
+                )
+                + "\n",
+            )
+            override_conflicts = WorkflowRunner.conflicting_new_session_options(
+                record_path,
+                WorkflowConfig(workflow_name="task-default", task=Path("house-prices-cpu")),
+                {"--task"},
+            )
+            if override_conflicts != ["--task"]:
+                raise AssertionError(
+                    f"Expected `['--task']` conflict when local file overrides built-in starter, got: {override_conflicts}"
+                )
+        finally:
+            local_override.unlink(missing_ok=True)
+        mismatch_conflicts = WorkflowRunner.conflicting_new_session_options(
+            record_path,
+            WorkflowConfig(workflow_name="task-default", task=Path("house-prices-cpu_zh")),
+            {"--task"},
+        )
+        if mismatch_conflicts != ["--task"]:
+            raise AssertionError(
+                f"Expected `['--task']` conflict switching EN to ZH starter, got: {mismatch_conflicts}"
+            )
+
+        # Verify a modified local file ending in `tasks/kaggle/house-prices-cpu.md` is NEVER
+        # classified as built-in, never copies local `data/*`, and rejects `--task house-prices-cpu`
+        # even after session relocation.
+        custom_project = clean_directory / "user-project"
+        custom_suffix_task = custom_project / "tasks" / "kaggle" / "house-prices-cpu.md"
+        custom_suffix_data = custom_project / "tasks" / "kaggle" / "data"
+        custom_suffix_data.mkdir(parents=True, exist_ok=True)
+        write_private_text(custom_suffix_task, "# Custom modified local house-prices task\n")
+        (custom_suffix_data / "private.bin").write_bytes(b"do-not-copy")
+        if builtin_task_name_for_path(custom_suffix_task) is not None:
+            raise AssertionError(
+                "Modified local `tasks/kaggle/house-prices-cpu.md` was misclassified as built-in."
+            )
+        if (
+            builtin_task_data_dir(custom_suffix_task) is not None
+            or builtin_task_data_files(custom_suffix_task)
+        ):
+            raise AssertionError(
+                "Modified local `tasks/kaggle/house-prices-cpu.md` exposed a built-in data dir."
+            )
+        suffix_session = clean_directory / "outputs" / "suffix-custom-session"
+        snapshot_portable_session_assets(suffix_session, task_path=custom_suffix_task)
+        if (suffix_session / "runtime" / "task" / "data").exists():
+            raise AssertionError(
+                "Modified local `tasks/kaggle/house-prices-cpu.md` copied user `data/` into session."
+            )
+        suffix_record = suffix_session / "runtime" / "workflow.json"
+        write_private_text(
+            suffix_record,
+            json.dumps(
+                {
+                    "session_name": "suffix-custom-session",
+                    "workflow_name": "task-default",
+                    "harness": "pi",
+                    "task": str(custom_suffix_task),
+                }
+            )
+            + "\n",
+        )
+        suffix_conflicts = WorkflowRunner.conflicting_new_session_options(
+            suffix_record,
+            WorkflowConfig(workflow_name="task-default", task=Path("house-prices-cpu")),
+            {"--task"},
+        )
+        if suffix_conflicts != ["--task"]:
+            raise AssertionError(
+                f"Expected `['--task']` conflict opening custom suffix task with built-in name, got: {suffix_conflicts}"
+            )
+        builtin_vs_suffix_conflicts = WorkflowRunner.conflicting_new_session_options(
+            record_path,
+            WorkflowConfig(workflow_name="task-default", task=custom_suffix_task),
+            {"--task"},
+        )
+        if builtin_vs_suffix_conflicts != ["--task"]:
+            raise AssertionError(
+                f"Expected `['--task']` conflict opening built-in session with modified local copy, got: {builtin_vs_suffix_conflicts}"
+            )
+        relocated_suffix_session = clean_directory / "relocated-outputs" / "suffix-custom-session"
+        shutil.copytree(suffix_session, relocated_suffix_session)
+        relocated_suffix_record = relocated_suffix_session / "runtime" / "workflow.json"
+        relocated_suffix_conflicts = WorkflowRunner.conflicting_new_session_options(
+            relocated_suffix_record,
+            WorkflowConfig(workflow_name="task-default", task=Path("house-prices-cpu")),
+            {"--task"},
+        )
+        if relocated_suffix_conflicts != ["--task"]:
+            raise AssertionError(
+                f"Expected `['--task']` conflict on relocated custom suffix session, got: {relocated_suffix_conflicts}"
+            )
+
+        # Verify built-in starter working directory stops upward Git discovery inside an enclosing
+        # repository (such as `fore-rsi` with `AGENTS.md`/`CLAUDE.md`) and rebases on relocation.
+        enclosing_repo = clean_directory / "enclosing-forersi-repo"
+        enclosing_repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "init", "-q"],
+            cwd=str(enclosing_repo),
+            check=True,
+            capture_output=True,
+        )
+        write_private_text(enclosing_repo / "AGENTS.md", "# Enclosing repo guide\n")
+        write_private_text(enclosing_repo / "CLAUDE.md", "@AGENTS.md\n")
+        nested_session = enclosing_repo / "outputs" / "nested-starter"
+        starter_cwd = prepare_builtin_starter_working_directory(nested_session)
+        if not (starter_cwd / ".git").exists():
+            raise AssertionError(f"Expected empty Git boundary inside {starter_cwd}")
+        git_top = subprocess.run(
+            ["git", "-C", str(starter_cwd), "rev-parse", "--show-toplevel"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if Path(git_top).resolve() != starter_cwd.resolve():
+            raise AssertionError(
+                f"Starter working directory leaked parent Git root: {git_top!r} != {starter_cwd}"
+            )
+        snapshot_portable_session_assets(nested_session, task_path=task_en)
+        nested_record = nested_session / "runtime" / "workflow.json"
+        write_private_text(
+            nested_record,
+            json.dumps(
+                {
+                    "session_name": "nested-starter",
+                    "state": "stopped",
+                    "workflow_name": "task-default",
+                    "harness": "pi",
+                    "task": str(task_en),
+                    "working_directory": str(starter_cwd),
+                }
+            )
+            + "\n",
+        )
+        relocated_nested = clean_directory / "moved-outputs" / "nested-starter"
+        shutil.copytree(nested_session, relocated_nested)
+        rebase_relocated_session_directory(
+            relocated_nested,
+            output_dir=relocated_nested.parent,
+            cache_dir=clean_directory / "moved-cache",
+        )
+        rebased_record = json.loads(
+            (relocated_nested / "runtime" / "workflow.json").read_text(encoding="utf-8")
+        )
+        expected_rebased_wd = (relocated_nested / "runtime" / "starter_cwd").resolve()
+        if Path(str(rebased_record.get("working_directory") or "")).resolve() != expected_rebased_wd:
+            raise AssertionError(
+                f"Expected rebased starter working_directory {expected_rebased_wd}, got: {rebased_record.get('working_directory')}"
+            )
+    finally:
+        os.chdir(previous_cwd)
+        remove_directory_tree(clean_directory, ignore_errors=True)
 
 
 def verify_builtin_workflows_and_prompts() -> None:
