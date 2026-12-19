@@ -34,9 +34,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
         <a href="#" class="brand" aria-label="ForeRSI">
           <img src="assets/forersi-light.png" alt="ForeRSI" class="brand-logo">
         </a>
-        <a href="https://github.com/shiweijiezero/fore-rsi/releases/tag/v0.1.0" target="_blank" rel="noopener" class="release-chip mono">
-          <span class="release-dot" aria-hidden="true"></span>v0.1.0
-        </a>
+        <a href="https://github.com/shiweijiezero/fore-rsi/releases/tag/v0.1.0" target="_blank" rel="noopener" class="release-chip mono">v0.1.0</a>
       </div>
 
       <nav class="nav" id="primary-nav" aria-label="Primary">
@@ -48,7 +46,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
       <div class="nav-right">
         <a href="./docs/" id="nav-docs-mobile" class="nav-mobile-docs" data-i18n="navDocsShort">Docs</a>
         <a href="https://pypi.org/project/forersi/" target="_blank" rel="noopener" class="nav-text-link mono">PyPI</a>
-        <button type="button" class="nav-text-link nav-text-btn" data-wechat-open data-i18n="navWechat">WeChat</button>
+        <a href="https://discord.gg/kqXHuqgfhU" target="_blank" rel="noopener" class="nav-text-link">Discord</a>
+        <button type="button" class="nav-text-link" data-wechat-open data-i18n="navWechat">WeChat</button>
         <button type="button" class="nav-lang-btn" id="lang-toggle" lang="zh-CN">简体中文</button>
         <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener" class="btn-github">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
@@ -91,12 +90,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </div>
 
             <div class="hero-actions">
-              <a href="#quickstart" class="btn-cta-primary">
-                <span data-i18n="btnStart">Get started</span>
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                  <path d="M3.5 8h9M8.5 4l4 4-4 4" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-              </a>
+              <a href="#quickstart" class="btn-cta-primary" data-i18n="btnStart">Get started</a>
               <a href="./docs/guide/" id="hero-guide-link" class="btn-cta-secondary" data-i18n="btnGuide">User Guide</a>
             </div>
           </div>
@@ -247,19 +241,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
       </div>
     </section>
 
-    <!-- Single-Row Native Agent CLI Compatibility Bar -->
-    <section class="cli-band" id="cli-band" aria-label="Supported agent CLIs">
-      <div class="frame-inner cli-band-inner">
-        <span class="cli-band-label" data-i18n="beTitle">Works natively with your local agent CLIs</span>
-        <div class="cli-four-grid">
-          <div class="cli-tile"><span class="cli-name">Pi CLI</span></div>
-          <div class="cli-tile"><span class="cli-name">OpenAI Codex</span></div>
-          <div class="cli-tile"><span class="cli-name">Claude Code</span></div>
-          <div class="cli-tile"><span class="cli-name">Google Antigravity</span></div>
-        </div>
-      </div>
-    </section>
-
     <!-- High-Contrast Obsidian Empirical Results Stage -->
     <section class="section band-obsidian" id="results">
       <div class="frame-inner">
@@ -386,68 +367,40 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
             </div>
           </article>
         </div>
-
-        <!-- Three-Pillar Architectural Summary -->
-        <div class="pillars-grid">
-          <div class="pillar-item">
-            <h3 data-i18n="pil1Title">Isolated parallel branches</h3>
-            <p data-i18n="pil1Body">Test distinct approaches side by side in isolated workspaces and merge complementary wins into one trunk.</p>
-          </div>
-          <div class="pillar-item">
-            <h3 data-i18n="pil2Title">Shared benchmarks &amp; blind review</h3>
-            <p data-i18n="pil2Body">Measure every candidate on shared setups and review full code in a fresh context to stop leakage and regressions.</p>
-          </div>
-          <div class="pillar-item">
-            <h3 data-i18n="pil3Title">Long-horizon self-evolution</h3>
-            <p data-i18n="pil3Body">Run unattended for days with auto-resume and remote SSH viewing, turning run lessons into faster reusable workflows.</p>
-          </div>
-        </div>
       </div>
     </section>
 
-    <!-- Quickstart, Documentation Links, and Compact Citation -->
+    <!-- Quickstart, Documentation Index, Community, and Citation -->
     <section class="section" id="quickstart">
       <div class="frame-inner">
         <div class="qs-layout">
           <div class="qs-copy">
-            <div>
+            <div class="qs-heading">
               <h2 data-i18n="qsTitle">Start your first run</h2>
               <p data-i18n="qsDesc">
                 Try the built-in CPU House Prices task from any directory, or point ForeRSI at your own repository; detach anytime.
               </p>
             </div>
 
-            <div class="doc-cards">
-              <a href="./docs/guide/" id="link-guide" class="doc-card">
-                <div class="doc-card-top">
-                  <strong data-i18n="d1Title">User Guide</strong>
-                  <span class="doc-arrow" aria-hidden="true">→</span>
-                </div>
+            <div class="doc-list">
+              <a href="./docs/guide/" id="link-guide" class="doc-row">
+                <strong data-i18n="d1Title">User Guide</strong>
                 <span data-i18n="d1Desc">Workflow choice, task specs, live steering &amp; reports.</span>
               </a>
 
-              <a href="./docs/workflows/" id="link-wf" class="doc-card">
-                <div class="doc-card-top">
-                  <strong data-i18n="d2Title">Workflows &amp; SDK</strong>
-                  <span class="doc-arrow" aria-hidden="true">→</span>
-                </div>
-                <span data-i18n="d2Desc">Build and reuse custom workflows with the Python SDK.</span>
+              <a href="./docs/workflows/" id="link-wf" class="doc-row">
+                <strong data-i18n="d2Title">Workflows &amp; SDK</strong>
+                <span data-i18n="d2Desc">Custom Python workflows, roles &amp; reusable subflows.</span>
               </a>
 
-              <a href="./docs/cli/" id="link-cli" class="doc-card">
-                <div class="doc-card-top">
-                  <strong data-i18n="d3Title">CLI Reference</strong>
-                  <span class="doc-arrow" aria-hidden="true">→</span>
-                </div>
+              <a href="./docs/cli/" id="link-cli" class="doc-row">
+                <strong data-i18n="d3Title">CLI Reference</strong>
                 <span data-i18n="d3Desc">Commands, startup flags, exit codes &amp; session layout.</span>
               </a>
 
-              <a href="./docs/tasks/" id="link-tasks" class="doc-card">
-                <div class="doc-card-top">
-                  <strong data-i18n="d4Title">Example Tasks</strong>
-                  <span class="doc-arrow" aria-hidden="true">→</span>
-                </div>
-                <span data-i18n="d4Desc">Bundled CPU ML, SGLang GPU inference &amp; workflow RSI.</span>
+              <a href="./docs/tasks/" id="link-tasks" class="doc-row">
+                <strong data-i18n="d4Title">Example Tasks</strong>
+                <span data-i18n="d4Desc">CPU tabular ML, SGLang inference &amp; workflow RSI.</span>
               </a>
             </div>
           </div>
@@ -460,46 +413,62 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
               <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="rsi" data-i18n="qRsi">Workflow RSI</button>
               <button type="button" class="q-tab" role="tab" aria-selected="false" data-q="session" data-i18n="qSess">SSH &amp; Migration</button>
             </div>
-            <div class="qs-meta">
-              <span id="qs-summary"></span>
-              <button type="button" class="copy-btn dark" id="qs-copy" data-i18n="copy">Copy</button>
+            <div class="qs-body">
+              <div class="qs-meta">
+                <span id="qs-summary"></span>
+                <button type="button" class="copy-btn dark" id="qs-copy" data-i18n="copy">Copy</button>
+              </div>
+              <pre class="qs-pre"><code id="qs-code"></code></pre>
             </div>
-            <pre class="qs-pre"><code id="qs-code"></code></pre>
+            <div class="qs-foot">
+              <span class="qs-foot-label" data-i18n="beTitle">Supported agent CLIs</span>
+              <div class="qs-cli-list mono">
+                <span>Pi</span>
+                <span>OpenAI Codex</span>
+                <span>Claude Code</span>
+                <span>Google Antigravity</span>
+              </div>
+            </div>
           </div>
         </div>
 
-        <!-- Citation & WeChat Community Row -->
+        <!-- Tonal Community & Citation Panels -->
         <div class="bottom-cards">
-          <div class="cite-card">
+          <div class="community-panel">
+            <div class="wx-inline-copy">
+              <h3 data-i18n="wxCardTitle">Discord &amp; WeChat</h3>
+              <p data-i18n="wxCardNote">Chat with maintainers on Discord and GitHub Discussions, or scan the QR code in WeChat.</p>
+              <div class="wx-inline-actions">
+                <a href="https://discord.gg/kqXHuqgfhU" target="_blank" rel="noopener" class="btn-cta-primary wx-discord-btn">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+                    <path d="M13.545 2.907a13.2 13.2 0 0 0-3.257-1.011.05.05 0 0 0-.052.025c-.141.25-.297.577-.406.833a12.2 12.2 0 0 0-3.658 0 8 8 0 0 0-.412-.833.05.05 0 0 0-.052-.025c-1.125.194-2.22.534-3.257 1.011a.04.04 0 0 0-.021.018C.356 6.024-.213 9.047.066 12.032q.003.022.021.037a13.3 13.3 0 0 0 3.995 2.02.05.05 0 0 0 .056-.019q.463-.63.818-1.329a.05.05 0 0 0-.028-.07 8.8 8.8 0 0 1-1.248-.595.05.05 0 0 1-.008-.085q.127-.095.248-.195a.05.05 0 0 1 .051-.007c2.619 1.196 5.454 1.196 8.041 0a.05.05 0 0 1 .053.007q.121.1.248.195a.05.05 0 0 1-.006.085 8.3 8.3 0 0 1-1.249.594.05.05 0 0 0-.027.071q.36.698.817 1.329a.05.05 0 0 0 .056.019 13.2 13.2 0 0 0 4.001-2.02.05.05 0 0 0 .021-.037c.334-3.451-.559-6.449-2.366-9.106a.03.03 0 0 0-.02-.019m-8.198 7.307c-.789 0-1.438-.724-1.438-1.612s.637-1.613 1.438-1.613c.807 0 1.45.73 1.438 1.613 0 .888-.637 1.612-1.438 1.612m5.316 0c-.788 0-1.438-.724-1.438-1.612s.637-1.613 1.438-1.613c.807 0 1.451.73 1.438 1.613 0 .888-.631 1.612-1.438 1.612"/>
+                  </svg>
+                  <span data-i18n="wxJoinDiscord">Join Discord</span>
+                </a>
+                <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" class="btn-cta-tonal wx-discord-btn" data-i18n="wxDiscussions">GitHub Discussions</a>
+              </div>
+            </div>
+            <button type="button" class="wx-thumb-btn" id="wx-thumb-btn" data-wechat-open aria-label="Open WeChat group QR code">
+              <img src="assets/wechat-group.png" id="wx-thumb-img" alt="ForeRSI WeChat community group QR code" class="wx-thumb-img" width="584" height="894" decoding="sync">
+            </button>
+          </div>
+
+          <div class="cite-panel">
             <div class="cite-head">
-              <span class="mono cite-title" data-i18n="bibLabel">BibTeX Citation</span>
-              <button type="button" class="copy-btn" id="bib-copy" data-i18n="copy">Copy</button>
+              <span class="cite-title" data-i18n="bibLabel">BibTeX Citation</span>
+              <button type="button" class="copy-btn tonal" id="bib-copy" data-i18n="copy">Copy</button>
             </div>
             <pre class="cite-pre mono"><code id="bib-code">@software{forersi2026,
   title   = {ForeRSI: Recursive Self-Improvement for Agent Teams},
-  author  = {Weijie Shi and Yehong Xu and Xiaochuan Tian and Qiang Xu and Haolun Ma and Jiarun Liu and
-             Jiayao Gong and Ting Zhu and Senyu Yang and Xinlei Pu and Kehao Miao and Junle Chen and
-             Jounghoon Kim and Jia Zhu and Jiajie Xu and Yaguang Wu and Xiaofang Zhou},
+  author  = {Weijie Shi and Yehong Xu and Xiaochuan Tian and Qiang Xu and
+             Haolun Ma and Jiarun Liu and Jiayao Gong and Ting Zhu and
+             Senyu Yang and Xinlei Pu and Kehao Miao and Junle Chen and
+             Jounghoon Kim and Jia Zhu and Jiajie Xu and Yaguang Wu and
+             Xiaofang Zhou},
   year    = {2026},
   version = {0.1.0},
   url     = {https://github.com/shiweijiezero/fore-rsi}
 }</code></pre>
-          </div>
-
-          <div class="wx-inline-card">
-            <div class="cite-head">
-              <span class="mono cite-title" data-i18n="wxKicker">COMMUNITY</span>
-              <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" class="wx-head-link" data-i18n="footDiscussions">Discussions</a>
-            </div>
-            <div class="wx-inline-body">
-              <button type="button" class="wx-thumb-btn" id="wx-thumb-btn" data-wechat-open aria-label="Open WeChat group QR code">
-                <img src="assets/wechat-group.png" id="wx-thumb-img" alt="ForeRSI WeChat community group QR code" class="wx-thumb-img" width="584" height="894" loading="lazy">
-              </button>
-              <div class="wx-inline-copy">
-                <h3 data-i18n="wxTitle">ForeRSI WeChat Group</h3>
-                <p data-i18n="wxNote">Scan in WeChat to join the community group.</p>
-              </div>
-            </div>
           </div>
         </div>
       </div>
@@ -511,18 +480,19 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
     <div class="wx-inner">
       <div class="wx-head">
         <div>
-          <span class="wx-kicker mono" data-i18n="wxKicker">COMMUNITY</span>
+          <span class="wx-kicker mono" data-i18n="wxKicker">Community</span>
           <h3 id="wx-title" data-i18n="wxTitle">ForeRSI WeChat Group</h3>
         </div>
         <button type="button" class="wx-close" id="wx-close" aria-label="Close"><span aria-hidden="true">✕</span></button>
       </div>
       <div class="wx-qr-frame">
-        <img src="assets/wechat-group.png" id="wx-qr-img" alt="ForeRSI WeChat community group QR code" class="wx-qr-img" width="584" height="894" loading="lazy">
+        <img src="assets/wechat-group.png" id="wx-qr-img" alt="ForeRSI WeChat community group QR code" class="wx-qr-img" width="584" height="894" decoding="sync">
       </div>
       <p class="wx-note" data-i18n="wxNote">
         Scan in WeChat to join the community group.
       </p>
       <div class="wx-foot">
+        <a href="https://discord.gg/kqXHuqgfhU" target="_blank" rel="noopener" class="btn-cta-secondary wx-disc-btn">Discord</a>
         <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" class="btn-cta-secondary wx-disc-btn" data-i18n="wxDiscussions">GitHub Discussions</a>
       </div>
     </div>
@@ -557,6 +527,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
       <div class="footer-col">
         <h3 data-i18n="footColProj">Project</h3>
         <a href="https://github.com/shiweijiezero/fore-rsi" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://discord.gg/kqXHuqgfhU" target="_blank" rel="noopener">Discord</a>
         <a href="https://github.com/shiweijiezero/fore-rsi/discussions" target="_blank" rel="noopener" data-i18n="footDiscussions">Discussions</a>
         <button type="button" class="footer-link-btn" data-wechat-open data-i18n="footWechat">WeChat Group</button>
         <a href="https://github.com/shiweijiezero/fore-rsi/issues" target="_blank" rel="noopener" data-i18n="footIssues">Issues</a>

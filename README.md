@@ -7,7 +7,7 @@
 
 <p align="center"><strong>The best user of AI is AI itself.</strong><br>A Recursive Self-Improvement (RSI) framework for Agent Teams.</p>
 
-<p align="center">English | <a href="README_zh.md">简体中文</a> | <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a> | <a href="#community-and-contributing">WeChat Group</a></p>
+<p align="center">English | <a href="README_zh.md">简体中文</a> | <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> | <a href="https://discord.gg/kqXHuqgfhU">Discord</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a> | <a href="#community-and-contributing">WeChat Group</a></p>
 
 ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 
@@ -242,6 +242,7 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 
 ## Community and Contributing
 
+- Discord: Join the [ForeRSI Discord](https://discord.gg/kqXHuqgfhU) to chat with maintainers and other users.
 - Discussions: Ask questions, propose workflow ideas, or share runs in [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions).
 - WeChat Group: Scan the QR code below to join the ForeRSI WeChat community group.
 - Issues and Showcase: File structured bug reports, feature or workflow proposals, or reproducible benchmark reports via [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose).

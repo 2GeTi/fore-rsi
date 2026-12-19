@@ -824,7 +824,6 @@
       ["upper-tabbar", L.a11yWpViews],
       ["tui-svg", L.a11yTuiSvg],
       ["lower-tabbar", L.a11yDetailViews],
-      ["cli-band", L.a11yCliBand],
       ["qs-tabs", L.a11yQsTabs],
       ["wx-thumb-btn", L.a11yWxThumb],
     ];
@@ -1393,8 +1392,8 @@
     });
   }
 
-  // Clickable controls inside live walkthrough (pause auto-play on manual tab/nav clicks so playback never yanks user away)
-  [["wt-utab-exp", 16.4], ["wt-utab-curve", 22.8], ["wt-utab-team", 24.0]].forEach(function (pair) {
+  // Clickable controls inside live walkthrough (pause auto-play on manual tab/nav clicks on fully settled frames)
+  [["wt-utab-exp", 18.0], ["wt-utab-curve", 23.0], ["wt-utab-team", 26.2]].forEach(function (pair) {
     const el = document.getElementById(pair[0]);
     if (el) {
       el.addEventListener("click", function () {
@@ -1411,7 +1410,7 @@
     const btn = document.getElementById(id);
     if (!btn) return;
     btn.addEventListener("click", function () {
-      if (wtTime < WT_TERM_SWAP) wtTime = 16.4;
+      if (wtTime < WT_TERM_SWAP) wtTime = 18.0;
       wtPlaying = false;
       wtLastTs = 0;
       renderWalkthroughFrame(wtTime);
@@ -1559,7 +1558,7 @@
       const activeNid = wtTime < 12.2 ? "0" : (wtTime < 15.8 ? "4" : SCENARIOS[0].defaultNode);
       enterInteractiveFromWalkthrough(activeNid, targetLower);
       const nextTab = document.querySelector('#lower-tabbar [data-lower="' + String(targetLower).replace(/"/g, "") + '"]');
-      if (nextTab && typeof nextTab.focus === "function") nextTab.focus();
+      if (ev.detail === 0 && nextTab && typeof nextTab.focus === "function") nextTab.focus();
     });
   }
 
@@ -1581,7 +1580,7 @@
     renderWorkbench();
     if (upperTab === "curve") animateInteractiveCurve();
     const wb = document.getElementById("workbench");
-    if (wb) wb.scrollIntoView({ behavior: prefersReducedMotion ? "auto" : "smooth", block: "center" });
+    if (wb) wb.scrollIntoView({ behavior: prefersReducedMotion ? "auto" : "smooth", block: "start" });
   }
 
   document.querySelectorAll("[data-jump-sc]").forEach(function (link) {
@@ -1620,11 +1619,19 @@
     const trackEl = document.getElementById("wt-progress-track");
     const chaps = Array.prototype.slice.call(document.querySelectorAll("#video-chapters .v-chap"));
 
-    chaps.forEach(function (btn) {
+    const settledChapTimes = [4.8, 13.5, 18.0, 26.2];
+    chaps.forEach(function (btn, idx) {
       btn.addEventListener("click", function () {
-        wtTime = Number(btn.getAttribute("data-vtime")) || 0;
+        if (prefersReducedMotion) {
+          wtTime = settledChapTimes[idx] || 0;
+          wtPlaying = false;
+        } else {
+          wtTime = Number(btn.getAttribute("data-vtime")) || 0;
+          wtPlaying = true;
+        }
         wtLastTs = 0;
         renderWalkthroughFrame(wtTime);
+        ensureWalkthroughLoop();
       });
     });
 
@@ -1677,48 +1684,4 @@
   }
   document.addEventListener("visibilitychange", ensureWalkthroughLoop);
   ensureWalkthroughLoop();
-
-  /* Zero-Click Metric Count-Up on Scroll (Everything stays visible at all times) */
-  (function initMetricCountUp() {
-    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduced || !("IntersectionObserver" in window)) return;
-
-    function animateStatNumber(el) {
-      if (!el || el.dataset.counted === "1") return;
-      const raw = (el.textContent || "").trim();
-      const match = raw.match(/^([+-]?)(\d+(?:\.\d+)?)(.*)$/);
-      if (!match) return;
-      el.dataset.counted = "1";
-      const prefix = match[1];
-      const target = parseFloat(match[2]);
-      const suffix = match[3];
-      const decimals = (match[2].split(".")[1] || "").length;
-      const t0 = performance.now();
-      const dur = 680;
-      function frame(ts) {
-        const p = easeOut((ts - t0) / dur);
-        const cur = (target * p).toFixed(decimals);
-        el.textContent = prefix + cur + suffix;
-        if (p < 1) window.requestAnimationFrame(frame);
-        else el.textContent = raw;
-      }
-      window.requestAnimationFrame(frame);
-    }
-
-    const trajCards = document.querySelectorAll(".traj-card");
-    const trajObs = new IntersectionObserver(
-      function (entries) {
-        entries.forEach(function (entry) {
-          if (entry.isIntersecting) {
-            animateStatNumber(entry.target.querySelector(".stat-big"));
-            trajObs.unobserve(entry.target);
-          }
-        });
-      },
-      { threshold: 0.2 }
-    );
-    trajCards.forEach(function (card) {
-      trajObs.observe(card);
-    });
-  })();
 })();

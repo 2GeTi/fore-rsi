@@ -109,7 +109,7 @@ Pull Request 标题与 Git 提交信息统一使用英文方括号标签格式�
 
 ## 社区交流、行为准则与安全
 
-- 讨论与问题反馈：使用答疑、工作流思路交流与案例分享请前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)；提交 Bug、新功能或工作流提案及可复现实验报告请通过 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
+- 社区讨论与问题反馈：实时交流可加入 [Discord](https://discord.gg/kqXHuqgfhU)，使用答疑、工作流思路交流与案例分享请前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)；提交 Bug、新功能或工作流提案及可复现实验报告请通过 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
 - 行为准则：参与 ForeRSI 社区互动请遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - 安全漏洞披露：发现安全漏洞请按 [SECURITY.md](SECURITY.md) 的指引私下报告，切勿直接提交公开 Issue。
 

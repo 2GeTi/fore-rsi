@@ -111,7 +111,7 @@ Combine one or more bracket tags for the change type (`[Feat]`, `[Fix]`, `[Docs]
 
 ## Community, Conduct, and Security
 
-- Discussions and Issues: Use [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions) for Q&A, workflow brainstorming, and Show & Tell, and use the structured forms under [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose) for bug reports, workflow or feature proposals, and reproducible benchmark showcases.
+- Community, Discussions, and Issues: Join [Discord](https://discord.gg/kqXHuqgfhU) for real-time chat, use [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions) for Q&A, workflow brainstorming, and Show & Tell, and use the structured forms under [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose) for bug reports, workflow or feature proposals, and reproducible benchmark showcases.
 - Code of Conduct: Participation in ForeRSI community spaces is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - Security: Report security vulnerabilities privately following [SECURITY.md](SECURITY.md) rather than opening a public issue.
 

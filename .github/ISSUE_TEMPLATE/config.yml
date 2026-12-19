@@ -3,6 +3,9 @@
 
 blank_issues_enabled: false
 contact_links:
+  - name: ForeRSI Discord Community
+    url: https://discord.gg/kqXHuqgfhU
+    about: Chat in real time with ForeRSI maintainers and users about agent teams, workflows, and runs.
   - name: GitHub Discussions (Q&A, Ideas, Show & Tell)
     url: https://github.com/shiweijiezero/fore-rsi/discussions
     about: Ask usage questions, discuss workflow designs, or share ForeRSI results with the community.

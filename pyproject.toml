@@ -61,6 +61,7 @@ Documentation = "https://shiweijiezero.github.io/fore-rsi/docs/"
 Repository = "https://github.com/shiweijiezero/fore-rsi"
 Issues = "https://github.com/shiweijiezero/fore-rsi/issues"
 Discussions = "https://github.com/shiweijiezero/fore-rsi/discussions"
+Discord = "https://discord.gg/kqXHuqgfhU"
 Changelog = "https://github.com/shiweijiezero/fore-rsi/blob/main/CHANGELOG.md"
 
 [project.scripts]
