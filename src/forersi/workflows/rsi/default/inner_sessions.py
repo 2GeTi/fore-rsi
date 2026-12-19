@@ -20,7 +20,7 @@ from pathlib import Path
 from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import split_workflow_spec_class_suffix
+from forersi.workflow_runtimes.session_location import match_session_workspace_node_id
 from forersi.workflow_runtimes.session_monitor import (
     SessionMonitor,
     SessionSnapshot,
@@ -185,50 +185,23 @@ def match_candidate_id_for_workflow_path(
     pool_items: Sequence[ExplorationItem],
 ) -> str | None:
     """Return the exploration `#ID` whose `workspaces/<id>-<name>` contains `raw_path`, or `None`."""
-    if not raw_path or not raw_path.strip():
-        return None
-    spec_path_text, _ = split_workflow_spec_class_suffix(raw_path.strip())
-    if not spec_path_text:
-        return None
-    candidate_path = Path(spec_path_text).expanduser()
-    if candidate_path.name == "workflow.py":
-        candidate_path = candidate_path.parent
-    known_ids = {item.exploration_id for item in pool_items if item.exploration_id}
-    with suppress(OSError):
-        resolved = candidate_path.resolve()
-        for item in pool_items:
-            if (
-                item.exploration_id
-                and item.code_workspace_path
-                and Path(item.code_workspace_path).resolve() == resolved
-            ):
-                return item.exploration_id
-        if resolved.parent == workspaces_directory:
-            prefix, separator, _ = resolved.name.partition("-")
-            if separator and (prefix in known_ids or prefix.isdigit()):
-                return prefix
-
-    normalized = spec_path_text.replace("\\", "/").rstrip("/").removesuffix("/workflow.py")
-    parts = [part for part in normalized.split("/") if part]
-    if WorkflowConfig.WORKSPACES_DIR_NAME not in parts:
-        return None
-    workspaces_index = len(parts) - 1 - parts[::-1].index(WorkflowConfig.WORKSPACES_DIR_NAME)
-    if workspaces_index + 1 >= len(parts):
-        return None
-    workspace_leaf = parts[workspaces_index + 1]
-    owner_segment = parts[workspaces_index - 1] if workspaces_index >= 1 else None
+    known_ids: set[str] = set()
+    workspace_path_to_id: dict[Path, str] = {}
     for item in pool_items:
-        if (
-            item.exploration_id
-            and item.code_workspace_path
-            and Path(item.code_workspace_path).name == workspace_leaf
-        ):
-            return item.exploration_id
-    if owner_segment is None or owner_segment == session_directory.name:
-        prefix, separator, _ = workspace_leaf.partition("-")
-        if separator and prefix in known_ids:
-            return prefix
-    return None
+        if not item.exploration_id:
+            continue
+        known_ids.add(item.exploration_id)
+        if item.code_workspace_path:
+            with suppress(OSError):
+                workspace_path_to_id[Path(item.code_workspace_path).resolve()] = item.exploration_id
+    return match_session_workspace_node_id(
+        raw_path,
+        session_directory=session_directory,
+        workspaces_directory=workspaces_directory,
+        node_ids=known_ids,
+        workspace_path_to_id=workspace_path_to_id,
+        allow_unregistered_numeric_prefix=True,
+    )
 
 
 def active_candidate_id_for_snapshot(

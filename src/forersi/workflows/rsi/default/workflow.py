@@ -757,7 +757,25 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             self.config.auto_resume_on_quota_reset
             or is_quota_auto_resume_enabled(self.session_directory)
         )
-        for session_ref in tuple(self.checkpoint.managed_inner_sessions):
+        for existing_ref in tuple(self.checkpoint.managed_inner_sessions):
+            with suppress(Exception):
+                existing_snap = self.inner_monitor.snapshot(existing_ref)
+                if (
+                    existing_snap is not None
+                    and existing_snap.exists
+                    and existing_snap.state == WorkflowState.RUNNING.value
+                ):
+                    return
+        resumable_refs = (
+            (self.checkpoint.active_inner_session,)
+            if self.checkpoint.active_inner_session
+            else (
+                (self.checkpoint.managed_inner_sessions[-1],)
+                if self.checkpoint.managed_inner_sessions
+                else ()
+            )
+        )
+        for session_ref in resumable_refs:
             with suppress(Exception):
                 snapshot = self.inner_monitor.snapshot(session_ref)
                 if (

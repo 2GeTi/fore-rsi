@@ -18,6 +18,7 @@ from forersi.agent_runtimes.usage import (
 )
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.workflow_runtimes.quota_recovery import (
+    effective_quota_auto_resume_enabled,
     is_quota_auto_resume_enabled,
     read_saved_paused_at_epoch,
 )
@@ -54,6 +55,7 @@ class PauseAlertTarget:
     session_directory: Path
     diagnostic: PauseDiagnostic
     is_delegated: bool
+    auto_resume_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +94,8 @@ def resolve_pause_alert_targets(
     root_diagnostic: PauseDiagnostic | None,
     inner_sessions: Sequence[InnerSessionSummary],
     language: UiLanguage,
+    viewed_auto_resume: bool | None = None,
+    root_auto_resume: bool | None = None,
 ) -> PauseAlertResolution:
     """Resolve active `#pause-bar`, cross-page global alert, and child blocker targets in one pass.
 
@@ -104,13 +108,43 @@ def resolve_pause_alert_targets(
                 +-- viewing live child while root paused --> root session (`is_delegated=True`)
                 +--------------------------------------> `None`
     """
-    child_hit = resolve_child_pause_diagnostic(
-        root_session_directory=root_directory,
-        root_inner_sessions=inner_sessions,
-        language=language,
+    resolved_root_auto = (
+        is_quota_auto_resume_enabled(root_directory)
+        if root_auto_resume is None
+        else root_auto_resume
+    )
+    resolved_viewed_auto = (
+        effective_quota_auto_resume_enabled(
+            viewed_directory,
+            fallback_enabled=resolved_root_auto
+            and any(
+                child.managed and child.directory.resolve() == viewed_directory.resolve()
+                for child in inner_sessions
+            ),
+        )
+        if viewed_auto_resume is None
+        else viewed_auto_resume
+    )
+    root_accepts_child_alerts = root_live or (
+        root_diagnostic is not None and root_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
+    )
+    child_hit = (
+        resolve_child_pause_diagnostic(
+            root_session_directory=root_directory,
+            root_inner_sessions=inner_sessions,
+            language=language,
+            root_auto_resume=resolved_root_auto,
+        )
+        if root_accepts_child_alerts
+        else None
     )
     child_target = (
-        PauseAlertTarget(child_hit[0], child_hit[1], is_delegated=True)
+        PauseAlertTarget(
+            child_hit[0],
+            child_hit[1],
+            is_delegated=True,
+            auto_resume_enabled=child_hit[2],
+        )
         if child_hit is not None
         else None
     )
@@ -121,8 +155,13 @@ def resolve_pause_alert_targets(
         and root_diagnostic is not None
         and root_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
     ):
-        global_target = PauseAlertTarget(root_directory, root_diagnostic, is_delegated=False)
-    elif child_target is not None:
+        global_target = PauseAlertTarget(
+            root_directory,
+            root_diagnostic,
+            is_delegated=False,
+            auto_resume_enabled=resolved_root_auto,
+        )
+    elif root_live and child_target is not None:
         global_target = child_target
 
     active_target: PauseAlertTarget | None = None
@@ -131,7 +170,12 @@ def resolve_pause_alert_targets(
         and viewed_diagnostic is not None
         and viewed_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
     ):
-        active_target = PauseAlertTarget(viewed_directory, viewed_diagnostic, is_delegated=False)
+        active_target = PauseAlertTarget(
+            viewed_directory,
+            viewed_diagnostic,
+            is_delegated=False,
+            auto_resume_enabled=resolved_viewed_auto,
+        )
     elif is_root_view:
         active_target = global_target
     elif (
@@ -139,7 +183,12 @@ def resolve_pause_alert_targets(
         and root_diagnostic is not None
         and root_diagnostic.kind in ACTIONABLE_PAUSE_KINDS
     ):
-        active_target = PauseAlertTarget(root_directory, root_diagnostic, is_delegated=True)
+        active_target = PauseAlertTarget(
+            root_directory,
+            root_diagnostic,
+            is_delegated=True,
+            auto_resume_enabled=resolved_root_auto,
+        )
 
     return PauseAlertResolution(
         active_bar_target=active_target,
@@ -220,7 +269,7 @@ def build_pause_bar_spec(
 
     autoresume_label: str | None = None
     if diagnostic.kind == "quota":
-        auto_enabled = is_quota_auto_resume_enabled(target.session_directory)
+        auto_enabled = target.auto_resume_enabled
         autoresume_label = (
             ("✓ 自动续跑" if auto_enabled else "○ 自动续跑")
             if is_chinese
@@ -358,12 +407,11 @@ async def extend_paused_session_budget(
 def resolve_sidebar_budget_attention(
     *,
     root_diag: PauseDiagnostic | None,
-    current_diag: PauseDiagnostic | None,
     child_diag: PauseDiagnostic | None,
     quota_notices: Sequence[QuotaNoticeSnapshot],
 ) -> str:
     """Return sidebar attention tag (`'auth'`, `'ready'`, `'action'`, or `''`) for `账号与预算`."""
-    for diagnostic in (root_diag, current_diag, child_diag):
+    for diagnostic in (root_diag, child_diag):
         if diagnostic is None:
             continue
         if diagnostic.kind == "auth":
@@ -406,12 +454,21 @@ def resolve_child_pause_diagnostic(
     root_session_directory: Path,
     root_inner_sessions: Sequence[InnerSessionSummary],
     language: UiLanguage,
-) -> tuple[Path, PauseDiagnostic] | None:
-    """Return `(child_directory, PauseDiagnostic)` for any subordinate inner session blocked on an actionable pause."""
+    root_auto_resume: bool | None = None,
+) -> tuple[Path, PauseDiagnostic, bool] | None:
+    """Return `(child_directory, PauseDiagnostic, auto_resume_enabled)` for an actionable child pause."""
     subworkflows_root = (root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
-    root_auto_resume = is_quota_auto_resume_enabled(root_session_directory)
+    resolved_root_auto = (
+        is_quota_auto_resume_enabled(root_session_directory)
+        if root_auto_resume is None
+        else root_auto_resume
+    )
     for child in root_inner_sessions:
-        if child.live or child.state not in ("stopped", "paused", "failed", "interrupted"):
+        if (
+            not child.actionable
+            or child.live
+            or child.state not in ("stopped", "paused", "failed", "interrupted")
+        ):
             continue
         child_directory = child.directory.resolve()
         if child_directory.parent == subworkflows_root:
@@ -427,7 +484,10 @@ def resolve_child_pause_diagnostic(
             )
             if workflow_signature is not None:
                 paused_at = workflow_signature[0] / 1_000_000_000.0
-        child_auto_resume = is_quota_auto_resume_enabled(child_directory) or root_auto_resume
+        child_auto_resume = effective_quota_auto_resume_enabled(
+            child_directory,
+            fallback_enabled=resolved_root_auto and child.managed,
+        )
         diagnostic = summarize_pause_reason(
             state_value=raw_state or None,
             stop_reason=cast("str | None", child_workflow.get("stop_reason")),
@@ -438,7 +498,7 @@ def resolve_child_pause_diagnostic(
             auto_resume_enabled=child_auto_resume,
         )
         if diagnostic is not None and diagnostic.kind in ACTIONABLE_PAUSE_KINDS:
-            return (child_directory, diagnostic)
+            return (child_directory, diagnostic, child_auto_resume)
     return None
 
 

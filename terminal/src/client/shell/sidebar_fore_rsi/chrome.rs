@@ -182,8 +182,12 @@ pub(in crate::client::shell) fn has_non_progress_global_alert(
     snapshot: &ClientShellSnapshot,
 ) -> bool {
     let Some(progress) = progress_pane(snapshot) else {
+        super::controls::clear_resuming_alert();
         return false;
     };
+    if super::controls::active_alert_kind_token(snapshot).is_none() {
+        super::controls::clear_resuming_alert();
+    }
     if progress.focused {
         return false;
     }
@@ -215,6 +219,10 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
 
     hits.fore_rsi_alert_resume = Rect::default();
     hits.fore_rsi_alert_budget = Rect::default();
+    let explicit_kind = super::controls::active_alert_kind_token(snapshot);
+    if explicit_kind.is_none() {
+        super::controls::clear_resuming_alert();
+    }
     if pane_surface.width < 22
         || pane_surface.height == 0
         || !has_non_progress_global_alert(snapshot)
@@ -226,7 +234,9 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
     };
     let is_zh = ui_language_is_chinese();
     let root_dir = root_session_dir_for(snapshot).unwrap_or(Cow::Borrowed(""));
-    let resuming = !root_dir.is_empty() && is_session_resuming(root_dir.as_ref());
+    let resuming = !root_dir.is_empty()
+        && (super::controls::is_alert_resuming(root_dir.as_ref(), explicit_kind)
+            || is_session_resuming(root_dir.as_ref()));
 
     let (glyph, pill_bg, pill_fg, primary_bg, secondary_bg, secondary_fg) =
         match (kind, light_theme) {

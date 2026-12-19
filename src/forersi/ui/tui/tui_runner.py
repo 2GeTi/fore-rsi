@@ -64,7 +64,7 @@ class TuiRunner:
 
     Terminal startup & client attachment flow:
         start_server(saved)
-            --> prepare_progress_runtime(session_name) (stages macOS `.pyz` archive when needed)
+            --> prepare_progress_runtime(session_name) (stages macOS runtime tree when needed)
             --> `server start` (sets `FORERSI_SAVED_SESSION` when `saved=True` to skip CLI replay)
         prepare()
             --> ensure_work_progress_pane() --> returns shared `workspace_id` for workflow agents

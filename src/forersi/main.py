@@ -51,7 +51,9 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     config.output_dir = resolve_project_path(config.output_dir)
     config.cache_dir = resolve_project_path(config.cache_dir)
-    explicit_output_dir = "--output-dir" in supplied_option_names(arguments)
+    supplied_options = supplied_option_names(arguments)
+    explicit_output_dir = "--output-dir" in supplied_options
+    explicit_cache_dir = config.cache_dir if "--cache-dir" in supplied_options else None
 
     if config.session_action in ("list", "stop", "delete"):
         await dispatch_local_session_action(
@@ -62,6 +64,11 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     # Import session host and TUI modules only on the interactive/detached workflow launch route.
     from forersi.sessions.host import resume_existing_workflow, run_new_workflow
+    from forersi.ui.tui.work_progress.work_progress_runtime import (
+        consume_staged_runtime_pythonpath,
+    )
+
+    consume_staged_runtime_pythonpath()
     from forersi.sessions.manager import (
         resolve_session_storage,
         session_startup,
@@ -125,14 +132,14 @@ async def main(args: Sequence[str] | None = None) -> None:
             name, config.output_dir = await asyncio.to_thread(
                 materialize_cli_session_target,
                 inspected_target,
-                cache_dir=config.cache_dir,
+                cache_dir=explicit_cache_dir,
             )
         if not inspected_target.saved_record_exists and config.workflow.references:
             resolved_references = await asyncio.to_thread(
                 WorkflowRunner.resolve_reference_sessions,
                 config.workflow.references,
                 project_output_dir,
-                cache_dir=config.cache_dir,
+                cache_dir=explicit_cache_dir,
                 explicit_output_dir=explicit_output_dir,
             )
             config.workflow.references = tuple(

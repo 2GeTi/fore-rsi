@@ -45,7 +45,7 @@ from forersi.sessions.remote_responder import REMOTE_PROTOCOL_PREFIX
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import read_stream_line
 from forersi.utils.terminal import ensure_terminal_pane, report_terminal_metadata
-from forersi.workflow_runtimes.quota_recovery import is_quota_auto_resume_enabled
+from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
 from forersi.workflow_runtimes.task_pool_workflow import COORDINATOR_PROMPTS_FILENAME
@@ -108,7 +108,7 @@ class RemoteSessionMirror:
         self.mirror_directory = (self.mirror_output_dir / self.local_session_name).resolve()
         self.process: asyncio.subprocess.Process | None = None
         self.synced_revisions: set[str] = set()
-        self.synced_preferences: dict[str, tuple[bool, str | None, str | None]] = {}
+        self.synced_preferences: dict[str, tuple[bool | None, str | None, str | None]] = {}
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
         self.live_coordinator_pane_id: str | None = None
@@ -335,15 +335,15 @@ class RemoteSessionMirror:
             if previous_preferences is not None and current_preferences != previous_preferences:
                 self.synced_preferences[subworkflow_name] = current_preferences
                 auto_resume, harness_name, entry_model = current_preferences
-                await self.send_command(
-                    {
-                        "cmd": "update_workflow_preferences",
-                        "subworkflow": subworkflow_name,
-                        "auto_resume_on_quota_reset": auto_resume,
-                        "harness": harness_name,
-                        "entry_model": entry_model,
-                    }
-                )
+                preference_command: dict[str, object] = {
+                    "cmd": "update_workflow_preferences",
+                    "subworkflow": subworkflow_name,
+                    "harness": harness_name,
+                    "entry_model": entry_model,
+                }
+                if auto_resume is not None:
+                    preference_command["auto_resume_on_quota_reset"] = auto_resume
+                await self.send_command(preference_command)
 
             prompts_file = (
                 target_root / WorkflowConfig.RUNTIME_DIR_NAME / COORDINATOR_PROMPTS_FILENAME
@@ -797,9 +797,9 @@ def encode_remote_responder_stdin_line() -> bytes:
 
 def read_local_workflow_preferences(
     workflow_directory: Path,
-) -> tuple[bool, str | None, str | None]:
-    """Read `(auto_resume_on_quota_reset, harness, entry_model)` for `workflow_directory`."""
-    auto_resume = is_quota_auto_resume_enabled(workflow_directory)
+) -> tuple[bool | None, str | None, str | None]:
+    """Read `(auto_resume_preference, harness, entry_model)` for `workflow_directory`."""
+    auto_resume = quota_auto_resume_preference(workflow_directory)
     harness_name: str | None = None
     entry_model: str | None = None
     record_file = (

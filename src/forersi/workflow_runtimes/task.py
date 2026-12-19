@@ -382,6 +382,43 @@ class Task:
         self.notify_observers()
         return revision
 
+    def update_runtime_preferences(
+        self,
+        *,
+        auto_resume_on_quota_reset: bool | None = None,
+        elastic_slots: bool | None = None,
+    ) -> TaskRevision | None:
+        """Persist updated `auto_resume_on_quota_reset` or `elastic_slots` without clearing stops or starting clocks."""
+        self.reload_external_revisions()
+        current = self.current_task
+        if current is None or self.submissions_closed:
+            return current
+        updates: dict[str, object] = {}
+        if (
+            auto_resume_on_quota_reset is not None
+            and current.task_submission.constraints.auto_resume_on_quota_reset
+            != auto_resume_on_quota_reset
+        ):
+            updates["constraints"] = current.task_submission.constraints.model_copy(
+                update={"auto_resume_on_quota_reset": auto_resume_on_quota_reset}
+            )
+        if (
+            elastic_slots is not None
+            and current.task_submission.agent_team.elastic_slots != elastic_slots
+        ):
+            updates["agent_team"] = current.task_submission.agent_team.model_copy(
+                update={"elastic_slots": elastic_slots}
+            )
+        if not updates:
+            return current
+        revision = self.write_task_revision(
+            len(self.task_revisions) + 1,
+            current.task_submission.model_copy(update=updates),
+        )
+        self.task_revisions.append(revision)
+        self.notify_observers()
+        return revision
+
     async def wait_for_revision(self, after: TaskRevision | None = None) -> TaskRevision | None:
         """Wait for a revision newer than `after`, returning `None` once intake closes or stop latches.
 

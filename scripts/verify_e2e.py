@@ -18342,10 +18342,12 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 encoding="utf-8",
             )
             saved_root_state = ev_app.workflow_state
+            saved_task_stop = ev_app.task_stop
             saved_root_inners = ev_app.root_inner_sessions
             saved_lang = ev_app.language
             try:
                 ev_app.workflow_state = WorkflowState.RUNNING
+                ev_app.task_stop = None
                 ev_app.language = "zh"
                 ev_app.root_inner_sessions = (
                     InnerSessionSummary(
@@ -18380,8 +18382,25 @@ async def verify_directory_workflow_and_live_switching() -> None:
                         f"Expected child quota-ready alert propagation: bar={bar_shown}, "
                         f"attn={ev_app.sidebar_budget_attention()!r}, alert={(alert_kind, alert_text)!r}"
                     )
+                ev_app.workflow_state = WorkflowState.COMPLETED
+                done_alert_kind, done_alert_text = format_global_alert_metadata(
+                    ev_app.resolve_pause_alerts().global_alert_target,
+                    language=ev_app.language,
+                )
+                done_bar_shown = ev_app.update_pause_action_bar()
+                if (
+                    done_bar_shown
+                    or ev_app.sidebar_budget_attention() != ""
+                    or (done_alert_kind, done_alert_text) != ("", "")
+                ):
+                    raise AssertionError(
+                        f"Expected completed root session to suppress child quota-ready alert: "
+                        f"bar={done_bar_shown}, attn={ev_app.sidebar_budget_attention()!r}, "
+                        f"alert={(done_alert_kind, done_alert_text)!r}"
+                    )
             finally:
                 ev_app.workflow_state = saved_root_state
+                ev_app.task_stop = saved_task_stop
                 ev_app.root_inner_sessions = saved_root_inners
                 ev_app.language = saved_lang
                 ev_app.update_pause_action_bar()
@@ -29152,7 +29171,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         os.environ["FORERSI_TEST_HOST_GUARDIAN"] = prev_guard_env
 
                 # Verify dead PID in `.quota-auto-resume.json` does not block replacement watcher
-                # launch, and `detached_recovery_process_env` strips pane vars while propagating `.pyz`.
+                # launch, and `detached_recovery_process_env` strips pane vars while propagating `work-progress-runtime`.
                 from forersi.workflow_runtimes.quota_recovery import (
                     QUOTA_AUTO_RESUME_LOCK_NAME,
                     detached_recovery_process_env,
@@ -29227,22 +29246,168 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     else:
                         os.environ["FORERSI_TEST_QUOTA_WATCHER"] = prev_watcher_env
 
-                fake_pyz = port_root / "work-progress-pane.pyz"
-                write_private_text(fake_pyz, "")
+                import forersi
+                from forersi.config import WorkflowConfig
+                from forersi.ui.tui.work_progress.pause_recovery import (
+                    build_pause_bar_spec,
+                    resolve_pause_alert_targets,
+                )
+                from forersi.ui.tui.work_progress.subworkflow_sessions import (
+                    resolve_node_inner_sessions,
+                    summarize_inner_sessions,
+                )
+                from forersi.ui.tui.work_progress.work_progress_runtime import (
+                    PROGRESS_RUNTIME_DIR_NAME,
+                    PROGRESS_RUNTIME_STAMP_NAME,
+                    bridge_legacy_pyz_if_present,
+                    collect_package_sources,
+                    consume_staged_runtime_pythonpath,
+                    resolve_editable_source_roots,
+                    runtime_tree_matches_sources,
+                    sync_package_tree,
+                    write_runtime_stamp,
+                )
+                from forersi.workflow_runtimes.quota_recovery import (
+                    quota_auto_resume_due_signature,
+                    set_quota_auto_resume_enabled,
+                )
+                from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+                from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+
+                staged_runtime = port_root / PROGRESS_RUNTIME_DIR_NAME
+                fake_editable_src = (port_root / "tcc-blocked-src").resolve()
+                (fake_editable_src / "forersi").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    fake_editable_src / "forersi" / "__init__.py",
+                    'raise RuntimeError("TOUCHED_TCC_EDITABLE_SRC")\n',
+                )
+                package_dir = Path(forersi.__file__).resolve().parent
+                origin_roots = (str(fake_editable_src),)
+                pkg_sources, pkg_max_mtime = collect_package_sources(package_dir)
+                staged_runtime.mkdir(parents=True, exist_ok=True)
+                sync_package_tree(staged_runtime, pkg_sources)
+                write_private_text(
+                    staged_runtime / "sitecustomize.py",
+                    f"import sys\nsys.path[:] = [e for e in sys.path if e not in {origin_roots!r}]\n",
+                )
+                write_private_text(
+                    staged_runtime / "__main__.py",
+                    "from forersi.ui.tui.work_progress.work_progress_runner import run_embedded_page\n",
+                )
+                write_runtime_stamp(
+                    staged_runtime / PROGRESS_RUNTIME_STAMP_NAME,
+                    {
+                        "editable": True,
+                        "source_count": len(pkg_sources),
+                        "max_source_mtime_ns": pkg_max_mtime,
+                        "editable_roots": list(origin_roots),
+                    },
+                )
+                if not runtime_tree_matches_sources(
+                    staged_runtime,
+                    source_count=len(pkg_sources),
+                    max_source_mtime_ns=pkg_max_mtime,
+                    editable_roots=origin_roots,
+                ):
+                    raise AssertionError(
+                        "Expected `runtime_tree_matches_sources` to match freshly staged `work-progress-runtime`."
+                    )
+
                 old_argv0 = sys.argv[0] if sys.argv else ""
                 old_herdr = os.environ.get("HERDR_PANE_ID")
-                sys.argv[0] = str(fake_pyz)
+                old_pypath = os.environ.get("PYTHONPATH")
+                sys.argv[0] = str(staged_runtime)
                 os.environ["HERDR_PANE_ID"] = "pane-test-123"
                 try:
-                    sanitized_env = detached_recovery_process_env()
+                    nested_roots = resolve_editable_source_roots(
+                        package=staged_runtime / "forersi",
+                        origin_text=None,
+                        target=staged_runtime,
+                    )
+                    if (
+                        str(fake_editable_src) not in nested_roots
+                        or str(staged_runtime) in nested_roots
+                    ):
+                        raise AssertionError(
+                            f"Expected nested `resolve_editable_source_roots` to preserve `{fake_editable_src}` and never include `{staged_runtime}`, got {nested_roots}"
+                        )
+                    os.environ["PYTHONPATH"] = os.pathsep.join(
+                        [str(staged_runtime), "/custom/user/pythonpath"]
+                    )
+                    consume_staged_runtime_pythonpath()
+                    if os.environ.get("PYTHONPATH") != "/custom/user/pythonpath":
+                        raise AssertionError(
+                            f"Expected `consume_staged_runtime_pythonpath` to strip only staged runtime and keep user PYTHONPATH, got {os.environ.get('PYTHONPATH')!r}"
+                        )
+                    os.environ["PYTHONPATH"] = str(staged_runtime)
+                    consume_staged_runtime_pythonpath()
+                    if "PYTHONPATH" in os.environ:
+                        raise AssertionError(
+                            f"Expected `consume_staged_runtime_pythonpath` to pop empty PYTHONPATH, got {os.environ.get('PYTHONPATH')!r}"
+                        )
+                    sanitized_env = detached_recovery_process_env(
+                        extra={"FORERSI_EXTRA_MARKER": "1"}
+                    )
                     if (
                         sanitized_env is None
                         or "HERDR_PANE_ID" in sanitized_env
-                        or str(fake_pyz.resolve())
+                        or sanitized_env.get("FORERSI_EXTRA_MARKER") != "1"
+                        or str(staged_runtime.resolve())
                         not in sanitized_env.get("PYTHONPATH", "").split(os.pathsep)
                     ):
                         raise AssertionError(
-                            f"Expected `detached_recovery_process_env` to strip `HERDR_PANE_ID` and propagate `.pyz` `PYTHONPATH`, got {sanitized_env}"
+                            f"Expected `detached_recovery_process_env` to strip `HERDR_PANE_ID`, keep extra env, and propagate `work-progress-runtime` `PYTHONPATH`, got {sanitized_env}"
+                        )
+                    overlay_probe_dir = port_root / "staged-overlay-probe"
+                    (overlay_probe_dir / "prompts" / "explorer").mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        overlay_probe_dir / "workflow.py",
+                        "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n"
+                        "class ProbeOverlayWorkflow(TaskDefaultWorkflow):\n"
+                        "    workflow_name = 'task-default'\n",
+                    )
+                    write_private_text(
+                        overlay_probe_dir / "prompts" / "explorer" / "system.j2",
+                        '{% extends "task-default/explorer/system.j2" %}\n'
+                        "{% block domain_role_guidance %}STAGED_RUNTIME_EXTENDS_OK{% endblock %}\n",
+                    )
+                    report_sess_dir = port_root / "staged-report-sess"
+                    (report_sess_dir / "explorations").mkdir(parents=True, exist_ok=True)
+                    subprocess_check = subprocess.run(
+                        [
+                            sys.executable,
+                            "-P",
+                            "-c",
+                            (
+                                "import sys; from pathlib import Path; import forersi; "
+                                "from forersi.config import WorkflowConfig; "
+                                "from forersi.reporting.task_report import write_task_report; "
+                                "from forersi.workflow_runtimes.loader import discover_builtin_workflows; "
+                                "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow; "
+                                "rt = Path(sys.argv[1]).resolve(); ov = Path(sys.argv[2]).resolve(); rs = Path(sys.argv[3]).resolve(); "
+                                "assert Path(forersi.__file__).resolve().is_relative_to(rt), forersi.__file__; "
+                                "decls = discover_builtin_workflows(); "
+                                "assert 'task-default' in decls and 'rsi-default' in decls, list(decls); "
+                                "wf = TaskDefaultWorkflow(WorkflowConfig(workflow_name='task-default'), rs, cache_directory=rs / 'cache'); "
+                                "built = wf.build_workflow_overlay(ov); "
+                                "assert built.workflow_cls.__name__ == 'ProbeOverlayWorkflow'; "
+                                "write_task_report(wf.exploration_pool, 'Probe goal'); "
+                                "assert (rs / 'report.md').is_file()"
+                            ),
+                            str(staged_runtime),
+                            str(overlay_probe_dir),
+                            str(report_sess_dir),
+                        ],
+                        cwd=tempfile.gettempdir(),
+                        env={**os.environ, **sanitized_env},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if subprocess_check.returncode != 0:
+                        raise AssertionError(
+                            f"Staged `work-progress-runtime` subprocess check failed ({subprocess_check.returncode}):\n"
+                            f"STDOUT:\n{subprocess_check.stdout}\nSTDERR:\n{subprocess_check.stderr}"
                         )
                 finally:
                     sys.argv[0] = old_argv0
@@ -29250,6 +29415,744 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         os.environ.pop("HERDR_PANE_ID", None)
                     else:
                         os.environ["HERDR_PANE_ID"] = old_herdr
+                    if old_pypath is None:
+                        os.environ.pop("PYTHONPATH", None)
+                    else:
+                        os.environ["PYTHONPATH"] = old_pypath
+
+                # Verify cross-session `workspaces/0-*` isolation, child `--reference` exclusion,
+                # retired-vs-active child alert suppression, explicit `auto_resume_on_quota_reset: false`
+                # respect, and `resolve_saved_config` `cache_dir` preservation from `/tmp` cwd.
+                iso_outputs = port_root / "iso-outputs"
+                iso_sibling_cache = port_root / "cache"
+                iso_sibling_cache.mkdir(parents=True, exist_ok=True)
+                outer_cur = iso_outputs / "rsi-current"
+                outer_other = iso_outputs / "rsi-other"
+                cur_ws0 = outer_cur / "workspaces" / "0-shared-baseline"
+                other_ws0 = outer_other / "workspaces" / "0-shared-baseline"
+                cur_ws0.mkdir(parents=True, exist_ok=True)
+                other_ws0.mkdir(parents=True, exist_ok=True)
+                write_private_text(cur_ws0 / "workflow.py", "# current\n")
+                write_private_text(other_ws0 / "workflow.py", "# other\n")
+                write_private_text(
+                    outer_cur / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "rsi-current",
+                            "workflow_name": "rsi-default",
+                            "state": "running",
+                            "auto_resume_on_quota_reset": True,
+                        }
+                    )
+                    + "\n",
+                )
+                cur_pool = ExplorationPool(outer_cur)
+                cur_pool.add(
+                    ExplorationItem(
+                        exploration_id="0",
+                        name="Shared Baseline",
+                        description="Outer #0",
+                        code_workspace_path=str(cur_ws0),
+                        status="mature",
+                    ),
+                    task_revision_number=1,
+                )
+
+                foreign_child = iso_outputs / "foreign-v5"
+                (foreign_child / "runtime").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    foreign_child / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "foreign-v5",
+                            "workflow_name": "task-default",
+                            "workflow_spec": str(other_ws0 / "workflow.py"),
+                            "state": "stopped",
+                            "auto_resume_on_quota_reset": False,
+                            "cache_dir": str(iso_sibling_cache),
+                            "stop_reason": "Model quota reached on explorers/explorer-1 (gemini-4-neon). Resets in 10s.",
+                            "paused_at": time.time() - 120.0,
+                        }
+                    )
+                    + "\n",
+                )
+                retired_child = iso_outputs / "inner-retired"
+                (retired_child / "runtime").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    retired_child / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "inner-retired",
+                            "workflow_name": "task-default",
+                            "workflow_spec": str(cur_ws0 / "workflow.py"),
+                            "state": "failed",
+                            "stop_reason": "old failure before clean_relaunch",
+                        }
+                    )
+                    + "\n",
+                )
+                active_child = iso_outputs / "inner-live"
+                (active_child / "runtime").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    active_child / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "inner-live",
+                            "workflow_name": "task-default",
+                            "workflow_spec": str(cur_ws0 / "workflow.py"),
+                            "state": "running",
+                            "pid": os.getpid(),
+                            "process_created_at": psutil.Process(os.getpid()).create_time(),
+                            "references": [
+                                {"name": "foreign-v5", "directory": str(foreign_child)},
+                            ],
+                        }
+                    )
+                    + "\n",
+                )
+                cur_ckpt = {
+                    "active_inner_session": "inner-live",
+                    "managed_inner_sessions": ["inner-retired", "inner-live"],
+                }
+                cur_items = cur_pool.list()
+                cur_node_sessions = resolve_node_inner_sessions(outer_cur, cur_items, cur_ckpt)
+                cur_summaries = summarize_inner_sessions(
+                    outer_cur, cur_items, cur_ckpt, cur_node_sessions
+                )
+                summary_names = {entry.name for entry in cur_summaries}
+                if "foreign-v5" in summary_names or "inner-live" not in summary_names:
+                    raise AssertionError(
+                        f"Expected foreign `rsi-other/workspaces/0-*` session to stay excluded, got {summary_names}"
+                    )
+                cur_rsi_wf = RsiDefaultWorkflow(
+                    WorkflowConfig(workflow_name="rsi-default"),
+                    outer_cur,
+                )
+                if (
+                    cur_rsi_wf.match_candidate_id_for_workflow_path(
+                        "/remote/outputs/rsi-other/workspaces/0-shared-baseline/workflow.py"
+                    )
+                    is not None
+                ):
+                    raise AssertionError(
+                        "Expected `RsiDefaultWorkflow.match_candidate_id_for_workflow_path` to reject foreign outer session paths."
+                    )
+                alert_res = resolve_pause_alert_targets(
+                    viewed_directory=outer_cur,
+                    root_directory=outer_cur,
+                    is_root_view=True,
+                    viewed_live=True,
+                    root_live=True,
+                    viewed_diagnostic=None,
+                    root_diagnostic=None,
+                    inner_sessions=cur_summaries,
+                    language="zh",
+                )
+                stale_active_ckpt = {
+                    "active_inner_session": "inner-retired",
+                    "managed_inner_sessions": ["inner-retired"],
+                }
+                stale_active_summaries = summarize_inner_sessions(
+                    outer_cur, cur_items, stale_active_ckpt, cur_node_sessions
+                )
+                stale_active_res = resolve_pause_alert_targets(
+                    viewed_directory=outer_cur,
+                    root_directory=outer_cur,
+                    is_root_view=True,
+                    viewed_live=True,
+                    root_live=True,
+                    viewed_diagnostic=None,
+                    root_diagnostic=None,
+                    inner_sessions=stale_active_summaries,
+                    language="zh",
+                )
+                if (
+                    alert_res.global_alert_target is not None
+                    or stale_active_res.global_alert_target is not None
+                ):
+                    raise AssertionError(
+                        f"Expected retired/stale inner sessions not to raise global alert while a live inner session is running: alert_res={alert_res}, stale_active_res={stale_active_res}"
+                    )
+                if (
+                    quota_auto_resume_due_signature(
+                        foreign_child,
+                        fallback_enabled=True,
+                    )
+                    is None
+                ):
+                    raise AssertionError(
+                        "Expected default untouched `auto_resume_on_quota_reset: false` in `workflow.json` to inherit `fallback_enabled=True` for managed inner sessions."
+                    )
+                from forersi.agent_runtimes.usage import SessionUsageSummary
+                from forersi.workflow_runtimes.task_state import TaskBudgets
+
+                shutil.rmtree(active_child, ignore_errors=True)
+                quota_child = iso_outputs / "inner-quota-paused"
+                (quota_child / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    quota_child / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "inner-quota-paused",
+                            "workflow_name": "task-default",
+                            "workflow_spec": str(cur_ws0 / "workflow.py"),
+                            "state": "stopped",
+                            "auto_resume_on_quota_reset": False,
+                            "stop_reason": "Model quota reached on explorers/explorer-1 (gemini-4-carbon). Resets in 30m.",
+                            "paused_at": time.time(),
+                        }
+                    )
+                    + "\n",
+                )
+                from forersi.workflow_runtimes.task import (
+                    AgentTeam,
+                    ExperimentResources,
+                    Resource,
+                    Task,
+                    TaskConstraints,
+                    TaskSubmission,
+                )
+
+                Task(quota_child, auto_start_clock=False).publish_task(
+                    TaskSubmission(
+                        goal="Verify managed child quota inheritance",
+                        constraints=TaskConstraints(
+                            common_constraints={},
+                            resources=Resource(
+                                deployment_resources={},
+                                experiment_resources=ExperimentResources(units={}),
+                            ),
+                            stop_conditions=[],
+                            time_budget=None,
+                        ),
+                        agent_team=AgentTeam(
+                            roles={},
+                            watchdog_interval_seconds=None,
+                            team_comments=[],
+                        ),
+                        environment_variables={},
+                        task_comments=[],
+                    )
+                )
+                paused_ckpt = {
+                    "active_inner_session": "inner-quota-paused",
+                    "managed_inner_sessions": ["inner-quota-paused"],
+                }
+                paused_nodes = resolve_node_inner_sessions(outer_cur, cur_items, paused_ckpt)
+                paused_summaries = summarize_inner_sessions(
+                    outer_cur, cur_items, paused_ckpt, paused_nodes
+                )
+                paused_res = resolve_pause_alert_targets(
+                    viewed_directory=outer_cur,
+                    root_directory=outer_cur,
+                    is_root_view=True,
+                    viewed_live=True,
+                    root_live=True,
+                    viewed_diagnostic=None,
+                    root_diagnostic=None,
+                    inner_sessions=paused_summaries,
+                    language="zh",
+                )
+                if (
+                    paused_res.active_bar_target is None
+                    or not paused_res.active_bar_target.auto_resume_enabled
+                    or build_pause_bar_spec(
+                        paused_res.active_bar_target,
+                        viewed_directory=outer_cur,
+                        viewed_budgets=TaskBudgets(),
+                        viewed_usage=SessionUsageSummary(),
+                        language="zh",
+                    ).autoresume_label
+                    != "✓ 自动续跑"
+                ):
+                    raise AssertionError(
+                        f"Expected managed inner session with untouched `auto_resume_on_quota_reset: false` + `revision null` to inherit outer `✓ 自动续跑` on `#pause-bar`, got {paused_res}"
+                    )
+                set_quota_auto_resume_enabled(quota_child, False)
+                opted_out_res = resolve_pause_alert_targets(
+                    viewed_directory=outer_cur,
+                    root_directory=outer_cur,
+                    is_root_view=True,
+                    viewed_live=True,
+                    root_live=True,
+                    viewed_diagnostic=None,
+                    root_diagnostic=None,
+                    inner_sessions=paused_summaries,
+                    language="zh",
+                )
+                if (
+                    opted_out_res.active_bar_target is None
+                    or opted_out_res.active_bar_target.auto_resume_enabled
+                    or build_pause_bar_spec(
+                        opted_out_res.active_bar_target,
+                        viewed_directory=outer_cur,
+                        viewed_budgets=TaskBudgets(),
+                        viewed_usage=SessionUsageSummary(),
+                        language="zh",
+                    ).autoresume_label
+                    != "○ 自动续跑"
+                ):
+                    raise AssertionError(
+                        f"Expected explicit child opt-out to display `○ 自动续跑` on `#pause-bar`, got {opted_out_res}"
+                    )
+                set_quota_auto_resume_enabled(foreign_child, False)
+                if (
+                    quota_auto_resume_due_signature(
+                        foreign_child,
+                        fallback_enabled=True,
+                    )
+                    is not None
+                ):
+                    raise AssertionError(
+                        "Expected explicit `set_quota_auto_resume_enabled(..., False)` opt-out not to be overridden by `fallback_enabled=True`."
+                    )
+                _, _, _, preserved_cache = WorkflowRunner.resolve_saved_config(
+                    foreign_child / "runtime" / "workflow.json",
+                    WorkflowConfig(workflow_name="task-default"),
+                    set(),
+                    default_cache_dir=None,
+                )
+                reloaded_foreign_rec = json.loads(
+                    (foreign_child / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                )
+                if preserved_cache != iso_sibling_cache.resolve() or reloaded_foreign_rec.get(
+                    "cache_dir"
+                ) != str(iso_sibling_cache):
+                    raise AssertionError(
+                        f"Expected `resolve_saved_config` without `--cache-dir` to preserve `{iso_sibling_cache}`, got resolved={preserved_cache}, record={reloaded_foreign_rec.get('cache_dir')}"
+                    )
+
+                # Verify (1) live legacy `work-progress-pane.pyz` handoff bridge into `work-progress-runtime/`,
+                # (2) pre-revision `auto_resume_configured: true` survival across `WorkflowRunner`
+                # `RUNNING`/`STOPPED` writes and `--ssh` preference sync, and (3) `materialize_cli_session_target`
+                # `cache_dir=None` preserving `<output_root>/../cache` when invoked from `/tmp`.
+                from forersi.sessions.remote_mirror import read_local_workflow_preferences
+                from forersi.sessions.remote_responder import apply_remote_workflow_preferences
+                from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
+                from forersi.workflow_runtimes.run_state import WorkflowState
+                from forersi.workflow_runtimes.session_portability import (
+                    inspect_cli_session_target,
+                    materialize_cli_session_target,
+                )
+
+                bridge_dir = port_root / "bridge-session"
+                bridge_target = bridge_dir / PROGRESS_RUNTIME_DIR_NAME
+                bridge_target.mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    bridge_target / "__main__.py",
+                    "import os, sys; print('BRIDGED_OK', sys.argv[0], sys.argv[1], os.environ.get('PYTHONPATH'))\n",
+                )
+                legacy_pyz_file = bridge_dir / "work-progress-pane.pyz"
+                write_private_text(legacy_pyz_file, "legacy-old-pyz-placeholder")
+                before_pyz_stat = (
+                    legacy_pyz_file.stat().st_mtime_ns,
+                    legacy_pyz_file.stat().st_size,
+                )
+                bridge_legacy_pyz_if_present(bridge_dir, bridge_target)
+                after_pyz_stat = (
+                    legacy_pyz_file.stat().st_mtime_ns,
+                    legacy_pyz_file.stat().st_size,
+                )
+                bridge_legacy_pyz_if_present(bridge_dir, bridge_target)
+                second_pyz_stat = (
+                    legacy_pyz_file.stat().st_mtime_ns,
+                    legacy_pyz_file.stat().st_size,
+                )
+                bridged_proc = subprocess.run(
+                    [sys.executable, "-P", str(legacy_pyz_file), "sess-arg"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if (
+                    before_pyz_stat == after_pyz_stat
+                    or after_pyz_stat != second_pyz_stat
+                    or bridged_proc.returncode != 0
+                    or f"BRIDGED_OK {bridge_target.resolve()} sess-arg {bridge_target.resolve()}"
+                    not in bridged_proc.stdout
+                ):
+                    raise AssertionError(
+                        f"Expected `bridge_legacy_pyz_if_present` to atomically hand off once via `os.execv`, got stats=({before_pyz_stat}, {after_pyz_stat}, {second_pyz_stat}), rc={bridged_proc.returncode}, out={bridged_proc.stdout!r}, err={bridged_proc.stderr!r}"
+                    )
+
+                prerev_sess = iso_outputs / "prerev-optout"
+                prerev_runner = WorkflowRunner(
+                    forersi.TaskDefaultWorkflow,
+                    WorkflowConfig(workflow_name="task-default"),
+                    "prerev-optout",
+                    iso_outputs,
+                    cache_dir=iso_sibling_cache,
+                )
+                prerev_runner.write_session_record(WorkflowState.STOPPED, None)
+                if read_local_workflow_preferences(prerev_sess)[0] is not None:
+                    raise AssertionError(
+                        f"Expected untouched pre-revision session preference to be `None`, got {read_local_workflow_preferences(prerev_sess)}"
+                    )
+                apply_remote_workflow_preferences(
+                    session_name="prerev-optout",
+                    session_directory=prerev_sess,
+                    record_file=prerev_sess / "runtime" / "workflow.json",
+                    command_message={"auto_resume_on_quota_reset": False},
+                )
+                if (
+                    read_local_workflow_preferences(prerev_sess)[0] is not False
+                    or quota_auto_resume_preference(prerev_sess) is not False
+                ):
+                    raise AssertionError(
+                        "Expected `apply_remote_workflow_preferences(..., False)` to persist explicit `False` preference."
+                    )
+                resumed_prerev_runner = WorkflowRunner(
+                    forersi.TaskDefaultWorkflow,
+                    WorkflowConfig(workflow_name="task-default"),
+                    "prerev-optout",
+                    iso_outputs,
+                    cache_dir=iso_sibling_cache,
+                    resume=True,
+                )
+                current_proc = psutil.Process()
+                resumed_prerev_runner.write_session_record(WorkflowState.RUNNING, current_proc)
+                resumed_prerev_runner.write_session_record(WorkflowState.STOPPED, current_proc)
+                resumed_prerev_runner.write_session_record(WorkflowState.STOPPED, None)
+                if quota_auto_resume_preference(prerev_sess) is not False:
+                    raise AssertionError(
+                        "Expected explicit pre-revision `auto_resume_configured: true` opt-out to survive `WorkflowRunner` `RUNNING` -> `STOPPED` transitions."
+                    )
+                standby_prerev_runner = WorkflowRunner(
+                    forersi.TaskDefaultWorkflow,
+                    WorkflowConfig(workflow_name="task-default"),
+                    "prerev-optout",
+                    iso_outputs,
+                    cache_dir=iso_sibling_cache,
+                    resume=True,
+                    standby=True,
+                )
+                standby_prerev_runner.write_session_record(
+                    WorkflowState.STOPPED, current_proc, standby=True
+                )
+                apply_remote_workflow_preferences(
+                    session_name="prerev-optout",
+                    session_directory=prerev_sess,
+                    record_file=prerev_sess / "runtime" / "workflow.json",
+                    command_message={"auto_resume_on_quota_reset": True},
+                )
+                standby_prerev_runner.workflow.standby = False
+                standby_prerev_runner.write_session_record(WorkflowState.RUNNING, current_proc)
+                if quota_auto_resume_preference(prerev_sess) is not True:
+                    raise AssertionError(
+                        "Expected standby-to-RUNNING wake (`activate_running_state`) to preserve pre-revision `auto_resume_on_quota_reset: true` toggle."
+                    )
+                standby_prerev_runner.write_session_record(WorkflowState.STOPPED, None)
+                direct_resume_true = WorkflowRunner(
+                    forersi.TaskDefaultWorkflow,
+                    WorkflowConfig(workflow_name="task-default"),
+                    "prerev-optout",
+                    iso_outputs,
+                    cache_dir=iso_sibling_cache,
+                    resume=True,
+                )
+                direct_resume_true.write_session_record(WorkflowState.RUNNING, current_proc)
+                if quota_auto_resume_preference(prerev_sess) is not True:
+                    raise AssertionError(
+                        "Expected direct `WorkflowRunner(..., resume=True)` construction to hydrate saved `auto_resume_on_quota_reset: true`."
+                    )
+                direct_resume_true.write_session_record(WorkflowState.STOPPED, None)
+                from forersi.workflow_runtimes.quota_recovery import stop_detached_recovery_helpers
+                from forersi.workflow_runtimes.task_pool_workflow import (
+                    commit_coordinator_task_submission,
+                )
+
+                prerev_commit_sess = iso_outputs / "prerev-commit-toggle"
+                prerev_commit_wf = forersi.TaskDefaultWorkflow(
+                    WorkflowConfig(workflow_name="task-default"),
+                    prerev_commit_sess,
+                    cache_directory=iso_sibling_cache,
+                )
+                write_private_text(
+                    prerev_commit_sess / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "prerev-commit-toggle",
+                            "workflow_name": "task-default",
+                            "state": "running",
+                            "auto_resume_on_quota_reset": False,
+                        }
+                    )
+                    + "\n",
+                )
+                apply_remote_workflow_preferences(
+                    session_name="prerev-commit-toggle",
+                    session_directory=prerev_commit_sess,
+                    record_file=prerev_commit_sess / "runtime" / "workflow.json",
+                    command_message={"auto_resume_on_quota_reset": True},
+                )
+                await commit_coordinator_task_submission(
+                    prerev_commit_wf,
+                    TaskSubmission(
+                        goal="Verify pre-revision toggle survives commit_task_declaration",
+                        constraints=TaskConstraints(
+                            common_constraints={},
+                            resources=Resource(
+                                deployment_resources={},
+                                experiment_resources=ExperimentResources(units={}),
+                            ),
+                            stop_conditions=[],
+                            time_budget=None,
+                        ),
+                        agent_team=AgentTeam(
+                            roles={},
+                            elastic_slots=False,
+                            watchdog_interval_seconds=None,
+                            team_comments=[],
+                        ),
+                        environment_variables={},
+                        task_comments=[],
+                    ),
+                    {},
+                )
+                stop_detached_recovery_helpers(prerev_commit_sess)
+                stop_detached_recovery_helpers(prerev_sess)
+                if quota_auto_resume_preference(prerev_commit_sess) is not True:
+                    raise AssertionError(
+                        "Expected pre-revision `auto_resume_on_quota_reset: true` toggle to survive `commit_task_declaration` with `elastic_slots=False`."
+                    )
+
+                # Verify explicit CLI `resume` overrides (`--no-auto-resume-on-quota-reset`,
+                # `--elastic-slots`) survive `write_session_record` even when `revision_1.json`
+                # already exists and budgets are exhausted, without clearing `stop.json`.
+                postrev_sess = iso_outputs / "postrev-cli-override"
+                postrev_runner_init = WorkflowRunner(
+                    forersi.TaskDefaultWorkflow,
+                    WorkflowConfig(
+                        workflow_name="task-default",
+                        auto_resume_on_quota_reset=True,
+                        elastic_slots=False,
+                    ),
+                    "postrev-cli-override",
+                    iso_outputs,
+                    cache_dir=iso_sibling_cache,
+                    auto_resume_configured=True,
+                )
+                postrev_task = postrev_runner_init.workflow.task
+                postrev_task.publish_task(
+                    TaskSubmission(
+                        goal="Verify post-revision CLI resume overrides",
+                        constraints=TaskConstraints(
+                            common_constraints={},
+                            resources=Resource(
+                                deployment_resources={},
+                                experiment_resources=ExperimentResources(units={}),
+                            ),
+                            stop_conditions=[],
+                            time_budget=None,
+                            cost_budget=1.0,
+                            auto_resume_on_quota_reset=True,
+                        ),
+                        agent_team=AgentTeam(
+                            roles={},
+                            elastic_slots=False,
+                            watchdog_interval_seconds=None,
+                            team_comments=[],
+                        ),
+                        environment_variables={},
+                        task_comments=[],
+                    )
+                )
+                postrev_task.sync_usage(total_tokens=5000, cost_usd=2.5)
+                postrev_task.record_operator_stop("pause before override")
+                postrev_runner_init.write_session_record(WorkflowState.STOPPED, None)
+                postrev_resumed = WorkflowRunner(
+                    forersi.TaskDefaultWorkflow,
+                    WorkflowConfig(
+                        workflow_name="task-default",
+                        auto_resume_on_quota_reset=False,
+                        elastic_slots=True,
+                    ),
+                    "postrev-cli-override",
+                    iso_outputs,
+                    cache_dir=iso_sibling_cache,
+                    resume=True,
+                    auto_resume_configured=True,
+                    elastic_slots_configured=True,
+                )
+                postrev_resumed.write_session_record(WorkflowState.RUNNING, current_proc)
+                postrev_resumed.write_session_record(WorkflowState.STOPPED, None)
+                stop_detached_recovery_helpers(postrev_sess)
+                postrev_rec = json.loads(
+                    (postrev_sess / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                )
+                reloaded_postrev_task = Task(postrev_sess, auto_start_clock=False)
+                latest_postrev = reloaded_postrev_task.current_task
+                if (
+                    latest_postrev is None
+                    or latest_postrev.revision_number != 2
+                    or latest_postrev.task_submission.constraints.auto_resume_on_quota_reset
+                    is not False
+                    or latest_postrev.task_submission.agent_team.elastic_slots is not True
+                    or postrev_rec.get("auto_resume_on_quota_reset") is not False
+                    or postrev_rec.get("elastic_slots") is not True
+                    or quota_auto_resume_preference(postrev_sess) is not False
+                    or reloaded_postrev_task.recorded_stop is None
+                ):
+                    raise AssertionError(
+                        f"Expected CLI resume overrides to persist across `revision_2.json` and `workflow.json` without clearing `stop.json`, got rev={latest_postrev}, rec={postrev_rec}, stop={reloaded_postrev_task.recorded_stop}"
+                    )
+
+                # Verify (a) `summarize_inner_sessions` restricts `actionable=True` to
+                # `managed_inner_sessions[-1]` when `active_inner_session` is unset (and marks
+                # unmanaged candidates non-actionable on fresh RSI checkpoints), and
+                # (b) `resolve_pause_alert_targets` suppresses child alerts when the outer root
+                # session is completed or operator-paused.
+                from forersi.ui.tui.work_progress.i18n import summarize_pause_reason
+                from forersi.ui.tui.work_progress.pause_recovery import resolve_pause_alert_targets
+                from forersi.ui.tui.work_progress.subworkflow_sessions import (
+                    NodeInnerSession,
+                    summarize_inner_sessions,
+                )
+
+                managed_order_root = iso_outputs / "rsi-managed-order"
+                retired_v1_dir = iso_outputs / "inner-retired-v1"
+                current_v2_dir = iso_outputs / "inner-current-v2"
+                unmanaged_cand_dir = iso_outputs / "inner-unmanaged-cand"
+                for child_d, child_reason in (
+                    (
+                        retired_v1_dir,
+                        "Model quota or billing limit reached on explorers/explorer-1 (gemini-4-neon): Resets in 1s.",
+                    ),
+                    (
+                        current_v2_dir,
+                        "Model quota or billing limit reached on explorers/explorer-1 (gemini-4-carbon): Resets in 2h.",
+                    ),
+                    (unmanaged_cand_dir, "Runtime crash in unmanaged candidate"),
+                ):
+                    (child_d / "runtime").mkdir(parents=True, exist_ok=True)
+                    write_private_text(
+                        child_d / "runtime" / "workflow.json",
+                        json.dumps(
+                            {
+                                "session_name": child_d.name,
+                                "workflow_name": "task-default",
+                                "state": "stopped",
+                                "stop_reason": child_reason,
+                                "paused_at": 1000.0,
+                            }
+                        )
+                        + "\n",
+                    )
+                (managed_order_root / "runtime").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    managed_order_root / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": managed_order_root.name,
+                            "workflow_name": "rsi-default",
+                            "state": "stopped",
+                        }
+                    )
+                    + "\n",
+                )
+                managed_summaries = summarize_inner_sessions(
+                    managed_order_root,
+                    (),
+                    {
+                        "active_inner_session": None,
+                        "managed_inner_sessions": ["inner-retired-v1", "inner-current-v2"],
+                    },
+                    {},
+                    discovered_subworkflows=(),
+                )
+                actionable_by_name = {entry.name: entry.actionable for entry in managed_summaries}
+                if actionable_by_name != {
+                    "inner-retired-v1": False,
+                    "inner-current-v2": True,
+                }:
+                    raise AssertionError(
+                        f"Expected only `managed_inner_sessions[-1]` (`inner-current-v2`) to be actionable, got {actionable_by_name}"
+                    )
+                fresh_rsi_summaries = summarize_inner_sessions(
+                    managed_order_root,
+                    (),
+                    {
+                        "active_inner_session": None,
+                        "managed_inner_sessions": [],
+                        "candidate_inner_sessions": {"1": "inner-unmanaged-cand"},
+                    },
+                    {
+                        "1": (
+                            NodeInnerSession(
+                                name="inner-unmanaged-cand",
+                                directory=unmanaged_cand_dir,
+                                state="stopped",
+                            ),
+                        )
+                    },
+                    discovered_subworkflows=(),
+                )
+                if not fresh_rsi_summaries or any(
+                    entry.actionable for entry in fresh_rsi_summaries
+                ):
+                    raise AssertionError(
+                        f"Expected unmanaged candidate inner session on fresh RSI checkpoint to be non-actionable, got {fresh_rsi_summaries}"
+                    )
+                operator_root_diag = summarize_pause_reason(
+                    state_value="stopped",
+                    stop_reason=None,
+                    task_stop_cause="operator",
+                    task_stop_reason="Stopped by user request: terminate",
+                    language="zh",
+                )
+                suppressed_resolution = resolve_pause_alert_targets(
+                    viewed_directory=managed_order_root,
+                    root_directory=managed_order_root,
+                    is_root_view=True,
+                    viewed_live=False,
+                    root_live=False,
+                    viewed_diagnostic=operator_root_diag,
+                    root_diagnostic=operator_root_diag,
+                    inner_sessions=managed_summaries,
+                    language="zh",
+                )
+                if (
+                    suppressed_resolution.global_alert_target is not None
+                    or suppressed_resolution.child_target is not None
+                    or suppressed_resolution.active_bar_target is not None
+                ):
+                    raise AssertionError(
+                        f"Expected finalized/operator-stopped root session to suppress child pause alerts, got {suppressed_resolution}"
+                    )
+
+                reloc_cli_sess = iso_outputs / "cli-materialize-cache"
+                (reloc_cli_sess / "runtime").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    reloc_cli_sess / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "old-foreign-name",
+                            "workflow_name": "task-default",
+                            "cache_dir": "/foreign/nonexistent/cache-path",
+                            "state": "stopped",
+                        }
+                    )
+                    + "\n",
+                )
+                prev_cwd_probe = Path.cwd()
+                os.chdir(tempfile.gettempdir())
+                try:
+                    inspected_cli = inspect_cli_session_target(
+                        str(reloc_cli_sess),
+                        iso_outputs,
+                        explicit_output_dir=True,
+                        allow_new_directory=False,
+                    )
+                    materialize_cli_session_target(inspected_cli, cache_dir=None)
+                finally:
+                    os.chdir(prev_cwd_probe)
+                reloc_cli_rec = json.loads(
+                    (reloc_cli_sess / "runtime" / "workflow.json").read_text(encoding="utf-8")
+                )
+                if reloc_cli_rec.get("cache_dir") != str(iso_sibling_cache.resolve()):
+                    raise AssertionError(
+                        f"Expected `materialize_cli_session_target(..., cache_dir=None)` from `/tmp` to adopt sibling `{iso_sibling_cache}`, got {reloc_cli_rec.get('cache_dir')!r}"
+                    )
 
                 # End-to-end cross-machine direct folder copy -> `provision_workspace_from_parent`
                 # verification across BOTH (A) in-session dangling Git worktree `#0` and

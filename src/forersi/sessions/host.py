@@ -92,10 +92,11 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
                 f"Session {name!r} already exists; use 'forersi resume' or choose a new session name."
             )
         validate_workflow_spec(config.workflow.workflow_name)
+        supplied_options = supplied_option_names(arguments)
         WorkflowRunner.resolve_reference_sessions(
             config.workflow.references,
             config.output_dir,
-            cache_dir=config.cache_dir,
+            cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
         )
         snapshot = await ensure_unused_terminal_session(name)
 
@@ -216,7 +217,7 @@ async def resume_existing_workflow(
         rebase_relocated_session_directory(
             session_dir,
             output_dir=config.output_dir,
-            cache_dir=config.cache_dir,
+            cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
         )
         record = WorkflowRunner.session_record_path(config.output_dir, name)
         session = WorkflowRunner.read_workflow_session(session_dir)
@@ -244,7 +245,10 @@ async def resume_existing_workflow(
             return True
 
         _, workflow_spec, merged_workflow, resolved_cache = WorkflowRunner.resolve_saved_config(
-            record, config.workflow, supplied_options, default_cache_dir=config.cache_dir
+            record,
+            config.workflow,
+            supplied_options,
+            default_cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
         )
         config.workflow = merged_workflow
         config.cache_dir = resolved_cache
@@ -425,11 +429,10 @@ async def start_interactive_host(
     log_path = (config.logging.file or WorkflowRunner.host_log_path(session_dir)).expanduser()
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     boot_log_path = log_path.with_name(".workflow-boot.log")
-    from forersi.ui.tui.tui_runner import sanitized_terminal_env
+    from forersi.workflow_runtimes.quota_recovery import detached_recovery_process_env
 
-    host_env = sanitized_terminal_env(
+    host_env = detached_recovery_process_env(
         extra={HOST_CONFIG_ENV_VAR: serialize_host_config(config)},
-        strip_forersi_pane=True,
     )
     with boot_log_path.open("wb") as boot_diagnostics:
         host = subprocess.Popen(
@@ -538,8 +541,12 @@ async def run_interactive_host(
     arguments: Sequence[str],
 ) -> None:
     """Run or resume the selected workflow inside `workspace_id` from the detached host subprocess."""
+    from forersi.ui.tui.work_progress.work_progress_runtime import (
+        consume_staged_runtime_pythonpath,
+    )
     from forersi.workflow_runtimes.loader import create_workflow_runner
 
+    consume_staged_runtime_pythonpath()
     serialized_config = os.environ.pop(HOST_CONFIG_ENV_VAR, None)
     if not serialized_config:
         raise RuntimeError(f"Missing {HOST_CONFIG_ENV_VAR} in detached workflow host.")
@@ -556,15 +563,22 @@ async def run_interactive_host(
     with suppress(OSError), open(os.devnull, "wb") as null_stream:
         os.dup2(null_stream.fileno(), 2)
     setup_logging(config.logging, interactive_log=WorkflowRunner.host_log_path(session_dir))
+    supplied_options = supplied_option_names(arguments)
+    explicit_auto_resume = bool(
+        {"--auto-resume-on-quota-reset", "--no-auto-resume-on-quota-reset"} & supplied_options
+    )
+    explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied_options)
     resume = mode in ("resume", "standby")
     if resume:
         if (saved_session := WorkflowRunner.read_workflow_session(session_dir)) is not None:
             saved_wd = saved_session.get("working_directory")
             if isinstance(saved_wd, str) and Path(saved_wd).is_dir():
                 os.chdir(saved_wd)
-        supplied_options = supplied_option_names(arguments)
         _, _, config.workflow, config.cache_dir = WorkflowRunner.resolve_saved_config(
-            record, config.workflow, supplied_options, default_cache_dir=config.cache_dir
+            record,
+            config.workflow,
+            supplied_options,
+            default_cache_dir=config.cache_dir if "--cache-dir" in supplied_options else None,
         )
     elif (task := config.workflow.task) is not None:
         from forersi.workflow_runtimes.starter_tasks import (
@@ -588,6 +602,8 @@ async def run_interactive_host(
                 config,
                 resume=current_resume,
                 standby=current_standby,
+                auto_resume_configured=explicit_auto_resume,
+                elastic_slots_configured=explicit_elastic_slots,
             )
             outcome = await runner.run(workspace_id)
             if (
@@ -610,6 +626,8 @@ async def run_interactive_host(
                 break
             current_resume = True
             current_standby = True
+            explicit_auto_resume = False
+            explicit_elastic_slots = False
     except BaseException:
         logger.exception("Unhandled exception in detached workflow host for {!r}", config.session)
         raise

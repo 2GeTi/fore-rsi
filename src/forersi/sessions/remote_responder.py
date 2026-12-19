@@ -1042,11 +1042,12 @@ def apply_remote_workflow_preferences(
     auto_resume_changed = False
     changed = False
     if parsed_record:
-        if (
-            isinstance(auto_resume, bool)
-            and parsed_record.get("auto_resume_on_quota_reset") != auto_resume
+        if isinstance(auto_resume, bool) and (
+            parsed_record.get("auto_resume_on_quota_reset") != auto_resume
+            or not parsed_record.get("auto_resume_configured")
         ):
             parsed_record["auto_resume_on_quota_reset"] = auto_resume
+            parsed_record["auto_resume_configured"] = True
             auto_resume_changed = True
             changed = True
         if (

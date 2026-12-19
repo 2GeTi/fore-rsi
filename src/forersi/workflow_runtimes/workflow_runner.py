@@ -88,6 +88,8 @@ class WorkflowRunner:
         shared_tool_mcp_host: "ToolMcpHost | None" = None,
         parent_node_id: str | None = None,
         override_references: bool = False,
+        auto_resume_configured: bool = False,
+        elastic_slots_configured: bool = False,
     ) -> None:
         """Bind `<output_dir>/<session_name>/runtime/workflow.json` and instantiate `workflow_class`."""
         self.session_name = (
@@ -98,6 +100,10 @@ class WorkflowRunner:
         self.resume = resume
         self.prior_state: WorkflowState | None = None
         self.workflow_spec = workflow_spec or workflow_config.workflow_name
+        self.auto_resume_configured = auto_resume_configured or bool(
+            workflow_config.auto_resume_on_quota_reset
+        )
+        self.initial_record_written = False
         self.owns_mcp_host = shared_tool_mcp_host is None
         self.parent_node_id = (
             parent_node_id.strip() if parent_node_id and parent_node_id.strip() else None
@@ -132,6 +138,16 @@ class WorkflowRunner:
                 cache_dir=cache_dir,
             )
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
+            if bool(record.get("auto_resume_configured")):
+                self.auto_resume_configured = True
+            if not auto_resume_configured and isinstance(
+                record.get("auto_resume_on_quota_reset"), bool
+            ):
+                workflow_config.auto_resume_on_quota_reset = bool(
+                    record["auto_resume_on_quota_reset"]
+                )
+            if not elastic_slots_configured and isinstance(record.get("elastic_slots"), bool):
+                workflow_config.elastic_slots = bool(record["elastic_slots"])
             if override_references and workflow_config.references:
                 self.reference_sessions = self.resolve_reference_sessions(
                     workflow_config.references,
@@ -197,27 +213,28 @@ class WorkflowRunner:
             from forersi.workflow_runtimes.task import Task
 
             task_store = getattr(self.workflow, "task", None)
-            if (
-                isinstance(task_store, Task)
-                and (current_revision := task_store.current_task) is not None
-            ):
-                saved_auto = record.get("auto_resume_on_quota_reset")
-                if (
-                    saved_auto != workflow_config.auto_resume_on_quota_reset
-                    and current_revision.task_submission.constraints.auto_resume_on_quota_reset
-                    != workflow_config.auto_resume_on_quota_reset
-                ):
-                    task_store.publish_task(
-                        current_revision.task_submission.model_copy(
-                            update={
-                                "constraints": current_revision.task_submission.constraints.model_copy(
-                                    update={
-                                        "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset
-                                    }
-                                )
-                            }
-                        ),
-                        allow_clear_stop=True,
+            if isinstance(task_store, Task) and task_store.current_task is not None:
+                sync_auto = (
+                    workflow_config.auto_resume_on_quota_reset
+                    if (
+                        auto_resume_configured
+                        or record.get("auto_resume_on_quota_reset")
+                        != workflow_config.auto_resume_on_quota_reset
+                    )
+                    else None
+                )
+                sync_elastic = (
+                    workflow_config.elastic_slots
+                    if (
+                        elastic_slots_configured
+                        or record.get("elastic_slots") != workflow_config.elastic_slots
+                    )
+                    else None
+                )
+                if sync_auto is not None or sync_elastic is not None:
+                    task_store.update_runtime_preferences(
+                        auto_resume_on_quota_reset=sync_auto,
+                        elastic_slots=sync_elastic,
                     )
         self.workflow.prior_state = self.prior_state
         if standby and isinstance(saved_reason, str) and saved_reason:
@@ -810,10 +827,15 @@ class WorkflowRunner:
                 if candidate_task.is_file()
                 else rebase_task_file_path(saved_task, session_root=session_root)
             )
+        sibling_cache = (sibling_output_dir.parent / "cache").resolve()
         fallback_cache = (
             default_cache_dir.resolve()
             if default_cache_dir is not None
-            else resolve_project_path(Path("./cache"))
+            else (
+                sibling_cache
+                if is_directory_usable_for_cache(str(sibling_cache))
+                else resolve_project_path(Path("./cache"))
+            )
         )
         saved_cache = record.get("cache_dir")
         resolved_cache = fallback_cache
@@ -1389,19 +1411,32 @@ class WorkflowRunner:
                 if revision_elastic is not None:
                     workflow_config.elastic_slots = bool(revision_elastic)
 
+        if has_revision_auto_resume or workflow_config.auto_resume_on_quota_reset:
+            self.auto_resume_configured = True
+
         prior_paused_at: float | None = None
-        if state != WorkflowState.RUNNING and self.record_path.is_file():
+        if self.record_path.is_file():
             with suppress(OSError, UnicodeError, json.JSONDecodeError):
                 prior_stat = self.record_path.stat()
                 prior_raw = json.loads(self.record_path.read_text(encoding="utf-8"))
                 if isinstance(prior_raw, dict):
+                    prior_configured = bool(prior_raw.get("auto_resume_configured"))
+                    if prior_configured:
+                        self.auto_resume_configured = True
                     if not has_revision_auto_resume and (
-                        standby or process is None or self.workflow.standby
+                        standby
+                        or process is None
+                        or self.workflow.standby
+                        or (self.initial_record_written and prior_configured)
+                        or (state != WorkflowState.RUNNING and prior_configured)
                     ):
                         saved_auto_resume = prior_raw.get("auto_resume_on_quota_reset")
                         if isinstance(saved_auto_resume, bool):
                             workflow_config.auto_resume_on_quota_reset = saved_auto_resume
-                    if str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value:
+                    if (
+                        state != WorkflowState.RUNNING
+                        and str(prior_raw.get("state") or "") != WorkflowState.RUNNING.value
+                    ):
                         saved_paused_at = prior_raw.get("paused_at")
                         if (
                             isinstance(saved_paused_at, int | float)
@@ -1428,6 +1463,8 @@ class WorkflowRunner:
             "working_directory": str(self.working_directory),
             "state": state,
         }
+        if self.auto_resume_configured:
+            record["auto_resume_configured"] = True
         if self.parent_node_id is not None:
             record["parent_node_id"] = self.parent_node_id
         if self.reference_sessions:
@@ -1453,6 +1490,7 @@ class WorkflowRunner:
             record["pid"] = process.pid
             record["process_created_at"] = process_create_time(process)
         write_private_text(self.record_path, json.dumps(record, indent=2) + "\n")
+        self.initial_record_written = True
         snapshot_portable_session_assets(
             self.session_dir,
             task_path=workflow_config.task,

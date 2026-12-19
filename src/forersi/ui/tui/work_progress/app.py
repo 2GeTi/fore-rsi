@@ -7,7 +7,6 @@ import asyncio
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -68,11 +67,12 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeEntry,
 )
 from forersi.workflow_runtimes.quota_recovery import (
+    effective_quota_auto_resume_enabled,
     is_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
     read_saved_paused_at_epoch,
+    set_quota_auto_resume_enabled,
     spawn_detached_session_resume,
-    toggle_quota_auto_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
@@ -137,7 +137,11 @@ from .subworkflow_sessions import (
     resolve_node_inner_sessions,
     summarize_inner_sessions,
 )
-from .work_progress_runtime import installed_ui_package_mtime_ns
+from .work_progress_runtime import (
+    installed_ui_package_mtime_ns,
+    progress_runtime_stamp_path,
+    resolve_active_progress_runtime,
+)
 
 __all__ = [
     "WorkProgressApp",
@@ -375,10 +379,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.active_graph_mode: Literal["exploration", "team", "charts"] = "exploration"
         self.user_selected_graph_tab = False
         self.graph_tabs_ready = False
-        self.entry_archive_path = (
-            Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0].endswith(".pyz") else None
+        self.entry_archive_path = resolve_active_progress_runtime()
+        self.entry_archive_sig = file_stat_signature(
+            progress_runtime_stamp_path(self.entry_archive_path)
         )
-        self.entry_archive_sig = file_stat_signature(self.entry_archive_path)
         self.ui_package_mtime_ns = installed_ui_package_mtime_ns()
         self.pool = ExplorationPool(self.session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
@@ -848,9 +852,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.call_later(self.refresh_items)
 
     def check_runtime_reload(self) -> bool:
-        """Exit with `'reload'` immediately when the `.pyz` archive or UI package upgraded on disk."""
+        """Exit with `'reload'` immediately when the staged runtime or UI package upgraded on disk."""
         if self.entry_archive_path is not None:
-            archive_sig = file_stat_signature(self.entry_archive_path)
+            archive_sig = file_stat_signature(progress_runtime_stamp_path(self.entry_archive_path))
             if archive_sig is not None and archive_sig != self.entry_archive_sig:
                 self.exit("reload")
                 return True
@@ -1153,25 +1157,33 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self.is_root_view:
                 changed = True
 
+        root_allows_child_auto_resume = self.root_task_stop is None and (
+            self.root_workflow_state == WorkflowState.RUNNING
+            or (
+                self.root_workflow_state == WorkflowState.STOPPED
+                and root_diag is not None
+                and root_diag.kind == "quota"
+            )
+        )
         if (
             self.stopping_mode is None
             and inside_forersi_pane()
             and self.root_inner_sessions
-            and self.root_workflow_state in (WorkflowState.RUNNING, WorkflowState.STOPPED)
+            and root_allows_child_auto_resume
         ):
             subwf_root = (
                 self.root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
             ).resolve()
             root_auto_resume = is_quota_auto_resume_enabled(self.root_session_directory)
             for child in self.root_inner_sessions:
-                if child.live or child.state != WorkflowState.STOPPED.value:
+                if not child.actionable or child.live or child.state != WorkflowState.STOPPED.value:
                     continue
                 child_dir = child.directory.resolve()
                 if child_dir.parent == subwf_root:
                     continue
                 due_sig = quota_auto_resume_due_signature(
                     child_dir,
-                    fallback_enabled=root_auto_resume,
+                    fallback_enabled=root_auto_resume and child.managed,
                 )
                 if (
                     due_sig is not None
@@ -1194,7 +1206,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.presence_poll_tick >= 3:
             self.presence_poll_tick = 0
             await self.sync_terminal_client_presence()
-        if self.root_inner_sessions or self.inner_panes.has_mounted_panes:
+        if (
+            self.root_inner_sessions
+            or self.inner_panes.has_mounted_panes
+            or not self.inner_panes.reconciled_server_panes
+        ):
             await self.sync_inner_session_sidebar_panes()
         if self.details_visible:
             await self.details.refresh_file()
@@ -1849,13 +1865,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 task_stop_reason=task_stop.reason if task_stop is not None else None,
                 language=self.language,
                 paused_at_epoch=read_saved_paused_at_epoch(active_target),
-                auto_resume_enabled=is_quota_auto_resume_enabled(active_target),
+                auto_resume_enabled=self.effective_session_auto_resume(active_target),
             )
             target_notices = ()
+        is_managed_target = any(
+            entry.managed and entry.directory.resolve() == active_target.resolve()
+            for entry in self.root_inner_sessions
+        )
         modal = BudgetHarnessModal(
             session_directory=active_target,
             root_session_directory=self.root_session_directory,
             child_session_directories=[s.directory for s in self.root_inner_sessions],
+            fallback_auto_resume=is_managed_target
+            and is_quota_auto_resume_enabled(self.root_session_directory),
             output_dir=self.root_session_directory.parent,
             language=self.language,
             usage_summary=target_usage,
@@ -1920,7 +1942,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if target is not None
             else self.session_directory.resolve()
         )
-        toggle_quota_auto_resume(target_directory)
+        current_enabled = (
+            target.auto_resume_enabled
+            if target is not None
+            else self.effective_session_auto_resume(target_directory)
+        )
+        set_quota_auto_resume_enabled(target_directory, not current_enabled)
         self.show_session_status()
 
     @on(Button.Pressed, "#pause-btn-settings")
@@ -1956,6 +1983,21 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Resume either the root interactive session or the currently viewed detached inner session."""
         await self.resume_target_session(self.session_directory)
 
+    def effective_session_auto_resume(self, target_directory: Path) -> bool:
+        """Return effective `auto_resume_on_quota_reset` for `target_directory`, including outer RSI inheritance."""
+        resolved_target = target_directory.resolve()
+        root_auto = is_quota_auto_resume_enabled(self.root_session_directory)
+        if resolved_target == self.root_session_directory.resolve():
+            return root_auto
+        is_managed_child = any(
+            entry.managed and entry.directory.resolve() == resolved_target
+            for entry in self.root_inner_sessions
+        )
+        return effective_quota_auto_resume_enabled(
+            resolved_target,
+            fallback_enabled=root_auto and is_managed_child,
+        )
+
     def current_pause_diagnostic(self) -> PauseDiagnostic | None:
         """Return localized pause/stop diagnosis for the currently viewed session."""
         paused_at = read_saved_paused_at_epoch(self.session_directory)
@@ -1968,7 +2010,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             task_stop_reason=self.task_stop.reason if self.task_stop is not None else None,
             language=self.language,
             paused_at_epoch=paused_at,
-            auto_resume_enabled=is_quota_auto_resume_enabled(self.session_directory),
+            auto_resume_enabled=self.effective_session_auto_resume(self.session_directory),
         )
 
     def root_pause_diagnostic(self) -> PauseDiagnostic | None:
@@ -1996,6 +2038,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
             and self.effective_root_task_stop is None
         )
+        root_auto = is_quota_auto_resume_enabled(self.root_session_directory)
+        viewed_auto = (
+            root_auto
+            if self.is_root_view
+            else self.effective_session_auto_resume(self.session_directory)
+        )
         return resolve_pause_alert_targets(
             viewed_directory=self.session_directory,
             root_directory=self.root_session_directory,
@@ -2006,6 +2054,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             root_diagnostic=self.root_pause_diagnostic(),
             inner_sessions=self.root_inner_sessions,
             language=self.language,
+            viewed_auto_resume=viewed_auto,
+            root_auto_resume=root_auto,
         )
 
     async def action_show_cost(self) -> None:
@@ -2085,11 +2135,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         resolved = self.resolve_pause_alerts() if resolution is None else resolution
         return resolve_sidebar_budget_attention(
             root_diag=self.root_pause_diagnostic(),
-            current_diag=self.current_pause_diagnostic(),
             child_diag=resolved.child_target.diagnostic
             if resolved.child_target is not None
             else None,
-            quota_notices=self.team_snapshot.quota_notices,
+            quota_notices=self.team_snapshot.quota_notices if self.show_live_progress else (),
         )
 
     async def sync_sidebar_resume_metadata(self) -> None:
@@ -2284,7 +2333,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         pause_bar = self.query_one("#pause-bar", Horizontal)
         if pause_diag is not None:
             target = (
-                PauseAlertTarget(self.session_directory, pause_diag, is_delegated=False)
+                PauseAlertTarget(
+                    self.session_directory,
+                    pause_diag,
+                    is_delegated=False,
+                    auto_resume_enabled=self.effective_session_auto_resume(self.session_directory),
+                )
                 if pause_diag.kind in ACTIONABLE_PAUSE_KINDS
                 else None
             )

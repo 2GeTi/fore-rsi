@@ -255,6 +255,8 @@ def create_workflow_runner(
     *,
     resume: bool = False,
     standby: bool = False,
+    auto_resume_configured: bool = False,
+    elastic_slots_configured: bool = False,
 ) -> WorkflowRunner:
     """Resolve `config.workflow.workflow_name` and build the session's `WorkflowRunner`.
 
@@ -274,6 +276,8 @@ def create_workflow_runner(
         resume=resume,
         standby=standby,
         workflow_spec=canonical,
+        auto_resume_configured=auto_resume_configured,
+        elastic_slots_configured=elastic_slots_configured,
     )
 
 

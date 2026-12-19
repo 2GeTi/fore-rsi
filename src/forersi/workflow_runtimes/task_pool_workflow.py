@@ -491,7 +491,14 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
         await self.apply_saved_task_quotas(revision)
-        sync_live_session_record_flags(self)
+        has_revision_auto_resume = (
+            revision.task_submission.constraints.auto_resume_on_quota_reset is not None
+        )
+        sync_live_session_record_flags(
+            self,
+            sync_auto_resume=has_revision_auto_resume,
+            auto_resume_configured=has_revision_auto_resume,
+        )
         self.request_report_refresh()
 
     def extra_prompt_context(self) -> dict[str, Any]:
@@ -1370,18 +1377,32 @@ async def commit_coordinator_task_submission(
     before_backend_check: Callable[[], None] | None = None,
 ) -> tuple[TaskRevision | None, TaskRevision]:
     """Validate pricing, custom pre-checks, and backend auth, then commit quotas and `TaskRevision`."""
-    if (
-        workflow.task.current_task is None
-        and workflow.config.auto_resume_on_quota_reset
-        and not task_submission.constraints.auto_resume_on_quota_reset
-    ):
-        task_submission = task_submission.model_copy(
-            update={
-                "constraints": task_submission.constraints.model_copy(
-                    update={"auto_resume_on_quota_reset": True}
+    # Break import cycle with quota_recovery -> workflow_runtimes.
+    from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
+
+    if workflow.task.current_task is None:
+        disk_auto_resume = quota_auto_resume_preference(workflow.session_directory)
+        if disk_auto_resume is not None:
+            workflow.config.auto_resume_on_quota_reset = disk_auto_resume
+            if task_submission.constraints.auto_resume_on_quota_reset is None:
+                task_submission = task_submission.model_copy(
+                    update={
+                        "constraints": task_submission.constraints.model_copy(
+                            update={"auto_resume_on_quota_reset": disk_auto_resume}
+                        )
+                    }
                 )
-            }
-        )
+        elif (
+            workflow.config.auto_resume_on_quota_reset
+            and task_submission.constraints.auto_resume_on_quota_reset is None
+        ):
+            task_submission = task_submission.model_copy(
+                update={
+                    "constraints": task_submission.constraints.model_copy(
+                        update={"auto_resume_on_quota_reset": True}
+                    )
+                }
+            )
     usage_summary = workflow.collect_usage()
     workflow.task.sync_usage(
         total_tokens=usage_summary.total.total_tokens,
@@ -1425,17 +1446,21 @@ async def commit_coordinator_task_submission(
             )
             workflow.subworkflow_reparse_task = False
             workflow.can_clear_task_stop = False
-            if task_submission.constraints.auto_resume_on_quota_reset is not None:
+            has_submission_auto_resume = (
+                task_submission.constraints.auto_resume_on_quota_reset is not None
+            )
+            if has_submission_auto_resume:
                 workflow.config.auto_resume_on_quota_reset = bool(
                     task_submission.constraints.auto_resume_on_quota_reset
                 )
             if team.elastic_slots is not None:
                 workflow.config.elastic_slots = bool(team.elastic_slots)
-            if (
-                task_submission.constraints.auto_resume_on_quota_reset is not None
-                or team.elastic_slots is not None
-            ):
-                sync_live_session_record_flags(workflow)
+            if has_submission_auto_resume or team.elastic_slots is not None:
+                sync_live_session_record_flags(
+                    workflow,
+                    sync_auto_resume=has_submission_auto_resume,
+                    auto_resume_configured=has_submission_auto_resume,
+                )
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
     record_task_submission_intent(workflow.session_directory, previous, revision)
@@ -1649,7 +1674,12 @@ def coordinator_prompts_path(session_directory: Path) -> Path:
     return WorkflowRunner.runtime_directory(session_directory) / COORDINATOR_PROMPTS_FILENAME
 
 
-def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
+def sync_live_session_record_flags(
+    workflow: TaskPoolWorkflow,
+    *,
+    sync_auto_resume: bool = True,
+    auto_resume_configured: bool = False,
+) -> None:
     """Persist `auto_resume_on_quota_reset` and `elastic_slots` into `runtime/workflow.json` and sync helpers."""
     # Break import cycle with quota_recovery -> workflow_runtimes.
     from forersi.workflow_runtimes.quota_recovery import (
@@ -1667,14 +1697,20 @@ def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
             payload = json.loads(record_path.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
                 changed = False
-                if (
-                    payload.get("auto_resume_on_quota_reset")
-                    != workflow.config.auto_resume_on_quota_reset
-                ):
-                    payload["auto_resume_on_quota_reset"] = (
-                        workflow.config.auto_resume_on_quota_reset
-                    )
-                    changed = True
+                if sync_auto_resume:
+                    if (
+                        payload.get("auto_resume_on_quota_reset")
+                        != workflow.config.auto_resume_on_quota_reset
+                    ):
+                        payload["auto_resume_on_quota_reset"] = (
+                            workflow.config.auto_resume_on_quota_reset
+                        )
+                        changed = True
+                    if (
+                        auto_resume_configured or workflow.config.auto_resume_on_quota_reset
+                    ) and not payload.get("auto_resume_configured"):
+                        payload["auto_resume_configured"] = True
+                        changed = True
                 if payload.get("elastic_slots") != workflow.config.elastic_slots:
                     payload["elastic_slots"] = workflow.config.elastic_slots
                     changed = True
@@ -1689,10 +1725,14 @@ def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
                             record_path,
                             ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
                         )
-    if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
-        spawn_detached_host_guardian(workflow.session_directory.name, workflow.session_directory)
-    elif not workflow.config.auto_resume_on_quota_reset:
-        stop_detached_recovery_helpers(workflow.session_directory)
+    if sync_auto_resume:
+        if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
+            spawn_detached_host_guardian(
+                workflow.session_directory.name,
+                workflow.session_directory,
+            )
+        elif not workflow.config.auto_resume_on_quota_reset:
+            stop_detached_recovery_helpers(workflow.session_directory)
 
 
 def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:

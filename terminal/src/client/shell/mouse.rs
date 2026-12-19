@@ -96,14 +96,23 @@ impl ClientShellState {
                 .as_deref()
                 .is_some_and(super::render::sidebar_fore_rsi::global_alert_uses_view_request);
             if uses_view_req {
+                let alert_kind = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(super::render::sidebar_fore_rsi::active_alert_kind_token)
+                    .unwrap_or("")
+                    .to_owned();
                 if let Some((_, root_dir)) = self
                     .snapshot
                     .as_deref()
                     .and_then(super::render::sidebar_fore_rsi::budget_button_target)
                     .map(|(pid, rdir)| (pid.to_owned(), rdir.into_owned()))
                 {
-                    if super::render::sidebar_fore_rsi::request_fore_rsi_resume_alert(&root_dir)
-                        .is_err()
+                    if super::render::sidebar_fore_rsi::request_fore_rsi_resume_alert(
+                        &root_dir,
+                        &alert_kind,
+                    )
+                    .is_err()
                     {
                         self.set_endpoint_error(
                             if super::render::sidebar_fore_rsi::ui_language_is_chinese() {

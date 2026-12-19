@@ -55,11 +55,16 @@ from forersi.config import (
     user_state_dir,
 )
 from forersi.utils.paths import write_private_text
-from forersi.utils.terminal import call_terminal_rpc, ensure_terminal_pane, run_terminal
+from forersi.utils.terminal import (
+    call_terminal_rpc,
+    ensure_terminal_pane,
+    list_terminal_panes,
+    run_terminal,
+)
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 from forersi.workflow_runtimes.quota_recovery import (
-    is_quota_auto_resume_enabled,
+    effective_quota_auto_resume_enabled,
     spawn_detached_host_guardian,
     spawn_detached_quota_resume_watcher,
     stop_detached_recovery_helpers,
@@ -96,6 +101,7 @@ from .i18n import (
     display_harness_badge,
     localize_role_noun,
 )
+from .work_progress_runtime import resolve_active_progress_runtime
 
 __all__ = [
     "BudgetHarnessModal",
@@ -423,6 +429,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         quota_notices: tuple[QuotaNoticeSnapshot, ...] = (),
         root_session_directory: Path | None = None,
         child_session_directories: Sequence[Path] = (),
+        fallback_auto_resume: bool = False,
     ) -> None:
         """Load task revision, account statuses, and saved subscription profiles for `session_directory`."""
         super().__init__()
@@ -437,7 +444,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         self.quota_notices = quota_notices
         self.task_store = Task(self.session_directory, auto_start_clock=False)
         self.latest_revision = self.task_store.current_task
-        self.auto_resume_on_quota = is_quota_auto_resume_enabled(self.session_directory)
+        self.auto_resume_on_quota = effective_quota_auto_resume_enabled(
+            self.session_directory,
+            fallback_enabled=fallback_auto_resume,
+        )
         self.default_harness = self.read_default_harness()
         self.role_keys: list[str] = (
             list(self.latest_revision.task_submission.agent_team.roles.keys())
@@ -1280,9 +1290,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         workspace_id = os.environ.get("HERDR_WORKSPACE_ID") or None
         pane_label = f"登录 {badge}" if self.is_zh else f"login-{badge}"
         pane_key = f"forersi.login.{badge}"
-        entry_archive = (
-            Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0].endswith(".pyz") else None
-        )
+        entry_archive = resolve_active_progress_runtime()
         login_env = {"PYTHONPATH": str(entry_archive)} if entry_archive is not None else None
         login_argv = build_interactive_login_script(
             normalized_harness,
@@ -1292,20 +1300,27 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
 
         try:
-            listing = await call_terminal_rpc(term_session, "pane.list", {})
-            raw_panes = listing.get("panes") if isinstance(listing, dict) else None
-            existing_panes = raw_panes if isinstance(raw_panes, list) else []
+            existing_panes = await list_terminal_panes(term_session) or []
             for existing_pane in existing_panes:
-                if not isinstance(existing_pane, dict):
-                    continue
                 managed_key = str(
                     existing_pane.get("managed_key") or existing_pane.get("key") or ""
                 )
-                existing_id = existing_pane.get("pane_id")
+                existing_id = str(existing_pane.get("pane_id") or "")
                 if existing_id and (
                     managed_key == pane_key or managed_key.startswith(f"{pane_key}.")
                 ):
-                    await call_terminal_rpc(term_session, "pane.close", {"pane_id": existing_id})
+                    with suppress(OSError, subprocess.CalledProcessError):
+                        closed = await call_terminal_rpc(
+                            term_session,
+                            "pane.close",
+                            {"pane_id": existing_id},
+                        )
+                        if closed is None:
+                            await run_terminal(
+                                ["pane", "close", existing_id],
+                                term_session,
+                                capture_output=True,
+                            )
             pane = await ensure_terminal_pane(
                 term_session,
                 key=pane_key,
@@ -1601,9 +1616,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 record_payload = json.loads(resolved_path.read_text(encoding="utf-8"))
                 if not isinstance(record_payload, dict):
                     continue
-                if record_payload.get("auto_resume_on_quota_reset") == self.auto_resume_on_quota:
+                if (
+                    record_payload.get("auto_resume_on_quota_reset") == self.auto_resume_on_quota
+                    and record_payload.get("auto_resume_configured") is True
+                ):
                     continue
                 record_payload["auto_resume_on_quota_reset"] = self.auto_resume_on_quota
+                record_payload["auto_resume_configured"] = True
                 write_private_text(
                     resolved_path,
                     json.dumps(record_payload, indent=2, ensure_ascii=False) + "\n",
