@@ -20,9 +20,9 @@ Once a `mature` node improves a dominant component, the system's bottleneck prof
 Parallel workgroups should orthogonalize by hypothesis, operating regime, or cohesive pipeline stage—never by slicing a codebase into tiny peripheral files:
 
 - Multiple workgroups may attack the same dominant bottleneck (`f >= 20%`) simultaneously when testing genuinely distinct mechanisms, algorithmic trade-offs, or cross-stage designs; retreating to a `<2-3%` peripheral module just to avoid file overlap wastes compute and fragments the codebase.
-- Default to the strongest compatible `mature` branch when investigating or optimizing a complementary stage.
+- Default to the strongest compatible `mature` branch when investigating or optimizing a complementary stage; you may also select any reconstructible `retired` plateau/stepping-stone branch or immutable `--reference` snapshot directly as primary parent `parent_exploration_ids[0]` when extending its clean code foundation in a new child node.
 - Bank verified component or architectural stepping stones (`adopted_conditions=[]`) into `mature` immediately when a branch builds a clean higher-ceiling subsystem, component solver, or fast-evaluation foundation before every sibling component is combined to surpass the composite global score—keeping its checkout alive in `workspaces/` without overwriting `best_value` so multi-parent synthesis can combine component breakthroughs cleanly.
-- Consolidate compatible diverged `mature` branches (both metric leaders and `adopted_conditions=[]` foundation stepping stones) in a multi-parent synthesis (`parent_exploration_ids` listing all merged parents) promptly rather than letting isolated leaves multiply indefinitely.
+- Consolidate compatible diverged `mature` branches (both metric leaders and `adopted_conditions=[]` foundation stepping stones) and reconstructible `retired` branches in a multi-parent synthesis (`parent_exploration_ids` listing all merged parents) promptly rather than letting isolated leaves multiply indefinitely.
 - Return to baseline `#0` (or an earlier ancestor) only when cleanly isolating an alternative mechanism that directly conflicts with changes on the current frontier leader, or when diagnosing an unexpected regression introduced along a branch.
 
 ## Practice

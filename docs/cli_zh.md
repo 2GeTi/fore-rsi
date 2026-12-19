@@ -185,7 +185,7 @@ forersi stop --ssh user@gpu-server --session sglang-throughput
 | --- | --- | --- |
 | `--workflow NAME \| DIR \| FILE.py[:CLASS] \| MODULE:CLASS` | `task-default` | 自声明内置工作流名（`task-default`、`task-inference`、`rsi-default`、`forersi-maintain`、`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）、`forersi.workflows` 插件名、含 `workflow.py` 的工作流目录、`<file.py>[:ClassName]` 文件路径或 `module:ClassName` 类路径 |
 | `--task PATH \| NAME` | 无 | Markdown 任务文件路径（按当前工作目录解析）或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`），启动后交由入口 Agent 读取执行 |
-| `--reference SESSION [SESSION ...]` | 无 | 以只读方式挂载一个或多个历史会话名称或历史会话目录路径的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/`。约束兼容时可直接把前序最强节点立为 `mature` `#0`（目录已回收时从 `workspace.patch` 自动还原，免重测 `#0`）并迁入前沿节点与知识条目。支持 `--reference s1 s2` 或重复传参 |
+| `--reference SESSION [SESSION ...]` | 无 | 以只读方式挂载一个或多个历史会话名称或历史会话目录路径的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 与 `shared/`。约束兼容时可直接把前序最强节点立为 `mature` `#0`（目录已回收时从 `workspace.patch` 或 Git 快照自动还原，免重测 `#0`），并按需迁入互补 `mature` 前沿节点、可还原 `retired` 平台期或踏脚石分支、只读待测/半成品快照与知识条目。支持 `--reference s1 s2` 或重复传参 |
 | `--harness {pi,codex,claude,agy}` | `pi` | 入口 Agent 及未单独指定后端的角色默认使用的 CLI 后端（兼容 `antigravity` 别名） |
 | `--model STR` | 后端默认 | 入口 Agent（如 Coordinator）使用的模型名称 |
 | `--effort {off,minimal,low,medium,high,xhigh,max}` | 后端默认 | 入口 Agent 的推理强度档位 |

@@ -103,8 +103,20 @@ async def initialize_explorers(
                     subflow.register_in_flight_experiment(BASELINE_ID, completion)
                     subflow.baseline_initialized = True
                     await activate_initial_slot(subflow, slot)
+                elif slot.item_id == BASELINE_ID and slot.stage in (
+                    "conclude",
+                    "review_publication",
+                ):
+                    subflow.baseline_initialized = True
                 else:
-                    slot.enter_conclude(BASELINE_ID)
+                    if (
+                        baseline_item.reused_from is not None
+                        and baseline_item.submitted_workspace_fingerprint is None
+                        and baseline_item.analysis_summary is None
+                    ):
+                        slot.enter_implement(BASELINE_ID)
+                    else:
+                        slot.enter_conclude(BASELINE_ID)
                     subflow.baseline_initialized = True
                 workflow.save_checkpoint()
             else:

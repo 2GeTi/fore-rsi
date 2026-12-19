@@ -80,9 +80,12 @@ def check_workspace_claim(
             len(owners) != 1
             or owners[0].exploration_id != required_parent_id
             or owners[0].status != "retired"
+            or owners[0].reused_from is not None
         ):
             raise ToolError(
-                f"Only a continuation of the current retired owner can reuse {checkout}. Choose an independent checkout."
+                f"Only a continuation of a non-imported retired owner can reuse {checkout}; "
+                "imported `--reference` snapshots are immutable, so pass `code_workspace_path=null` "
+                "to open a fresh child checkout."
             )
         if not checkout.is_dir():
             raise ToolError(f"Prepare the workspace directory {checkout} before submitting.")

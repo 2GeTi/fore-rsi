@@ -88,6 +88,7 @@ class ExplorerAgent(BaseAgent):
         self.spec_draft_path: Path | None = None
         self.submitted_evaluation_mode: EvaluationMode | None = None
         self.turn_submitted_update_id: str | None = None
+        self.turn_continue_exploring: bool = False
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         self.unadopted_reflection: dict[str, object] | None = None
@@ -247,6 +248,7 @@ class ExplorerAgent(BaseAgent):
         self.reported_no_viable_direction = False
         self.submitted_evaluation_mode = None
         self.turn_submitted_update_id = None
+        self.turn_continue_exploring = False
         try:
             prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
             selecting_peers = (
@@ -303,6 +305,7 @@ class ExplorerAgent(BaseAgent):
         self.current_exploration_item_id = exploration_item_id
         self.submitted_evaluation_mode = None
         self.turn_submitted_update_id = None
+        self.turn_continue_exploring = False
         try:
             return await self.request_step(
                 "exploration",
@@ -532,8 +535,12 @@ class ExplorerAgent(BaseAgent):
             )
         elif step == "select_direction":
             retry_note = (
-                f"Ensure `{record_draft_path}` is written and call `{name}` (then implement and call "
-                f"`{submit_exploration_update.__name__}` in this same turn), or call "
+                f"Ensure `{record_draft_path}` is written and call `{name}` immediately to register "
+                "your node and provision its workspace (for small focused changes you may also call "
+                f"`{submit_exploration_update.__name__}` in this same turn; for multi-stage work, "
+                "either finish after registration to start a clean implementation turn or checkpoint "
+                f"Stage 1 with `{submit_exploration_update.__name__}(..., has_experiment=false, "
+                "continue_exploring=true)`), or call "
                 f"`{report_no_viable_direction.__name__}` if no viable direction remains."
             )
         else:

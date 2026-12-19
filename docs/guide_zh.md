@@ -170,7 +170,7 @@ forersi --session sglang-round2 \
   --task tasks/inference/sglang-throughput_zh.md
 ```
 
-ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 和 `shared/` 以只读方式挂载给新团队，绝不修改原会话。开局时，首名 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束和评测规则是否一致：一致时直接将历史会话中最强的有效节点立为新会话的 `mature` `#0`（即使原代码目录已回收，也会从 `workspace.patch` 自动还原提交，免去重测 `#0`），同时按需迁入互补前沿节点、共享画像与知识库条目；若约束或评测方式已变，则重新建立 `#0`，保留历史资料供团队只读参考和移植代码。
+ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 和 `shared/` 以只读方式挂载给新团队，绝不修改原会话。开局时，首名 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束和评测规则是否一致：一致时直接将历史会话中最强的有效节点立为新会话的 `mature` `#0`（即使原代码目录已回收，也会从 `workspace.patch` 或 Git 谱系快照自动还原提交，免去重测 `#0`），同时按需迁入互补的 `mature` 前沿节点、可还原的 `retired` 平台期或踏脚石分支以及中断前的待测或半成品节点（统一作为只读 `retired` 快照导入，后续继续推进或补测时新建子节点而不是原地修改导入节点），并同步复用共享画像与知识库条目；若约束或评测方式已变，则重新建立 `#0`，保留历史资料供团队只读参考和移植代码。
 
 ### 监督、改进并复用工作流目录
 

@@ -355,6 +355,18 @@ class ExplorationSubflow(ExplorerPoolBase):
                 self.pending_implementation_feedback.pop(cid, None)
         return bool(self.pending_implementation_feedback)
 
+    def persist_high_priority_hint(self, item_id: str) -> None:
+        """Record `priority='high'` in `experiments.restored_hints` across multi-turn continuations."""
+        if (
+            item_id != BASELINE_ID
+            and (exp_subflow := getattr(self.workflow, "experiments", None)) is not None
+        ):
+            existing = exp_subflow.restored_hints.get(item_id)
+            exp_subflow.restored_hints[item_id] = ExperimentQueueHint(
+                priority="high",
+                evaluation_mode=existing.evaluation_mode if existing is not None else None,
+            )
+
     def enqueue_pending_implementation(
         self,
         item_id: str,
@@ -366,15 +378,8 @@ class ExplorationSubflow(ExplorerPoolBase):
             item_id
         ):
             self.pending_implementation_items.append(item_id)
-        if (
-            high_priority
-            and (exp_subflow := getattr(self.workflow, "experiments", None)) is not None
-        ):
-            existing = exp_subflow.restored_hints.get(item_id)
-            exp_subflow.restored_hints[item_id] = ExperimentQueueHint(
-                priority="high",
-                evaluation_mode=existing.evaluation_mode if existing is not None else None,
-            )
+        if high_priority:
+            self.persist_high_priority_hint(item_id)
 
     def enqueue_fast_fix_implementation(self, item_id: str, *, feedback: str) -> None:
         """Route a pre-measurement fast-bounced `item_id` straight back to `implement_item`."""
@@ -384,12 +389,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             self.pending_implementation_items.remove(item_id)
         self.pending_implementation_items.appendleft(item_id)
         self.pending_implementation_feedback[item_id] = feedback
-        if (exp_subflow := getattr(self.workflow, "experiments", None)) is not None:
-            existing = exp_subflow.restored_hints.get(item_id)
-            exp_subflow.restored_hints[item_id] = ExperimentQueueHint(
-                priority="high",
-                evaluation_mode=existing.evaluation_mode if existing is not None else None,
-            )
+        self.persist_high_priority_hint(item_id)
         self.wake_idle_search_slots()
 
     def pop_fast_fix_implementation(
@@ -754,6 +754,13 @@ class ExplorationSubflow(ExplorerPoolBase):
             )
             if implemented_in_same_turn:
                 assert slot.explorer is not None
+                if self.is_stopping():
+                    self.preserve_interrupted_direction_or_update(
+                        slot,
+                        selected,
+                        high_priority=seeded_high,
+                    )
+                    return "task_stopped"
                 slot.explorer.turn_submitted_update_id = None
                 slot.required_parent_exploration_id = None
                 slot.suggested_direction = None
@@ -763,6 +770,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                     seeded_high=seeded_high,
                 )
                 match impl_outcome:
+                    case InNodeContinuation(feedback=fb):
+                        slot.enter_implement(selected, feedback=fb)
+                        self.workflow.save_checkpoint()
+                        return await self.drive_item(slot, selected)
                     case ReadyToConclude(initial_feedback=fb):
                         slot.enter_conclude(selected)
                         self.workflow.save_checkpoint()
@@ -882,6 +893,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                         initial_feedback=slot.direction_feedback,
                     )
                 match impl_outcome:
+                    case InNodeContinuation(feedback=fb):
+                        slot.enter_implement(item_id, feedback=fb)
+                        self.workflow.save_checkpoint()
+                        continue
                     case ReadyToConclude(initial_feedback=fb):
                         conclude_feedback = fb
                         slot.enter_conclude(item_id)
@@ -951,10 +966,13 @@ class ExplorationSubflow(ExplorerPoolBase):
             if (
                 explorer.current_exploration_item_id is not None
                 and explorer.current_exploration_item_id != BASELINE_ID
-                and explorer.turn_submitted_update_id != explorer.current_exploration_item_id
                 and slot.item_id is None
             ):
-                slot.enter_implement(explorer.current_exploration_item_id)
+                self.preserve_interrupted_direction_or_update(
+                    slot,
+                    explorer.current_exploration_item_id,
+                    high_priority=bool(pending_suggestion),
+                )
             raise
         finally:
             explorer.unadopted_reflection = None
@@ -974,57 +992,20 @@ class ExplorationSubflow(ExplorerPoolBase):
             if exploration_item_id is not None:
                 stop = self.workflow.task.stop_decision
                 already_submitted = explorer.turn_submitted_update_id == exploration_item_id
-                explorer.turn_submitted_update_id = None
                 if stop is None or stop.is_budget_limit:
-                    if already_submitted:
-                        submitted_item = self.workflow.exploration_pool.get(exploration_item_id)
-                        if submitted_item.experiment_spec:
-                            self.workflow.exploration_pool.update(
-                                exploration_item_id, status="queued_for_experiment"
-                            )
-                            exp_subflow = getattr(self.workflow, "experiments", None)
-                            if exp_subflow is not None and (
-                                pending_suggestion or explorer.submitted_evaluation_mode
-                            ):
-                                existing_hint = exp_subflow.restored_hints.get(exploration_item_id)
-                                exp_subflow.restored_hints[exploration_item_id] = (
-                                    ExperimentQueueHint(
-                                        priority=(
-                                            "high"
-                                            if pending_suggestion
-                                            else (
-                                                existing_hint.priority
-                                                if existing_hint is not None
-                                                else "normal"
-                                            )
-                                        ),
-                                        evaluation_mode=(
-                                            explorer.submitted_evaluation_mode
-                                            or (
-                                                existing_hint.evaluation_mode
-                                                if existing_hint is not None
-                                                else None
-                                            )
-                                        ),
-                                    )
-                                )
-                            if exploration_item_id != BASELINE_ID:
-                                slot.awaiting_experiment_id = exploration_item_id
-                            slot.begin_round(NewExplorationRound())
-                        else:
-                            slot.required_parent_exploration_id = None
-                            slot.suggested_direction = None
-                            slot.enter_conclude(exploration_item_id)
-                    else:
-                        slot.required_parent_exploration_id = None
-                        slot.suggested_direction = None
-                        slot.enter_implement(exploration_item_id)
-                    self.workflow.save_checkpoint()
-                elif not already_submitted:
-                    await self.retire_pending_direction(
+                    self.preserve_interrupted_direction_or_update(
+                        slot,
                         exploration_item_id,
-                        self.workflow.task.stop_reason or "Task stopped.",
+                        high_priority=bool(pending_suggestion),
                     )
+                else:
+                    explorer.turn_submitted_update_id = None
+                    explorer.turn_continue_exploring = False
+                    if not already_submitted:
+                        await self.retire_pending_direction(
+                            exploration_item_id,
+                            self.workflow.task.stop_reason or "Task stopped.",
+                        )
             return None
 
         if exploration_item_id is None:
@@ -1060,9 +1041,11 @@ class ExplorationSubflow(ExplorerPoolBase):
     ) -> ImplementationOutcome:
         """Implement candidate changes, run Explorer local preflight, and detach async experiments."""
         workflow = self.workflow
-        if self.is_stopping():
-            return "task_stopped"
         explorer = slot.explorer
+        if self.is_stopping():
+            if explorer is not None:
+                explorer.turn_continue_exploring = False
+            return "task_stopped"
         assert explorer is not None
 
         exploration_pool = workflow.exploration_pool
@@ -1081,7 +1064,17 @@ class ExplorationSubflow(ExplorerPoolBase):
         slot.suggested_direction = None
         workflow.save_checkpoint()
 
-        if not await explorer.explore_item(exploration_item_id, initial_feedback):
+        try:
+            explored_ok = await explorer.explore_item(exploration_item_id, initial_feedback)
+        except BaseException:
+            if explorer.turn_submitted_update_id == exploration_item_id:
+                self.preserve_interrupted_direction_or_update(
+                    slot,
+                    exploration_item_id,
+                    high_priority=seeded_high,
+                )
+            raise
+        if not explored_ok:
             self.finalize_aborted_item(
                 slot,
                 exploration_item_id,
@@ -1090,13 +1083,85 @@ class ExplorationSubflow(ExplorerPoolBase):
             return self.round_after_aborted_item(slot)
 
         if self.is_stopping():
+            self.preserve_interrupted_direction_or_update(
+                slot,
+                exploration_item_id,
+                high_priority=seeded_high,
+            )
             return "task_stopped"
 
+        explorer.turn_submitted_update_id = None
         return await self.finalize_implemented_item(
             slot,
             exploration_item_id,
             seeded_high=seeded_high,
         )
+
+    def preserve_interrupted_direction_or_update(
+        self,
+        slot: ExplorerSlot,
+        exploration_item_id: str,
+        *,
+        high_priority: bool = False,
+    ) -> None:
+        """Bind or dispatch `exploration_item_id` when a turn stops or faults after registration/update."""
+        explorer = slot.explorer
+        already_submitted = (
+            explorer is not None and explorer.turn_submitted_update_id == exploration_item_id
+        )
+        continue_exploring = bool(explorer is not None and explorer.turn_continue_exploring)
+        eval_mode = explorer.submitted_evaluation_mode if explorer is not None else None
+        if explorer is not None:
+            explorer.turn_submitted_update_id = None
+            explorer.turn_continue_exploring = False
+        if not already_submitted or continue_exploring:
+            if high_priority:
+                self.persist_high_priority_hint(exploration_item_id)
+            slot.required_parent_exploration_id = None
+            slot.suggested_direction = None
+            slot.enter_implement(exploration_item_id)
+            self.workflow.save_checkpoint()
+            return
+        submitted_item = self.workflow.exploration_pool.get(exploration_item_id)
+        if not submitted_item.experiment_spec:
+            if high_priority:
+                self.persist_high_priority_hint(exploration_item_id)
+            slot.required_parent_exploration_id = None
+            slot.suggested_direction = None
+            slot.enter_conclude(exploration_item_id)
+            self.workflow.save_checkpoint()
+            return
+        exp_subflow = getattr(self.workflow, "experiments", None)
+        completion = None
+        if not self.is_stopping() and exp_subflow is not None:
+            completion = exp_subflow.queue_exploration_item_for_experiment(
+                exploration_item_id,
+                priority="high" if high_priority else None,
+                evaluation_mode=eval_mode,
+            )
+            if completion is not None:
+                self.register_in_flight_experiment(exploration_item_id, completion)
+        if completion is None:
+            self.workflow.exploration_pool.update(
+                exploration_item_id, status="queued_for_experiment"
+            )
+            if exp_subflow is not None and (high_priority or eval_mode):
+                existing_hint = exp_subflow.restored_hints.get(exploration_item_id)
+                exp_subflow.restored_hints[exploration_item_id] = ExperimentQueueHint(
+                    priority=(
+                        "high"
+                        if high_priority
+                        else (existing_hint.priority if existing_hint is not None else "normal")
+                    ),
+                    evaluation_mode=(
+                        eval_mode
+                        or (existing_hint.evaluation_mode if existing_hint is not None else None)
+                    ),
+                )
+        if exploration_item_id != BASELINE_ID:
+            slot.awaiting_experiment_id = exploration_item_id
+        slot.begin_round(NewExplorationRound())
+        self.workflow.save_checkpoint()
 
     async def finalize_implemented_item(
         self,
@@ -1107,11 +1172,21 @@ class ExplorationSubflow(ExplorerPoolBase):
     ) -> ImplementationOutcome:
         """Queue a submitted candidate's experiment asynchronously or route unmeasured work to conclude."""
         workflow = self.workflow
-        if self.is_stopping():
-            return "task_stopped"
         explorer = slot.explorer
+        if self.is_stopping():
+            if explorer is not None:
+                explorer.turn_continue_exploring = False
+            return "task_stopped"
         assert explorer is not None
         item = workflow.exploration_pool.get(exploration_item_id)
+        if explorer.turn_continue_exploring:
+            explorer.turn_continue_exploring = False
+            if seeded_high:
+                self.persist_high_priority_hint(exploration_item_id)
+            slot.consecutive_aborted_rounds = 0
+            slot.enter_implement(exploration_item_id)
+            workflow.save_checkpoint()
+            return InNodeContinuation()
         if exploration_item_id == BASELINE_ID:
             broadcast_baseline_notice(
                 self,
@@ -2159,6 +2234,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             if it.explorer_name == explorer_name
             and it.exploration_id is not None
             and it.exploration_id != BASELINE_ID
+            and it.reused_from is None
             and it.status in ("mature", "retired")
         ]
         trailing: list[dict[str, object]] = []

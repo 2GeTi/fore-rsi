@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
@@ -20,10 +20,11 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.workspace_patches import resolve_parent_checkout_source
 from forersi.workflow_runtimes.workspace_provisioning import (
-    frontier_leader_exploration_ids,
     inside_directory,
     is_populated_checkout_directory,
+    is_screen_verified_lookahead,
     same_directory,
+    settled_trunk_exploration_ids,
 )
 
 __all__ = [
@@ -45,13 +46,15 @@ def validate_candidate_parent_ids(
     self_item_id: str | None = None,
     allowed_existing_parent_ids: Sequence[str] = (),
     preserve_primary_parent: bool = False,
-) -> tuple[list[str], set[str]]:
+) -> list[str]:
     """Normalize and verify `raw_parent_ids` across registration, base switching, and submission.
 
     Called by `submit_exploration_item`, `switch_primary_parent`, and `submit_exploration_update`
     so parent-lineage rules stay identical across the lifecycle: enforces non-empty deduplicated
-    IDs, optional primary-parent preservation, continuation requirements, secondary cherry-picking
-    from completed retired nodes, and cycle checks. Returns `(normalized_parents, settled_trunk_ids)`.
+    IDs, optional primary-parent preservation, continuation requirements, primary or secondary
+    branching from `mature` nodes, reconstructible/completed `retired` nodes (including plateau,
+    stepping-stone, qualitative, and imported `--reference` snapshots), and screen-verified
+    in-flight lookahead branches, plus cycle checks. Returns `normalized_parents`.
     """
     parents = list(
         dict.fromkeys(pid.strip().lstrip("#").strip() for pid in raw_parent_ids if pid.strip())
@@ -81,37 +84,41 @@ def validate_candidate_parent_ids(
 
     settled_trunk_ids = settled_trunk_exploration_ids(pool, items_by_id)
     existing_parent_set = set(existing_parent_list)
-    for idx, parent_id in enumerate(parents):
+    for parent_id in parents:
         parent_item = items_by_id.get(parent_id)
         if parent_item is None:
             raise ToolError(f"Parent {parent_id!r} is not in this exploration pool.")
-        if (
-            parent_id in existing_parent_set
-            or parent_id in settled_trunk_ids
-            or is_screen_verified_lookahead(parent_id, items_by_id, settled_trunk_ids)
+        if parent_id in existing_parent_set:
+            continue
+        if parent_item.cleanup_pending or parent_item.status == "rejected":
+            raise ToolError(
+                f"Parent {parent_id!r} has status={parent_item.status!r} "
+                f"(cleanup_pending={parent_item.cleanup_pending}) and cannot be selected as a parent."
+            )
+        if parent_id in settled_trunk_ids or is_screen_verified_lookahead(
+            parent_id, items_by_id, settled_trunk_ids
         ):
             continue
         has_completed_retired_artifacts = parent_item.status == "retired" and bool(
-            parent_item.analysis_summary
+            parent_item.reused_from
+            or parent_item.analysis_summary
             or parent_item.experiment_result
             or is_populated_checkout_directory(parent_item.code_workspace_path)
             or (pool.item_directory(parent_id, parent_item.name) / "workspace.patch").is_file()
+            or resolve_parent_checkout_source(pool, parent_id) is not None
         )
-        if parent_id == required_parent_id and has_completed_retired_artifacts:
+        if has_completed_retired_artifacts:
             continue
         if parent_id == required_parent_id:
             raise ToolError(
                 f"Continuation parent {parent_id!r} must be mature or a completed retired item."
             )
-        # Allow completed retired nodes as secondary cherry-pick sources once anchored on a valid
-        # primary parent at `parents[0]`.
-        if idx > 0 and has_completed_retired_artifacts:
-            continue
         raise ToolError(
-            f"Parent {parent_id!r} is not mature, a current metric-leading node, or a "
-            "screen-verified in-flight lookahead branch rooted on `#0`/`mature`/metric-leading "
-            "ancestors. Run at least one fast screening stage on an in-flight parent before "
-            "opening deeper child layers from it."
+            f"Parent {parent_id!r} (status={parent_item.status!r}) is not mature, a "
+            "reconstructible `retired` node (including plateau, stepping-stone, and imported "
+            "`--reference` snapshots), or a screen-verified in-flight lookahead branch rooted on "
+            "`#0`/`mature`/metric-leading/imported `--reference` ancestors. Wait for an active "
+            "unscreened sibling to finish or run a fast screening stage before branching from it."
         )
 
     if self_item_id is not None and self_item_id in resolve_ancestors_with_parents(
@@ -121,7 +128,7 @@ def validate_candidate_parent_ids(
             f"Exploration #{self_item_id} cannot list a descendant in `parent_exploration_ids` "
             f"({parents})."
         )
-    return parents, settled_trunk_ids
+    return parents
 
 
 def resolve_ancestors_with_parents(
@@ -252,16 +259,16 @@ def compute_switched_parent_ids(
     existing_parents: Sequence[str],
     new_primary_id: str,
     items_by_id: Mapping[str, ExplorationItem],
-    settled_trunk_ids: Collection[str],
     required_parent_id: str | None = None,
 ) -> list[str]:
     """Build the reordered parent list placing `new_primary_id` first while preserving continuation lineage.
 
-    For single-parent nodes whose sole parent is an assigned non-mature continuation parent (or a
-    legacy un-tagged retired non-trunk continuation parent), retains that parent as a secondary
-    parent unless subsumed by `new_primary_id`'s ancestors so continuation invariants cannot be
-    bypassed. For other single-parent nodes, replaces the sole parent cleanly; for multi-parent
-    nodes, retains all non-subsumed secondary parents.
+    For single-parent nodes whose sole parent is an assigned non-mature continuation parent
+    (`required_parent_id == sole_parent_id`), retains that parent as a secondary parent unless
+    subsumed by `new_primary_id`'s ancestors so continuation invariants cannot be bypassed. For
+    unconstrained single-parent nodes (including branches from plateau `retired` or imported
+    `--reference` snapshots), replaces the sole parent cleanly; for multi-parent nodes, retains
+    all non-subsumed secondary parents.
     """
     dedup_existing = list(dict.fromkeys(existing_parents))
     if len(dedup_existing) <= 1:
@@ -272,11 +279,6 @@ def compute_switched_parent_ids(
                 required_parent_id == sole_parent_id
                 and sole_parent is not None
                 and sole_parent.status != "mature"
-            ) or (
-                required_parent_id is None
-                and sole_parent is not None
-                and sole_parent.status == "retired"
-                and sole_parent_id not in settled_trunk_ids
             )
             if is_required_continuation and sole_parent_id not in pool.ancestor_ids(new_primary_id):
                 return [new_primary_id, sole_parent_id]
@@ -396,62 +398,3 @@ def find_unmerged_component_leaders(
             *leaders_by_id.values(),
         ]
     return list(leaders_by_id.values())
-
-
-# ------------------------------------------------------------------
-# Trunk and screen-verified lookahead lineage helpers
-# ------------------------------------------------------------------
-
-
-def settled_trunk_exploration_ids(
-    pool: ExplorationPool,
-    items_by_id: Mapping[str, ExplorationItem],
-) -> set[str]:
-    """Return baseline `#0`, `mature` nodes, and preserved retired frontier leaders."""
-    leader_ids = frontier_leader_exploration_ids(pool)
-    return {
-        exploration_id
-        for exploration_id, existing_item in items_by_id.items()
-        if exploration_id == BASELINE_ID
-        or existing_item.status == "mature"
-        or (existing_item.status == "retired" and exploration_id in leader_ids)
-    }
-
-
-def is_screen_verified_lookahead(
-    item_id: str,
-    items_by_id: Mapping[str, ExplorationItem],
-    settled_trunk_ids: frozenset[str] | set[str],
-    *,
-    visiting: frozenset[str] = frozenset(),
-) -> bool:
-    """Return True when `item_id` is an active screen-measured branch rooted on `settled_trunk_ids`."""
-    if item_id in settled_trunk_ids:
-        return True
-    if item_id in visiting:
-        return False
-    candidate = items_by_id.get(item_id)
-    if (
-        candidate is None
-        or candidate.status not in ACTIVE_EXPLORATION_STATUSES
-        or not is_populated_checkout_directory(candidate.code_workspace_path)
-        or not candidate.prior_stage_evaluations
-        or not candidate.parent_exploration_ids
-    ):
-        return False
-    latest_stage = candidate.prior_stage_evaluations[-1]
-    if not any(
-        measurement.status != "failed" and measurement.value is not None
-        for measurement in latest_stage.measurements
-    ):
-        return False
-    next_visiting = visiting | {item_id}
-    return all(
-        is_screen_verified_lookahead(
-            parent_id,
-            items_by_id,
-            settled_trunk_ids,
-            visiting=next_visiting,
-        )
-        for parent_id in candidate.parent_exploration_ids
-    )

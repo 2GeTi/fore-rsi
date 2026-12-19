@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
-from collections.abc import Collection, Generator
+from collections.abc import Collection, Generator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -41,7 +41,9 @@ __all__ = [
     "is_git_commit_ancestor",
     "is_git_working_tree_dirty",
     "is_ignored_fingerprint_rel_path",
+    "is_imported_code_snapshot",
     "is_populated_checkout_directory",
+    "is_screen_verified_lookahead",
     "move_git_worktree",
     "provision_workspace_checkout",
     "provision_workspace_checkout_readonly",
@@ -54,6 +56,7 @@ __all__ = [
     "safe_checkout_entry",
     "safe_regular_checkout_file",
     "same_directory",
+    "settled_trunk_exploration_ids",
     "validate_deliverable_workspace_fingerprint",
 ]
 
@@ -562,6 +565,79 @@ def frontier_leader_exploration_ids(
                 if norm and norm != BASELINE_ID:
                     leaders.add(norm)
     return leaders
+
+
+def is_imported_code_snapshot(pool: ExplorationPool, item: ExplorationItem) -> bool:
+    """Return True when `item` is an imported `--reference` code snapshot rather than a code-free audit row."""
+    if item.reused_from is None or item.exploration_id is None:
+        return False
+    if item.code_workspace_path:
+        return True
+    return (pool.item_directory(item.exploration_id, item.name) / "workspace.patch").is_file()
+
+
+def settled_trunk_exploration_ids(
+    pool: ExplorationPool,
+    items_by_id: Mapping[str, ExplorationItem],
+    *,
+    leader_ids: Collection[str] | None = None,
+) -> set[str]:
+    """Return baseline `#0`, `mature` nodes, preserved retired frontier leaders, and imported `--reference` code snapshots."""
+    resolved_leaders = (
+        set(leader_ids) if leader_ids is not None else frontier_leader_exploration_ids(pool)
+    )
+    return {
+        exploration_id
+        for exploration_id, existing_item in items_by_id.items()
+        if exploration_id == BASELINE_ID
+        or existing_item.status == "mature"
+        or (
+            existing_item.status == "retired"
+            and not existing_item.cleanup_pending
+            and (
+                exploration_id in resolved_leaders or is_imported_code_snapshot(pool, existing_item)
+            )
+        )
+    }
+
+
+def is_screen_verified_lookahead(
+    item_id: str,
+    items_by_id: Mapping[str, ExplorationItem],
+    settled_trunk_ids: frozenset[str] | set[str],
+    *,
+    visiting: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True when `item_id` is an active screen-measured branch rooted on `settled_trunk_ids`."""
+    if item_id in settled_trunk_ids:
+        return True
+    if item_id in visiting:
+        return False
+    candidate = items_by_id.get(item_id)
+    if (
+        candidate is None
+        or candidate.status not in ("exploring", "queued_for_experiment", "experimenting")
+        or not is_populated_checkout_directory(candidate.code_workspace_path)
+        or not candidate.prior_stage_evaluations
+        or not candidate.parent_exploration_ids
+    ):
+        return False
+    latest_stage = candidate.prior_stage_evaluations[-1]
+    if not any(
+        measurement.status != "failed" and measurement.value is not None
+        for measurement in latest_stage.measurements
+    ):
+        return False
+    next_visiting = visiting | {item_id}
+    return all(
+        is_screen_verified_lookahead(
+            parent_id,
+            items_by_id,
+            settled_trunk_ids,
+            visiting=next_visiting,
+        )
+        for parent_id in candidate.parent_exploration_ids
+    )
 
 
 def is_populated_checkout_directory(raw_path: str | Path | None) -> bool:

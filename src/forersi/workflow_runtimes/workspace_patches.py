@@ -877,6 +877,11 @@ def compute_reclaim_protection_sets(
         ):
             continue
         resolved = existing_checkout_by_id[item_id]
+        if item.reused_from and item_id not in git_common_by_id:
+            # Keep standalone `--reference` imported snapshot checkouts intact so child nodes can
+            # CoW-branch from them without falling back to a truncated text diff.
+            retired_protected_ids.add(item_id)
+            continue
         if (resolved / ".git").is_dir() and standalone_repo_holds_surviving_refs(
             resolved,
             owner_item_id=item_id,

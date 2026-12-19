@@ -32,7 +32,7 @@ Once Pass 0 confirms that the premise, state ownership, and scope are sound, rev
 
 - Inspect Git history on modified modules so load-bearing invariants and previously solved edge cases stay intact.
 - Verify clean single-owner module boundaries without parallel state maps, thin forwarding shims, silent fallback branches, or cross-module storage mutations.
-- Search repository-wide for every added, modified, or retired symbol and concept, deleting dead helpers, write-only fields, unused exports, compatibility shims, and stale comments or prompt prose in the same cut.
+- Search repository-wide for every added, modified, or retired symbol and concept, deleting dead helpers, write-only fields, unused exports, compatibility shims, and stale comments or prompt prose in the same cut. Apply the same subtraction bar to tests: fold new assertions into existing real lifecycle flows instead of stacking standalone fixtures or synthetic micro-mocks, and enforce a hard overall deadline on every wait loop.
 
 ### Pass 3: Code Craft, Interface Clarity, and Bilingual Documentation
 

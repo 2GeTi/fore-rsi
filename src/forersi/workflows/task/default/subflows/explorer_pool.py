@@ -90,7 +90,7 @@ class InNodeContinuation:
 
 type TaskStopped = Literal["task_stopped"]
 type RoundDecision = NewExplorationRound | NoViableDirectionFound | TaskStopped
-type ImplementationOutcome = ReadyToConclude | RoundDecision
+type ImplementationOutcome = ReadyToConclude | InNodeContinuation | RoundDecision
 type ConclusionOutcome = InNodeContinuation | RoundDecision
 
 
@@ -1682,7 +1682,7 @@ class ExplorerPoolBase:
         self.settled_candidates_total = sum(
             1
             for cid, it in items_by_id.items()
-            if cid != BASELINE_ID and it.status in ("mature", "retired")
+            if cid != BASELINE_ID and it.reused_from is None and it.status in ("mature", "retired")
         )
         self.startup_audit_requested = (
             self.settled_candidates_total >= self.EARLY_STARTUP_AUDIT_CANDIDATES

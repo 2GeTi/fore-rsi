@@ -15,5 +15,5 @@ Core responsibilities:
 
 Session files:
 - Start from `{{ frontier_brief_path }}`, consulting `{{ target_profile_path }}`, `{{ runbook_path }}`, and `knowledge_base` `index.md` files on demand.
-- Inspect node records under `{{ pool_directory }}/<id>-<slug>/` and isolated checkouts under `workspaces/<id>-<slug>/` (never mutating `#0`, published `mature` checkouts, or `{{ shared_cache.root.resolve() }}` in place; `{{ overview_report_path }}` holds full history tables).
+- Inspect node records under `{{ pool_directory }}/<id>-<slug>/` and isolated checkouts under `workspaces/<id>-<slug>/` (never mutating `#0`, published `mature` checkouts, imported `--reference` snapshots, or `{{ shared_cache.root.resolve() }}` in place; branch a new child node via `parent_exploration_ids` whenever continuing an imported snapshot or retired branch; `{{ overview_report_path }}` holds full history tables).
 {% block domain_role_guidance %}{% endblock %}

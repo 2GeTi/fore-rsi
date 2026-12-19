@@ -105,6 +105,7 @@ async def verify_end_to_end(
     await verify_layer2_rsi_watchdog_and_layer3_gate_integrity()
     await verify_git_native_lineage_and_workspace_lifecycle()
     await verify_subworkflow_sidecar_invocation()
+    await verify_lineage_unshackling_and_stage_pacing()
 
     session_name = "e2e-session"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3807,6 +3808,7 @@ async def verify_submit_and_failure_reporting() -> None:
                 name="Continuation Child",
                 description="Continues retired parent",
                 parent_exploration_ids=[id_ret_cont],
+                required_parent_exploration_id=id_ret_cont,
                 status="exploring",
             ),
             task_revision_number=rev_num,
@@ -7444,7 +7446,6 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
             existing_parents=[retired_r_id],
             new_primary_id=parent_a_id,
             items_by_id=pool_lookup,
-            settled_trunk_ids={"0", parent_a_id, retired_r_id},
             required_parent_id=retired_r_id,
         )
         replaced_non_cont = compute_switched_parent_ids(
@@ -7452,7 +7453,6 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
             existing_parents=[retired_r_id],
             new_primary_id=parent_a_id,
             items_by_id=pool_lookup,
-            settled_trunk_ids={"0", parent_a_id, retired_r_id},
             required_parent_id=None,
         )
         if kept_cont != [parent_a_id, retired_r_id] or replaced_non_cont != [parent_a_id]:
@@ -9182,7 +9182,9 @@ async def verify_multi_gpu_experimenter_dispatch() -> None:
         # Verify zero-ceremony pre-measurement fast-bounce (`return_member_queued_experiment(..., retire=False)`)
         # from a `"running"` entry whose preflight wrapper PID already exited, plus `watchdog_snapshot`
         # telemetry and retired metric-leader workspace protection.
-        from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+        from forersi.workflow_runtimes.experiment_report import (
+            ExperimentMetricResult,
+        )
 
         fast_bounce_id = wf.exploration_pool.add(
             ExplorationItem(
@@ -37076,7 +37078,9 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         format_bounded_inbox_json,
     )
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from forersi.workflow_runtimes.experiment_report import (
+        ExperimentMetricResult,
+    )
     from forersi.workflow_runtimes.exploration_pool import (
         ExplorationItem,
         ExplorationPool,
@@ -41839,7 +41843,9 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
     from forersi.utils.paths import remove_directory_tree, write_private_text
     from forersi.workflow_runtimes import workspace_provisioning as provisioning_mod
     from forersi.workflow_runtimes.base_workflow import ReferenceSession
-    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from forersi.workflow_runtimes.experiment_report import (
+        ExperimentMetricResult,
+    )
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
     from forersi.workflow_runtimes.git_lineage import (
         GIT_LINEAGE_DIR_NAME,
@@ -44603,6 +44609,752 @@ async def verify_companion_hooks_and_standalone_prompts(
                 f"Standalone sidecar prompt mislabeled own directory: "
                 f"coord={coordinator_prompt!r}, common={common_prompt!r}"
             )
+
+
+async def verify_lineage_unshackling_and_stage_pacing() -> None:
+    """Verify immutable `--reference` snapshots, primary-parent branching, `continue_exploring`, and RSI observe pacing."""
+    from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+    from forersi.config import AgentConfig, WorkflowConfig
+    from forersi.reporting.frontier_brief import write_frontier_brief
+    from forersi.utils.paths import remove_directory_tree, write_private_text
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.base_agent import ExpectedToolCalls, StepToolCalls
+    from forersi.workflow_runtimes.base_workflow import ReferenceSession
+    from forersi.workflow_runtimes.experiment_report import (
+        ExperimentMetricResult,
+        StageEvaluationRecord,
+    )
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.session_monitor import SessionMonitor, SessionSnapshot
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
+    from forersi.workflow_runtimes.workspace_provisioning import (
+        compute_workspace_fingerprint,
+        provision_workspace_checkout,
+    )
+    from forersi.workflows.rsi.default.subflows.supervision_subflow import (
+        advance_stagnant_observe_state,
+        evaluate_rsi_stage_machine,
+        resolve_supervision_wait_bounds,
+    )
+    from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+    from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+        WAVE_ONE_WATCHDOG_SECONDS,
+        compute_companion_watchdog_wait_seconds,
+    )
+    from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+    from forersi.workflows.task.default.agents.explorer.agent import ExplorerAgent
+    from forersi.workflows.task.default.agents.explorer.tools import (
+        submit_exploration_item,
+        submit_exploration_update,
+        submit_next_action,
+        switch_primary_parent,
+    )
+    from forersi.workflows.task.default.reference_adoption import (
+        ReferenceAdoptionSubmission,
+        ReferenceNodeSelection,
+        commit_reference_adoption,
+        plan_reference_adoption,
+    )
+    from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
+    from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
+    from forersi.workflows.task.default.subflows.explorer_pool import (
+        ExplorerSlot,
+        InNodeContinuation,
+    )
+    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+
+    root = Path(tempfile.mkdtemp(prefix="forersi-lineage-pacing-")).resolve()
+    try:
+        async with asyncio.timeout(45.0):
+            cache_dir = root / "cache"
+            base_repo = root / "seed-repo"
+            base_repo.mkdir(parents=True, exist_ok=True)
+            write_private_text(base_repo / "solver.py", "GATE_COUNT = 3504\n")
+            for git_cmd in (
+                ["init", "-q"],
+                ["config", "user.email", "test@forersi.local"],
+                ["config", "user.name", "ForeRSI Test"],
+                ["add", "solver.py"],
+                ["commit", "-q", "-m", "initial baseline"],
+            ):
+                subprocess.run(["git", "-C", str(base_repo), *git_cmd], check=True)
+
+            def seed_ws(ws_path: Path, files: dict[str, str] | None = None) -> Path:
+                if not provision_workspace_checkout(base_repo, ws_path):
+                    raise AssertionError(f"Failed to provision {ws_path}")
+                for rel, content in (files or {}).items():
+                    write_private_text(ws_path / rel, content)
+                return ws_path
+
+            def metric(
+                val: float, *, status: str = "valid", cond: str = "full"
+            ) -> ExperimentMetricResult:
+                return ExperimentMetricResult(
+                    condition=cond,
+                    metric="score",
+                    unit="pts",
+                    direction="higher",
+                    status=status,  # type: ignore[arg-type]
+                    value=val,
+                    evidence="eval.json",
+                )
+
+            def make_item(
+                name: str,
+                ws: Path | None = None,
+                *,
+                status: str = "mature",
+                parents: list[str] | None = None,
+                **kw: Any,
+            ) -> ExplorationItem:
+                return ExplorationItem(
+                    name=name,
+                    description=name,
+                    parent_exploration_ids=list(parents or []),
+                    code_workspace_path=str(ws) if ws is not None else None,
+                    status=status,  # type: ignore[arg-type]
+                    **kw,
+                )
+
+            async def expect_async_err(exc_type: type[BaseException], coro: Any) -> None:
+                try:
+                    await coro
+                except exc_type:
+                    return
+                raise AssertionError(f"Expected {exc_type.__name__}")
+
+            def expect_sync_err(exc_type: type[BaseException], fn: Any) -> None:
+                try:
+                    fn()
+                except exc_type:
+                    return
+                raise AssertionError(f"Expected {exc_type.__name__}")
+
+            alloc = AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=2)
+            chk_alloc = AgentAllocation(
+                harness="claude", model="claude-sonnet-4-6", effort="high", quota=1
+            )
+            task_sub = TaskSubmission(
+                goal="Optimize circuit synthesis score under exact domain parity.",
+                constraints=TaskConstraints(
+                    common_constraints={},
+                    resources=Resource(
+                        deployment_resources={},
+                        experiment_resources=ExperimentResources(units={"cpu-0": "CPU"}),
+                    ),
+                    stop_conditions=[],
+                ),
+                agent_team=AgentTeam(
+                    roles={"Explorer": [alloc], "Checker": [chk_alloc]}, team_comments=[]
+                ),
+                environment_variables={},
+                task_comments=[],
+            )
+
+            def adopt_reference_fixture(
+                ref_name: str,
+                items: list[ExplorationItem],
+                select_ids: list[str],
+            ) -> TaskDefaultWorkflow:
+                src_dir = root / "outputs" / ref_name
+                src_pool = ExplorationPool(src_dir)
+                for row in items:
+                    src_pool.add(row, task_revision_number=1, record_entry=f"## {row.name}\n")
+                wf = TaskDefaultWorkflow(
+                    WorkflowConfig(workflow_name="task-default"),
+                    root / "outputs" / f"{ref_name}-dest",
+                    cache_directory=cache_dir,
+                )
+                wf.bind_reference_sessions([ReferenceSession(name=ref_name, directory=src_dir)])
+                wf.task.publish_task(task_sub)
+                plan = plan_reference_adoption(
+                    ReferenceAdoptionSubmission(
+                        nodes=[
+                            ReferenceNodeSelection(session=ref_name, exploration_id=eid)
+                            for eid in select_ids
+                        ],
+                        rationale=f"Adopt {select_ids} from {ref_name}.",
+                    ),
+                    workflow=wf,
+                )
+                commit_reference_adoption(
+                    plan,
+                    workflow=wf,
+                    workgroup_name="explorers",
+                    explorer_name="explorer-1",
+                    checker_name="checker-1",
+                    checker_reason="Verified reference adoption.",
+                )
+                return wf
+
+            # 1. Immutable `--reference` adoption across mature, stepping-stone, plateau, exploring, and queued nodes.
+            ref_dir = root / "outputs" / "prior-quantum"
+            ref_ws = ref_dir / "workspaces"
+            ref_pool = ExplorationPool(ref_dir)
+            for row in (
+                make_item(
+                    "Baseline Circuit",
+                    seed_ws(ref_ws / "0-base"),
+                    experiment_result="ok",
+                    measurements=[metric(32.46)],
+                ),
+                make_item(
+                    "Modular Algebraic Helper",
+                    seed_ws(ref_ws / "1-step", {"stepping.py": "CLEAN_FACTOR = True\n"}),
+                    parents=["0"],
+                    experiment_result="parity",
+                    measurements=[metric(32.46)],
+                ),
+                make_item(
+                    "Plateau Formulation",
+                    seed_ws(ref_ws / "2-plat", {"plateau.py": "PLATEAU_GATES = 3510\n"}),
+                    status="retired",
+                    parents=["0"],
+                    experiment_result="32.40",
+                    measurements=[metric(32.40)],
+                ),
+                make_item(
+                    "Half Finished Zipper",
+                    seed_ws(ref_ws / "3-draft", {"draft_zipper.py": "ZIPPER_WIDTH = 36\n"}),
+                    status="exploring",
+                    parents=["0"],
+                ),
+                make_item(
+                    "Ready Loader Cache",
+                    seed_ws(ref_ws / "4-queued", {"solver.py": "GATE_COUNT = 3436\n"}),
+                    status="queued_for_experiment",
+                    parents=["1"],
+                    experiment_spec="Run full evaluation on solver.py",
+                ),
+            ):
+                ref_pool.add(row, task_revision_number=1, record_entry=f"## {row.name}\n")
+
+            dest_dir = root / "outputs" / "next-quantum"
+            dest_wf = TaskDefaultWorkflow(
+                WorkflowConfig(workflow_name="task-default"), dest_dir, cache_directory=cache_dir
+            )
+            dest_wf.exploration = ExplorationSubflow(dest_wf, "test-ws")
+            dest_wf.experiments = ExperimentSubflow(dest_wf, "test-ws")
+            dest_wf.bind_reference_sessions(
+                [ReferenceSession(name="prior-quantum", directory=ref_dir)]
+            )
+            dest_wf.task.publish_task(task_sub)
+
+            expect_sync_err(
+                ValueError,
+                lambda: plan_reference_adoption(
+                    ReferenceAdoptionSubmission(
+                        nodes=[ReferenceNodeSelection(session="prior-quantum", exploration_id="3")],
+                        rationale="Attempt unverified root #0.",
+                    ),
+                    workflow=dest_wf,
+                ),
+            )
+
+            committed_ids = commit_reference_adoption(
+                plan_reference_adoption(
+                    ReferenceAdoptionSubmission(
+                        nodes=[
+                            ReferenceNodeSelection(session="prior-quantum", exploration_id=str(i))
+                            for i in range(5)
+                        ],
+                        rationale="Adopt full lineage #0..#4.",
+                    ),
+                    workflow=dest_wf,
+                ),
+                workflow=dest_wf,
+                workgroup_name="explorers",
+                explorer_name="explorer-1",
+                checker_name="checker-1",
+                checker_reason="Verified immutable snapshots.",
+            )
+            assert committed_ids == ["0", "1", "2", "3", "4"]
+            adopted = [dest_wf.exploration_pool.get(str(i)) for i in range(5)]
+            assert (
+                adopted[1].status == "mature"
+                and [a.status for a in adopted[2:]] == ["retired", "retired", "retired"]
+                and adopted[3].experiment_result is None
+                and adopted[4].parent_exploration_ids == ["1"]
+                and adopted[4].experiment_result is None
+            )
+
+            reclaim_retired_workspaces(dest_wf.exploration_pool, dest_wf.workspaces_directory)
+            for item, fname in (
+                (adopted[2], "plateau.py"),
+                (adopted[3], "draft_zipper.py"),
+                (adopted[4], "solver.py"),
+            ):
+                assert (Path(item.code_workspace_path or "") / fname).is_file()
+
+            assert "imported snapshot (prior-quantum #3)" in write_frontier_brief(
+                dest_wf.exploration_pool, "Optimize quantum circuit"
+            ).read_text(encoding="utf-8")
+            assert "导入只读快照 (prior-quantum #3)" in write_frontier_brief(
+                dest_wf.exploration_pool, "优化量子电路合成门数"
+            ).read_text(encoding="utf-8")
+
+            audit_pool = ExplorationPool(root / "outputs" / "audit-brief")
+            audit_pool.add(
+                make_item("Target Audit Verdict", status="retired", reused_from="target-sess #2"),
+                task_revision_number=1,
+            )
+            assert "imported snapshot" not in write_frontier_brief(
+                audit_pool, goal="Audit session"
+            ).read_text(encoding="utf-8")
+
+            # 2. Primary-parent unshackling, snapshot immutability, lookahead, and `continue_exploring=True`.
+            explorer = ExplorerAgent(
+                "explorer-1",
+                dest_wf.workgroups.ensure("explorers"),
+                AgentConfig(harness="pi", model="gpt-5.4"),
+                workflow=dest_wf,
+            )
+            drafts_dir = explorer.drafts_directory
+            drafts_dir.mkdir(parents=True, exist_ok=True)
+            rec_draft = drafts_dir / "prop-record.md"
+
+            def expect_tools(step: str, *tools: str) -> None:
+                if "submit_exploration_item" in tools:
+                    explorer.record_draft_path = rec_draft
+                    write_private_text(rec_draft, "Continue direction in dedicated child branch.\n")
+                explorer.step_tool_calls = StepToolCalls(
+                    ExpectedToolCalls(step=step, tools=frozenset(tools)), attempt_number=1
+                )
+
+            explorer.required_parent_exploration_id = "3"
+            expect_tools("select_direction", "submit_exploration_item")
+            await expect_async_err(
+                McpToolError,
+                submit_exploration_item(
+                    name="In Place Reuse",
+                    description="Mutate imported snapshot directly",
+                    parent_exploration_ids=["3"],
+                    code_workspace_path=adopted[3].code_workspace_path,
+                    explorer=explorer,
+                ),
+            )
+
+            explorer.current_exploration_item_id = "4"
+            expect_tools("conclude_exploration", "submit_next_action")
+            await expect_async_err(
+                McpToolError,
+                submit_next_action(
+                    exploration_id="4",
+                    action="advance_experiment",
+                    analysis_summary="Mutate imported snapshot in place",
+                    adopted_conditions=[],
+                    publish=False,
+                    explorer=explorer,
+                ),
+            )
+
+            explorer.current_exploration_item_id = None
+            explorer.required_parent_exploration_id = None
+            expect_tools("select_direction", "submit_exploration_item", "submit_exploration_update")
+            reg = await submit_exploration_item(
+                name="Streaming 35 Bit Zipper",
+                description="Child branched from imported snapshot #3 and plateau #2.",
+                parent_exploration_ids=["3", "2"],
+                code_workspace_path=None,
+                explorer=explorer,
+            )
+            child_id, child_ws = reg["exploration_id"], Path(reg["code_workspace_path"])
+            assert child_id == "5" and (child_ws / "draft_zipper.py").is_file()
+            write_private_text(child_ws / "draft_zipper.py", "ZIPPER_WIDTH = 35\n")
+            assert (Path(adopted[3].code_workspace_path or "") / "draft_zipper.py").read_text(
+                encoding="utf-8"
+            ) == "ZIPPER_WIDTH = 36\n"
+
+            write_private_text(Path(reg["record_draft_path"]), "Verified Stage 1 slices.\n")
+            write_private_text(Path(reg["spec_draft_path"]), "Run screen.\n")
+            await expect_async_err(
+                McpToolError,
+                submit_exploration_update(
+                    exploration_id=child_id,
+                    has_experiment=True,
+                    continue_exploring=True,
+                    explorer=explorer,
+                ),
+            )
+
+            Path(reg["spec_draft_path"]).unlink(missing_ok=True)
+            await submit_exploration_update(
+                exploration_id=child_id,
+                has_experiment=False,
+                continue_exploring=True,
+                explorer=explorer,
+            )
+            slot = ExplorerSlot(explorer_name="explorer-1", explorer=explorer)
+            dest_wf.exploration.slots["explorer-1"] = slot
+            slot.enter_implement(child_id)
+            stage_outcome = await dest_wf.exploration.finalize_implemented_item(slot, child_id)
+            assert (
+                dest_wf.exploration_pool.get(child_id).prior_stage_durations == [0]
+                and isinstance(stage_outcome, InNodeContinuation)
+                and (slot.stage, slot.item_id) == ("implement", child_id)
+            )
+
+            # Rework + multi-unit + `seeded_high` preservation across `continue_exploring=True` and turn interruption.
+            dest_wf.exploration_pool.update(
+                child_id, required_units=2, experiment_result="Initial screen finished"
+            )
+            explorer.current_exploration_item_id = child_id
+            explorer.record_draft_path = drafts_dir / "rework-stage.md"
+            write_private_text(explorer.record_draft_path, "Rework Stage 1 diagnostic.\n")
+            explorer.spec_draft_path = None
+            expect_tools("exploration", "submit_exploration_update")
+            await submit_exploration_update(
+                exploration_id=child_id,
+                has_experiment=False,
+                continue_exploring=True,
+                explorer=explorer,
+            )
+            rework_item = dest_wf.exploration_pool.get(child_id)
+            assert rework_item.required_units == 2 and len(rework_item.prior_stage_durations) == 2
+            high_slot = ExplorerSlot(explorer_name="explorer-1", explorer=explorer)
+            high_slot.enter_implement(child_id)
+            await dest_wf.exploration.finalize_implemented_item(
+                high_slot, child_id, seeded_high=True
+            )
+            saved_hint = dest_wf.experiments.restored_hints.get(child_id)
+            assert saved_hint is not None and saved_hint.priority == "high"
+
+            explorer.turn_submitted_update_id = child_id
+            explorer.turn_continue_exploring = True
+            fault_slot = ExplorerSlot(explorer_name="explorer-1", explorer=explorer)
+            dest_wf.exploration.preserve_interrupted_direction_or_update(
+                fault_slot, child_id, high_priority=True
+            )
+            assert (
+                (fault_slot.stage, fault_slot.item_id) == ("implement", child_id)
+                and not explorer.turn_continue_exploring
+                and explorer.turn_submitted_update_id is None
+            )
+
+            # Current-session non-leader `retired` plateau at `parents[0]`, clean single-parent `switch_primary_parent`,
+            # and screened lookahead rooted on imported snapshot `#3`.
+            local_plateau_id = dest_wf.exploration_pool.add(
+                make_item(
+                    "Local Plateau Step",
+                    seed_ws(
+                        dest_wf.workspaces_directory / "6-local-plateau",
+                        {"local_plateau.py": "LOCAL = 1\n"},
+                    ),
+                    status="retired",
+                    parents=["0"],
+                    analysis_summary="Clean decomposition.",
+                ),
+                task_revision_number=1,
+            )
+            explorer.current_exploration_item_id = None
+            expect_tools("select_direction", "submit_exploration_item")
+            from_local = await submit_exploration_item(
+                name="Extend Local Plateau",
+                description="Branch from local retired plateau at parents[0].",
+                parent_exploration_ids=[local_plateau_id],
+                code_workspace_path=None,
+                explorer=explorer,
+            )
+            assert (Path(from_local["code_workspace_path"]) / "local_plateau.py").is_file()
+            expect_tools("exploration", "submit_exploration_update")
+            switched = await switch_primary_parent(
+                exploration_id=from_local["exploration_id"],
+                primary_parent_id="1",
+                reason="Switch sole parent from retired plateau to mature #1.",
+                explorer=explorer,
+            )
+            assert switched["parent_exploration_ids"] == ["1"]
+
+            dest_wf.exploration_pool.update(
+                child_id,
+                parent_exploration_ids=["3"],
+                prior_stage_evaluations=[
+                    StageEvaluationRecord(
+                        stage=1,
+                        duration_seconds=12,
+                        measurements=[metric(32.8, status="reference", cond="screen")],
+                    )
+                ],
+            )
+            assert "lookahead stage 1" in write_frontier_brief(
+                dest_wf.exploration_pool, "Optimize quantum circuit"
+            ).read_text(encoding="utf-8")
+            explorer.current_exploration_item_id = None
+            expect_tools("select_direction", "submit_exploration_item")
+            lh_child = await submit_exploration_item(
+                name="Deepen Imported Lookahead",
+                description="Lookahead branch on screened child of imported snapshot #3.",
+                parent_exploration_ids=[child_id],
+                code_workspace_path=None,
+                explorer=explorer,
+            )
+            assert dest_wf.exploration_pool.get(
+                lh_child["exploration_id"]
+            ).parent_exploration_ids == [child_id]
+            assert not any(
+                row["exploration_id"] in ("2", "3", "4")
+                for row in dest_wf.exploration.recent_unadopted_items("explorer-1", limit=10)
+            )
+
+            # 3. Unsettled/unreviewed `#0` recovery, unmeasured qualitative `mature` milestones, and drifted root rejection.
+            early_src_dir = root / "outputs" / "early-ref"
+            early_ws_0 = seed_ws(early_src_dir / "workspaces" / "0-early")
+            early_wf = adopt_reference_fixture(
+                "early-ref",
+                [
+                    make_item(
+                        "Unsettled Base",
+                        early_ws_0,
+                        status="exploring",
+                        experiment_spec=f"Run in {early_ws_0.resolve()} under {early_src_dir.resolve()}",
+                        experiment_commands=["old crashed command"],
+                        measurements=[metric(99.0)],
+                    ),
+                    make_item(
+                        "Mid Rework Draft",
+                        seed_ws(early_src_dir / "workspaces" / "1-rework"),
+                        status="exploring",
+                        parents=["0"],
+                        experiment_result="Rejected run",
+                        measurements=[metric(99.9)],
+                    ),
+                ],
+                ["0", "1"],
+            )
+            rec_0, rec_1 = early_wf.exploration_pool.get("0"), early_wf.exploration_pool.get("1")
+            assert (
+                rec_0.status == "exploring"
+                and rec_0.measurements == []
+                and rec_0.experiment_commands == []
+                and rec_0.started_at_seconds is not None
+                and f"{early_src_dir.resolve()}/" not in (rec_0.experiment_spec or "")
+                and "early-ref-dest-dest" not in (rec_0.experiment_spec or "")
+                and str(early_wf.session_directory.resolve()) in (rec_0.experiment_spec or "")
+                and rec_1.status == "retired"
+                and rec_1.measurements == []
+                and rec_1.experiment_result is None
+            )
+            early_wf.exploration = ExplorationSubflow(early_wf, "test-ws")
+            early_exp = ExplorerAgent(
+                "explorer-1",
+                early_wf.workgroups.ensure("explorers"),
+                AgentConfig(harness="pi", model="gpt-5.4"),
+                workflow=early_wf,
+            )
+            early_exp.current_exploration_item_id = "0"
+            early_exp.record_draft_path = early_wf.session_directory / "runtime" / "draft0.md"
+            write_private_text(early_exp.record_draft_path, "Revise baseline spec.\n")
+            early_exp.step_tool_calls = StepToolCalls(
+                ExpectedToolCalls(
+                    step="conclude_exploration", tools=frozenset({"submit_next_action"})
+                ),
+                attempt_number=1,
+            )
+            assert (
+                await submit_next_action(
+                    exploration_id="0",
+                    analysis_summary="Retry #0 evaluation.",
+                    adopted_conditions=[],
+                    publish=False,
+                    action="retry_experiment",
+                    explorer=early_exp,
+                )
+            ).get("action") == "retry_experiment"
+            settled_0 = early_wf.exploration_pool.update(
+                "0", status="mature", experiment_result="ok", measurements=[metric(32.46)]
+            )
+            assert (
+                settled_0.measured_at_seconds is not None
+                and settled_0.completed_at_seconds is not None
+            )
+
+            qual_wf = adopt_reference_fixture(
+                "qual-ref",
+                [
+                    make_item("Qualitative Base", seed_ws(root / "outputs" / "qual-ref" / "w0")),
+                    make_item(
+                        "Stepping Stone",
+                        seed_ws(root / "outputs" / "qual-ref" / "w1"),
+                        parents=["0"],
+                    ),
+                ],
+                ["0", "1"],
+            )
+            for qid in ("0", "1"):
+                q_item = qual_wf.exploration_pool.get(qid)
+                assert (
+                    q_item.status == "mature"
+                    and q_item.experiment_result is None
+                    and not (
+                        qual_wf.exploration_pool.item_directory(qid, q_item.name)
+                        / "experiment_report.json"
+                    ).exists()
+                )
+
+            dr_ws_1 = seed_ws(root / "outputs" / "drift-ref" / "w1")
+            fp_1 = compute_workspace_fingerprint(dr_ws_1)
+            write_private_text(dr_ws_1 / "solver.py", "DRIFTED = True\n")
+            expect_sync_err(
+                ValueError,
+                lambda: adopt_reference_fixture(
+                    "drift-ref",
+                    [
+                        make_item(
+                            "Base",
+                            seed_ws(root / "outputs" / "drift-ref" / "w0"),
+                            measurements=[metric(1.0)],
+                        ),
+                        make_item(
+                            "Drifted Winner",
+                            dr_ws_1,
+                            parents=["0"],
+                            verified_workspace_fingerprint=fp_1,
+                            measurements=[metric(2.0)],
+                        ),
+                    ],
+                    ["1"],
+                ),
+            )
+
+            # 4. Outer `rsi-default`, `SessionMonitor`, and `sidecar-watchdog` `reused_from` & stagnation pacing.
+            write_private_text(
+                dest_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME,
+                json.dumps({"state": "running"}) + "\n",
+            )
+            snap = SessionMonitor(root / "outputs").snapshot("next-quantum")
+            assert (
+                snap is not None
+                and snap.completed_stages_count == 2
+                and snap.reused_settled_items >= 3
+            )
+
+            wd_sidecar = SidecarWatchdogWorkflow(
+                WorkflowConfig(workflow_name="sidecar-watchdog"),
+                root / "outputs" / "wd-sidecar",
+                cache_directory=cache_dir,
+            )
+            wd_sidecar.checkpoint.next_review_after_seconds = 3600
+            _, wd_scheduled = compute_companion_watchdog_wait_seconds(
+                wd_sidecar, parent=dest_wf, last_review_monotonic=10.0
+            )
+            assert wd_scheduled <= WAVE_ONE_WATCHDOG_SECONDS
+
+            rsi_wf = RsiDefaultWorkflow(
+                WorkflowConfig(workflow_name="rsi-default"),
+                root / "outputs" / "outer-rsi",
+                cache_directory=cache_dir,
+            )
+            rsi_wf.exploration_pool.add(make_item("Baseline Workflow"), task_revision_number=1)
+            rsi_cand_ws = rsi_wf.workspaces_directory / "1-cand-wf"
+            rsi_cand_ws.mkdir(parents=True, exist_ok=True)
+            rsi_wf.exploration_pool.add(
+                make_item("Candidate Workflow", rsi_cand_ws, status="experimenting", parents=["0"]),
+                task_revision_number=1,
+            )
+            rsi_wf.checkpoint.observing_candidate_id = "1"
+            rsi_wf.checkpoint.active_inner_session = str(dest_dir)
+            rsi_rev = rsi_wf.task.publish_task(task_sub)
+            sup_timeout, _ = resolve_supervision_wait_bounds(
+                rsi_wf, rsi_rev, requested_seconds=1800
+            )
+            assert sup_timeout <= 900.0
+
+            def make_snap(**overrides: object) -> SessionSnapshot:
+                base: dict[str, object] = {
+                    "session_name": "next-quantum",
+                    "session_directory": str(dest_dir),
+                    "exists": True,
+                    "state": "running",
+                    "baseline_settled": True,
+                    "settled_items": 3,
+                    "mature_items": 2,
+                    **overrides,
+                }
+                return SessionSnapshot(**base)  # type: ignore[arg-type]
+
+            imported_nodes = [
+                {
+                    "id": str(i),
+                    "status": "mature" if i == 0 else "retired",
+                    "reused_from": f"prev #{i}",
+                    "parents": [] if i == 0 else ["0"],
+                }
+                for i in range(4)
+            ]
+            for ctx in ({"nodes_summary": imported_nodes}, None):
+                signals = evaluate_rsi_stage_machine(
+                    rsi_wf, make_snap(settled_items=4, reused_settled_items=3, mature_items=1), ctx
+                )
+                assert (
+                    signals.get("ready_for_milestone_promotion") is False
+                    and signals.get("stage") == "velocity_and_screening"
+                )
+
+            w_wd = ("inner_watchdog_intervention_published",)
+            w_sched = ("scheduled_check_window",)
+            w_fail = ("inner_progress_advanced(settled=+0,failed=+4)",)
+            for label, snap_kw, wake, extra_kw, expected in (
+                ("early_watchdog_exempt", {}, w_wd, {}, 0),
+                ("second_watchdog_unexempt", {}, w_wd, {"allow_early_event_exemption": False}, 1),
+                (
+                    "first_in_flight_exempt",
+                    {"experimenting_items": 1},
+                    w_sched,
+                    {"last_observe_in_flight": None},
+                    0,
+                ),
+                (
+                    "frozen_in_flight_stagnant",
+                    {"experimenting_items": 1},
+                    w_sched,
+                    {"last_observe_in_flight": (1, 0, 0)},
+                    1,
+                ),
+                (
+                    "queue_pileup_stagnant",
+                    {"experimenting_items": 1, "queued_items": 3},
+                    w_sched,
+                    {"last_observe_in_flight": (1, 1, 0)},
+                    1,
+                ),
+                ("failure_burst_stagnant", {"failed_attempts": 4}, w_fail, {}, 1),
+                ("idle_scheduled_stagnant", {}, w_sched, {}, 1),
+                (
+                    "stage_checkpoint_reset",
+                    {"completed_stages_count": 1},
+                    w_sched,
+                    {"consecutive_stagnant_observes": 1},
+                    0,
+                ),
+            ):
+                count, _, _, _ = advance_stagnant_observe_state(
+                    action="observe",
+                    evolved_this_turn=False,
+                    active_inner_session="next-quantum",
+                    post_snapshot=make_snap(**snap_kw),
+                    consecutive_stagnant_observes=int(
+                        extra_kw.pop("consecutive_stagnant_observes", 0)
+                    ),  # type: ignore[arg-type]
+                    last_observe_session="next-quantum",
+                    last_observe_settled_items=3,
+                    last_observe_mature_items=2,
+                    last_observe_stage_progress=(0, 0),
+                    wake_reasons=wake,
+                    **extra_kw,  # type: ignore[arg-type]
+                )
+                assert count == expected, (
+                    f"Stagnation case {label!r}: expected {expected}, got {count}"
+                )
+    finally:
+        remove_directory_tree(root, ignore_errors=True)
 
 
 def run_cli(arguments: list[str]) -> subprocess.CompletedProcess[str]:

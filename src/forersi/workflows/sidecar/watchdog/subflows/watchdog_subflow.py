@@ -727,7 +727,9 @@ def compute_companion_watchdog_wait_seconds(
         settled_non_baseline = sum(
             1
             for item in parent.exploration_pool.list()
-            if item.exploration_id != "0" and item.status in ("mature", "retired")
+            if item.exploration_id != "0"
+            and item.reused_from is None
+            and item.status in ("mature", "retired")
         )
         if last_review_monotonic is None:
             scheduled_wait = min(scheduled_wait, INITIAL_WAVE_WATCHDOG_SECONDS)

@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 {% if refresh_existing | default(false) %}An inherited runbook and shared scripts from `--reference` exist at `{{ runbook_path }}` / `{{ shared_directory }}/`:
 - Reuse verified environment facts that still hold and check the `knowledge_base` indexes below for warm-reuse or progressive-screening hooks not yet active.
-- Isolate this session's directories, locks, and caches upfront, then execute and debug every lock, reuse hook, and progressive flow live end to end before Wave 1 starts.
+- Isolate this session's directories, locks, and caches upfront, verify warm services and lock acquire/release with a quick smoke probe in seconds or a couple of minutes (never re-running multi-minute full baseline compilations or full benchmark sweeps when `#0` is already adopted), and release Wave 1 promptly.
 
 {% endif %}{% if pace_telemetry is defined and pace_telemetry %}Session resource telemetry: {{ pace_telemetry | tojson }}
 Scale Wave-0 bring-up proportionally to this session budget and expected iteration count: on tight or short budgets, verify available hardware, atomic locks whenever concurrent runs share devices or ports, and one clean fast-running evaluation command quickly so `#0` and Wave 1 start immediately; invest in persistent warm services, multi-slot preloading, or custom progressive screening harnesses only when the session budget and run count will amortize the bring-up time.
