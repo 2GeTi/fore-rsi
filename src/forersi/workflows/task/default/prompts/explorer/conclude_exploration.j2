@@ -30,7 +30,7 @@ Adoptable `valid` conditions: {{ exploration_item.adoptable_conditions | tojson 
 {% else %}
 - Decision boundaries:
   - In-node iteration (`publish=false`):{% if exploration_item.experiment_result %} `"retry_experiment"` to fix a concrete defect or isolate a win;{% endif %} `"advance_experiment"` to move from a verified probe/foundation to the next implementation or `valid` tier.
-  - Self-retirement (`publish=false`): `"start_new_round"` to close a falsified, low-ceiling, or superseded branch; reserve `"continue_exploration"` only when opening an immediate direct child node that forks this checkout.
+  - Self-retirement (`publish=false`): `"start_new_round"` to close a branch after a measured low-ceiling/saturated result, direct minimal probe or physical disproof (never unprobed estimates alone), or clear supersession; reserve `"continue_exploration"` only when opening an immediate direct child node that forks this checkout.
   - Promotion (`publish=true`) or `"finish"`: promote verified `"valid"` wins (`adopted_conditions=[...]`) or verified stepping stones (`adopted_conditions=[]`).{% if exploration_item.parent_exploration_ids | length > 1 %} Multi-parent syntheses require full `valid` verification (or complete task checks when quantitative experiments do not apply) when targeting final frontier delivery before `publish=true`.{% endif %}
 {% endif %}
 

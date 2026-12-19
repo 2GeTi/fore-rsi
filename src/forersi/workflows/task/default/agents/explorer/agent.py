@@ -256,20 +256,6 @@ class ExplorerAgent(BaseAgent):
                 if hasattr(self.workflow, "exploration")
                 else []
             )
-            explorer_lane: str | None = None
-            if hasattr(self.workflow, "exploration"):
-                slot_names = sorted(
-                    {self.agent_name, *self.workflow.exploration.slots.keys()},
-                    key=lambda name: (
-                        (0, int(name.rsplit("-", 1)[-1]))
-                        if "-" in name and name.rsplit("-", 1)[-1].isdecimal()
-                        else (1, name)
-                    ),
-                )
-                quota = self.workflow.exploration.explorer_pool_quota()
-                lane_total = max(len(slot_names), quota if isinstance(quota, int) else 0)
-                if lane_total > 1 and self.agent_name in slot_names:
-                    explorer_lane = f"{slot_names.index(self.agent_name) + 1}/{lane_total}"
             if await self.request_step(
                 "select_direction",
                 submit_exploration_item,
@@ -286,7 +272,6 @@ class ExplorerAgent(BaseAgent):
                 exploration_item_id=required_parent_exploration_id,
                 feedback=feedback,
                 explorer_name=self.agent_name,
-                explorer_lane=explorer_lane,
                 selecting_peers=selecting_peers,
                 active_items=self.workflow.exploration_pool.active_items_summary(),
                 unmerged_component_leaders=find_unmerged_component_leaders(

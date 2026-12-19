@@ -6379,6 +6379,7 @@ async def verify_submit_and_failure_reporting() -> None:
             "Session budget status:" in rendered_sel
             or "Session resource telemetry:" not in rendered_sel
             or "Active in-flight branches" not in rendered_sel
+            or "Parallel Explorer lane" in rendered_sel
             or "Concurrent Explorers currently selecting" not in rendered_sel
             or "Session resource telemetry:" not in rendered_conc_spend
             or "Current node usage:" not in rendered_conc_spend
@@ -7644,9 +7645,12 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
                 "feedback": None,
             },
         )
-        if "On multi-parent merges" not in inf_select:
+        if (
+            "On multi-parent merges" not in inf_select
+            or "never unprobed estimates alone" not in inf_select
+        ):
             raise AssertionError(
-                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan:\n{inf_select}"
+                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan and direct-probe rule:\n{inf_select}"
             )
 
 
@@ -18641,7 +18645,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 raise AssertionError("Expected packaged `forersi-macos-icon.png` asset to resolve.")
 
         # Verify standby role config resolution (`saved_standby_role_configs` + `infer_member_role_name`),
-        # built-in `rsi-default` Knowledge Base Digest inclusion in `frontier_brief.md`, `Pause`/`Resume`
+        # built-in `rsi-default` Knowledge Base Index inclusion in `frontier_brief.md`, `Pause`/`Resume`
         # checkpoint recovery (restoring an interrupted `pending_confirmation` candidate and `active_workflow.json`
         # self-overlay reload), and offline paused termination (`finalize_paused_session_stop`).
         from forersi.agent_runtimes.saved_transcript import infer_member_role_name
@@ -25012,11 +25016,12 @@ async def verify_checker_pool_and_subagents() -> None:
             knowledge_base=wf.knowledge_base,
         ).read_text(encoding="utf-8")
         if (
-            "## Knowledge Base Digest" not in kb_brief_text
+            "## Knowledge Base Index" not in kb_brief_text
             or "kernels/tile-bounds.md" not in kb_brief_text
+            or "saturates 96 KB SMEM" in kb_brief_text
         ):
             raise AssertionError(
-                f"Expected `write_frontier_brief` to render `Knowledge Base Digest`:\n{kb_brief_text}"
+                f"Expected `write_frontier_brief` to render `Knowledge Base Index`:\n{kb_brief_text}"
             )
 
         # Exercise `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end-to-end across

@@ -654,7 +654,7 @@ def write_frontier_brief(
                 )
                 lines.append("")
 
-        kb_lines = render_knowledge_digest_lines(
+        kb_lines = render_knowledge_index_lines(
             resolved_kb,
             session_directory=directory,
             is_zh=is_zh,
@@ -1636,14 +1636,14 @@ def render_shared_infrastructure_lines(
     return out
 
 
-def render_knowledge_digest_lines(
+def render_knowledge_index_lines(
     knowledge_base: KnowledgeBase,
     *,
     session_directory: Path,
     is_zh: bool,
     max_entries: int = MAX_FRONTIER_KNOWLEDGE_ENTRIES,
 ) -> list[str]:
-    """Render an always-visible digest of session and built-in `knowledge_base/` entries."""
+    """Render a compact path-and-title index of session and built-in `knowledge_base/` entries."""
     session_domain = knowledge_base.list_session(KNOWLEDGE_KIND)
     session_meta = knowledge_base.list_session(META_KNOWLEDGE_KIND)
     builtin_domain = knowledge_base.list_builtin(KNOWLEDGE_KIND)
@@ -1658,13 +1658,13 @@ def render_knowledge_digest_lines(
             (
                 f"（知识库共 {total_entries} 条记录已折叠，详见 `knowledge_base/`。）"
                 if is_zh
-                else f"(Knowledge base digest of {total_entries} entries omitted to stay compact; inspect `knowledge_base/` directly.)"
+                else f"(Knowledge base index of {total_entries} entries omitted to stay compact; inspect `knowledge_base/` directly.)"
             ),
             "",
         ]
 
     out: list[str] = [
-        "## 知识库摘要索引" if is_zh else "## Knowledge Base Digest",
+        "## 知识库索引" if is_zh else "## Knowledge Base Index",
         "",
     ]
     for kind, entries, tag_en, tag_zh in (
@@ -1681,10 +1681,7 @@ def render_knowledge_digest_lines(
                 if entry.path.is_relative_to(session_directory)
                 else entry.path.as_posix()
             )
-            out.append(
-                f"- [{tag}] `{rel_entry}` ({entry.title}): "
-                f"{compact_report_cell(entry.summary, max_chars=140)}"
-            )
+            out.append(f"- [{tag}] `{rel_entry}` ({entry.title})")
         if len(entries) > len(shown):
             omitted = len(entries) - len(shown)
             idx_path = knowledge_base.session_index_path(kind)

@@ -24,7 +24,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## Frontier Convergence and Synthesis
 
-- [Advance Leading Frontier Nodes and Synthesize Orthogonal Gains](convergence/frontier-advancement-and-orthogonal-synthesis.md): Build on the strongest compatible mature parent and merge orthogonal improvements promptly so validated gains compound instead of fragmenting across leaves.
+- [Advance Leading Frontier Nodes and Synthesize Orthogonal Gains](convergence/frontier-advancement-and-orthogonal-synthesis.md): Merge compatible proven gains on the strongest compatible mature parent while keeping earlier clean ancestors and `#0` open for distinct representations when a trunk crowds or saturates.
 
 ## Knowledge Distillation
 
