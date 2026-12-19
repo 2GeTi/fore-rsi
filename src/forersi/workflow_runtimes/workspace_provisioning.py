@@ -20,7 +20,12 @@ from typing import TYPE_CHECKING, Protocol
 from loguru import logger
 
 from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
+from forersi.utils.paths import (
+    remove_directory_tree,
+    replace_path,
+    write_private_bytes,
+    write_private_text,
+)
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 if TYPE_CHECKING:
@@ -306,14 +311,17 @@ def move_git_worktree(common_dir: Path, source: Path, destination: Path) -> bool
             return False
         else:
             dest_git = destination / ".git"
+            forward_updated = False
             try:
                 if updated_forward is not None:
                     write_private_text(dest_git, updated_forward, newline="\n")
+                    forward_updated = True
                 write_private_text(backlink, f"{target.as_posix()}\n", newline="\n")
             except OSError:
+                if forward_updated:
+                    with suppress(OSError):
+                        write_private_bytes(dest_git, source_git_bytes)
                 with suppress(OSError):
-                    if updated_forward is not None:
-                        dest_git.write_bytes(source_git_bytes)
                     replace_path(destination, source)
                 return False
             return True
