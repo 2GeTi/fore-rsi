@@ -245,18 +245,24 @@ class CodexAgentRuntime(AgentRuntime):
     async def open_conversation(self) -> None:
         """Start the member-private app-server, then create or resume its Codex thread.
 
-        Called by `AgentRuntime.open_runtime()` while `self.lifecycle` is held.
-        `stop_agent_runtime` closes the server on close, reconnect, and failed-start rollback.
+        Called by `open_runtime()`, `attach_live_pane_runtime()`, and `open_headless_turn()` while
+        `self.lifecycle` is held, closing `self.app_server` immediately if thread binding fails.
         Shielding `bind_conversation` guarantees a newly allocated native thread ID is always
         recorded in `open_thread_index()` even if startup is cancelled mid-flight.
         """
-        server = await self.start_app_server()
-        existing = member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
-        opening = asyncio.create_task(self.bind_conversation(server, existing))
+        if self.app_server is not None:
+            raise RuntimeError("This runtime already owns a Codex app-server.")
         try:
-            await asyncio.shield(opening)
-        except asyncio.CancelledError:
-            await opening
+            server = await self.start_app_server()
+            existing = member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
+            opening = asyncio.create_task(self.bind_conversation(server, existing))
+            try:
+                await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                await opening
+                raise
+        except BaseException:
+            await self.close_app_server()
             raise
 
     async def start_app_server(self) -> CodexAppServer:
@@ -367,11 +373,7 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is not None and self.app_server.connection is None:
             await self.close_app_server()
         if self.app_server is None:
-            try:
-                await self.open_conversation()
-            except BaseException:
-                await self.close_app_server()
-                raise
+            await self.open_conversation()
         return True
 
     async def reset_conversation(self) -> bool:

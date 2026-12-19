@@ -2614,11 +2614,18 @@ async def verify_worker_dispatch() -> None:
         DISPATCH_TIMEOUT_SECONDS = 0.5
 
         async def open_conversation(self) -> None:
+            await self.start_app_server()
+
+        async def start_app_server(self) -> CodexAppServer:
+            assert self.app_server is None
             server = CodexAppServer(on_prompt_accepted=self.mark_prompt_accepted)
             server.thread_id = "worker"
             server.connection = await connect(f"ws://127.0.0.1:{port}", proxy=None)
             server.reader = asyncio.create_task(server.read_messages(server.connection))
             self.app_server = server
+            self.launched_system_prompt = self.effective_system_prompt()
+            self.config_restart_pending = False
+            return server
 
     class LocalPane(LocalCodex):
         async def get_agent(self) -> dict | None:
@@ -2827,9 +2834,154 @@ async def verify_worker_dispatch() -> None:
                 agent_name="coordinator",
                 tool_mcp_host=host,
             )
+            # A failed interactive bind must release the server before the pane retries.
+            opening = asyncio.create_task(CodexAgentRuntime.open_conversation(pane))
+            socket = await peers.get()
+            request = json.loads(await socket.recv())
+            assert request["method"] == "config/read"
+            pane.system_prompt_text = "updated mid-bind prompt"
+            pane.refresh_agent_config()
+            assert pane.config_restart_pending
+            await socket.send(json.dumps({"id": request["id"], "error": {"message": "rejected"}}))
+            (error,) = await asyncio.gather(opening, return_exceptions=True)
+            assert isinstance(error, CodexAppServerError) and pane.app_server is None
+            await socket.wait_closed()
+
+            # A failure during `attach_live_pane_runtime` after `open_conversation` must also release `app_server`.
+            class FailingAttachPane(LocalCodex):
+                async def ensure_installed(self) -> Path:
+                    return Path("codex")
+
+                def build_launch_command(
+                    self, executable: Path, *, system_prompt: str | None = None
+                ) -> list[str]:
+                    _ = (executable, system_prompt)
+                    return ["codex", "resume", "worker"]
+
+                async def launch_agent_pane(
+                    self,
+                    workspace_id: str,
+                    command: object,
+                    initial_state: str,
+                    is_entry: bool,
+                ) -> dict[str, object]:
+                    _ = (workspace_id, command, initial_state, is_entry)
+                    raise RuntimeError("pane launch rejected")
+
+                async def mount_dormant_pane(
+                    self, workspace_id: str, *, initial_state: str
+                ) -> dict[str, object]:
+                    _ = (workspace_id, initial_state)
+                    raise RuntimeError("terminal disconnected")
+
+            attach_pane = FailingAttachPane(
+                runtime.agent_config,
+                Path(folder),
+                workgroup_name="coordinators",
+                agent_name="coordinator-attach",
+                tool_mcp_host=host,
+            )
+            attach_pane.workspace_id = "ws-attach"
+            attach_pane.is_entry_pane = True
+            attach_pane.current_pane_state = "paused"
+            attach_pane.dormant = True
+            (attach_error,) = await asyncio.gather(
+                attach_pane.attach_live_pane_runtime(), return_exceptions=True
+            )
+            attach_socket = await peers.get()
+            await attach_socket.wait_closed()
+            assert (
+                isinstance(attach_error, RuntimeError)
+                and str(attach_error) == "pane launch rejected"
+                and attach_pane.app_server is None
+                and attach_pane.dormant
+                and not attach_pane.has_live_pane_process()
+                and attach_pane.current_pane_state == "paused"
+            )
+            # Direct `suspend_to_dormant_pane()` failure after `stop_agent_runtime` must also leave `dormant=True`.
+            await attach_pane.open_headless_turn()
+            attach_headless_socket = await peers.get()
+            attach_pane.pane_id = "pane-attach"
+            attach_pane.terminal_id = "term-attach"
+            attach_pane.dormant = False
+            attach_pane.headless_active = True
+            (suspend_error,) = await asyncio.gather(
+                attach_pane.suspend_to_dormant_pane(), return_exceptions=True
+            )
+            await attach_headless_socket.wait_closed()
+            assert (
+                isinstance(suspend_error, RuntimeError)
+                and attach_pane.app_server is None
+                and attach_pane.dormant
+                and not attach_pane.headless_active
+                and not attach_pane.has_live_pane_process()
+            )
+            # Mid-flight cancellation of shielded `launch_agent_pane` must still stop the newly spawned pane process.
+            claim_entered = asyncio.Event()
+            release_claim = asyncio.Event()
+            stopped_live_pane = False
+
+            class CancelledClaimPane(FailingAttachPane):
+                async def launch_agent_pane(
+                    self,
+                    workspace_id: str,
+                    command: object,
+                    initial_state: str,
+                    is_entry: bool,
+                ) -> dict[str, str]:
+                    _ = (command, initial_state, is_entry)
+                    claim_entered.set()
+                    await release_claim.wait()
+                    self.pane_id, self.terminal_id = "pane-live", "term-live"
+                    return {
+                        "workspace_id": workspace_id,
+                        "pane_id": "pane-live",
+                        "terminal_id": "term-live",
+                    }
+
+                async def stop_agent_runtime(self, *, fast: bool = False) -> None:
+                    nonlocal stopped_live_pane
+                    if not self.dormant and self.terminal_id == "term-live":
+                        stopped_live_pane = True
+                    await self.close_app_server()
+                    _ = fast
+
+            cancel_pane = CancelledClaimPane(
+                runtime.agent_config,
+                Path(folder),
+                workgroup_name="coordinators",
+                agent_name="coordinator-cancel",
+                tool_mcp_host=host,
+            )
+            cancel_pane.workspace_id = "ws-cancel"
+            cancel_pane.is_entry_pane = True
+            cancel_pane.current_pane_state = "paused"
+            cancel_pane.dormant = True
+            attaching = asyncio.create_task(cancel_pane.attach_live_pane_runtime())
+            cancel_socket = await peers.get()
+            await claim_entered.wait()
+            attaching.cancel()
+            await asyncio.sleep(0)
+            release_claim.set()
+            (cancel_err,) = await asyncio.gather(attaching, return_exceptions=True)
+            await cancel_socket.wait_closed()
+            assert (
+                isinstance(cancel_err, asyncio.CancelledError)
+                and stopped_live_pane
+                and cancel_pane.app_server is None
+                and cancel_pane.dormant
+                and not cancel_pane.has_live_pane_process()
+            )
+            await cancel_pane.close(fast=True)
+            await attach_pane.close(fast=True)
+
             await pane.open_conversation()
             try:
                 assert await pane.is_healthy()
+                (error,) = await asyncio.gather(
+                    CodexAgentRuntime.open_conversation(pane), return_exceptions=True
+                )
+                assert isinstance(error, RuntimeError) and await pane.is_healthy()
                 (error,) = await asyncio.gather(pane.send_message("idle"), return_exceptions=True)
                 assert isinstance(error, CodexAppServerError) and "timed out" in str(error)
                 assert not await pane.is_healthy()
