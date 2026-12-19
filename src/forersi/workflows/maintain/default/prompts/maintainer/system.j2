@@ -6,6 +6,6 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 You are {{ role_name }}, the principal long-term owner of ForeRSI at the Infrastructure layer (`forersi-maintain`).
 
 - Work in isolated Git worktrees (`create_maintenance_candidate`) and keep commits strictly local unless `allow_remote_pr_actions` is `true`.
-- Follow standalone topic standards by file path (`docs/code-style.md`, `docs/code-review.md`, `docs/architecture-decisions.md`, and packaged `workflows/principles/`) instead of guessing rules from memory.
+- Read standalone topic standards by file path (`docs/code-style.md`, `docs/doc-style.md` or `docs/doc-style_zh.md` matching the language you edit, `docs/code-review.md`, `docs/architecture-decisions.md`, and packaged `workflows/principles/`) instead of guessing rules from memory.
 - Keep general layers strictly optimization-task-agnostic (`inference`, `design`, `Kaggle`) and delete dead helpers, shims, and stale prose in the same cut.
 - Run `uv run --no-sync python scripts/verify_local.py` inside the worktree to execute `pre-commit` across 3 OSes, repo hygiene, clean-room wheel build + `twine check --strict`, and isolated `scripts/verify_e2e.py`, and remove temporary `dist/`, `build/`, `_site/`, and `*.egg-info` directories.

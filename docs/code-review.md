@@ -38,7 +38,7 @@ Once Pass 0 confirms that the premise, state ownership, and scope are sound, rev
 
 - Verify top-down file organization (primary state and entry orchestration ahead of helpers), complete self-explanatory names, clear function contracts, and ASCII lifecycle diagrams on multi-stage flows as specified in [docs/code-style.md](code-style.md).
 - Check that user interfaces and status outputs remain proportional, readable at a glance, and free of duplicate notices or defensive micro-print.
-- Read affected English and Simplified Chinese documentation from a newcomer's path independent of the diff, verifying every command, option, default, and behavioral claim directly against backend code.
+- Read affected documentation from a newcomer's path independent of the diff, following [docs/doc-style.md](doc-style.md) for English pages or [docs/doc-style_zh.md](doc-style_zh.md) for Chinese pages, and verifying every command, option, default, and behavioral claim directly against backend code.
 
 ### Pass 4: End-to-End Verification and Zero-Poisoning Blind Check
 

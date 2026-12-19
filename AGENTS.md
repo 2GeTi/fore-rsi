@@ -34,7 +34,8 @@ Conflict tie-breakers:
 
 ## Standalone Topic Standards (Read by Path When Relevant)
 
-- Code quality, layout, naming, docstrings, and bilingual docs: [docs/code-style.md](docs/code-style.md)
+- Code quality, layout, naming, docstrings, and `.j2` prompts: [docs/code-style.md](docs/code-style.md)
+- Documentation and website copy (read the matching language guide before editing; check the counterpart only when syncing bilingual pages): [docs/doc-style.md](docs/doc-style.md) or [docs/doc-style_zh.md](docs/doc-style_zh.md)
 - First-principles Pass-0 check, 4-pass self-review, and PR review rules: [docs/code-review.md](docs/code-review.md)
 - Historical architecture decisions and why past fixes exist: [docs/architecture-decisions.md](docs/architecture-decisions.md)
 - CI/CD, packaging manifests, and local verification: [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/ci-cd.md](docs/ci-cd.md)

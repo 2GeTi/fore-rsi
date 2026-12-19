@@ -33,11 +33,11 @@ uv tool install --python 3.13 -e .
 | `src/forersi/ui/tui/` | 终端工作区编排，以及基于 Textual 的 `Work progress` 界面（探索图、团队拓扑、概览、成本、消息空间与知识库）。 |
 | `src/forersi/utils/` | 跨工作流命名空间的分层 Jinja2 提示词模板渲染（`prompt_renderer.py`）、原子安全文件写入（`paths.py`）与跨平台进程生命周期工具（`process.py`）。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游第三方 crate 与补丁）。 |
-| `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`code-review`、`ci-cd`）与示例任务。 |
+| `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`doc-style`、`code-review`、`architecture-decisions`、`ci-cd`）与示例任务。 |
 
 ## 代码与文档规范
 
-详细的模块布局、核心逻辑前置、docstring、ASCII 流程图与文档要求见 [docs/code-style_zh.md](docs/code-style_zh.md)：
+详细的模块布局、核心逻辑前置、docstring、ASCII 流程图与 `.j2` 提示词规范见 [docs/code-style_zh.md](docs/code-style_zh.md)，面向人类读者的双语文档写作与去 AI 味要求见 [docs/doc-style_zh.md](docs/doc-style_zh.md)：
 
 - 结构与注释：`src/forersi/` 根下只保留顶层入口，子系统按领域归入子包。文件和类内部把核心类、主入口与编排方法放在最上方，辅助实现放在后面；为公开函数和阶段级辅助函数编写清晰的英文 docstring，并在多阶段工作流、子流程与生命周期函数中附上 ASCII 流程图（`-->`、`+--`、`+->`）。
 - 诊断日志与标准流：Python 诊断日志统一使用 `from loguru import logger`，由 [src/forersi/logging.py](src/forersi/logging.py) 在进程入口初始化，独立进程各自写独立日志文件。正式命令结果写入 `stdout`，用法错误写入 `stderr`，Agent 对话记录与实验产物由会话存储模块管理。

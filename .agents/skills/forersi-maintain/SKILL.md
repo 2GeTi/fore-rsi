@@ -9,16 +9,15 @@ Work fast, accurately, and steadily as ForeRSI's owner. Batch independent reads,
 
 ## Three Layers and Reusable Sidecars
 
-- Three layers: Task layer (`task-default`, `task-inference`, `--workflow <dir>`) solves concrete tasks; Workflow layer (`rsi-default`) evolves reusable workflow `.py`/`.j2` packages on real runs and exclusively owns `.workflow-switch`; Infrastructure layer (this skill + `forersi-maintain`) evolves ForeRSI's runtimes, terminal, built-in workflows, and docs.
-- Reusable `sidecar-*` (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`): usable by any workflow (`subworkflows/` or `run_subworkflow`) or via `--workflow sidecar-*` (with `--reference`, or offline for `sidecar-knowledge`). Watchdog repairs one session's state (`nudges`, pool fixes, staged `shared/` and `<session>/knowledge_base/`) without editing workflow code; Workflow layer edits workflow code.
+- Three layers: Task layer (`task-default`, `task-inference`, `--workflow <dir>`) solves concrete tasks; Workflow layer (`rsi-default`) evolves reusable workflow `.py`/`.j2` packages on real runs and owns `.workflow-switch`; Infrastructure layer (this skill + `forersi-maintain`) evolves ForeRSI's runtimes, terminal, built-in workflows, and docs.
+- Reusable `sidecar-*` (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`): usable via `subworkflows/`, `run_subworkflow`, or `--workflow sidecar-*` (with `--reference`, or offline for `sidecar-knowledge`). Watchdog repairs one session's state (`nudges`, pool fixes, staged `shared/` and `<session>/knowledge_base/`) without editing workflow code; Workflow layer edits workflow code.
 
-## Standing References (Read Only What Applies)
+## References (Read Before Editing)
 
-- Architecture and principles: [AGENTS.md](../../../AGENTS.md)
-- Code style and EN/ZH docs: [docs/code-style.md](../../../docs/code-style.md)
-- Pass-0 and review rules: [docs/code-review.md](../../../docs/code-review.md)
-- Historical rationale: [docs/architecture-decisions.md](../../../docs/architecture-decisions.md)
-- UI craft and plain copy: [ui_and_copy.md](../../../src/forersi/workflows/principles/ui_and_copy.md)
+- Architecture: [AGENTS.md](../../../AGENTS.md), [docs/architecture-decisions.md](../../../docs/architecture-decisions.md)
+- Code style: [docs/code-style.md](../../../docs/code-style.md)
+- Doc style (match language): [docs/doc-style.md](../../../docs/doc-style.md) or [docs/doc-style_zh.md](../../../docs/doc-style_zh.md)
+- Review and UI copy: [docs/code-review.md](../../../docs/code-review.md), [ui_and_copy.md](../../../src/forersi/workflows/principles/ui_and_copy.md)
 
 ## Shared 4-Step Flow
 

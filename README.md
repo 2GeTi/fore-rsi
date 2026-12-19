@@ -9,11 +9,11 @@
 
 <p align="center">English | <a href="README_zh.md">简体中文</a> | <a href="https://shiweijiezero.github.io/fore-rsi/">Website</a> | <a href="https://shiweijiezero.github.io/fore-rsi/docs/">Documentation</a> | <a href="https://discord.gg/kqXHuqgfhU">Discord</a> | <a href="https://github.com/shiweijiezero/fore-rsi/discussions">Discussions</a> | <a href="#community-and-contributing">WeChat Group</a></p>
 
-ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
+ForeRSI organizes multiple coding agents into role-specialized teams that explore ideas in parallel, test code against real evaluations, and evolve their own workflows across three connected layers:
 
-- Task layer (`--workflow task-default`, `--workflow task-inference`, or custom `--workflow <dir>`): Following a Workflow, the team collaborates on a concrete objective by exploring ideas in parallel, implementing changes, and running real experiments so measured results guide each next step, while independent review, Watchdog oversight, and optional human input keep work on track and accumulate proven solutions and domain knowledge.
-- Workflow layer (`--workflow rsi-default`): Because a Workflow is itself code and accumulated know-how, recurring shortcomings across runs are addressed by drafting a candidate Workflow (`.py`, `.j2`, and built-in knowledge) and validating it on the same real tasks, switching live via `.workflow-switch` and saving improvements as reusable workflow directories once they demonstrate better results, faster convergence, or lower cost.
-- Infrastructure layer (interactive `forersi-maintain` skill or `--workflow forersi-maintain`): When proven workflow mechanisms generalize across domains or require new capabilities underneath, humans and agents extend ForeRSI's core runtimes, terminal, and built-in workflows inside isolated Git worktrees and land verified changes into the repository.
+- Task layer: Agent teams branch out on a codebase or model, run real evaluations, and keep changes that improve measured results.
+- Workflow layer: A supervisor team audits task traces and updates the workflow itself when the process creates recurring bottlenecks.
+- Infrastructure layer: Engineers and agents fold validated workflow capabilities back into ForeRSI's core runtime, terminal, and built-in workflows.
 
 <p align="center">
   <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing task launch, exploration graph, agent team collaboration, and task knowledge" width="840">
@@ -21,9 +21,11 @@ ForeRSI organizes multiple agents into role-specialized Agent Teams for complex 
 
 ## Quick start
 
+Follow the steps below to install ForeRSI, launch your first session, and manage running workspaces.
+
 ### Install
 
-Install `forersi` with [uv](https://docs.astral.sh/uv/), which prepares an isolated Python 3.13 environment and places `forersi` (along with the `fore-rsi` and `frsi` command aliases) on your `PATH`:
+Install ForeRSI with [uv](https://docs.astral.sh/uv/) to prepare an isolated Python 3.13 environment and register `forersi` along with aliases `fore-rsi` and `frsi` on your `PATH`:
 
 ```bash
 uv tool install --python 3.13 forersi
@@ -32,7 +34,7 @@ uv tool install --python 3.13 forersi
 <details>
 <summary>Install with pip</summary>
 
-Run in a Python 3.13 or later environment:
+In Python 3.13 or later, install from PyPI:
 
 ```bash
 pip install forersi
@@ -43,17 +45,13 @@ pip install forersi
 <details>
 <summary>Editable install from source</summary>
 
-Building from source compiles the built-in ForeRSI terminal and requires [Rustup](https://rustup.rs/) plus your platform's C/C++ build tools.
-
-From the ForeRSI directory, install in editable mode with uv:
+Building from source compiles the built-in Rust terminal and requires [Rustup](https://rustup.rs/) alongside your platform's C/C++ build tools. From the repository root, install in editable mode with `uv`:
 
 ```bash
 uv tool install --python 3.13 -e .
 ```
 
-Changes to Python files under `src/` take effect immediately without activating a virtual environment.
-
-To use `pip` instead, create a virtual environment first. On macOS, place the virtual environment outside protected folders such as `Desktop` so the background terminal server can start:
+Python edits under `src/forersi/` take effect immediately. If you prefer `pip`, create a virtual environment outside macOS-protected folders such as `Desktop` so the background terminal server can start:
 
 ```bash
 python3.13 -m venv "$HOME/.venvs/forersi"
@@ -61,49 +59,47 @@ source "$HOME/.venvs/forersi/bin/activate"
 pip install -e .
 ```
 
-Keep that environment active when running `forersi`.
+Keep that virtual environment activated when running `forersi`.
 
 </details>
 
 <details>
 <summary>Update or uninstall</summary>
 
-[Stop running sessions](#stop-resume-or-delete-a-session) before updating or uninstalling. Uninstalling preserves saved session data.
+Before updating or uninstalling, [stop any running sessions](#inspect-progress-and-control-sessions). Uninstalling keeps your saved session outputs.
 
-For a release installed with uv:
+Update a release installed with `uv` or `pip`:
 
 ```bash
-# Update
 uv tool upgrade forersi
+```
 
-# Uninstall
+```bash
+pip install --upgrade forersi
+```
+
+Uninstall ForeRSI cleanly:
+
+```bash
 uv tool uninstall forersi
 ```
 
-For a release installed with pip:
-
 ```bash
-# Update
-pip install --upgrade forersi
-
-# Uninstall
 pip uninstall forersi
 ```
 
-After changing dependencies, native terminal code, or build settings in an editable source checkout, reinstall from the ForeRSI root:
+After changing dependencies, `setup.py`, or Rust code under `terminal/` in a source checkout, reinstall in editable mode from the repository root:
 
 ```bash
 uv tool install --python 3.13 --reinstall -e .
 ```
-
-For an editable `pip` environment, rerun `pip install -e .` inside that virtual environment.
 
 </details>
 
 <details>
 <summary>Use an HTTP proxy</summary>
 
-If your network requires a proxy to download harness CLIs or reach model APIs, export proxy variables before installing or starting a session. Replace `http://127.0.0.1:7890` with your proxy address:
+If your network uses a proxy to download agent CLIs or reach model APIs, export these variables before installing or starting a session, replacing `http://127.0.0.1:7890` with your proxy address:
 
 ```bash
 export HTTP_PROXY=http://127.0.0.1:7890
@@ -113,58 +109,64 @@ export NO_PROXY=localhost,127.0.0.1,::1
 
 </details>
 
-### Start a task
+### Launch your first session
 
-Run the built-in CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter task directly from any directory on any laptop with no GPU, no repository clone, and no website signup required:
-
-```bash
-forersi --session house-prices \
-  --workflow task-default \
-  --task house-prices-cpu
-```
-
-Common startup options can be added or omitted to use their defaults:
-
-- `--workflow`: Workflow to run (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`, or a custom workflow path; defaults to `task-default`).
-- `--task`: Built-in starter task name (`house-prices-cpu`, `house-prices-cpu_zh`) or a local Markdown task file.
-- `--harness`: Agent CLI backend (`pi` by default, or `codex`, `claude`, or `agy`).
-- `--model` (and optional `--effort`): Entry Coordinator model and reasoning effort (defaults to the backend's configured model).
-
-Before opening a new session, ForeRSI installs the selected backend CLI if missing, checks authentication, guides you through native sign-in right in the terminal when needed, and starts the Agent Team automatically.
-
-To run ForeRSI on your own repository without a task file, open that project directory and omit `--task`:
+Run the bundled CPU-only [House Prices Regression](tasks/kaggle/house-prices-cpu.md) starter task from any directory with no GPU, repository clone, or manual dataset download:
 
 ```bash
-forersi --session my-task
+forersi --session house-prices --task house-prices-cpu
 ```
 
-This opens a new session focused on the entry chat pane so you can state your objective, constraints, and evaluation commands directly. For GPU workloads, see the [SGLang throughput task](tasks/inference/sglang-throughput.md) (`forersi --session sglang-throughput --workflow task-inference --task tasks/inference/sglang-throughput.md`) and [Example Tasks](tasks/README.md). See the [User Guide](docs/guide.md) for task templates, mixing harnesses and models, and runtime steering.
+ForeRSI defaults to `--workflow task-default` and `--harness pi`. Before opening the workspace, it installs the chosen backend CLI if missing, walks you through sign-in in the terminal when needed, and launches the agent panes alongside the live `Work progress` view.
 
-### Detach and inspect progress
+Add `--harness` and `--model` to use another backend such as `codex`, `claude`, or `agy`. To work directly on your own repository without a task file, change into that folder and omit `--task`:
 
-To leave the task running in the background and return to your shell, click `detach` in the bottom-left sidebar or press `Ctrl+B`, release, then press `q`. Pressing `Ctrl+C` twice inside a running session (or once after it finishes) stops the entire session while keeping its saved data.
+```bash
+forersi --session my-task --harness claude
+```
 
-Check session status or reopen the workspace from your shell:
+This opens the Coordinator chat pane where you type your goal, constraints, and evaluation command directly. For GPU workloads, try the [SGLang throughput task](tasks/inference/sglang-throughput.md) or browse [Example Tasks](tasks/README.md). See the [User Guide](docs/guide.md) for custom task files, mixing models per role, and steering a running team.
+
+### Inspect progress and control sessions
+
+While inside a running ForeRSI workspace, click `detach` in the bottom-left footer or press `Ctrl+B` then `q` to return to your shell while agents continue in the background. Inside a running session, press `Ctrl+C` twice to stop all agents and preserve checkpoints and logs; when viewing a paused, finished, or offline session, press `Ctrl+C` once to exit.
+
+Check active and saved sessions from your shell:
 
 ```bash
 forersi list
+```
+
+The command prints one row per session across four status columns:
+
+```text
+SESSION       WORKFLOW      WORKFLOW_STATE  TERMINAL_SERVER
+house-prices  task-default  running         running
+```
+
+Reopen an active or paused session anytime:
+
+```bash
 forersi --session house-prices
 ```
 
-When `house-prices` already exists, `forersi --session house-prices` opens `Work progress` in the terminal while continuously updating `outputs/house-prices/report.md`.
+Reopening an existing session focuses `Work progress` in the terminal while updating `outputs/house-prices/report.md` on disk.
 
-### Stop, resume, or delete a session
-
-Pause a running session while retaining its checkpoints, reports, and logs, resume it later from saved checkpoints, or delete it completely when you no longer need its records:
+From your shell, stop a running session while keeping its checkpoints and logs:
 
 ```bash
-# Stop the workflow and terminal server, keeping checkpoints and session data
 forersi stop --session house-prices
+```
 
-# Resume a stopped, interrupted, failed, or completed session
+Resume a stopped or paused session from saved checkpoints:
+
+```bash
 forersi resume --session house-prices
+```
 
-# Stop the session and remove its session outputs and agent conversations (preserving shared cache)
+Delete a session's outputs and agent logs while preserving your cross-session cache:
+
+```bash
 forersi delete --session house-prices
 ```
 
@@ -174,80 +176,65 @@ forersi delete --session house-prices
   <img src="docs/assets/improvement-loop.png" alt="At the task layer, an Agent Team explores approaches, executes work, and runs experiments under Watchdog oversight; at the workflow layer, candidate workflows are drafted and validated on real tasks for reuse; at the infrastructure layer, humans and agents extend core modules and complete re-engineering and human confirmation." width="720">
 </p>
 
-Across both task execution and workflow iteration, ForeRSI evaluates progress by three practical standards:
+Across tasks and workflow evolution alike, ForeRSI evaluates progress along three practical dimensions:
 
-- Effectiveness: Deliver measurable gains in accuracy and target metrics.
-- Efficiency: Shorten end-to-end turnaround across exploration, validation, and branch integration.
-- Cost: Keep model calls and experimental compute in proportion to actual progress.
+- Effectiveness: Achieve verified gains on target accuracy or latency metrics.
+- Efficiency: Cut end-to-end time across ideation, implementation, evaluation, and branch merging.
+- Cost: Keep token usage and hardware compute proportional to genuine progress.
 
-### Task layer: execute concrete tasks
+### Task execution loop and roles
 
-For a given objective, the team works through a three-step loop:
+For a concrete task, the default team cycles through three stages:
 
-1. Explore: Use problem context, initial baselines, and accumulated experience to propose concrete, testable ideas within the task constraints.
-2. Execute: Implement the approach in an isolated workspace and specify what needs to be measured.
-3. Experiment: Run the evaluation, confirm the environment is clean afterward, compare measured results against the baseline, record what worked, and decide the next step.
+1. Explore: Inspect prior evidence and baseline scores, then propose a testable change within task constraints.
+2. Execute: Implement the change inside an isolated workspace and specify what must be verified.
+3. Experiment: Run real evaluations, confirm hardware cleanup, compare against the `#0` baseline, and decide what merges forward.
 
-In the built-in general workflow, five roles divide the work:
+Five built-in roles divide that work:
 
-| Role | Responsibility |
-| --- | --- |
-| Coordinator | Understands task goals and constraints, coordinates budgets and team size during a run, and responds to user input |
-| Explorer | Researches the problem and prior evidence, proposes and implements candidates, and concludes each branch from measured results |
-| Checker | Independently checks proposed ideas, code changes, test plans, and stop conditions against task constraints and evidence |
-| Experimenter | Manages test resources, runs evaluations, confirms cleanup, and reports structured measurements |
-| Watchdog | Monitors raw trajectories, task rules, and measurement parity, sends targeted teammate guidance, fixes current-session shared scripts and pool state via isolated staging plus blind Checker review, and maintains the session knowledge base |
-
-### Workflow layer: supervise and refine workflows
-
-Running on the same runtime as task sessions, `--workflow rsi-default` coordinates three roles to build a new workflow from scratch or refine an existing one against real task runs:
-
-| Role | Responsibility |
-| --- | --- |
-| Coordinator | Clarifies workflow goals, validation tasks, and budgets, and responds to user input |
-| Supervisor | Audits live task runs, designs and edits candidate workflows in isolated workspaces, and validates changes on real sessions |
-| Checker | Independently verifies candidate workflow code and measured inner-task outcomes before promotion or completion |
-
-Validated workflows can switch onto a running task session or run standalone via `forersi --workflow <dir>`. Unlike Watchdog, which repairs one running session's state under its active workflow without editing workflow `.py` or `.j2` files, the workflow layer updates reusable workflow code and prompts when recurring bottlenecks come from the workflow rules themselves.
-
-### Infrastructure layer: evolve underlying infrastructure
-
-When workflow iteration uncovers broadly useful capabilities, humans and agents evolve ForeRSI itself:
-
-- Extend core modules: Add shared scheduling, backend integration, workspace isolation, and storage capabilities once instead of reimplementing them per workflow.
-- Consolidate with human review: Replace experimental scaffolding with clean, maintainable implementations and merge them after human confirmation.
-
-## Built-in and custom workflows
-
-| `--workflow` | Layer or role | Use case |
+| Role | Scope | Responsibility |
 | --- | --- | --- |
-| `task-default` | Task layer | General-purpose task workflow (`Coordinator`, `Explorer`, `Experimenter`, mounting `sidecar-checker` and `sidecar-watchdog` subworkflows) for software engineering, algorithm design, and research tasks |
-| `task-inference` | Task layer | Inference optimization task workflow tailored to a target model, accelerator, and workload across weights/drafters, kernels, scheduling, memory management, and communication |
-| `rsi-default` | Workflow layer | Three-role RSI workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining workflows into reusable workflow directories (exclusively owning live `.workflow-switch`) |
-| `forersi-maintain` | Infrastructure layer | Three-role repository maintenance workflow (`Coordinator`, `Maintainer`, `Checker`, paired with `.agents/skills/forersi-maintain/SKILL.md` and `scripts/verify_local.py`) for consolidating discoveries into clean ForeRSI code or executing blind PR reviews |
-| `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Cross-cutting sidecars | General-purpose blind verification, single-session oversight/repair, and knowledge-curation subworkflows usable by any workflow (`subworkflows/` or `run_subworkflow`) or standalone from the CLI (with `--reference`, or without `--reference` for `sidecar-knowledge`) |
-| `<dir>` or `<file.py>` | Custom / evolved | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Workflows and Custom Extensions](docs/workflows.md) |
+| Coordinator | Session entry | Parses goals and constraints, updates team size and budgets on the fly, and relays user directions |
+| Explorer | Exploration pool | Researches prior runs, implements one hypothesis per branch, and concludes branches from measured results |
+| Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, and completion criteria in a fresh context |
+| Experimenter | Experiment pool | Manages shared hardware slots, screens queued branches, runs evaluations, and confirms cleanup |
+| Watchdog | Session oversight | Audits raw trajectories and consistency, nudges teammates, stages fixes to shared scripts, and curates session knowledge |
+
+### Built-in workflows and sidecars
+
+Every built-in workflow runs on the same scheduler, pane manager, and lineage store. Workflow-layer `rsi-default` drafts and swaps candidate workflow directories live on real inner sessions, while infrastructure-layer `forersi-maintain` lands reusable improvements back into `fore-rsi` inside isolated Git worktrees:
+
+| `--workflow` | Layer | When to use it |
+| --- | --- | --- |
+| `task-default` | Task layer | Default multi-role workflow for software engineering, tabular ML, and open-ended research tasks |
+| `task-inference` | Task layer | Domain workflow for LLM inference optimization across kernels, scheduling, KV cache, weights, and multi-GPU concurrency |
+| `rsi-default` | Workflow layer | `Coordinator`, `Supervisor`, and `Checker` loop that audits real task traces and evolves a workflow directory into a reusable candidate |
+| `forersi-maintain` | Infrastructure layer | Repository maintenance workflow paired with `.agents/skills/forersi-maintain/SKILL.md` and `scripts/verify_local.py` |
+| `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Reusable sidecars | Standalone or embedded subworkflows for blind review, single-session oversight, and knowledge curation; pair `checker` or `watchdog` with `--reference`, while `sidecar-knowledge` also runs standalone |
+| `<dir>` or `<file.py>` | Custom workflow | Custom Python workflow directory, script, or `module:ClassName` built on top-level `forersi` SDK exports |
+
+See [Workflows and Custom Extensions](docs/workflows.md) for architecture details and the complete custom workflow tutorial.
 
 ## Documentation
 
-Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
+Browse the [Documentation Index](docs/README.md) or jump straight to a guide:
 
 | Guide | Contents |
 | --- | --- |
-| [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
-| [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
-| [Workflows and Custom Extensions](docs/workflows.md) | Three-layer and sidecar architecture, built-in workflows, and custom RSI workflow SDK |
-| [Example Tasks](tasks/README.md) | Ready-to-run tasks covering bundled CPU House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
-| [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
+| [User Guide](docs/guide.md) | Task authoring, backend authentication (`pi`, `codex`, `claude`, `agy`), steering a live team, and reading reports |
+| [CLI Reference](docs/cli.md) | Command syntax, `list` states, startup and logging options, exit codes, and session directory layout |
+| [Workflows and Custom Extensions](docs/workflows.md) | Three-layer design, sidecar subworkflows, built-in stage flows, and the Python workflow SDK |
+| [Example Tasks](tasks/README.md) | Runnable tasks for CPU House Prices, GPU SGLang inference, and RSI workflow evolution |
+| [Contributing](CONTRIBUTING.md) | Source build prerequisites, verification checks, packaging, and pull request workflow |
 
-## Community and Contributing
+## Community and contributing
 
-- Discord: Join the [ForeRSI Discord](https://discord.gg/kqXHuqgfhU) to chat with maintainers and other users.
-- Discussions: Ask questions, propose workflow ideas, or share runs in [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions).
+- Discord: Join the [ForeRSI Discord](https://discord.gg/kqXHuqgfhU) to chat with maintainers and users.
+- Discussions: Ask questions, propose workflow designs, or share results in [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions).
 - WeChat Group: Scan the QR code below to join the ForeRSI WeChat community group.
-- Issues and Showcase: File structured bug reports, feature or workflow proposals, or reproducible benchmark reports via [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose).
-- Release history: Track changes across versions in [CHANGELOG.md](CHANGELOG.md).
-- Contributing and policies: Read [CONTRIBUTING.md](CONTRIBUTING.md) for local build prerequisites, verification steps, and pull request conventions, review the [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md), and thank you to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
+- Issues and Showcase: File bug reports, workflow proposals, or reproducible benchmarks via [GitHub Issues](https://github.com/shiweijiezero/fore-rsi/issues/new/choose).
+- Release history: Read [CHANGELOG.md](CHANGELOG.md) for version updates.
+- Contributing and policies: Read [CONTRIBUTING.md](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md), and [Security Policy](SECURITY.md). Thanks to all [contributors](https://github.com/shiweijiezero/fore-rsi/graphs/contributors).
 
 <p align="center">
   <img src="docs/assets/wechat-group.png" alt="ForeRSI WeChat community group QR code" width="220">

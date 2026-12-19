@@ -16422,12 +16422,36 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Verify wheel-packaged 2-tier principles resolver works cleanly inside and outside repo.
         resolved_principles = resolve_principle_paths(
-            ("core", "eval", "oversight", "ui_copy", "code_style", "code_review", "decisions"),
+            (
+                "core",
+                "eval",
+                "oversight",
+                "ui_copy",
+                "code_style",
+                "doc_style",
+                "code_review",
+                "decisions",
+            ),
             repository_root=mini_repo,
         )
-        if len(resolved_principles) < 6 or not all(p.is_file() for p in resolved_principles):
+        if len(resolved_principles) != 6 or not all(p.is_file() for p in resolved_principles):
             raise AssertionError(
-                f"Expected wheel-packaged principle files to resolve on disk, got {resolved_principles!r}"
+                f"Expected 6 wheel-packaged principle files outside ForeRSI repo, got {resolved_principles!r}"
+            )
+        doc_repo_probe = ev_outputs / "doc_repo_probe"
+        write_private_text(doc_repo_probe / "docs" / "doc-style.md", "# Doc Style\n")
+        resolved_repo_doc_principles = resolve_principle_paths(
+            ("doc_style", "ui_copy"),
+            repository_root=doc_repo_probe,
+        )
+        if (
+            len(resolved_repo_doc_principles) != 2
+            or resolved_repo_doc_principles[0]
+            != (doc_repo_probe / "docs" / "doc-style.md").resolve()
+            or resolved_repo_doc_principles[1].name != "ui_and_copy.md"
+        ):
+            raise AssertionError(
+                f"Expected `doc_style` repo override to coexist orthogonally with `ui_copy`, got {resolved_repo_doc_principles!r}"
             )
 
         # Verify workflow-neutral `check_workflow_hygiene` and `find_stray_build_artifacts`: AST

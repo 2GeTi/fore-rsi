@@ -38,7 +38,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - 对照 [docs/code-style_zh.md](code-style_zh.md) 检查文件自顶向下排布（核心状态与主编排入口在前、辅助函数在后）、完整清晰无缩写的命名、明确的函数契约注释以及多阶段流程的 ASCII 状态流转图。
 - 检查界面与状态输出比例协调、一眼可读，无重复横幅或防御性免责小字。
-- 脱离 diff 从新用户视角重走受影响的中英文文档路径，逐项核对命令、参数、默认值与行为描述同后端代码完全一致。
+- 脱离 diff 从新用户视角重走受影响的文档路径，英文页面对照 [docs/doc-style.md](doc-style.md)、中文页面对照 [docs/doc-style_zh.md](doc-style_zh.md)，逐项核对命令、参数、默认值与行为描述同后端代码完全一致。
 
 ### 第 4 轮：端到端验证与零污染独立盲审
 

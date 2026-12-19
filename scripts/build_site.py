@@ -139,10 +139,19 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "code-style",
         "Contributing",
         "开发与贡献",
-        "Code & Docs Style",
-        "代码与文档规范",
+        "Code Style",
+        "代码规范",
         "docs/code-style.md",
         "docs/code-style_zh.md",
+    ),
+    PageSpec(
+        "doc-style",
+        "Contributing",
+        "开发与贡献",
+        "Documentation Style",
+        "文档规范",
+        "docs/doc-style.md",
+        "docs/doc-style_zh.md",
     ),
     PageSpec(
         "code-review",
@@ -580,8 +589,29 @@ def preprocess_markdown(raw_md: str, src_rel: str, lang: str, root_prefix: str) 
         "",
         text,
     )
-    text = text.replace("<details>", '<details markdown="1">')
-    return text
+    return enable_markdown_in_details_blocks(text)
+
+
+def enable_markdown_in_details_blocks(markdown_text: str) -> str:
+    """Add `markdown="1"` to column-0 HTML `<details>` tags outside Python-Markdown fenced blocks."""
+    active_fence: str | None = None
+    output_lines: list[str] = []
+    for line in markdown_text.splitlines(keepends=True):
+        if active_fence is not None:
+            if re.match(rf"^{re.escape(active_fence)}[ ]*\r?\n?$", line):
+                active_fence = None
+            output_lines.append(line)
+            continue
+        fence_match = re.match(r"^(`{3,}|~{3,})([^\r\n]*)\r?\n?$", line)
+        if fence_match:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                active_fence = marker
+                output_lines.append(line)
+                continue
+        line = re.sub(r"^<details>([ \t]*\r?\n?)$", r'<details markdown="1">\1', line)
+        output_lines.append(line)
+    return "".join(output_lines)
 
 
 def highlight_code(code_html: str, lang: str) -> str:
@@ -653,7 +683,7 @@ def enhance_list_readability(rendered_html: str) -> str:
     """Highlight concise lead phrases (`Lead：` or `Lead: `) inside list items for effortless scanning."""
 
     def format_li(match: re.Match[str]) -> str:
-        open_tag, lead, colon, rest = match.group(1), match.group(2), match.group(3), match.group(4)
+        open_tag, lead, colon = match.group(1), match.group(2), match.group(3)
         if re.search(r"<(?:ul|ol|pre|div|table|blockquote)\b", lead):
             return match.group(0)
         if lead.count("<code") != lead.count("</code>") or lead.count("<a") != lead.count("</a>"):
@@ -661,10 +691,10 @@ def enhance_list_readability(rendered_html: str) -> str:
         plain = html.unescape(re.sub(r"<[^>]+>", "", lead)).strip()
         if not (2 <= len(plain) <= 46) or "\n" in plain:
             return match.group(0)
-        return f'{open_tag}<span class="li-lead">{lead}{colon}</span>{rest}'
+        return f'{open_tag}<span class="li-lead">{lead}{colon}</span>'
 
     return re.sub(
-        r"(<li>(?:\s*<p>)?)([^<\n]*(?:<(?:code|a)\b[^>]*>[^<\n]*</(?:code|a)>[^<\n]*)*?)(：|:\s+)([\s\S]*?(?=</li>))",
+        r"(<li>(?:\s*<p>)?)((?:[^<\n：:]|:(?!\s)|<(?:code|a)\b[^>]*>[^<\n]*?</(?:code|a)>)+?)(：|:\s+)",
         format_li,
         rendered_html,
     )

@@ -143,7 +143,7 @@ class MaintainerAgent(BaseAgent):
         principle_paths = [
             str(path)
             for path in resolve_principle_paths(
-                ("code_style", "code_review", "decisions", "ui_copy"),
+                ("code_style", "doc_style", "code_review", "decisions", "ui_copy"),
                 repository_root=repository_root,
             )
         ]

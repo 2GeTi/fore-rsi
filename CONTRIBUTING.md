@@ -33,11 +33,11 @@ Edits to Python modules under `src/forersi/` take effect immediately on `forersi
 | `src/forersi/ui/tui/` | Terminal workspace orchestration and the Textual `Work progress` viewer (exploration graph, agent team, overview, cost, message space, and knowledge tabs). |
 | `src/forersi/utils/` | Layered Jinja2 prompt rendering across workflow namespaces (`prompt_renderer.py`), atomic private file writes (`paths.py`), and cross-platform process utilities (`process.py`). |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` contains vendored upstream crates and patches). |
-| `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `code-review`, `ci-cd`) and maintained task examples. |
+| `docs/`, `tasks/` | User and developer guides (`guide`, `cli`, `workflows`, `code-style`, `doc-style`, `code-review`, `architecture-decisions`, `ci-cd`) and maintained task examples. |
 
 ## Code and Documentation Conventions
 
-Follow [docs/code-style.md](docs/code-style.md) for full module layout, core-logic-first ordering, function docstring, ASCII workflow diagram, and documentation rules:
+Follow [docs/code-style.md](docs/code-style.md) for module layout, core-logic-first ordering, function docstrings, ASCII workflow diagrams, and `.j2` prompt conventions, and follow [docs/doc-style.md](docs/doc-style.md) for human-readable bilingual documentation rules:
 
 - Structure and comments: Keep only top-level entry points at `src/forersi/` and group subsystem files into cohesive subpackages. Place primary classes and main orchestration methods at the top of each file and class ahead of helpers, document every public function and stage-owning helper clearly, and include ASCII flow diagrams (`-->`, `+--`, `+->`) on multi-stage workflow, subflow, and lifecycle functions.
 - Diagnostics and output streams: Use `from loguru import logger` for Python diagnostics. Application entry points configure sinks through [src/forersi/logging.py](src/forersi/logging.py); Loguru closes synchronous sinks at process exit, and independent processes write to separate log files. Keep explicit command outputs (such as `forersi list` tables) on stdout, usage errors on stderr, and agent transcripts or experiment outputs in their respective session stores.
