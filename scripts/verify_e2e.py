@@ -2775,6 +2775,19 @@ async def verify_worker_dispatch() -> None:
                         "turn/completed", {"threadId": "worker", "turn": finished}
                     )
                     assert not server.pending_inputs and not runtime.has_active_foreground_work()
+                # Without a start event only an exact client ID may claim a history item.
+                async with server.register_input() as client:
+                    settling = asyncio.create_task(server.interrupt_completed_turns())
+                    request = json.loads(await socket.recv())
+                    assert request["method"] == "thread/turns/list"
+                    assert request["params"]["itemsView"] == "full"
+                    item = {"type": "userMessage", "clientId": client}
+                    missed = {"id": "missed", "status": "completed", "items": [item]}
+                    await socket.send(
+                        json.dumps({"id": request["id"], "result": {"data": [missed]}})
+                    )
+                    await settling
+                    assert not server.pending_inputs and server.turn_failure is None
                 async with server.register_input():
                     failed = {"id": "early", "status": "failed"}
                     await server.record_event(
