@@ -465,6 +465,10 @@ class CodexAgentRuntime(AgentRuntime):
         try:
             await server.wait_for_settle()
         finally:
+            # Disarm the submitted step before copying its rollout. Another input may
+            # arrive while the workflow still has its lingering-turn helper running.
+            if self.app_server is server:
+                self.reset_step_completion()
             with suppress(OSError):
                 await asyncio.to_thread(self.snapshot_active_thread)
             if self.headless_active and server.connection is None:
