@@ -297,7 +297,6 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     if summary.by_node:
         if parts:
             parts.append(Text(""))
-        live_elapsed = summary.active_seconds if app.show_live_progress else None
         items_by_id = {
             item.exploration_id: item for item in app.items if item.exploration_id is not None
         }
@@ -308,9 +307,15 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
             if matched_item is not None:
                 title = app.tr("Baseline") if node_id == BASELINE_ID else matched_item.name
                 label = f"#{node_id} {title}".strip()
-                dur_secs = matched_item.node_duration_seconds(live_elapsed)
-                if dur_secs is not None and dur_secs > 0:
-                    node_durations[label] = format_seconds(dur_secs)
+                duration_elapsed = (
+                    summary.active_seconds
+                    if app.show_live_progress
+                    or matched_item.active_work_started_at_seconds is not None
+                    else None
+                )
+                duration_seconds = matched_item.node_duration_seconds(duration_elapsed)
+                if duration_seconds is not None and duration_seconds > 0:
+                    node_durations[label] = format_seconds(duration_seconds)
                 elif matched_item.reused_from:
                     node_durations[label] = app.tr("Reused")
             else:

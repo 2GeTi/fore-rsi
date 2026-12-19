@@ -15,6 +15,7 @@ from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     format_token_count,
     format_usd,
+    normalize_harness_usage_map,
 )
 from forersi.utils.paths import write_private_text
 from forersi.utils.text import contains_cjk
@@ -32,6 +33,10 @@ from forersi.workflow_runtimes.knowledge_base import (
 )
 from forersi.workflow_runtimes.shared_docs import PER_ITEM_WRAPPER_RE, SharedDocs
 from forersi.workflow_runtimes.task import read_task_budgets
+from forersi.workflow_runtimes.task_state import (
+    CostBudgetRemaining,
+    compute_cost_budget_remaining,
+)
 from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 
 from . import (
@@ -770,6 +775,20 @@ def is_foundation_milestone(item: ExplorationItem) -> bool:
     )
 
 
+def format_cost_budget_clause(cost_status: CostBudgetRemaining, *, is_zh: bool) -> str:
+    """Format one whole-task or per-harness USD cost budget clause with honest unpriced bounds."""
+    budget_label = format_usd(cost_status.budget_usd)
+    if cost_status.remaining_usd is not None:
+        remaining_label = format_usd(cost_status.remaining_usd)
+        remaining_text = f"<={remaining_label}" if cost_status.partial else remaining_label
+        return (
+            f"费用剩余 {remaining_text} / {budget_label}"
+            if is_zh
+            else f"cost remaining {remaining_text} / {budget_label}"
+        )
+    return f"费用上限 {budget_label}" if is_zh else f"cost budget {budget_label}"
+
+
 def format_budget_brief_line(
     session_directory: Path,
     *,
@@ -777,41 +796,79 @@ def format_budget_brief_line(
     usage: SessionUsageSummary | None,
     is_zh: bool,
 ) -> str | None:
-    """Format remaining time, token, and USD budgets concisely when configured on the task."""
+    """Format remaining time, token, USD, and per-harness budgets concisely when configured."""
     budgets = read_task_budgets(session_directory)
-    if budgets is None or (
-        budgets.time_budget is None and budgets.token_budget is None and budgets.cost_budget is None
-    ):
+    if budgets is None or not budgets.has_any:
         return None
-    elapsed = (
+    elapsed_seconds = (
         usage.active_seconds
         if usage is not None and usage.active_seconds is not None
         else (pool.sample_elapsed_seconds() or 0.0)
     )
+    total_usage = usage.total if usage is not None else None
+    partial_cost = bool(usage and usage.unpriced_models) or (
+        total_usage is not None and total_usage.unpriced_tokens > 0
+    )
     clauses: list[str] = []
     if budgets.time_budget is not None:
-        rem_t = max(0, round(budgets.time_budget - elapsed))
+        remaining_seconds = max(0, round(budgets.time_budget - elapsed_seconds))
         clauses.append(
-            f"时长剩余 {format_seconds(rem_t)} / {format_seconds(round(budgets.time_budget))}"
+            f"时长剩余 {format_seconds(remaining_seconds)} / {format_seconds(round(budgets.time_budget))}"
             if is_zh
-            else f"time remaining {format_seconds(rem_t)} / {format_seconds(round(budgets.time_budget))}"
+            else f"time remaining {format_seconds(remaining_seconds)} / {format_seconds(round(budgets.time_budget))}"
         )
     if budgets.token_budget is not None:
-        used_tok = usage.total.total_tokens if usage is not None else 0
-        rem_tok = max(0, budgets.token_budget - used_tok)
+        used_tokens = total_usage.total_tokens if total_usage is not None else 0
+        remaining_tokens = max(0, budgets.token_budget - used_tokens)
         clauses.append(
-            f"Token 剩余 {format_token_count(rem_tok)} / {format_token_count(budgets.token_budget)}"
+            f"Token 剩余 {format_token_count(remaining_tokens)} / {format_token_count(budgets.token_budget)}"
             if is_zh
-            else f"tokens remaining {format_token_count(rem_tok)} / {format_token_count(budgets.token_budget)}"
+            else f"tokens remaining {format_token_count(remaining_tokens)} / {format_token_count(budgets.token_budget)}"
         )
     if budgets.cost_budget is not None:
-        used_usd = usage.total.cost_usd if usage is not None else 0.0
-        rem_usd = max(0.0, budgets.cost_budget - used_usd)
         clauses.append(
-            f"费用剩余 {format_usd(rem_usd)} / {format_usd(budgets.cost_budget)}"
-            if is_zh
-            else f"cost remaining {format_usd(rem_usd)} / {format_usd(budgets.cost_budget)}"
+            format_cost_budget_clause(
+                compute_cost_budget_remaining(
+                    budgets.cost_budget,
+                    used_tokens=total_usage.total_tokens if total_usage is not None else 0,
+                    used_cost_usd=total_usage.cost_usd if total_usage is not None else 0.0,
+                    has_cost=total_usage is not None and total_usage.has_cost,
+                    partial_cost=partial_cost,
+                ),
+                is_zh=is_zh,
+            )
         )
+    by_harness = normalize_harness_usage_map(usage.by_harness) if usage is not None else {}
+    for harness_key, spec in budgets.harness_budgets.items():
+        harness_usage = by_harness.get(harness_key)
+        harness_parts: list[str] = []
+        if spec.token_budget is not None:
+            harness_used_tokens = harness_usage.total_tokens if harness_usage is not None else 0
+            harness_remaining_tokens = max(0, spec.token_budget - harness_used_tokens)
+            harness_parts.append(
+                f"Token 剩余 {format_token_count(harness_remaining_tokens)} / {format_token_count(spec.token_budget)}"
+                if is_zh
+                else f"tokens remaining {format_token_count(harness_remaining_tokens)} / {format_token_count(spec.token_budget)}"
+            )
+        if spec.cost_budget is not None:
+            harness_parts.append(
+                format_cost_budget_clause(
+                    compute_cost_budget_remaining(
+                        spec.cost_budget,
+                        used_tokens=harness_usage.total_tokens if harness_usage is not None else 0,
+                        used_cost_usd=harness_usage.cost_usd if harness_usage is not None else 0.0,
+                        has_cost=harness_usage is not None and harness_usage.has_cost,
+                        partial_cost=harness_usage is not None
+                        and harness_usage.unpriced_tokens > 0,
+                    ),
+                    is_zh=is_zh,
+                )
+            )
+        if harness_parts:
+            separator = "、" if is_zh else ", "
+            clauses.append(f"{harness_key}: {separator.join(harness_parts)}")
+    if not clauses:
+        return None
     return ("预算余量：" if is_zh else "Budget status: ") + " | ".join(clauses)
 
 

@@ -110,7 +110,7 @@ Tell the Coordinator in plain language whenever goals, allowed changes, or evalu
 
 Ask the Coordinator to change role quotas, assign specific backends, models, reasoning effort, or concurrent subagent caps (`max_subagents`, default `5`; `0` disables subagents), or adjust Watchdog cadence:
 
-- Dynamic multi-model allocations: `Coordinator` assigns `(harness, model, effort, quota, max_subagents)` slices per role based on task complexity and cross-vendor review diversity, while `Watchdog` can rebalance active quotas from live per-model yield.
+- Dynamic multi-model allocations: `Coordinator` assigns `(harness, model, effort, quota, max_subagents)` slices per role based on task complexity, session budget, and cross-vendor review diversity, while `Watchdog` can rebalance active quotas from live per-model yield.
 - Headless background execution: Unviewed background turns across `pi`, `codex`, `claude`, and `agy` execute headlessly and switch in place to the native interactive CLI when focused in the sidebar.
 - Flexible subagent delegation: Within `max_subagents`, agents use native CLI subagents or `delegate_subagent` (with configurable `timeout_seconds`) for cross-backend or model-specific subtasks.
 

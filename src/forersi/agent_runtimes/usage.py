@@ -53,11 +53,13 @@ from forersi.agent_runtimes.usage_store import (
     TokenUsage,
     encode_member_stem,
     infer_role_name,
+    normalize_harness_usage_map,
     parse_usage_map,
     sort_usage_map,
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
@@ -78,6 +80,8 @@ __all__ = [
     "format_token_count",
     "format_usd",
     "latest_member_prompt_tokens",
+    "normalize_harness_usage_map",
+    "read_active_elapsed_seconds",
     "read_fast_initial_session_usage",
     "read_saved_session_usage",
     "resolve_model_pricing",
@@ -161,14 +165,18 @@ class SessionUsageSummary:
         active_seconds = (
             float(raw_active) if isinstance(raw_active, (int, float)) and raw_active >= 0 else None
         )
-        parsed_by_harness = parse_usage_map(raw.get("by_harness"))
-        if not parsed_by_harness and members:
+        raw_by_harness = parse_usage_map(raw.get("by_harness"))
+        if raw_by_harness:
+            parsed_by_harness = normalize_harness_usage_map(raw_by_harness)
+        elif members:
             agg_harness: dict[str, TokenUsage] = defaultdict(TokenUsage)
             for m in members:
                 if not m.harness.startswith("ephemeral:"):
-                    hk = "antigravity" if m.harness == "agy" else m.harness
-                    agg_harness[hk] = agg_harness[hk].add(m.usage)
+                    harness_key = normalize_budget_harness_key(m.harness)
+                    agg_harness[harness_key] = agg_harness[harness_key].add(m.usage)
             parsed_by_harness = sort_usage_map(agg_harness)
+        else:
+            parsed_by_harness = {}
         return cls(
             total=total,
             by_role=parse_usage_map(raw.get("by_role")),
@@ -467,8 +475,8 @@ def build_session_usage_summary(
         total = total.add(member.usage)
         by_role[member.role] = by_role[member.role].add(member.usage)
         if not member.harness.startswith("ephemeral:"):
-            hk = "antigravity" if member.harness == "agy" else member.harness
-            by_harness[hk] = by_harness[hk].add(member.usage)
+            harness_key = normalize_budget_harness_key(member.harness)
+            by_harness[harness_key] = by_harness[harness_key].add(member.usage)
         for model_name, model_usage in member.by_model.items():
             by_model[model_name] = by_model[model_name].add(model_usage)
             if model_usage.unpriced_tokens > 0:

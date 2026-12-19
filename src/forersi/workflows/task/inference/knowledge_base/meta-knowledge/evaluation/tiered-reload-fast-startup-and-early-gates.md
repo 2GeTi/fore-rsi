@@ -34,11 +34,11 @@ Route every candidate to the cheapest sound verification tier according to what 
 
 ## Practice
 
-Wire the bundled companion scripts directly into `<session>/shared/` (and sync them to the remote accelerator host's shared `scripts/` directory when evaluating over SSH) during `Experimenter.study_framework`, documenting the wrapper commands in `shared/experiment_runbook.md`:
+Scale how much of the five-tier stack you wire during `Experimenter.study_framework` to the session budget in `pace_telemetry`, documenting the active commands in `shared/experiment_runbook.md` (and syncing helper scripts to the remote host's shared `scripts/` directory when evaluating over SSH):
 
-1. Pre-warm caches, prune startup sweeps, and start weight residency once per host:
+1. Set up persistent caches and startup-sweep pruning immediately, adding weight residency when the budget will amortize it:
    - Export all persistent compiler/FX caches under `<cache-dir>/workflows/task-inference/` (isolating per-worker `TORCH_EXTENSIONS_DIR` build folders) and set `SGLANG_JIT_DEEPGEMM_PRECOMPILE=0`, `SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1`, `FLASHINFER_DISABLE_VERSION_CHECK=1`, `TORCHINDUCTOR_FX_GRAPH_CACHE=1` as detailed in [startup-precompile-and-graph-bucket-pruning.md](../../knowledge/compiler-runtime/startup-precompile-and-graph-bucket-pruning.md).
-   - Fault checkpoint files into Linux DDR5 PageCache and start the matching GPU IPC weight daemon via [warm_weights.py](../../knowledge/model-loading-storage/recovery-state-reuse/warm_weights.py):
+   - On longer or unbounded runs (or later waves when cold weight loading becomes the dominant bottleneck), fault checkpoint files into Linux DDR5 PageCache and start the matching GPU IPC weight daemon via [warm_weights.py](../../knowledge/model-loading-storage/recovery-state-reuse/warm_weights.py); on tight or short budgets, skip upfront daemon bring-up so `#0` and early candidates run right away:
      ```bash
      WARM_PY="<inference_kb>/knowledge/model-loading-storage/recovery-state-reuse/warm_weights.py"
      python3 "$WARM_PY" prewarm-pagecache --model-path "$MODEL_PATH" --threads 12

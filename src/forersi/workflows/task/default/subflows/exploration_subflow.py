@@ -66,9 +66,11 @@ from .explorer_pool import (
     ReadyToConclude,
     RoundDecision,
     SearchState,
+    TargetProfileBarrier,
     TaskStopped,
     explorer_sort_key,
 )
+from .target_profile_lifecycle import prepare_target_profile_before_step
 
 if TYPE_CHECKING:
     from ..agents.explorer import ExplorerAgent
@@ -97,14 +99,16 @@ class ExplorationSubflow(ExplorerPoolBase):
     checkpoint serialization live in `ExplorerPoolBase` (`explorer_pool.py`).
 
     Exploration flow:
-        [explorer-1 baseline] (`baseline_lifecycle.py`)
+        [Wave-0 startup] (`baseline_lifecycle.py`, inside `run()`'s `TaskGroup`)
             +-- `--reference` attached --> `initialize_empty_pool` (adopt `#0..#K` & `shared/` docs,
-            |                              or fall back to `ensure_target_profile` + fresh `#0`)
-            +-- cold start             --> `ensure_target_profile` (`shared/target_profile.md`)
-                                           --> `prepare_baseline` (`#0`)
+            |                              or fall back to fresh `#0` + parallel `target_profile.md`)
+            +-- cold start             --> `explorer-1` runs `prepare_baseline` (`#0`) in parallel with
+            |                              `experimenter-1` (`experiment_runbook.md`) and, when Explorer
+            |                              quota >= 2, peer `explorer-2` (`target_profile.md`); when
+            |                              quota == 1, `#0` queues first and `explorer-1` studies next
             +-- `experiment_spec` set  --> head-queue `#0` (`register_in_flight_experiment`) &
             |                              launch full `explorer-1..K` pool in parallel while `#0` runs
-            +-- `experiment_spec` null --> conclude & batch-review `#0` (`mature`)
+            +-- `experiment_spec` null --> enter `conclude` `#0` directly without blocking on `target_profile.md`
         [`explorers/explorer-1..K` slot coroutines (`run_slot`)]
             Priority 1: pop ready `pending_baseline_publications` or `ready_to_conclude`
                         --> author-preferred continuous session --> `conclude_item`
@@ -134,10 +138,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         self.baseline_initialized = False
         self.baseline_settled = False
         self.baseline_attempts = 0
-        self.target_profile_attempted = False
-        self.target_profile_in_progress = False
-        self.target_profile_done = asyncio.Event()
-        self.target_profile_done.set()
+        self.target_profile = TargetProfileBarrier()
         self.consecutive_no_direction_count = 0
         self.settled_candidates_total = 0
         self.startup_audit_requested = False
@@ -153,32 +154,31 @@ class ExplorationSubflow(ExplorerPoolBase):
 
     async def run(self) -> None:
         """Prepare baseline `#0` and supervise `ExplorerSlot` coroutines until all work settles."""
-        if self.workflow.task.should_stop:
+        if self.is_stopping():
             self.workflow.initial_reference_resolved.set()
             return
         try:
-            if not self.baseline_initialized:
-                try:
-                    await initialize_explorers(self)
-                finally:
-                    self.workflow.initial_reference_resolved.set()
-                if not self.baseline_initialized:
-                    return
-            else:
-                self.workflow.initial_reference_resolved.set()
-                await self.wait_for_team_quota()
-
             scheduler = self.workflow.agent_scheduler
             async with asyncio.TaskGroup() as tasks:
-                while not self.workflow.task.should_stop:
+                if not self.baseline_initialized:
+                    try:
+                        await initialize_explorers(self, tasks)
+                    finally:
+                        self.workflow.initial_reference_resolved.set()
+                    if not self.baseline_initialized or self.is_stopping():
+                        for slot in self.slots.values():
+                            if slot.driver_task is not None and not slot.driver_task.done():
+                                slot.driver_task.cancel()
+                        return
+                else:
+                    self.workflow.initial_reference_resolved.set()
+                    await self.wait_for_team_quota()
+
+                while not self.is_stopping():
                     state_changed = self.state_changed
                     quota_changed = scheduler.quota_changed
                     quota = self.explorer_pool_quota()
                     await self.reconcile_explorer_pool(quota, tasks)
-
-                    for slot in self.slots.values():
-                        if slot.driver_task is not None and slot.driver_task.done():
-                            slot.driver_task.result()
 
                     running_drivers = [
                         slot
@@ -190,11 +190,17 @@ class ExplorationSubflow(ExplorerPoolBase):
                             assert slot.driver_task is not None
                             slot.driver_task.cancel()
                         break
+                    exp_subflow = getattr(self.workflow, "experiments", None)
+                    runbook_blocking = bool(
+                        exp_subflow is not None and exp_subflow.is_wave0_runbook_blocking
+                    )
                     if (
                         not running_drivers
                         and not self.in_flight_experiments
+                        and not runbook_blocking
                         and not any(
-                            s.awaiting_experiment_id is not None for s in self.slots.values()
+                            s.awaiting_experiment_id is not None or s.waiting_on_backpressure
+                            for s in self.slots.values()
                         )
                         and not self.ready_to_conclude
                         and not self.pending_baseline_publications
@@ -211,11 +217,19 @@ class ExplorationSubflow(ExplorerPoolBase):
                             if await self.wait_for_watchdog_before_idle_exit():
                                 continue
                             break
-                    await self.wait_for_signal(state_changed, quota_changed)
+                    await self.wait_for_signal(
+                        state_changed, quota_changed, self.workflow.stop_requested
+                    )
+                if self.is_stopping():
+                    for slot in self.slots.values():
+                        if slot.driver_task is not None and not slot.driver_task.done():
+                            slot.driver_task.cancel()
 
-            if not self.workflow.task.should_stop and (paused := self.paused_errors()):
+            if not self.is_stopping() and (paused := self.paused_errors()):
                 raise paused[0]
         finally:
+            for slot in self.slots.values():
+                slot.driver_task = None
             for watcher in tuple(self.in_flight_experiments.values()):
                 if not watcher.done():
                     watcher.cancel()
@@ -255,7 +269,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 if not self.workflow.shutting_down:
                     self.wake_dispatcher()
 
-            if self.workflow.task.should_stop:
+            if self.is_stopping():
                 if item_id == BASELINE_ID:
                     self.mark_baseline_settled()
                 self.wake_dispatcher()
@@ -521,7 +535,7 @@ class ExplorationSubflow(ExplorerPoolBase):
     async def run_slot(self, slot: ExplorerSlot) -> None:
         """Drive one `ExplorerSlot` across async conclusions and exploration rounds until parked."""
         try:
-            while not self.workflow.task.should_stop and slot.is_working_slot():
+            while not self.is_stopping() and slot.is_working_slot():
                 try:
                     decision = await self.execute_slot_round(slot)
                 except AgentTransientTurnError as error:
@@ -574,11 +588,15 @@ class ExplorationSubflow(ExplorerPoolBase):
                         self.workflow.save_checkpoint()
                         return
         finally:
+            if slot.driver_task is asyncio.current_task():
+                slot.driver_task = None
             self.wake_dispatcher()
 
     async def execute_slot_round(self, slot: ExplorerSlot) -> RoundDecision:
         """Execute the highest-priority unit of work (`ready_to_conclude` first, else new round)."""
-        if slot.stage == "select_direction" or slot.item_id is None:
+        while slot.stage == "select_direction" or slot.item_id is None:
+            if self.is_stopping():
+                return "task_stopped"
             # Priority 1: Immediately resume deferred `#1+` publications once `#0` settles, or
             # conclude any finished experiment from the async pool before parking surplus slots,
             # so quota downscales never starve already-measured nodes.
@@ -616,7 +634,6 @@ class ExplorationSubflow(ExplorerPoolBase):
                 )
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, deferred_pub.item_id)
-
             if (
                 slot.direction_feedback is None
                 and (ready_id := self.pop_ready_conclusion(preferred_explorer=slot.explorer_name))
@@ -648,6 +665,16 @@ class ExplorationSubflow(ExplorerPoolBase):
                 await self.park_slot_dormant(slot)
                 return "task_stopped"
 
+            # Overlap unclaimed `target_profile.md` study/refresh with Wave-0 `experiment_runbook.md`
+            # bring-up while keeping Wave-1 `select_direction` gated behind `can_start_new_direction()`.
+            if self.needs_unclaimed_target_profile_study():
+                profile_state = await prepare_target_profile_before_step(
+                    self, slot, allow_over_quota=False
+                )
+                if profile_state == "stopped":
+                    return "task_stopped"
+                continue
+
             # Natural queue backpressure when unstarted GPU backlog is already deep.
             if not self.can_start_new_direction():
                 self.stash_round_assignment(slot)
@@ -672,6 +699,15 @@ class ExplorationSubflow(ExplorerPoolBase):
                 self.workflow.save_checkpoint()
                 return await self.drive_item(slot, deferred_id)
 
+            profile_state = await prepare_target_profile_before_step(
+                self, slot, allow_over_quota=False
+            )
+            if profile_state == "stopped":
+                return "task_stopped"
+            if profile_state == "yielded":
+                # Re-evaluate Priority 1..1.5, surplus parking, and backpressure after waiting/studying.
+                continue
+
             had_prior_feedback = slot.direction_feedback is not None
             if slot.rounds_without_progress >= 3 and (
                 slot.last_stagnation_challenge_streak == 0
@@ -684,8 +720,9 @@ class ExplorationSubflow(ExplorerPoolBase):
                         if slot.direction_feedback
                         else stagnation_note
                     )
-
             async with self.llm_step_gate(slot):
+                if self.is_stopping():
+                    return "task_stopped"
                 if slot.round_started_at is None:
                     slot.round_started_at = self.workflow.task.elapsed_seconds
                 await self.replace_reconfigured_slot_member(slot)
@@ -797,6 +834,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 return "task_stopped"
             slot.enter_implement(selected)
             self.workflow.save_checkpoint()
+            break
 
         assert slot.item_id is not None
         return await self.drive_item(slot, slot.item_id)
@@ -811,9 +849,14 @@ class ExplorationSubflow(ExplorerPoolBase):
         """Run coherent `implement -> [async detach | conclude]` or `conclude -> [implement]` steps."""
         conclude_feedback: str | None = initial_conclude_feedback
 
-        while not self.workflow.task.should_stop:
+        while not self.is_stopping():
             if slot.stage == "implement":
                 if item_id != BASELINE_ID:
+                    if (
+                        await prepare_target_profile_before_step(self, slot, allow_over_quota=True)
+                        == "stopped"
+                    ):
+                        return "task_stopped"
                     retry_challenge = await self.maybe_challenge_repeated_retries(slot, item_id)
                     if retry_challenge:
                         slot.direction_feedback = (
@@ -822,6 +865,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                             else retry_challenge
                         )
                 async with self.llm_step_gate(slot):
+                    if self.is_stopping():
+                        if item_id == BASELINE_ID:
+                            self.mark_baseline_settled()
+                        return "task_stopped"
                     if item_id != BASELINE_ID:
                         await self.replace_reconfigured_slot_member(slot, allow_over_quota=True)
                     explorer = await self.ensure_slot_explorer(slot, allow_over_quota=True)
@@ -844,7 +891,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                         return decision
 
             await self.wait_until_can_conclude(item_id)
-            if self.workflow.task.should_stop:
+            if self.is_stopping():
                 if item_id == BASELINE_ID:
                     self.mark_baseline_settled()
                 return "task_stopped"
@@ -880,7 +927,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         assert explorer is not None
         pending_suggestion = assignment.suggested_direction
         feedback = assignment.initial_feedback
-        if self.workflow.task.should_stop:
+        if self.is_stopping():
             return None
 
         explorer.current_exploration_item_id = None
@@ -923,12 +970,12 @@ class ExplorationSubflow(ExplorerPoolBase):
                     entry for entry in explorer.inbox if entry.get("message") != notice_text
                 ]
 
-        if self.workflow.task.should_stop:
+        if self.is_stopping():
             if exploration_item_id is not None:
                 stop = self.workflow.task.stop_decision
                 already_submitted = explorer.turn_submitted_update_id == exploration_item_id
                 explorer.turn_submitted_update_id = None
-                if stop is not None and stop.is_budget_limit:
+                if stop is None or stop.is_budget_limit:
                     if already_submitted:
                         submitted_item = self.workflow.exploration_pool.get(exploration_item_id)
                         if submitted_item.experiment_spec:
@@ -1013,7 +1060,7 @@ class ExplorationSubflow(ExplorerPoolBase):
     ) -> ImplementationOutcome:
         """Implement candidate changes, run Explorer local preflight, and detach async experiments."""
         workflow = self.workflow
-        if workflow.task.should_stop:
+        if self.is_stopping():
             return "task_stopped"
         explorer = slot.explorer
         assert explorer is not None
@@ -1042,7 +1089,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             )
             return self.round_after_aborted_item(slot)
 
-        if workflow.task.should_stop:
+        if self.is_stopping():
             return "task_stopped"
 
         return await self.finalize_implemented_item(
@@ -1060,7 +1107,7 @@ class ExplorationSubflow(ExplorerPoolBase):
     ) -> ImplementationOutcome:
         """Queue a submitted candidate's experiment asynchronously or route unmeasured work to conclude."""
         workflow = self.workflow
-        if workflow.task.should_stop:
+        if self.is_stopping():
             return "task_stopped"
         explorer = slot.explorer
         assert explorer is not None
@@ -1118,6 +1165,11 @@ class ExplorationSubflow(ExplorerPoolBase):
             self.workflow.config.max_attempts * 2,
         )
 
+        if self.is_stopping():
+            if is_baseline:
+                self.mark_baseline_settled()
+            return "task_stopped"
+
         if slot.stage == "review_publication" and slot.continuation_conclusion is not None:
             if slot.explorer is None:
                 async with self.llm_step_gate(slot):
@@ -1164,7 +1216,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         self_retirement_challenged = False
 
         while slot.finish_review_attempts < safety_limit:
-            if self.workflow.task.should_stop:
+            if self.is_stopping():
                 if is_baseline:
                     self.mark_baseline_settled()
                 return "task_stopped"
@@ -1187,7 +1239,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                     slot, exploration_item_id, "Explorer did not submit a conclusion."
                 )
                 return self.round_after_aborted_item(slot)
-            if self.workflow.task.should_stop:
+            if self.is_stopping():
                 if is_baseline:
                     self.mark_baseline_settled()
                 return "task_stopped"
@@ -1215,19 +1267,23 @@ class ExplorationSubflow(ExplorerPoolBase):
 
             # Routine non-published conclusions self-retire directly, EXCEPT high-spend (>=20m)
             # abandonments lacking usable (`valid`/`reference`) measurements get one brief
-            # cross-family Socratic check first using durable `started_at_seconds`.
+            # cross-family Socratic check first using tracked per-node active work duration.
             if not is_baseline and not publish and action != "finish":
                 item_snapshot = pool.get(exploration_item_id)
-                started_at = (
-                    item_snapshot.started_at_seconds
-                    if item_snapshot.started_at_seconds is not None
-                    else slot.round_started_at
-                )
-                elapsed_node_s = (
-                    max(0.0, self.workflow.task.elapsed_seconds - started_at)
-                    if started_at is not None
-                    else 0.0
-                )
+                node_dur_s = item_snapshot.node_duration_seconds(self.workflow.task.elapsed_seconds)
+                if node_dur_s is not None:
+                    elapsed_node_s = float(node_dur_s)
+                else:
+                    started_at = (
+                        item_snapshot.started_at_seconds
+                        if item_snapshot.started_at_seconds is not None
+                        else slot.round_started_at
+                    )
+                    elapsed_node_s = (
+                        max(0.0, self.workflow.task.elapsed_seconds - started_at)
+                        if started_at is not None
+                        else 0.0
+                    )
                 has_usable_measurement = any(
                     m.status in ("valid", "reference") and m.value is not None
                     for m in item_snapshot.measurements
@@ -1344,6 +1400,8 @@ class ExplorationSubflow(ExplorerPoolBase):
         is_baseline: bool,
     ) -> ExplorerAgent | None:
         """Refresh or spawn `slot.explorer` inside `llm_step_gate(slot)` for conclusion turns."""
+        if self.is_stopping():
+            return None
         scheduler = self.workflow.agent_scheduler
         existing = slot.explorer
         is_scheduler_managed = existing is not None and (
@@ -1407,9 +1465,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 "after your draft conclusion (e.g., invalidated while parked); re-check its "
                 "current measurements and record before resubmitting."
             )
-            pool.append_record(
-                exploration_item_id, f"\nCandidate measurements revised: {reason}\n"
-            )
+            pool.append_record(exploration_item_id, f"\nCandidate measurements revised: {reason}\n")
             return ("candidate_revised", reason)
         if self.needs_settled_baseline_for_publication(
             exploration_item_id,
@@ -1439,7 +1495,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                         ),
                     )
                 )
-                if self.workflow.task.should_stop:
+                if self.is_stopping():
                     self.workflow.save_checkpoint()
                     return "task_stopped"
                 resolved_next = self.claim_next_round_assignment()
@@ -1459,6 +1515,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                 )
                 pool.append_record(exploration_item_id, f"\nBaseline revised: {reason}\n")
                 return ("baseline_revised", reason)
+        if self.is_stopping():
+            return "task_stopped"
         assert self.workflow.checker_sidecar is not None
         review, stopped_by_checker = await self.workflow.checker_sidecar.review_publication(
             explorer,
@@ -1468,7 +1526,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             is_finish=is_finish,
         )
         if review is None:
-            if self.workflow.task.should_stop:
+            if self.is_stopping():
                 return "task_stopped"
             self.finalize_aborted_item(
                 slot, exploration_item_id, "Checker did not submit the publication review."
@@ -1539,12 +1597,12 @@ class ExplorationSubflow(ExplorerPoolBase):
             else:
                 slot.rounds_without_progress += 1
             self.record_settlement_telemetry(exploration_item_id, published=publish)
-            if publish and not stopped_by_checker and not self.workflow.task.should_stop:
+            if publish and not stopped_by_checker and not self.is_stopping():
                 broadcast_mature_node_notice(self, exploration_item_id, exclude_explorer=explorer)
             await self.reclaim_workspaces_if_needed()
 
         slot.consecutive_aborted_rounds = 0
-        if stopped_by_checker or self.workflow.task.should_stop:
+        if stopped_by_checker or self.is_stopping():
             self.workflow.save_checkpoint()
             return "task_stopped"
         if is_finish:
@@ -1832,7 +1890,7 @@ class ExplorationSubflow(ExplorerPoolBase):
     async def maybe_challenge_stagnant_explorer(self, slot: ExplorerSlot) -> str | None:
         """Run one fault-isolated Mode-A Socratic check when an Explorer hits 3+ rounds without progress."""
         if (
-            self.workflow.task.should_stop
+            self.is_stopping()
             or self.workflow.checker_sidecar is None
             or self.workflow.task.current_task is None
         ):
@@ -1882,7 +1940,7 @@ class ExplorationSubflow(ExplorerPoolBase):
     ) -> str | None:
         """Run one fault-isolated Mode-A Socratic check when an item hits `prior_retries >= 2`."""
         if (
-            self.workflow.task.should_stop
+            self.is_stopping()
             or self.workflow.checker_sidecar is None
             or self.workflow.task.current_task is None
         ):
@@ -1937,7 +1995,7 @@ class ExplorationSubflow(ExplorerPoolBase):
             f"{slot.finish_review_attempts} times by blind Checker ({rejection_reason}); "
             "audit whether the branch needs causal rework, measurement parity repair, or clean retirement."
         )
-        if self.workflow.checker_sidecar is None or self.workflow.task.should_stop:
+        if self.workflow.checker_sidecar is None or self.is_stopping():
             return rejection_reason
         explorer = slot.explorer
         target_member = (
@@ -1974,7 +2032,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         revision = self.workflow.task.current_task
         if (
             revision is None
-            or self.workflow.task.should_stop
+            or self.is_stopping()
             or self.workflow.shutting_down
             or not self.workflow.watchdog_sidecar_running
         ):
@@ -2028,7 +2086,7 @@ class ExplorationSubflow(ExplorerPoolBase):
 
         scheduler = self.workflow.agent_scheduler
         deadline = monotonic() + self.IDLE_WATCHDOG_AUDIT_WAIT_SECONDS
-        while not self.workflow.task.should_stop and not self.workflow.shutting_down:
+        while not self.is_stopping() and not self.workflow.shutting_down:
             # Capture broadcast events before checking state so no wakeup edge is lost.
             lifecycle_event = self.workflow.watchdog_lifecycle_changed
             state_event = self.state_changed
@@ -2040,7 +2098,8 @@ class ExplorationSubflow(ExplorerPoolBase):
                 return has_new_work()
             if (
                 self.workflow.watchdog_wake_pickup_seq > prior_pickup_seq
-                and self.workflow.watchdog_review_seq > self.workflow.watchdog_wake_pickup_review_seq
+                and self.workflow.watchdog_review_seq
+                > self.workflow.watchdog_wake_pickup_review_seq
             ):
                 return has_new_work()
 
@@ -2051,6 +2110,7 @@ class ExplorationSubflow(ExplorerPoolBase):
                 lifecycle_event,
                 state_event,
                 quota_event,
+                self.workflow.stop_requested,
                 timeout=remaining,
             )
         return has_new_work()

@@ -112,7 +112,7 @@ ForeRSI 默认按 500K token 为各成员配置上下文窗口（可通过 `agen
 
 > 配置 3 个 Explorer 用 claude 的 opus（每个最多 3 个子代理）、3 个 Explorer 用 codex 的 gpt-5.4（均为 high），2 个 Checker（1 个 claude opus、1 个 codex gpt-5.4），2 个 Experimenter 用 pi 共用 4 张 GPU，并启用 1 个 Watchdog 每小时巡检一次。
 
-Coordinator 会根据任务复杂度、本机可用后端与跨厂商交叉审查需要排定各角色配置（排在首位的 `Explorer` 模型负责建立 `#0` 与 `target_profile.md`）。运行过程中，Watchdog 也会结合各模型的实际产出效率动态建议或调整配额。四个后端的后台回合均以无头模式运行，点击侧栏窗格时再原地切为交互界面。在 `max_subagents` 限额内，每个成员既可按子任务轻重使用自带子代理，也可调用带 `timeout_seconds` 超时保护的 `delegate_subagent` 跨后端委派独立子任务。
+Coordinator 会根据任务复杂度、预算规模、本机可用后端与跨厂商交叉审查需要排定各角色配置。运行过程中，Watchdog 也会结合各模型的实际产出效率动态建议或调整配额。四个后端的后台回合均以无头模式运行，点击侧栏窗格时再原地切为交互界面。在 `max_subagents` 限额内，每个成员既可按子任务轻重使用自带子代理，也可调用带 `timeout_seconds` 超时保护的 `delegate_subagent` 跨后端委派独立子任务。
 
 修改了 Experimenter 数量或实验资源池时，系统会先暂停派发新实验，等正在运行的评测收尾后更新资源池与团队规模，再继续执行排队实验。
 

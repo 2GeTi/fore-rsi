@@ -119,6 +119,7 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             else:
                 rejected_count += 1
             continue
+        accumulated_audit_seconds = 0.0
         spec = PublicationCandidateSpec(
             item_id=cand.exploration_id,
             publish=True,
@@ -139,6 +140,8 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             bound_spec: PublicationCandidateSpec = spec,
             bound_feedback: str | None = pending_feedback,
         ):
+            nonlocal accumulated_audit_seconds
+            checker_before = active_checker.accumulated_turn_seconds
             verify_dir = (
                 await provision_verification_workspace(
                     workflow, bound_cand, target_pool=target_pool
@@ -161,6 +164,9 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
                     operator_feedback=bound_feedback,
                 )
             finally:
+                accumulated_audit_seconds += max(
+                    0.0, active_checker.accumulated_turn_seconds - checker_before
+                )
                 if verify_dir is not None:
                     await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
 
@@ -193,6 +199,7 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
             summary=verdict.reason,
             checker_name=checker.agent_name,
             checker_model=checker_model,
+            active_work_seconds=accumulated_audit_seconds,
         )
 
     workflow.report_outcome = (
@@ -271,9 +278,15 @@ def record_standalone_audit_item(
     summary: str,
     checker_name: str,
     checker_model: str | None,
+    active_work_seconds: float | None = None,
 ) -> str:
     """Record one standalone verification verdict in `SidecarCheckerWorkflow.exploration_pool`."""
     pool = workflow.exploration_pool
+    recorded_work = (
+        round(float(active_work_seconds), 3)
+        if active_work_seconds is not None and active_work_seconds >= 0.0
+        else None
+    )
     audit_id = pool.add(
         ExplorationItem(
             exploration_id=None,
@@ -281,6 +294,7 @@ def record_standalone_audit_item(
             description=candidate.description,
             status="mature" if approved else "retired",
             parent_exploration_ids=[BASELINE_ID],
+            active_work_seconds=recorded_work,
             analysis_summary=summary,
             checker_name=checker_name,
             checker_model=checker_model,

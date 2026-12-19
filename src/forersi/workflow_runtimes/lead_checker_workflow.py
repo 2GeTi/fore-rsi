@@ -206,8 +206,13 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         stop = task.record_operator_stop(reason.strip())
         db_path = session_directory / "explorations" / "lineage.sqlite3"
         has_owned_pool = cls.owns_exploration_pool or db_path.is_file()
-        pool = ExplorationPool(session_directory, read_only=not has_owned_pool)
+        pool = ExplorationPool(
+            session_directory,
+            read_only=not has_owned_pool,
+            elapsed_clock=lambda: task.elapsed_seconds,
+        )
         if has_owned_pool:
+            pool.clear_open_active_work_spans()
             for item in pool.list():
                 if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                     pool.update(
@@ -450,6 +455,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
     async def close_workflow(self) -> None:
         """Persist checkpoint, freeze the active task clock, and wake waiting monitors on shutdown."""
         if self.was_activated and not self.standby and not self.storage_abandoned:
+            self.exploration_pool.clear_open_active_work_spans()
             self.save_checkpoint()
         self.task.close_submissions()
         self.stop_requested.set()

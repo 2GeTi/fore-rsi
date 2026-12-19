@@ -120,15 +120,25 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         ) -> str | None:
             _ = design_plan
             transcripts = tuple(current_supervisor.agent_runtime.conversation_files())
+
+            async def invoke_design_challenge(checker_agent: CheckerAgent):
+                with checker_agent.share_pre_binding_active_work(
+                    current_supervisor,
+                    bound_candidate_id=current_supervisor.active_candidate_id,
+                ):
+                    return await checker_agent.challenge_design(
+                        current_revision,
+                        target_member=current_supervisor.get_full_name(),
+                        trigger_reason=(
+                            "Pre-edit RSI workflow design check before modifying candidate files"
+                        ),
+                        transcript_paths=transcripts,
+                        artifact_paths=(plan_artifact_path,),
+                    )
+
             active_checker, challenge = await workflow.run_resilient_checker_turn(
                 workspace_id,
-                lambda checker_agent: checker_agent.challenge_design(
-                    current_revision,
-                    target_member=current_supervisor.get_full_name(),
-                    trigger_reason="Pre-edit RSI workflow design check before modifying candidate files",
-                    transcript_paths=transcripts,
-                    artifact_paths=(plan_artifact_path,),
-                ),
+                invoke_design_challenge,
                 retry_delay_seconds=20.0,
             )
             return format_challenge_injection(
@@ -347,6 +357,7 @@ async def execute_supervision_decision(
 
     if decision.action == "retire_candidate":
         assert decision.candidate_id is not None
+        workflow.sync_candidate_inner_active_work(decision.candidate_id)
         candidate = workflow.exploration_pool.get(decision.candidate_id)
         settled_measurements = (
             list(decision.measurements) if decision.measurements else list(candidate.measurements)
@@ -371,6 +382,8 @@ async def execute_supervision_decision(
         )
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
+        if supervisor is not None and supervisor.active_candidate_id == decision.candidate_id:
+            supervisor.active_candidate_id = None
         reclaim_retired_workspaces(
             workflow.exploration_pool,
             workflow.workspaces_directory,
@@ -382,6 +395,7 @@ async def execute_supervision_decision(
 
     if decision.action == "promote_candidate":
         assert decision.candidate_id is not None
+        workflow.sync_candidate_inner_active_work(decision.candidate_id)
         candidate = workflow.exploration_pool.get(decision.candidate_id)
         prior_status = candidate.status
         if candidate.code_workspace_path and Path(candidate.code_workspace_path).is_dir():
@@ -489,6 +503,8 @@ async def execute_supervision_decision(
         workflow.write_upstream_graduation_handoff()
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
+        if supervisor is not None and supervisor.active_candidate_id == decision.candidate_id:
+            supervisor.active_candidate_id = None
         if verdict.confirmed_stop_condition or decision.finalize_session:
             stop_condition = verdict.confirmed_stop_condition or decision.confirmed_stop_condition
             if stop_condition:
@@ -565,15 +581,24 @@ async def maybe_run_rsi_lifecycle_challenge(
 ) -> str | None:
     """Run a brief Mode-A Socratic `Checker` challenge on retirement or stagnant observe streaks."""
     transcripts = tuple(supervisor.agent_runtime.conversation_files())
+    bound_observed_id = workflow.checkpoint.observing_candidate_id
+
+    async def invoke_lifecycle_challenge(checker_agent: CheckerAgent):
+        with checker_agent.share_pre_binding_active_work(
+            supervisor,
+            bound_candidate_id=bound_observed_id,
+        ):
+            return await checker_agent.challenge_design(
+                revision,
+                target_member=supervisor.get_full_name(),
+                trigger_reason=trigger_reason,
+                transcript_paths=transcripts,
+                artifact_paths=artifact_paths,
+            )
+
     active_checker, challenge = await workflow.run_resilient_checker_turn(
         workspace_id,
-        lambda checker_agent: checker_agent.challenge_design(
-            revision,
-            target_member=supervisor.get_full_name(),
-            trigger_reason=trigger_reason,
-            transcript_paths=transcripts,
-            artifact_paths=artifact_paths,
-        ),
+        invoke_lifecycle_challenge,
         explicit_checker=checker,
         retry_delay_seconds=20.0,
     )
@@ -706,9 +731,15 @@ def evaluate_rsi_stage_machine(
     if observed_item is not None and observed_item.code_workspace_path:
         with suppress(OSError):
             active_workflow_directory = Path(observed_item.code_workspace_path).resolve()
-    elif snapshot is not None and snapshot.active_workflow_dir:
-        with suppress(OSError):
-            active_workflow_directory = Path(snapshot.active_workflow_dir).resolve()
+    elif snapshot is not None:
+        raw_snap_wf_dir = (
+            snapshot.active_workflow_dir
+            if snapshot.active_workflow_status == "active"
+            else snapshot.active_workflow_fallback_dir
+        )
+        if raw_snap_wf_dir:
+            with suppress(OSError):
+                active_workflow_directory = Path(raw_snap_wf_dir).resolve()
 
     def matches_active_workflow(node_row: dict[str, object]) -> bool:
         if active_workflow_directory is None:

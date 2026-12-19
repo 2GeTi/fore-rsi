@@ -30,7 +30,7 @@ from loguru import logger
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.tool_mcp import AgentTool
-from forersi.agent_runtimes.usage import format_token_count, format_usd
+from forersi.agent_runtimes.usage import TokenUsage, format_token_count, format_usd
 from forersi.config import WorkflowConfig, user_pricing_path
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
@@ -78,6 +78,7 @@ from forersi.workflow_runtimes.task import (
     find_unpriced_budget_models,
 )
 from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
+from forersi.workflow_runtimes.task_state import compute_cost_budget_remaining
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
 from forersi.workflows.sidecar.checker import (
@@ -132,6 +133,7 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
         "time_budget": True,
         "token_budget": True,
         "cost_budget": True,
+        "harness_budgets": True,
     },
 }
 OVERLAY_HOOK_RUNTIME_ERRORS = (
@@ -540,6 +542,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if self.resume and self.task.current_task is not None:
             self.experiments.restore_from_checkpoint(self.checkpoint)
             self.exploration.restore_from_checkpoint(self.checkpoint)
+            if not self.needs_runbook_study():
+                self.experiments.runbook_study_attempted = True
+            if not self.needs_target_profile_study():
+                self.exploration.target_profile.attempted = True
             if self.needs_runbook_study() or self.experiments.has_runnable_team_work():
                 self.experiments.request_team_update(None, self.task.current_task)
 
@@ -559,7 +565,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         stop = self.task.stop_decision
         if stop is not None:
             return stop.is_budget_limit
-        return self.shutting_down
+        return self.shutting_down or self.stop_requested.is_set()
 
     def active_required_roles(self) -> tuple[type[BaseAgent], ...]:
         """Return required team roles (`Explorer`, `Checker`, plus `Experimenter` when configured)."""
@@ -581,7 +587,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if task.current_task is None:
             return
         stop = task.record_operator_stop(reason.strip())
-        pool = ExplorationPool(session_directory)
+        pool = ExplorationPool(
+            session_directory,
+            elapsed_clock=lambda: task.elapsed_seconds,
+        )
+        pool.clear_open_active_work_spans()
         checkpoint = load_checkpoint(session_directory)
         interrupted_ids = set(checkpoint.interrupted_runs)
         for item in pool.list():
@@ -664,20 +674,34 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if state_file.is_file():
             with suppress(OSError, ValueError, TypeError, json.JSONDecodeError):
                 payload = json.loads(state_file.read_text(encoding="utf-8"))
-                if isinstance(payload, dict) and payload.get("status") == "active":
-                    raw_dir = str(payload.get("workflow_dir") or "").strip()
+                if isinstance(payload, dict):
                     saved_host = str(payload.get("host_workflow_spec") or "").strip()
                     current_host = str(self.config.workflow_name).strip()
-                    if (
-                        raw_dir
-                        and Path(raw_dir).is_dir()
-                        and (not saved_host or saved_host == current_host)
-                        and Path(raw_dir).resolve()
-                        != (Path(current_host).resolve() if Path(current_host).exists() else None)
-                    ):
-                        self.mount_workflow_overlay(Path(raw_dir))
-                    elif saved_host and saved_host != current_host:
+                    if saved_host and saved_host != current_host:
                         state_file.unlink(missing_ok=True)
+                    else:
+                        status_val = payload.get("status")
+                        raw_dir = (
+                            str(payload.get("workflow_dir") or "").strip()
+                            if status_val == "active"
+                            else str(payload.get("fallback_dir") or "").strip()
+                        )
+                        current_host_resolved = (
+                            Path(current_host).resolve() if Path(current_host).exists() else None
+                        )
+                        if (
+                            raw_dir
+                            and Path(raw_dir).is_dir()
+                            and Path(raw_dir).resolve() != current_host_resolved
+                        ):
+                            restored_overlay = self.build_workflow_overlay(Path(raw_dir))
+                            self.active_overlay = restored_overlay
+                            self.apply_active_overlay_assets()
+                            with suppress(OSError):
+                                snapshot_active_workflow_overlay(self.session_directory)
+                        elif status_val != "active" and payload.get("fallback_dir"):
+                            payload["fallback_dir"] = None
+                            write_private_text(state_file, json.dumps(payload, indent=2) + "\n")
         self.restore_pinned_node_overlays()
 
     def build_resume_notice(
@@ -803,23 +827,36 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def maybe_request_foundation_watchdog_review(self) -> None:
         """Wake Watchdog once initial `target_profile.md`, runbook, and Wave-1 candidates exist."""
-        if self.watchdog_foundation_audited or self.task.should_stop:
+        if (
+            self.watchdog_foundation_audited
+            or self.task.should_stop
+            or self.stop_requested.is_set()
+            or self.shutting_down
+        ):
             return
-        if not self.has_target_profile():
+        if self.needs_target_profile_study():
             return
-        experimenter_enabled = self.agent_scheduler.max_concurrent_role(ExperimenterAgent) != 0
-        if experimenter_enabled and not self.has_experiment_runbook():
+        experimenter_enabled = (
+            ExperimenterAgent in self.active_required_roles()
+            and self.agent_scheduler.max_concurrent_role(ExperimenterAgent) != 0
+        )
+        exp_subflow = getattr(self, "experiments", None)
+        if experimenter_enabled and (
+            self.needs_runbook_study()
+            or (exp_subflow is not None and exp_subflow.runbook_study_in_progress)
+        ):
             return
         if not any(item.exploration_id != BASELINE_ID for item in self.exploration_pool.list()):
             return
         self.watchdog_foundation_audited = True
         self.save_checkpoint()
         self.request_watchdog_review(
-            "Foundation & Wave-1 launch check: verify target_profile.md is backed by fetched "
-            "primary papers and runnable external source baselines (not merely search snippets or "
-            "binary artifacts), verify experiment_runbook.md and shared/ tools enforce locks, "
-            "bounded timeouts, and process-group cleanup, audit Wave-1 directions, and schedule "
-            "your next wakeup."
+            "Foundation & Wave-1 launch check: verify target_profile.md is grounded in primary "
+            "sources scaled proportionally to the session budget (fetching primary papers and "
+            "runnable external baselines on longer runs without wasting tight budgets on ceremonial "
+            "surveys), verify experiment_runbook.md and shared/ tools enforce clean locks, bounded "
+            "timeouts, and process-group cleanup, audit Wave-1 directions, and schedule your next "
+            "wakeup."
         )
 
     def conversation_records(self) -> dict[str, tuple[str, tuple[Path, ...]]]:
@@ -1539,8 +1576,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Load `<candidate_dir>/workflow.py` in an isolated namespace and activate it onto `self`."""
         return self.commit_workflow_overlay(self.build_workflow_overlay(candidate_dir))
 
-    def commit_workflow_overlay(self, overlay: WorkflowOverlay) -> WorkflowOverlay:
+    def commit_workflow_overlay(
+        self,
+        overlay: WorkflowOverlay,
+        *,
+        switched_at_elapsed_seconds: float | None = None,
+    ) -> WorkflowOverlay:
         """Activate an already-validated `WorkflowOverlay` onto `self` and persist switch state."""
+        previous_dir = (
+            self.active_overlay.package_dir
+            if self.active_overlay is not None
+            and self.active_overlay.package_dir != overlay.package_dir
+            else None
+        )
         evicted_fallbacks: list[WorkflowOverlay] = []
         if (
             self.active_overlay is not None
@@ -1560,6 +1608,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "active",
             workflow_dir=overlay.package_dir,
             class_name=overlay.workflow_cls.__name__,
+            previous_dir=previous_dir,
+            switched_at_elapsed_seconds=switched_at_elapsed_seconds,
         )
         logger.info(
             "Activated live workflow directory {} ({})",
@@ -1571,16 +1621,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     async def activate_workflow_directory(self, candidate_dir: Path) -> WorkflowOverlay:
         """Hot-switch this live session to `candidate_dir` while keeping in-flight nodes on their start version."""
         overlay = self.build_workflow_overlay(candidate_dir)
+        switched_at = round(self.task.elapsed_seconds, 3)
         with suppress(OSError):
             archive_prior_session_workflow(
                 self.session_directory,
                 overlay.package_dir,
                 action="hot_switch",
+                switched_at_elapsed_seconds=switched_at,
             )
         for item in self.exploration_pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                 self.pin_node_workflow(item.exploration_id)
-        self.commit_workflow_overlay(overlay)
+        self.commit_workflow_overlay(overlay, switched_at_elapsed_seconds=switched_at)
         await self.sync_live_overlay_team()
         return overlay
 
@@ -1605,6 +1657,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         self.write_workflow_switch_state(
                             "rejected",
                             workflow_dir=Path(raw_target).expanduser(),
+                            fallback_dir=(
+                                self.active_overlay.package_dir
+                                if self.active_overlay is not None
+                                else None
+                            ),
                             error=tb,
                         )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
@@ -1723,14 +1780,31 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             error,
         )
         if was_active:
+            fallback_target = (
+                self.active_overlay.package_dir if self.active_overlay is not None else None
+            )
+            switched_at = round(self.task.elapsed_seconds, 3)
+            with suppress(OSError):
+                from forersi.workflow_runtimes.loader import append_workflow_transition_history
+
+                append_workflow_transition_history(
+                    self.session_directory,
+                    action="rollback",
+                    previous_workflow_spec=str(failed_overlay.package_dir),
+                    next_workflow_spec=(
+                        str(fallback_target)
+                        if fallback_target is not None
+                        else str(self.config.workflow_name)
+                    ),
+                    switched_at_elapsed_seconds=switched_at,
+                )
             self.write_workflow_switch_state(
                 "rolled_back",
                 workflow_dir=failed_overlay.package_dir,
                 class_name=failed_overlay.workflow_cls.__name__,
-                fallback_dir=self.active_overlay.package_dir
-                if self.active_overlay is not None
-                else None,
+                fallback_dir=fallback_target,
                 error=tb,
+                switched_at_elapsed_seconds=switched_at,
             )
         self.evict_overlay_if_unused(failed_overlay)
 
@@ -1741,23 +1815,54 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         workflow_dir: Path,
         class_name: str = "",
         fallback_dir: Path | None = None,
+        previous_dir: Path | None = None,
         error: str | None = None,
+        switched_at_elapsed_seconds: float | None = None,
     ) -> None:
         """Persist `<session>/runtime/active_workflow.json` for companion/outer workflow inspection."""
         if self.storage_abandoned:
             return
+        state_file = self.active_workflow_state_path()
+        effective_previous: str | None = str(previous_dir) if previous_dir is not None else None
+        effective_switched_at = round(
+            (
+                float(switched_at_elapsed_seconds)
+                if switched_at_elapsed_seconds is not None
+                else self.task.elapsed_seconds
+            ),
+            3,
+        )
+        if status == "rejected" and state_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                prior_payload = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(prior_payload, dict):
+                    prior_status = prior_payload.get("status")
+                    prior_prev = (
+                        prior_payload.get("workflow_dir")
+                        if prior_status == "rolled_back"
+                        else prior_payload.get("previous_workflow_dir")
+                    )
+                    if effective_previous is None and isinstance(prior_prev, str) and prior_prev:
+                        effective_previous = prior_prev
+                    prior_switched = prior_payload.get("switched_at_elapsed_seconds")
+                    if (
+                        isinstance(prior_switched, int | float)
+                        and not isinstance(prior_switched, bool)
+                        and prior_switched >= 0
+                    ):
+                        effective_switched_at = round(float(prior_switched), 3)
         payload = {
             "status": status,
             "workflow_dir": str(workflow_dir),
             "class_name": class_name,
             "host_workflow_spec": str(self.config.workflow_name),
             "fallback_dir": str(fallback_dir) if fallback_dir is not None else None,
+            "previous_workflow_dir": effective_previous,
+            "switched_at_elapsed_seconds": effective_switched_at,
             "error": error,
         }
         with suppress(OSError):
-            write_private_text(
-                self.active_workflow_state_path(), json.dumps(payload, indent=2) + "\n"
-            )
+            write_private_text(state_file, json.dumps(payload, indent=2) + "\n")
             snapshot_active_workflow_overlay(self.session_directory)
 
     def invoke_overlay_hook(
@@ -1988,7 +2093,15 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 propagate_value_error=False,
             )
             if isinstance(extra, Mapping):
-                base_ctx = {**base_ctx, **extra, "pace_telemetry": base_ctx["pace_telemetry"]}
+                base_ctx = {
+                    **base_ctx,
+                    **extra,
+                    "pace_telemetry": (
+                        base_ctx["pace_telemetry"]
+                        if "pace_telemetry" in base_ctx
+                        else self.pace_telemetry()
+                    ),
+                }
         return base_ctx
 
     def render_role_prompt(
@@ -2039,10 +2152,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return (database_commit_token(self.exploration_pool.database_path), self.report_dirty_seq)
 
     def pace_telemetry(self) -> dict[str, object] | None:
-        """Return O(1) factual session runtime, experiment compute, token/USD spend, and cache rate.
+        """Return O(1) factual session budgets, runtime, experiment compute, spend, and cache rate.
 
-        Surfaced across role prompts strictly to curb process waste (raw log dumps, cold restarts,
-        and unscreened hardware runs) without exposing countdowns or shallow-count scoreboards.
+        Surfaced across role prompts from Turn 0 so agents scale upfront Wave-0 research, shared
+        infrastructure, and experiment depth to the session budget and eliminate process waste
+        without lowering technical ambition or exposing shallow-count scoreboards.
         """
         current_revision = self.task.current_task
         if current_revision is None:
@@ -2051,7 +2165,14 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         elapsed = self.task.elapsed_seconds
         usage = self.cached_usage_summary
         tot = usage.total if usage is not None else None
-        has_tokens = tot is not None and tot.total_tokens > 0
+        effective_total, effective_by_harness, partial_cost = self.task.effective_usage_snapshot(
+            usage
+        )
+        used_tokens = effective_total.total_tokens
+        used_cost_usd = effective_total.cost_usd
+        has_cost = effective_total.has_cost or any(
+            harness_usage.has_cost for harness_usage in effective_by_harness.values()
+        )
         pool_token = self.pool_snapshot_token()
 
         total_units = 0
@@ -2066,13 +2187,50 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 1 for entry in self.experiments.entries.values() if entry.phase == "queued"
             )
 
+        constraints = current_revision.task_submission.constraints
+        normalized_harnesses = constraints.normalized_harness_budgets()
+        constraints_sig = (
+            constraints.time_budget,
+            constraints.token_budget,
+            constraints.cost_budget,
+            tuple(
+                (harness_key, spec.token_budget, spec.cost_budget)
+                for harness_key, spec in sorted(normalized_harnesses.items())
+            ),
+        )
+        harness_usage_sig = tuple(
+            (
+                harness_key,
+                harness_usage.total_tokens,
+                harness_usage.priced_tokens,
+                harness_usage.unpriced_tokens,
+                round(harness_usage.cost_usd, 6) if harness_usage.has_cost else None,
+            )
+            for harness_key, harness_usage in sorted(effective_by_harness.items())
+        )
+        rem_secs = (
+            max(0, round(constraints.time_budget - elapsed))
+            if constraints.time_budget is not None
+            else None
+        )
         cache_key: tuple[object, ...] = (
             pool_token,
             current_revision.revision_number,
+            constraints_sig,
+            elapsed >= 1.0,
             round(elapsed),
-            tot.total_tokens if tot is not None else 0,
+            rem_secs,
+            used_tokens,
+            effective_total.priced_tokens,
+            effective_total.unpriced_tokens,
+            round(used_cost_usd, 6) if has_cost else None,
+            partial_cost,
+            harness_usage_sig,
             tot.turns if tot is not None else 0,
-            round(tot.cost_usd, 4) if tot is not None and tot.has_cost else None,
+            tot.total_tokens if tot is not None else 0,
+            round(tot.cache_hit_rate, 3)
+            if tot is not None and tot.cache_hit_rate is not None
+            else None,
             usage.experiment_seconds if usage is not None else 0,
             usage.experiment_unit_seconds if usage is not None else 0,
             total_units,
@@ -2081,7 +2239,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         if self.cached_pace_telemetry is not None and self.cached_pace_telemetry[0] == cache_key:
             cached_value = self.cached_pace_telemetry[1]
-            return dict(cached_value) if cached_value is not None else None
+            return self.clone_pace_telemetry(cached_value) if cached_value is not None else None
 
         if self.cached_pool_pace_stats is None or self.cached_pool_pace_stats[0] != pool_token:
             wall_secs = 0
@@ -2105,31 +2263,29 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         _, pool_wall, pool_unit, median_dur = self.cached_pool_pace_stats
         exp_wall = max(pool_wall, usage.experiment_seconds if usage is not None else 0)
         exp_unit = max(pool_unit, usage.experiment_unit_seconds if usage is not None else 0)
-        if elapsed < 1.0 and not has_tokens and exp_wall <= 0:
-            self.cached_pace_telemetry = (cache_key, None)
-            return None
 
         telemetry: dict[str, object] = {}
         if elapsed >= 1.0:
             telemetry["active_runtime"] = format_seconds(round(elapsed))
             telemetry["elapsed_seconds"] = round(elapsed)
-        constraints = current_revision.task_submission.constraints
-        if constraints.time_budget is not None:
-            rem_secs = max(0, round(constraints.time_budget - elapsed))
-            telemetry["time_remaining"] = format_seconds(rem_secs)
-            telemetry["time_remaining_seconds"] = rem_secs
-        if has_tokens and tot is not None:
-            telemetry["session_tokens"] = format_token_count(tot.total_tokens)
+        self.populate_pace_budget_fields(
+            telemetry,
+            constraints=constraints,
+            normalized_harnesses=normalized_harnesses,
+            remaining_seconds=rem_secs,
+            effective_total=effective_total,
+            effective_by_harness=effective_by_harness,
+            has_cost=has_cost,
+            partial_cost=partial_cost,
+        )
+        if used_tokens > 0:
+            telemetry["session_tokens"] = format_token_count(used_tokens)
+        if tot is not None and (tot.turns > 0 or tot.total_tokens > 0):
             telemetry["session_calls"] = tot.turns
-            if tot.has_cost:
-                telemetry["session_cost_usd"] = format_usd(
-                    tot.cost_usd, partial=bool(usage and usage.unpriced_models)
-                )
-                if constraints.cost_budget is not None:
-                    rem_cost = max(0.0, float(constraints.cost_budget) - tot.cost_usd)
-                    telemetry["cost_remaining_usd"] = format_usd(rem_cost)
-            if tot.cache_hit_rate is not None:
-                telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
+        if has_cost:
+            telemetry["session_cost_usd"] = format_usd(used_cost_usd, partial=partial_cost)
+        if tot is not None and tot.cache_hit_rate is not None:
+            telemetry["cache_hit_rate"] = f"{tot.cache_hit_rate * 100:.0f}%"
         if exp_wall > 0:
             telemetry["experiment_compute"] = (
                 f"{format_seconds(exp_wall)} wall ({format_seconds(exp_unit)} unit-time)"
@@ -2142,8 +2298,106 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             telemetry["compute_units_total"] = total_units
             telemetry["compute_units_in_use"] = leased_units
             telemetry["queued_experiments"] = queued_count
-        self.cached_pace_telemetry = (cache_key, dict(telemetry))
+        self.cached_pace_telemetry = (cache_key, self.clone_pace_telemetry(telemetry))
         return telemetry
+
+    @staticmethod
+    def clone_pace_telemetry(telemetry: Mapping[str, object]) -> dict[str, object]:
+        """Return an isolated copy of cached `pace_telemetry` including nested `harness_budgets`."""
+        copied = dict(telemetry)
+        if isinstance(raw_harnesses := copied.get("harness_budgets"), dict):
+            copied["harness_budgets"] = {
+                harness_key: dict(harness_value)
+                if isinstance(harness_value, dict)
+                else harness_value
+                for harness_key, harness_value in raw_harnesses.items()
+            }
+        return copied
+
+    @staticmethod
+    def populate_pace_budget_fields(
+        telemetry: dict[str, object],
+        *,
+        constraints: Any,
+        normalized_harnesses: Mapping[str, Any],
+        remaining_seconds: int | None,
+        effective_total: TokenUsage,
+        effective_by_harness: Mapping[str, TokenUsage],
+        has_cost: bool,
+        partial_cost: bool,
+    ) -> None:
+        """Populate whole-task and per-harness budget headroom fields on `telemetry`."""
+
+        def record_cost_budget(
+            target: dict[str, object],
+            budget_usd: float,
+            spent_usage: TokenUsage | None,
+            *,
+            cost_recorded: bool,
+            cost_partial: bool,
+        ) -> None:
+            status = compute_cost_budget_remaining(
+                budget_usd,
+                used_tokens=spent_usage.total_tokens if spent_usage is not None else 0,
+                used_cost_usd=spent_usage.cost_usd if spent_usage is not None else 0.0,
+                has_cost=cost_recorded,
+                partial_cost=cost_partial,
+            )
+            target["cost_budget"] = format_usd(status.budget_usd)
+            if status.remaining_usd is not None:
+                remaining_label = format_usd(status.remaining_usd)
+                target["cost_remaining_usd"] = (
+                    f"<={remaining_label}" if status.partial else remaining_label
+                )
+
+        has_budget = False
+        if constraints.time_budget is not None and remaining_seconds is not None:
+            has_budget = True
+            telemetry["time_budget"] = format_seconds(round(constraints.time_budget))
+            telemetry["time_remaining"] = format_seconds(remaining_seconds)
+            telemetry["time_remaining_seconds"] = remaining_seconds
+        if constraints.token_budget is not None:
+            has_budget = True
+            telemetry["token_budget"] = format_token_count(constraints.token_budget)
+            telemetry["tokens_remaining"] = format_token_count(
+                max(0, constraints.token_budget - effective_total.total_tokens)
+            )
+        if constraints.cost_budget is not None:
+            has_budget = True
+            record_cost_budget(
+                telemetry,
+                float(constraints.cost_budget),
+                effective_total,
+                cost_recorded=has_cost,
+                cost_partial=partial_cost,
+            )
+        if normalized_harnesses:
+            harness_telemetry: dict[str, dict[str, object]] = {}
+            for harness_key, spec in normalized_harnesses.items():
+                merged_harness = effective_by_harness.get(harness_key)
+                harness_entry: dict[str, object] = {}
+                if spec.token_budget is not None:
+                    harness_used = merged_harness.total_tokens if merged_harness is not None else 0
+                    harness_entry["token_budget"] = format_token_count(spec.token_budget)
+                    harness_entry["tokens_remaining"] = format_token_count(
+                        max(0, spec.token_budget - harness_used)
+                    )
+                if spec.cost_budget is not None:
+                    record_cost_budget(
+                        harness_entry,
+                        spec.cost_budget,
+                        merged_harness,
+                        cost_recorded=merged_harness is not None and merged_harness.has_cost,
+                        cost_partial=merged_harness is not None
+                        and merged_harness.unpriced_tokens > 0,
+                    )
+                if harness_entry:
+                    harness_telemetry[harness_key] = harness_entry
+            if harness_telemetry:
+                has_budget = True
+                telemetry["harness_budgets"] = harness_telemetry
+        if not has_budget:
+            telemetry["budget"] = "unbounded"
 
     def node_spend_telemetry(self, exploration_id: str | None) -> dict[str, object] | None:
         """Return O(1) accumulated turns, tokens, USD cost, and experiment duration for `exploration_id`."""
@@ -2257,6 +2511,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Finalize exploration items on completion/task-stop, or checkpoint resumable state on pause."""
         if self.storage_abandoned or self.task.current_task is None:
             return
+        self.exploration_pool.clear_open_active_work_spans()
         if completed:
             self.exploration.clear_group_states()
             self.workgroups.clear_pending_inboxes()

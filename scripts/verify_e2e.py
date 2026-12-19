@@ -99,6 +99,7 @@ async def verify_end_to_end(
     await verify_runtime_io_compaction_and_context_scaling()
     await verify_budget_account_quota()
     await verify_checker_pool_and_subagents()
+    await verify_wave0_parallel_and_budget_pacing()
     await verify_layer1_scheduling_oversight_and_checker_pool()
     await verify_directory_workflow_and_live_switching()
     await verify_layer2_rsi_watchdog_and_layer3_gate_integrity()
@@ -5305,11 +5306,457 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(f"Unexpected `active_items_summary`: {active_sibs!r}")
         cur_sub = wf.task.current_task.task_submission
+        # Verify Turn-0 (`elapsed == 0.0`, zero tokens/experiments) `pace_telemetry()` surfaces
+        # bounded budgets (time, token, cost) or `budget="unbounded"` immediately across Wave-0
+        # prompt templates in both `task-default` and `task-inference`.
+        from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+        from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
+
+        for label, wf_cls in (
+            ("default", TaskDefaultWorkflow),
+            ("inference", TaskInferenceWorkflow),
+        ):
+            t0_wf = wf_cls(
+                WorkflowConfig(),
+                wf.session_directory.parent / f"t0-pace-{label}",
+                cache_directory=wf.shared_cache.root,
+            )
+            t0_wf.task.publish_task(
+                cur_sub.model_copy(
+                    update={
+                        "constraints": cur_sub.constraints.model_copy(
+                            update={
+                                "time_budget": 1800.0,
+                                "token_budget": 500_000,
+                                "cost_budget": 5.0,
+                            }
+                        )
+                    }
+                )
+            )
+            t0_pace = t0_wf.pace_telemetry()
+            if (
+                t0_pace is None
+                or t0_pace.get("time_budget") != "30m"
+                or t0_pace.get("time_remaining") != "30m"
+                or t0_pace.get("time_remaining_seconds") != 1800
+                or t0_pace.get("token_budget") != "500K"
+                or t0_pace.get("tokens_remaining") != "500K"
+                or t0_pace.get("cost_budget") != "$5.00"
+                or t0_pace.get("cost_remaining_usd") != "$5.00"
+                or "budget" in t0_pace
+            ):
+                raise AssertionError(
+                    f"Unexpected Turn-0 bounded `pace_telemetry()` for {label}: {t0_pace!r}"
+                )
+            wave0_prompts = (
+                t0_wf.render_role_prompt(
+                    "explorer/prepare_baseline.j2",
+                    {
+                        "task_file": t0_wf.task.current_revision_file,
+                        "record_draft_path": t0_wf.session_directory / "rec.md",
+                        "spec_draft_path": t0_wf.session_directory / "spec.md",
+                        "tool": "submit_exploration_item",
+                        "adoption_tool": "submit_reference_adoption",
+                        "can_adopt_references": False,
+                    },
+                ),
+                t0_wf.render_role_prompt(
+                    "explorer/study_framework.j2",
+                    {
+                        "task_file": t0_wf.task.current_revision_file,
+                        "refresh_existing": False,
+                        "baseline_workspace_path": None,
+                    },
+                ),
+                t0_wf.render_role_prompt(
+                    "experimenter/study_framework.j2",
+                    {
+                        "task_file": t0_wf.task.current_revision_file,
+                        "refresh_existing": False,
+                        "baseline_workspace_path": None,
+                        "baseline_experiment_spec": None,
+                        "baseline_experiment_commands": [],
+                        "resource_units": {"gpu0": "A100"},
+                    },
+                ),
+            )
+            for idx, rendered_w0 in enumerate(wave0_prompts):
+                if (
+                    "Session resource telemetry:" not in rendered_w0
+                    or '"time_budget": "30m"' not in rendered_w0
+                    or '"token_budget": "500K"' not in rendered_w0
+                    or '"cost_budget": "$5.00"' not in rendered_w0
+                ):
+                    raise AssertionError(
+                        f"Expected Turn-0 budget telemetry in {label} Wave-0 prompt #{idx}: {rendered_w0!r}"
+                    )
+
+        unbounded_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-pace-unbounded",
+            cache_directory=wf.shared_cache.root,
+        )
+        unbounded_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={"time_budget": None, "token_budget": None, "cost_budget": None}
+                    )
+                }
+            )
+        )
+        unbounded_pace = unbounded_wf.pace_telemetry()
+        if unbounded_pace is None or unbounded_pace.get("budget") != "unbounded":
+            raise AssertionError(
+                f"Expected Turn-0 unbounded `pace_telemetry()` with `budget='unbounded'`, got {unbounded_pace!r}"
+            )
+        # Per-harness budgets without global budgets must NOT report `budget='unbounded'`.
+        from forersi.workflow_runtimes.task import HarnessBudget
+
+        hb_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-pace-harness-budgets",
+            cache_directory=wf.shared_cache.root,
+        )
+        hb_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": None,
+                            "token_budget": None,
+                            "cost_budget": None,
+                            "harness_budgets": {
+                                "claude": HarnessBudget(token_budget=400_000, cost_budget=6.0)
+                            },
+                        }
+                    )
+                }
+            )
+        )
+        hb_pace = hb_wf.pace_telemetry()
+        hb_claude = (
+            hb_pace.get("harness_budgets", {}).get("claude")
+            if isinstance(hb_pace, dict) and isinstance(hb_pace.get("harness_budgets"), dict)
+            else None
+        )
+        hb_watchdog_budget = hb_wf.task.budget_status()
+        hb_wd_claude = (
+            hb_watchdog_budget.get("harness_budgets", {}).get("claude")
+            if isinstance(hb_watchdog_budget, dict)
+            and isinstance(hb_watchdog_budget.get("harness_budgets"), dict)
+            else None
+        )
+        if (
+            hb_pace is None
+            or "budget" in hb_pace
+            or not isinstance(hb_claude, dict)
+            or hb_claude.get("token_budget") != "400K"
+            or hb_claude.get("tokens_remaining") != "400K"
+            or hb_claude.get("cost_budget") != "$6.00"
+            or hb_claude.get("cost_remaining_usd") != "$6.00"
+            or not isinstance(hb_wd_claude, dict)
+            or hb_wd_claude.get("token_budget") != 400_000
+            or hb_wd_claude.get("cost_budget_usd") != 6.0
+        ):
+            raise AssertionError(
+                f"Expected per-harness budget telemetry without `budget='unbounded'`, got pace={hb_pace!r}, watchdog={hb_watchdog_budget!r}"
+            )
+        # Verify real `build_monitored_session_context()` -> `write_and_summarize_monitored_context()`
+        # surfaces `budget_status` (including `harness_budgets`) inside the <=3 KB compact summary
+        # rendered into Watchdog's `auditor/inspect_and_diagnose.j2`.
+        from forersi.workflow_runtimes.session_monitor import (
+            build_monitored_session_context,
+            write_and_summarize_monitored_context,
+        )
+        from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+
+        monitored_hb_ctx = build_monitored_session_context(
+            hb_wf.session_directory.parent, str(hb_wf.session_directory)
+        )
+        monitored_hb_budget = (
+            monitored_hb_ctx.get("budget_status") if isinstance(monitored_hb_ctx, dict) else None
+        )
+        wd_render_wf = SidecarWatchdogWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "wd-budget-render-check",
+            cache_directory=wf.shared_cache.root,
+        )
+        hb_snap_path, compact_hb_ctx = write_and_summarize_monitored_context(
+            wd_render_wf.session_directory, monitored_hb_ctx
+        )
+        rendered_wd_step1 = wd_render_wf.render_role_prompt(
+            "auditor/inspect_and_diagnose.j2",
+            {
+                "review_number": 1,
+                "revision": 1,
+                "task_file": hb_wf.task.current_revision_file,
+                "target_session_dir": hb_wf.session_directory,
+                "is_attached": True,
+                "target_context_snapshot_path": str(hb_snap_path) if hb_snap_path else None,
+                "target_context": compact_hb_ctx,
+                "step_tool": "submit_watchdog_inspection",
+            },
+        )
+        if (
+            not isinstance(monitored_hb_budget, dict)
+            or not isinstance(monitored_hb_budget.get("harness_budgets"), dict)
+            or "claude" not in monitored_hb_budget["harness_budgets"]
+            or not isinstance(compact_hb_ctx, dict)
+            or not isinstance(compact_hb_ctx.get("budget_status"), dict)
+            or len(json.dumps(compact_hb_ctx, ensure_ascii=False, default=str).encode("utf-8"))
+            > 3000
+            or '"budget_status"' not in rendered_wd_step1
+            or '"cost_budget_usd": 6.0' not in rendered_wd_step1
+        ):
+            raise AssertionError(
+                f"Expected real `build_monitored_session_context()` + `write_and_summarize_monitored_context()` "
+                f"+ `inspect_and_diagnose.j2` to surface `budget_status`: "
+                f"budget={monitored_hb_budget!r}, compact={compact_hb_ctx!r}, prompt={rendered_wd_step1!r}"
+            )
+        # Verify whole-task unpriced/partial cost consistency across `Task.budget_status()`,
+        # `pace_telemetry()`, `format_budget_brief_line()`, `build_monitored_session_context(live_task=...)`,
+        # and `same_task_requirements()` for `harness_budgets`-only revisions.
+        from forersi.agent_runtimes.usage import SessionUsageSummary, TokenUsage, save_session_usage
+        from forersi.reporting.frontier_brief import format_budget_brief_line
+
+        hb_rev1 = hb_wf.task.current_task
+        assert hb_rev1 is not None
+        hb_rev2 = hb_rev1.__class__(
+            revision_number=2,
+            revision_file_path=hb_rev1.revision_file_path,
+            task_submission=cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": None,
+                            "token_budget": None,
+                            "cost_budget": None,
+                            "harness_budgets": {
+                                "claude": HarnessBudget(token_budget=600_000, cost_budget=9.0)
+                            },
+                        }
+                    )
+                }
+            ),
+        )
+        if not TaskDefaultWorkflow.same_task_requirements(hb_rev1, hb_rev2):
+            raise AssertionError(
+                "Expected `harness_budgets`-only task update to be treated as scheduling-only."
+            )
+        hb_brief_t0 = format_budget_brief_line(
+            hb_wf.session_directory,
+            pool=hb_wf.exploration_pool,
+            usage=None,
+            is_zh=False,
+        )
+        unpriced_claude = TokenUsage(input_tokens=500, unpriced_tokens=500)
+        hb_brief_unpriced = format_budget_brief_line(
+            hb_wf.session_directory,
+            pool=hb_wf.exploration_pool,
+            usage=SessionUsageSummary(
+                total=unpriced_claude,
+                by_harness={"claude": unpriced_claude},
+                unpriced_models=("unknown-model",),
+            ),
+            is_zh=False,
+        )
+        if (
+            hb_brief_t0 is None
+            or "claude:" not in hb_brief_t0
+            or "$6.00" not in hb_brief_t0
+            or hb_brief_unpriced is None
+            or "cost budget $6.00" not in hb_brief_unpriced
+            or "cost remaining $6.00" in hb_brief_unpriced
+        ):
+            raise AssertionError(
+                f"Expected `format_budget_brief_line()` to honor `harness_budgets` and unpriced usage: "
+                f"t0={hb_brief_t0!r}, unpriced={hb_brief_unpriced!r}"
+            )
+        cost_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-unpriced-partial-cost",
+            cache_directory=wf.shared_cache.root,
+        )
+        cost_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": 1800.0,
+                            "token_budget": 2000,
+                            "cost_budget": 10.0,
+                            "harness_budgets": {},
+                        }
+                    )
+                }
+            )
+        )
+        cost_wf.task.sync_usage(
+            total_tokens=500,
+            cost_usd=0.0,
+            by_harness={"codex": unpriced_claude},
+        )
+        unpriced_wd = cost_wf.task.budget_status()
+        unpriced_pace = cost_wf.pace_telemetry()
+        if (
+            not isinstance(unpriced_wd, dict)
+            or "used_cost_usd" in unpriced_wd
+            or "remaining_cost_usd" in unpriced_wd
+            or unpriced_wd.get("cost_budget_usd") != 10.0
+            or not isinstance(unpriced_pace, dict)
+            or "cost_remaining_usd" in unpriced_pace
+        ):
+            raise AssertionError(
+                f"Expected unpriced whole-task cost budget to omit remaining/used USD: "
+                f"wd={unpriced_wd!r}, pace={unpriced_pace!r}"
+            )
+        zero_priced_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-zero-priced-cost",
+            cache_directory=wf.shared_cache.root,
+        )
+        zero_priced_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": None,
+                            "token_budget": None,
+                            "cost_budget": 10.0,
+                            "harness_budgets": {},
+                        }
+                    )
+                }
+            )
+        )
+        zero_priced_usage = TokenUsage(input_tokens=400, priced_tokens=400, cost_usd=0.0)
+        zero_priced_wf.task.sync_usage(
+            total_tokens=400,
+            cost_usd=0.0,
+            by_harness={"codex": zero_priced_usage},
+        )
+        zero_priced_pace = zero_priced_wf.pace_telemetry()
+        zero_priced_wd = zero_priced_wf.task.budget_status()
+        if (
+            not isinstance(zero_priced_pace, dict)
+            or zero_priced_pace.get("cost_remaining_usd") != "$10.00"
+            or not isinstance(zero_priced_wd, dict)
+            or zero_priced_wd.get("remaining_cost_usd") != 10.0
+        ):
+            raise AssertionError(
+                f"Expected $0-priced model to emit full remaining cost in both `pace_telemetry()` and `budget_status()`: "
+                f"pace={zero_priced_pace!r}, wd={zero_priced_wd!r}"
+            )
+        # Ephemeral unpriced tokens (excluded from `by_harness`) must still mark `partial_cost=True`
+        # in `Task.budget_status()` and emit `<=...` in `pace_telemetry()`.
+        zero_priced_wf.task.sync_usage(
+            total_tokens=600,
+            cost_usd=0.0,
+            by_harness={"codex": zero_priced_usage},
+            unpriced_tokens=200,
+        )
+        eph_wd = zero_priced_wf.task.budget_status()
+        eph_pace = zero_priced_wf.pace_telemetry()
+        if (
+            not isinstance(eph_wd, dict)
+            or eph_wd.get("partial_cost") is not True
+            or not isinstance(eph_pace, dict)
+            or eph_pace.get("cost_remaining_usd") != "<=$10.00"
+        ):
+            raise AssertionError(
+                f"Expected ephemeral unpriced tokens to mark partial cost in both `budget_status()` and `pace_telemetry()`: "
+                f"wd={eph_wd!r}, pace={eph_pace!r}"
+            )
+        priced_claude = TokenUsage(input_tokens=300, priced_tokens=300, cost_usd=1.25)
+        cost_wf.task.sync_usage(
+            total_tokens=800,
+            cost_usd=1.25,
+            by_harness={"codex": unpriced_claude, "claude": priced_claude},
+        )
+        partial_wd = cost_wf.task.budget_status()
+        partial_pace = cost_wf.pace_telemetry()
+        if (
+            not isinstance(partial_wd, dict)
+            or partial_wd.get("partial_cost") is not True
+            or partial_wd.get("remaining_cost_usd") != 8.75
+            or not isinstance(partial_pace, dict)
+            or partial_pace.get("cost_remaining_usd") != "<=$8.75"
+        ):
+            raise AssertionError(
+                f"Expected partial-cost whole-task upper bound in both `budget_status()` and `pace_telemetry()`: "
+                f"wd={partial_wd!r}, pace={partial_pace!r}"
+            )
+        # Disk usage newer than `live_task` spend + `live_task` elapsed clock ahead of disk must merge monotonically.
+        disk_newer = TokenUsage(input_tokens=1200, priced_tokens=1200, cost_usd=2.5)
+        save_session_usage(
+            cost_wf.session_directory,
+            SessionUsageSummary(
+                total=disk_newer,
+                by_harness={"claude": disk_newer},
+                active_seconds=15.0,
+            ),
+        )
+        cost_wf.task.base_elapsed_seconds = 120.0
+        merged_ctx = build_monitored_session_context(
+            cost_wf.session_directory.parent,
+            str(cost_wf.session_directory),
+            live_task=cost_wf.task,
+        )
+        merged_budget = merged_ctx.get("budget_status") if isinstance(merged_ctx, dict) else None
+        if (
+            not isinstance(merged_budget, dict)
+            or merged_budget.get("elapsed_seconds", 0) < 120
+            or merged_budget.get("used_tokens") != 1200
+            or merged_budget.get("used_cost_usd") != 2.5
+        ):
+            raise AssertionError(
+                f"Expected `build_monitored_session_context(live_task=...)` to merge live clock + fresher disk spend: "
+                f"{merged_budget!r}"
+            )
+        # Verify `explorer/study_framework.j2` and `experimenter/study_framework.j2` do NOT emit
+        # parallel Wave-0 banners once `#0` is registered even when `code_workspace_path` is None.
+        rendered_post_base_study = hb_wf.render_role_prompt(
+            "explorer/study_framework.j2",
+            {
+                "task_file": hb_wf.task.current_revision_file,
+                "refresh_existing": False,
+                "baseline_registered": True,
+                "baseline_workspace_path": None,
+                "has_experimenter": False,
+            },
+        )
+        rendered_post_base_exp_study = hb_wf.render_role_prompt(
+            "experimenter/study_framework.j2",
+            {
+                "task_file": hb_wf.task.current_revision_file,
+                "refresh_existing": False,
+                "baseline_registered": True,
+                "baseline_workspace_path": None,
+                "baseline_experiment_spec": None,
+                "baseline_experiment_commands": [],
+                "resource_units": {"gpu0": "A100"},
+            },
+        )
+        if (
+            "Cold-start Wave-0 coordination" in rendered_post_base_study
+            or "prepared in parallel by `explorer-1`" in rendered_post_base_exp_study
+        ):
+            raise AssertionError(
+                f"Unexpected parallel Wave-0 banner when `baseline_registered=True`: "
+                f"explorer={rendered_post_base_study!r}, experimenter={rendered_post_base_exp_study!r}"
+            )
+
         wf.task.publish_task(
             cur_sub.model_copy(
                 update={
                     "constraints": cur_sub.constraints.model_copy(
-                        update={"time_budget": 300.0, "cost_budget": 10.0}
+                        update={
+                            "time_budget": 300.0,
+                            "token_budget": 1_000_000,
+                            "cost_budget": 10.0,
+                        }
                     )
                 }
             )
@@ -5341,6 +5788,11 @@ async def verify_submit_and_failure_reporting() -> None:
         watchdog_budget = wf.task.budget_status()
         if (
             pace is None
+            or pace.get("time_budget") != "5m"
+            or pace.get("token_budget") != "1.00M"
+            or pace.get("tokens_remaining") != "375K"
+            or pace.get("cost_budget") != "$10.00"
+            or pace.get("cost_remaining_usd") != "$6.60"
             or pace.get("session_calls") != 18
             or pace.get("session_cost_usd") != "$3.40"
             or pace.get("cache_hit_rate") != "80%"
@@ -5359,6 +5811,120 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(
                 f"Unexpected pace/node/budget telemetry: pace={pace!r}, node={cand_spend!r}, budget={watchdog_budget!r}"
+            )
+        # Unpriced tokens mid-run must still show `cost_budget` without fabricating full `$10.00` remaining,
+        # and mixed priced + unpriced usage must mark `cost_remaining_usd` as an upper bound (`<=$...`).
+        prev_usage_summary = wf.cached_usage_summary
+        wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(
+                turns=2,
+                input_tokens=50_000,
+                output_tokens=5_000,
+                cost_usd=0.0,
+                priced_tokens=0,
+            ),
+            by_node={},
+        )
+        unpriced_pace = wf.pace_telemetry()
+        wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(
+                turns=18,
+                input_tokens=120_000,
+                cache_read_tokens=480_000,
+                output_tokens=25_000,
+                cost_usd=3.40,
+                priced_tokens=625_000,
+            ),
+            by_node={},
+            unpriced_models=("custom-local-model",),
+        )
+        partial_pace = wf.pace_telemetry()
+        # Provider-cost-only usage (`total_tokens == 0`, `cost_usd > 0`) and stale cached summary
+        # behind `task.used_cost_usd` / `task.by_harness_usage` must compute monotonic remaining cost.
+        wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(turns=1, cost_usd=1.25),
+            by_node={},
+        )
+        provider_only_pace = wf.pace_telemetry()
+        hb_wf.task.sync_usage(
+            total_tokens=150_000,
+            cost_usd=2.50,
+            by_harness={
+                "claude": TokenUsage(
+                    turns=3, input_tokens=150_000, cost_usd=2.50, priced_tokens=150_000
+                )
+            },
+        )
+        hb_wf.cached_usage_summary = SessionUsageSummary(
+            total=TokenUsage(turns=1, input_tokens=50_000, cost_usd=0.50, priced_tokens=50_000),
+            by_node={},
+            by_harness={
+                "claude": TokenUsage(
+                    turns=1, input_tokens=50_000, cost_usd=0.50, priced_tokens=50_000
+                )
+            },
+        )
+        hb_mono_pace = hb_wf.pace_telemetry()
+        hb_mono_claude = (
+            hb_mono_pace.get("harness_budgets", {}).get("claude")
+            if isinstance(hb_mono_pace, dict)
+            and isinstance(hb_mono_pace.get("harness_budgets"), dict)
+            else None
+        )
+        # Unpriced per-harness usage in `Task.budget_status()` must omit fake `$0.00` spend/full remaining.
+        unpriced_hb_wf = TaskDefaultWorkflow(
+            WorkflowConfig(),
+            wf.session_directory.parent / "t0-budget-status-unpriced-hb",
+            cache_directory=wf.shared_cache.root,
+        )
+        unpriced_hb_wf.task.publish_task(
+            cur_sub.model_copy(
+                update={
+                    "constraints": cur_sub.constraints.model_copy(
+                        update={
+                            "time_budget": None,
+                            "token_budget": None,
+                            "cost_budget": None,
+                            "harness_budgets": {"claude": HarnessBudget(cost_budget=6.0)},
+                        }
+                    )
+                }
+            )
+        )
+        unpriced_hb_wf.task.sync_usage(
+            total_tokens=20_000,
+            cost_usd=0.0,
+            by_harness={"claude": TokenUsage(turns=1, input_tokens=20_000, unpriced_tokens=20_000)},
+        )
+        unpriced_hb_status = unpriced_hb_wf.task.budget_status()
+        unpriced_hb_claude = (
+            unpriced_hb_status.get("harness_budgets", {}).get("claude")
+            if isinstance(unpriced_hb_status, dict)
+            and isinstance(unpriced_hb_status.get("harness_budgets"), dict)
+            else None
+        )
+        wf.cached_usage_summary = prev_usage_summary
+        if (
+            unpriced_pace is None
+            or unpriced_pace.get("cost_budget") != "$10.00"
+            or "cost_remaining_usd" in unpriced_pace
+            or partial_pace is None
+            or partial_pace.get("session_cost_usd") != "$3.40+"
+            or partial_pace.get("cost_remaining_usd") != "<=$6.60"
+            or provider_only_pace is None
+            or provider_only_pace.get("cost_remaining_usd") != "$8.75"
+            or not isinstance(hb_mono_claude, dict)
+            or hb_mono_claude.get("tokens_remaining") != "250K"
+            or hb_mono_claude.get("cost_remaining_usd") != "$3.50"
+            or not isinstance(unpriced_hb_claude, dict)
+            or unpriced_hb_claude.get("cost_budget_usd") != 6.0
+            or "used_cost_usd" in unpriced_hb_claude
+            or "remaining_cost_usd" in unpriced_hb_claude
+        ):
+            raise AssertionError(
+                f"Unexpected unpriced/partial/monotonic telemetry: unpriced={unpriced_pace!r}, "
+                f"partial={partial_pace!r}, provider_only={provider_only_pace!r}, "
+                f"hb_mono={hb_mono_pace!r}, unpriced_hb={unpriced_hb_status!r}"
             )
         from pydantic import ValidationError
 
@@ -10281,6 +10847,2348 @@ def verify_builtin_workflows_and_prompts() -> None:
             raise AssertionError(
                 "`rsi-default` prompts missing core Supervisor/Checker references."
             )
+
+
+async def verify_wave0_parallel_and_budget_pacing() -> None:
+    """Verify cold-start Wave-0 lifecycles, TaskGroup supervision, disk resume, quota transitions, and budget accounting."""
+    from contextlib import suppress
+
+    from forersi.agent_runtimes.usage import (
+        SessionUsageSummary,
+        TokenUsage,
+        read_saved_session_usage,
+        save_session_usage,
+    )
+    from forersi.config import WorkflowConfig
+    from forersi.reporting.frontier_brief import format_budget_brief_line
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes import ReferenceSession
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.base_agent import (
+        AgentQuotaExhaustedError,
+        AgentState,
+        AgentTransientTurnError,
+        ExpectedToolCalls,
+        StepToolCalls,
+    )
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, MetricTarget
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        HarnessBudget,
+        Resource,
+        Task,
+        TaskConstraints,
+        TaskSubmission,
+    )
+    from forersi.workflow_runtimes.workspace_provisioning import provision_workspace_checkout
+    from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+    from forersi.workflows.task.default.agents.experimenter import ExperimenterAgent
+    from forersi.workflows.task.default.agents.explorer import ExplorerAgent
+    from forersi.workflows.task.default.agents.explorer.tools import (
+        submit_exploration_item,
+    )
+    from forersi.workflows.task.default.reference_adoption import ReferenceAdoptionPlan
+    from forersi.workflows.task.default.subflows.baseline_lifecycle import initialize_explorers
+    from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
+    from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
+    from forersi.workflows.task.default.subflows.explorer_pool import NewExplorationRound
+    from forersi.workflows.task.default.subflows.target_profile_lifecycle import (
+        prepare_target_profile_before_step,
+    )
+    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+
+    def bind_noop(agent_obj: Any, *, on_start: Any = None) -> None:
+        async def noop_start(*_a: Any, **_k: Any) -> None:
+            if on_start is not None:
+                res = on_start(agent_obj)
+                if asyncio.iscoroutine(res):
+                    await res
+
+        async def noop_async(*_a: Any, **_k: Any) -> None:
+            return None
+
+        agent_obj.agent_runtime.start = noop_start
+        agent_obj.agent_runtime.close = noop_async
+        agent_obj.agent_runtime.reset_conversation = noop_async
+
+    async def build_wave0_wf(
+        root: Path,
+        cache: Path,
+        name: str,
+        *,
+        explorer_quota: int = 2,
+        include_experimenter: bool = True,
+        units: dict[str, str] | None = None,
+        explorer_roles: list[AgentAllocation] | None = None,
+        token_budget: int | None = None,
+        cost_budget: float | None = None,
+        harness_budgets: dict[str, HarnessBudget] | None = None,
+        publish: bool = True,
+        resume: bool = False,
+    ) -> tuple[TaskDefaultWorkflow, dict[str, list[AgentAllocation]]]:
+        wf = TaskDefaultWorkflow(WorkflowConfig(), root / name, cache_directory=cache)
+        if resume:
+            wf.resume = True
+            wf.subflows_restored = False
+            wf.prepare_resumed_identities()
+        wf.checker_sidecar = wf.build_checker_sidecar("w1")
+        wf.exploration = ExplorationSubflow(wf, "w1")
+        wf.exploration.PAUSED_SLOT_COOLDOWN_SECONDS = 0.05  # type: ignore[misc]
+        wf.experiments = ExperimentSubflow(wf, "w1")
+        roles: dict[str, list[AgentAllocation]] = {
+            "Explorer": explorer_roles
+            or [
+                AgentAllocation(
+                    harness="codex", model="gpt-5.4", effort="high", quota=explorer_quota
+                )
+            ],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1)
+            ],
+        }
+        if include_experimenter:
+            roles["Experimenter"] = [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+            ]
+        if publish:
+            rev = wf.task.publish_task(
+                TaskSubmission(
+                    goal=f"Verify Wave-0 scenario ({name})",
+                    constraints=TaskConstraints(
+                        common_constraints={},
+                        resources=Resource(
+                            deployment_resources={},
+                            experiment_resources=ExperimentResources(
+                                units={"gpu0": "A100"} if units is None else units
+                            ),
+                        ),
+                        stop_conditions=[],
+                        time_budget=None,
+                        token_budget=token_budget,
+                        cost_budget=cost_budget,
+                        harness_budgets=harness_budgets or {},
+                    ),
+                    agent_team=AgentTeam(
+                        roles=roles, watchdog_interval_seconds=None, team_comments=[]
+                    ),
+                    environment_variables={},
+                    task_comments=[],
+                )
+            )
+            if include_experimenter:
+                wf.experiments.request_team_update(None, rev)
+        async with wf.agent_scheduler.role_quota_update(roles):
+            pass
+        if not resume:
+            wf.ensure_subflows_restored()
+        return wf, roles
+
+    def wire_wave0_agents(
+        wf: TaskDefaultWorkflow,
+        *,
+        on_start: Any = None,
+        on_prepare: Any = None,
+        on_study: Any = None,
+        on_unstructured: Any = None,
+        on_propose: Any = None,
+        on_exp_study: Any = None,
+    ) -> None:
+        import weakref
+
+        wired: weakref.WeakSet[Any] = weakref.WeakSet()
+        orig_publish = wf.publish_agent_states
+
+        def hook() -> None:
+            for agent_obj in tuple(wf.agent_scheduler.active_agents):
+                if agent_obj in wired:
+                    continue
+                if isinstance(agent_obj, ExplorerAgent):
+                    wired.add(agent_obj)
+                    bind_noop(agent_obj, on_start=on_start)
+                    if on_prepare is not None:
+
+                        async def bound_prepare(
+                            *,
+                            allow_reference_adoption: bool = True,
+                            feedback: str | None = None,
+                            member: ExplorerAgent = agent_obj,
+                        ) -> None:
+                            await on_prepare(
+                                member,
+                                allow_reference_adoption=allow_reference_adoption,
+                                feedback=feedback,
+                            )
+
+                        agent_obj.prepare_baseline = bound_prepare  # type: ignore[method-assign]
+                    if on_study is not None:
+
+                        async def bound_study(
+                            task_file: Path, *, member: ExplorerAgent = agent_obj
+                        ) -> None:
+                            await on_study(member, task_file)
+
+                        agent_obj.study_framework = bound_study  # type: ignore[method-assign]
+                    if on_unstructured is not None:
+
+                        async def bound_unstructured(
+                            prompt: str,
+                            *,
+                            step: str,
+                            allow_empty: bool = False,
+                            member: ExplorerAgent = agent_obj,
+                        ) -> str:
+                            return await on_unstructured(
+                                member, prompt, step=step, allow_empty=allow_empty
+                            )
+
+                        agent_obj.run_unstructured_turn = bound_unstructured  # type: ignore[method-assign]
+                    if on_propose is not None:
+
+                        async def bound_propose(
+                            feedback: str | None,
+                            required_parent_exploration_id: str | None,
+                            *,
+                            member: ExplorerAgent = agent_obj,
+                        ) -> str | None:
+                            return await on_propose(
+                                member, feedback, required_parent_exploration_id
+                            )
+
+                        agent_obj.propose_direction = bound_propose  # type: ignore[method-assign]
+                elif isinstance(agent_obj, ExperimenterAgent):
+                    wired.add(agent_obj)
+                    bind_noop(agent_obj, on_start=on_start)
+                    if on_exp_study is not None:
+
+                        async def bound_exp_study(
+                            task_file: Path, *, member: ExperimenterAgent = agent_obj
+                        ) -> None:
+                            await on_exp_study(member, task_file)
+
+                        agent_obj.study_framework = bound_exp_study  # type: ignore[method-assign]
+            orig_publish()
+
+        wf.publish_agent_states = hook  # type: ignore[method-assign]
+
+    async def cleanup_wave0_wf(wf: TaskDefaultWorkflow) -> None:
+        for sl in wf.exploration.slots.values():
+            if sl.driver_task is not None and not sl.driver_task.done():
+                sl.driver_task.cancel()
+                with suppress(BaseException):
+                    await sl.driver_task
+        for watcher in tuple(wf.exploration.in_flight_experiments.values()):
+            if not watcher.done():
+                watcher.cancel()
+        if wf.exploration.in_flight_experiments:
+            await asyncio.gather(
+                *wf.exploration.in_flight_experiments.values(), return_exceptions=True
+            )
+        wf.exploration.in_flight_experiments.clear()
+        if wf.checker_sidecar is not None:
+            await wf.checker_sidecar.close()
+        if wf.pending_usage_handle is not None:
+            wf.pending_usage_handle.cancel()
+            wf.pending_usage_handle = None
+        if wf.portable_snapshot_task is not None and not wf.portable_snapshot_task.done():
+            with suppress(BaseException):
+                await wf.portable_snapshot_task
+        if wf.experiments.background_io_tasks:
+            await asyncio.gather(*tuple(wf.experiments.background_io_tasks), return_exceptions=True)
+
+    async def register_baseline_item(
+        explorer: ExplorerAgent,
+        git_base: Path,
+        *,
+        with_spec: bool = True,
+        slug: str = "0-baseline",
+    ) -> None:
+        b_ws = explorer.workspaces_directory / slug
+        provision_workspace_checkout(git_base, b_ws)
+        rec = explorer.drafts_directory / f"{slug}-rec.md"
+        write_private_text(rec, "## Baseline #0\nClean checkout.\n")
+        explorer.record_draft_path = rec
+        if with_spec:
+            spc = explorer.drafts_directory / f"{slug}-spc.md"
+            write_private_text(spc, "Measure c16 tok_s.")
+            explorer.spec_draft_path = spc
+            targets = [
+                MetricTarget(condition="c16", metric="tok_s", unit="tok/s", direction="higher")
+            ]
+        else:
+            explorer.spec_draft_path = None
+            targets = []
+        explorer.step_tool_calls = StepToolCalls(
+            ExpectedToolCalls(
+                step="prepare_baseline", tools=frozenset({"submit_exploration_item"})
+            ),
+            attempt_number=1,
+        )
+        try:
+            await submit_exploration_item(
+                name="Baseline",
+                description="Clean reference",
+                parent_exploration_ids=[],
+                code_workspace_path=str(b_ws),
+                target_metrics=targets,
+                explorer=explorer,
+            )
+        finally:
+            explorer.step_tool_calls = None
+
+    async def run_quota1_and_unmeasured_checks(root: Path, cache: Path, git_base: Path) -> None:
+        # 1a. Quota == 1 measured lifecycle via real `ExplorationSubflow.run()` + real `ExplorerAgent.study_framework`:
+        # queues `#0` before studying `target_profile.md`, clears node attribution (`()`) & restores `#0`,
+        # preserves `reference_profile_needs_refresh` on pause, and latches Watchdog audit on post-resume completion.
+        q1_wf, _ = await build_wave0_wf(root, cache, "q1-lifecycle", explorer_quota=1)
+        q1_events: list[str] = []
+        q1_study_nodes: list[tuple[str, ...]] = []
+        q1_refresh_turns = 0
+
+        async def q1_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            q1_events.append(f"prepare:{member.agent_name}")
+            await register_baseline_item(member, git_base)
+
+        async def q1_unstructured(
+            member: ExplorerAgent, prompt: str, *, step: str, allow_empty: bool = False
+        ) -> str:
+            del prompt, step, allow_empty
+            nonlocal q1_refresh_turns
+            q1_study_nodes.append(member.active_usage_node_ids())
+            q1_events.append(f"study:{member.agent_name}")
+            if (
+                not member.workflow.reference_profile_needs_refresh
+                and "0" not in member.workflow.exploration.in_flight_experiments
+            ):
+                raise AssertionError("Expected quota=1 `#0` queued before `study_framework`.")
+            if member.workflow.reference_profile_needs_refresh:
+                q1_refresh_turns += 1
+                if q1_refresh_turns == 1:
+                    member.workflow.stop_requested.set()
+                    return "paused mid-refresh"
+            write_private_text(member.workflow.target_profile_path, "# Quota-1 Profile\n")
+            return "done"
+
+        async def q1_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            q1_events.append(f"propose:{member.agent_name}")
+            member.workflow.stop_requested.set()
+            return None
+
+        wire_wave0_agents(
+            q1_wf, on_prepare=q1_prepare, on_unstructured=q1_unstructured, on_propose=q1_propose
+        )
+        try:
+            await asyncio.wait_for(q1_wf.exploration.run(), timeout=20.0)
+            q1_slot = q1_wf.exploration.slots["explorer-1"]
+            if (
+                set(q1_wf.exploration.slots) != {"explorer-1"}
+                or q1_events != ["prepare:explorer-1", "study:explorer-1", "propose:explorer-1"]
+                or q1_study_nodes != [()]
+                or q1_slot.explorer is None
+                or not q1_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Unexpected quota=1 Wave-0 lifecycle: events={q1_events}, nodes={q1_study_nodes}"
+                )
+            write_private_text(q1_wf.runbook_path, "# Runbook\n")
+            q1_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Cand 1",
+                    description="Adopted Wave-1 candidate",
+                    parent_exploration_ids=["0"],
+                ),
+                task_revision_number=1,
+            )
+            q1_wf.stop_requested.clear()
+            q1_wf.reference_profile_needs_refresh = True
+            q1_wf.exploration.target_profile.attempted = False
+            paused_st = await prepare_target_profile_before_step(
+                q1_wf.exploration, q1_slot, allow_over_quota=False
+            )
+            if (
+                paused_st != "stopped"
+                or q1_refresh_turns != 1
+                or q1_wf.watchdog_foundation_audited
+                or not q1_wf.reference_profile_needs_refresh
+                or q1_wf.exploration.target_profile.attempted
+            ):
+                raise AssertionError(
+                    f"Expected pause mid-refresh to preserve flag and leave Watchdog unlatched: "
+                    f"st={paused_st!r}, turns={q1_refresh_turns}, audited={q1_wf.watchdog_foundation_audited}"
+                )
+            q1_wf.stop_requested.clear()
+            resumed_st = await prepare_target_profile_before_step(
+                q1_wf.exploration, q1_slot, allow_over_quota=False
+            )
+            if (
+                resumed_st != "yielded"
+                or q1_wf.reference_profile_needs_refresh
+                or not q1_wf.watchdog_foundation_audited
+            ):
+                raise AssertionError(
+                    f"Expected post-resume refresh completion to latch Watchdog audit: "
+                    f"st={resumed_st!r}, audited={q1_wf.watchdog_foundation_audited}"
+                )
+        finally:
+            await cleanup_wave0_wf(q1_wf)
+
+        # 1b. Unmeasured `#0` (`with_spec=False`) at BOTH `quota == 1` (`prepare -> conclude -> study -> propose`)
+        # and `quota == 2` (`explorer-1` concludes `#0` immediately while `explorer-2` is still inside `study_framework`).
+        for unm_quota in (1, 2):
+            unm_wf, _ = await build_wave0_wf(
+                root,
+                cache,
+                f"unmeasured-q{unm_quota}",
+                explorer_quota=unm_quota,
+                include_experimenter=False,
+                units={},
+            )
+            unm_events: list[str] = []
+            unm_peer_in_study = asyncio.Event()
+            unm_concluded_0 = asyncio.Event()
+
+            async def unm_prepare(
+                member: ExplorerAgent,
+                *,
+                allow_reference_adoption: bool,
+                feedback: str | None,
+                q_val: int = unm_quota,
+                peer_ev: asyncio.Event = unm_peer_in_study,
+                events: list[str] = unm_events,
+            ) -> None:
+                del allow_reference_adoption, feedback
+                if q_val == 2:
+                    await asyncio.wait_for(peer_ev.wait(), timeout=10.0)
+                events.append(f"prepare:{member.agent_name}")
+                await register_baseline_item(member, git_base, with_spec=False)
+
+            async def unm_study(
+                member: ExplorerAgent,
+                task_file: Path,
+                *,
+                q_val: int = unm_quota,
+                peer_ev: asyncio.Event = unm_peer_in_study,
+                c0_ev: asyncio.Event = unm_concluded_0,
+                events: list[str] = unm_events,
+            ) -> None:
+                del task_file
+                if q_val == 2:
+                    peer_ev.set()
+                    # Hold `explorer-2` until `explorer-1` finishes concluding unmeasured `#0`!
+                    await asyncio.wait_for(c0_ev.wait(), timeout=10.0)
+                events.append(f"study:{member.agent_name}")
+                write_private_text(member.workflow.target_profile_path, "# Unmeasured Profile\n")
+
+            async def unm_propose(
+                member: ExplorerAgent,
+                feedback: str | None,
+                req_parent: str | None,
+                *,
+                events: list[str] = unm_events,
+            ) -> str | None:
+                del feedback, req_parent
+                events.append(f"propose:{member.agent_name}")
+                member.workflow.stop_requested.set()
+                return None
+
+            async def unm_conclude(
+                slot_arg: Any,
+                item_id_arg: str,
+                *,
+                initial_feedback: str | None = None,
+                wf_ref: TaskDefaultWorkflow = unm_wf,
+                c0_ev: asyncio.Event = unm_concluded_0,
+                events: list[str] = unm_events,
+            ) -> Any:
+                del initial_feedback
+                events.append(f"conclude:{slot_arg.explorer_name}:{item_id_arg}")
+                wf_ref.exploration.mark_baseline_settled()
+                c0_ev.set()
+                return NewExplorationRound()
+
+            unm_wf.exploration.conclude_item = unm_conclude  # type: ignore[method-assign]
+            wire_wave0_agents(
+                unm_wf, on_prepare=unm_prepare, on_study=unm_study, on_propose=unm_propose
+            )
+            try:
+                await asyncio.wait_for(unm_wf.exploration.run(), timeout=20.0)
+                if unm_quota == 1:
+                    expected_q1 = [
+                        "prepare:explorer-1",
+                        "conclude:explorer-1:0",
+                        "study:explorer-1",
+                        "propose:explorer-1",
+                    ]
+                    if unm_events != expected_q1 or not unm_wf.has_target_profile():
+                        raise AssertionError(
+                            f"Unexpected unmeasured quota=1 sequence: {unm_events}"
+                        )
+                else:
+                    if (
+                        "conclude:explorer-1:0" not in unm_events
+                        or "study:explorer-2" not in unm_events
+                        or unm_events.index("conclude:explorer-1:0")
+                        > unm_events.index("study:explorer-2")
+                        or not unm_wf.has_target_profile()
+                    ):
+                        raise AssertionError(
+                            f"Expected unmeasured quota=2 `#0` conclusion without blocking on `explorer-2`: {unm_events}"
+                        )
+                # Omitting `Experimenter` from `agent_team.roles` must NOT block foundation Watchdog review once Wave 1 exists!
+                unm_wf.stop_requested.clear()
+                unm_wf.exploration_pool.add(
+                    ExplorationItem(
+                        name="Unmeasured Wave-1 Cand",
+                        description="First Wave-1 node on Experimenter-free task",
+                        parent_exploration_ids=["0"],
+                    ),
+                    task_revision_number=1,
+                )
+                unm_wf.maybe_request_foundation_watchdog_review()
+                if not unm_wf.watchdog_foundation_audited:
+                    raise AssertionError(
+                        f"Expected foundation Watchdog review to fire when `Experimenter` is omitted (quota={unm_quota})."
+                    )
+            finally:
+                unm_concluded_0.set()
+                await cleanup_wave0_wf(unm_wf)
+
+    async def run_parallel_resilience_and_resume_checks(
+        root: Path, cache: Path, git_base: Path
+    ) -> None:
+        # 2a. Non-writing `study_framework` never causes retry storm and leaves `explorer-2.round_started_at is None`.
+        nowrite_wf, _ = await build_wave0_wf(root, cache, "no-write-no-storm", explorer_quota=2)
+        nowrite_calls: list[str] = []
+
+        async def nw_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            await register_baseline_item(member, git_base)
+
+        async def nw_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            nowrite_calls.append(member.agent_name)
+
+        wire_wave0_agents(nowrite_wf, on_prepare=nw_prepare, on_study=nw_study)
+        try:
+            async with asyncio.TaskGroup() as nw_tg:
+                await asyncio.wait_for(
+                    initialize_explorers(nowrite_wf.exploration, nw_tg), timeout=20.0
+                )
+            peer_sl = nowrite_wf.exploration.slots["explorer-2"]
+            lead_sl = nowrite_wf.exploration.slots["explorer-1"]
+            st_sel = await prepare_target_profile_before_step(
+                nowrite_wf.exploration, lead_sl, allow_over_quota=False
+            )
+            if (
+                nowrite_calls != ["explorer-2"]
+                or peer_sl.round_started_at is not None
+                or st_sel != "ready"
+                or not nowrite_wf.exploration.target_profile.attempted
+            ):
+                raise AssertionError(
+                    f"Unexpected non-writing Wave-0 behavior: calls={nowrite_calls}, "
+                    f"round_started_at={peer_sl.round_started_at!r}, st={st_sel!r}"
+                )
+        finally:
+            await cleanup_wave0_wf(nowrite_wf)
+
+        # 2b. Peer transient errors and `quota 2 -> 1` / `2 -> 0` drops recover cleanly on `explorer-1`.
+        for fault_mode in (
+            "peer_transient_study",
+            "peer_transient_start",
+            "quota_shrink_to_1",
+            "quota_drop_to_0",
+        ):
+            res_wf, res_roles = await build_wave0_wf(root, cache, f"res-{fault_mode}")
+            peer_hit = asyncio.Event()
+            study_calls: list[str] = []
+
+            async def res_start(
+                agent_obj: Any, *, mode: str = fault_mode, hit: asyncio.Event = peer_hit
+            ) -> None:
+                if (
+                    isinstance(agent_obj, ExplorerAgent)
+                    and mode == "peer_transient_start"
+                    and agent_obj.agent_name == "explorer-2"
+                ):
+                    hit.set()
+                    raise AgentTransientTurnError("transient peer start outage")
+
+            async def res_prepare(
+                member: ExplorerAgent,
+                *,
+                allow_reference_adoption: bool,
+                feedback: str | None,
+                mode: str = fault_mode,
+                wf_ref: TaskDefaultWorkflow = res_wf,
+                roles_ref: dict[str, list[AgentAllocation]] = res_roles,
+                hit: asyncio.Event = peer_hit,
+            ) -> None:
+                del allow_reference_adoption, feedback
+                if mode in ("quota_shrink_to_1", "quota_drop_to_0"):
+                    target_q = 1 if mode == "quota_shrink_to_1" else 0
+                    async with wf_ref.agent_scheduler.role_quota_update(
+                        {
+                            **roles_ref,
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="codex", model="gpt-5.4", effort="high", quota=target_q
+                                )
+                            ],
+                        }
+                    ):
+                        pass
+                    if mode == "quota_drop_to_0":
+                        await asyncio.sleep(0.05)
+                        if not wf_ref.exploration.slots["explorer-2"].dormant:
+                            raise AssertionError(
+                                "Expected 2 -> 0 drop to park `explorer-2` dormant."
+                            )
+                        async with wf_ref.agent_scheduler.role_quota_update(
+                            {
+                                **roles_ref,
+                                "Explorer": [
+                                    AgentAllocation(
+                                        harness="codex", model="gpt-5.4", effort="high", quota=1
+                                    )
+                                ],
+                            }
+                        ):
+                            pass
+                else:
+                    await asyncio.wait_for(hit.wait(), timeout=20.0)
+                await register_baseline_item(member, git_base)
+
+            async def res_study(
+                member: ExplorerAgent,
+                task_file: Path,
+                *,
+                mode: str = fault_mode,
+                calls: list[str] = study_calls,
+                hit: asyncio.Event = peer_hit,
+            ) -> None:
+                del task_file
+                calls.append(member.agent_name)
+                if mode == "peer_transient_study" and member.agent_name == "explorer-2":
+                    hit.set()
+                    raise AgentTransientTurnError("transient peer study outage")
+                write_private_text(member.workflow.target_profile_path, "# Fallback Profile\n")
+
+            async def res_propose(
+                member: ExplorerAgent, feedback: str | None, req_parent: str | None
+            ) -> str | None:
+                del feedback, req_parent
+                member.workflow.stop_requested.set()
+                return None
+
+            wire_wave0_agents(
+                res_wf,
+                on_start=res_start,
+                on_prepare=res_prepare,
+                on_study=res_study,
+                on_propose=res_propose,
+            )
+            try:
+                await asyncio.wait_for(res_wf.exploration.run(), timeout=20.0)
+                if (
+                    not res_wf.has_target_profile()
+                    or "explorer-1" not in study_calls
+                    or (
+                        fault_mode in ("quota_shrink_to_1", "quota_drop_to_0")
+                        and "explorer-2" in study_calls
+                    )
+                ):
+                    raise AssertionError(
+                        f"Wave-0 resilience failed ({fault_mode}): calls={study_calls}"
+                    )
+            finally:
+                await cleanup_wave0_wf(res_wf)
+
+        # 2c. `explorer-1` transient `prepare_baseline` retry AFTER `quota 2 -> 1` while `explorer-2`
+        # holds the sole slot mid-`study_framework` must NOT stall in `llm_step_gate` or `ensure_initial_slot`.
+        retry_wf, retry_roles = await build_wave0_wf(
+            root,
+            cache,
+            "baseline-retry-over-quota-while-peer-studies",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        retry_peer_in_study = asyncio.Event()
+        retry_baseline_done = asyncio.Event()
+        retry_attempts = 0
+
+        async def retry_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            nonlocal retry_attempts
+            retry_attempts += 1
+            if retry_attempts == 1:
+                await asyncio.wait_for(retry_peer_in_study.wait(), timeout=10.0)
+                async with retry_wf.agent_scheduler.role_quota_update(
+                    {
+                        **retry_roles,
+                        "Explorer": [
+                            AgentAllocation(
+                                harness="codex", model="gpt-5.4", effort="high", quota=1
+                            )
+                        ],
+                    }
+                ):
+                    pass
+                # Simulate failed lead runtime so retry exercises BOTH `ensure_initial_slot` & `llm_step_gate`.
+                member.state = AgentState.FAILED
+                raise AgentTransientTurnError("transient baseline error after 2->1 shrink")
+            await register_baseline_item(member, git_base, with_spec=True)
+            retry_baseline_done.set()
+
+        async def retry_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            retry_peer_in_study.set()
+            # Keep `explorer-2` holding `active_llm_step` & the sole scheduler slot until `#0` retries and succeeds!
+            await asyncio.wait_for(retry_baseline_done.wait(), timeout=10.0)
+            write_private_text(member.workflow.target_profile_path, "# Retry Profile\n")
+
+        async def retry_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            member.workflow.stop_requested.set()
+            return None
+
+        wire_wave0_agents(
+            retry_wf, on_prepare=retry_prepare, on_study=retry_study, on_propose=retry_propose
+        )
+        try:
+            await asyncio.wait_for(retry_wf.exploration.run(), timeout=20.0)
+            if (
+                retry_attempts != 2
+                or not retry_wf.exploration.baseline_initialized
+                or not retry_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected baseline retry to bypass `explorer-2` quota hold cleanly: attempts={retry_attempts}"
+                )
+        finally:
+            retry_baseline_done.set()
+            await cleanup_wave0_wf(retry_wf)
+
+        # 2d. `--reference` keeps `initial_reference_resolved` gated until rejected adoption falls back to Wave-0.
+        ref_fb_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "ref-fallback-parallel",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        ref_fb_wf.config.max_attempts = 1
+        ref_fb_dir = root / "dummy-ref-session"
+        ref_fb_dir.mkdir(parents=True, exist_ok=True)
+        ref_sess = ReferenceSession(name="dummy-ref", directory=ref_fb_dir)
+        ref_fb_wf.reference_sessions = (ref_sess,)
+        ref_fb_wf.initial_reference_resolved.clear()
+        resolved_during_adopt: list[bool] = []
+        ref_fb_events: list[str] = []
+        ref_fb_peer_started = asyncio.Event()
+
+        async def ref_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del feedback
+            if allow_reference_adoption:
+                resolved_during_adopt.append(member.workflow.initial_reference_resolved.is_set())
+                member.staged_reference_adoption = ReferenceAdoptionPlan(
+                    nodes=(),
+                    knowledge_sessions=(ref_sess,),
+                    rationale="test rejection fallback",
+                )
+                return
+            if not member.workflow.initial_reference_resolved.is_set():
+                raise AssertionError("Expected `initial_reference_resolved` set on fallback.")
+            await asyncio.wait_for(ref_fb_peer_started.wait(), timeout=10.0)
+            ref_fb_events.append(f"fallback_prepare:{member.agent_name}")
+            await register_baseline_item(member, git_base, with_spec=True)
+
+        async def ref_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            ref_fb_events.append(f"fallback_study:{member.agent_name}")
+            ref_fb_peer_started.set()
+            write_private_text(member.workflow.target_profile_path, "# Fallback Wave0 Profile\n")
+
+        assert ref_fb_wf.checker_sidecar is not None
+
+        async def reject_ref_adoption(*_args: Any, **_kwargs: Any) -> tuple[bool, str, str, str]:
+            return False, "incompatible baseline", "checker-1", "claude-opus-4-6"
+
+        ref_fb_wf.checker_sidecar.review_reference_adoption = reject_ref_adoption  # type: ignore[method-assign]
+        wire_wave0_agents(ref_fb_wf, on_prepare=ref_prepare, on_study=ref_study)
+        try:
+            async with asyncio.TaskGroup() as ref_tg:
+                await asyncio.wait_for(
+                    initialize_explorers(ref_fb_wf.exploration, ref_tg), timeout=20.0
+                )
+            if (
+                resolved_during_adopt != [False]
+                or not ref_fb_wf.initial_reference_resolved.is_set()
+                or "fallback_study:explorer-2" not in ref_fb_events
+                or "fallback_prepare:explorer-1" not in ref_fb_events
+                or not ref_fb_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected `--reference` fallback to gate adoption then launch parallel Wave-0: "
+                    f"during_adopt={resolved_during_adopt}, events={ref_fb_events}"
+                )
+        finally:
+            await cleanup_wave0_wf(ref_fb_wf)
+
+        # 2e. Mid-Wave-0 disk `checkpoint.json` persist + fresh-workflow resume with `Explorer` quota `2 -> 1`.
+        disk_wf, disk_roles = await build_wave0_wf(
+            root, cache, "disk-resume-mid-wave0", explorer_quota=2
+        )
+        disk_peer_entered = asyncio.Event()
+        disk_baseline_ready = asyncio.Event()
+
+        async def disk_p1_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            await asyncio.wait_for(disk_peer_entered.wait(), timeout=10.0)
+            await register_baseline_item(member, git_base, with_spec=True)
+            disk_baseline_ready.set()
+
+        async def disk_p1_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            disk_peer_entered.set()
+            await asyncio.wait_for(disk_baseline_ready.wait(), timeout=10.0)
+            member.workflow.save_checkpoint()
+            member.workflow.stop_requested.set()
+
+        wire_wave0_agents(disk_wf, on_prepare=disk_p1_prepare, on_study=disk_p1_study)
+        try:
+            await asyncio.wait_for(disk_wf.exploration.run(), timeout=20.0)
+            if disk_wf.has_target_profile() or not disk_wf.exploration.baseline_initialized:
+                raise AssertionError(
+                    "Expected mid-Wave-0 pause with `#0` initialized and profile absent."
+                )
+        finally:
+            await cleanup_wave0_wf(disk_wf)
+
+        resumed_wf, _ = await build_wave0_wf(
+            root, cache, "disk-resume-mid-wave0", explorer_quota=1, publish=False, resume=True
+        )
+        resumed_events: list[str] = []
+
+        async def disk_p2_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            resumed_events.append(f"study:{member.agent_name}")
+            write_private_text(member.workflow.target_profile_path, "# Resumed Quota-1 Profile\n")
+
+        async def disk_p2_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            resumed_events.append(f"propose:{member.agent_name}")
+            member.workflow.stop_requested.set()
+            return None
+
+        wire_wave0_agents(resumed_wf, on_study=disk_p2_study, on_propose=disk_p2_propose)
+        try:
+            resumed_wf.ensure_subflows_restored()
+            async with resumed_wf.agent_scheduler.role_quota_update(
+                {
+                    **disk_roles,
+                    "Explorer": [
+                        AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+                    ],
+                }
+            ):
+                pass
+            await asyncio.wait_for(resumed_wf.exploration.run(), timeout=20.0)
+            if (
+                not resumed_wf.has_target_profile()
+                or resumed_events != ["study:explorer-1", "propose:explorer-1"]
+                or not resumed_wf.exploration.slots["explorer-2"].dormant
+            ):
+                raise AssertionError(
+                    f"Expected mid-Wave-0 disk resume (2->1) to park `explorer-2` and finish on `explorer-1`: "
+                    f"events={resumed_events}, s2_dormant={resumed_wf.exploration.slots['explorer-2'].dormant}"
+                )
+        finally:
+            await cleanup_wave0_wf(resumed_wf)
+
+    async def run_taskgroup_and_failover_checks(root: Path, cache: Path, git_base: Path) -> None:
+        # 3a. Unrecoverable peer fault inside `ExplorationSubflow.run()` immediately cancels mid-turn `#0`.
+        tg_fault_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "taskgroup-immediate-cancel",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        lead_entered_prepare = asyncio.Event()
+        lead_was_cancelled = False
+
+        async def tg_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del member, allow_reference_adoption, feedback
+            nonlocal lead_was_cancelled
+            lead_entered_prepare.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                lead_was_cancelled = True
+                raise
+
+        async def tg_study(member: ExplorerAgent, task_file: Path) -> None:
+            del member, task_file
+            await asyncio.wait_for(lead_entered_prepare.wait(), timeout=10.0)
+            raise RuntimeError("fatal wave0 peer failure")
+
+        wire_wave0_agents(tg_fault_wf, on_prepare=tg_prepare, on_study=tg_study)
+        try:
+            tg_caught = False
+            try:
+                await asyncio.wait_for(tg_fault_wf.exploration.run(), timeout=20.0)
+            except* RuntimeError as tg_eg:
+                tg_caught = any("fatal wave0 peer failure" in str(err) for err in tg_eg.exceptions)
+            if not tg_caught or not lead_was_cancelled:
+                raise AssertionError(
+                    f"Expected TaskGroup immediate cancel and fault propagation: "
+                    f"caught={tg_caught}, cancelled={lead_was_cancelled}"
+                )
+        finally:
+            await cleanup_wave0_wf(tg_fault_wf)
+
+        # 3b. Multi-model `{M1: 2, M2: 1}` failover recovers both slots cleanly onto M2.
+        failover_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "wave0-multimodel-failover",
+            include_experimenter=False,
+            units={},
+            explorer_roles=[
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=2),
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+            ],
+        )
+        failover_models: list[str | None] = []
+
+        async def fo_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            failover_models.append(member.agent_runtime.agent_config.model)
+            if member.agent_runtime.agent_config.model == "gpt-5.4":
+                raise AgentQuotaExhaustedError("M1 quota exhausted on lead", agent=member)
+            await register_baseline_item(member, git_base, with_spec=True)
+
+        async def fo_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            if member.agent_runtime.agent_config.model == "gpt-5.4":
+                raise AgentQuotaExhaustedError("M1 quota exhausted on peer", agent=member)
+            write_private_text(member.workflow.target_profile_path, "# Failover Profile\n")
+
+        async def fo_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            member.workflow.stop_requested.set()
+            return None
+
+        wire_wave0_agents(
+            failover_wf, on_prepare=fo_prepare, on_study=fo_study, on_propose=fo_propose
+        )
+        try:
+            await asyncio.wait_for(failover_wf.exploration.run(), timeout=20.0)
+            if (
+                "claude-opus-4-6" not in failover_models
+                or not failover_wf.exploration.baseline_initialized
+                or not failover_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected multi-model Wave-0 failover onto M2: models={failover_models}"
+                )
+        finally:
+            await cleanup_wave0_wf(failover_wf)
+
+    async def run_live_concurrency_and_pause_checks(
+        root: Path, cache: Path, git_base: Path
+    ) -> None:
+        # 4a. Live concurrency transitions through real `ExplorationSubflow.run()`:
+        # `quota_shrink` (3->2), `overlay_cap` (3->2), `p1_conclude_and_q0_park`, and
+        # `dormant_p1_wake_while_peer_studies` (`quota 2 -> 1` parks `explorer-1`, then `#0` wakes it
+        # without `preclaim_poised_slot_queues` misattributing `#0` to studying `explorer-2`).
+        for shrink_mode in (
+            "quota_shrink",
+            "overlay_cap",
+            "p1_conclude_and_q0_park",
+            "dormant_p1_wake_while_peer_studies",
+        ):
+            conc_wf, conc_roles = await build_wave0_wf(
+                root,
+                cache,
+                f"live-conc-{shrink_mode}",
+                explorer_quota=3 if shrink_mode in ("quota_shrink", "overlay_cap") else 2,
+                include_experimenter=False,
+                units={},
+            )
+            peer_release = asyncio.Event()
+            peer_in_start = asyncio.Event()
+            peer_in_study = asyncio.Event()
+            conc_studied: list[str] = []
+            conc_concluded: list[str] = []
+
+            async def conc_start(
+                agent_obj: Any,
+                *,
+                mode: str = shrink_mode,
+                in_start: asyncio.Event = peer_in_start,
+                rel: asyncio.Event = peer_release,
+            ) -> None:
+                if (
+                    isinstance(agent_obj, ExplorerAgent)
+                    and mode in ("quota_shrink", "overlay_cap")
+                    and agent_obj.agent_name == "explorer-2"
+                ):
+                    in_start.set()
+                    await rel.wait()
+
+            async def conc_prepare(
+                member: ExplorerAgent,
+                *,
+                allow_reference_adoption: bool,
+                feedback: str | None,
+                mode: str = shrink_mode,
+                in_start: asyncio.Event = peer_in_start,
+                in_study: asyncio.Event = peer_in_study,
+            ) -> None:
+                del allow_reference_adoption, feedback
+                if mode in ("quota_shrink", "overlay_cap"):
+                    await asyncio.wait_for(in_start.wait(), timeout=10.0)
+                else:
+                    await asyncio.wait_for(in_study.wait(), timeout=10.0)
+                await register_baseline_item(member, git_base, with_spec=True)
+
+            async def conc_study(
+                member: ExplorerAgent,
+                task_file: Path,
+                *,
+                mode: str = shrink_mode,
+                in_study: asyncio.Event = peer_in_study,
+                rel: asyncio.Event = peer_release,
+                out: list[str] = conc_studied,
+            ) -> None:
+                del task_file
+                if mode in ("p1_conclude_and_q0_park", "dormant_p1_wake_while_peer_studies"):
+                    in_study.set()
+                    await rel.wait()
+                out.append(member.agent_name)
+                write_private_text(member.workflow.target_profile_path, "# Concurrent Profile\n")
+
+            async def conc_propose(
+                member: ExplorerAgent, feedback: str | None, req_parent: str | None
+            ) -> str | None:
+                del feedback, req_parent
+                member.workflow.stop_requested.set()
+                return None
+
+            async def conc_conclude(
+                slot_arg: Any,
+                item_id_arg: str,
+                *,
+                initial_feedback: str | None = None,
+                out: list[str] = conc_concluded,
+                wf_ref: TaskDefaultWorkflow = conc_wf,
+            ) -> Any:
+                del slot_arg, initial_feedback
+                out.append(item_id_arg)
+                wf_ref.exploration.mark_baseline_settled()
+                return NewExplorationRound()
+
+            wire_wave0_agents(
+                conc_wf,
+                on_start=conc_start,
+                on_prepare=conc_prepare,
+                on_study=conc_study,
+                on_propose=conc_propose,
+            )
+            conc_wf.exploration.conclude_item = conc_conclude  # type: ignore[method-assign]
+            run_task = asyncio.create_task(conc_wf.exploration.run())
+            try:
+                if shrink_mode in ("quota_shrink", "overlay_cap"):
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while "explorer-3" not in conc_wf.exploration.slots:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `explorer-3` spawned at quota=3.")
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.05)
+                    if shrink_mode == "quota_shrink":
+                        async with conc_wf.agent_scheduler.role_quota_update(
+                            {
+                                **conc_roles,
+                                "Explorer": [
+                                    AgentAllocation(
+                                        harness="codex", model="gpt-5.4", effort="high", quota=2
+                                    )
+                                ],
+                            }
+                        ):
+                            pass
+                    else:
+                        conc_wf.explorer_quota_cap = 2
+                        conc_wf.exploration.wake_dispatcher()
+                    peer_release.set()
+                    await asyncio.wait_for(run_task, timeout=15.0)
+                    s1_d = conc_wf.exploration.slots["explorer-1"].dormant
+                    s3_d = conc_wf.exploration.slots["explorer-3"].dormant
+                    if (
+                        conc_studied != ["explorer-2"]
+                        or not conc_wf.has_target_profile()
+                        or (s1_d == s3_d)
+                    ):
+                        raise AssertionError(
+                            f"Expected 3->2 ({shrink_mode}) to park one waiter and unblock `explorer-2`: "
+                            f"studied={conc_studied}, dormant={(s1_d, s3_d)}"
+                        )
+                elif shrink_mode == "dormant_p1_wake_while_peer_studies":
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not conc_wf.exploration.baseline_initialized:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `#0` initialized.")
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.05)
+                    # Shrink `2 -> 1` so `explorer-1` parks dormant while `explorer-2` stays mid-`study_framework`.
+                    async with conc_wf.agent_scheduler.role_quota_update(
+                        {
+                            **conc_roles,
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="codex", model="gpt-5.4", effort="high", quota=1
+                                )
+                            ],
+                        }
+                    ):
+                        pass
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not conc_wf.exploration.slots["explorer-1"].dormant:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `explorer-1` parked dormant after 2->1.")
+                        await asyncio.sleep(0.02)
+                    ex1_ref = conc_wf.exploration.slots["explorer-1"].explorer
+                    assert ex1_ref is not None
+                    if (
+                        not conc_wf.exploration.slots["explorer-2"].studying_target_profile
+                        or "explorer-2" in conc_wf.exploration.selecting_peer_names(exclude=ex1_ref)
+                    ):
+                        raise AssertionError(
+                            "Expected `studying_target_profile` set and `explorer-2` excluded from `selecting_peer_names`."
+                        )
+                    conc_wf.exploration.enqueue_ready_conclusion("0")
+                    conc_wf.exploration.wake_dispatcher()
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while "0" not in conc_concluded:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError(
+                                "Expected dormant `explorer-1` to wake over-quota for `#0` while `explorer-2` studies."
+                            )
+                        await asyncio.sleep(0.02)
+                    conc_wf.stop_requested.set()
+                    peer_release.set()
+                    await asyncio.wait_for(run_task, timeout=15.0)
+                else:
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not conc_wf.exploration.baseline_initialized:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `#0` initialized.")
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.05)
+                    ex1_before = conc_wf.exploration.slots["explorer-1"].explorer
+                    assert ex1_before is not None
+                    conc_wf.exploration.enqueue_ready_conclusion("0")
+                    conc_wf.exploration.wake_dispatcher()
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while "0" not in conc_concluded:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError(
+                                "Expected Priority-1 `#0` conclusion while profile still running."
+                            )
+                        await asyncio.sleep(0.02)
+                    await asyncio.sleep(0.05)
+                    async with conc_wf.agent_scheduler.role_quota_update(
+                        {
+                            **conc_roles,
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="codex", model="gpt-5.4", effort="high", quota=0
+                                )
+                            ],
+                        }
+                    ):
+                        pass
+                    deadline = asyncio.get_running_loop().time() + 10.0
+                    while not conc_wf.exploration.slots["explorer-1"].dormant:
+                        if asyncio.get_running_loop().time() > deadline:
+                            raise AssertionError("Expected `explorer-1` parked dormant at quota=0.")
+                        await asyncio.sleep(0.02)
+                    s1_after = conc_wf.exploration.slots["explorer-1"]
+                    if (
+                        s1_after.explorer is not ex1_before
+                        or ex1_before.agent_runtime.closed
+                        or ex1_before not in conc_wf.agent_scheduler.dormant_agents
+                        or conc_wf.exploration.target_profile.done.is_set()
+                    ):
+                        raise AssertionError(
+                            f"Expected quota=0 pause to preserve warm `explorer-1` in place: "
+                            f"same={s1_after.explorer is ex1_before}, closed={ex1_before.agent_runtime.closed}"
+                        )
+                    conc_wf.stop_requested.set()
+                    peer_release.set()
+                    await asyncio.wait_for(run_task, timeout=15.0)
+            finally:
+                peer_release.set()
+                if not run_task.done():
+                    run_task.cancel()
+                    with suppress(BaseException):
+                        await run_task
+                await cleanup_wave0_wf(conc_wf)
+
+        # 4b. Wave-1 `2 -> 1` surplus start abort when `explorer-1` waits in `drive_item(allow_over_quota=True)`:
+        w1_wf, w1_roles = await build_wave0_wf(
+            root,
+            cache,
+            "wave1-surplus-start-no-deadlock",
+            explorer_quota=2,
+            include_experimenter=False,
+            units={},
+        )
+        w1_wf.exploration.baseline_initialized = True
+        w1_peer_in_start = asyncio.Event()
+        w1_peer_gate = asyncio.Event()
+        w1_studied: list[str] = []
+
+        async def w1_start(agent_obj: Any) -> None:
+            if isinstance(agent_obj, ExplorerAgent) and agent_obj.agent_name == "explorer-2":
+                w1_peer_in_start.set()
+                await w1_peer_gate.wait()
+
+        async def w1_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            w1_studied.append(member.agent_name)
+            write_private_text(member.workflow.target_profile_path, "# Wave-1 Takeover Profile\n")
+
+        wire_wave0_agents(w1_wf, on_start=w1_start, on_study=w1_study)
+        try:
+            w1_s1 = w1_wf.exploration.slot("explorer-1")
+            w1_s2 = w1_wf.exploration.slot("explorer-2")
+            assert await w1_wf.exploration.ensure_slot_explorer(w1_s1) is not None
+            peer_w1 = asyncio.create_task(
+                prepare_target_profile_before_step(w1_wf.exploration, w1_s2, allow_over_quota=False)
+            )
+            await asyncio.wait_for(w1_peer_in_start.wait(), timeout=10.0)
+            lead_w1 = asyncio.create_task(
+                prepare_target_profile_before_step(w1_wf.exploration, w1_s1, allow_over_quota=True)
+            )
+            await asyncio.sleep(0.05)
+            async with w1_wf.agent_scheduler.role_quota_update(
+                {
+                    **w1_roles,
+                    "Explorer": [
+                        AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+                    ],
+                }
+            ):
+                pass
+            peer_res, lead_res = await asyncio.wait_for(
+                asyncio.gather(peer_w1, lead_w1), timeout=10.0
+            )
+            if (
+                peer_res != "yielded"
+                or lead_res != "yielded"
+                or w1_studied != ["explorer-1"]
+                or not w1_wf.has_target_profile()
+            ):
+                raise AssertionError(
+                    f"Expected surplus `explorer-2` abort mid-start so `explorer-1` finishes study: "
+                    f"res={(peer_res, lead_res)}, studied={w1_studied}"
+                )
+            # Holding `TargetProfileBarrier` while waiting inside `llm_step_gate` must abort & release
+            # immediately if `Explorer` quota drops to `0` (never stranding `target_profile.done` cleared).
+            w1_wf.target_profile_path.unlink(missing_ok=True)
+            w1_wf.exploration.target_profile.attempted = False
+            w1_s2.dormant = True
+            w1_s2.active_llm_step = True
+            try:
+                gate_task = asyncio.create_task(
+                    prepare_target_profile_before_step(
+                        w1_wf.exploration, w1_s1, allow_over_quota=False
+                    )
+                )
+                await asyncio.sleep(0.05)
+                if w1_wf.exploration.target_profile.done.is_set():
+                    raise AssertionError(
+                        "Expected `explorer-1` waiting in `llm_step_gate` while holding `TargetProfileBarrier`."
+                    )
+                async with w1_wf.agent_scheduler.role_quota_update(
+                    {
+                        **w1_roles,
+                        "Explorer": [
+                            AgentAllocation(
+                                harness="codex", model="gpt-5.4", effort="high", quota=0
+                            )
+                        ],
+                    }
+                ):
+                    pass
+                gate_res = await asyncio.wait_for(gate_task, timeout=10.0)
+                if (
+                    gate_res != "yielded"
+                    or not w1_wf.exploration.target_profile.done.is_set()
+                    or w1_wf.exploration.target_profile.attempted
+                    or w1_s1.studying_target_profile
+                ):
+                    raise AssertionError(
+                        f"Expected quota=0 during `llm_step_gate` wait to release `TargetProfileBarrier`: "
+                        f"res={gate_res!r}, done={w1_wf.exploration.target_profile.done.is_set()}, "
+                        f"attempted={w1_wf.exploration.target_profile.attempted}"
+                    )
+            finally:
+                w1_s2.active_llm_step = False
+        finally:
+            w1_peer_gate.set()
+            await cleanup_wave0_wf(w1_wf)
+
+        # 4c. `ExperimentSubflow.run()` exits cleanly after 1 start on resumable pause without spinning:
+        exp_pause_wf, _ = await build_wave0_wf(
+            root, cache, "exp-resumable-pause-no-spin", explorer_quota=1, include_experimenter=True
+        )
+        exp_pause_wf.initial_reference_resolved.set()
+        exp_start_calls = 0
+
+        async def exp_pause_start(agent_obj: Any) -> None:
+            nonlocal exp_start_calls
+            if isinstance(agent_obj, ExperimenterAgent):
+                exp_start_calls += 1
+
+        async def exp_pause_study(member: ExperimenterAgent, task_file: Path) -> None:
+            del task_file
+            member.workflow.stop_requested.set()
+
+        wire_wave0_agents(exp_pause_wf, on_start=exp_pause_start, on_exp_study=exp_pause_study)
+        try:
+            await asyncio.wait_for(exp_pause_wf.experiments.run(), timeout=10.0)
+            if exp_pause_wf.task.should_stop or exp_start_calls != 1:
+                raise AssertionError(
+                    f"Expected `ExperimentSubflow.run()` to exit cleanly on resumable pause: "
+                    f"starts={exp_start_calls}, should_stop={exp_pause_wf.task.should_stop}"
+                )
+        finally:
+            await cleanup_wave0_wf(exp_pause_wf)
+
+    async def run_budget_accounting_and_alias_checks(root: Path, cache: Path) -> None:
+        # 5a. Persisted & in-memory `"claude_code"` / `"agy"` alias normalization across `usage.json`,
+        # `format_budget_brief_line()`, `pace_telemetry()`, `budget_status()`, and unpriced->priced reclassification.
+        acct_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "budget-acct-and-reclassify",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+            token_budget=100_000,
+            cost_budget=10.0,
+            harness_budgets={
+                "claude": HarnessBudget(token_budget=50_000, cost_budget=5.0),
+                "agy": HarnessBudget(token_budget=30_000),
+                "antigravity": HarnessBudget(token_budget=20_000),
+            },
+        )
+        try:
+            alias_summary = SessionUsageSummary(
+                total=TokenUsage(
+                    turns=3, input_tokens=12_000, output_tokens=3_000, unpriced_tokens=15_000
+                ),
+                by_harness={
+                    "claude_code": TokenUsage(
+                        turns=2, input_tokens=8_000, output_tokens=2_000, unpriced_tokens=10_000
+                    ),
+                    "agy": TokenUsage(
+                        turns=1, input_tokens=4_000, output_tokens=1_000, unpriced_tokens=5_000
+                    ),
+                },
+            )
+            save_session_usage(acct_wf.session_directory, alias_summary)
+            saved_reloaded = read_saved_session_usage(acct_wf.session_directory)
+            brief_from_memory = format_budget_brief_line(
+                acct_wf.session_directory,
+                pool=acct_wf.exploration_pool,
+                usage=alias_summary,
+                is_zh=False,
+            )
+            brief_from_disk = format_budget_brief_line(
+                acct_wf.session_directory,
+                pool=acct_wf.exploration_pool,
+                usage=saved_reloaded,
+                is_zh=False,
+            )
+            reloaded_task = Task(acct_wf.session_directory, auto_start_clock=False)
+            acct_wf.task = reloaded_task
+            acct_wf.cached_usage_summary = alias_summary
+            unpriced_bs = reloaded_task.budget_status()
+            unpriced_pace = acct_wf.pace_telemetry()
+            hb_pace = (unpriced_pace or {}).get("harness_budgets")
+            if (
+                saved_reloaded is None
+                or set(saved_reloaded.by_harness) != {"antigravity", "claude"}
+                or brief_from_memory is None
+                or "claude: tokens remaining 40.0K / 50.0K" not in brief_from_memory
+                or "antigravity: tokens remaining 15.0K / 20.0K" not in brief_from_memory
+                or brief_from_disk != brief_from_memory
+                or set(reloaded_task.by_harness_usage) != {"antigravity", "claude"}
+                or unpriced_bs is None
+                or "remaining_cost_usd" in unpriced_bs
+                or unpriced_pace is None
+                or "cost_remaining_usd" in unpriced_pace
+                or not isinstance(hb_pace, dict)
+                or hb_pace["claude"]["tokens_remaining"] != "40.0K"
+                or hb_pace["antigravity"]["tokens_remaining"] != "15.0K"
+                or "cost_remaining_usd" in hb_pace["claude"]
+            ):
+                raise AssertionError(
+                    f"Alias normalization or unpriced cost accounting failed: "
+                    f"brief={brief_from_memory!r}, bs={unpriced_bs}, pace={unpriced_pace}"
+                )
+            # Reclassify all 15K tokens from unpriced -> priced ($0.05) mid-session: `partial_cost` must clear!
+            acct_wf.cached_usage_summary = None
+            reloaded_task.sync_usage(
+                total_tokens=15_000,
+                cost_usd=0.05,
+                by_harness={
+                    "claude": TokenUsage(
+                        turns=2,
+                        input_tokens=8_000,
+                        output_tokens=2_000,
+                        cost_usd=0.05,
+                        priced_tokens=10_000,
+                        unpriced_tokens=0,
+                    ),
+                    "antigravity": TokenUsage(
+                        turns=1,
+                        input_tokens=4_000,
+                        output_tokens=1_000,
+                        priced_tokens=5_000,
+                        unpriced_tokens=0,
+                    ),
+                },
+                priced_tokens=15_000,
+                unpriced_tokens=0,
+            )
+            # Flat-total -> category-split reclassification at equal total tokens must NOT inflate total or keep partial_cost!
+            flat_to_split = TokenUsage(input_tokens=1_000, unpriced_tokens=1_000).merge_max(
+                TokenUsage(input_tokens=800, output_tokens=200, priced_tokens=1_000, cost_usd=0.01)
+            )
+            if (
+                flat_to_split.total_tokens != 1_000
+                or flat_to_split.priced_tokens != 1_000
+                or flat_to_split.unpriced_tokens != 0
+            ):
+                raise AssertionError(
+                    f"Expected flat->split merge_max to preserve exact total and clear unpriced: {flat_to_split}"
+                )
+            # Equal-token stale zero-metadata sync must NOT drop priced/cost fields.
+            reloaded_task.sync_usage(
+                total_tokens=15_000,
+                cost_usd=0.0,
+                by_harness={
+                    "claude": TokenUsage(turns=2, input_tokens=8_000, output_tokens=2_000),
+                },
+            )
+            reclass_bs = reloaded_task.budget_status()
+            reclass_pace = acct_wf.pace_telemetry()
+            if (
+                reloaded_task.used_unpriced_tokens != 0
+                or reloaded_task.by_harness_usage["claude"].unpriced_tokens != 0
+                or reloaded_task.by_harness_usage["claude"].priced_tokens != 10_000
+                or reclass_bs is None
+                or reclass_bs.get("partial_cost")
+                or reclass_bs.get("remaining_cost_usd") != 9.95
+                or reclass_pace is None
+                or reclass_pace.get("session_cost_usd") != "$0.05"
+                or reclass_pace.get("cost_remaining_usd") != "$9.95"
+            ):
+                raise AssertionError(
+                    f"Expected unpriced->priced reclassification to unlatch partial_cost cleanly: "
+                    f"task_unpriced={reloaded_task.used_unpriced_tokens}, bs={reclass_bs}, pace={reclass_pace}"
+                )
+            # Sibling consumers of `harness_budgets` aliases: `with_standby_harness_allocations` must accept
+            # `"claude_code"` without `ValueError`, and `extend_paused_session_budget` must merge colliding
+            # `{"antigravity": 20_000, "agy": 20_001}` aliases cleanly onto canonical `"antigravity"`.
+            from forersi.ui.tui.work_progress.pause_recovery import extend_paused_session_budget
+
+            async def fake_standby_targets() -> tuple[tuple[str, str, str], ...]:
+                return (("claude", "claude-opus-4-6", "claude-sonnet-4-6"),)
+
+            orig_standby = acct_wf.resolve_standby_harness_targets
+            acct_wf.resolve_standby_harness_targets = fake_standby_targets  # type: ignore[method-assign]
+            try:
+                assert acct_wf.task.current_task is not None
+                alias_constraints = (
+                    acct_wf.task.current_task.task_submission.constraints.model_copy(
+                        update={
+                            "harness_budgets": {
+                                "claude_code": HarnessBudget(token_budget=50_000, cost_budget=5.0),
+                                "antigravity": HarnessBudget(token_budget=20_000),
+                                "agy": HarnessBudget(token_budget=20_001),
+                            }
+                        }
+                    )
+                )
+                standby_roles = await acct_wf.with_standby_harness_allocations(
+                    acct_wf.task.current_task.task_submission.agent_team.roles,
+                    constraints=alias_constraints,
+                )
+                if not any(
+                    a.harness == "claude" and a.quota == 0
+                    for a in standby_roles.get("Explorer", ())
+                ):
+                    raise AssertionError(
+                        f"Expected `with_standby_harness_allocations` to handle `claude_code` alias: {standby_roles}"
+                    )
+                if (
+                    alias_constraints.normalized_harness_budgets()["antigravity"].token_budget
+                    != 20_000
+                ):
+                    raise AssertionError(
+                        f"Expected reversed alias collision to keep tighter 20_000 cap: "
+                        f"{alias_constraints.normalized_harness_budgets()}"
+                    )
+                acct_wf.task.publish_task(
+                    acct_wf.task.current_task.task_submission.model_copy(
+                        update={"constraints": alias_constraints}
+                    )
+                )
+                agy_hit_usage = SessionUsageSummary(
+                    total=TokenUsage(
+                        turns=2, input_tokens=20_000, priced_tokens=20_000, cost_usd=0.05
+                    ),
+                    by_harness={
+                        "agy": TokenUsage(
+                            turns=2, input_tokens=20_000, priced_tokens=20_000, cost_usd=0.05
+                        )
+                    },
+                )
+                save_session_usage(acct_wf.session_directory, agy_hit_usage)
+                ext_err = await extend_paused_session_budget(
+                    acct_wf.session_directory,
+                    diagnostic_kind="budget",
+                    viewed_directory=acct_wf.session_directory,
+                    viewed_usage=agy_hit_usage,
+                )
+                ext_task = Task(acct_wf.session_directory, auto_start_clock=False)
+                assert ext_task.current_task is not None
+                ext_hb = ext_task.current_task.task_submission.constraints.harness_budgets
+                if (
+                    ext_err is not None
+                    or set(ext_hb) != {"antigravity", "claude"}
+                    or ext_hb["antigravity"].token_budget is None
+                    or ext_hb["antigravity"].token_budget <= 20_001
+                ):
+                    raise AssertionError(
+                        f"Expected `extend_paused_session_budget` to collapse and extend colliding alias caps: "
+                        f"err={ext_err!r}, hb={ext_hb}"
+                    )
+            finally:
+                acct_wf.resolve_standby_harness_targets = orig_standby  # type: ignore[method-assign]
+        finally:
+            await cleanup_wave0_wf(acct_wf)
+
+        # 5b. `$0.00`-priced total without `by_harness`, plus `harness_unpriced` folding when top-level unpriced=0.
+        free_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "free-tier-priced-no-harness",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+            cost_budget=5.0,
+        )
+        try:
+            free_wf.task.sync_usage(total_tokens=5_000, cost_usd=0.0, priced_tokens=5_000)
+            free_bs = free_wf.task.budget_status()
+            free_pace = free_wf.pace_telemetry()
+            if (
+                free_bs is None
+                or free_bs.get("remaining_cost_usd") != 5.0
+                or free_pace is None
+                or free_pace.get("cost_remaining_usd") != "$5.00"
+            ):
+                raise AssertionError(
+                    f"Expected $0.00-priced total without by_harness to report remaining cost: "
+                    f"bs={free_bs}, pace={free_pace}"
+                )
+            free_wf.task.sync_usage(
+                total_tokens=6_000,
+                cost_usd=0.0,
+                by_harness={
+                    "codex": TokenUsage(turns=1, input_tokens=1_000, unpriced_tokens=1_000)
+                },
+            )
+            if free_wf.task.used_unpriced_tokens != 1_000:
+                raise AssertionError(
+                    f"Expected harness unpriced tokens folded into `Task.used_unpriced_tokens`: "
+                    f"{free_wf.task.used_unpriced_tokens}"
+                )
+        finally:
+            await cleanup_wave0_wf(free_wf)
+
+        # 5c. `RsiDefaultWorkflow.on_usage_updated()` sums outer `"claude"` (1,000) + inner `"claude_code"` (500)
+        # into canonical `"claude"` == 1,500 (never under-counting via `max(1000, 500)`) and propagates unpriced tokens.
+        rsi_wf = RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            root / "rsi-alias-sum-outer",
+            cache_directory=cache,
+        )
+        inner_dir = root / "rsi-alias-sum-inner"
+        inner_dir.mkdir(parents=True, exist_ok=True)
+        save_session_usage(
+            inner_dir,
+            SessionUsageSummary(
+                total=TokenUsage(turns=2, input_tokens=400, output_tokens=100, unpriced_tokens=500),
+                by_harness={
+                    "claude_code": TokenUsage(
+                        turns=2, input_tokens=400, output_tokens=100, unpriced_tokens=500
+                    )
+                },
+            ),
+        )
+        rsi_wf.checkpoint.managed_inner_sessions.append(inner_dir.name)
+        rsi_wf.on_usage_updated(
+            SessionUsageSummary(
+                total=TokenUsage(
+                    turns=1, input_tokens=800, output_tokens=200, priced_tokens=1_000, cost_usd=0.02
+                ),
+                by_harness={
+                    "claude": TokenUsage(
+                        turns=1,
+                        input_tokens=800,
+                        output_tokens=200,
+                        priced_tokens=1_000,
+                        cost_usd=0.02,
+                    )
+                },
+            )
+        )
+        claude_sum = rsi_wf.task.by_harness_usage.get("claude")
+        if (
+            rsi_wf.task.used_tokens != 1_500
+            or rsi_wf.task.used_priced_tokens != 1_000
+            or rsi_wf.task.used_unpriced_tokens != 500
+            or set(rsi_wf.task.by_harness_usage) != {"claude"}
+            or claude_sum is None
+            or claude_sum.total_tokens != 1_500
+            or claude_sum.priced_tokens != 1_000
+            or claude_sum.unpriced_tokens != 500
+        ):
+            raise AssertionError(
+                f"Expected RSI outer `claude` + inner `claude_code` summed to 1,500: "
+                f"used={rsi_wf.task.used_tokens}, priced={rsi_wf.task.used_priced_tokens}, "
+                f"unpriced={rsi_wf.task.used_unpriced_tokens}, by_harness={rsi_wf.task.by_harness_usage}"
+            )
+
+    async def run_concurrent_wave0_runbook_and_profile_checks(
+        root: Path, cache: Path, git_base: Path
+    ) -> None:
+        # 6a. Concurrent `exploration.run()` + `experiments.run()` with `Explorer quota == 1`:
+        # `explorer-1` registers `#0` AND overlaps `target_profile.md` concurrently while
+        # `experimenter-1` holds `runbook_study_in_progress == True`, then waits before
+        # `propose_direction` until `experiment_runbook.md` finishes (never serializing profile
+        # behind runbook and never entering Wave-1 before runbook finishes).
+        q1_conc_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "concurrent-q1-profile-and-runbook",
+            explorer_quota=1,
+            include_experimenter=True,
+        )
+        q1_conc_wf.checker_sidecar = None
+        exp_in_runbook = asyncio.Event()
+        ex_in_profile = asyncio.Event()
+        release_runbook = asyncio.Event()
+        q1_conc_events: list[str] = []
+
+        async def q1c_prepare(
+            member: ExplorerAgent, *, allow_reference_adoption: bool, feedback: str | None
+        ) -> None:
+            del allow_reference_adoption, feedback
+            q1_conc_events.append("prepare")
+            await register_baseline_item(member, git_base, with_spec=True)
+
+        async def q1c_study(member: ExplorerAgent, task_file: Path) -> None:
+            del task_file
+            await asyncio.wait_for(exp_in_runbook.wait(), timeout=10.0)
+            q1_conc_events.append("profile_start_during_runbook")
+            ex_in_profile.set()
+            write_private_text(member.workflow.target_profile_path, "# Overlap Profile\n")
+
+        async def q1c_propose(
+            member: ExplorerAgent, feedback: str | None, req_parent: str | None
+        ) -> str | None:
+            del feedback, req_parent
+            if not member.workflow.has_experiment_runbook():
+                raise AssertionError(
+                    "Wave-1 `propose_direction` started before `experiment_runbook.md`!"
+                )
+            q1_conc_events.append("propose_after_both")
+            member.workflow.stop_requested.set()
+            return None
+
+        async def q1c_exp_study(member: ExperimenterAgent, task_file: Path) -> None:
+            del task_file
+            exp_in_runbook.set()
+            # Keep `runbook_study_in_progress == True` until `explorer-1` runs `target_profile.md`!
+            await asyncio.wait_for(ex_in_profile.wait(), timeout=10.0)
+            await asyncio.sleep(0.05)
+            write_private_text(member.workflow.runbook_path, "# Overlap Runbook\n")
+            q1_conc_events.append("runbook_done")
+            release_runbook.set()
+
+        async def q1c_noop_menu(*_args: Any, **_kwargs: Any) -> None:
+            await q1_conc_wf.stop_requested.wait()
+
+        q1_conc_wf.experiments.select_and_measure_menu = q1c_noop_menu  # type: ignore[method-assign]
+        wire_wave0_agents(
+            q1_conc_wf,
+            on_prepare=q1c_prepare,
+            on_study=q1c_study,
+            on_propose=q1c_propose,
+            on_exp_study=q1c_exp_study,
+        )
+        try:
+
+            async def run_both_q1c() -> None:
+                async with asyncio.TaskGroup() as tg:
+                    tg.create_task(q1_conc_wf.exploration.run())
+                    tg.create_task(q1_conc_wf.experiments.run())
+
+            await asyncio.wait_for(run_both_q1c(), timeout=20.0)
+            if q1_conc_events != [
+                "prepare",
+                "profile_start_during_runbook",
+                "runbook_done",
+                "propose_after_both",
+            ]:
+                raise AssertionError(
+                    f"Unexpected concurrent quota=1 Wave-0 ordering: {q1_conc_events}"
+                )
+        finally:
+            release_runbook.set()
+            await cleanup_wave0_wf(q1_conc_wf)
+
+        # 6b. Concurrent `exploration.run()` + `experiments.run()` for BOTH:
+        #   - `unmeasured_with_exp`: unmeasured `#0` settles `mature` (`in_flight_experiments == {}`)
+        #     while `experimenter-1` is mid-`experiment_runbook.md`;
+        #   - `ref_refresh_with_exp`: `--reference` adopted `#0` (`mature`, `in_flight_experiments == {}`)
+        #     with both `reference_profile_needs_refresh` and `reference_runbook_needs_refresh` True.
+        # Neither may exit prematurely (`COMPLETED`) while `experiment_runbook.md` runs; both must
+        # overlap `target_profile.md` and proceed cleanly into Wave-1 `propose_direction`!
+        for mode in ("unmeasured_with_exp", "ref_refresh_with_exp"):
+            c_wf, _ = await build_wave0_wf(
+                root, cache, f"concurrent-{mode}", explorer_quota=1, include_experimenter=True
+            )
+            c_wf.checker_sidecar = None
+            c_exp_started = asyncio.Event()
+            c_profile_started = asyncio.Event()
+            c_events: list[str] = []
+
+            if mode == "ref_refresh_with_exp":
+                c_wf.exploration_pool.add(
+                    ExplorationItem(
+                        name="Adopted Baseline",
+                        description="Mature #0 from reference",
+                        parent_exploration_ids=[],
+                        status="mature",
+                    ),
+                    task_revision_number=1,
+                )
+                c_wf.exploration_pool.add(
+                    ExplorationItem(
+                        name="Adopted Frontier Candidate",
+                        description="Mature #1 from reference",
+                        parent_exploration_ids=["0"],
+                        status="mature",
+                    ),
+                    task_revision_number=1,
+                )
+                write_private_text(c_wf.target_profile_path, "# Inherited Profile\n")
+                write_private_text(c_wf.runbook_path, "# Inherited Runbook\n")
+                c_wf.reference_profile_needs_refresh = True
+                c_wf.reference_runbook_needs_refresh = True
+                c_wf.initial_reference_resolved.clear()
+
+            async def cm_prepare(
+                member: ExplorerAgent,
+                *,
+                allow_reference_adoption: bool,
+                feedback: str | None,
+                events: list[str] = c_events,
+            ) -> None:
+                del allow_reference_adoption, feedback
+                events.append("prepare_unmeasured")
+                await register_baseline_item(member, git_base, with_spec=False)
+
+            async def cm_conclude(
+                slot_arg: Any,
+                item_id_arg: str,
+                *,
+                initial_feedback: str | None = None,
+                wf_ref: TaskDefaultWorkflow = c_wf,
+                events: list[str] = c_events,
+            ) -> Any:
+                del slot_arg, initial_feedback
+                wf_ref.exploration_pool.update(item_id_arg, status="mature")
+                wf_ref.exploration.mark_baseline_settled()
+                events.append("conclude_0_mature")
+                return NewExplorationRound()
+
+            async def cm_study(
+                member: ExplorerAgent,
+                task_file: Path,
+                *,
+                exp_ev: asyncio.Event = c_exp_started,
+                prof_ev: asyncio.Event = c_profile_started,
+                events: list[str] = c_events,
+            ) -> None:
+                del task_file
+                await asyncio.wait_for(exp_ev.wait(), timeout=10.0)
+                events.append("profile_during_runbook")
+                prof_ev.set()
+                write_private_text(member.workflow.target_profile_path, "# Updated Profile\n")
+
+            async def cm_propose(
+                member: ExplorerAgent,
+                feedback: str | None,
+                req_parent: str | None,
+                *,
+                events: list[str] = c_events,
+            ) -> str | None:
+                del feedback, req_parent
+                if (
+                    member.workflow.needs_runbook_study()
+                    or member.workflow.experiments.is_wave0_runbook_blocking
+                ):
+                    raise AssertionError(
+                        "Wave-1 `propose_direction` entered while runbook still active!"
+                    )
+                events.append("propose_wave1")
+                member.workflow.stop_requested.set()
+                return None
+
+            async def cm_exp_study(
+                member: ExperimenterAgent,
+                task_file: Path,
+                *,
+                exp_ev: asyncio.Event = c_exp_started,
+                prof_ev: asyncio.Event = c_profile_started,
+                events: list[str] = c_events,
+            ) -> None:
+                del task_file
+                exp_ev.set()
+                await asyncio.wait_for(prof_ev.wait(), timeout=10.0)
+                # Hold briefly after `explorer-1` finishes `target_profile.md` so `explorer-1` parks on
+                # `waiting_on_backpressure` with `in_flight_experiments == {}` — must NOT exit early!
+                await asyncio.sleep(0.08)
+                write_private_text(member.workflow.runbook_path, "# Updated Runbook\n")
+                events.append("runbook_done")
+
+            c_wf.exploration.conclude_item = cm_conclude  # type: ignore[method-assign]
+            wire_wave0_agents(
+                c_wf,
+                on_prepare=cm_prepare,
+                on_study=cm_study,
+                on_propose=cm_propose,
+                on_exp_study=cm_exp_study,
+            )
+            try:
+
+                async def run_both_cm(wf_ref: TaskDefaultWorkflow = c_wf) -> None:
+                    async with asyncio.TaskGroup() as tg:
+                        tg.create_task(wf_ref.exploration.run())
+                        tg.create_task(wf_ref.experiments.run())
+
+                await asyncio.wait_for(run_both_cm(), timeout=20.0)
+                if "profile_during_runbook" not in c_events or "propose_wave1" not in c_events:
+                    raise AssertionError(
+                        f"Expected `{mode}` to overlap profile with runbook and reach Wave-1 without premature exit: "
+                        f"events={c_events}"
+                    )
+                if c_events.index("runbook_done") > c_events.index("propose_wave1"):
+                    raise AssertionError(
+                        f"Expected `propose_wave1` after `runbook_done`: {c_events}"
+                    )
+                # When Experimenter finishes `experiment_runbook.md` last after `#1` is already in
+                # the pool (`ref_refresh_with_exp`), Foundation Watchdog audit MUST latch `True`!
+                if mode == "ref_refresh_with_exp" and not c_wf.watchdog_foundation_audited:
+                    raise AssertionError(
+                        "Expected Foundation Watchdog audit to latch once `experimenter-1` clears "
+                        "`runbook_study_in_progress` after `#1` and `target_profile.md` are ready."
+                    )
+            finally:
+                await cleanup_wave0_wf(c_wf)
+
+        # 6c. Resumable pause (`stop_requested`) while `drive_item` waits in `wait_until_can_conclude`
+        # on `stage="review_publication"` must return `"task_stopped"` with ZERO Checker calls.
+        stop_pub_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "stop-during-wait-conclude-no-checker",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+        )
+        checker_calls = 0
+
+        async def fail_if_checker_called(*_args: Any, **_kwargs: Any) -> tuple[None, bool]:
+            nonlocal checker_calls
+            checker_calls += 1
+            return None, False
+
+        assert stop_pub_wf.checker_sidecar is not None
+        stop_pub_wf.checker_sidecar.review_publication = fail_if_checker_called  # type: ignore[method-assign]
+        wire_wave0_agents(stop_pub_wf)
+        try:
+            stop_pub_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Base 0",
+                    description="Baseline",
+                    parent_exploration_ids=[],
+                    status="mature",
+                ),
+                task_revision_number=1,
+            )
+            pub_item_id = stop_pub_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Cand 1",
+                    description="Pending pub review",
+                    parent_exploration_ids=["0"],
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+            pub_slot = stop_pub_wf.exploration.slot("explorer-1")
+            assert await stop_pub_wf.exploration.ensure_slot_explorer(pub_slot) is not None
+            pub_slot.enter_publication_review(
+                pub_item_id,
+                required_parent_id="0",
+                conclusion="Ready to promote",
+                publish=True,
+                is_finish=False,
+            )
+
+            async def trigger_stop_during_wait(_item_id: str) -> None:
+                stop_pub_wf.stop_requested.set()
+
+            stop_pub_wf.exploration.wait_until_can_conclude = trigger_stop_during_wait  # type: ignore[method-assign]
+            pub_outcome = await stop_pub_wf.exploration.drive_item(pub_slot, pub_item_id)
+            if pub_outcome != "task_stopped" or checker_calls != 0:
+                raise AssertionError(
+                    f"Expected `stop_requested` during `wait_until_can_conclude` to skip Checker: "
+                    f"outcome={pub_outcome!r}, checker_calls={checker_calls}"
+                )
+        finally:
+            await cleanup_wave0_wf(stop_pub_wf)
+
+        # 6d. Resumable pause (`stop_requested`) while `conclude_item` waits in `llm_step_gate` at
+        # `Explorer` `quota == 0` must preserve warm scheduler-managed `slot.explorer` and skip LLM turns.
+        stop_q0_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "stop-conclude-quota0-preserve-warm",
+            explorer_quota=1,
+            include_experimenter=False,
+            units={},
+        )
+        conclude_turn_calls = 0
+
+        async def fail_if_conclude_called(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal conclude_turn_calls
+            conclude_turn_calls += 1
+            return None
+
+        wire_wave0_agents(stop_q0_wf)
+        try:
+            stop_q0_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Base 0",
+                    description="Baseline",
+                    parent_exploration_ids=[],
+                    status="mature",
+                ),
+                task_revision_number=1,
+            )
+            q0_item_id = stop_q0_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Cand 1",
+                    description="Warm conclude under quota=0",
+                    parent_exploration_ids=["0"],
+                    status="exploring",
+                ),
+                task_revision_number=1,
+            )
+            q0_slot = stop_q0_wf.exploration.slot("explorer-1")
+            warm_explorer = await stop_q0_wf.exploration.ensure_slot_explorer(q0_slot)
+            assert warm_explorer is not None
+            warm_explorer.conclude_exploration = fail_if_conclude_called  # type: ignore[method-assign]
+            async with stop_q0_wf.agent_scheduler.role_quota_update(
+                {
+                    "Explorer": [
+                        AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
+                    ]
+                }
+            ):
+                pass
+
+            conclude_task = asyncio.create_task(
+                stop_q0_wf.exploration.conclude_item(q0_slot, q0_item_id)
+            )
+            await asyncio.sleep(0.05)
+            stop_q0_wf.stop_requested.set()
+            q0_outcome = await asyncio.wait_for(conclude_task, timeout=10.0)
+            is_warm_tracked = (
+                warm_explorer in stop_q0_wf.agent_scheduler.active_agents
+                or warm_explorer in stop_q0_wf.agent_scheduler.dormant_agents
+            )
+            if (
+                q0_outcome != "task_stopped"
+                or conclude_turn_calls != 0
+                or q0_slot.explorer is not warm_explorer
+                or not is_warm_tracked
+                or warm_explorer.agent_runtime.closed
+            ):
+                raise AssertionError(
+                    "Expected `stop_requested` during `conclude_item` at `quota == 0` to return "
+                    f"`task_stopped` without discarding warm `slot.explorer`: outcome={q0_outcome!r}, "
+                    f"calls={conclude_turn_calls}, same_explorer={q0_slot.explorer is warm_explorer}, "
+                    f"tracked={is_warm_tracked}, closed={warm_explorer.agent_runtime.closed}"
+                )
+        finally:
+            await cleanup_wave0_wf(stop_q0_wf)
+
+        # 6e. Resumable pause (`stop_requested` while `task.should_stop` is False) must skip
+        # Socratic retirement challenge in `ExperimentSubflow.maybe_challenge_unilateral_retirement`.
+        stop_retire_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "stop-retire-challenge-skip",
+            explorer_quota=1,
+            include_experimenter=True,
+            units={"cpu0": "cpu0"},
+        )
+        challenge_calls = 0
+
+        async def fail_if_challenge_called(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal challenge_calls
+            challenge_calls += 1
+            return None
+
+        assert stop_retire_wf.checker_sidecar is not None
+        stop_retire_wf.checker_sidecar.challenge_member = fail_if_challenge_called  # type: ignore[method-assign]
+        wire_wave0_agents(stop_retire_wf)
+        try:
+            stop_retire_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Base 0",
+                    description="Baseline",
+                    parent_exploration_ids=[],
+                    status="mature",
+                    code_workspace_path=str(git_base),
+                ),
+                task_revision_number=1,
+            )
+            retire_item_id = stop_retire_wf.exploration_pool.add(
+                ExplorationItem(
+                    name="Cand Retire",
+                    description="Queued experiment to retire",
+                    parent_exploration_ids=["0"],
+                    status="exploring",
+                    code_workspace_path=str(git_base),
+                    experiment_spec="echo ok",
+                ),
+                task_revision_number=1,
+            )
+            stop_retire_wf.experiments.queue_exploration_item_for_experiment(retire_item_id)
+            exp_member = ExperimenterAgent(
+                "experimenter-1",
+                stop_retire_wf.experiments.ensure_experimenter_workgroup(),
+                stop_retire_wf.default_agent_config,
+                workflow=stop_retire_wf,
+            )
+            stop_retire_wf.experiments.members = [exp_member]
+            stop_retire_wf.experiments.busy_members.add(exp_member)
+            stop_retire_wf.stop_requested.set()
+            assert not stop_retire_wf.task.should_stop
+            retire_challenge = (
+                await stop_retire_wf.experiments.maybe_challenge_unilateral_retirement(
+                    exp_member,
+                    retire_item_id,
+                    "Retiring during resumable pause",
+                    disposition="retire",
+                )
+            )
+            if retire_challenge is not None or challenge_calls != 0:
+                raise AssertionError(
+                    "Expected `stop_requested` to skip `maybe_challenge_unilateral_retirement`: "
+                    f"result={retire_challenge!r}, challenge_calls={challenge_calls}"
+                )
+        finally:
+            await cleanup_wave0_wf(stop_retire_wf)
+
+        # 6f. Lazy-resumed session (`ensure_subflows_restored()` with `has_runnable_team_work() == False`
+        # and pre-existing `experiment_runbook.md` / `target_profile.md`) must NOT flip
+        # `is_wave0_runbook_blocking` to True, re-trigger `target_profile.md`, or park Explorers if
+        # either file is transiently truncated/removed mid-session or across `Experimenter` `1 -> 0 -> 1`.
+        resumed_rb_wf, resumed_rb_roles = await build_wave0_wf(
+            root,
+            cache,
+            "resumed-runbook-mid-session-edit",
+            explorer_quota=1,
+            include_experimenter=True,
+            units={"cpu0": "cpu0"},
+        )
+        write_private_text(resumed_rb_wf.target_profile_path, "# Saved Target Profile\n")
+        write_private_text(resumed_rb_wf.runbook_path, "# Saved Experiment Runbook\n")
+        resumed_rb_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Base 0",
+                description="Settled baseline",
+                parent_exploration_ids=[],
+                status="mature",
+                code_workspace_path=str(git_base),
+            ),
+            task_revision_number=1,
+        )
+        resumed_rb_wf.exploration.baseline_settled = True
+        resumed_rb_wf.save_checkpoint()
+        wire_wave0_agents(resumed_rb_wf)
+        try:
+            # Simulate real lazy `forersi resume` with zero queued experiments (`members == []`).
+            resumed_rb_wf.resume = True
+            resumed_rb_wf.subflows_restored = False
+            resumed_rb_wf.experiments.runbook_study_attempted = False
+            resumed_rb_wf.exploration.target_profile.attempted = False
+            resumed_rb_wf.ensure_subflows_restored()
+            resumed_rb_wf.experiments.running = True
+            if (
+                resumed_rb_wf.experiments.members
+                or not resumed_rb_wf.experiments.runbook_study_attempted
+                or not resumed_rb_wf.exploration.target_profile.attempted
+            ):
+                raise AssertionError(
+                    "Expected lazy `ensure_subflows_restored()` with pre-existing Wave-0 docs to mark "
+                    "both `runbook_study_attempted` and `target_profile.attempted` without starting Experimenters."
+                )
+            # Mid-session non-atomic truncation (`>`) or removal before any Experimenter spawns.
+            write_private_text(resumed_rb_wf.runbook_path, "")
+            write_private_text(resumed_rb_wf.target_profile_path, "")
+            if (
+                resumed_rb_wf.experiments.is_wave0_runbook_blocking
+                or not resumed_rb_wf.exploration.can_start_new_direction()
+                or resumed_rb_wf.exploration.needs_unclaimed_target_profile_study()
+            ):
+                raise AssertionError(
+                    "Expected lazy-resumed session not to deadlock Wave-1 or re-trigger profile study "
+                    "on mid-session runbook/profile truncation."
+                )
+            # Also verify dormant Experimenter reactivation (`quota: 1 -> 0 -> 1`) with missing runbook.
+            write_private_text(resumed_rb_wf.runbook_path, "# Restored Runbook\n")
+            started_exp = await resumed_rb_wf.experiments.start_experimenter()
+            assert started_exp is not None
+            resumed_rb_wf.experiments.members.append(started_exp)
+            resumed_rb_wf.runbook_path.unlink(missing_ok=True)
+            resumed_rb_wf.experiments.members.remove(started_exp)
+            resumed_rb_wf.experiments.dormant_members.append(started_exp)
+            async with resumed_rb_wf.agent_scheduler.role_quota_update(
+                {
+                    **resumed_rb_roles,
+                    "Experimenter": [
+                        AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
+                    ],
+                }
+            ):
+                pass
+            resumed_rb_wf.experiments.runbook_study_attempted = False
+            if (
+                resumed_rb_wf.experiments.is_wave0_runbook_blocking
+                or not resumed_rb_wf.exploration.can_start_new_direction()
+            ):
+                raise AssertionError(
+                    "Expected dormant Experimenter member not to trigger Wave-0 runbook blocking."
+                )
+            async with resumed_rb_wf.agent_scheduler.role_quota_update(resumed_rb_roles):
+                pass
+            reactivated_exp = await resumed_rb_wf.experiments.start_experimenter()
+            if (
+                reactivated_exp is not started_exp
+                or resumed_rb_wf.experiments.is_wave0_runbook_blocking
+            ):
+                raise AssertionError(
+                    f"Expected dormant Experimenter reactivation without Wave-0 deadlock, got {reactivated_exp!r}"
+                )
+            resumed_rb_wf.experiments.members.append(reactivated_exp)
+            if (
+                resumed_rb_wf.experiments.is_wave0_runbook_blocking
+                or not resumed_rb_wf.exploration.can_start_new_direction()
+            ):
+                raise AssertionError(
+                    "Expected reactivated Experimenter not to trigger Wave-0 runbook blocking."
+                )
+        finally:
+            resumed_rb_wf.experiments.running = False
+            await cleanup_wave0_wf(resumed_rb_wf)
+
+        # 6g. Multi-Experimenter cold start (`quota=2` transient retry and `{M1: 1, M2: 1}` quota failover):
+        # `resize_team` must serialize the first Wave-0 `study_framework` slot so `self.members` stays empty
+        # during backoff (preserving `is_wave0_runbook_blocking=True`) and quota failover still runs
+        # `study_framework` on the healthy backup model instead of skipping `experiment_runbook.md`.
+        multi_exp_wf, _ = await build_wave0_wf(
+            root,
+            cache,
+            "multi-exp-wave0-transient-and-failover",
+            explorer_quota=1,
+            include_experimenter=True,
+            units={"cpu0": "cpu0", "cpu1": "cpu1"},
+        )
+        multi_exp_roles = {
+            "Coordinator": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+            ],
+            "Explorer": [AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)],
+            "Experimenter": [
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+                AgentAllocation(harness="pi", model="claude-sonnet-4-6", effort="high", quota=1),
+            ],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1)
+            ],
+        }
+        async with multi_exp_wf.agent_scheduler.role_quota_update(multi_exp_roles):
+            pass
+        assert multi_exp_wf.task.current_task is not None
+        multi_exp_rev = multi_exp_wf.task.publish_task(
+            multi_exp_wf.task.current_task.task_submission.model_copy(
+                update={
+                    "agent_team": multi_exp_wf.task.current_task.task_submission.agent_team.model_copy(
+                        update={"roles": multi_exp_roles}
+                    )
+                }
+            )
+        )
+        write_private_text(multi_exp_wf.target_profile_path, "# Ready Target Profile\n")
+        multi_exp_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Base 0",
+                description="Settled baseline",
+                parent_exploration_ids=[],
+                status="mature",
+                code_workspace_path=str(git_base),
+            ),
+            task_revision_number=multi_exp_rev.revision_number,
+        )
+        multi_exp_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Cand 1",
+                description="Wave-1 candidate",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                code_workspace_path=str(git_base),
+            ),
+            task_revision_number=multi_exp_rev.revision_number,
+        )
+        multi_exp_wf.exploration.baseline_settled = True
+        study_attempts: list[str] = []
+
+        async def multi_exp_study(member: ExperimenterAgent, task_file: Path) -> None:
+            del task_file
+            model_name = member.agent_runtime.agent_config.model or ""
+            study_attempts.append(model_name)
+            if len(study_attempts) == 1:
+                raise AgentTransientTurnError("transient study error before runbook")
+            if len(study_attempts) == 2:
+                raise AgentQuotaExhaustedError(
+                    "M1 quota exhausted during Wave-0 runbook", agent=member
+                )
+            write_private_text(member.workflow.runbook_path, "# Backup Model Runbook\n")
+
+        wire_wave0_agents(multi_exp_wf, on_exp_study=multi_exp_study)
+        try:
+            multi_exp_wf.experiments.running = True
+            multi_exp_wf.experiments.request_team_update(None, multi_exp_rev)
+            # Attempt 1: transient error must leave `members == []` and keep Wave-1 blocked.
+            try:
+                await multi_exp_wf.experiments.resize_team(multi_exp_rev, 2)
+            except AgentTransientTurnError:
+                pass
+            else:
+                raise AssertionError(
+                    "Expected first Wave-0 `study_framework` call to raise transient error."
+                )
+            if (
+                multi_exp_wf.experiments.members
+                or not multi_exp_wf.experiments.is_wave0_runbook_blocking
+                or multi_exp_wf.exploration.can_start_new_direction()
+            ):
+                raise AssertionError(
+                    "Expected multi-Experimenter transient error during Wave-0 `study_framework` to keep "
+                    f"`members == []` and `is_wave0_runbook_blocking=True`, got members={multi_exp_wf.experiments.members!r}"
+                )
+            # Attempt 2 -> 3: `M1` quota exhaustion fails over to `M2`, writes `experiment_runbook.md`,
+            # and latches Foundation Watchdog audit once `#1` and both docs exist.
+            await multi_exp_wf.experiments.resize_team(multi_exp_rev, 2)
+            if (
+                not multi_exp_wf.has_experiment_runbook()
+                or not multi_exp_wf.experiments.members
+                or not all(
+                    m.agent_runtime.agent_config.model == "claude-sonnet-4-6"
+                    for m in multi_exp_wf.experiments.members
+                )
+                or multi_exp_wf.experiments.is_wave0_runbook_blocking
+                or not multi_exp_wf.watchdog_foundation_audited
+                or study_attempts != ["gpt-5.4", "gpt-5.4", "claude-sonnet-4-6"]
+            ):
+                raise AssertionError(
+                    "Expected `{M1: 1, M2: 1}` Wave-0 quota failover to run `study_framework` on `M2` "
+                    f"and latch Foundation Watchdog: attempts={study_attempts}, "
+                    f"has_runbook={multi_exp_wf.has_experiment_runbook()}, "
+                    f"members={[m.agent_runtime.agent_config.model for m in multi_exp_wf.experiments.members]}, "
+                    f"wd_audited={multi_exp_wf.watchdog_foundation_audited}"
+                )
+        finally:
+            multi_exp_wf.experiments.running = False
+            await cleanup_wave0_wf(multi_exp_wf)
+
+    with tempfile.TemporaryDirectory(prefix="forersi-wave0-") as tmp_str:
+        root = Path(tmp_str)
+        cache = root / "cache"
+        git_base = root / "seed-repo"
+        git_base.mkdir(parents=True, exist_ok=True)
+        write_private_text(git_base / "engine.py", "VERSION = 1\n")
+
+        await run_quota1_and_unmeasured_checks(root, cache, git_base)
+        await run_parallel_resilience_and_resume_checks(root, cache, git_base)
+        await run_taskgroup_and_failover_checks(root, cache, git_base)
+        await run_live_concurrency_and_pause_checks(root, cache, git_base)
+        await run_budget_accounting_and_alias_checks(root, cache)
+        await run_concurrent_wave0_runbook_and_profile_checks(root, cache, git_base)
 
 
 async def verify_directory_workflow_and_live_switching() -> None:
@@ -16124,6 +19032,1217 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             raise AssertionError(
                 f"Unexpected per-node duration or stage evaluation tracking: #5={item5!r}, #2={item2!r}"
             )
+        # Verify active_work_seconds excludes long parked/suspended spans while preserving lifespan,
+        # ticks live during open active spans, and syncs `<id>-<name>/progress.md`.
+        clock_now[0] = 100.0
+        parked_id = timed_pool.add(
+            ExplorationItem(
+                name="Parked branch",
+                description="Active briefly then parked across 10h of sibling work",
+                parent_exploration_ids=["0"],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        timed_pool.record_active_work_seconds(parked_id, 120.0)
+        timed_pool.begin_active_work_span(parked_id)
+        clock_now[0] = 120.0
+        # Overlapping background + foreground span (`1 -> 2 -> 1 -> 0`) must not double-count.
+        timed_pool.begin_active_work_span(parked_id)
+        clock_now[0] = 135.0
+        timed_pool.end_active_work_span(parked_id)
+        clock_now[0] = 160.0
+        live_ticking_item = timed_pool.get(parked_id)
+        if (
+            live_ticking_item.active_work_started_at_seconds != 100.0
+            or live_ticking_item.active_work_seconds != 120.0
+            or live_ticking_item.node_duration_seconds(160.0) != 180
+        ):
+            raise AssertionError(
+                f"Expected overlapping 1D span union to tick 120s + 60s = 180s without double-counting: {live_ticking_item!r}"
+            )
+        timed_pool.end_active_work_span(parked_id)
+        clock_now[0] = 36_100.0
+        timed_pool.update(parked_id, status="retired", branch_stop_reason="Superseded by sibling")
+        parked_item = timed_pool.get(parked_id)
+        if (
+            parked_item.active_work_seconds is None
+            or parked_item.active_work_started_at_seconds is not None
+            or parked_item.node_duration_seconds() != 180
+            or parked_item.node_lifespan_seconds() != 36_000
+        ):
+            raise AssertionError(
+                f"Expected active_work_seconds to report 180s active work instead of 36000s parked lifespan: {parked_item!r}"
+            )
+        timed_pool.record_active_work_seconds(parked_id, 60.0)
+        parked_progress_text = (
+            timed_pool.item_directory(parked_id, parked_item.name) / "progress.md"
+        ).read_text(encoding="utf-8")
+        if "- Node duration: 4m" not in parked_progress_text:
+            raise AssertionError(
+                f"Expected record_active_work_seconds to sync progress.md duration to 4m: {parked_progress_text!r}"
+            )
+        # Verify legacy SQLite sessions missing `active_work_seconds` open cleanly read-only
+        # (falling back to lifespan), preserve in-flight accrued time on read-write migration,
+        # and fold pre-crash open spans on recovery.
+        legacy_clock = [100.0]
+        legacy_pool_dir = timed_sess / "legacy_no_active_work"
+        legacy_seed = ExplorationPool(
+            legacy_pool_dir,
+            elapsed_clock=lambda: legacy_clock[0],
+        )
+        legacy_seed.add(
+            ExplorationItem(
+                name="Legacy baseline",
+                description="Pre-migration baseline row",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        with sqlite3.connect(legacy_seed.database_path) as legacy_conn:
+            legacy_conn.execute("ALTER TABLE explorations DROP COLUMN active_work_seconds")
+            legacy_conn.execute(
+                "ALTER TABLE explorations DROP COLUMN active_work_started_at_seconds"
+            )
+            legacy_conn.commit()
+        legacy_ro = ExplorationPool(legacy_pool_dir, read_only=True)
+        legacy_ro_item = legacy_ro.get("0")
+        if (
+            legacy_ro_item.active_work_seconds is not None
+            or legacy_ro_item.node_duration_seconds(1000.0) != 900
+        ):
+            raise AssertionError(
+                f"Expected legacy read-only pool to fall back to lifespan 900s: {legacy_ro_item!r}"
+            )
+        legacy_clock[0] = 1000.0
+        legacy_rw = ExplorationPool(
+            legacy_pool_dir,
+            read_only=False,
+            elapsed_clock=lambda: legacy_clock[0],
+        )
+        legacy_rw.record_active_work_seconds("0", 45.0)
+        legacy_rw_item = legacy_rw.get("0")
+        if (
+            legacy_rw_item.active_work_seconds != 945.0
+            or legacy_rw_item.node_duration_seconds(1000.0) != 945
+        ):
+            raise AssertionError(
+                f"Expected legacy in-flight migration to preserve 900s + 45s = 945s: {legacy_rw_item!r}"
+            )
+        legacy_rw.begin_active_work_span("0")
+        legacy_clock[0] = 1030.0
+        legacy_rw.clear_open_active_work_spans()
+        recovered_legacy = legacy_rw.get("0")
+        if (
+            recovered_legacy.active_work_started_at_seconds is not None
+            or recovered_legacy.active_work_seconds != 975.0
+        ):
+            raise AssertionError(
+                f"Expected clear_open_active_work_spans() to fold 30s into 975.0s and clear marker: {recovered_legacy!r}"
+            )
+        legacy_rw.begin_active_work_span("99999")
+        legacy_rw.end_active_work_span("99999")
+
+        # Verify live 1D turn-span transitions conserve 100% of active turn time across
+        # validation retries, mid-turn unsettled switches (`#1 -> #2`), and short background PIDs.
+        turn_clock = [200.0]
+        turn_pool = ExplorationPool(
+            timed_sess / "live_turn_spans",
+            elapsed_clock=lambda: turn_clock[0],
+        )
+        node_a = turn_pool.add(
+            ExplorationItem(name="Branch A", description="First branch", status="exploring"),
+            task_revision_number=1,
+        )
+        node_b = turn_pool.add(
+            ExplorationItem(name="Branch B", description="Second branch", status="exploring"),
+            task_revision_number=1,
+        )
+        from forersi.workflow_runtimes.base_agent import BaseAgent, TurnActiveWorkTracker
+        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+        class StubSpanWorkflow:
+            storage_abandoned = False
+            parent_active_work_target: tuple[Any, str] | None = None
+
+            def active_work_pool(self) -> ExplorationPool:
+                return turn_pool
+
+            sample_active_work_clock = BaseWorkflow.sample_active_work_clock
+            begin_member_active_work = BaseWorkflow.begin_member_active_work
+            end_member_active_work_span = BaseWorkflow.end_member_active_work_span
+            begin_parent_subworkflow_active_work = BaseWorkflow.begin_parent_subworkflow_active_work
+            end_parent_subworkflow_active_work = BaseWorkflow.end_parent_subworkflow_active_work
+            credit_multi_node_segment = BaseWorkflow.credit_multi_node_segment
+            on_member_turn_attempt_started = BaseWorkflow.on_member_turn_attempt_started
+            on_member_step_active_work_finished = BaseWorkflow.on_member_step_active_work_finished
+            on_member_turn_attempt_finished = BaseWorkflow.on_member_turn_attempt_finished
+
+        class StubSpanAgent:
+            def __init__(self, wf: Any, *, track_nodes: bool = True, name: str = "stub") -> None:
+                self.base_workflow = wf
+                self.active_turn_work: TurnActiveWorkTracker | None = None
+                self.temporary_bound_node_ids: tuple[str, ...] = ()
+                self.accumulated_turn_seconds: float = 0.0
+                self.bound: tuple[str, ...] = ()
+                self.active_candidate_id: str | None = None
+                self.track_nodes = track_nodes
+                self.member_name = name
+
+            def get_full_name(self) -> str:
+                return self.member_name
+
+            def participates_in_node_active_work(self) -> bool:
+                return self.track_nodes
+
+            def active_work_node_ids(self) -> tuple[str, ...]:
+                if self.active_candidate_id:
+                    return (self.active_candidate_id,)
+                return self.bound
+
+            track_cycle_active_work = BaseAgent.track_cycle_active_work
+            track_step_active_work = BaseAgent.track_step_active_work
+            track_turn_active_work = BaseAgent.track_turn_active_work
+            share_pre_binding_active_work = BaseAgent.share_pre_binding_active_work
+            resolved_active_work_node_ids = BaseAgent.resolved_active_work_node_ids
+            has_unbound_active_work = BaseAgent.has_unbound_active_work
+            inflight_active_work_by_node = BaseAgent.inflight_active_work_by_node
+            has_pending_active_work_for_node = BaseAgent.has_pending_active_work_for_node
+            begin_turn_active_work_attempt = BaseAgent.begin_turn_active_work_attempt
+            sync_turn_active_work_bindings = BaseAgent.sync_turn_active_work_bindings
+            attribute_unbound_turn_work = BaseAgent.attribute_unbound_turn_work
+            end_turn_active_work_attempt = BaseAgent.end_turn_active_work_attempt
+
+        stub_wf = StubSpanWorkflow()
+        stub_agent = StubSpanAgent(stub_wf)
+        with stub_agent.track_step_active_work():
+            # Attempt 1: 15s unbound work before validation retry (followed by 25s backoff sleep).
+            with stub_agent.track_turn_active_work():
+                turn_clock[0] = 215.0
+            turn_clock[0] = 240.0
+            # Attempt 2: 5s unbound -> binds node_a ( + short PID 246..248 ) -> switches to node_b at 250 -> ends 260.
+            with stub_agent.track_turn_active_work():
+                turn_clock[0] = 245.0
+                stub_agent.bound = (node_a,)
+                stub_agent.sync_turn_active_work_bindings()
+                turn_clock[0] = 246.0
+                turn_pool.begin_active_work_span(node_a)
+                turn_clock[0] = 248.0
+                turn_pool.end_active_work_span(node_a)
+                turn_clock[0] = 250.0
+                stub_agent.bound = (node_b,)
+                stub_agent.sync_turn_active_work_bindings()
+                turn_clock[0] = 260.0
+        got_a = turn_pool.get(node_a).active_work_seconds
+        got_b = turn_pool.get(node_b).active_work_seconds
+        if got_a != 25.0 or got_b != 10.0 or stub_agent.accumulated_turn_seconds != 35.0:
+            raise AssertionError(
+                f"Expected exact 100% turn conservation (A=25.0s, B=10.0s, total=35.0s), got A={got_a}, B={got_b}, total={stub_agent.accumulated_turn_seconds}"
+            )
+        # Mid-turn node creation must backdate `started_at_seconds` to `first_unbound_started_clock`
+        # so `node_lifespan_seconds >= node_duration_seconds` holds strictly.
+        stub_agent.bound = ()
+        with stub_agent.track_step_active_work(), stub_agent.track_turn_active_work():
+            turn_clock[0] = 280.0
+            node_c = turn_pool.add(
+                ExplorationItem(
+                    name="Mid-turn C", description="Created mid-turn", status="exploring"
+                ),
+                task_revision_number=1,
+            )
+            stub_agent.bound = (node_c,)
+            stub_agent.sync_turn_active_work_bindings()
+            turn_clock[0] = 290.0
+        item_c = turn_pool.get(node_c)
+        if (
+            item_c.started_at_seconds != 260.0
+            or item_c.active_work_seconds != 30.0
+            or (item_c.node_lifespan_seconds(290.0) or 0)
+            < (item_c.node_duration_seconds(290.0) or 0)
+        ):
+            raise AssertionError(
+                f"Expected mid-turn node C started_at_seconds=260.0 and active_work_seconds=30.0: {item_c!r}"
+            )
+        # Post-turn `ExperimenterAgent.turn_claimed_ids` retained for `ExperimentSubflow` `finally:`
+        # inspection must never leak into non-experiment turns (`study_framework`) or `reclaim_cleanup_holds`.
+        from forersi.workflows.task.default.agents.experimenter.agent import ExperimenterAgent
+
+        probe_exp = object.__new__(ExperimenterAgent)
+        probe_exp.tracking_experiment_turn = False
+        probe_exp.turn_initial_target_ids = ()
+        probe_exp.turn_claimed_ids = {"4"}
+        probe_exp.turn_settled_ids = {"4"}
+        if probe_exp.active_work_node_ids() != ():
+            raise AssertionError(
+                f"Expected non-experiment turn to report () active_work_node_ids, got {probe_exp.active_work_node_ids()}"
+            )
+        probe_exp.turn_settled_ids = set()
+        if probe_exp.active_work_node_ids() != ():
+            raise AssertionError(
+                f"Expected tracking_experiment_turn=False to block stale turn_claimed_ids, got {probe_exp.active_work_node_ids()}"
+            )
+        probe_exp.tracking_experiment_turn = True
+        probe_exp.turn_claimed_ids = set()
+        probe_exp.turn_initial_target_ids = ("2",)
+        if probe_exp.active_work_node_ids() != ("2",):
+            raise AssertionError(
+                f"Expected active cleanup turn to report ('2',), got {probe_exp.active_work_node_ids()}"
+            )
+        probe_exp.turn_settled_ids.add("2")
+        if probe_exp.active_work_node_ids() != ():
+            raise AssertionError(
+                f"Expected settled cleanup turn to report (), got {probe_exp.active_work_node_ids()}"
+            )
+        # Nested Socratic Checker span `[350, 365]` mid-turn must never wipe pre-span unbound
+        # work `[300, 350]` on `attribute_unbound_turn_work` OR retroactive `begin_active_work_span`,
+        # and a 2-node turn `[400, 460]` overlapping a short `[440, 455]` PID must preserve full share.
+        turn_clock[0] = 300.0
+        node_d = turn_pool.add(
+            ExplorationItem(name="Socratic return", description="Unbound + nested span"),
+            task_revision_number=1,
+        )
+        node_e = turn_pool.add(
+            ExplorationItem(name="Socratic claim", description="Retroactive + nested span"),
+            task_revision_number=1,
+        )
+        stub_agent.bound = ()
+        with stub_agent.track_step_active_work(), stub_agent.track_turn_active_work():
+            turn_clock[0] = 350.0
+            turn_pool.begin_active_work_span(node_d, started_at_elapsed=350.0)
+            turn_clock[0] = 365.0
+            turn_pool.end_active_work_span(node_d, ended_at_elapsed=365.0)
+            stub_agent.attribute_unbound_turn_work(node_d)
+        if turn_pool.get(node_d).active_work_seconds != 65.0:
+            raise AssertionError(
+                f"Expected nested Socratic span + attribute_unbound_turn_work to conserve 65.0s, got {turn_pool.get(node_d)!r}"
+            )
+        turn_clock[0] = 300.0
+        stub_agent.bound = ()
+        with stub_agent.track_step_active_work(), stub_agent.track_turn_active_work():
+            turn_clock[0] = 350.0
+            turn_pool.begin_active_work_span(node_e, started_at_elapsed=350.0)
+            turn_clock[0] = 365.0
+            turn_pool.end_active_work_span(node_e, ended_at_elapsed=365.0)
+            turn_clock[0] = 385.0
+            stub_agent.bound = (node_e,)
+            stub_agent.sync_turn_active_work_bindings()
+            turn_clock[0] = 400.0
+        if turn_pool.get(node_e).active_work_seconds != 100.0:
+            raise AssertionError(
+                f"Expected retroactive claim across nested Socratic span to conserve 100.0s, got {turn_pool.get(node_e)!r}"
+            )
+        node_f1 = turn_pool.add(
+            ExplorationItem(name="Multi F1", description="2-node peer 1"),
+            task_revision_number=1,
+        )
+        node_f2 = turn_pool.add(
+            ExplorationItem(name="Multi F2", description="2-node peer 2 with short PID"),
+            task_revision_number=1,
+        )
+        stub_agent.bound = (node_f1, node_f2)
+        with stub_agent.track_step_active_work(), stub_agent.track_turn_active_work():
+            turn_clock[0] = 440.0
+            turn_pool.begin_active_work_span(node_f2, started_at_elapsed=440.0)
+            turn_clock[0] = 455.0
+            turn_pool.end_active_work_span(node_f2, ended_at_elapsed=455.0)
+            turn_clock[0] = 460.0
+        if (
+            turn_pool.get(node_f1).active_work_seconds != 30.0
+            or turn_pool.get(node_f2).active_work_seconds != 45.0
+        ):
+            raise AssertionError(
+                f"Expected 2-node turn + 15s PID to yield F1=30.0s, F2=45.0s, got F1={turn_pool.get(node_f1).active_work_seconds}, F2={turn_pool.get(node_f2).active_work_seconds}"
+            )
+
+        # Verify RsiDefaultWorkflow `.workflow-switch` active work isolates pre-switch #0 runtime,
+        # ignores `rolled_back` / `rejected` overlays in favor of `fallback_dir`, and deduplicates outer-turn overlap.
+        from forersi.config import WorkflowConfig
+        from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+
+        rsi_root = timed_sess / "rsi_switch_accounting"
+        outer_dir = rsi_root / "outer-rsi"
+        inner_dir = rsi_root / "inner-task"
+        (inner_dir / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            inner_dir / "runtime" / "workflow.json",
+            json.dumps({"state": "running", "workflow_spec": "task-default"}) + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 120.0}) + "\n",
+        )
+        rsi_wf = RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            outer_dir,
+        )
+        cand1_ws = (rsi_wf.workspaces_directory / "1-cand-one").resolve()
+        cand2_ws = (rsi_wf.workspaces_directory / "2-cand-two").resolve()
+        cand1_ws.mkdir(parents=True, exist_ok=True)
+        cand2_ws.mkdir(parents=True, exist_ok=True)
+        rsi_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Baseline wf",
+                description="Baseline",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        rsi_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="1",
+                name="Cand one",
+                description="First overlay",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(cand1_ws),
+                status="experimenting",
+            ),
+            task_revision_number=1,
+        )
+        rsi_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="2",
+                name="Cand two",
+                description="Broken overlay",
+                parent_exploration_ids=["1"],
+                code_workspace_path=str(cand2_ws),
+                status="experimenting",
+            ),
+            task_revision_number=1,
+        )
+        # Register inner session by full path while running `task-default` at 120s (#0 pre-switch).
+        rsi_wf.register_managed_inner_session(str(inner_dir))
+        # Hot-switch to #1 at inner t=120s and advance inner clock 120s -> 170s (+50s on #1),
+        # while a multi-node outer turn spends 20s on #1 and 90s authoring #2.
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "active",
+                    "workflow_dir": str(cand1_ws),
+                    "fallback_dir": None,
+                    "switched_at_elapsed_seconds": 120.0,
+                }
+            )
+            + "\n",
+        )
+        rsi_wf.record_candidate_inner_session("1", str(inner_dir), register_managed=True)
+        rsi_wf.exploration_pool.record_active_work_seconds("1", 20.0, notify=False)
+        rsi_wf.on_member_turn_attempt_finished(
+            credited_by_node={"1": 20.0, "2": 90.0},
+            started_clock=10.0,
+            ended_clock=120.0,
+        )
+        # Delayed inner `elapsed.json` flush arrives after outer turn (`120 -> 170` = 50s total, 20s already credited outer).
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 170.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        # Mid-turn Bash `.workflow-switch` from #1 to #2 at inner t=180s while Step 4 ends at t=185s:
+        # [170, 180] = 10s belongs to #1; [180, 185] = 5s belongs to #2!
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "active",
+                    "workflow_dir": str(cand2_ws),
+                    "previous_workflow_dir": str(cand1_ws),
+                    "switched_at_elapsed_seconds": 180.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 185.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        # Now simulate #2 rolling back to #1 (`fallback_dir=cand1_ws`) and running 15s (`185 -> 200`).
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rolled_back",
+                    "workflow_dir": str(cand2_ws),
+                    "fallback_dir": str(cand1_ws),
+                    "switched_at_elapsed_seconds": 185.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 200.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        c1_work = rsi_wf.exploration_pool.get("1").active_work_seconds
+        c2_work = rsi_wf.exploration_pool.get("2").active_work_seconds
+        if c1_work != 75.0 or c2_work != 5.0:
+            raise AssertionError(
+                f"Expected #1 active_work_seconds=75.0 (20s outer + 30s non-overlap + 10s pre-switch + 15s fallback) and #2=5.0, got #1={c1_work}, #2={c2_work}"
+            )
+        # Mid-turn `sync_candidate_inner_active_work(min_delta_seconds=30.0)` while an outer span
+        # is open on #1 must NOT double-deduct overlap or drop subsequent solo inner work (`290 -> 360`).
+        rsi_wf.exploration_pool.begin_active_work_span("1", started_at_elapsed=200.0)
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 270.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work(notify=False, min_delta_seconds=30.0)
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 290.0}) + "\n",
+        )
+        rsi_wf.exploration_pool.end_active_work_span("1", ended_at_elapsed=290.0)
+        rsi_wf.on_member_turn_attempt_finished(
+            credited_by_node={"1": 90.0},
+            started_clock=200.0,
+            ended_clock=290.0,
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 360.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        c1_after_midturn = rsi_wf.exploration_pool.get("1").active_work_seconds
+        if c1_after_midturn != 235.0:
+            raise AssertionError(
+                f"Expected #1 active_work_seconds=235.0 (75 + 90 concurrent outer/inner + 70 solo inner) without mid-turn double-deduction, got {c1_after_midturn}"
+            )
+        # Mid-turn candidate authoring (`100s` authoring `#2` before `resume_reload` at inner `t=480.0`,
+        # followed by `10s` verification `[480 -> 490]` and `100s` solo inner execution `[490 -> 590]`):
+        # pre-switch `[360 -> 480]` (minus `20s` outer `#1` overlap) belongs to `#1`, `#2`'s watermark
+        # must NEVER inflate ahead of `490.0`, and `#2` must receive all `100.0s` of solo `[490 -> 590]`.
+        rsi_wf.on_member_turn_attempt_started()
+        rsi_wf.exploration_pool.record_active_work_seconds("1", 20.0, notify=False)
+        rsi_wf.exploration_pool.record_active_work_seconds("2", 110.0, notify=False)
+        (inner_dir / "runtime" / "active_workflow.json").unlink(missing_ok=True)
+        write_private_text(
+            inner_dir / "runtime" / "workflow.json",
+            json.dumps({"state": "running", "workflow_spec": str(cand2_ws)}) + "\n",
+        )
+        (inner_dir / "runtime" / "workflow_archive").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            inner_dir / "runtime" / "workflow_archive" / "history.jsonl",
+            json.dumps(
+                {
+                    "sequence": 1,
+                    "action": "resume_reload",
+                    "previous_workflow_spec": str(cand1_ws),
+                    "next_workflow_dir": str(cand2_ws),
+                    "switched_at_elapsed_seconds": 480.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 490.0}) + "\n",
+        )
+        rsi_wf.on_member_turn_attempt_finished(
+            credited_by_node={"1": 20.0, "2": 110.0},
+            started_clock=360.0,
+            ended_clock=490.0,
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 590.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        c1_after_reload = rsi_wf.exploration_pool.get("1").active_work_seconds
+        c2_after_reload = rsi_wf.exploration_pool.get("2").active_work_seconds
+        if c1_after_reload != 355.0 or c2_after_reload != 215.0:
+            raise AssertionError(
+                f"Expected resume_reload mid-turn authoring to yield #1=355.0 and #2=215.0 without future-watermark inflation, got #1={c1_after_reload}, #2={c2_after_reload}"
+            )
+        # Verify:
+        # (a) `"rolled_back"` overlay fault at `switched_at=630.0` attributes pre-rollback `[590 -> 630]` (`+40s`)
+        #     to `#2` (`workflow_dir`) and post-rollback `[630 -> 645]` (`+15s`) to `#1` (`fallback_dir`);
+        # (b) Seeded `#0` baseline (`status="mature"`) accrues inner benchmark active work;
+        # (c) Child subworkflow bound to parent node via `parent_active_work_target` excludes child idle/backoff sleeps.
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rolled_back",
+                    "workflow_dir": str(cand2_ws),
+                    "fallback_dir": str(cand1_ws),
+                    "switched_at_elapsed_seconds": 630.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 645.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        c1_rb = rsi_wf.exploration_pool.get("1").active_work_seconds
+        c2_rb = rsi_wf.exploration_pool.get("2").active_work_seconds
+        if c1_rb != 370.0 or c2_rb != 255.0:
+            raise AssertionError(
+                f"Expected rolled_back split [590->630] on #2 (+40s => 255.0) and [630->645] on #1 (+15s => 370.0), got #1={c1_rb}, #2={c2_rb}"
+            )
+        base0_ws = (rsi_wf.workspaces_directory / "0-base-wf").resolve()
+        base0_ws.mkdir(parents=True, exist_ok=True)
+        rsi_wf.exploration_pool.update("0", code_workspace_path=str(base0_ws))
+        base0_inner = rsi_root / "inner-base0"
+        (base0_inner / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            base0_inner / "runtime" / "workflow.json",
+            json.dumps({"state": "running", "workflow_spec": str(base0_ws)}) + "\n",
+        )
+        write_private_text(
+            base0_inner / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 0.0}) + "\n",
+        )
+        rsi_wf.record_candidate_inner_session("0", str(base0_inner), register_managed=True)
+        write_private_text(
+            base0_inner / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 55.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        if rsi_wf.exploration_pool.get("0").active_work_seconds != 55.0:
+            raise AssertionError(
+                f"Expected seeded mature #0 to accrue 55.0s inner benchmark work, got {rsi_wf.exploration_pool.get('0').active_work_seconds}"
+            )
+        parent_sub_node = turn_pool.add(
+            ExplorationItem(name="Parent subwf node", description="Excludes child idle"),
+            task_revision_number=1,
+        )
+        child_stub_wf = StubSpanWorkflow()
+        child_stub_wf.parent_active_work_target = (stub_wf, parent_sub_node)
+        child_stub_agent = StubSpanAgent(child_stub_wf)
+        child_stub_agent.bound = ()
+        turn_clock[0] = 500.0
+        with child_stub_agent.track_step_active_work():
+            with child_stub_agent.track_turn_active_work():
+                turn_clock[0] = 520.0
+            # 80s child backoff/idle sleep `[520 -> 600]` MUST NOT count on parent node!
+            turn_clock[0] = 600.0
+            with child_stub_agent.track_turn_active_work():
+                turn_clock[0] = 615.0
+        if turn_pool.get(parent_sub_node).active_work_seconds != 35.0:
+            raise AssertionError(
+                f"Expected subworkflow parent node to count only 35.0s active child turns (excluding 80s idle), got {turn_pool.get(parent_sub_node).active_work_seconds}"
+            )
+        # Verify:
+        # (1) Seeded `"mature"` `#0` accrues post-creation `attribute_unbound_turn_work("0")` segments;
+        # (2) Multi-transition inner `.workflow-switch` + `"rolled_back"` AND `"rejected"` inside one
+        #     outer sync window (`[645 -> 945]` on `#1`, `[945 -> 947]` on `#2`, rollback to `#1` at `947`,
+        #     `"rejected"` to `#2` at `955`, sync at `965`) credits `#1` +318s and `#2` +2s;
+        # (3) `storage_abandoned=True` cancellation teardown never writes or resurrects `lineage.sqlite3`.
+        turn_clock[0] = 700.0
+        seeded_pool = ExplorationPool(
+            timed_sess / "seeded_mature_base0",
+            elapsed_clock=lambda: turn_clock[0],
+        )
+        seeded_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Seeded Base",
+                description="Mature at creation",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+
+        class SeededBaseWorkflow(StubSpanWorkflow):
+            def active_work_pool(self) -> ExplorationPool | None:
+                return None if self.storage_abandoned else seeded_pool
+
+        seeded_wf = SeededBaseWorkflow()
+        seeded_agent = StubSpanAgent(seeded_wf)
+        turn_clock[0] = 680.0
+        with seeded_agent.track_step_active_work(), seeded_agent.track_turn_active_work():
+            turn_clock[0] = 700.0
+            seeded_agent.attribute_unbound_turn_work("0")
+            turn_clock[0] = 730.0
+            seeded_agent.attribute_unbound_turn_work("0")
+        if seeded_pool.get("0").active_work_seconds != 50.0:
+            raise AssertionError(
+                f"Expected seeded mature #0 to accrue both [680->700] and post-creation [700->730] (=50.0s), got {seeded_pool.get('0').active_work_seconds}"
+            )
+        from forersi.workflow_runtimes.loader import append_workflow_transition_history
+
+        append_workflow_transition_history(
+            inner_dir,
+            action="hot_switch",
+            previous_workflow_spec=str(cand1_ws),
+            next_workflow_spec=str(cand2_ws),
+            switched_at_elapsed_seconds=945.0,
+        )
+        append_workflow_transition_history(
+            inner_dir,
+            action="rollback",
+            previous_workflow_spec=str(cand2_ws),
+            next_workflow_spec=str(cand1_ws),
+            switched_at_elapsed_seconds=947.0,
+        )
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rejected",
+                    "workflow_dir": str(cand2_ws),
+                    "fallback_dir": str(cand1_ws),
+                    "previous_workflow_dir": str(cand2_ws),
+                    "switched_at_elapsed_seconds": 947.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 965.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        if (
+            rsi_wf.exploration_pool.get("1").active_work_seconds != 688.0
+            or rsi_wf.exploration_pool.get("2").active_work_seconds != 257.0
+        ):
+            raise AssertionError(
+                "Expected multi-transition sync window to credit #1 +318s (=>688.0) and #2 +2s (=>257.0), "
+                f"got #1={rsi_wf.exploration_pool.get('1').active_work_seconds}, #2={rsi_wf.exploration_pool.get('2').active_work_seconds}"
+            )
+        abandoned_child_wf = StubSpanWorkflow()
+        abandoned_child_wf.parent_active_work_target = (seeded_wf, "0")
+        abandoned_child_agent = StubSpanAgent(abandoned_child_wf)
+        with (
+            abandoned_child_agent.track_step_active_work(),
+            abandoned_child_agent.track_turn_active_work(),
+        ):
+            seeded_wf.storage_abandoned = True
+            shutil.rmtree(seeded_pool.directory)
+        if seeded_pool.directory.exists():
+            raise AssertionError(
+                "Expected storage_abandoned=True teardown to never recreate unlinked explorations directory."
+            )
+        # Verify `build_resource_ledger` forwards `usage.active_seconds` so open-span nodes report live duration,
+        # and `commit_curation_turn` rebinds `curator.active_candidate_id` when settling an existing batch.
+        from forersi.agent_runtimes.usage import SessionUsageSummary
+        from forersi.reporting.chart_layout import build_resource_ledger
+        from forersi.workflows.sidecar.knowledge.agents.curator.agent import CuratorAgent
+        from forersi.workflows.sidecar.knowledge.agents.curator.tools import (
+            CurationTurnDecision,
+            commit_curation_turn,
+        )
+        from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
+
+        open_ledger_item = ExplorationItem(
+            exploration_id="7",
+            name="Open span node",
+            description="Open active span",
+            status="experimenting",
+            started_at_seconds=100.0,
+            active_work_seconds=120.0,
+            active_work_started_at_seconds=300.0,
+        )
+        ledger_entries = build_resource_ledger(
+            [open_ledger_item],
+            SessionUsageSummary(active_seconds=400.0),
+        )
+        if not ledger_entries or ledger_entries[0].node_duration_seconds != 220:
+            raise AssertionError(
+                f"Expected build_resource_ledger open-span node_duration_seconds=220, got {ledger_entries!r}"
+            )
+        kb_wf = SidecarKnowledgeWorkflow(
+            WorkflowConfig(workflow_name="sidecar-knowledge"),
+            timed_sess / "curator_rebind_check",
+        )
+        kb_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Base KB",
+                description="Base",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        kb_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="1",
+                name="Batch 1",
+                description="Existing batch",
+                parent_exploration_ids=["0"],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        stub_curator = object.__new__(CuratorAgent)
+        stub_curator.workflow = kb_wf
+        stub_curator.active_candidate_id = None
+        commit_curation_turn(
+            stub_curator,
+            CurationTurnDecision(action="retire_batch", candidate_id="1", analysis_summary="Drop"),
+        )
+        if stub_curator.active_usage_node_ids() != ("1",):
+            raise AssertionError(
+                f"Expected commit_curation_turn to rebind curator.active_candidate_id='1', got {stub_curator.active_usage_node_ids()}"
+            )
+        # Verify R9 edge cases:
+        # (1) Post-tool settle tail (`seg_start < now`) on an unbound `attribute_unbound_turn_work("0")`
+        #     turn credits the tail to `"0"` AND passes full `credited_by_node` to `RsiDefaultWorkflow`;
+        # (2) Seeded `"mature"` `#0` ticks live in `node_duration_seconds(now)` while an observation span
+        #     is open and `clear_open_active_work_spans()` folds post-creation open spans without clamping;
+        # (3) Managed inner session stopping mid-outer-turn deducts concurrent overlap, and
+        #     `after_lead_subflow()` flushes `< 30s` final inner deltas.
+        rsi_clock = [0.0]
+        rsi_wf.exploration_pool.elapsed_clock = lambda: rsi_clock[0]
+        rsi_stub_agent = StubSpanAgent(rsi_wf)
+        rsi_stub_agent.bound = ()
+        rsi_clock[0] = 100.0
+        with rsi_stub_agent.track_step_active_work(), rsi_stub_agent.track_turn_active_work():
+            rsi_clock[0] = 144.0
+            rsi_stub_agent.attribute_unbound_turn_work("0")
+            write_private_text(
+                base0_inner / "runtime" / "task" / "elapsed.json",
+                json.dumps({"elapsed_seconds": 100.2}) + "\n",
+            )
+            # Clock advances 1.2s after tool call returns before turn closes (`now=145.2 > 144.0`).
+            rsi_clock[0] = 145.2
+        if rsi_wf.exploration_pool.get("0").active_work_seconds != 100.2:
+            raise AssertionError(
+                f"Expected unbound #0 turn with post-tool tail to conserve 100.2s without double-counting concurrent inner 45.2s, got {rsi_wf.exploration_pool.get('0').active_work_seconds}"
+            )
+        rsi_clock[0] = 600.0
+        rsi_wf.begin_member_active_work(("0",), started_at_elapsed=600.0)
+        rsi_clock[0] = 640.0
+        live_base0_dur = rsi_wf.exploration_pool.get("0").node_duration_seconds(640.0)
+        rsi_wf.exploration_pool.clear_open_active_work_spans()
+        folded_base0 = rsi_wf.exploration_pool.get("0").active_work_seconds
+        if live_base0_dur != 140 or folded_base0 != 140.2:
+            raise AssertionError(
+                f"Expected live seeded #0 duration=140s and folded crash recovery=140.2s, got live={live_base0_dur}, folded={folded_base0}"
+            )
+        # Inner session `base0_inner` runs 50s (`100.2 -> 150.2`) and STOPS mid-outer-turn (`55s` outer on #0):
+        rsi_clock[0] = 700.0
+        rsi_stub_agent.bound = ("0",)
+        with rsi_stub_agent.track_step_active_work(), rsi_stub_agent.track_turn_active_work():
+            write_private_text(
+                base0_inner / "runtime" / "task" / "elapsed.json",
+                json.dumps({"elapsed_seconds": 150.2}) + "\n",
+            )
+            write_private_text(
+                base0_inner / "runtime" / "workflow.json",
+                json.dumps({"state": "stopped", "workflow_spec": str(base0_ws)}) + "\n",
+            )
+            rsi_clock[0] = 755.0
+        if rsi_wf.exploration_pool.get("0").active_work_seconds != 195.2:
+            raise AssertionError(
+                f"Expected mid-turn STOPPED inner session to deduct 50s concurrent overlap (140.2 + 55 = 195.2), got {rsi_wf.exploration_pool.get('0').active_work_seconds}"
+            )
+        write_private_text(
+            base0_inner / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 162.2}) + "\n",
+        )
+        await rsi_wf.after_lead_subflow()
+        if rsi_wf.exploration_pool.get("0").active_work_seconds != 207.2:
+            raise AssertionError(
+                f"Expected after_lead_subflow() to flush <30s (+12s) inner tail to 207.2s, got {rsi_wf.exploration_pool.get('0').active_work_seconds}"
+            )
+        # Co-relocated `outer-rsi` + `inner-run` across `/host_a/outputs` -> `/host_b/outputs`
+        # (including same-host `outputs/` copies while `/host_a` still exists, hot-switch + rollback
+        # `history.jsonl`, `portable_active_workflow`, and reclaimed workspace path-segment fallback).
+        from forersi.workflow_runtimes.loader import archive_prior_session_workflow
+        from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
+        from forersi.workflow_runtimes.session_snapshots import snapshot_active_workflow_overlay
+
+        co_host_a = timed_sess / "co_host_a" / "outputs"
+        co_host_b = timed_sess / "co_host_b" / "outputs"
+        co_outer_a = co_host_a / "outer-rsi"
+        co_inner_a = co_host_a / "inner-run"
+        co_inner_rolled_a = co_host_a / "inner-rolled"
+        co_cand1_a = co_outer_a / "workspaces" / "1-cand"
+        co_cand2_a = co_outer_a / "workspaces" / "2-cand"
+        for ws_dir, cls_name, wf_slug in (
+            (co_cand1_a, "CoRelocCand1Workflow", "co-reloc-cand1"),
+            (co_cand2_a, "CoRelocCand2Workflow", "co-reloc-cand2"),
+        ):
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            write_private_text(
+                ws_dir / "workflow.py",
+                "from forersi import TaskDefaultWorkflow\n\n"
+                f"class {cls_name}(TaskDefaultWorkflow):\n"
+                f"    workflow_name = {wf_slug!r}\n",
+            )
+        (co_outer_a / "runtime").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            co_outer_a / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "outer-rsi",
+                    "workflow_name": "rsi-default",
+                    "workflow_spec": "rsi-default",
+                    "state": "stopped",
+                }
+            )
+            + "\n",
+        )
+        co_outer_wf_a = RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            co_outer_a,
+        )
+        co_outer_wf_a.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Co Base",
+                description="Base",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        co_outer_wf_a.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="1",
+                name="Co Cand 1",
+                description="First candidate",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(co_cand1_a),
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        co_outer_wf_a.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="2",
+                name="Co Cand 2",
+                description="Second candidate",
+                parent_exploration_ids=["1"],
+                code_workspace_path=str(co_cand2_a),
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        co_outer_wf_a.register_managed_inner_session("inner-run", make_active=True)
+        co_outer_wf_a.record_candidate_inner_session("1", "inner-run")
+        co_outer_wf_a.checkpoint.inner_session_active_watermarks["inner-run"] = 0.0
+        co_outer_wf_a.save_checkpoint()
+
+        (co_inner_a / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            co_inner_a / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "inner-run",
+                    "workflow_name": "co-reloc-cand1",
+                    "workflow_spec": str(co_cand1_a),
+                    "state": "stopped",
+                }
+            )
+            + "\n",
+        )
+        archive_prior_session_workflow(
+            co_inner_a,
+            co_cand2_a,
+            action="switch",
+            switched_at_elapsed_seconds=300.0,
+        )
+        write_private_text(
+            co_inner_a / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "active",
+                    "workflow_dir": str(co_cand2_a),
+                    "fallback_dir": str(co_cand1_a),
+                    "previous_workflow_dir": str(co_cand1_a),
+                    "host_workflow_spec": str(co_cand1_a),
+                    "switched_at_elapsed_seconds": 300.0,
+                }
+            )
+            + "\n",
+        )
+        snapshot_active_workflow_overlay(co_inner_a)
+        write_private_text(
+            co_inner_a / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 420.0}) + "\n",
+        )
+
+        (co_inner_rolled_a / "runtime").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            co_inner_rolled_a / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "inner-rolled",
+                    "workflow_name": "co-reloc-cand1",
+                    "workflow_spec": str(co_cand1_a),
+                    "state": "stopped",
+                }
+            )
+            + "\n",
+        )
+        append_workflow_transition_history(
+            co_inner_rolled_a,
+            action="rollback",
+            previous_workflow_spec=str(co_cand2_a),
+            next_workflow_spec=str(co_cand1_a),
+            switched_at_elapsed_seconds=210.0,
+        )
+        write_private_text(
+            co_inner_rolled_a / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rolled_back",
+                    "workflow_dir": str(co_cand2_a),
+                    "fallback_dir": str(co_cand1_a),
+                    "previous_workflow_dir": str(co_cand2_a),
+                    "switched_at_elapsed_seconds": 210.0,
+                }
+            )
+            + "\n",
+        )
+
+        shutil.copytree(co_host_a, co_host_b)
+        co_outer_b = co_host_b / "outer-rsi"
+        co_inner_b = co_host_b / "inner-run"
+        co_inner_rolled_b = co_host_b / "inner-rolled"
+        co_cand1_b = (co_outer_b / "workspaces" / "1-cand").resolve()
+        co_cand2_b = (co_outer_b / "workspaces" / "2-cand").resolve()
+        for relocated_dir in (co_outer_b, co_inner_b, co_inner_rolled_b):
+            rebase_relocated_session_directory(relocated_dir, output_dir=co_host_b)
+
+        rebased_inner_active = json.loads(
+            (co_inner_b / "runtime" / "active_workflow.json").read_text(encoding="utf-8")
+        )
+        rebased_rolled_active = json.loads(
+            (co_inner_rolled_b / "runtime" / "active_workflow.json").read_text(encoding="utf-8")
+        )
+        rebased_history_entry = json.loads(
+            (co_inner_b / "runtime" / "workflow_archive" / "history.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()[0]
+        )
+        if (
+            rebased_inner_active.get("workflow_dir") != str(co_cand2_b)
+            or rebased_inner_active.get("fallback_dir") != str(co_cand1_b)
+            or rebased_inner_active.get("previous_workflow_dir") != str(co_cand1_b)
+            or rebased_rolled_active.get("workflow_dir") != str(co_cand2_b)
+            or rebased_rolled_active.get("fallback_dir") != str(co_cand1_b)
+            or rebased_rolled_active.get("previous_workflow_dir") != str(co_cand2_b)
+            or rebased_history_entry.get("previous_workflow_spec") != str(co_cand1_b)
+            or rebased_history_entry.get("next_workflow_dir") != str(co_cand2_b)
+        ):
+            raise AssertionError(
+                f"Expected co-relocated sessions to rebase onto `/co_host_b/outputs/outer-rsi/workspaces/...`, got active={rebased_inner_active}, rolled={rebased_rolled_active}, history={rebased_history_entry}"
+            )
+        shutil.rmtree(co_host_a)
+        co_outer_wf_b = RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            co_outer_b,
+        )
+        co_outer_wf_b.restore_saved_checkpoint()
+        if (
+            co_outer_wf_b.match_candidate_id_for_workflow_path(
+                "/foreign_host/outputs/outer-rsi/workspaces/1-cand/workflow.py:CoRelocCand1Workflow"
+            )
+            != "1"
+        ):
+            raise AssertionError(
+                "Expected `match_candidate_id_for_workflow_path` to resolve foreign/reclaimed `workspaces/<id>-<slug>` paths."
+            )
+        co_outer_wf_b.sync_candidate_inner_active_work()
+        if (
+            co_outer_wf_b.exploration_pool.get("1").active_work_seconds != 300.0
+            or co_outer_wf_b.exploration_pool.get("2").active_work_seconds != 120.0
+        ):
+            raise AssertionError(
+                f"Expected co-relocated RSI outer session to credit #1=300.0s and #2=120.0s after relocation, got #1={co_outer_wf_b.exploration_pool.get('1').active_work_seconds}, #2={co_outer_wf_b.exploration_pool.get('2').active_work_seconds}"
+            )
+
+        # Verify R11 invariants:
+        # (1) Multi-step `track_cycle_active_work` + pre-edit `Checker` `share_pre_binding_active_work`
+        #     conserves Stage 1 + Socratic challenge + Stage 2 pre-tool seconds onto the newly created
+        #     candidate `#3` and backdates `started_at_seconds` to Stage 1's start (`1000.0`), while
+        #     rework `bound_candidate_id="3"` opens a live 1D span directly on `Checker`;
+        # (2) Concurrent `Coordinator` turn (`participates_in_node_active_work() == False`) running
+        #     mid-Supervisor-turn neither blocks `has_pending_outer_turn_work`, nor inflates `Checker`'s
+        #     `accumulated_turn_seconds`, nor resets `Supervisor`'s overlap snapshot (preventing 30s
+        #     future-watermark inflation on newly launched `inner-fresh` and double-deduction on `#1`);
+        # (3) Fresh `0.0s` detached inner session (`inner-fresh`) persists `watermarks["inner-fresh"] = 0.0`
+        #     immediately at launch so a `< 30s` rollback (`25.0s`) to `task-default` credits all `25.0s`
+        #     to `#3` instead of losing pre-rollback execution.
+        r11_clock = [1000.0]
+        co_outer_wf_b.exploration_pool.elapsed_clock = lambda: r11_clock[0]
+        co_outer_wf_b.sample_active_work_clock = lambda: r11_clock[0]  # type: ignore[method-assign]
+        lead_sup = StubSpanAgent(co_outer_wf_b, name="supervisors/supervisor-1")
+        comp_chk = StubSpanAgent(co_outer_wf_b, name="checkers/checker-1")
+        coord_stub = StubSpanAgent(co_outer_wf_b, track_nodes=False, name="global/coordinator")
+
+        with lead_sup.track_cycle_active_work():
+            # Stage 1 (unbound diagnosis/design: 1000 -> 1020 = 20s).
+            with lead_sup.track_step_active_work(), lead_sup.track_turn_active_work():
+                r11_clock[0] = 1020.0
+            # Pre-edit Socratic Checker challenge (1025 -> 1040 = 15s; 5s idle gap excluded).
+            r11_clock[0] = 1025.0
+            with (
+                comp_chk.share_pre_binding_active_work(lead_sup, bound_candidate_id=None),
+                comp_chk.track_turn_active_work(),
+            ):
+                # Concurrent Coordinator operator chat turn (1028 -> 1033 = 5s) must NOT inflate comp_chk!
+                r11_clock[0] = 1028.0
+                with coord_stub.track_step_active_work(), coord_stub.track_turn_active_work():
+                    r11_clock[0] = 1033.0
+                r11_clock[0] = 1040.0
+            if comp_chk.accumulated_turn_seconds != 15.0:
+                raise AssertionError(
+                    f"Expected Checker accumulated_turn_seconds=15.0 isolated from 5s Coordinator turn, got {comp_chk.accumulated_turn_seconds}"
+                )
+            # Stage 2 (1040 -> 1160 = 120s): creates `#3` at 1050, launches fresh `0.0s` `inner-fresh`
+            # on `#3` at 1150 (which runs 10s by 1160), while Coordinator runs mid-turn at 1080..1090!
+            co_cand3_b = (co_outer_b / "workspaces" / "3-cand").resolve()
+            co_cand3_b.mkdir(parents=True, exist_ok=True)
+            write_private_text(
+                co_cand3_b / "workflow.py",
+                "from forersi import TaskDefaultWorkflow\n\n"
+                "class CoRelocCand3Workflow(TaskDefaultWorkflow):\n"
+                "    workflow_name = 'co-reloc-cand3'\n",
+            )
+            with lead_sup.track_step_active_work(), lead_sup.track_turn_active_work():
+                r11_clock[0] = 1050.0
+                co_outer_wf_b.exploration_pool.add(
+                    ExplorationItem(
+                        exploration_id="3",
+                        name="Co Cand 3",
+                        description="Multi-step candidate",
+                        parent_exploration_ids=["2"],
+                        code_workspace_path=str(co_cand3_b),
+                        status="exploring",
+                        started_at_seconds=1050.0,
+                    ),
+                    task_revision_number=1,
+                )
+                lead_sup.active_candidate_id = "3"
+                lead_sup.sync_turn_active_work_bindings()
+                r11_clock[0] = 1080.0
+                with coord_stub.track_step_active_work(), coord_stub.track_turn_active_work():
+                    if co_outer_wf_b.has_pending_outer_turn_work("1"):
+                        raise AssertionError(
+                            "Concurrent Coordinator turn must never mark unrelated candidates as blocked."
+                        )
+                    r11_clock[0] = 1090.0
+                co_inner_fresh = co_host_b / "inner-fresh"
+                (co_inner_fresh / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    co_inner_fresh / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "inner-fresh",
+                            "workflow_name": "co-reloc-cand3",
+                            "workflow_spec": str(co_cand3_b),
+                            "state": "running",
+                            "pid": 777001,
+                            "process_created_at": 1150.0,
+                        }
+                    )
+                    + "\n",
+                )
+                write_private_text(
+                    co_inner_fresh / "runtime" / "task" / "elapsed.json",
+                    json.dumps({"elapsed_seconds": 0.0}) + "\n",
+                )
+                co_outer_wf_b.record_candidate_inner_session(
+                    "3", "inner-fresh", register_managed=True
+                )
+                if (
+                    co_outer_wf_b.checkpoint.inner_session_active_watermarks.get("inner-fresh")
+                    != 0.0
+                ):
+                    raise AssertionError(
+                        f"Expected fresh 0.0s inner session to persist initial 0.0 watermark immediately, got {co_outer_wf_b.checkpoint.inner_session_active_watermarks}"
+                    )
+                write_private_text(
+                    co_inner_fresh / "runtime" / "task" / "elapsed.json",
+                    json.dumps({"elapsed_seconds": 10.0}) + "\n",
+                )
+                r11_clock[0] = 1160.0
+
+        cand3_after_cycle = co_outer_wf_b.exploration_pool.get("3")
+        fresh_wm_after_cycle = co_outer_wf_b.checkpoint.inner_session_active_watermarks.get(
+            "inner-fresh"
+        )
+        # `#3` active work = 20s (Stage 1) + 15s (pre-edit Checker) + 120s (Stage 2) = 155.0s,
+        # `started_at_seconds` backdated to 1000.0, and `inner-fresh` watermark clamped to 10.0s (NOT 40.0s!).
+        if (
+            cand3_after_cycle.active_work_seconds != 155.0
+            or cand3_after_cycle.started_at_seconds != 1000.0
+            or fresh_wm_after_cycle != 10.0
+        ):
+            raise AssertionError(
+                f"Expected R11 multi-step + concurrent Coordinator cycle to yield #3=155.0s (started=1000.0) and inner-fresh wm=10.0, got item={cand3_after_cycle!r}, wm={fresh_wm_after_cycle}"
+            )
+        # Rework Socratic challenge with `bound_candidate_id="3"` opens a live 1D span (+12.0s => 167.0s).
+        r11_clock[0] = 1200.0
+        with (
+            comp_chk.share_pre_binding_active_work(lead_sup, bound_candidate_id="3"),
+            comp_chk.track_turn_active_work(),
+        ):
+            r11_clock[0] = 1212.0
+        # Fresh `0.0s`-seeded session (`wm=10.0`) runs `#3` to `25.0s` (+15.0s solo) and rolls back to `task-default`!
+        append_workflow_transition_history(
+            co_inner_fresh,
+            action="rollback",
+            previous_workflow_spec=str(co_cand3_b),
+            next_workflow_spec="task-default",
+            switched_at_elapsed_seconds=25.0,
+        )
+        write_private_text(
+            co_inner_fresh / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "inner-fresh",
+                    "workflow_name": "task-default",
+                    "workflow_spec": "task-default",
+                    "state": "running",
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            co_inner_fresh / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rolled_back",
+                    "workflow_dir": str(co_cand3_b),
+                    "fallback_dir": None,
+                    "previous_workflow_dir": str(co_cand3_b),
+                    "switched_at_elapsed_seconds": 25.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            co_inner_fresh / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 40.0}) + "\n",
+        )
+        co_outer_wf_b.sync_candidate_inner_active_work()
+        if co_outer_wf_b.exploration_pool.get("3").active_work_seconds != 182.0:
+            raise AssertionError(
+                f"Expected #3 to retain +12.0s rework challenge and +15.0s pre-rollback inner execution (=>182.0s), got {co_outer_wf_b.exploration_pool.get('3').active_work_seconds}"
+            )
+
+        # Zero-delta span closure must materialize `active_work_seconds = 0.0` (never reverting to `None` lifespan)
+        # and settled items must ignore `begin_active_work_span`.
+        zero_span_id = turn_pool.add(
+            ExplorationItem(
+                name="Zero delta", description="Fast zero-clock span", status="exploring"
+            ),
+            task_revision_number=1,
+        )
+        turn_pool.begin_active_work_span(zero_span_id)
+        turn_pool.end_active_work_span(zero_span_id)
+        turn_clock[0] = 5000.0
+        zero_item = turn_pool.get(zero_span_id)
+        turn_pool.update(zero_span_id, status="mature")
+        turn_pool.begin_active_work_span(zero_span_id)
+        if (
+            zero_item.active_work_seconds != 0.0
+            or zero_item.node_duration_seconds(5000.0) != 0
+            or zero_span_id in turn_pool.active_work_span_counts
+        ):
+            raise AssertionError(
+                f"Expected zero-delta span to materialize 0.0s and settled node to reject new spans: {zero_item!r}"
+            )
         t_bidx, t_grouped = group_measurements(
             timed_items, include_stage_history=True, current_elapsed_seconds=1800.0
         )
@@ -20503,6 +24622,10 @@ async def verify_checker_pool_and_subagents() -> None:
         proposed_candidate = False
         candidate_proposed = asyncio.Event()
         explorer_parked_once = asyncio.Event()
+        wave0_prepare_entered = asyncio.Event()
+        wave0_profile_entered = asyncio.Event()
+        wave0_runbook_entered = asyncio.Event()
+        profile_author_name: str | None = None
         reviewed_pub_ids: list[str] = []
         propose_calls_by_agent: dict[str, int] = {}
         explorer_reset_calls = 0
@@ -20529,16 +24652,24 @@ async def verify_checker_pool_and_subagents() -> None:
 
             async def study_framework(self, task_file: Path) -> None:
                 del task_file
-                if "0" not in self.workflow.exploration.in_flight_experiments:
-                    raise AssertionError(
-                        "Expected cold-start `#0` baseline to be queued onto `ExperimentSubflow` before `study_framework` runs."
-                    )
+                nonlocal profile_author_name
+                profile_author_name = self.agent_name
+                wave0_profile_entered.set()
+                await asyncio.wait_for(
+                    asyncio.gather(wave0_prepare_entered.wait(), wave0_runbook_entered.wait()),
+                    timeout=5.0,
+                )
                 write_private_text(self.workflow.target_profile_path, "# Target Profile\n")
 
             async def prepare_baseline(
                 self, *, allow_reference_adoption: bool = True, feedback: str | None = None
             ) -> None:
                 del allow_reference_adoption, feedback
+                wave0_prepare_entered.set()
+                await asyncio.wait_for(
+                    asyncio.gather(wave0_profile_entered.wait(), wave0_runbook_entered.wait()),
+                    timeout=5.0,
+                )
                 b_ws = self.workspaces_directory / "0-baseline"
                 provision_workspace_checkout(git_base, b_ws)
                 rec = self.drafts_directory / "b-rec.md"
@@ -20776,6 +24907,11 @@ async def verify_checker_pool_and_subagents() -> None:
 
             async def study_framework(self, task_file: Path) -> None:
                 del task_file
+                wave0_runbook_entered.set()
+                await asyncio.wait_for(
+                    asyncio.gather(wave0_prepare_entered.wait(), wave0_profile_entered.wait()),
+                    timeout=5.0,
+                )
                 write_private_text(self.workflow.runbook_path, "# Experiment Runbook\n")
 
             async def run_experiments(
@@ -20928,6 +25064,8 @@ async def verify_checker_pool_and_subagents() -> None:
             or not sub_wf.exploration.baseline_settled
             or bool(sub_wf.experiments.entries)
             or sorted(reviewed_pub_ids) != ["0", "1"]
+            or profile_author_name != "explorer-2"
+            or "explorer-2" not in propose_calls_by_agent
             or max_pre_baseline_explorers < 1
             or max_pre_baseline_explorers > 4
             or not (4 <= len(propose_calls_by_agent) <= 5)
@@ -20940,6 +25078,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"Unexpected `ExplorationSubflow.run()` + `ExperimentSubflow.run()` end state: "
                 f"#0={settled_0.status}, #1={settled_1.status} (stages={settled_1.prior_stage_durations}, "
                 f"adopted={settled_1.adopted_conditions}), reviewed_pub={reviewed_pub_ids}, "
+                f"profile_author={profile_author_name}, "
                 f"max_pre_baseline={max_pre_baseline_explorers}, proposes={propose_calls_by_agent}, "
                 f"resets={explorer_reset_calls}, warm_notes={warm_notes}, "
                 f"entries={list(sub_wf.experiments.entries)}"
@@ -23788,6 +27927,21 @@ async def verify_checker_pool_and_subagents() -> None:
             raise AssertionError(
                 "Expected `conclude_exploration` to pass primary file pointers without inlining `record.md`."
             )
+        # Drain async portable snapshot / background reclaim threads before TemporaryDirectory exits.
+        for live_wf in (wf, sub_wf, fast_wf, budget_wf, budget_resumed_wf, cap_wf, elastic_wf):
+            if live_wf.pending_usage_handle is not None:
+                live_wf.pending_usage_handle.cancel()
+                live_wf.pending_usage_handle = None
+            if (
+                live_wf.portable_snapshot_task is not None
+                and not live_wf.portable_snapshot_task.done()
+            ):
+                with suppress(BaseException):
+                    await live_wf.portable_snapshot_task
+            if hasattr(live_wf, "experiments") and live_wf.experiments.background_io_tasks:
+                await asyncio.gather(
+                    *tuple(live_wf.experiments.background_io_tasks), return_exceptions=True
+                )
 
 
 async def verify_outputs_and_tui(session_dir: Path) -> None:
@@ -30482,8 +34636,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 "Expected `action_toggle_record` to expand `Design & iteration log`."
             )
         app.action_toggle_record()
+        from dataclasses import replace as dc_replace
+
         from forersi.ui.tui.work_progress.i18n import compact_node_owner_badge
-        from forersi.ui.tui.work_progress.node_tabs import format_branch_stop_reason
+        from forersi.ui.tui.work_progress.node_tabs import (
+            format_branch_stop_reason,
+            format_experiment_timing,
+        )
 
         sup_badge = compact_node_owner_badge(
             app,
@@ -30538,6 +34697,72 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if format_branch_stop_reason(dup_stop_item) != "Stopped by task revision":
             raise AssertionError(
                 f"Expected deduplicated branch_stop_reason, got {format_branch_stop_reason(dup_stop_item)!r}"
+            )
+
+        parked_ui_item = node_1.model_copy(
+            update={
+                "started_at_seconds": 100.0,
+                "completed_at_seconds": 36_100.0,
+                "active_work_seconds": 180.0,
+                "estimated_seconds": None,
+                "experiment_duration_seconds": None,
+                "prior_stage_durations": [],
+            }
+        )
+        paused_unsettled_ui_item = parked_ui_item.model_copy(
+            update={
+                "status": "exploring",
+                "completed_at_seconds": None,
+                "measured_at_seconds": None,
+            }
+        )
+        crashed_open_span_ui_item = paused_unsettled_ui_item.model_copy(
+            update={
+                "active_work_seconds": 120.0,
+                "active_work_started_at_seconds": 36_000.0,
+            }
+        )
+        tight_ui_item = parked_ui_item.model_copy(update={"completed_at_seconds": 310.0})
+        legacy_ui_item = parked_ui_item.model_copy(update={"active_work_seconds": None})
+        saved_lang = app.language
+        saved_usage = app.usage_summary
+        saved_wf_state = app.workflow_state
+        try:
+            app.language = "en"
+            en_parked = format_experiment_timing(app.details, parked_ui_item) or ""
+            en_tight = format_experiment_timing(app.details, tight_ui_item) or ""
+            en_legacy = format_experiment_timing(app.details, legacy_ui_item) or ""
+            app.workflow_state = WorkflowState.STOPPED
+            app.usage_summary = dc_replace(saved_usage, active_seconds=36_100)
+            en_paused_unsettled = (
+                format_experiment_timing(app.details, paused_unsettled_ui_item) or ""
+            )
+            en_crashed_open = format_experiment_timing(app.details, crashed_open_span_ui_item) or ""
+            app.workflow_state = saved_wf_state
+            app.usage_summary = saved_usage
+            app.language = "zh"
+            zh_parked = format_experiment_timing(app.details, parked_ui_item) or ""
+            zh_tight = format_experiment_timing(app.details, tight_ui_item) or ""
+        finally:
+            app.language = saved_lang
+            app.usage_summary = saved_usage
+            app.workflow_state = saved_wf_state
+        if (
+            "3m (span 10h)" not in en_parked
+            or "3m (span 10h)" not in en_paused_unsettled
+            or "3m 40s (span 10h)" not in en_crashed_open
+            or "span" in en_tight
+            or "10h" not in en_legacy
+            or "span" in en_legacy
+            or "3m（跨度 10h）" not in zh_parked
+            or "跨度" in zh_tight
+        ):
+            raise AssertionError(
+                "Unexpected format_experiment_timing output: "
+                f"en_parked={en_parked!r}, en_paused_unsettled={en_paused_unsettled!r}, "
+                f"en_crashed_open={en_crashed_open!r}, "
+                f"en_tight={en_tight!r}, en_legacy={en_legacy!r}, "
+                f"zh_parked={zh_parked!r}, zh_tight={zh_tight!r}"
             )
 
         from forersi.agent_runtimes.saved_transcript import (

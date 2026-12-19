@@ -36,6 +36,7 @@ Implementation rules:
 - {% block implementation_and_eval_guidance %}Stay faithful to this node's thesis, reusing or extending `--workspace`-parameterized modules in `{{ shared_directory }}/` (keeping bulky data in `{{ shared_cache.root.resolve() }}` and `{{ exploration_item.code_workspace_path }}` clean).
   - Run fast local checks, subset probes, or render checks upfront: if a fast probe disproves the premise, record the scoped finding and submit `has_experiment=false` immediately; pass `supersede_queued_ids=[...]` when superseding your own unstarted queued drafts.
   - Submit verified structural stepping stones for `advance_experiment` or `mature` (`adopted_conditions=[]`) banking, and delegate standardized screens (`evaluation_mode="screen"`) and full benchmarks (`evaluation_mode="full"`) asynchronously to `experimenters`.{% endblock %}
+- If a mechanism may shift the best parameter setting, record the hypothesis and workload. First isolate the mechanism's effect with a cheap local probe or a comparison against valid parent results at the same workload and shared settings. Test additional parameter values only when the suspected shift could change promotion or `advance_experiment`, and keep them to a minimum.
 {% else %}
 Ensure `#0` executes 100% of the declared target workload without artificial target caps, premature timeouts, or source modifications.
 {% endif %}

@@ -348,6 +348,7 @@ async def create_maintenance_candidate(
     )
     maintainer.active_candidate_id = created_id
     workflow.checkpoint.active_candidate_id = created_id
+    maintainer.sync_turn_active_work_bindings()
     workflow.save_checkpoint()
     record_path = (
         workflow.exploration_pool.item_directory(created_id, candidate_item.name)
@@ -632,6 +633,20 @@ def commit_maintenance_turn(
             published_report_path = str(published)
         except (OSError, ValueError) as error:
             raise ToolError(str(error)) from error
+
+    if (
+        decision.action == "continue_iteration"
+        and clean_candidate_id
+        and clean_candidate_id != BASELINE_ID
+    ):
+        cand_item = require_maintenance_candidate_item(workflow, clean_candidate_id)
+        if cand_item.status not in ("mature", "retired"):
+            maintainer.active_candidate_id = clean_candidate_id
+            workflow.checkpoint.active_candidate_id = clean_candidate_id
+            maintainer.sync_turn_active_work_bindings()
+    elif decision.action in ("retire_candidate", "promote_candidate") and clean_candidate_id:
+        maintainer.active_candidate_id = clean_candidate_id
+        maintainer.sync_turn_active_work_bindings()
 
     return decision.model_copy(
         update={

@@ -625,6 +625,8 @@ def commit_reference_adoption(
                 prior_stage_unit_durations=[],
                 experiment_duration_seconds=None,
                 experiment_unit_seconds=None,
+                active_work_seconds=None,
+                active_work_started_at_seconds=None,
                 required_units=src_item.required_units,
                 target_metrics=adopted_targets,
                 experiment_result=src_item.experiment_result or "succeeded",

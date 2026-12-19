@@ -8,8 +8,8 @@ import inspect
 import json
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -43,6 +43,7 @@ from forersi.agent_runtimes.usage_store import (
 from forersi.config import AgentConfig
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
 from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
+from forersi.workflow_runtimes.turn_active_work import TurnActiveWorkTracker
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -62,6 +63,7 @@ __all__ = [
     "ExpectedToolCalls",
     "InboxMessage",
     "StepToolCalls",
+    "TurnActiveWorkTracker",
     "build_step_retry_prompt",
     "classify_turn_error",
     "coalesce_inbox_messages",
@@ -325,6 +327,9 @@ class BaseAgent:
         self.registered_step_models: dict[type[BaseModel], str] = {}
         self.active_step_validators: dict[type[BaseModel], StepModelValidator[Any]] = {}
         self.active_step_result: BaseModel | None = None
+        self.active_turn_work: TurnActiveWorkTracker | None = None
+        self.temporary_bound_node_ids: tuple[str, ...] = ()
+        self.accumulated_turn_seconds: float = 0.0
         self.subagent_condition = asyncio.Condition()
         self.active_ephemeral_subagents = 0
         bound_tools = list(tools)
@@ -606,147 +611,196 @@ class BaseAgent:
         self.active_step_name = expected.step
         self.base_workflow.publish_agent_states()
         try:
-            while status == "not_submitted":
-                attempt_started = time.monotonic()
-                try:
-                    if not sent_this_attempt:
-                        await self.send_message(
-                            active_prompt,
-                            expected_tool_calls=expected,
-                            completion_check=is_step_complete,
-                        )
-                        dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
-                        sent_this_attempt = True
-                    await self.wait_for_settle()
-                    dispatched_inbox_for_overflow.clear()
-                    self.model_verified = True
-                    self.base_workflow.set_harness_auth_required(
-                        self.agent_runtime.harness_name, False
-                    )
-                    prompt_accepted = True
-                except TURN_RUNTIME_EXCEPTIONS as error:
-                    calls = self.step_tool_calls
-                    if (
-                        sent_this_attempt
-                        and calls is not None
-                        and calls.outcome is None
-                        and calls.expected is expected
-                        and (
-                            calls.is_step_complete()
-                            or (is_step_complete is not None and is_step_complete())
-                        )
-                    ):
-                        calls.outcome = "submitted"
-                        self.model_verified = True
-                        target_idle = self.idle_state
-                        if not self.base_workflow.shutting_down and (
-                            self.agent_runtime.has_pending_prompt
-                            or not await self.agent_runtime.is_healthy()
-                        ):
-                            with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                                if await self.agent_runtime.reconnect(
-                                    initial_state=target_idle.value
-                                ):
-                                    self.state = target_idle
-                        self.collect_undelivered_messages()
-                        if self.state == AgentState.RUNNING:
-                            await self.set_state(target_idle)
-                        return True
+            with self.track_step_active_work():
+                while status == "not_submitted":
+                    attempt_started = time.monotonic()
                     try:
-                        transient_failures, resume = await self.recover_after_turn_error(
-                            error,
-                            attempt=transient_failures + 1,
-                            limit=self.TRANSIENT_TURN_RETRY_LIMIT,
-                            step=expected.step,
+                        with self.track_turn_active_work():
+                            if not sent_this_attempt:
+                                await self.send_message(
+                                    active_prompt,
+                                    expected_tool_calls=expected,
+                                    completion_check=is_step_complete,
+                                )
+                                dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
+                                sent_this_attempt = True
+                            await self.wait_for_settle()
+                        dispatched_inbox_for_overflow.clear()
+                        self.model_verified = True
+                        self.base_workflow.set_harness_auth_required(
+                            self.agent_runtime.harness_name, False
                         )
-                    except AgentContextOverflowError as overflow_error:
-                        if (
-                            sent_this_attempt
-                            and calls is not None
-                            and calls.expected is expected
-                            and calls.outcome is None
-                        ):
-                            calls.outcome = "interrupted"
-                        sent_this_attempt = False
-                        if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
-                            self.inbox = coalesce_inbox_messages(
-                                [
-                                    *dispatched_inbox_for_overflow,
-                                    *self.last_dispatched_inbox,
-                                    *self.inbox,
-                                ],
-                                max_messages=self.MAX_INBOX_MESSAGES,
-                            )
-                            dispatched_inbox_for_overflow.clear()
-                            self.last_dispatched_inbox.clear()
-                        self.last_dispatched_compaction_reanchor = False
-                        if await self.try_recover_context_overflow(
-                            overflow_error,
-                            recoveries=overflow_recoveries,
-                            step=expected.step,
-                        ):
-                            overflow_recoveries += 1
-                            transient_failures = 0
-                            prompt_accepted = False
-                            reanchor = self.build_compaction_reanchor_note(
-                                reason="context_overflow"
-                            ).strip()
-                            recovered_prompt = f"{reanchor}\n\n{prompt}" if reanchor else prompt
-                            active_prompt = recovered_prompt
-                            settled_prompt_after_turn = recovered_prompt
-                            continue
-                        raise
-                    if sent_this_attempt and resume:
-                        continue
-                    # Disarm the interrupted turn without consuming a tool-validation attempt.
-                    if (
-                        sent_this_attempt
-                        and calls is not None
-                        and calls.expected is expected
-                        and calls.outcome is None
-                    ):
-                        calls.outcome = "interrupted"
-                    if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
                         prompt_accepted = True
-                    dispatched_inbox_for_overflow.clear()
-                    sent_this_attempt = False
-                    if (
-                        prompt_accepted
-                        and active_prompt == settled_prompt_after_turn
-                        and self.agent_runtime.has_saved_conversation()
-                    ):
-                        active_prompt = TRANSIENT_CONTINUATION_PROMPT
-                    continue
+                    except TURN_RUNTIME_EXCEPTIONS as error:
+                        (
+                            already_completed,
+                            transient_failures,
+                            overflow_recoveries,
+                            sent_this_attempt,
+                            prompt_accepted,
+                            active_prompt,
+                            settled_prompt_after_turn,
+                        ) = await self.handle_submission_turn_error(
+                            error,
+                            initial_prompt=prompt,
+                            active_prompt=active_prompt,
+                            settled_prompt_after_turn=settled_prompt_after_turn,
+                            expected=expected,
+                            is_step_complete=is_step_complete,
+                            sent_this_attempt=sent_this_attempt,
+                            prompt_accepted=prompt_accepted,
+                            transient_failures=transient_failures,
+                            overflow_recoveries=overflow_recoveries,
+                            dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
+                        )
+                        if already_completed:
+                            return True
+                        continue
 
-                transient_failures = 0
-                sent_this_attempt = False
-                status = self.tool_submission_status(max_attempts=limit)
-                self.log_step_attempt(
-                    expected,
-                    status=status,
-                    limit=limit,
-                    attempt_elapsed=time.monotonic() - attempt_started,
-                    total_elapsed=time.monotonic() - started,
-                )
-                if status == "not_submitted":
-                    # Never re-send the full initial `prompt` into a conversation that already settled it.
-                    next_prompt = (
-                        retry_prompt
-                        if retry_prompt is not None
-                        else build_step_retry_prompt(expected, self.step_tool_calls)
+                    transient_failures = 0
+                    sent_this_attempt = False
+                    status = self.tool_submission_status(max_attempts=limit)
+                    self.log_step_attempt(
+                        expected,
+                        status=status,
+                        limit=limit,
+                        attempt_elapsed=time.monotonic() - attempt_started,
+                        total_elapsed=time.monotonic() - started,
                     )
-                    settled_prompt_after_turn = next_prompt
-                    prompt_accepted = False
-                    active_prompt = next_prompt
-            return status == "submitted"
+                    if status == "not_submitted":
+                        # Never re-send the full initial `prompt` into a conversation that already settled it.
+                        next_prompt = (
+                            retry_prompt
+                            if retry_prompt is not None
+                            else build_step_retry_prompt(expected, self.step_tool_calls)
+                        )
+                        settled_prompt_after_turn = next_prompt
+                        prompt_accepted = False
+                        active_prompt = next_prompt
+                return status == "submitted"
         finally:
             # Cancellation or exhausted recovery must disarm tools before releasing the assignment.
             if (calls := self.active_step_calls) is not None and calls.expected is expected:
                 self.step_tool_calls = None
-            self.base_workflow.record_member_turn_usage(self, node_ids=self.active_usage_node_ids())
+            self.base_workflow.record_member_turn_usage(
+                self, node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids
+            )
             if self.active_step_name == expected.step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
+
+    async def handle_submission_turn_error(
+        self,
+        error: BaseException,
+        *,
+        initial_prompt: str,
+        active_prompt: str,
+        settled_prompt_after_turn: str,
+        expected: ExpectedToolCalls,
+        is_step_complete: Callable[[], bool] | None,
+        sent_this_attempt: bool,
+        prompt_accepted: bool,
+        transient_failures: int,
+        overflow_recoveries: int,
+        dispatched_inbox_for_overflow: list[InboxMessage],
+    ) -> tuple[bool, int, int, bool, bool, str, str]:
+        """Recover from a runtime error during `execute_locked_submission` and return next loop state."""
+        calls = self.step_tool_calls
+        if (
+            sent_this_attempt
+            and calls is not None
+            and calls.outcome is None
+            and calls.expected is expected
+            and (calls.is_step_complete() or (is_step_complete is not None and is_step_complete()))
+        ):
+            calls.outcome = "submitted"
+            self.model_verified = True
+            target_idle = self.idle_state
+            if not self.base_workflow.shutting_down and (
+                self.agent_runtime.has_pending_prompt or not await self.agent_runtime.is_healthy()
+            ):
+                with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                    if await self.agent_runtime.reconnect(initial_state=target_idle.value):
+                        self.state = target_idle
+            self.collect_undelivered_messages()
+            if self.state == AgentState.RUNNING:
+                await self.set_state(target_idle)
+            return (
+                True,
+                transient_failures,
+                overflow_recoveries,
+                False,
+                prompt_accepted,
+                active_prompt,
+                settled_prompt_after_turn,
+            )
+        try:
+            transient_failures, resume = await self.recover_after_turn_error(
+                error,
+                attempt=transient_failures + 1,
+                limit=self.TRANSIENT_TURN_RETRY_LIMIT,
+                step=expected.step,
+            )
+        except AgentContextOverflowError as overflow_error:
+            if (
+                sent_this_attempt
+                and calls is not None
+                and calls.expected is expected
+                and calls.outcome is None
+            ):
+                calls.outcome = "interrupted"
+            if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
+                self.inbox = coalesce_inbox_messages(
+                    [*dispatched_inbox_for_overflow, *self.last_dispatched_inbox, *self.inbox],
+                    max_messages=self.MAX_INBOX_MESSAGES,
+                )
+                dispatched_inbox_for_overflow.clear()
+                self.last_dispatched_inbox.clear()
+            self.last_dispatched_compaction_reanchor = False
+            if await self.try_recover_context_overflow(
+                overflow_error,
+                recoveries=overflow_recoveries,
+                step=expected.step,
+            ):
+                reanchor = self.build_compaction_reanchor_note(reason="context_overflow").strip()
+                recovered = f"{reanchor}\n\n{initial_prompt}" if reanchor else initial_prompt
+                return False, 0, overflow_recoveries + 1, False, False, recovered, recovered
+            raise
+        if sent_this_attempt and resume:
+            return (
+                False,
+                transient_failures,
+                overflow_recoveries,
+                True,
+                prompt_accepted,
+                active_prompt,
+                settled_prompt_after_turn,
+            )
+        if (
+            sent_this_attempt
+            and calls is not None
+            and calls.expected is expected
+            and calls.outcome is None
+        ):
+            calls.outcome = "interrupted"
+        if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
+            prompt_accepted = True
+        dispatched_inbox_for_overflow.clear()
+        if (
+            prompt_accepted
+            and active_prompt == settled_prompt_after_turn
+            and self.agent_runtime.has_saved_conversation()
+        ):
+            active_prompt = TRANSIENT_CONTINUATION_PROMPT
+        return (
+            False,
+            transient_failures,
+            overflow_recoveries,
+            False,
+            prompt_accepted,
+            active_prompt,
+            settled_prompt_after_turn,
+        )
 
     async def run_unstructured_turn(self, prompt: str, *, step: str = "study") -> None:
         """Execute an unstructured turn without required tool submissions (such as `study_framework`)."""
@@ -764,69 +818,73 @@ class BaseAgent:
         self.active_step_name = step
         self.base_workflow.publish_agent_states()
         try:
-            while True:
-                try:
-                    if not sent_this_attempt:
-                        await self.send_message(active_prompt)
-                        dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
-                        sent_this_attempt = True
-                    await self.wait_for_settle()
-                    dispatched_inbox_for_overflow.clear()
-                    self.model_verified = True
-                    self.base_workflow.set_harness_auth_required(
-                        self.agent_runtime.harness_name, False
-                    )
-                    return
-                except TURN_RUNTIME_EXCEPTIONS as error:
+            with self.track_step_active_work():
+                while True:
                     try:
-                        transient_failures, resume = await self.recover_after_turn_error(
-                            error,
-                            attempt=transient_failures + 1,
-                            limit=self.TRANSIENT_TURN_RETRY_LIMIT,
-                            step=step,
+                        with self.track_turn_active_work():
+                            if not sent_this_attempt:
+                                await self.send_message(active_prompt)
+                                dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
+                                sent_this_attempt = True
+                            await self.wait_for_settle()
+                        dispatched_inbox_for_overflow.clear()
+                        self.model_verified = True
+                        self.base_workflow.set_harness_auth_required(
+                            self.agent_runtime.harness_name, False
                         )
-                    except AgentContextOverflowError as overflow_error:
-                        sent_this_attempt = False
-                        if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
-                            self.inbox = coalesce_inbox_messages(
-                                [
-                                    *dispatched_inbox_for_overflow,
-                                    *self.last_dispatched_inbox,
-                                    *self.inbox,
-                                ],
-                                max_messages=self.MAX_INBOX_MESSAGES,
+                        return
+                    except TURN_RUNTIME_EXCEPTIONS as error:
+                        try:
+                            transient_failures, resume = await self.recover_after_turn_error(
+                                error,
+                                attempt=transient_failures + 1,
+                                limit=self.TRANSIENT_TURN_RETRY_LIMIT,
+                                step=step,
                             )
-                            dispatched_inbox_for_overflow.clear()
-                            self.last_dispatched_inbox.clear()
-                        self.last_dispatched_compaction_reanchor = False
-                        if await self.try_recover_context_overflow(
-                            overflow_error,
-                            recoveries=overflow_recoveries,
-                            step=step,
-                        ):
-                            overflow_recoveries += 1
-                            transient_failures = 0
-                            prompt_accepted = False
-                            reanchor = self.build_compaction_reanchor_note(
-                                reason="context_overflow"
-                            ).strip()
-                            active_prompt = f"{reanchor}\n\n{prompt}" if reanchor else prompt
+                        except AgentContextOverflowError as overflow_error:
+                            sent_this_attempt = False
+                            if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
+                                self.inbox = coalesce_inbox_messages(
+                                    [
+                                        *dispatched_inbox_for_overflow,
+                                        *self.last_dispatched_inbox,
+                                        *self.inbox,
+                                    ],
+                                    max_messages=self.MAX_INBOX_MESSAGES,
+                                )
+                                dispatched_inbox_for_overflow.clear()
+                                self.last_dispatched_inbox.clear()
+                            self.last_dispatched_compaction_reanchor = False
+                            if await self.try_recover_context_overflow(
+                                overflow_error,
+                                recoveries=overflow_recoveries,
+                                step=step,
+                            ):
+                                overflow_recoveries += 1
+                                transient_failures = 0
+                                prompt_accepted = False
+                                reanchor = self.build_compaction_reanchor_note(
+                                    reason="context_overflow"
+                                ).strip()
+                                active_prompt = f"{reanchor}\n\n{prompt}" if reanchor else prompt
+                                continue
+                            raise
+                        if sent_this_attempt and resume:
                             continue
-                        raise
-                    if sent_this_attempt and resume:
-                        continue
-                    if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
-                        prompt_accepted = True
-                    dispatched_inbox_for_overflow.clear()
-                    sent_this_attempt = False
-                    if prompt_accepted and self.agent_runtime.has_saved_conversation():
-                        active_prompt = (
-                            "Your previous turn was interrupted by a transient API or connection error. "
-                            "Inspect any processes or files already modified so nothing is duplicated, "
-                            "then continue from your existing context and finish the current step."
-                        )
+                        if sent_this_attempt and self.agent_runtime.last_prompt_accepted:
+                            prompt_accepted = True
+                        dispatched_inbox_for_overflow.clear()
+                        sent_this_attempt = False
+                        if prompt_accepted and self.agent_runtime.has_saved_conversation():
+                            active_prompt = (
+                                "Your previous turn was interrupted by a transient API or connection error. "
+                                "Inspect any processes or files already modified so nothing is duplicated, "
+                                "then continue from your existing context and finish the current step."
+                            )
         finally:
-            self.base_workflow.record_member_turn_usage(self, node_ids=self.active_usage_node_ids())
+            self.base_workflow.record_member_turn_usage(
+                self, node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids
+            )
             if self.active_step_name == step:
                 self.active_step_name = None
                 self.base_workflow.publish_agent_states()
@@ -865,9 +923,171 @@ class BaseAgent:
         await self.set_state(AgentState.FAILED)
         return False
 
+    def participates_in_node_active_work(self) -> bool:
+        """Return whether turns on this role may bind or block exploration-node active work."""
+        return True
+
+    @contextmanager
+    def track_cycle_active_work(self) -> Generator[None]:
+        """Preserve unbound investigation and companion challenge segments across a multi-step cycle."""
+        with self.track_step_active_work():
+            yield
+
+    @contextmanager
+    def track_step_active_work(self) -> Generator[None]:
+        """Open or reuse the active-work scope across validation retries or an enclosing cycle."""
+        owns_scope = self.active_turn_work is None
+        if owns_scope:
+            self.active_turn_work = TurnActiveWorkTracker()
+        tracker = self.active_turn_work
+        assert tracker is not None
+        try:
+            yield
+        finally:
+            if owns_scope:
+                unsynced = tracker.drain_unsynced_credits()
+                self.active_turn_work = None
+                if self.participates_in_node_active_work():
+                    self.base_workflow.on_member_step_active_work_finished(
+                        self,
+                        unsynced_credited_by_node=unsynced,
+                    )
+
+    @contextmanager
+    def track_turn_active_work(self) -> Generator[None]:
+        """Bracket one active native turn attempt (excluding transient backoff sleeps)."""
+        created_local = self.active_turn_work is None
+        if created_local:
+            self.active_turn_work = TurnActiveWorkTracker()
+        local_tracker = self.active_turn_work
+        assert local_tracker is not None
+        self.begin_turn_active_work_attempt()
+        try:
+            yield
+        finally:
+            try:
+                self.end_turn_active_work_attempt()
+            finally:
+                if created_local:
+                    unsynced = local_tracker.drain_unsynced_credits()
+                    self.active_turn_work = None
+                    if self.participates_in_node_active_work():
+                        self.base_workflow.on_member_step_active_work_finished(
+                            self,
+                            unsynced_credited_by_node=unsynced,
+                        )
+
+    @contextmanager
+    def share_pre_binding_active_work(
+        self,
+        lead_agent: "BaseAgent",
+        *,
+        bound_candidate_id: str | None = None,
+    ) -> Generator[None]:
+        """Bind a companion challenge turn to `bound_candidate_id` or forward unbound work to `lead_agent`."""
+        clean_bound = (bound_candidate_id or "").strip().lstrip("#") or None
+        prior_bound = self.temporary_bound_node_ids
+        if clean_bound is not None:
+            self.temporary_bound_node_ids = (clean_bound,)
+        with self.track_step_active_work():
+            try:
+                yield
+            finally:
+                if clean_bound is None and self.active_turn_work is not None:
+                    captured = tuple(self.active_turn_work.unbound_segments)
+                    self.active_turn_work.unbound_segments.clear()
+                    if captured and lead_agent.active_turn_work is not None:
+                        lead_agent.active_turn_work.record_companion_unbound_segments(captured)
+                self.temporary_bound_node_ids = prior_bound
+
+    def has_unbound_active_work(self) -> bool:
+        """Return whether this agent currently holds unattributed pre-binding turn segments."""
+        return (
+            self.participates_in_node_active_work()
+            and self.active_turn_work is not None
+            and self.active_turn_work.has_unbound_segments()
+        )
+
+    def inflight_active_work_by_node(self, now_clock: float) -> dict[str, float]:
+        """Return per-node active seconds accumulated or currently open in an active attempt."""
+        if not self.participates_in_node_active_work() or self.active_turn_work is None:
+            return {}
+        return self.active_turn_work.inflight_seconds_by_node(now_clock)
+
+    def has_pending_active_work_for_node(
+        self,
+        candidate_id: str,
+        *,
+        already_deducted: float = 0.0,
+    ) -> bool:
+        """Return whether this agent currently holds open, unbound, or un-deducted work on `candidate_id`."""
+        if not self.participates_in_node_active_work() or self.active_turn_work is None:
+            return False
+        return self.active_turn_work.has_pending_work_for_node(
+            candidate_id,
+            already_deducted=already_deducted,
+        )
+
+    def resolved_active_work_node_ids(self) -> Sequence[str]:
+        """Return active work node IDs including any temporary companion-challenge binding."""
+        return self.active_work_node_ids() or self.temporary_bound_node_ids
+
+    def begin_turn_active_work_attempt(self) -> None:
+        """Open live active-work tracking for the start of an active LLM turn attempt."""
+        tracker = self.active_turn_work
+        if tracker is None:
+            return
+        track_nodes = self.participates_in_node_active_work()
+        if track_nodes:
+            self.base_workflow.on_member_turn_attempt_started(self)
+        tracker.begin_attempt(
+            self.base_workflow,
+            self.resolved_active_work_node_ids() if track_nodes else (),
+            track_node_work=track_nodes,
+        )
+
+    def sync_turn_active_work_bindings(self) -> None:
+        """Transition 1D pool active-work spans immediately when a tool changes node bindings mid-turn."""
+        if self.active_turn_work is not None:
+            track_nodes = self.participates_in_node_active_work()
+            self.active_turn_work.sync_bindings(
+                self.base_workflow,
+                self.resolved_active_work_node_ids() if track_nodes else (),
+                track_node_work=track_nodes,
+            )
+
+    def attribute_unbound_turn_work(self, exploration_id: str) -> None:
+        """Flush any currently unbound turn segment onto `exploration_id` (one-shot triage/return/#0)."""
+        if self.active_turn_work is not None and self.participates_in_node_active_work():
+            self.active_turn_work.attribute_unbound(self.base_workflow, exploration_id)
+
+    def end_turn_active_work_attempt(self) -> None:
+        """Close the active turn segment at attempt exit and notify workflow accounting hooks."""
+        tracker = self.active_turn_work
+        if tracker is None or not tracker.attempt_active:
+            return
+        track_nodes = self.participates_in_node_active_work()
+        reported, started_clock, ended_clock = tracker.end_attempt(
+            self.base_workflow,
+            self.resolved_active_work_node_ids() if track_nodes else (),
+            track_node_work=track_nodes,
+        )
+        self.accumulated_turn_seconds += max(0.0, float(ended_clock) - float(started_clock))
+        if track_nodes:
+            self.base_workflow.on_member_turn_attempt_finished(
+                self,
+                credited_by_node=reported,
+                started_clock=started_clock,
+                ended_clock=ended_clock,
+            )
+
     def active_usage_node_ids(self) -> tuple[str, ...]:
         """Return exploration ID(s) owning tokens consumed in the current turn, or `()` for session overhead."""
         return ()
+
+    def active_work_node_ids(self) -> tuple[str, ...]:
+        """Return exploration ID(s) actively worked on at this instant of the turn."""
+        return self.active_usage_node_ids()
 
     async def recover_after_turn_error(
         self,
@@ -1539,6 +1759,8 @@ class BaseAgent:
                 if step_tool_calls is not None and step_tool_calls.outcome is None:
                     step_tool_calls.tool_errors.append((tool.__name__, detail))
                 raise
+            finally:
+                self.sync_turn_active_work_bindings()
             if (
                 step_tool_calls is not None
                 and step_tool_calls.outcome is None

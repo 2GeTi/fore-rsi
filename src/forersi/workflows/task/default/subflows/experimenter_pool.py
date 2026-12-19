@@ -83,6 +83,8 @@ class ExperimenterPoolBase:
     workspace_id: str
     exploration_pool: ExplorationPool
     entries: dict[str, ExperimentEntry]
+    active_background_work_ids: set[str]
+    parent_background_work_ids: set[str]
     restored_pins: dict[str, InterruptedRunCheckpoint]
     restored_hints: dict[str, ExperimentQueueHint]
     resource_units: dict[str, str]
@@ -97,6 +99,7 @@ class ExperimenterPoolBase:
     prepared_team_revision: TaskRevision | None
     retiring_in_flight: set[ExperimenterAgent]
     starting_groups: set[asyncio.Task[object]]
+    running: bool
     runbook_study_attempted: bool
     runbook_study_in_progress: bool
     runbook_challenged: bool
@@ -152,10 +155,14 @@ class ExperimenterPoolBase:
         """Return candidate IDs awaiting remote or local resource cleanup."""
         raise NotImplementedError
 
+    def is_stopping(self) -> bool:
+        """Return True when the task stopped or a resumable stop/pause signal was raised."""
+        return self.workflow.task.should_stop or self.workflow.stop_requested.is_set()
+
     async def prepare_experiment_team(self, revision: TaskRevision) -> None:
         """Size the resident Experimenter pool and refresh `resource_units` for `revision`."""
         subflow = cast("Any", self)
-        if self.workflow.task.should_stop:
+        if self.is_stopping():
             return
         self.sync_resource_units(revision)
 
@@ -170,12 +177,15 @@ class ExperimenterPoolBase:
                     entry.mode = "team"
         team_size = self.target_team_size_for(revision)
         if team_size > 0 and not self.workflow.initial_reference_resolved.is_set():
-            await self.workflow.initial_reference_resolved.wait()
-            if self.workflow.task.should_stop or self.pending_team_revision is not revision:
+            await self.workflow.wait_for_first_signal(
+                self.workflow.initial_reference_resolved.wait(),
+                self.workflow.stop_requested.wait(),
+            )
+            if self.is_stopping() or self.pending_team_revision is not revision:
                 return
         try:
             await self.resize_team(revision, team_size)
-            if self.workflow.task.should_stop or self.pending_team_revision is not revision:
+            if self.is_stopping() or self.pending_team_revision is not revision:
                 return
             await adopt_interrupted_runs_async(subflow)
             for member in tuple(self.members):
@@ -365,7 +375,7 @@ class ExperimenterPoolBase:
         """Park idle surplus Experimenters dormant, discard failed ones, and scale up to `team_size`."""
         subflow = cast("Any", self)
         scheduler = self.workflow.agent_scheduler
-        while self.pending_team_revision is revision:
+        while self.pending_team_revision is revision and not self.is_stopping():
             retirable = [m for m in self.members if self.is_member_retirable(m)]
             idle_capacity = max(0, len(retirable) - max(0, len(self.members) - team_size))
             retiring = scheduler.select_agent_to_retire(retirable, capacity=idle_capacity)
@@ -403,9 +413,16 @@ class ExperimenterPoolBase:
         while (
             len(self.members) < team_size
             and self.pending_team_revision is revision
-            and not self.workflow.task.should_stop
+            and not self.is_stopping()
         ):
-            batch_size = 1 if self.dormant_members else (team_size - len(self.members))
+            batch_size = (
+                1
+                if (
+                    self.dormant_members
+                    or (self.workflow.needs_runbook_study() and not self.runbook_study_attempted)
+                )
+                else (team_size - len(self.members))
+            )
             pending: set[asyncio.Task[ExperimenterAgent | None]] = {
                 asyncio.create_task(self.start_experimenter()) for _ in range(batch_size)
             }
@@ -515,7 +532,7 @@ class ExperimenterPoolBase:
     async def watch_running_experiments(self) -> None:
         """Poll tracked local PIDs, reminder timers, and external-capacity backoff deadlines."""
         next_reconciliation = monotonic() + PID_STALL_CHECK_INTERVAL_SECONDS
-        while not self.workflow.task.should_stop:
+        while not self.is_stopping():
             self.tracking_changed.clear()
             now = monotonic()
             if now >= next_reconciliation:
@@ -599,7 +616,13 @@ class ExperimenterPoolBase:
 
             delay = max(0.2, next_wakeup - monotonic())
             with suppress(TimeoutError):
-                await asyncio.wait_for(self.tracking_changed.wait(), timeout=delay)
+                await asyncio.wait_for(
+                    self.workflow.wait_for_first_signal(
+                        self.tracking_changed.wait(),
+                        self.workflow.stop_requested.wait(),
+                    ),
+                    timeout=delay,
+                )
 
     async def refresh_active_run_pids_async(self, now: float) -> None:
         """Serialize off-thread `run.refresh_pid` probes across `watch_running_experiments` and dispatch."""
@@ -622,6 +645,8 @@ class ExperimenterPoolBase:
                     artifacts_dir=artifacts_dir,
                     estimated_seconds=estimated_seconds,
                 )
+                if run.exited_at is not None:
+                    self.finish_background_active_work(entry.exploration_id, ended_at=run.exited_at)
 
     def dispatch_to_idle_experimenters(
         self,
@@ -653,7 +678,7 @@ class ExperimenterPoolBase:
         retiring_set = self.planned_retiring_members()
         can_claim = self.can_start_measurements
         for _, index, member in idle_entries:
-            if self.workflow.task.should_stop:
+            if self.is_stopping():
                 return
             if due_ids := self.due_running_ids(member, refresh_pids=refresh_pids):
                 self.busy_members.add(member)
@@ -701,7 +726,7 @@ class ExperimenterPoolBase:
             if cid == BASELINE_ID or self.entries[cid].resume_pin is not None
         ]
         for item_id in mandatory_ids:
-            if not available_members or self.workflow.task.should_stop:
+            if not available_members or self.is_stopping():
                 break
             entry = self.entries[item_id]
             item = self.exploration_pool.get(item_id)
@@ -751,7 +776,7 @@ class ExperimenterPoolBase:
             if cid != BASELINE_ID and self.entries[cid].resume_pin is None
         ]
         woke_menu = False
-        if available_members and waiting_candidates and not self.workflow.task.should_stop:
+        if available_members and waiting_candidates and not self.is_stopping():
             usable_free, has_coalescing = self.usable_menu_free_units()
             actionable_by_member: dict[ExperimenterAgent, tuple[str, ...]] = {}
             actionable_union: set[str] = set()
@@ -848,7 +873,7 @@ class ExperimenterPoolBase:
             and not self.active_menu_members
             and can_claim
             and waiting_candidates
-            and not self.workflow.task.should_stop
+            and not self.is_stopping()
         ):
             unassessed_waiting = [
                 cid
@@ -1074,15 +1099,36 @@ class ExperimenterPoolBase:
                     artifacts_dir=artifacts_dir,
                     estimated_seconds=estimated_seconds,
                 )
+                if run.exited_at is not None:
+                    self.finish_background_active_work(item_id, ended_at=run.exited_at)
             if run.pid_exited or now >= run.next_check_at:
                 due.append(item_id)
         return tuple(due)
 
     @property
+    def is_wave0_runbook_blocking(self) -> bool:
+        """Return True while `ExperimentSubflow` is running or queued to bring up `experiment_runbook.md`."""
+        if self.runbook_study_in_progress:
+            return True
+        if (
+            not self.running
+            or self.is_stopping()
+            or self.runbook_study_attempted
+            or bool(self.members)
+            or bool(self.dormant_members)
+            or not self.workflow.needs_runbook_study()
+        ):
+            return False
+        revision = self.pending_team_revision or self.workflow.task.current_task
+        if revision is None:
+            return False
+        return self.target_team_size_for(revision) > 0
+
+    @property
     def can_start_measurements(self) -> bool:
         """Return True when resident Experimenters may start new queued measurements."""
         if (
-            self.workflow.task.should_stop
+            self.is_stopping()
             or self.runbook_study_in_progress
             or any(e.mode == "external" for e in self.entries.values())
         ):
@@ -1106,6 +1152,40 @@ class ExperimenterPoolBase:
     def unassigned_waiting_ids(self) -> tuple[str, ...]:
         """Return unassigned queued IDs (`#0`/resumed first, then candidate arrival order)."""
         return ordered_waiting_ids(cast("Any", self))
+
+    def start_background_active_work(self, exploration_id: str) -> None:
+        """Open a 1D active-work span on `ExplorationPool` for a detached background experiment run."""
+        if exploration_id in self.active_background_work_ids:
+            return
+        self.active_background_work_ids.add(exploration_id)
+        self.exploration_pool.begin_active_work_span(exploration_id)
+        if self.workflow.begin_parent_subworkflow_active_work():
+            self.parent_background_work_ids.add(exploration_id)
+
+    def finish_background_active_work(
+        self,
+        exploration_id: str,
+        *,
+        ended_at: float | None = None,
+    ) -> None:
+        """Close the background 1D active-work span at actual exit time on the session clock."""
+        if exploration_id not in self.active_background_work_ids:
+            return
+        self.active_background_work_ids.discard(exploration_id)
+        had_parent = exploration_id in self.parent_background_work_ids
+        self.parent_background_work_ids.discard(exploration_id)
+        if self.workflow.storage_abandoned:
+            return
+        if had_parent:
+            self.workflow.end_parent_subworkflow_active_work()
+        ended_at_elapsed = self.exploration_pool.sample_elapsed_seconds()
+        if ended_at_elapsed is not None and ended_at is not None:
+            lag = max(0.0, monotonic() - float(ended_at))
+            ended_at_elapsed = max(0.0, ended_at_elapsed - lag)
+        self.exploration_pool.end_active_work_span(
+            exploration_id,
+            ended_at_elapsed=ended_at_elapsed,
+        )
 
     def ensure_experimenter_workgroup(
         self, workgroup_name: str = EXPERIMENTERS_WORKGROUP_NAME
@@ -1139,6 +1219,7 @@ class ExperimenterPoolBase:
         for dormant in tuple(self.dormant_members):
             if await self.workflow.agent_scheduler.reactivate_agent(dormant):
                 self.dormant_members.remove(dormant)
+                self.runbook_study_attempted = True
                 return dormant
             cfg = dormant.agent_runtime.agent_config
             if (
@@ -1188,18 +1269,34 @@ class ExperimenterPoolBase:
                 and not self.runbook_study_attempted
                 and not self.runbook_study_in_progress
             )
+            if not self.workflow.needs_runbook_study():
+                self.runbook_study_attempted = True
             if should_study_runbook:
                 self.runbook_study_attempted = True
                 self.runbook_study_in_progress = True
+                runbook_study_completed = False
                 try:
-                    if self.workflow.task.should_stop:
+                    if self.is_stopping():
                         self.runbook_study_attempted = False
                         await group.discard_member(member)
                         return None
                     await member.study_framework(self.workflow.task.current_revision_file)
+                    if self.is_stopping():
+                        if member.agent_runtime.has_saved_conversation():
+                            persisted_member_name = member.agent_name
+                        self.runbook_study_attempted = False
+                        await group.discard_member(member)
+                        return None
                     self.consecutive_team_failures = 0
                     self.workflow.reference_runbook_needs_refresh = False
                     await self.maybe_challenge_wave0_runbook(member)
+                    if self.is_stopping():
+                        if member.agent_runtime.has_saved_conversation():
+                            persisted_member_name = member.agent_name
+                        if not self.workflow.has_experiment_runbook():
+                            self.runbook_study_attempted = False
+                        await group.discard_member(member)
+                        return None
                     if not self.unit_warm_states and self.resource_units:
                         first_unit = next(iter(self.resource_units))
                         record_unit_warm_state(
@@ -1211,6 +1308,7 @@ class ExperimenterPoolBase:
                             note=f"Startup bring-up warm unit (see {self.workflow.runbook_path.name})",
                         )
                     self.workflow.save_checkpoint()
+                    runbook_study_completed = True
                 except BaseException as error:
                     if (
                         not self.workflow.has_experiment_runbook()
@@ -1231,6 +1329,8 @@ class ExperimenterPoolBase:
                     self.dispatch_requested.set()
                     if hasattr(self.workflow, "exploration"):
                         self.workflow.exploration.wake_dispatcher()
+                if runbook_study_completed:
+                    self.workflow.maybe_request_foundation_watchdog_review()
             return member
 
         launch = asyncio.create_task(create_and_seed())
@@ -1280,7 +1380,7 @@ class ExperimenterPoolBase:
         """Run one fault-isolated Mode-A Socratic check on Wave-0 `experiment_runbook.md` before Wave-1 releases."""
         if (
             self.runbook_challenged
-            or self.workflow.task.should_stop
+            or self.is_stopping()
             or not self.workflow.has_experiment_runbook()
             or self.workflow.checker_sidecar is None
         ):
@@ -1312,7 +1412,7 @@ class ExperimenterPoolBase:
         except (AgentTurnError, OSError) as err:
             logger.warning("Skipping advisory Wave-0 runbook Socratic challenge: {}", err)
             return
-        if challenge_note and not self.workflow.task.should_stop:
+        if challenge_note and not self.is_stopping():
             try:
                 await member.run_unstructured_turn(
                     f"{challenge_note}\n\n"

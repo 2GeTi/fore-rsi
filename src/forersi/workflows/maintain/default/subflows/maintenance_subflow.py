@@ -84,17 +84,25 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
             current_revision=revision,
         ) -> str | None:
             transcripts = tuple(current_maintainer.agent_runtime.conversation_files())
+
+            async def invoke_challenge(checker_agent: CheckerAgent):
+                with checker_agent.share_pre_binding_active_work(
+                    current_maintainer,
+                    bound_candidate_id=current_maintainer.active_candidate_id,
+                ):
+                    return await checker_agent.challenge_before_edit(
+                        current_revision,
+                        target_member=current_maintainer.get_full_name(),
+                        trigger_reason=(
+                            f"Pre-edit check on `{plan.mode}` ({plan.scope}) before modifying worktree"
+                        ),
+                        transcript_paths=transcripts,
+                        artifact_paths=(plan_artifact_path,),
+                    )
+
             active_checker, challenge = await workflow.run_resilient_checker_turn(
                 workspace_id,
-                lambda checker_agent: checker_agent.challenge_before_edit(
-                    current_revision,
-                    target_member=current_maintainer.get_full_name(),
-                    trigger_reason=(
-                        f"Pre-edit check on `{plan.mode}` ({plan.scope}) before modifying worktree"
-                    ),
-                    transcript_paths=transcripts,
-                    artifact_paths=(plan_artifact_path,),
-                ),
+                invoke_challenge,
                 retry_delay_seconds=20.0,
             )
             return format_challenge_injection(
@@ -239,6 +247,8 @@ async def execute_maintenance_decision(
         )
         if workflow.checkpoint.active_candidate_id == decision.candidate_id:
             workflow.checkpoint.active_candidate_id = None
+        if maintainer is not None and maintainer.active_candidate_id == decision.candidate_id:
+            maintainer.active_candidate_id = None
         return False, ("candidate_retired_continue",)
 
     if decision.action == "promote_candidate":

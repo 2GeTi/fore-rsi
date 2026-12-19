@@ -19,9 +19,12 @@ __all__ = [
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
+    "CostBudgetRemaining",
     "HarnessBudgetSpec",
     "TaskBudgets",
     "TaskStop",
+    "compute_cost_budget_remaining",
+    "merge_harness_budget_spec",
     "normalize_budget_harness_key",
     "parse_reference_landmarks",
     "parse_task_budgets",
@@ -42,12 +45,68 @@ def normalize_budget_harness_key(raw_name: str) -> str:
     return cleaned
 
 
+@dataclass(frozen=True, slots=True)
+class CostBudgetRemaining:
+    """Computed USD cost-budget status with honest unpriced/partial upper-bound semantics."""
+
+    budget_usd: float
+    used_usd: float | None = None
+    remaining_usd: float | None = None
+    partial: bool = False
+
+
+def compute_cost_budget_remaining(
+    budget_usd: float,
+    *,
+    used_tokens: int,
+    used_cost_usd: float,
+    has_cost: bool,
+    partial_cost: bool,
+) -> CostBudgetRemaining:
+    """Compute honest remaining USD budget (`None` when spent tokens have no priced cost yet)."""
+    if has_cost:
+        return CostBudgetRemaining(
+            budget_usd=budget_usd,
+            used_usd=used_cost_usd,
+            remaining_usd=max(0.0, budget_usd - used_cost_usd),
+            partial=partial_cost,
+        )
+    if used_tokens == 0:
+        return CostBudgetRemaining(
+            budget_usd=budget_usd,
+            used_usd=0.0,
+            remaining_usd=budget_usd,
+            partial=False,
+        )
+    return CostBudgetRemaining(budget_usd=budget_usd)
+
+
 @dataclass(frozen=True)
 class HarnessBudgetSpec:
     """Optional per-harness token and USD budget caps."""
 
     token_budget: int | None = None
     cost_budget: float | None = None
+
+
+def merge_harness_budget_spec(
+    existing: HarnessBudgetSpec | None,
+    incoming: HarnessBudgetSpec,
+) -> HarnessBudgetSpec:
+    """Combine colliding harness-alias caps conservatively by keeping the tighter non-null bound."""
+    if existing is None:
+        return incoming
+    token_budget = (
+        min(existing.token_budget, incoming.token_budget)
+        if existing.token_budget is not None and incoming.token_budget is not None
+        else (existing.token_budget if existing.token_budget is not None else incoming.token_budget)
+    )
+    cost_budget = (
+        min(existing.cost_budget, incoming.cost_budget)
+        if existing.cost_budget is not None and incoming.cost_budget is not None
+        else (existing.cost_budget if existing.cost_budget is not None else incoming.cost_budget)
+    )
+    return HarnessBudgetSpec(token_budget=token_budget, cost_budget=cost_budget)
 
 
 @dataclass(frozen=True)
@@ -116,9 +175,12 @@ def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
                 else None
             )
             if tok_val is not None or cost_val is not None:
-                harness_budgets[h_key] = HarnessBudgetSpec(
-                    token_budget=tok_val,
-                    cost_budget=cost_val,
+                harness_budgets[h_key] = merge_harness_budget_spec(
+                    harness_budgets.get(h_key),
+                    HarnessBudgetSpec(
+                        token_budget=tok_val,
+                        cost_budget=cost_val,
+                    ),
                 )
     return TaskBudgets(
         time_budget=(

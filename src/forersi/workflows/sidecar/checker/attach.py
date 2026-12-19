@@ -196,8 +196,7 @@ class AttachedCheckerSidecar:
                             member.refresh_system_prompt()
 
             revision_changed = (
-                active_rev is not None
-                and active_rev.revision_number != self.synced_revision_number
+                active_rev is not None and active_rev.revision_number != self.synced_revision_number
             )
             new_sub: TaskSubmission | None = None
             effective_roles: Any = None
@@ -404,13 +403,14 @@ class AttachedCheckerSidecar:
                 for verify_dir in verify_dirs.values():
                     await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
 
-        active_checker, (results_by_id, stop_conf, elapsed_seconds) = (
-            await self.run_distinct_checker_turn(
-                sub_wf,
-                prefer_exclude_family=author_family,
-                node_ids=(item_id,),
-                invoke=run_isolated_checker_attempt,
-            )
+        (
+            active_checker,
+            (results_by_id, stop_conf, elapsed_seconds),
+        ) = await self.run_distinct_checker_turn(
+            sub_wf,
+            prefer_exclude_family=author_family,
+            node_ids=(item_id,),
+            invoke=run_isolated_checker_attempt,
         )
         self.record_publication_review_telemetry(
             sub_wf,
@@ -543,9 +543,7 @@ class AttachedCheckerSidecar:
                     if prefer_exclude_family is None
                     or agent_model_family(member) != prefer_exclude_family
                 ]
-                eligible_idle = (
-                    preferred_idle if (preferred_idle or alt_family_exists) else idle
-                )
+                eligible_idle = preferred_idle if (preferred_idle or alt_family_exists) else idle
                 if eligible_idle:
                     chosen = await select_idle_checker(sub_wf, group, eligible_idle)
                     if chosen is None:
@@ -716,10 +714,16 @@ class AttachedCheckerSidecar:
                     prefer_exclude_family=prefer_exclude_family,
                 )
                 usage_before = member_usage_snapshot(sub_wf, checker)
+                clean_target_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
+                prior_node_ids = checker.active_node_ids
+                if clean_target_ids and not prior_node_ids:
+                    checker.active_node_ids = clean_target_ids
                 try:
                     verdict = await invoke(checker)
                     return checker, verdict
                 finally:
+                    if clean_target_ids and checker.active_node_ids == clean_target_ids:
+                        checker.active_node_ids = prior_node_ids
                     self.attribute_checker_delta(sub_wf, checker, usage_before, node_ids)
             except AgentTransientTurnError as transient_err:
                 if checker is not None:

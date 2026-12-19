@@ -129,13 +129,15 @@ def snapshot_active_workflow_overlay(session_directory: Path) -> Path | None:
         return None
     if not isinstance(payload, dict):
         return None
-    if payload.get("status") != "active":
+    raw_effective_dir = (
+        str(payload.get("workflow_dir") or "").strip()
+        if payload.get("status") == "active"
+        else str(payload.get("fallback_dir") or "").strip()
+    )
+    spec_directory = resolve_local_workflow_spec_dir(raw_effective_dir)
+    if spec_directory is None or is_inside(spec_directory, session_root):
         if portable_active.exists():
             remove_directory_tree(portable_active, ignore_errors=True)
-        return None
-    raw_workflow_dir = str(payload.get("workflow_dir") or "").strip()
-    spec_directory = resolve_local_workflow_spec_dir(raw_workflow_dir)
-    if spec_directory is None or is_inside(spec_directory, session_root):
         return None
     return copy_portable_directory_atomic(
         spec_directory,

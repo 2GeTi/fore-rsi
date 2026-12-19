@@ -114,6 +114,8 @@ class ExperimenterAgent(BaseAgent):
         self.turn_claimed_ids: set[str] = set()
         self.turn_assessed_ids: set[str] = set()
         self.triage_only_turn: bool = False
+        self.tracking_experiment_turn: bool = False
+        self.turn_initial_target_ids: tuple[str, ...] = ()
         self.current_usage_node_ids: tuple[str, ...] = ()
         tools = [
             register_agent_tool(tool, experimenter=self)
@@ -145,6 +147,13 @@ class ExperimenterAgent(BaseAgent):
         """Attribute Experimenter turns to the exploration item(s) being claimed, dispatched, or checked."""
         return self.current_usage_node_ids
 
+    def active_work_node_ids(self) -> tuple[str, ...]:
+        """Return currently unsettled exploration ID(s) actively being worked on in this turn."""
+        if not self.tracking_experiment_turn:
+            return ()
+        candidates = dict.fromkeys((*self.turn_initial_target_ids, *self.turn_claimed_ids))
+        return tuple(eid for eid in candidates if eid and eid not in self.turn_settled_ids)
+
     def record_turn_node_id(self, exploration_id: str) -> None:
         """Append `exploration_id` onto `current_usage_node_ids` when claimed or settled mid-turn."""
         if exploration_id and exploration_id not in self.current_usage_node_ids:
@@ -156,11 +165,18 @@ class ExperimenterAgent(BaseAgent):
         Called once by `ExperimentSubflow.start_experimenter` when `shared/experiment_runbook.md`
         is absent or freshly inherited from an earlier `--reference` session.
         """
+        self.turn_settled_ids.clear()
+        self.turn_claimed_ids.clear()
+        self.turn_assessed_ids.clear()
+        self.turn_initial_target_ids = ()
+        self.current_usage_node_ids = ()
+        baseline_registered = False
         baseline_workspace: str | None = None
         baseline_spec: str | None = None
         baseline_commands: list[str] = []
         with suppress(FileNotFoundError, KeyError):
             base_item = self.workflow.exploration_pool.get(BASELINE_ID)
+            baseline_registered = True
             baseline_workspace = base_item.code_workspace_path
             baseline_spec = base_item.experiment_spec
             baseline_commands = list(base_item.experiment_commands)
@@ -180,6 +196,7 @@ class ExperimenterAgent(BaseAgent):
                         "runbook_path": self.workflow.runbook_path,
                         "shared_cache": self.workflow.shared_cache,
                         "refresh_existing": self.workflow.has_experiment_runbook(),
+                        "baseline_registered": baseline_registered,
                         "baseline_workspace_path": baseline_workspace,
                         "baseline_experiment_spec": baseline_spec,
                         "baseline_experiment_commands": baseline_commands,
@@ -189,14 +206,18 @@ class ExperimenterAgent(BaseAgent):
             ]
         )
         await self.run_unstructured_turn(prompt, step="study_framework")
-        if not self.workflow.has_experiment_runbook() and not self.workflow.task.should_stop:
+        if (
+            not self.workflow.has_experiment_runbook()
+            and not self.workflow.task.should_stop
+            and not self.workflow.stop_requested.is_set()
+        ):
             await self.run_unstructured_turn(
                 f"Write the distilled shared experiment runbook directly to `{self.workflow.runbook_path}` "
                 "now so resident Experimenters can consult it on demand.",
                 step="study_framework",
             )
-        self.workflow.request_report_refresh()
-        self.workflow.maybe_request_foundation_watchdog_review()
+        if not self.workflow.task.should_stop and not self.workflow.stop_requested.is_set():
+            self.workflow.request_report_refresh()
 
     async def run_experiments(
         self,
@@ -543,7 +564,10 @@ class ExperimenterAgent(BaseAgent):
         limit = max(1, self.workflow_config.max_attempts)
         attempts_used = 0
         first_turn = True
-        self.current_usage_node_ids = tuple(dict.fromkeys(eid for eid, _ in assignments))
+        initial_targets = tuple(dict.fromkeys(eid for eid, _ in assignments))
+        self.turn_initial_target_ids = initial_targets
+        self.current_usage_node_ids = initial_targets
+        self.tracking_experiment_turn = True
         try:
             while attempts_used < limit:
                 if is_turn_complete():
@@ -585,6 +609,8 @@ class ExperimenterAgent(BaseAgent):
                         break
                 current_prompt = build_settle_prompt(remaining)
         finally:
+            self.tracking_experiment_turn = False
+            self.turn_initial_target_ids = ()
             self.current_usage_node_ids = ()
         return "Report or tracking submission attempts exhausted."
 
@@ -610,6 +636,7 @@ class ExperimenterAgent(BaseAgent):
 
         team = self.workflow.experiments
         self.turn_settled_ids = set()
+        self.turn_claimed_ids = set()
         # Stage: Let any concurrent reactive wakeup finish first so runs reported or rescheduled
         # out of band are skipped without firing a duplicate `check_experiments` prompt.
         await self.agent_runtime.wait_for_operator_turn()
@@ -618,9 +645,7 @@ class ExperimenterAgent(BaseAgent):
             entry = team.entries.get(item_id)
             run = entry.running if entry is not None and entry.phase == "running" else None
             backed_off = (
-                entry is not None
-                and entry.retry_not_before > 0.0
-                and now < entry.retry_not_before
+                entry is not None and entry.retry_not_before > 0.0 and now < entry.retry_not_before
             )
             if run is None or backed_off or (not run.pid_exited and now < run.next_check_at):
                 self.turn_settled_ids.add(item_id)
@@ -683,7 +708,10 @@ class ExperimenterAgent(BaseAgent):
         limit = max(1, self.workflow_config.max_attempts)
         attempts_used = 0
         first_turn = True
-        self.current_usage_node_ids = tuple(dict.fromkeys(due_ids))
+        initial_due = tuple(dict.fromkeys(due_ids))
+        self.turn_initial_target_ids = initial_due
+        self.current_usage_node_ids = initial_due
+        self.tracking_experiment_turn = True
         try:
             while attempts_used < limit:
                 remaining = unsettled_due_ids()
@@ -725,6 +753,8 @@ class ExperimenterAgent(BaseAgent):
                     f"`{track_tool}(exploration_id=..., state='running', note=..., pid=..., check_after_seconds=...)`."
                 )
         finally:
+            self.tracking_experiment_turn = False
+            self.turn_initial_target_ids = ()
             self.current_usage_node_ids = ()
         return "Experiment status-check attempts exhausted."
 
@@ -769,7 +799,12 @@ class ExperimenterAgent(BaseAgent):
         current_prompt = "\n".join(lines)
         limit = max(1, self.workflow_config.max_attempts)
         attempts_used = 0
-        self.current_usage_node_ids = tuple(dict.fromkeys(pending))
+        self.turn_settled_ids = set()
+        self.turn_claimed_ids = set()
+        initial_pending = tuple(dict.fromkeys(pending))
+        self.turn_initial_target_ids = initial_pending
+        self.current_usage_node_ids = initial_pending
+        self.tracking_experiment_turn = True
         try:
             while attempts_used < limit:
                 still_pending = remaining_holds()
@@ -803,6 +838,8 @@ class ExperimenterAgent(BaseAgent):
                     f"cleanup-pending item {after_pending} after confirming its processes and resources are released."
                 )
         finally:
+            self.tracking_experiment_turn = False
+            self.turn_initial_target_ids = ()
             self.current_usage_node_ids = ()
 
     # ------------------------------------------------------------------
