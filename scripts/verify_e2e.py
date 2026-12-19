@@ -2715,6 +2715,62 @@ async def verify_worker_dispatch() -> None:
                 await socket.send(json.dumps({"method": "turn/completed", "params": completed}))
                 await runtime.wait_for_settle()
 
+                # A lost completion must not cause a second interrupt or consume a later input.
+                server = runtime.app_server
+                assert server is not None
+                sending = asyncio.create_task(runtime.send_message("submitted"))
+                await accept_input(socket, "submitted")
+                await sending
+                runtime.notify_step_completed()
+                for rejected in (True, False):
+                    settling = asyncio.create_task(server.interrupt_completed_turns())
+                    request = json.loads(await socket.recv())
+                    assert request["method"] == "turn/interrupt"
+                    assert request["params"]["turnId"] == "submitted"
+                    reply = {"error": {"message": "busy"}} if rejected else {"result": {}}
+                    await socket.send(json.dumps({"id": request["id"], **reply}))
+                    if rejected:
+                        request = json.loads(await socket.recv())
+                        assert request["method"] == "thread/turns/list"
+                        active = {"id": "submitted", "status": "inProgress"}
+                        await socket.send(
+                            json.dumps({"id": request["id"], "result": {"data": [active]}})
+                        )
+                    await settling
+                settling = asyncio.create_task(server.interrupt_completed_turns())
+                request = json.loads(await socket.recv())
+                assert request["method"] == "thread/turns/list"
+                previous = {"id": "submitted", "status": "interrupted"}
+                await socket.send(json.dumps({"id": request["id"], "result": {"data": [previous]}}))
+                await settling
+                await runtime.wait_for_settle()
+                assert not runtime.step_completed
+
+                async with server.register_input() as client:
+                    delayed = {"threadId": "worker", "turn": previous}
+                    await server.record_event("turn/completed", delayed)
+                    assert server.pending_inputs == {client: None} and server.turn_failure is None
+                    command = {"type": "commandExecution", "id": "new-command"}
+                    started = {"threadId": "worker", "turnId": "queued", "item": command}
+                    await server.record_event("item/started", started)
+                    await server.record_event("turn/completed", delayed)
+                    assert runtime.has_active_foreground_work()
+                    item = {"type": "userMessage", "clientId": client}
+                    finished = {"id": "queued", "status": "completed", "items": [item]}
+                    await server.record_event(
+                        "turn/completed", {"threadId": "worker", "turn": finished}
+                    )
+                    assert not server.pending_inputs and not runtime.has_active_foreground_work()
+                async with server.register_input():
+                    failed = {"id": "early", "status": "failed"}
+                    await server.record_event(
+                        "turn/completed", {"threadId": "worker", "turn": failed}
+                    )
+                    (error,) = await asyncio.gather(
+                        server.wait_for_settle(), return_exceptions=True
+                    )
+                    assert isinstance(error, CodexAppServerError) and "early" in str(error)
+
                 # A matching acceptance survives a lost reply, including late EOF.
                 for disconnect in (False, True):
                     sending = asyncio.create_task(runtime.send_message("next"))
