@@ -1179,12 +1179,8 @@ def delete_session_snapshot_refs(common_dir: Path, *, namespace: str) -> int:
         ref_names = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
         if not ref_names:
             return 0
-        payload = "".join(f"delete {ref_name}\n" for ref_name in ref_names)
-        updated = run_git(
-            resolved_common, ["update-ref", "--stdin"], input_text=payload, timeout=30
-        )
-        if updated.returncode == 0:
-            return len(ref_names)
+        commands = [f"delete {ref_name}" for ref_name in ref_names]
+        return len(ref_names) if update_snapshot_refs(resolved_common, commands) else 0
     return 0
 
 
@@ -1272,31 +1268,42 @@ def run_git(
     check: bool = False,
     binary: bool = False,
 ) -> subprocess.CompletedProcess[Any]:
-    """Run one non-interactive `git` subprocess with consistent Windows/POSIX flags and timeouts."""
+    """Run one non-interactive `git` subprocess without Windows text-mode CRLF `stdin` translation."""
+    if input_text is not None and input_bytes is not None:
+        raise ValueError("Pass at most one of `input_text` or `input_bytes` to `run_git`.")
     cmd = ["git", *(["-C", str(cwd)] if cwd is not None else []), *args]
-    if binary or input_bytes is not None:
-        return subprocess.run(
-            cmd,
-            stdin=None if input_bytes is not None else subprocess.DEVNULL,
-            input=input_bytes,
-            capture_output=True,
-            env=dict(env) if env is not None else None,
-            timeout=timeout,
-            check=check,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-    return subprocess.run(
+    stdin_bytes = input_text.encode("utf-8") if input_text is not None else input_bytes
+    proc = subprocess.run(
         cmd,
-        stdin=None if input_text is not None else subprocess.DEVNULL,
-        input=input_text,
+        stdin=None if stdin_bytes is not None else subprocess.DEVNULL,
+        input=stdin_bytes,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
         env=dict(env) if env is not None else None,
         timeout=timeout,
-        check=check,
+        check=False,
         creationflags=BACKGROUND_PROCESS_FLAGS,
     )
+    if binary:
+        if check and proc.returncode != 0:
+            raise subprocess.CalledProcessError(
+                proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+            )
+        return proc
+    stdout_text = proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    stderr_text = proc.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, output=stdout_text, stderr=stderr_text
+        )
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout_text, stderr_text)
+
+
+def update_snapshot_refs(common_dir: Path, commands: Sequence[str]) -> bool:
+    """Execute one atomic LF-delimited `git update-ref --stdin` transaction in `common_dir`."""
+    if not commands:
+        return True
+    payload = "".join(f"{command}\n" for command in commands)
+    return run_git(common_dir, ["update-ref", "--stdin"], input_text=payload).returncode == 0
 
 
 def validate_snapshot_ref_token(raw_token: str, *, label: str) -> str:
@@ -1531,16 +1538,14 @@ def remap_repo_snapshot_namespace(
     old_refs = list_git_node_snapshot_refs(common_dir, namespace=old_namespace)
     if not old_refs:
         return 0
-    lines: list[str] = []
+    commands: list[str] = []
     for node_id, sha in sorted(old_refs.items()):
         old_ref = node_snapshot_ref_name(node_id, namespace=old_namespace)
         new_ref = node_snapshot_ref_name(node_id, namespace=new_namespace)
-        lines.append(f"update {new_ref} {sha}\n")
-        lines.append(f"delete {old_ref}\n")
+        commands.append(f"update {new_ref} {sha}")
+        commands.append(f"delete {old_ref}")
     with acquire_git_worktree_lock(common_dir), suppress(OSError, subprocess.SubprocessError):
-        proc = run_git(common_dir, ["update-ref", "--stdin"], input_text="".join(lines), timeout=30)
-        if proc.returncode == 0:
-            return len(old_refs)
+        return len(old_refs) if update_snapshot_refs(common_dir, commands) else 0
     return 0
 
 

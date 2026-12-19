@@ -40952,6 +40952,7 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
         node_snapshot_ref_name,
         resolve_git_ref_commit,
         resolve_node_snapshot_ref,
+        rotate_isolated_session_lineage_namespace,
         sync_external_lineage_bundles,
     )
     from forersi.workflow_runtimes.session_git_repair import repair_relocated_git_workspaces
@@ -41506,14 +41507,12 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
                 "Expected Session B (`exp..v2`) to sanitize namespace and reclaim #2."
             )
         session_b_ns = session_b_id_file.read_text(encoding="utf-8").strip()
-        if (
-            commit_workspace_snapshot_ref(
-                b_ws_1,
-                ref_name=node_snapshot_ref_name("1", namespace="foreign-session-ns"),
-                message="foreign session ref",
-            )
-            is None
-        ):
+        foreign_sha = commit_workspace_snapshot_ref(
+            b_ws_1,
+            ref_name=node_snapshot_ref_name("1", namespace="foreign-session-ns"),
+            message="foreign session ref",
+        )
+        if foreign_sha is None:
             raise AssertionError("Failed to seed foreign session ref in shared base_repo.")
         session_c_dir = root / "lineage-session-c"
         (session_c_dir / "workspaces").mkdir(parents=True, exist_ok=True)
@@ -41572,6 +41571,17 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
                 "Git snapshot refs without affecting Session A."
             )
 
+        foreign_commit_raw = subprocess.run(
+            ["git", "-C", str(base_repo), "cat-file", "commit", foreign_sha],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+        ).stdout
+        if b"\r" in foreign_commit_raw:
+            raise AssertionError(
+                "Snapshot commit object must use LF line endings without CR bytes."
+            )
+
         # Verify copied sessions NEVER delete Session A's external refs on `forersi delete`,
         # whether deleted immediately (`owns_native_harness_storage == False`) OR after resuming
         # with `repair_relocated_git_workspaces(..., isolate_external_worktrees=True)` (rotated ns).
@@ -41610,6 +41620,33 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
             .read_text(encoding="utf-8")
             .strip()
         )
+        copied_bundle = (
+            copied_relocated / "runtime" / GIT_LINEAGE_DIR_NAME / LINEAGE_BUNDLE_FILENAME
+        )
+        copied_pool_ro = ExplorationPool(copied_relocated, read_only=True)
+        copied_node_8_ref = resolve_node_snapshot_ref(copied_pool_ro, "8")
+        if (
+            copied_relocated_ns == session_ns
+            or not list_git_bundle_node_refs(copied_bundle, namespace=copied_relocated_ns)
+            or list_git_bundle_node_refs(copied_bundle, namespace=session_ns)
+            or copied_node_8_ref is None
+            or copied_node_8_ref.ref_name
+            != node_snapshot_ref_name("8", namespace=copied_relocated_ns)
+        ):
+            raise AssertionError(
+                "Expected isolated relocated copy to rotate standalone and bundle snapshot refs "
+                f"from `{session_ns}` to `{copied_relocated_ns}`."
+            )
+        rotated_again_ns = rotate_isolated_session_lineage_namespace(copied_relocated)
+        if (
+            rotated_again_ns is None
+            or rotated_again_ns in {session_ns, copied_relocated_ns}
+            or list_git_bundle_node_refs(copied_bundle, namespace=copied_relocated_ns)
+            or not list_git_bundle_node_refs(copied_bundle, namespace=rotated_again_ns)
+        ):
+            raise AssertionError(
+                "Expected `rotate_isolated_session_lineage_namespace` to move surviving refs cleanly."
+            )
         write_private_text(
             copied_relocated / "runtime" / HOST_LOCATION_MARKER_NAME,
             json.dumps({"host_location": f"{current_host_name()}:{copied_relocated.resolve()}"}),
