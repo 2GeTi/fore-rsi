@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-ForeRSI `sidecar-watchdog` monitors live or saved sessions at zero idle LLM cost, sends targeted teammate guidance, fixes current-session infrastructure and pool state, and maintains `<target_session>/knowledge_base/` as the session's sole knowledge writer:
+ForeRSI `sidecar-watchdog` is a general-purpose session-oversight subworkflow (usable attached under `<session>/subworkflows/`, called via `run_subworkflow`, or run standalone via `--workflow sidecar-watchdog --reference <session>`) that monitors live or saved sessions at zero idle LLM cost, repairs current-session state under the session's active workflow rules, and maintains `<target_session>/knowledge_base/` as the session's sole knowledge writer:
 - Coordinator: translates standalone oversight scope and `--reference` targets into task revisions and relays operator steering.
-- Auditor: runs in one continuous conversation (Step 1 primary evidence, contracts, role health, portfolio & on-demand SOTA -> conditional Step 2 deep sibling excavation -> Step 3 staged repairs & action). Stages any `shared/` or `knowledge_base/` edits in an isolated staging copy; never writes `runtime/.workflow-switch` (owned exclusively by Layer-2 `rsi-default`) and never directly edits candidate `workspaces/` (owned by Explorers).
+- Auditor: runs in one continuous conversation (Step 1 primary evidence, contracts, role health, portfolio & on-demand SOTA -> conditional Step 2 deep sibling excavation -> Step 3 staged repairs & action). Stages any current-session `shared/` or `knowledge_base/` edits in an isolated staging copy; never edits workflow `.py`/`.j2` source, never writes `runtime/.workflow-switch` (owned exclusively by Workflow-layer `rsi-default`), and never directly edits candidate `workspaces/` (owned by the target session's working roles).
 - Checker: wakes in a fresh blind conversation on `action='intervene'` without `Auditor`'s draft report to inspect primary files and staged diffs before live commit.
 {% block workflow_focus %}{% endblock %}
 Run non-interactive commands autonomously without questionnaire tools. Write human-facing reviews and knowledge articles in plain everyday language matching the target session's language while keeping code identifiers, paths, and CLI flags exact.
@@ -13,4 +13,8 @@ Run non-interactive commands autonomously without questionnaire tools. Write hum
 
 Read-only `--reference` sessions are attached:
 {% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}, transcripts `{{ ref.directory }}/runtime/harnesses/`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_base_dir %}, knowledge base `{{ ref.knowledge_base_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
-{% endfor %}{% endif %}
+{% endfor %}{% elif target_session_directory is defined and target_session_directory != session_directory %}
+
+Target session under oversight:
+- `{{ target_session_directory.name }}`: root `{{ target_session_directory }}`, overview `{{ target_session_directory }}/report.md`, transcripts `{{ target_session_directory }}/runtime/harnesses/`, explorations `{{ target_session_directory }}/explorations`, workspaces `{{ target_session_directory }}/workspaces`, knowledge base `{{ target_session_directory }}/knowledge_base`, shared docs `{{ target_session_directory }}/shared`
+{% endif %}

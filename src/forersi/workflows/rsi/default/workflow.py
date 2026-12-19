@@ -254,7 +254,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             self.sync_candidate_inner_active_work(notify=False)
 
     def write_upstream_graduation_handoff(self) -> Path:
-        """Publish structured `<session>/shared/upstream_graduation.md` for Layer-3 `--reference` absorption."""
+        """Publish structured `<session>/shared/upstream_graduation.md` for Infrastructure-layer `--reference` absorption."""
         handoff_path = (self.session_directory / "shared" / "upstream_graduation.md").resolve()
         handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         pool_items = self.exploration_pool.list()

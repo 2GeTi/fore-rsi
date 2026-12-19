@@ -4,7 +4,7 @@
 """Zero-LLM reactive session monitor and ground-truth disk context builder across workflows.
 
 `SessionMonitor` watches target session directories on disk with zero LLM token spend, waking
-supervising or companion workflows (`rsi-default`, `sidecar-watchdog`) immediately on lifecycle
+supervising or sidecar workflows (`rsi-default`, `sidecar-watchdog`) immediately on lifecycle
 state transitions (`overlay_rejected`, `overlay_rolled_back`, `inner_experiment_team_blocked`, or
 session exit) and on debounced progress (`#0` settlement, settled or failed nodes advancing,
 Watchdog publication, or `timeout_seconds` elapsing).
@@ -527,7 +527,7 @@ def filter_non_report_primary_paths(paths: Sequence[str | Path]) -> list[str]:
 
 
 def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, object]]:
-    """List per-member conversation JSONL paths on disk across the session and attached companion subworkflows."""
+    """List per-member conversation JSONL paths on disk across the session and attached `subworkflows/`."""
     rows: list[dict[str, object]] = []
     scan_targets: list[tuple[str, Path]] = [("", session_dir)]
     subworkflows_root = session_dir / "subworkflows"

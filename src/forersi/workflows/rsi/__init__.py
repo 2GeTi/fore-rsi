@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in Layer-2 recursive workflow evolution packages (`rsi-default`)."""
+"""Built-in Workflow-layer recursive self-improvement packages (`rsi-default`)."""
 
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING

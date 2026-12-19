@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Resident companion `AttachedCheckerSidecar` mounting `SidecarCheckerWorkflow` onto task workflows."""
+"""Resident `AttachedCheckerSidecar` mounting `SidecarCheckerWorkflow` onto parent workflows."""
 
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from forersi.workflow_runtimes.base_agent import (
     BaseAgent,
 )
 from forersi.workflow_runtimes.checker_challenge import format_challenge_injection
-from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.workspace_provisioning import remove_provisioned_workspace
@@ -136,10 +135,6 @@ class AttachedCheckerSidecar:
                 sub_base.attached_parent = self.parent
                 sub_base.cached_standby_targets = self.parent.cached_standby_targets
                 sub_base.parent_prompts_dirs = prompts_dirs
-                if sub_base.task.recorded_stop is not None:
-                    sub_base.task.clear_stop()
-                if sub_base.prior_state == WorkflowState.COMPLETED:
-                    sub_base.prior_state = WorkflowState.STOPPED
                 self.subworkflow = sub_base
 
             existing_record = (

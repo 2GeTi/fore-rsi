@@ -4,10 +4,10 @@
 """Live experiment-slot, local-host, and inner-experiment telemetry for `Work progress`.
 
 Resolves configured vs provisioned vs actively leased experiment units from `<session>/runtime/task/`
-and `<session>/runtime/workflow/checkpoint.json` (delegating outer Layer-2 `rsi-default` views to
+and `<session>/runtime/workflow/checkpoint.json` (delegating outer Workflow-layer `rsi-default` views to
 their active inner task session when present), pairs them with zero-subprocess local host CPU/RAM/SSD
 headroom, and snapshots the active inner experiment session's frontier metrics and live GPU queue for
-Layer-2 `Overview` and `Progress charts`.
+Workflow-layer `Overview` and `Progress charts`.
 """
 
 from __future__ import annotations
@@ -112,7 +112,7 @@ class InnerFrontierMetricRow:
 
 @dataclass(frozen=True, slots=True)
 class InnerActiveItemRow:
-    """Live or queued inner experiment item surfaced on Layer-2 `Overview`."""
+    """Live or queued inner experiment item surfaced on Workflow-layer `Overview`."""
 
     item_id: str
     name: str
@@ -124,7 +124,7 @@ class InnerActiveItemRow:
 
 @dataclass(frozen=True, slots=True)
 class InnerExperimentPulse:
-    """Cached live snapshot of an outer Layer-2 session's active inner experiment session."""
+    """Cached live snapshot of an outer Workflow-layer session's active inner experiment session."""
 
     session_name: str
     directory: Path

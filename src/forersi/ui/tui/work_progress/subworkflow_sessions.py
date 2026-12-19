@@ -4,7 +4,7 @@
 """Subworkflow and subordinate task-session discovery, caching, and node attribution for `Work progress`.
 
 Resolves child subworkflows (`<session>/subworkflows/<name>/` and `runtime/subworkflows.json`) and
-Layer-2 managed inner sessions (`checkpoint.json`, sibling `workflow.json`, and `workflow_archive/`)
+Workflow-layer managed inner sessions (`checkpoint.json`, sibling `workflow.json`, and `workflow_archive/`)
 onto their owning exploration `#ID`s (`NodeInnerSession`) and session-wide `Overview` / sidebar
 summaries (`InnerSessionSummary`) while caching SQLite and `knowledge_base/` counts by `mtime_ns`.
 """

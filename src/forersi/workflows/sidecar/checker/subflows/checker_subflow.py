@@ -35,7 +35,7 @@ __all__ = [
 
 
 async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: str) -> None:
-    """Host resident companion reviews when attached, or audit `--reference` nodes standalone."""
+    """Host resident attached reviews, or audit target session nodes on demand."""
     if workflow.attached_parent is not None:
         workflow.attached_ready.set()
         await workflow.wait_for_first_signal(
@@ -49,11 +49,16 @@ async def run_checker_subflow(workflow: SidecarCheckerWorkflow, workspace_id: st
         return
 
     target_dir = workflow.resolve_target_session_dir()
-    if (
-        target_dir == workflow.session_directory.resolve()
-        or not (target_dir / "explorations" / "lineage.sqlite3").is_file()
-    ):
-        workflow.report_outcome = "Attach a target session via `--reference <session>` to run standalone `sidecar-checker` audits."
+    if target_dir == workflow.session_directory.resolve():
+        workflow.report_outcome = (
+            "Attach a target session via `--reference <session>` or invoke `sidecar-checker` "
+            "via `run_subworkflow` inside a parent session."
+        )
+        return
+    if not (target_dir / "explorations" / "lineage.sqlite3").is_file():
+        workflow.report_outcome = (
+            f"Target session `{target_dir.name}` has no candidate nodes to verify."
+        )
         return
 
     workflow.checkpoint.target_session = str(target_dir)

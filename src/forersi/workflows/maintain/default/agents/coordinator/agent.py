@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Entry `CoordinatorAgent` parsing Layer-3 repository evolution and PR review requests."""
+"""Entry `CoordinatorAgent` parsing Infrastructure-layer repository evolution and PR review requests."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         *,
         workflow: ForersiMaintainWorkflow,
     ) -> None:
-        """Bind Layer-3 Coordinator MCP tools and render its system prompt."""
+        """Bind Infrastructure-layer Coordinator MCP tools and render its system prompt."""
         super().__init__(
             agent_name,
             workgroup,

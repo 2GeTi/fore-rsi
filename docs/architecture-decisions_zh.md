@@ -9,7 +9,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 本文件记录 ForeRSI 各项关键设计为什么这样定型，以及它们分别解决过什么真实故障。修改或删除已有机制前，请结合 `git log -S/-L` 阅读对应条目，避免重复踩进已经解决过的旧坑。
 
-## 第一层任务执行与调度
+## 任务层：任务执行与调度
 
 - 实验前排序权归 `Experimenter`，不归 `Explorer`（`#160`）：早期 Explorer 经常夸大自身预期涨幅来插队。队列排序必须以 `Experimenter` 独立给出的 `assessed_gain_pct` 与误差校准记录为准，绝不能让作者自报数字主导调度或锚定评估。
 - 兼顾第一波启动速度与防硬件踩踏（`#169`）：早期让 `explorer-2..N` 干等 30 分钟的 `#0` 全量跑完导致开局极慢；但如果不等 `shared/experiment_runbook.md` 与主机资源锁验证就放行全员，又会引发抢 GPU 和 NFS 卡死。因此第一波只等 `target_profile.md` 和 `experiment_runbook.md`（几分钟，不等 `#0` 全量跑完）。
@@ -22,10 +22,10 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - 持续自包含的防崩会话目录，拒绝 `export`/`import` 额外命令（`#198`）：额外归档子命令增加上手负担并导致状态漂移。会话目录在磁盘上天然自包含、可任意搬移，借助 `.host-location.json` 兼容 `--ssh` 与搬移后路径恢复，并保留 Windows 盘符语义。
 - 面向多天无人值守，禁止拍脑袋上限（`#198`）：固定轮数、重试上限或日历天数截断（如 `8 天`）会误杀正常的深度推导。只能由显式预算、停止条件、人工操作或一手物理反证来终止。
-- Watchdog 隔离暂存提交与第一层/第二层清晰分工：早期直接改写运行中目标目录再做事后回滚，引发了数千行归因与锁文件复杂度，且在队友并发写入时频繁出错。现在 Watchdog 仅在 `<sidecar>/runtime/workflow/staging/review-<N>/{shared,knowledge_base}/` 隔离暂存区编辑，经盲审 `Checker` 确认后带 SHA-256 并发冲突检测原子提交；一旦驳回或中断，现场目录分毫未动。第一层 Watchdog 专注队友提醒、当前会话 `shared/` 与探索池纠偏以及唯一写入 `<session>/knowledge_base/`，第二层 `rsi-default` 独占可复用工作流代码与 `.workflow-switch`，两层互补共存且无锁冲突，`SessionMonitor` 仅在 Watchdog 产生已验收干预（`interventions.json`）时唤醒第二层而不被常规 `observe` 打扰。
+- Watchdog 隔离暂存提交与 Watchdog / 工作流层清晰分工：早期直接改写运行中目标目录再做事后回滚，引发了数千行归因与锁文件复杂度，且在队友并发写入时频繁出错。现在通用子工作流 Watchdog（既可内嵌挂载也可通过 `--reference` 独立运行）仅在 `<sidecar>/runtime/workflow/staging/review-<N>/{shared,knowledge_base}/` 隔离暂存区编辑，经盲审 `Checker` 确认后带 SHA-256 并发冲突检测原子提交；一旦驳回或中断，现场目录分毫未动。Watchdog 专注单场会话内的队友提醒、当场 `shared/` 与探索池状态纠偏以及唯一写入 `<session>/knowledge_base/`（不改工作流源码），工作流层 `rsi-default` 独占可跨任务复用的工作流代码与 `.workflow-switch`，两者互补共存且无锁冲突，`SessionMonitor` 仅在 Watchdog 产生已验收干预（`interventions.json`）时唤醒工作流层 `Supervisor` 而不被常规 `observe` 打扰。
 - 跨后端按需容灾与三系统兼容（`#169`、`#187`、`#189`）：未显式开启绝不私自探测其他后端；全链路保持 UTF-8、无引号钩子、`CREATE_NO_WINDOW`、Job Objects 以及 Windows `WinError 5/32` 原子替换重试。
 
-## 第三层工程规范与审查
+## 基础设施层：工程规范与审查
 
 - 首轮规则体量控制与专题文件拆分（`#185`、`#193`）：臃肿的 `AGENTS.md` 会在工具首轮注入时被静默截断尾部规范。保持 `AGENTS.md` 精简（`<= 12,000` 字节，硬上限 `23,500` 字节），详细标准拆到独立专题文件（`docs/code-style.md`、`docs/code-review.md`、`src/forersi/workflows/principles/`），并坚持 Pass 0 第一性原理先行、零污染盲审与默认禁止远端推送 PR（`allow_remote_pr_actions=False`）。
-- 长周期 `O(1)` 提示词扩展、第二层热切换隔离与 Sidecar 清洁约束（`#202` 后续）：跨天上百节点的运行暴露了多项隐患，包括 `target_context | tojson` 全量注入导致提示词随节点数线性膨胀、节点未结项时 Watchdog 漏看静默轮次与费用消耗、上下文压缩丢失跨周期未决问题、动态加载模块与归档目录持续累积、sidecar 模板报错未触发外层热切换回滚、热切换未拦截结构级类覆盖，以及 `sidecar-knowledge` 盲审仍带入作者摘要。现改为完整上下文落盘到 `runtime/target_context_snapshot.json` 且 Watchdog、RSI Supervisor 与 RSI Checker 提示词仅带 `<= 3 KB` 的 `O(1)` 摘要，`ResumableCycleSession` 在 `cycle_state_card.md`（`<= 2.5 KB`）中保留跨周期 `## Carryover Open Items`，Watchdog 持久化节点、消耗与五维游标并在静默高消耗时自动唤醒且在结项时与实时父级消耗同步，不持有探索池的 sidecar 不再生成空 `lineage.sqlite3`，热切换在激活前预编译全部 `.j2` 模板（兼容 `ignore missing`）、拦截结构级类覆盖（`__init__`、`agent_roles`、`extra_subflow_workers`）并在 sidecar `TemplateError` 时自动回滚，`loader.py` 自动回收无引用的动态模块（含使用 `super()` 的子类）并将归档限制为 `#0` 加最近 5 份且序号单调递增，`sidecar-knowledge` 彻底剥离作者说服文案并拦截粗体强调，`scripts/verify_local.py` 在新 worktree 缺少 `.venv` 时自动完成依赖初始化并检查 `terminal/src/app/workflow_panes.rs` 的 SPDX 头。
+- 长周期 `O(1)` 提示词扩展、工作流层热切换隔离与通用子工作流清洁约束（`#202` 后续）：跨天上百节点的运行暴露了多项隐患，包括 `target_context | tojson` 全量注入导致提示词随节点数线性膨胀、节点未结项时 Watchdog 漏看静默轮次与费用消耗、上下文压缩丢失跨周期未决问题、动态加载模块与归档目录持续累积、子工作流模板报错未触发外层热切换回滚、热切换未拦截结构级类覆盖，以及 `sidecar-knowledge` 盲审仍带入作者摘要。现改为完整上下文落盘到 `runtime/target_context_snapshot.json` 且 Watchdog、RSI Supervisor 与 RSI Checker 提示词仅带 `<= 3 KB` 的 `O(1)` 摘要，`ResumableCycleSession` 在 `cycle_state_card.md`（`<= 2.5 KB`）中保留跨周期 `## Carryover Open Items`，Watchdog 持久化节点、消耗与五维游标并在静默高消耗时自动唤醒且在结项时与实时父级消耗同步，不持有探索池的子工作流不再生成空 `lineage.sqlite3`，热切换在激活前预编译全部 `.j2` 模板（兼容 `ignore missing`）、拦截结构级类覆盖（`__init__`、`agent_roles`、`extra_subflow_workers`）并在子工作流 `TemplateError` 时自动回滚，`loader.py` 自动回收无引用的动态模块（含使用 `super()` 的子类）并将归档限制为 `#0` 加最近 5 份且序号单调递增，`sidecar-knowledge` 彻底剥离作者说服文案并拦截粗体强调，`scripts/verify_local.py` 在新 worktree 缺少 `.venv` 时自动完成依赖初始化并检查 `terminal/src/app/workflow_panes.rs` 的 SPDX 头。

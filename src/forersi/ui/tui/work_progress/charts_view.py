@@ -160,9 +160,9 @@ class ProgressChartsView(Static):
     ]:
         """Return `(session_dir, items, baselines, comparable_groups, delegated_inner_name)`.
 
-        When viewing a Layer-2 outer RSI session whose own outer workflow nodes do not yet have
+        When viewing a Workflow-layer outer RSI session whose own outer workflow nodes do not yet have
         numeric benchmark series, seamlessly proxies the active inner experiment session's live
-        benchmark curves so `Progress charts` works directly on Layer 2.
+        benchmark curves so `Progress charts` works directly on the Workflow layer.
         """
         app = self.progress_app
         has_own_numeric = any(

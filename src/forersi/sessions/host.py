@@ -737,9 +737,7 @@ def deserialize_host_config(payload: str) -> Config:
         workflow=WorkflowConfig(
             workflow_name=workflow_payload["workflow_name"],
             task=(
-                Path(workflow_payload["task"])
-                if workflow_payload.get("task") is not None
-                else None
+                Path(workflow_payload["task"]) if workflow_payload.get("task") is not None else None
             ),
             references=tuple(workflow_payload.get("references") or ()),
             harness=workflow_payload.get("harness"),
@@ -754,9 +752,7 @@ def deserialize_host_config(payload: str) -> Config:
         logging=LoggingConfig(
             level=logging_payload["level"],
             file=(
-                Path(logging_payload["file"])
-                if logging_payload.get("file") is not None
-                else None
+                Path(logging_payload["file"]) if logging_payload.get("file") is not None else None
             ),
             format=logging_payload["format"],
         ),

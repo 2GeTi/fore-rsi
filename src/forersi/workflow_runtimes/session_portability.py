@@ -51,6 +51,7 @@ from forersi.workflow_runtimes.session_location import (
     resolve_session_workspace_subpath,
     split_workflow_spec_class_suffix,
 )
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 
 __all__ = [
     "ResolvedSessionTarget",
@@ -242,7 +243,30 @@ def rebase_relocated_session_directory(
                 if not force and prior_marker_location == host_identifier:
                     return False
 
-    output_root = (output_dir or session_root.parent).resolve()
+    enclosing_parent = resolve_enclosing_parent_session_dir(session_root)
+    enclosing_parent_copied = False
+    if enclosing_parent is not None:
+        parent_record_file = (
+            enclosing_parent / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+        )
+        if parent_record_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parent_record = json.loads(parent_record_file.read_text(encoding="utf-8"))
+                if isinstance(parent_record, dict):
+                    prior_parent_name = str(parent_record.get("session_name") or "").strip()
+                    if prior_parent_name and prior_parent_name != enclosing_parent.name:
+                        retarget_copied_parent_subworkflow_reference(
+                            session_root,
+                            prior_parent_name=prior_parent_name,
+                            new_parent_root=enclosing_parent,
+                        )
+                        enclosing_parent_copied = True
+    if enclosing_parent is not None and (
+        output_dir is None or output_dir.resolve() == session_root.parent
+    ):
+        output_root = enclosing_parent.parent.resolve()
+    else:
+        output_root = (output_dir or session_root.parent).resolve()
     sibling_cache = (output_root.parent / "cache").resolve()
     fallback_cache = (
         cache_dir.resolve()
@@ -267,6 +291,7 @@ def rebase_relocated_session_directory(
     relocated_copy = (
         force
         or name_changed
+        or enclosing_parent_copied
         or (
             prior_marker_location != host_identifier
             if prior_marker_location is not None
@@ -321,14 +346,17 @@ def rebase_relocated_session_directory(
         output_root=output_root,
         relocated_copy=relocated_copy,
         rebased_references=rebased_references,
+        enclosing_parent=enclosing_parent,
     )
     has_portable_baseline = (
         session_root / WorkflowConfig.WORKSPACES_DIR_NAME / PORTABLE_BASELINE_WORKSPACE_NAME
     ).is_dir()
     rebase_subworkflow_records(
         session_root,
+        output_root=output_root,
         cache_dir=effective_cache,
         force=force or relocated_copy,
+        prior_parent_name=prior_session_name if name_changed else None,
     )
     rebase_lineage_workspaces(
         session_root,
@@ -1177,6 +1205,7 @@ def rebase_workflow_checkpoint_file(
     output_root: Path,
     relocated_copy: bool,
     rebased_references: Sequence[object] | None = None,
+    enclosing_parent: Path | None = None,
 ) -> None:
     """Rebase session-internal and co-relocated session paths inside `runtime/workflow/checkpoint.json`."""
     checkpoint_path = (
@@ -1222,19 +1251,22 @@ def rebase_workflow_checkpoint_file(
 
     raw_target_session = payload.get("target_session")
     if isinstance(raw_target_session, str) and raw_target_session.strip():
-        rebased_target = rebase_external_session_reference(raw_target_session)
-        if (
-            rebased_target == raw_target_session
-            and rebased_references
-            and isinstance(rebased_references[0], dict)
-        ):
-            first_reference_dir = str(rebased_references[0].get("directory") or "").strip()
+        if enclosing_parent is not None and not rebased_references:
+            rebased_target = str(enclosing_parent.resolve())
+        else:
+            rebased_target = rebase_external_session_reference(raw_target_session)
             if (
-                first_reference_dir
-                and Path(first_reference_dir).is_dir()
-                and (relocated_copy or not Path(raw_target_session).expanduser().is_dir())
+                rebased_target == raw_target_session
+                and rebased_references
+                and isinstance(rebased_references[0], dict)
             ):
-                rebased_target = str(Path(first_reference_dir).resolve())
+                first_reference_dir = str(rebased_references[0].get("directory") or "").strip()
+                if (
+                    first_reference_dir
+                    and Path(first_reference_dir).is_dir()
+                    and (relocated_copy or not Path(raw_target_session).expanduser().is_dir())
+                ):
+                    rebased_target = str(Path(first_reference_dir).resolve())
         if rebased_target != raw_target_session:
             payload["target_session"] = rebased_target
             changed = True
@@ -1384,10 +1416,13 @@ def resolve_relocated_active_overlay_dir(
 def rebase_subworkflow_records(
     session_root: Path,
     *,
+    output_root: Path | None = None,
     cache_dir: Path,
     force: bool = False,
+    prior_parent_name: str | None = None,
 ) -> None:
     """Rebase `<session>/runtime/subworkflows.json` and nested `<session>/subworkflows/*` directories."""
+    effective_output_root = (output_root or session_root.parent).resolve()
     subworkflows_root = session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
     subworkflows_record = (
         session_root / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SUBWORKFLOWS_RECORD_NAME
@@ -1429,12 +1464,69 @@ def rebase_subworkflow_records(
     if subworkflows_root.is_dir():
         for child_directory in sorted(subworkflows_root.iterdir()):
             if child_directory.is_dir():
+                if prior_parent_name and prior_parent_name != session_root.name:
+                    retarget_copied_parent_subworkflow_reference(
+                        child_directory,
+                        prior_parent_name=prior_parent_name,
+                        new_parent_root=session_root,
+                    )
                 rebase_relocated_session_directory(
                     child_directory,
-                    output_dir=subworkflows_root,
+                    output_dir=effective_output_root,
                     cache_dir=cache_dir,
                     force=force,
                 )
+
+
+def retarget_copied_parent_subworkflow_reference(
+    child_directory: Path,
+    *,
+    prior_parent_name: str,
+    new_parent_root: Path,
+) -> None:
+    """Rebind self-parent `references` and `target_session` when an enclosing parent session is copied under a new name."""
+    record_file = (
+        child_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    if record_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            record = json.loads(record_file.read_text(encoding="utf-8"))
+            raw_refs = record.get("references") if isinstance(record, dict) else None
+            if isinstance(raw_refs, list):
+                ref_changed = False
+                for entry in raw_refs:
+                    if not isinstance(entry, dict):
+                        continue
+                    ref_name = str(entry.get("name") or "").strip()
+                    raw_dir = str(entry.get("directory") or "").strip()
+                    leaf = raw_dir.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                    if ref_name == prior_parent_name or leaf == prior_parent_name:
+                        entry["name"] = new_parent_root.name
+                        entry["directory"] = str(new_parent_root.resolve())
+                        ref_changed = True
+                if ref_changed:
+                    write_private_text(
+                        record_file,
+                        json.dumps(record, indent=2, ensure_ascii=False) + "\n",
+                    )
+    checkpoint_file = (
+        child_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    if checkpoint_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            checkpoint = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+            if isinstance(checkpoint, dict):
+                raw_target = str(checkpoint.get("target_session") or "").strip()
+                target_leaf = raw_target.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                if target_leaf == prior_parent_name:
+                    checkpoint["target_session"] = str(new_parent_root.resolve())
+                    write_private_text(
+                        checkpoint_file,
+                        json.dumps(checkpoint, indent=2, ensure_ascii=False) + "\n",
+                    )
 
 
 def rebase_lineage_workspaces(

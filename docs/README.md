@@ -14,7 +14,7 @@ Use the guides below to install ForeRSI, run and steer agent teams, look up comm
 | [Quick Start](../README.md#quick-start) | Install `forersi`, launch your first task, detach from the workspace, and stop or delete a session |
 | [User Guide](guide.md) | Author effective tasks, configure `pi`, `codex`, `claude`, and `agy` backends, steer a running team through the Coordinator, and inspect `Work progress` and `report.md` |
 | [CLI Reference](cli.md) | Command synopsis, `list` state tables, session, workflow, and logging options, exit codes, and session directory layout |
-| [Custom Workflows](workflows.md) | Implement and register custom RSI workflows, agent roles, scheduling subflows, and MCP tools |
+| [Workflows and Custom Extensions](workflows.md) | Three-layer and sidecar architecture, built-in workflows, and custom RSI workflow SDK |
 | [Example Tasks](../tasks/README.md) | Runnable tasks covering bundled CPU House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
 | [Contributing](../CONTRIBUTING.md) | Editable source installation, pre-commit checks, distribution builds, and pull request workflow |
 | [Code and Documentation Style](code-style.md) | Package boundaries, core-logic-first ordering, function docstrings, ASCII workflow diagrams, and documentation rules |

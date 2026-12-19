@@ -53,6 +53,10 @@ from forersi.workflow_runtimes.session_portability import (
 from forersi.workflow_runtimes.session_snapshots import (
     snapshot_portable_session_assets,
 )
+from forersi.workflow_runtimes.subworkflows import (
+    resolve_enclosing_parent_session_dir,
+    resolve_session_sibling_root,
+)
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.tool_mcp import ToolMcpHost
@@ -83,6 +87,7 @@ class WorkflowRunner:
         workflow_spec: str | None = None,
         shared_tool_mcp_host: "ToolMcpHost | None" = None,
         parent_node_id: str | None = None,
+        override_references: bool = False,
     ) -> None:
         """Bind `<output_dir>/<session_name>/runtime/workflow.json` and instantiate `workflow_class`."""
         self.session_name = (
@@ -115,17 +120,30 @@ class WorkflowRunner:
         else:
             if not self.record_path.is_file():
                 raise FileNotFoundError(f"Session {self.session_name!r} does not exist.")
+            enclosing_parent = resolve_enclosing_parent_session_dir(self.session_dir)
+            sibling_output_dir = (
+                enclosing_parent.parent.resolve()
+                if enclosing_parent is not None
+                else output_dir.resolve()
+            )
             rebase_relocated_session_directory(
                 self.session_dir,
-                output_dir=output_dir,
+                output_dir=sibling_output_dir,
                 cache_dir=cache_dir,
             )
             record = json.loads(self.record_path.read_text(encoding="utf-8"))
-            self.reference_sessions = parse_saved_reference_sessions(
-                record.get("references"),
-                output_dir=output_dir,
-                session_root=self.session_dir.resolve(),
-            )
+            if override_references and workflow_config.references:
+                self.reference_sessions = self.resolve_reference_sessions(
+                    workflow_config.references,
+                    output_dir,
+                    cache_dir=resolved_cache,
+                )
+            else:
+                self.reference_sessions = parse_saved_reference_sessions(
+                    record.get("references"),
+                    output_dir=sibling_output_dir,
+                    session_root=self.session_dir.resolve(),
+                )
             if (
                 isinstance(saved_working_dir := record.get("working_directory"), str)
                 and saved_working_dir
@@ -381,11 +399,12 @@ class WorkflowRunner:
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
         workflow_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
         raw_spec = str(record.get("workflow_spec") or workflow_name).strip()
+        session_root = session_directory.resolve()
         spec = rebase_workflow_spec(
             raw_spec,
             fallback_workflow_name=workflow_name,
-            session_root=session_directory.resolve(),
-            output_root=session_directory.resolve().parent,
+            session_root=session_root,
+            output_root=resolve_session_sibling_root(session_root),
         )
         if spec:
             with suppress(ImportError, AttributeError):
@@ -500,7 +519,7 @@ class WorkflowRunner:
 
         record = json.loads(record_path.read_text(encoding="utf-8"))
         session_root = record_path.parent.parent.resolve()
-        output_root = session_root.parent
+        output_root = resolve_session_sibling_root(session_root)
         relocated_copy = is_relocated_session_directory(session_root, record)
         prior_session_name = str(record.get("session_name") or "").strip() or None
         conflicts: list[str] = []
@@ -621,6 +640,19 @@ class WorkflowRunner:
                         bind_storage=False,
                         allow_bound_fallback=True,
                     )
+                    if (
+                        not inspected_reference.saved_record_exists
+                        and not explicit_output_dir
+                        and output_root.resolve() != effective_reference_output
+                    ):
+                        inspected_reference = inspect_cli_session_target(
+                            reference_name,
+                            output_root.resolve(),
+                            explicit_output_dir=False,
+                            allow_new_directory=False,
+                            bind_storage=False,
+                            allow_bound_fallback=True,
+                        )
                 except (OSError, ValueError):
                     reference_failed = True
                     break
@@ -755,6 +787,7 @@ class WorkflowRunner:
             record.get("pid"),
             record.get("process_created_at"),
         )
+        sibling_output_dir = resolve_session_sibling_root(session_root)
         workflow_name = str(record["workflow_name"])
         raw_saved_spec = str(record.get("workflow_spec") or workflow_name)
         workflow_spec = (
@@ -764,7 +797,7 @@ class WorkflowRunner:
                 raw_saved_spec,
                 fallback_workflow_name=workflow_name,
                 session_root=session_root,
-                output_root=session_root.parent,
+                output_root=sibling_output_dir,
             )
         )
         saved_task = record.get("task")
@@ -793,9 +826,11 @@ class WorkflowRunner:
             resolved_cache = Path(saved_cache).expanduser().resolve()
         saved_refs = tuple(
             ref.name
+            if ref.directory.parent == sibling_output_dir and ref.directory.name == ref.name
+            else str(ref.directory)
             for ref in parse_saved_reference_sessions(
                 record.get("references"),
-                output_dir=session_root.parent,
+                output_dir=sibling_output_dir,
                 session_root=session_root,
             )
         )

@@ -253,7 +253,8 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         normalized = {
             name: list(allocations)
             for name, allocations in roles.items()
-            if name != coordinator_role and name in self.agent_roles
+            if name != coordinator_role
+            and (name in self.agent_roles or name in self.companion_role_names)
         }
         lead_allocations = [
             allocation for allocation in normalized.get(lead_role, ()) if allocation.quota != 0
@@ -349,11 +350,12 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             self.release_unowned_empty_exploration_pool()
         if self.resume or self.standby:
             self.restore_saved_checkpoint()
-            if self.task.current_task is not None:
+            if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
 
         needs_operator_update = (
-            self.resume
+            bool(workspace_id)
+            and self.resume
             and not self.standby
             and (
                 self.task.recorded_stop is not None
@@ -368,6 +370,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             and not self.standby
             and not needs_operator_update
             and self.task.current_task is not None
+            and not self.subworkflow_reparse_task
         )
         coordinator = (
             None
@@ -380,7 +383,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         )
 
         if not self.standby and not needs_operator_update:
-            if self.task.current_task is not None:
+            if self.task.current_task is not None and not self.subworkflow_reparse_task:
                 await self.apply_saved_task_quotas(self.task.current_task)
                 self.was_activated = True
                 self.active_event.set()
@@ -392,8 +395,11 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         self.subflow_tasks.create_task(self.watch_resume_requests())
         if self.has_owned_exploration_pool():
             self.subflow_tasks.create_task(self.publish_task_reports())
-        if coordinator is not None:
+        receive_task_worker = (
             self.subflow_tasks.create_task(coordinator.receive_task())
+            if coordinator is not None
+            else None
+        )
         if not self.standby and needs_operator_update:
             self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
@@ -401,6 +407,26 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         if self.shutting_down or self.stop_requested.is_set():
             if not self.was_activated and self.prior_state is not None:
                 return cast("Literal[WorkflowState.STOPPED] | None", self.prior_state)
+            return WorkflowState.STOPPED
+
+        if self.subworkflow_reparse_task and receive_task_worker is not None:
+            stop_waiter = asyncio.create_task(self.wait_for_terminal_stop())
+            try:
+                done, _ = await asyncio.wait(
+                    {receive_task_worker, stop_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if receive_task_worker in done and not receive_task_worker.cancelled():
+                    receive_error = receive_task_worker.exception()
+                    if receive_error is not None:
+                        raise receive_error
+                    if not self.shutting_down and not self.stop_requested.is_set():
+                        self.subworkflow_reparse_task = False
+            finally:
+                stop_waiter.cancel()
+                with suppress(asyncio.CancelledError):
+                    await stop_waiter
+        if self.subworkflow_reparse_task:
             return WorkflowState.STOPPED
 
         revision = self.task.current_task
@@ -1215,9 +1241,13 @@ async def submit_lead_checker_task(
             f"Task declaration was not accepted: omit {coordinator_role} from agent_team.roles "
             f"({coordinator_role} uses the session's entry --harness / --model / --effort)."
         )
+    allowed_roles = {
+        *workflow.agent_scheduler.role_classes,
+        *workflow.agent_scheduler.companion_role_names,
+    }
     for role_name in roles:
-        if role_name not in workflow.agent_scheduler.role_classes:
-            available = ", ".join(sorted(workflow.agent_scheduler.role_classes))
+        if role_name not in allowed_roles:
+            available = ", ".join(sorted(allowed_roles))
             raise ToolError(
                 f"Task declaration was not accepted: Unknown agent role {role_name!r}. "
                 f"Available roles in `{workflow.workflow_name}`: {available} {role_guidance}"

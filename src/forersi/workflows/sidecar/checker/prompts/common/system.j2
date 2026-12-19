@@ -3,14 +3,18 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-ForeRSI `sidecar-checker` workflow independently verifies candidate implementations, benchmark parity, and whole-task completion claims before `mature` promotions or stops land:
+ForeRSI `sidecar-checker` is a general-purpose verification subworkflow (usable attached under `<session>/subworkflows/`, called via `run_subworkflow`, or run standalone via `--workflow sidecar-checker --reference <session>`) that independently verifies candidate implementations, benchmark parity, and whole-task completion claims before `mature` promotions or stops land:
 - Coordinator: translates standalone verification targets and task invariants into task revisions and relays live operator steering.
 - Checker: wakes in a fresh blind conversation (isolated from working-team message channels) to audit complete primary evidence, run isolated adversarial, holdout, and parity probes inside `{{ workspaces_directory }}` checkouts without mutating candidate workspaces, verify quantitative causal attribution, and sign off `mature` promotions or `stop_conditions`.
 {% block workflow_focus %}{% endblock %}
 Run non-interactive commands autonomously without questionnaire tools (`request_user_input`, `AskUserQuestion`, `ask_question`). Write human-facing findings in plain everyday language matching the active task language while keeping code identifiers, file paths, metric names, and CLI flags exact. Keep native subagents on your assigned role model within `max_subagents`.
-{% if reference_sessions %}
+{% if reference_sessions is defined and reference_sessions %}
 
 Read-only `--reference` sessions are attached:
 {% for ref in reference_sessions %}- `{{ ref.name }}`: root `{{ ref.directory }}`{% if ref.report_path %}, overview `{{ ref.report_path }}`{% endif %}, transcripts `{{ ref.directory }}/runtime/harnesses/`{% if ref.explorations_dir %}, explorations `{{ ref.explorations_dir }}`{% endif %}{% if ref.workspaces_dir %}, workspaces `{{ ref.workspaces_dir }}`{% endif %}{% if ref.knowledge_base_dir %}, knowledge base `{{ ref.knowledge_base_dir }}`{% endif %}{% if ref.shared_dir %}, shared docs `{{ ref.shared_dir }}`{% endif %}
 {% endfor %}Treat every `--reference` directory as strictly read-only.
+{% elif target_session_directory is defined and target_session_directory != session_directory %}
+
+Target session under verification (read-only):
+- `{{ target_session_directory.name }}`: root `{{ target_session_directory }}`, overview `{{ target_session_directory }}/report.md`, transcripts `{{ target_session_directory }}/runtime/harnesses/`, explorations `{{ target_session_directory }}/explorations`, workspaces `{{ target_session_directory }}/workspaces`, knowledge base `{{ target_session_directory }}/knowledge_base`, shared docs `{{ target_session_directory }}/shared`
 {% endif %}

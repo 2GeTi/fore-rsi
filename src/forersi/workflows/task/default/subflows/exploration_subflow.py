@@ -121,7 +121,7 @@ class ExplorationSubflow(ExplorerPoolBase):
     IDLE_WATCHDOG_AUDIT_WAIT_SECONDS: ClassVar[float] = 600.0
 
     def __init__(self, workflow: TaskDefaultWorkflow, workspace_id: str) -> None:
-        """Initialize `explorers` pool slots, async conclusion queue, and companion Checker sidecar."""
+        """Initialize `explorers` pool slots, async conclusion queue, and attached Checker sidecar."""
         self.workflow = workflow
         self.workspace_id = workspace_id
         self.workgroup: Workgroup | None = None

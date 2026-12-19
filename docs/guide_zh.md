@@ -7,16 +7,16 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 [English](guide.md) | 简体中文
 
-本指南介绍如何选择任务工作流与 RSI 工作流、编写任务说明、配置各 Agent 后端、在运行中调控团队，以及查看工作进展页（`Work progress`）与汇总报告 `report.md`。安装与首次启动见[快速开始](../README_zh.md#快速开始)；完整命令语法、退出码与目录结构见 [CLI 参考](cli_zh.md)。
+本指南介绍如何在三层工作流与通用子工作流之间做选择、编写任务说明、配置各 Agent 后端、在运行中调控团队，以及查看工作进展页（`Work progress`）与汇总报告 `report.md`。安装与首次启动见[快速开始](../README_zh.md#快速开始)；完整命令语法、退出码与目录结构见 [CLI 参考](cli_zh.md)。
 
-## 选择工作流：任务工作流与 RSI 工作流
+## 选择工作流：三层工作流与通用子工作流
 
-启动会话前，通过 `--workflow` 选择匹配目标的工作流类别（完整机制见[工作流架构与自定义扩展](workflows_zh.md)）：
+启动会话前，通过 `--workflow` 选择匹配目标的工作流（完整机制见[工作流架构与自定义扩展](workflows_zh.md)）：
 
-- 任务工作流（求解具体业务或研究课题）：由 `Coordinator`、`Explorer`、`Experimenter` 及伴随 `Checker`、`Watchdog` 子工作流协同在目标代码库上并行探索与实验验证。通用课题使用默认的 `--workflow task-default`，大模型推理定制使用 `--workflow task-inference`，也可传入 `--workflow <dir>` 加载自定义或演进产出的任务工作流目录。
-- RSI 工作流（构建与演进任务工作流本身）：使用 `--workflow rsi-default`，由 `Coordinator`、`Supervisor`、`Checker` 将某个任务工作流目录作为起始 `#0` 代码库，复盘真实运行轨迹、消除流程瓶颈，并在真实任务会话上验收产出可复用的新工作流目录。
-- 仓库维护工作流（整理重构仓库与四遍 PR 审查）：使用 `--workflow forersi-maintain`（与 `.agents/skills/forersi-maintain/SKILL.md` 一一对应；在 `fore-rsi` 仓库内使用 Antigravity、Codex、Claude Code、Pi 开发维护时首轮默认启用该规范），在隔离 Git worktree 中通过 `scripts/verify_local.py` 本地验证与完整模块盲审。
-- 伴随子工作流（独立审查、巡检与知识编纂）：`sidecar-checker` 与 `sidecar-watchdog` 在任务工作流内自动挂载，也可配合 `--reference <session>` 独立运行；`--workflow sidecar-knowledge` 用于离线编纂或合流正式 `knowledge_base/`。
+- 任务层（求解具体业务或研究课题）：由 `Coordinator`、`Explorer`、`Experimenter` 及默认挂载的 `sidecar-checker`、`sidecar-watchdog` 子工作流协同在目标代码库上并行探索与实验验证。通用课题使用默认的 `--workflow task-default`，大模型推理定制使用 `--workflow task-inference`，也可传入 `--workflow <dir>` 加载自定义或演进产出的任务工作流目录。
+- 工作流层（构建与演进工作流包本身）：使用 `--workflow rsi-default`，由 `Coordinator`、`Supervisor`、`Checker` 将某个工作流目录作为起始 `#0` 代码库，复盘真实运行轨迹、消除流程机制瓶颈，并在真实任务会话上验收产出可复用的新工作流目录（独占 `.workflow-switch` 热切换；而 Watchdog 仅修复单场会话状态，不改工作流源码）。
+- 基础设施层（演进 ForeRSI 主仓与 PR 盲审）：使用 `--workflow forersi-maintain`（与 `.agents/skills/forersi-maintain/SKILL.md` 一一对应；在 `fore-rsi` 仓库内使用 Antigravity、Codex、Claude Code、Pi 开发维护时首轮默认启用该规范），在隔离 Git worktree 中通过 `scripts/verify_local.py` 本地验证与完整模块盲审。
+- 通用子工作流（独立盲审、单场会话巡检纠偏与知识编纂）：`sidecar-checker`、`sidecar-watchdog` 与 `sidecar-knowledge` 不专属于某一层，任何内置或自定义工作流都可在 `subworkflows/` 下挂载或通过 `BaseWorkflow.run_subworkflow(...)` 调用，用户也可在命令行独立启动（`sidecar-checker` 与 `sidecar-watchdog` 配合 `--reference <session>`，`sidecar-knowledge` 可独立或配合 `--reference` 运行）。
 
 ## 编写任务说明
 
@@ -174,10 +174,10 @@ ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`k
 
 ### 监督、改进并复用工作流目录
 
-内置的 `--workflow rsi-default` 由 `Coordinator`、`Supervisor`、`Checker` 三个角色组成，既能从零编写首版工作流，也能结合正在运行或 `--reference` 传入的任务会话持续改进已有工作流：
+内置的工作流层 `--workflow rsi-default` 由 `Coordinator`、`Supervisor`、`Checker` 三个角色组成，既能从零编写首版工作流，也能结合正在运行或 `--reference` 传入的任务层会话持续改进已有工作流：
 
 ```bash
-# 启动 RSI 工作流会话，监督并改进推理工作流
+# 启动工作流层 RSI 会话，监督并改进推理工作流
 forersi --session rsi-inference \
   --workflow rsi-default \
   --reference sglang-round1 \
@@ -237,7 +237,7 @@ forersi --session sglang-next \
 
 点击侧栏顶部的 `工作进展`，或在 Shell 中执行 `forersi --session NAME` 即可打开会话界面（查看远程服务器会话时可在本机执行 `forersi --ssh user@host --session NAME` 增量拉取数据并在本地渲染）；执行 `forersi resume --session NAME` 则直接从断点恢复运行。
 
-侧栏把会话中的所有窗格按角色池分组管理（任务工作流分为 `全局`、`探索池`、`实验池`，并在 `子工作流` 下挂载 `sidecar-checker` 与 `sidecar-watchdog` 伴随子工作流；RSI 工作流分为 `全局`、`监督池`、`审查池`，并在下方挂载可展开切换的下辖 `任务会话` 树）。后台和待命窗格直接只读呈现保存的会话记录（支持鼠标拖选复制），仅在按需进入交互时唤醒 CLI。左侧栏底部上方显示当前状态（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成`、`✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行`、`■ 终止` 按钮；底栏可一键切换 `EN/中文`，或点击 `后台运行`（快捷键 `Ctrl+B` 后按 `q`）退回 Shell。
+侧栏把会话中的所有窗格按角色池分组管理（任务工作流分为 `全局`、`探索池`、`实验池`，并在 `子工作流` 下挂载 `sidecar-checker` 与 `sidecar-watchdog` 子工作流；RSI 工作流分为 `全局`、`监督池`、`审查池`，并在下方挂载可展开切换的下辖 `任务会话` 树）。后台和待命窗格直接只读呈现保存的会话记录（支持鼠标拖选复制），仅在按需进入交互时唤醒 CLI。左侧栏底部上方显示当前状态（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成`、`✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行`、`■ 终止` 按钮；底栏可一键切换 `EN/中文`，或点击 `后台运行`（快捷键 `Ctrl+B` 后按 `q`）退回 Shell。
 
 `工作进展` 页面分为上下两栏：
 

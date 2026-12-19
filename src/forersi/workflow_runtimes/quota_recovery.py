@@ -292,7 +292,11 @@ def stop_detached_recovery_helpers(session_directory: Path) -> None:
                 payload = parsed
         if payload is not None and is_background_helper_alive(payload):
             raw_pid = payload.get("pid")
-            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid != os.getpid():
+            if (
+                isinstance(raw_pid, int)
+                and not isinstance(raw_pid, bool)
+                and raw_pid != os.getpid()
+            ):
                 with suppress(psutil.Error, OSError):
                     helper_process = psutil.Process(raw_pid)
                     descendants: list[psutil.Process] = []
@@ -556,9 +560,7 @@ def should_recover_unexpected_host_death(
         return False
     if WorkflowRunner.stop_request_path(session_directory).is_file():
         return False
-    if (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}"
-    ).is_file():
+    if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
         return False
     if read_task_stop(session_directory) is not None:
         return False
@@ -646,7 +648,11 @@ def session_crash_progress_signature(session_directory: Path) -> list[list[str]]
     if task_directory.is_dir():
         with suppress(OSError):
             for entry in sorted(task_directory.iterdir()):
-                if entry.name.startswith("revision_") and entry.name.endswith(".json") and entry.is_file():
+                if (
+                    entry.name.startswith("revision_")
+                    and entry.name.endswith(".json")
+                    and entry.is_file()
+                ):
                     with suppress(OSError):
                         digest = hashlib.sha256(entry.read_bytes()).hexdigest()
                         fingerprint.append(
@@ -686,9 +692,7 @@ def hash_semantic_usage_progress(usage_path: Path) -> str | None:
         return None
     if not isinstance(raw_usage, dict):
         return None
-    semantic_payload = {
-        key: value for key, value in raw_usage.items() if key != "active_seconds"
-    }
+    semantic_payload = {key: value for key, value in raw_usage.items() if key != "active_seconds"}
     encoded = json.dumps(
         semantic_payload,
         sort_keys=True,
@@ -928,8 +932,7 @@ def is_current_process_helper_lock_owner(lock_payload: dict[str, object]) -> boo
             if ancestor.pid != raw_pid:
                 continue
             return (
-                expected_created_at is None
-                or process_create_time(ancestor) == expected_created_at
+                expected_created_at is None or process_create_time(ancestor) == expected_created_at
             )
     return False
 

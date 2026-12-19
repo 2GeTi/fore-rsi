@@ -11,9 +11,9 @@
 
 ForeRSI 将多个 Agent 组织成分工明确的协作团队，针对需要多轮探索和实验验证的复杂任务，在三个层次上持续改进：
 
-- 任务层：团队按工作流分工协作，并行尝试不同方案、修改代码并运行真实实验，凭实验数据决定取舍。独立审查角色与 Watchdog 全程把关纠偏，用户也可随时介入沟通，逐步积累行之有效的方案与领域经验。
-- 工作流层：团队遵循的工作流本身也是代码与经验。针对任务运行中暴露的共性短板，可在工作流层设计候选工作流并放到真实任务上实验检验；确认效果更好、推进更快或成本更低后，保存为可直接复用的工作流目录。
-- 基础设施层：当工作流中验证有效的机制具备通用价值，或上层迭代需要底层提供新能力时，开发者与 Agent 共同扩展核心模块、整理实验逻辑，经人工确认后合入主干。
+- 任务层（`--workflow task-default`、`--workflow task-inference` 或自定义 `--workflow <dir>`）：团队按工作流分工协作，并行尝试不同方案、修改代码并运行真实实验，凭实验数据决定取舍。独立审查角色与 Watchdog 全程把关纠偏，用户也可随时介入沟通，逐步积累行之有效的方案与领域经验。
+- 工作流层（`--workflow rsi-default`）：团队遵循的工作流本身也是代码与经验。针对任务运行中暴露的共性机制短板，在工作流层修改候选工作流（`.py`、`.j2` 与内置知识）并放到真实任务上实验检验，支持通过 `.workflow-switch` 在线切换生效，确认效果更好、推进更快或成本更低后保存为可直接复用的工作流目录。
+- 基础设施层（交互式 `forersi-maintain` skill 或 `--workflow forersi-maintain`）：当工作流中验证有效的机制具备通用价值，或上层迭代需要底层提供新能力时，开发者与 Agent 在隔离 Git worktree 中扩展核心运行时、终端与内置工作流，通过验证后合入主干。
 
 <p align="center">
   <img src="docs/assets/forersi-demo_zh.svg" alt="ForeRSI 终端工作区演示：任务启动、探索图、Agent 团队协作与知识库积累" width="840">
@@ -208,7 +208,7 @@ forersi delete --session house-prices
 | Supervisor | 查阅任务原始运行记录，在独立工作区编写和重构候选工作流，并在真实任务会话中切换验证改进效果 |
 | Checker | 在候选工作流晋级或会话结项前，独立审查完整工作流代码与内层任务实验结果 |
 
-验证通过的工作流既可切换到运行中的任务会话，也可通过 `forersi --workflow <dir>` 直接独立运行。
+验证通过的工作流既可切换到运行中的任务会话，也可通过 `forersi --workflow <dir>` 直接独立运行。与只按现行规则纠偏单场会话状态、不改工作流 `.py` 和 `.j2` 源码的 Watchdog 不同，工作流层专门解决工作流规则本身的瓶颈，并将验证通过的改进保存为可跨会话复用的工作流包。
 
 ### 基础设施层：演进核心框架
 
@@ -219,14 +219,14 @@ forersi delete --session house-prices
 
 ## 内置与自定义工作流
 
-| `--workflow` | 适用场景 |
-| --- | --- |
-| `task-default` | 通用任务工作流（`Coordinator`、`Explorer`、`Experimenter`，自动挂载伴随 `Checker` 与 `Watchdog` 子工作流），适用于软件工程、算法研发与开放式课题探索 |
-| `task-inference` | 推理优化任务工作流，围绕目标模型、芯片与真实并发负载协同优化权重/草稿模型、算子、调度、显存管理与通信，交付定制推理代码 |
-| `rsi-default` | 三角色工作流演进工作流（`Coordinator`、`Supervisor`、`Checker`），监督真实任务运行并迭代产出可复用的工作流目录 |
-| `forersi-maintain` | 三角色仓库维护工作流（`Coordinator`、`Maintainer`、`Checker`，配套 `.agents/skills/forersi-maintain/SKILL.md` 与 `scripts/verify_local.py`），在隔离 Git worktree 中将迭代成果重构合并回 ForeRSI 仓库，或执行完整模块盲审 PR 审查 |
-| `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 伴随式验证盲审、轨迹巡检与知识编纂工作流，既可在任务会话内自动挂载运行，也可配合 `--reference` 独立运行 |
-| `<dir>` 或 `<file.py>` | 加载本地工作流目录、Python 文件或 `module:ClassName` 目标，编写方式见[工作流架构与自定义扩展](docs/workflows_zh.md) |
+| `--workflow` | 所属层次或定位 | 适用场景 |
+| --- | --- | --- |
+| `task-default` | 任务层 | 通用任务工作流（`Coordinator`、`Explorer`、`Experimenter`，默认挂载 `sidecar-checker` 与 `sidecar-watchdog` 子工作流），适用于软件工程、算法研发与开放式课题探索 |
+| `task-inference` | 任务层 | 推理优化任务工作流，围绕目标模型、芯片与真实并发负载协同优化权重/草稿模型、算子、调度、显存管理与通信，交付定制推理代码 |
+| `rsi-default` | 工作流层 | 三角色工作流演进工作流（`Coordinator`、`Supervisor`、`Checker`），监督真实任务运行、独占 `.workflow-switch` 在线切换并迭代产出可复用的工作流目录 |
+| `forersi-maintain` | 基础设施层 | 三角色仓库维护工作流（`Coordinator`、`Maintainer`、`Checker`，配套 `.agents/skills/forersi-maintain/SKILL.md` 与 `scripts/verify_local.py`），在隔离 Git worktree 中将迭代成果重构合并回 ForeRSI 仓库，或执行完整模块盲审 PR 审查 |
+| `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 通用子工作流 | 任何工作流和命令行都可复用的独立盲审、单场会话巡检纠偏与知识编纂子工作流，既可在工作流内通过 `subworkflows/` 或 `run_subworkflow` 调用，也可在命令行独立运行（配合 `--reference`，其中 `sidecar-knowledge` 也可不带 `--reference` 离线运行） |
+| `<dir>` 或 `<file.py>` | 自定义或演进产出 | 加载本地工作流目录、Python 文件或 `module:ClassName` 目标，编写方式见[工作流架构与自定义扩展](docs/workflows_zh.md) |
 
 ## 文档导航
 
@@ -236,7 +236,7 @@ forersi delete --session house-prices
 | --- | --- |
 | [用户指南](docs/guide_zh.md) | 编写任务文件、配置 `pi` / `codex` / `claude` / `agy` 后端、运行中调控团队、查看工作进展与 `report.md` |
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态说明、启动与日志参数、退出码及目录结构 |
-| [工作流架构与自定义扩展](docs/workflows_zh.md) | 内置工作流机制、自定义工作流编写、角色与 MCP 工具接口 |
+| [工作流架构与自定义扩展](docs/workflows_zh.md) | 三层设计与通用子工作流架构、内置工作流机制，以及自定义工作流 Python SDK |
 | [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的内置本地 CPU 房价预测、SGLang 推理优化与工作流演进示例 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码开发配置、代码检查、发行包构建与 Pull Request 规范 |
 

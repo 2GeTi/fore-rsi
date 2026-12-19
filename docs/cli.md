@@ -277,7 +277,7 @@ User-facing reports, exploration records, and candidate workspaces sit at the se
 | `explorations/<id>-<name>/` | Per-exploration directory containing `progress.md`, `record.md`, `experiment_report.md`, `experiment_report.json`, per-item `artifacts/`, and `workspace.patch` when a retired workspace is reclaimed |
 | `shared/` | Cross-workgroup message space holding reusable `target_profile.md`, `experiment_runbook.md`, steady-state `profiles/`, and shared `benchmarks/` |
 | `workspaces/<id>-<name>/` | Isolated candidate checkouts and linked Git worktrees matching exploration IDs (`task-default` workflow) |
-| `subworkflows/` | Companion sidecar (`sidecar-checker`, `sidecar-watchdog`) and child subworkflow sessions mounted inside the parent session |
+| `subworkflows/` | Sidecar (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`) and child subworkflow sessions mounted inside the parent session |
 | `watchdog/` | `published.json` index and Watchdog Markdown review files (`<watchdog>-review-<n>.md`) |
 | `knowledge_base/` | Optional session-distilled `knowledge/` (verified domain mechanisms and falsified hypotheses) and `meta-knowledge/` (Watchdog and team process lessons), sharing the same 5-section Markdown layout as built-in workflow baselines |
 | `runtime/workflow.json` | Session name, workflow target, selected harness, bound `cache_dir`, recorded state, and host process PID and creation timestamp |

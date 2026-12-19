@@ -76,8 +76,8 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "workflows",
         "Reference & SDK",
         "参考手册与工作流",
-        "Custom Workflows",
-        "自定义工作流",
+        "Workflows & Extensions",
+        "工作流架构与扩展",
         "docs/workflows.md",
         "docs/workflows_zh.md",
     ),
@@ -202,8 +202,8 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "q2_d": "Run multi-branch feature engineering, anti-leakage review, and ensembling locally with the bundled MIT dataset.",
         "q3_t": "User Guide",
         "q3_d": "Write task specs, mix CLI backends, and steer running teams.",
-        "q4_t": "Custom Workflows",
-        "q4_d": "Extend roles, step schemas, and validation hooks in Python.",
+        "q4_t": "Workflows & Extensions",
+        "q4_d": "Understand the three RSI layers, universal sidecars, and the custom Python workflow SDK.",
     },
     "zh": {
         "site_suffix": "ForeRSI 文档",
@@ -233,8 +233,8 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "q2_d": "直接基于内置 MIT 许可数据集在本地跑通多分支特征工程、防数据泄漏独立审查与模型融合。",
         "q3_t": "用户指南",
         "q3_d": "编写任务文件、按角色混搭 CLI 后端并在运行中调控团队。",
-        "q4_t": "自定义工作流",
-        "q4_d": "基于 Python SDK 扩展自定义角色、工具与校验钩子。",
+        "q4_t": "工作流架构与扩展",
+        "q4_d": "了解三层设计与通用子工作流架构，并基于 Python SDK 扩展自定义工作流。",
     },
 }
 
@@ -851,7 +851,9 @@ def build_pager_html(
             f'<span class="pager-dir">{html.escape(ui["next"])} <span aria-hidden="true">→</span></span>'
             f'<span class="pager-title">{html.escape(ntitle)}</span></a>'
         )
-    return f'<nav class="docs-pager" aria-label="{html.escape(ui["pager_label"])}">{left}{right}</nav>'
+    return (
+        f'<nav class="docs-pager" aria-label="{html.escape(ui["pager_label"])}">{left}{right}</nav>'
+    )
 
 
 if __name__ == "__main__":

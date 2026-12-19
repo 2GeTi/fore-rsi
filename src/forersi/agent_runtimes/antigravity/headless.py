@@ -53,7 +53,9 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
     try:
         while not runtime.closed:
             async with runtime.changed:
-                if runtime.failure is not None or (not runtime.has_ready_steers and not runtime.queue):
+                if runtime.failure is not None or (
+                    not runtime.has_ready_steers and not runtime.queue
+                ):
                     runtime.awaiting_turn_start = False
                     runtime.awaiting_start_deadline = None
                     runtime.active_turn = False
@@ -138,7 +140,9 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     if is_agy_session_auth_error(runtime.failure):
                         invalidate_agy_headless_auth(executable)
                         runtime.notify_auth_required(True)
-                if runtime.failure is not None or (not runtime.has_ready_steers and not runtime.queue):
+                if runtime.failure is not None or (
+                    not runtime.has_ready_steers and not runtime.queue
+                ):
                     runtime.workflow_turn_active = False
                 runtime.changed.notify_all()
             if runtime.on_model_selection_changed is not None:

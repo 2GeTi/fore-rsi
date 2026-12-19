@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in ForeRSI task, RSI, and companion sidecar workflows."""
+"""Built-in ForeRSI workflows across the Task, Workflow, and Infrastructure layers plus reusable sidecars."""
 
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING

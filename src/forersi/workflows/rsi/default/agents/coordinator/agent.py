@@ -36,7 +36,7 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         *,
         workflow: RsiDefaultWorkflow,
     ) -> None:
-        """Bind Layer-2 Coordinator MCP tools and render its system prompt."""
+        """Bind Workflow-layer Coordinator MCP tools and render its system prompt."""
         super().__init__(
             agent_name,
             workgroup,

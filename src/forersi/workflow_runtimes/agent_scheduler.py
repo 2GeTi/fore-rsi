@@ -561,7 +561,7 @@ class AgentScheduler:
                 self.on_capacity_change()
 
     def companion_role_quota(self, role_name: str) -> Quota:
-        """Return healthy total quota configured for companion sidecar role `role_name`."""
+        """Return healthy total quota configured for attached sidecar role `role_name`."""
         total = 0
         for alloc in self.companion_allocations.get(role_name, ()):
             norm_harness = (

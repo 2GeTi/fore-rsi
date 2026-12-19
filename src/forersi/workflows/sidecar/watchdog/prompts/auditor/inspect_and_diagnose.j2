@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Watchdog Review #{{ review_number }}: Step 1 (Primary Evidence, Role Health & Portfolio Diagnosis) for revision {{ revision }} (`{{ task_file }}`).
-- Target session root: `{{ target_session_dir | default("(none)") }}` (`attached_companion={{ (is_attached | default(true)) | tojson }}`)
+- Target session root: `{{ target_session_dir | default("(none)") }}` (`attached_subworkflow={{ (is_attached | default(true)) | tojson }}`)
 - Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`{% if urgent_incident_mode is defined and urgent_incident_mode %} [URGENT INCIDENT MODE: skip slow literature surveys and go straight to stabilizing crashes, stalls, or resource blocks]{% endif %}
 {% if principle_paths is defined and principle_paths %}- Relevant principle files: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if target_snapshot is defined and target_snapshot %}- Target session snapshot: `{{ target_snapshot | tojson }}`

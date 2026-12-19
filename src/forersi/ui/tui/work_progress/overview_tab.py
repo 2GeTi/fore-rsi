@@ -166,7 +166,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
 
     active_conditions = active_benchmark_conditions(details)
 
-    # Section 2a: Live inner experiment dashboard on Layer-2 outer RSI sessions.
+    # Section 2a: Live inner experiment dashboard on Workflow-layer outer RSI sessions.
     is_root = getattr(app, "is_root_view", True)
     inner_pulse = read_inner_experiment_pulse(app.session_directory) if is_root else None
     if inner_pulse is not None:
@@ -332,7 +332,7 @@ def render_inner_experiment_pulse(
     details: ProgressDetails,
     pulse: InnerExperimentPulse,
 ) -> list[RenderableType]:
-    """Render live inner experiment frontier metrics, GPU slots, and active runs on Layer-2 `Overview`."""
+    """Render live inner experiment frontier metrics, GPU slots, and active runs on Workflow-layer `Overview`."""
     app = details.app
     subtitle = f"{pulse.session_name}   " + app.tr("{mature} mature / {total} nodes").format(
         mature=pulse.mature_count,

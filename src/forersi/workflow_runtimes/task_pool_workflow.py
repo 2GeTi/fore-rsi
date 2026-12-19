@@ -3,7 +3,7 @@
 
 """Shared `Task` + `ExplorationPool` workflow base class and `Coordinator` lifecycle primitives.
 
-Both Layer-1 task workflows (`TaskDefaultWorkflow`, `TaskInferenceWorkflow`) and Layer-2 RSI workflows
+Both Task-layer workflows (`TaskDefaultWorkflow`, `TaskInferenceWorkflow`) and Workflow-layer RSI workflows
 (`RsiDefaultWorkflow`) operate over the same session stores (`Task`, `ExplorationPool`,
 `SharedDocs`, `KnowledgeBase`), standby/resume/stop control files, singleflight `report.md` /
 `frontier_brief.md` publishing, and entry `Coordinator` task intake. `TaskPoolWorkflow` and
@@ -93,6 +93,21 @@ from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspac
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
+SCHEDULING_TASK_FIELDS: dict[str, Any] = {
+    "agent_team": {
+        "roles",
+        "watchdog_interval_seconds",
+        "context_window_tokens",
+        "auto_compact_percent",
+    },
+    "constraints": {
+        "resources": {"experiment_resources"},
+        "time_budget": True,
+        "token_budget": True,
+        "cost_budget": True,
+        "harness_budgets": True,
+    },
+}
 DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
 COORDINATOR_PROMPTS_FILENAME = ".coordinator-prompts.jsonl"
@@ -512,7 +527,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
         self.operator_pause_reason = None
         self.stop_reason = None
-        self.can_clear_task_stop = False
+        self.can_clear_task_stop = bool(self.subworkflow_reparse_task)
         if self.standby:
             self.standby = False
             self.resume = True
@@ -820,6 +835,15 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Enforce cumulative whole-task and per-harness `token_budget` / `cost_budget` caps."""
         if self.shutting_down:
             return
+        if self.subworkflow_reparse_task:
+            self.task.sync_usage(
+                total_tokens=summary.total.total_tokens,
+                cost_usd=summary.total.cost_usd,
+                by_harness=summary.by_harness,
+                priced_tokens=summary.total.priced_tokens,
+                unpriced_tokens=summary.total.unpriced_tokens,
+            )
+            return
         self.task.record_usage(
             total_tokens=summary.total.total_tokens,
             cost_usd=summary.total.cost_usd,
@@ -1126,6 +1150,121 @@ class TaskPoolWorkflow(BaseWorkflow):
             knowledge_base=KnowledgeBase(session_directory, builtin_roots=cls.knowledge_base_dirs),
         )
 
+    @staticmethod
+    def same_task_requirements(
+        first: TaskRevision | None,
+        second: TaskRevision | None,
+    ) -> bool:
+        """Return True when `first` and `second` share identical non-scheduling task requirements."""
+        if first is None or second is None:
+            return False
+        if first is second:
+            return True
+        return first.task_submission.model_dump(
+            exclude=SCHEDULING_TASK_FIELDS
+        ) == second.task_submission.model_dump(exclude=SCHEDULING_TASK_FIELDS)
+
+    def base_watchdog_interval_seconds(
+        self,
+        interval_seconds: int | None,
+        *,
+        time_budget: float | None = None,
+    ) -> float:
+        """Return default Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
+        base_interval = float(interval_seconds if interval_seconds is not None else 1800)
+        if time_budget is not None:
+            return min(base_interval, max(300.0, time_budget / 3.0))
+        return base_interval
+
+    def effective_watchdog_interval_seconds(
+        self,
+        interval_seconds: int | None,
+        *,
+        time_budget: float | None = None,
+    ) -> float:
+        """Return effective Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
+        return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
+
+    async def deliver_watchdog_nudges(
+        self,
+        *,
+        reviewed_revision: TaskRevision | None,
+        review_number: int,
+        report_path: Path,
+        nudges: Mapping[str, str] | None,
+        sender_label: str = "sidecar-watchdog/auditor-1",
+    ) -> None:
+        """Deliver Watchdog review nudges to active, dormant, and saved internal teammates."""
+        if not nudges or not self.same_task_requirements(reviewed_revision, self.task.current_task):
+            return
+        live_members = (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        )
+        by_full_name = {agent.get_full_name(): agent for agent in live_members}
+        by_short_name: dict[str, list[BaseAgent]] = {}
+        for agent in live_members:
+            by_short_name.setdefault(agent.agent_name, []).append(agent)
+
+        header = f"[Watchdog #{review_number} (`{report_path}`)]"
+        stashed_saved = False
+        for raw_target, raw_text in nudges.items():
+            target = raw_target.strip().strip("'\"`").strip()
+            text = raw_text.strip()
+            if not target or not text:
+                continue
+            notice = f"{header}\n{text}"
+            member = by_full_name.get(target)
+            if member is None and "/" not in target:
+                candidates = by_short_name.get(target, ())
+                if len(candidates) == 1:
+                    member = candidates[0]
+            if member is not None:
+                if (
+                    member is self.coordinator
+                    or member.role_name in ("Coordinator", "Checker", "Watchdog")
+                    or member.agent_runtime.is_entry_pane
+                ):
+                    continue
+                if member in self.agent_scheduler.active_agents:
+                    await self.deliver_agent_notice(member, notice, sender=sender_label, steer=True)
+                elif member.state != AgentState.FAILED:
+                    member.add_to_inbox(notice, sender=sender_label)
+                    stashed_saved = True
+                continue
+
+            saved_workgroup = None
+            saved_agent = ""
+            if "/" in target:
+                workgroup_part, agent_part = target.split("/", 1)
+                candidate_workgroup = self.workgroups.workgroups_by_name.get(workgroup_part.strip())
+                if (
+                    candidate_workgroup is not None
+                    and agent_part.strip() in candidate_workgroup.saved_member_names
+                ):
+                    saved_workgroup, saved_agent = candidate_workgroup, agent_part.strip()
+            else:
+                matches = [
+                    (candidate_workgroup, target)
+                    for candidate_workgroup in self.workgroups.values()
+                    if target in candidate_workgroup.saved_member_names
+                ]
+                if len(matches) == 1:
+                    saved_workgroup, saved_agent = matches[0]
+            if (
+                saved_workgroup is not None
+                and saved_workgroup.workgroup_name
+                not in (self.config.GLOBAL_WORKGROUP_NAME, "checkers", "watchdogs")
+                and not saved_agent.startswith(("coordinator", "checker-", "watchdog-"))
+            ):
+                saved_workgroup.stash_saved_inbox(
+                    saved_agent,
+                    [{"sender": sender_label, "message": notice}],
+                )
+                stashed_saved = True
+        if stashed_saved:
+            self.save_checkpoint()
+
 
 class BaseCoordinatorAgent(BaseAgent):
     """Shared user-facing `Coordinator` entry agent for `TaskPoolWorkflow` subclasses."""
@@ -1164,11 +1303,13 @@ class BaseCoordinatorAgent(BaseAgent):
     async def receive_task(self) -> None:
         """Parse `--task` once when configured; subsequent Coordinator turns are operator-driven."""
         task_file = self.workflow_config.task
-        if task_file is None or self.task.current_task is not None:
+        reparse = bool(getattr(self.workflow, "subworkflow_reparse_task", False))
+        if task_file is None or (self.task.current_task is not None and not reparse):
             return
         if self.workflow.standby:
             await self.workflow.wait_until_active()
-        if self.workflow.shutting_down or self.task.current_task is not None:
+        reparse = bool(getattr(self.workflow, "subworkflow_reparse_task", False))
+        if self.workflow.shutting_down or (self.task.current_task is not None and not reparse):
             return
         from forersi.workflow_runtimes.session_location import PORTABLE_TASK_FILENAME
         from forersi.workflow_runtimes.starter_tasks import builtin_task_data_dir
@@ -1218,6 +1359,7 @@ class BaseCoordinatorAgent(BaseAgent):
             raise RuntimeError(
                 f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts."
             )
+        self.workflow.subworkflow_reparse_task = False
 
 
 async def commit_coordinator_task_submission(
@@ -1281,6 +1423,8 @@ async def commit_coordinator_task_submission(
                 task_submission,
                 allow_clear_stop=workflow.can_clear_task_stop,
             )
+            workflow.subworkflow_reparse_task = False
+            workflow.can_clear_task_stop = False
             if task_submission.constraints.auto_resume_on_quota_reset is not None:
                 workflow.config.auto_resume_on_quota_reset = bool(
                     task_submission.constraints.auto_resume_on_quota_reset

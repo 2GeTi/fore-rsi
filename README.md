@@ -11,9 +11,9 @@
 
 ForeRSI organizes multiple agents into role-specialized Agent Teams for complex tasks that require multi-round exploration and real-world experiments, driving continuous improvement across three layers:
 
-- Task layer: Following a Workflow, the team collaborates on a concrete objective by exploring ideas in parallel, implementing changes, and running real experiments so measured results guide each next step, while independent review, Watchdog oversight, and optional human input keep work on track and accumulate proven solutions and domain knowledge.
-- Workflow layer: Because a Workflow is itself code and accumulated know-how, recurring shortcomings across runs are addressed by drafting a candidate Workflow and validating it on the same real tasks, committing improvements for reuse once they demonstrate better results, faster convergence, or lower cost.
-- Infrastructure layer: When proven workflow mechanisms generalize across domains or require new capabilities underneath, humans and agents extend ForeRSI's core modules, re-engineer experimental logic into clean foundations, and land changes with human confirmation.
+- Task layer (`--workflow task-default`, `--workflow task-inference`, or custom `--workflow <dir>`): Following a Workflow, the team collaborates on a concrete objective by exploring ideas in parallel, implementing changes, and running real experiments so measured results guide each next step, while independent review, Watchdog oversight, and optional human input keep work on track and accumulate proven solutions and domain knowledge.
+- Workflow layer (`--workflow rsi-default`): Because a Workflow is itself code and accumulated know-how, recurring shortcomings across runs are addressed by drafting a candidate Workflow (`.py`, `.j2`, and built-in knowledge) and validating it on the same real tasks, switching live via `.workflow-switch` and saving improvements as reusable workflow directories once they demonstrate better results, faster convergence, or lower cost.
+- Infrastructure layer (interactive `forersi-maintain` skill or `--workflow forersi-maintain`): When proven workflow mechanisms generalize across domains or require new capabilities underneath, humans and agents extend ForeRSI's core runtimes, terminal, and built-in workflows inside isolated Git worktrees and land verified changes into the repository.
 
 <p align="center">
   <img src="docs/assets/forersi-demo.svg" alt="ForeRSI terminal workspace showing task launch, exploration graph, agent team collaboration, and task knowledge" width="840">
@@ -208,7 +208,7 @@ Running on the same runtime as task sessions, `--workflow rsi-default` coordinat
 | Supervisor | Audits live task runs, designs and edits candidate workflows in isolated workspaces, and validates changes on real sessions |
 | Checker | Independently verifies candidate workflow code and measured inner-task outcomes before promotion or completion |
 
-Validated workflows can switch onto a running task session or run standalone via `forersi --workflow <dir>`.
+Validated workflows can switch onto a running task session or run standalone via `forersi --workflow <dir>`. Unlike Watchdog, which repairs one running session's state under its active workflow without editing workflow `.py` or `.j2` files, the workflow layer updates reusable workflow code and prompts when recurring bottlenecks come from the workflow rules themselves.
 
 ### Infrastructure layer: evolve underlying infrastructure
 
@@ -219,14 +219,14 @@ When workflow iteration uncovers broadly useful capabilities, humans and agents 
 
 ## Built-in and custom workflows
 
-| `--workflow` | Use case |
-| --- | --- |
-| `task-default` | General-purpose task workflow (`Coordinator`, `Explorer`, `Experimenter`, paired with companion `Checker` and `Watchdog` subworkflows) for software engineering, algorithm design, and research tasks |
-| `task-inference` | Inference optimization task workflow tailored to a target model, accelerator, and workload across weights/drafters, kernels, scheduling, memory management, and communication |
-| `rsi-default` | Three-role RSI workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining task workflows into reusable workflow directories |
-| `forersi-maintain` | Three-role repository maintenance workflow (`Coordinator`, `Maintainer`, `Checker`, paired with `.agents/skills/forersi-maintain/SKILL.md` and `scripts/verify_local.py`) for consolidating discoveries into clean ForeRSI code or executing blind PR reviews |
-| `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Companion verification, trajectory supervision, and knowledge-curation workflows that run attached inside task sessions or standalone against `--reference` sessions |
-| `<dir>` or `<file.py>` | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Custom Workflows](docs/workflows.md) |
+| `--workflow` | Layer or role | Use case |
+| --- | --- | --- |
+| `task-default` | Task layer | General-purpose task workflow (`Coordinator`, `Explorer`, `Experimenter`, mounting `sidecar-checker` and `sidecar-watchdog` subworkflows) for software engineering, algorithm design, and research tasks |
+| `task-inference` | Task layer | Inference optimization task workflow tailored to a target model, accelerator, and workload across weights/drafters, kernels, scheduling, memory management, and communication |
+| `rsi-default` | Workflow layer | Three-role RSI workflow (`Coordinator`, `Supervisor`, `Checker`) for creating, supervising, and refining workflows into reusable workflow directories (exclusively owning live `.workflow-switch`) |
+| `forersi-maintain` | Infrastructure layer | Three-role repository maintenance workflow (`Coordinator`, `Maintainer`, `Checker`, paired with `.agents/skills/forersi-maintain/SKILL.md` and `scripts/verify_local.py`) for consolidating discoveries into clean ForeRSI code or executing blind PR reviews |
+| `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Cross-cutting sidecars | General-purpose blind verification, single-session oversight/repair, and knowledge-curation subworkflows usable by any workflow (`subworkflows/` or `run_subworkflow`) or standalone from the CLI (with `--reference`, or without `--reference` for `sidecar-knowledge`) |
+| `<dir>` or `<file.py>` | Custom / evolved | Custom or refined workflow loaded from a local directory, Python file, or `module:ClassName` target; see [Workflows and Custom Extensions](docs/workflows.md) |
 
 ## Documentation
 
@@ -236,7 +236,7 @@ Browse the [Documentation Index](docs/README.md) or jump directly to a guide:
 | --- | --- |
 | [User Guide](docs/guide.md) | Task authoring, supported harnesses (`pi`, `codex`, `claude`, `agy`), steering a running team, and reading `Work progress` and `report.md` |
 | [CLI Reference](docs/cli.md) | Command synopsis, `list` state tables, startup and logging options, exit codes, and session directory layout |
-| [Custom Workflows](docs/workflows.md) | Designing and registering custom RSI workflows, roles, subflows, and MCP tools |
+| [Workflows and Custom Extensions](docs/workflows.md) | Three-layer and sidecar architecture, built-in workflows, and custom RSI workflow SDK |
 | [Example Tasks](tasks/README.md) | Ready-to-run tasks covering bundled CPU House Prices tabular modeling, SGLang GPU inference optimization, and RSI workflow evolution |
 | [Contributing](CONTRIBUTING.md) | Editable development setup, pre-commit checks, wheel builds, and pull request guidelines |
 

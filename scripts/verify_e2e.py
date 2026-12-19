@@ -104,6 +104,7 @@ async def verify_end_to_end(
     await verify_directory_workflow_and_live_switching()
     await verify_layer2_rsi_watchdog_and_layer3_gate_integrity()
     await verify_git_native_lineage_and_workspace_lifecycle()
+    await verify_subworkflow_sidecar_invocation()
 
     session_name = "e2e-session"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -42662,6 +42663,1042 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
             raise AssertionError(
                 f"Expected retired parent #{leak_parent_id} of non-code mature milestone to be "
                 f"reclaimed cleanly without leaking: reclaimed={reclaimed_leak!r}"
+            )
+
+
+def build_minimal_sidecar_submission(
+    goal: str,
+    roles: dict[str, list[Any]],
+) -> Any:
+    """Construct a minimal `TaskSubmission` for sidecar subworkflow E2E tests."""
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        TaskConstraints,
+        TaskSubmission,
+    )
+
+    return TaskSubmission(
+        goal=goal,
+        constraints=TaskConstraints(
+            common_constraints={},
+            resources=Resource(
+                deployment_resources={},
+                experiment_resources=ExperimentResources(units={}),
+            ),
+            stop_conditions=[],
+            time_budget=None,
+        ),
+        agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
+        environment_variables={},
+        task_comments=[],
+    )
+
+
+async def verify_subworkflow_sidecar_invocation() -> None:
+    """Verify universal `run_subworkflow` sidecar invocation, async task re-parse, relocation safety, and companion hooks."""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="frsi-subwf-sidecars-") as tmp_dir:
+        root = Path(tmp_dir).resolve()
+        cache_directory = root / "cache"
+        (
+            parent_session_dir,
+            peer_session_dir,
+        ) = await verify_subworkflow_sidecar_execution_and_async_reparse(root, cache_directory)
+        await verify_task_default_subworkflow_async_reparse(root, cache_directory)
+        verify_subworkflow_relocation_and_reference_portability(
+            root,
+            parent_session_dir=parent_session_dir,
+            peer_session_dir=peer_session_dir,
+            cache_directory=cache_directory,
+        )
+        await verify_companion_hooks_and_standalone_prompts(root, cache_directory)
+
+
+async def verify_subworkflow_sidecar_execution_and_async_reparse(
+    root: Path,
+    cache_directory: Path,
+) -> tuple[Path, Path]:
+    """Verify `sidecar-*` invocation via `run_subworkflow`, multi-wave resume, and async Markdown re-parse."""
+    import forersi
+    from forersi.config import AgentConfig, WorkflowConfig
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.base_agent import AgentTransientTurnError
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.run_state import WorkflowState
+    from forersi.workflow_runtimes.task import Task
+    from forersi.workflows.sidecar.checker.agents.checker import CheckerAgent as SidecarCheckerAgent
+    from forersi.workflows.sidecar.checker.agents.checker import (
+        PublicationCheck,
+        PublicationVerdict,
+    )
+    from forersi.workflows.sidecar.watchdog.agents.auditor import (
+        AuditorAgent,
+        StagedDiffSummary,
+        WatchdogAuditDecision,
+        prepare_watchdog_staging,
+    )
+
+    class CustomSidecarCallerWorkflow(BaseWorkflow):
+        workflow_name = "custom-sidecar-caller"
+
+        async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
+            del workspace_id
+            return WorkflowState.COMPLETED
+
+    parent_session_dir = root / "outputs" / "custom-parent"
+    parent_workflow = CustomSidecarCallerWorkflow(
+        WorkflowConfig(workflow_name="custom-sidecar-caller"),
+        parent_session_dir,
+        cache_directory=cache_directory,
+    )
+    Task(parent_session_dir, auto_start_clock=False).publish_task(
+        build_minimal_sidecar_submission("Optimize custom pipeline.", {})
+    )
+    write_private_text(
+        parent_session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME,
+        json.dumps(
+            {
+                "session_name": "custom-parent",
+                "workflow_name": "custom-sidecar-caller",
+                "state": WorkflowState.RUNNING.value,
+            }
+        )
+        + "\n",
+    )
+    candidate_workspace = root / "external-checkouts" / "1-candidate"
+    candidate_workspace.mkdir(parents=True, exist_ok=True)
+    write_private_text(candidate_workspace / "solver.py", "VALUE = 42\n")
+
+    parent_pool = ExplorationPool(parent_session_dir)
+    parent_pool.add(
+        ExplorationItem(
+            exploration_id="0",
+            name="Baseline",
+            description="Baseline solver.",
+            status="mature",
+            parent_exploration_ids=[],
+            analysis_summary="Baseline established.",
+        ),
+        task_revision_number=1,
+    )
+    parent_pool.add(
+        ExplorationItem(
+            exploration_id="1",
+            name="Candidate 1",
+            description="Fast solver.",
+            status="mature",
+            parent_exploration_ids=["0"],
+            code_workspace_path=str(candidate_workspace),
+            analysis_summary="Measured +15% gain.",
+        ),
+        task_revision_number=1,
+    )
+
+    peer_session_dir = root / "outputs" / "peer-running-session"
+    Task(peer_session_dir, auto_start_clock=False).publish_task(
+        build_minimal_sidecar_submission("Optimize peer pipeline.", {})
+    )
+    write_private_text(
+        peer_session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME,
+        json.dumps(
+            {
+                "session_name": "peer-running-session",
+                "workflow_name": "task-default",
+                "state": WorkflowState.RUNNING.value,
+            }
+        )
+        + "\n",
+    )
+    ExplorationPool(peer_session_dir).add(
+        ExplorationItem(
+            exploration_id="0",
+            name="Peer baseline",
+            description="Peer baseline.",
+            status="mature",
+            parent_exploration_ids=[],
+            analysis_summary="Peer baseline ready.",
+        ),
+        task_revision_number=1,
+    )
+
+    audited_candidates: list[tuple[Path, str]] = []
+    watchdog_audits: list[tuple[Path, str]] = []
+    knowledge_references_seen: list[Path] = []
+
+    def configure_checker(child_workflow: BaseWorkflow) -> None:
+        assert isinstance(child_workflow, forersi.SidecarCheckerWorkflow)
+        checker_common = child_workflow.render_role_prompt("common/system.j2")
+        if str(parent_session_dir.resolve()) not in checker_common:
+            raise AssertionError(
+                f"Expected parent path in sidecar-checker common prompt: {checker_common!r}"
+            )
+        stub_checker = SidecarCheckerAgent(
+            "checker-1",
+            child_workflow.workgroups.ensure("checkers"),
+            AgentConfig(harness="claude", model="claude-sonnet-4-6"),
+            workflow=child_workflow,
+        )
+        expected_db = str((parent_session_dir / "explorations" / "lineage.sqlite3").resolve())
+        if expected_db not in stub_checker.system_prompt:
+            raise AssertionError("Expected sidecar-checker prompt to point at target lineage DB.")
+
+        async def fake_audit_batch(
+            *,
+            target_session_dir: Path,
+            specs: Any,
+            verification_workspaces: Any = None,
+            **extra_kwargs: object,
+        ) -> PublicationCheck:
+            del extra_kwargs
+            spec = specs[0]
+            audited_candidates.append((target_session_dir.resolve(), spec.item_id))
+            verification_workspace = (verification_workspaces or {}).get(spec.item_id)
+            if (
+                verification_workspace is None
+                or not (Path(verification_workspace) / "solver.py").is_file()
+            ):
+                raise AssertionError(
+                    f"Expected isolated verification checkout with solver.py, got {verification_workspace!r}"
+                )
+            return PublicationCheck(
+                verdicts=[
+                    PublicationVerdict(
+                        exploration_item_id=spec.item_id,
+                        approved=True,
+                        made_progress=True,
+                        inspected_primary_paths=[str(Path(verification_workspace) / "solver.py")],
+                        reason="Verified solver.py in isolated checkout.",
+                    )
+                ]
+            )
+
+        stub_checker.audit_publication_batch = fake_audit_batch  # type: ignore[method-assign]
+
+        async def fake_resilient_checker(
+            workspace_id: str,
+            turn_callback: Any,
+            **extra_kwargs: object,
+        ) -> Any:
+            del workspace_id, extra_kwargs
+            return stub_checker, await turn_callback(stub_checker)
+
+        child_workflow.run_resilient_checker_turn = fake_resilient_checker  # type: ignore[method-assign]
+
+    def configure_watchdog(child_workflow: BaseWorkflow) -> None:
+        assert isinstance(child_workflow, forersi.SidecarWatchdogWorkflow)
+        watchdog_common = child_workflow.render_role_prompt("common/system.j2")
+        expected_target = child_workflow.resolve_target_session_dir()
+        if expected_target is None or str(expected_target.resolve()) not in watchdog_common:
+            raise AssertionError(
+                f"Expected target path {expected_target!r} in sidecar-watchdog prompt: {watchdog_common!r}"
+            )
+        stub_auditor = AuditorAgent(
+            "auditor-1",
+            child_workflow.workgroups.ensure("auditors"),
+            AgentConfig(harness="pi", model="gpt-5.4"),
+            workflow=child_workflow,
+        )
+
+        async def fake_audit_turn(
+            revision: Any,
+            *,
+            target_session_dir: Path,
+            **extra_kwargs: object,
+        ) -> Any:
+            del extra_kwargs
+            watchdog_audits.append((target_session_dir.resolve(), revision.task_submission.goal))
+            stub_auditor.review_number += 1
+            staging = prepare_watchdog_staging(
+                child_workflow.session_directory,
+                target_session_dir=target_session_dir,
+                review_number=stub_auditor.review_number,
+            )
+            draft = (
+                child_workflow.session_directory
+                / "watchdog"
+                / f"auditor-1-review-{stub_auditor.review_number}.md"
+            )
+            draft.parent.mkdir(parents=True, exist_ok=True)
+            write_private_text(draft, "# Watchdog Review\n\nOn-demand pass clean.\n")
+            return (
+                WatchdogAuditDecision(
+                    action="observe",
+                    summary="On-demand subworkflow oversight pass clean.",
+                ),
+                draft,
+                {},
+                staging,
+                StagedDiffSummary(),
+            )
+
+        stub_auditor.run_audit_turn = fake_audit_turn  # type: ignore[method-assign]
+
+        async def ensure_stub_auditor(workspace_id: str) -> AuditorAgent:
+            del workspace_id
+            return stub_auditor
+
+        child_workflow.ensure_auditor_member = ensure_stub_auditor  # type: ignore[method-assign]
+
+    def configure_knowledge(child_workflow: BaseWorkflow) -> None:
+        assert isinstance(child_workflow, forersi.SidecarKnowledgeWorkflow)
+        knowledge_references_seen.extend(
+            ref.directory.resolve() for ref in child_workflow.reference_sessions
+        )
+        accessible = child_workflow.workflow_accessible_directories()
+        if not any(
+            candidate_workspace.resolve() == directory
+            or candidate_workspace.resolve().is_relative_to(directory)
+            for directory in accessible
+        ):
+            raise AssertionError(
+                f"Expected external candidate workspace {candidate_workspace} in {accessible!r}"
+            )
+
+        async def fake_curation_subflow(workspace_id: str) -> None:
+            del workspace_id
+            child_workflow.report_outcome = "Curated enclosing parent findings."
+
+        child_workflow.run_lead_subflow = fake_curation_subflow  # type: ignore[method-assign]
+
+    checker_submission = build_minimal_sidecar_submission(
+        "Audit custom parent candidates.",
+        {
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-sonnet-4-6", effort="high", quota=1)
+            ]
+        },
+    )
+    watchdog_submission = build_minimal_sidecar_submission(
+        "Run one-shot oversight on custom parent.",
+        {
+            "Auditor": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-sonnet-4-6", effort="high", quota=1)
+            ],
+        },
+    )
+    knowledge_submission = build_minimal_sidecar_submission(
+        "Consolidate enclosing parent mechanisms.",
+        {
+            "Curator": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-sonnet-4-6", effort="high", quota=1)
+            ],
+        },
+    )
+
+    async with parent_workflow.tool_mcp_host.serve():
+        checker_result = await asyncio.wait_for(
+            parent_workflow.run_subworkflow(
+                "sidecar-checker",
+                task=checker_submission,
+                configure_workflow=configure_checker,
+            ),
+            timeout=15.0,
+        )
+        watchdog_result = await asyncio.wait_for(
+            parent_workflow.run_subworkflow(
+                "sidecar-watchdog",
+                task=watchdog_submission,
+                configure_workflow=configure_watchdog,
+            ),
+            timeout=15.0,
+        )
+        watchdog_peer_result = await asyncio.wait_for(
+            parent_workflow.run_subworkflow(
+                "sidecar-watchdog",
+                name="sidecar-watchdog-peer",
+                task=watchdog_submission,
+                references=[peer_session_dir],
+                configure_workflow=configure_watchdog,
+            ),
+            timeout=15.0,
+        )
+        knowledge_result = await asyncio.wait_for(
+            parent_workflow.run_subworkflow(
+                "sidecar-knowledge",
+                task=knowledge_submission,
+                configure_workflow=configure_knowledge,
+            ),
+            timeout=15.0,
+        )
+        node_knowledge_wave1 = await asyncio.wait_for(
+            parent_workflow.run_subworkflow(
+                "sidecar-knowledge",
+                node_id="1",
+                task=knowledge_submission,
+                configure_workflow=configure_knowledge,
+            ),
+            timeout=15.0,
+        )
+        node_knowledge_wave2 = await asyncio.wait_for(
+            parent_workflow.run_subworkflow(
+                "sidecar-knowledge",
+                node_id="1",
+                task=knowledge_submission,
+                resume=True,
+                configure_workflow=configure_knowledge,
+            ),
+            timeout=15.0,
+        )
+        watchdog_wave2_result = await asyncio.wait_for(
+            parent_workflow.run_subworkflow(
+                "sidecar-watchdog",
+                task=watchdog_submission,
+                references=[peer_session_dir],
+                resume=True,
+                configure_workflow=configure_watchdog,
+            ),
+            timeout=15.0,
+        )
+
+        should_fault_markdown_intake = True
+
+        def configure_watchdog_async_markdown_wave(child_workflow: BaseWorkflow) -> None:
+            configure_watchdog(child_workflow)
+            assert isinstance(child_workflow, forersi.SidecarWatchdogWorkflow)
+
+            async def fake_async_receive_markdown(coordinator_self: Any) -> None:
+                await asyncio.sleep(0.03)
+                if should_fault_markdown_intake:
+                    coordinator_self.workflow.shutting_down = True
+                    raise AgentTransientTurnError("Coordinator transient rate-limit before submit")
+                task_file = child_workflow.config.task
+                assert task_file is not None
+                body = task_file.read_text(encoding="utf-8").strip()
+                child_workflow.task.publish_task(
+                    watchdog_submission.model_copy(update={"goal": body}),
+                    allow_clear_stop=True,
+                )
+
+            child_workflow.coordinator_role_cls.receive_task = fake_async_receive_markdown  # type: ignore[method-assign]
+
+        original_receive = forersi.SidecarWatchdogWorkflow.coordinator_role_cls.receive_task
+        digest_path = (
+            parent_session_dir
+            / "subworkflows"
+            / "sidecar-watchdog"
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / "subworkflow_task.sha256"
+        )
+        try:
+            faulted_wave3_result = await asyncio.wait_for(
+                parent_workflow.run_subworkflow(
+                    "sidecar-watchdog",
+                    name="sidecar-watchdog",
+                    task="Run wave-3 async markdown oversight.",
+                    references=[parent_session_dir],
+                    resume=True,
+                    configure_workflow=configure_watchdog_async_markdown_wave,
+                ),
+                timeout=15.0,
+            )
+            if faulted_wave3_result.state != WorkflowState.STOPPED or digest_path.is_file():
+                raise AssertionError(
+                    f"Faulted Markdown intake must pause without committing sha256: "
+                    f"result={faulted_wave3_result!r}, digest_exists={digest_path.is_file()}"
+                )
+            should_fault_markdown_intake = False
+            watchdog_wave3_result = await asyncio.wait_for(
+                parent_workflow.run_subworkflow(
+                    "sidecar-watchdog",
+                    name="sidecar-watchdog",
+                    task="Run wave-3 async markdown oversight.",
+                    references=[parent_session_dir],
+                    resume=True,
+                    configure_workflow=configure_watchdog_async_markdown_wave,
+                ),
+                timeout=15.0,
+            )
+        finally:
+            forersi.SidecarWatchdogWorkflow.coordinator_role_cls.receive_task = original_receive  # type: ignore[method-assign]
+
+    if checker_result.state != WorkflowState.COMPLETED or audited_candidates != [
+        (parent_session_dir.resolve(), "1")
+    ]:
+        raise AssertionError(
+            f"Unexpected sidecar-checker result={checker_result!r}, audited={audited_candidates!r}"
+        )
+    if (
+        watchdog_result.state != WorkflowState.COMPLETED
+        or watchdog_peer_result.state != WorkflowState.COMPLETED
+        or watchdog_wave2_result.state != WorkflowState.COMPLETED
+        or watchdog_wave3_result.state != WorkflowState.COMPLETED
+        or not digest_path.is_file()
+    ):
+        raise AssertionError(
+            f"Expected all sidecar-watchdog waves to complete and commit task digest: "
+            f"w1={watchdog_result!r}, peer={watchdog_peer_result!r}, "
+            f"w2={watchdog_wave2_result!r}, w3={watchdog_wave3_result!r}"
+        )
+    expected_audits = [
+        (parent_session_dir.resolve(), "Run one-shot oversight on custom parent."),
+        (peer_session_dir.resolve(), "Run one-shot oversight on custom parent."),
+        (peer_session_dir.resolve(), "Run one-shot oversight on custom parent."),
+        (parent_session_dir.resolve(), "Run wave-3 async markdown oversight."),
+    ]
+    if watchdog_audits != expected_audits:
+        raise AssertionError(
+            f"Expected async re-parse to wait before running Auditor subflow: got {watchdog_audits!r}"
+        )
+    if (
+        knowledge_result.state != WorkflowState.COMPLETED
+        or node_knowledge_wave1.state != WorkflowState.COMPLETED
+        or node_knowledge_wave2.state != WorkflowState.COMPLETED
+        or node_knowledge_wave2.name != "node-1-sidecar-knowledge"
+        or knowledge_references_seen != [parent_session_dir.resolve()] * 3
+    ):
+        raise AssertionError(
+            f"Expected sidecar-knowledge auto-parent reference and node_id resume=True: "
+            f"refs={knowledge_references_seen!r}, w1={node_knowledge_wave1!r}, w2={node_knowledge_wave2!r}"
+        )
+    return parent_session_dir, peer_session_dir
+
+
+async def verify_task_default_subworkflow_async_reparse(
+    root: Path,
+    cache_directory: Path,
+) -> None:
+    """Verify `TaskDefaultWorkflow` budget-stop Wave-2 re-parse, `can_clear_task_stop` reset, and cancel sha256 commit."""
+    from forersi.config import WorkflowConfig
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.run_state import WorkflowState
+    from forersi.workflow_runtimes.task_pool_workflow import commit_coordinator_task_submission
+    from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
+
+    class TaskSubworkflowCaller(BaseWorkflow):
+        workflow_name = "task-subworkflow-caller"
+
+        async def run_workflow(self, workspace_id: str) -> WorkflowState | None:
+            del workspace_id
+            return WorkflowState.COMPLETED
+
+    caller_workflow = TaskSubworkflowCaller(
+        WorkflowConfig(workflow_name="task-subworkflow-caller"),
+        root / "outputs" / "task-subworkflow-caller",
+        cache_directory=cache_directory,
+    )
+    roles = {
+        "Explorer": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+        "Experimenter": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+        "Checker": [
+            AgentAllocation(harness="claude", model="claude-sonnet-4-6", effort="high", quota=1)
+        ],
+    }
+    capped_wave1 = build_minimal_sidecar_submission("Wave 1 capped task-default goal.", roles)
+    capped_wave1 = capped_wave1.model_copy(
+        update={
+            "constraints": capped_wave1.constraints.model_copy(update={"token_budget": 10}),
+        }
+    )
+    uncapped_template = build_minimal_sidecar_submission("Wave 2 uncapped goal.", roles)
+    observed_explorations: list[tuple[str, bool]] = []
+    receive_calls = 0
+    block_for_cancel = False
+    subflow_entered = asyncio.Event()
+    original_receive = TaskDefaultWorkflow.agent_roles["Coordinator"].receive_task
+
+    def configure_task_child(child_workflow: BaseWorkflow) -> None:
+        assert isinstance(child_workflow, TaskDefaultWorkflow)
+
+        async def fake_async_receive(coordinator_self: Any) -> None:
+            nonlocal receive_calls
+            del coordinator_self
+            if child_workflow.config.task is None or (
+                child_workflow.task.current_task is not None
+                and not child_workflow.subworkflow_reparse_task
+            ):
+                return
+            receive_calls += 1
+            await asyncio.sleep(0.03)
+            task_file = child_workflow.config.task
+            assert task_file is not None
+            body = task_file.read_text(encoding="utf-8").strip()
+            await commit_coordinator_task_submission(
+                child_workflow,
+                uncapped_template.model_copy(update={"goal": body}),
+                roles,
+            )
+            await child_workflow.activate_from_coordinator()
+
+        child_workflow.agent_roles["Coordinator"].receive_task = fake_async_receive  # type: ignore[method-assign]
+        original_build_checker = child_workflow.build_checker_sidecar
+
+        def configure_exploration_stub(workspace_id: str) -> Any:
+            checker_sidecar = original_build_checker(workspace_id)
+
+            async def fake_exploration_run() -> None:
+                current_rev = child_workflow.task.current_task
+                assert current_rev is not None
+                observed_explorations.append(
+                    (current_rev.task_submission.goal, child_workflow.can_clear_task_stop)
+                )
+                if current_rev.task_submission.constraints.token_budget == 10:
+                    child_workflow.task.record_usage(total_tokens=25, cost_usd=0.0)
+                    return
+                if block_for_cancel:
+                    subflow_entered.set()
+                    await asyncio.sleep(10.0)
+
+            async def fake_experiments_run() -> None:
+                await child_workflow.stop_requested.wait()
+
+            child_workflow.extra_subflow_workers = lambda ws_id, rev: ()  # type: ignore[method-assign]
+            orig_ensure_restored = child_workflow.ensure_subflows_restored
+
+            def stub_subflows_on_restore() -> None:
+                orig_ensure_restored()
+                child_workflow.exploration.run = fake_exploration_run  # type: ignore[method-assign]
+                child_workflow.experiments.run = fake_experiments_run  # type: ignore[method-assign]
+
+            child_workflow.ensure_subflows_restored = stub_subflows_on_restore  # type: ignore[method-assign]
+            return checker_sidecar
+
+        child_workflow.build_checker_sidecar = configure_exploration_stub  # type: ignore[method-assign]
+
+    import forersi.workflow_runtimes.task_pool_workflow as task_pool_mod
+
+    orig_backends_ready = task_pool_mod.check_team_backends_ready
+
+    async def stub_ready(workflow: BaseWorkflow, effective_roles: object = None) -> str | None:
+        del workflow, effective_roles
+        return None
+
+    task_pool_mod.check_team_backends_ready = stub_ready  # type: ignore[assignment]
+    try:
+        async with caller_workflow.tool_mcp_host.serve():
+            wave1_result = await asyncio.wait_for(
+                caller_workflow.run_subworkflow(
+                    "task-default",
+                    name="nested-task",
+                    task=capped_wave1,
+                    configure_workflow=configure_task_child,
+                ),
+                timeout=15.0,
+            )
+            wave2_result = await asyncio.wait_for(
+                caller_workflow.run_subworkflow(
+                    "task-default",
+                    name="nested-task",
+                    task="Wave 2 expanded budget markdown goal.",
+                    resume=True,
+                    configure_workflow=configure_task_child,
+                ),
+                timeout=15.0,
+            )
+            block_for_cancel = True
+            cancel_task = asyncio.create_task(
+                caller_workflow.run_subworkflow(
+                    "task-default",
+                    name="cancel-after-intake",
+                    task="Markdown intake preserved across cancel.",
+                    configure_workflow=configure_task_child,
+                )
+            )
+            await asyncio.wait_for(subflow_entered.wait(), timeout=15.0)
+            cancel_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cancel_task
+            block_for_cancel = False
+            calls_before_resume = receive_calls
+            resumed_after_cancel = await asyncio.wait_for(
+                caller_workflow.run_subworkflow(
+                    "task-default",
+                    name="cancel-after-intake",
+                    task="Markdown intake preserved across cancel.",
+                    resume=True,
+                    configure_workflow=configure_task_child,
+                ),
+                timeout=15.0,
+            )
+    finally:
+        TaskDefaultWorkflow.agent_roles["Coordinator"].receive_task = original_receive  # type: ignore[method-assign]
+        task_pool_mod.check_team_backends_ready = orig_backends_ready
+
+    if (
+        wave1_result.state != WorkflowState.STOPPED
+        or wave2_result.state != WorkflowState.COMPLETED
+        or resumed_after_cancel.state != WorkflowState.COMPLETED
+        or receive_calls != calls_before_resume
+        or observed_explorations[:2]
+        != [
+            ("Wave 1 capped task-default goal.", False),
+            ("Wave 2 expanded budget markdown goal.", False),
+        ]
+    ):
+        raise AssertionError(
+            f"Unexpected TaskDefaultWorkflow subworkflow lifecycle: w1={wave1_result!r}, "
+            f"w2={wave2_result!r}, resumed={resumed_after_cancel!r}, "
+            f"receive_calls={receive_calls}/{calls_before_resume}, obs={observed_explorations!r}"
+        )
+
+
+def verify_subworkflow_relocation_and_reference_portability(
+    root: Path,
+    *,
+    parent_session_dir: Path,
+    peer_session_dir: Path,
+    cache_directory: Path,
+) -> None:
+    """Verify `cp -r` parent copies, co-relocated `<outputs>/` moves, and external `--reference` resume."""
+    import forersi
+    from forersi.config import WorkflowConfig
+    from forersi.utils.paths import write_private_text
+    from forersi.workflow_runtimes.run_state import WorkflowState
+    from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
+    from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
+    from forersi.workflow_runtimes.task import Task
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
+    non_session_sub = root / "plain-folder" / "subworkflows" / "standalone-run"
+    non_session_sub.mkdir(parents=True, exist_ok=True)
+    if resolve_enclosing_parent_session_dir(non_session_sub) is not None:
+        raise AssertionError("Expected non-session `.../subworkflows/<name>` to return None.")
+
+    # First verify direct child open/resume inside an un-rebased copied parent (`cp -r`) where
+    # `sidecar-watchdog` still holds a self-parent `references` entry from Wave 3.
+    direct_child_copy_dir = root / "outputs" / "direct-child-copy"
+    shutil.copytree(parent_session_dir, direct_child_copy_dir)
+    direct_child_runner = WorkflowRunner(
+        forersi.SidecarWatchdogWorkflow,
+        WorkflowConfig(workflow_name="sidecar-watchdog"),
+        "sidecar-watchdog",
+        direct_child_copy_dir / "subworkflows",
+        cache_dir=cache_directory,
+        resume=True,
+    )
+    assert isinstance(direct_child_runner.workflow, forersi.SidecarWatchdogWorkflow)
+    direct_child_runner.workflow.restore_saved_checkpoint()
+    if direct_child_runner.workflow.resolve_target_session_dir() != direct_child_copy_dir.resolve():
+        raise AssertionError(
+            f"Direct child resume inside copied parent must target {direct_child_copy_dir}, "
+            f"got {direct_child_runner.workflow.resolve_target_session_dir()!r}"
+        )
+
+    # Restore `sidecar-watchdog`'s saved reference-less state (`run_subworkflow` auto-parent mode)
+    # before testing `cp -r` while `parent_session_dir` STILL exists on disk.
+    watchdog_record_path = (
+        parent_session_dir
+        / "subworkflows"
+        / "sidecar-watchdog"
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    watchdog_record = json.loads(watchdog_record_path.read_text(encoding="utf-8"))
+    watchdog_record.pop("references", None)
+    write_private_text(watchdog_record_path, json.dumps(watchdog_record, indent=2) + "\n")
+
+    copied_parent_dir = root / "outputs" / "copied-parent"
+    shutil.copytree(parent_session_dir, copied_parent_dir)
+    rebase_relocated_session_directory(
+        copied_parent_dir,
+        output_dir=copied_parent_dir.parent,
+        cache_dir=cache_directory,
+    )
+    copied_watchdog_runner = WorkflowRunner(
+        forersi.SidecarWatchdogWorkflow,
+        WorkflowConfig(workflow_name="sidecar-watchdog"),
+        "sidecar-watchdog",
+        copied_parent_dir / "subworkflows",
+        cache_dir=cache_directory,
+        resume=True,
+    )
+    assert isinstance(copied_watchdog_runner.workflow, forersi.SidecarWatchdogWorkflow)
+    copied_watchdog_runner.workflow.restore_saved_checkpoint()
+
+    copied_peer_watchdog_runner = WorkflowRunner(
+        forersi.SidecarWatchdogWorkflow,
+        WorkflowConfig(workflow_name="sidecar-watchdog"),
+        "sidecar-watchdog-peer",
+        copied_parent_dir / "subworkflows",
+        cache_dir=cache_directory,
+        resume=True,
+    )
+    assert isinstance(copied_peer_watchdog_runner.workflow, forersi.SidecarWatchdogWorkflow)
+    copied_peer_watchdog_runner.workflow.restore_saved_checkpoint()
+
+    copied_checker_runner = WorkflowRunner(
+        forersi.SidecarCheckerWorkflow,
+        WorkflowConfig(workflow_name="sidecar-checker"),
+        "sidecar-checker",
+        copied_parent_dir / "subworkflows",
+        cache_dir=cache_directory,
+        resume=True,
+    )
+    assert isinstance(copied_checker_runner.workflow, forersi.SidecarCheckerWorkflow)
+    copied_checker_runner.workflow.restore_saved_checkpoint()
+
+    copied_knowledge_runner = WorkflowRunner(
+        forersi.SidecarKnowledgeWorkflow,
+        WorkflowConfig(workflow_name="sidecar-knowledge"),
+        "sidecar-knowledge",
+        copied_parent_dir / "subworkflows",
+        cache_dir=cache_directory,
+        resume=True,
+    )
+    if (
+        copied_watchdog_runner.workflow.resolve_target_session_dir() != copied_parent_dir.resolve()
+        or copied_peer_watchdog_runner.workflow.resolve_target_session_dir()
+        != peer_session_dir.resolve()
+        or copied_checker_runner.workflow.resolve_target_session_dir()
+        != copied_parent_dir.resolve()
+        or [r.directory.resolve() for r in copied_knowledge_runner.workflow.reference_sessions]
+        != [copied_parent_dir.resolve()]
+    ):
+        raise AssertionError(
+            "Copied parent session (`cp -r`) must rebind auto-targeted sidecars to `copied-parent` "
+            "without hijacking `custom-parent`, while keeping explicit peer references intact."
+        )
+
+    # Co-relocating `<outputs>/` (`custom-parent` + `peer-running-session`) must rebind
+    # `sidecar-watchdog-peer` onto `<relocated-outputs>/peer-running-session` (never `custom-parent`).
+    relocated_outputs = root / "relocated-outputs"
+    (root / "outputs").rename(relocated_outputs)
+    relocated_parent = relocated_outputs / "custom-parent"
+    relocated_peer = relocated_outputs / "peer-running-session"
+    relocated_peer_record = (
+        relocated_parent
+        / "subworkflows"
+        / "sidecar-watchdog-peer"
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    pre_rebase_conflicts = WorkflowRunner.conflicting_new_session_options(
+        relocated_peer_record,
+        WorkflowConfig(workflow_name="sidecar-watchdog", references=(str(relocated_peer),)),
+        {"--reference"},
+        reference_output_dir=root / "unrelated-default-outputs",
+    )
+    if pre_rebase_conflicts:
+        raise AssertionError(
+            f"Expected unrebased relocated subworkflow not to flag `--reference` conflict: {pre_rebase_conflicts!r}"
+        )
+    rebase_relocated_session_directory(
+        relocated_parent,
+        output_dir=relocated_outputs,
+        cache_dir=cache_directory,
+    )
+    relocated_peer_runner = WorkflowRunner(
+        forersi.SidecarWatchdogWorkflow,
+        WorkflowConfig(workflow_name="sidecar-watchdog"),
+        "sidecar-watchdog-peer",
+        relocated_parent / "subworkflows",
+        cache_dir=cache_directory,
+        resume=True,
+    )
+    assert isinstance(relocated_peer_runner.workflow, forersi.SidecarWatchdogWorkflow)
+    relocated_peer_runner.workflow.restore_saved_checkpoint()
+    if relocated_peer_runner.workflow.resolve_target_session_dir() != relocated_peer.resolve():
+        raise AssertionError(
+            f"Expected co-relocated `sidecar-watchdog-peer` to target {relocated_peer}, "
+            f"got {relocated_peer_runner.workflow.resolve_target_session_dir()!r}"
+        )
+
+    # External-path and disambiguated duplicate-leaf `--reference` targets must survive
+    # `WorkflowRunner.resolve_saved_config` + `WorkflowRunner(..., resume=True)`.
+    external_ref_a = root / "external-bank-a" / "shared-run"
+    external_ref_b = root / "external-bank-b" / "shared-run"
+    for external_dir in (external_ref_a, external_ref_b):
+        Task(external_dir, auto_start_clock=False).publish_task(
+            build_minimal_sidecar_submission("External reference target.", {})
+        )
+        write_private_text(
+            external_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME,
+            json.dumps(
+                {
+                    "session_name": "shared-run",
+                    "workflow_name": "task-default",
+                    "state": WorkflowState.COMPLETED.value,
+                }
+            )
+            + "\n",
+        )
+    standalone_outputs = root / "standalone-outputs"
+    initial_audit_runner = WorkflowRunner(
+        forersi.SidecarKnowledgeWorkflow,
+        WorkflowConfig(
+            workflow_name="sidecar-knowledge",
+            references=(str(external_ref_a), str(external_ref_b)),
+        ),
+        "external-ref-audit",
+        standalone_outputs,
+        cache_dir=cache_directory,
+        resume=False,
+    )
+    initial_audit_runner.write_session_record(WorkflowState.STOPPED, None)
+    _, _, merged_saved_config, _ = WorkflowRunner.resolve_saved_config(
+        initial_audit_runner.record_path,
+        WorkflowConfig(workflow_name="sidecar-knowledge"),
+        set(),
+        default_cache_dir=cache_directory,
+    )
+    resumed_audit_runner = WorkflowRunner(
+        forersi.SidecarKnowledgeWorkflow,
+        merged_saved_config,
+        "external-ref-audit",
+        standalone_outputs,
+        cache_dir=cache_directory,
+        resume=True,
+    )
+    if [ref.directory.resolve() for ref in resumed_audit_runner.reference_sessions] != [
+        external_ref_a.resolve(),
+        external_ref_b.resolve(),
+    ]:
+        raise AssertionError(
+            f"Expected external and disambiguated `--reference` paths to survive resume: "
+            f"got {resumed_audit_runner.reference_sessions!r}"
+        )
+
+
+async def verify_companion_hooks_and_standalone_prompts(
+    root: Path,
+    cache_directory: Path,
+) -> None:
+    """Verify `companion_role_names`, `TaskPoolWorkflow` Watchdog hooks, capability gating, and standalone prompts."""
+    from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+
+    import forersi
+    import forersi.workflow_runtimes.task_pool_workflow as task_pool_workflow_mod
+    from forersi.config import AgentConfig, WorkflowConfig
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+    from forersi.workflow_runtimes.lead_checker_workflow import submit_lead_checker_task
+    from forersi.workflows.sidecar.watchdog.agents.auditor import (
+        AuditorAgent,
+        WatchdogAuditDecision,
+    )
+    from forersi.workflows.sidecar.watchdog.agents.auditor.tools import commit_watchdog_audit
+
+    class CompanionLeadCheckerWorkflow(forersi.SidecarKnowledgeWorkflow):
+        workflow_name = "custom-companion-lead-checker"
+        companion_role_names = frozenset({"Watchdog"})
+
+    companion_workflow = CompanionLeadCheckerWorkflow(
+        WorkflowConfig(workflow_name="custom-companion-lead-checker"),
+        root / "companion-outputs" / "companion-lead-checker",
+        cache_directory=cache_directory,
+    )
+    companion_submission = build_minimal_sidecar_submission(
+        "Run curation with companion Watchdog quota.",
+        {
+            "Curator": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+            "Checker": [
+                AgentAllocation(harness="claude", model="claude-sonnet-4-6", effort="high", quota=1)
+            ],
+            "Watchdog": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)],
+        },
+    )
+    original_backends_ready = task_pool_workflow_mod.check_team_backends_ready
+
+    async def stub_backends_ready(
+        workflow: BaseWorkflow,
+        effective_roles: object = None,
+    ) -> str | None:
+        del workflow, effective_roles
+        return None
+
+    task_pool_workflow_mod.check_team_backends_ready = stub_backends_ready  # type: ignore[assignment]
+    try:
+        await submit_lead_checker_task(
+            companion_submission,
+            workflow=companion_workflow,
+            role_guidance="Allocate Curator, Checker, and optional Watchdog.",
+        )
+    finally:
+        task_pool_workflow_mod.check_team_backends_ready = original_backends_ready
+
+    if "Watchdog" not in companion_workflow.effective_team_roles(
+        companion_submission.agent_team.roles
+    ):
+        raise AssertionError(
+            "Expected `LeadCheckerPoolWorkflow.effective_team_roles` to keep companion_role_names."
+        )
+    if (
+        companion_workflow.effective_watchdog_interval_seconds(0) != 0.0
+        or companion_workflow.effective_watchdog_interval_seconds(None, time_budget=900.0) != 300.0
+    ):
+        raise AssertionError(
+            "Expected `TaskPoolWorkflow.effective_watchdog_interval_seconds` to honor 0 and bounded time_budget."
+        )
+    curator_group = companion_workflow.workgroups.ensure(
+        "curators", saved_member_names=("curator-1",)
+    )
+    companion_revision = companion_workflow.task.current_task
+    assert companion_revision is not None
+    await companion_workflow.deliver_watchdog_nudges(
+        reviewed_revision=companion_revision,
+        review_number=1,
+        report_path=companion_workflow.session_directory / "watchdog" / "auditor-1-review-1.md",
+        nudges={"curators/curator-1": "Re-verify boundary article."},
+    )
+    if not curator_group.saved_inboxes.get("curator-1"):
+        raise AssertionError(
+            "Expected `TaskPoolWorkflow.deliver_watchdog_nudges` to stash nudges for non-TaskDefault members."
+        )
+
+    attached_watchdog = forersi.SidecarWatchdogWorkflow(
+        WorkflowConfig(workflow_name="sidecar-watchdog"),
+        companion_workflow.session_directory / "subworkflows" / "sidecar-watchdog",
+        cache_directory=cache_directory,
+    )
+    attached_watchdog.attached_parent = companion_workflow
+    attached_auditor = AuditorAgent(
+        "auditor-1",
+        attached_watchdog.workgroups.ensure("auditors"),
+        AgentConfig(harness="pi", model="gpt-5.4"),
+        workflow=attached_watchdog,
+    )
+    for unsupported_decision_kwargs in (
+        {"requested_directions": ["try nonexistent exploration queue"]},
+        {"role_quotas": {"Curator": 2}},
+    ):
+        rejected = False
+        try:
+            commit_watchdog_audit(
+                attached_auditor,
+                WatchdogAuditDecision(
+                    action="intervene",
+                    summary="Unsupported parent intervention check.",
+                    **unsupported_decision_kwargs,  # type: ignore[arg-type]
+                ),
+            )
+        except McpToolError:
+            rejected = True
+        if not rejected:
+            raise AssertionError(
+                f"Expected `commit_watchdog_audit` to reject unsupported parent capability {unsupported_decision_kwargs!r}"
+            )
+
+    standalone_checker = forersi.SidecarCheckerWorkflow(
+        WorkflowConfig(workflow_name="sidecar-checker"),
+        root / "companion-outputs" / "standalone-checker-prompt",
+        cache_directory=cache_directory,
+    )
+    standalone_watchdog = forersi.SidecarWatchdogWorkflow(
+        WorkflowConfig(workflow_name="sidecar-watchdog"),
+        root / "companion-outputs" / "standalone-watchdog-prompt",
+        cache_directory=cache_directory,
+    )
+    for standalone_sidecar in (standalone_checker, standalone_watchdog):
+        common_prompt = standalone_sidecar.render_role_prompt("common/system.j2")
+        coordinator_prompt = standalone_sidecar.render_role_prompt(
+            "coordinator/system.j2", {"role_name": "Coordinator"}
+        )
+        if (
+            "auto-targeted parent" in coordinator_prompt
+            or str(standalone_sidecar.session_directory) in coordinator_prompt
+            or "Target session under verification" in common_prompt
+            or "Target session under oversight" in common_prompt
+        ):
+            raise AssertionError(
+                f"Standalone sidecar prompt mislabeled own directory: "
+                f"coord={coordinator_prompt!r}, common={common_prompt!r}"
             )
 
 

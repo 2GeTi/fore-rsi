@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Proactive Problem Discovery, Workflow Polishing, and Repository Consolidation
 
-Layer-3 maintenance turns empirical `outputs/<session>` runs, open-ended quality audits, and direct improvements into permanent, blank-slate upgrades across ForeRSI's workflows, built-in `knowledge_base/` trees, and core runtime/UI/terminal code. Treat every maintenance turn as full-stack ownership across proactive problem discovery, historical-rationale verification, validated knowledge routing, and blind review.
+Infrastructure-layer maintenance turns empirical `outputs/<session>` runs, open-ended quality audits, and direct improvements into permanent, blank-slate upgrades across ForeRSI's workflows, built-in `knowledge_base/` trees, and core runtime/UI/terminal code. Treat every maintenance turn as full-stack ownership across proactive problem discovery, historical-rationale verification, validated knowledge routing, and blind review.
 
 ## Motivation
 
@@ -30,7 +30,7 @@ Hold every product surface, runtime state store, and external CLI boundary to fo
 
 ## Practice
 
-Execute every Layer-3 task through adaptive scoping without merging design, implementation plus verification, and blind review into one self-graded turn:
+Execute every Infrastructure-layer task through adaptive scoping without merging design, implementation plus verification, and blind review into one self-graded turn:
 1. Inspect primary records and history first: read `git log -S/-L`, `docs/architecture-decisions.md`, recent failed CI runs, complete owning/caller modules, and (whenever `outputs/<session>` runs exist) raw harness transcripts, `lineage.sqlite3`, `usage.json`, `watchdog/` reports, and all `mature` leaves so complementary breakthroughs and silent workflow bottlenecks are discovered together.
 2. Excavate sibling issues whenever any single flaw appears: treat any bug, leftover phrase, or reviewer correction as a canary, running `rg` across `src/`, `terminal/`, `scripts/`, `docs/`, `tasks/`, and `.agents/` and reading untouched collaborating roles and initial drafts end to end before planning edits.
 3. Design from a blank slate with 3-route thinking: expand terse user intent across implied sibling surfaces and protected invariants, compare Route A (upstream state/data dissolution), Route B (agent autonomy via primary context and tools), and Route C (additive deterministic mechanics), forward-simulate 2 steps, and trigger a brief file-path-only pre-edit challenge on major or structural changes. Fold evolved overlay workflow directories directly into their owning first-party Python/Jinja2 files (deleting overlay wrapper subclasses and superseded templates), guard optional `.j2` variables with `is defined` for `StrictUndefined` safety, and validate every touched `knowledge_base/` root with `validate_knowledge_tree(..., source="builtin")`.

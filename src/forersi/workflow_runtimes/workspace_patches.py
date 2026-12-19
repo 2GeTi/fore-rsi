@@ -1844,8 +1844,7 @@ def assemble_and_write_patch(
 def is_binary_git_diff_block(file_patch: bytes) -> bool:
     """Return True when a per-file `git diff` block is a non-applicable binary placeholder."""
     return any(
-        line.startswith((b"Binary files ", b"GIT binary patch"))
-        for line in file_patch.splitlines()
+        line.startswith((b"Binary files ", b"GIT binary patch")) for line in file_patch.splitlines()
     )
 
 

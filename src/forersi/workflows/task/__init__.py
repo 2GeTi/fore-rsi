@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in Layer-1 task execution workflows (`task-default`, `task-inference`)."""
+"""Built-in Task-layer execution workflows (`task-default`, `task-inference`)."""
 
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING

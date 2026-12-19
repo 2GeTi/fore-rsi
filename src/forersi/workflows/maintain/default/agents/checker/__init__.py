@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Layer-3 blind `CheckerAgent` (pre-edit challenge + 2-pass blind review) exports."""
+"""Infrastructure-layer blind `CheckerAgent` (pre-edit challenge + 2-pass blind review) exports."""
 
 from .agent import CheckerAgent
 from .tools import (

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 import time
@@ -228,6 +229,7 @@ class BaseWorkflow(ABC):
         )
         self.workgroups: Workgroups = Workgroups(self)
         self.resume = False
+        self.subworkflow_reparse_task = False
         self.standby = False
         self.prior_state: WorkflowState | None = None
         self.on_resumed: Callable[[], None] | None = None
@@ -1514,12 +1516,18 @@ class BaseWorkflow(ABC):
             resume=resume,
         )
         sub_dir = (sub_root / sub_name).resolve()
+        digest_file = sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "subworkflow_task.sha256"
+        previous_task_digest = (
+            digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else None
+        )
+        current_task_digest: str | None = None
         if isinstance(task, TaskSubmission):
             pre_submission: TaskSubmission | None = task
             task_path: Path | None = None
         else:
             pre_submission = None
             task_path = materialize_subworkflow_task(task, subworkflow_directory=sub_dir)
+            current_task_digest = hashlib.sha256(task_path.read_bytes()).hexdigest()
 
         child_config = WorkflowConfig(
             workflow_name=workflow_spec,
@@ -1532,6 +1540,8 @@ class BaseWorkflow(ABC):
             elastic_slots=self.config.elastic_slots,
             auto_resume_on_quota_reset=self.config.auto_resume_on_quota_reset,
         )
+        if not self.storage_abandoned:
+            self.runtime_directory.mkdir(parents=True, exist_ok=True)
         runner = WorkflowRunner(
             workflow_class=workflow_cls,
             workflow_config=child_config,
@@ -1542,12 +1552,29 @@ class BaseWorkflow(ABC):
             workflow_spec=workflow_spec,
             shared_tool_mcp_host=self.tool_mcp_host,
             parent_node_id=clean_node_id,
+            override_references=bool(child_config.references),
         )
         child_task_store = getattr(runner.workflow, "task", None)
+        if should_resume:
+            if isinstance(child_task_store, Task) and child_task_store.recorded_stop is not None:
+                child_task_store.clear_stop()
+            if runner.prior_state == WorkflowState.COMPLETED:
+                runner.prior_state = WorkflowState.STOPPED
+                runner.workflow.prior_state = WorkflowState.STOPPED
         if pre_submission is not None and isinstance(child_task_store, Task):
             current_rev = child_task_store.current_task
             if current_rev is None or current_rev.task_submission != pre_submission:
                 child_task_store.publish_task(pre_submission, allow_clear_stop=True)
+            with suppress(OSError):
+                digest_file.unlink(missing_ok=True)
+        elif (
+            should_resume
+            and current_task_digest is not None
+            and isinstance(child_task_store, Task)
+            and child_task_store.current_task is not None
+            and previous_task_digest != current_task_digest
+        ):
+            runner.workflow.subworkflow_reparse_task = True
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
@@ -1584,6 +1611,15 @@ class BaseWorkflow(ABC):
             runner.workflow.parent_active_work_target = None
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
+            if (
+                current_task_digest is not None
+                and not runner.workflow.storage_abandoned
+                and isinstance(child_task_store, Task)
+                and child_task_store.current_task is not None
+                and not runner.workflow.subworkflow_reparse_task
+            ):
+                with suppress(OSError):
+                    write_private_text(digest_file, f"{current_task_digest}\n")
             runner.workflow.parent_usage_listener = None
             runner.workflow.parent_auth_listener = None
             summary = summarize_subworkflow_outcome(

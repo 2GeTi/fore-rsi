@@ -275,7 +275,7 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话共享缓存（`--c
 | `explorations/<id>-<name>/` | 单节点记录目录，含 `progress.md`、`record.md`、`experiment_report.md`、`experiment_report.json`、`artifacts/`，以及回收退役目录时保存的 `workspace.patch` |
 | `shared/` | 跨工作组共享目录，存放 `target_profile.md`、`experiment_runbook.md`、性能剖析 `profiles/` 与微基准 `benchmarks/` |
 | `workspaces/<id>-<name>/` | 与节点编号一一对应的候选代码工作区或候选工作流目录 |
-| `subworkflows/` | 会话内挂载的伴随子工作流（`sidecar-checker`、`sidecar-watchdog`）与子任务工作流会话目录 |
+| `subworkflows/` | 会话内挂载的通用子工作流（`sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge`）与子任务工作流会话目录 |
 | `watchdog/` | `published.json` 顺序索引与历次巡查报告 `<watchdog>-review-<n>.md` |
 | `knowledge_base/` | 会话内整理的领域知识 `knowledge/` 与方法经验 `meta-knowledge/` |
 | `runtime/workflow.json` | 会话元数据、工作流路径、后端、参考会话列表、运行状态及宿主 PID |

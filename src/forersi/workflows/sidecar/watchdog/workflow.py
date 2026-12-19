@@ -5,8 +5,9 @@
 
 `SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) runs on `LeadCheckerPoolWorkflow` with a
 3-role oversight team (`Coordinator`, `Auditor`, `Checker`) and serves as both:
-1. Companion oversight sidecar attached to `TaskDefaultWorkflow` / `TaskInferenceWorkflow` under
-   `<session>/subworkflows/sidecar-watchdog/` (`run_attached_watchdog_sidecar`):
+1. Attached oversight subworkflow mounted by a parent workflow (such as `TaskDefaultWorkflow` /
+   `TaskInferenceWorkflow` or custom workflows) under `<session>/subworkflows/sidecar-watchdog/`
+   (`run_attached_watchdog_sidecar`):
    - Sleeps at zero idle tokens between scheduled or event-driven wakeups.
    - Observational pulses (`action='observe'`) publish `<session>/watchdog/<agent>-review-<n>.md`
      and deliver peer `nudges` and `requested_directions` directly without waking `Checker`.
@@ -19,8 +20,10 @@
    applies blind-checked staged `shared/`/`knowledge_base/` edits, `invalidate_measurements`, and
    `demote_mature_nodes` while refreshing `<session>/report.md` and `explorations/frontier_brief.md`.
 
-Watchdog never writes `runtime/.workflow-switch` (owned exclusively by Layer-2 `rsi-default`) and
-never directly mutates candidate `workspaces/` (owned by Explorers).
+Watchdog repairs a single target session's live state under its current workflow rules; it never
+edits workflow `.py`/`.j2` source, never writes `runtime/.workflow-switch` (owned exclusively by
+Workflow-layer `rsi-default`), and never directly mutates candidate `workspaces/` (owned by the
+target session's working roles).
 """
 
 from __future__ import annotations
@@ -44,6 +47,11 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.subworkflows import (
+    read_persisted_session_references,
+    resolve_enclosing_parent_session_dir,
+    resolve_session_sibling_root,
+)
 from forersi.workflow_runtimes.task import Task, TaskRevision
 
 from . import PROMPTS_DIR
@@ -118,27 +126,39 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         self.parent_prompts_dirs: tuple[Path, ...] = ()
         self.synced_parent_revision: int = -1
         self.synced_parent_prompts: tuple[Path, ...] = ()
-        self.target_monitor = SessionMonitor(self.session_directory.parent)
+        self.target_monitor = SessionMonitor(resolve_session_sibling_root(self.session_directory))
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the reactive zero-idle-token `Auditor` + blind `Checker` oversight loop."""
         await run_watchdog_sidecar_subflow(self, workspace_id)
 
     def resolve_target_session_dir(self) -> Path | None:
-        """Return the attached parent session directory or resolved standalone `--reference` target."""
+        """Return the attached parent, explicit/persisted `--reference` target, or enclosing `run_subworkflow` parent."""
         if self.attached_parent is not None:
             return self.attached_parent.session_directory.resolve()
-        raw = (self.checkpoint.target_session or "").strip()
+        enclosing_parent = resolve_enclosing_parent_session_dir(self.session_directory)
+        sibling_root = (
+            enclosing_parent.parent
+            if enclosing_parent is not None
+            else self.session_directory.parent
+        )
+        persisted_refs = read_persisted_session_references(self.session_directory)
         resolved: Path | None = None
-        if raw:
-            _, _, candidate = resolve_monitored_session_target(self.session_directory.parent, raw)
-            if candidate.is_dir() or not self.reference_sessions:
-                resolved = candidate
-        if resolved is None and self.reference_sessions:
+        if self.reference_sessions:
             _, _, resolved = resolve_monitored_session_target(
-                self.session_directory.parent,
+                sibling_root,
                 str(self.reference_sessions[0].directory),
             )
+        elif enclosing_parent is not None and not persisted_refs:
+            resolved = enclosing_parent
+        else:
+            raw = (self.checkpoint.target_session or "").strip()
+            if raw:
+                _, _, candidate = resolve_monitored_session_target(sibling_root, raw)
+                if candidate.is_dir() or not persisted_refs:
+                    resolved = candidate
+            if resolved is None and persisted_refs:
+                _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
         if resolved is None:
             return None
         self.checkpoint.target_session = str(resolved)
@@ -149,7 +169,7 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
         target_session_dir: Path,
         fallback_revision: TaskRevision,
     ) -> Path:
-        """Resolve the monitored target session's real `task_file` across companion and standalone modes."""
+        """Resolve the monitored target session's real `task_file` across attached and standalone modes."""
         if self.attached_parent is not None and self.attached_parent.task.current_task is not None:
             return self.attached_parent.task.current_task.revision_file_path.resolve()
         resolved_target = target_session_dir.expanduser().resolve()
