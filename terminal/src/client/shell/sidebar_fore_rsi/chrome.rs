@@ -15,17 +15,24 @@ use super::controls::{
 
 const NEW_WORKSPACE_LABEL: &str = "new";
 const RESUME_LABEL: &str = "▶ Resume";
+const RESUME_COMPACT_LABEL: &str = "▶ Run";
 const RESUME_LABEL_ZH: &str = "▶ 恢复运行";
+const RESUME_COMPACT_LABEL_ZH: &str = "▶ 恢复";
 const RESUMING_LABEL: &str = "↻ Resuming…";
 const RESUMING_LABEL_ZH: &str = "↻ 恢复中…";
 const PAUSE_LABEL: &str = "|| Pause";
+const PAUSE_COMPACT_LABEL: &str = "Pause";
 const PAUSE_LABEL_ZH: &str = "|| 暂停";
+const PAUSE_COMPACT_LABEL_ZH: &str = "||暂停";
 const PAUSING_LABEL: &str = "↻ Pausing…";
 const PAUSING_LABEL_ZH: &str = "↻ 暂停中…";
 const FINISH_LABEL: &str = "■ Terminate";
+const FINISH_COMPACT_LABEL: &str = "■ Stop";
 const FINISH_LABEL_ZH: &str = "■ 终止";
 const CONFIRM_FINISH_LABEL: &str = "■ Confirm";
+const CONFIRM_FINISH_COMPACT_LABEL: &str = "■ Sure?";
 const CONFIRM_FINISH_LABEL_ZH: &str = "■ 确认终止";
+const CONFIRM_FINISH_COMPACT_LABEL_ZH: &str = "■ 确认";
 const FINISHING_LABEL: &str = "↻ Terminating…";
 const FINISHING_LABEL_ZH: &str = "↻ 终止中…";
 const DETACH_LABEL: &str = "detach";
@@ -35,10 +42,13 @@ const BUDGET_LABEL: &str = "⚙ Accounts & Budgets";
 const BUDGET_COMPACT_LABEL: &str = "⚙ Quota & Auth";
 const BUDGET_AUTH_LABEL: &str = "! Accounts & Budgets (sign in)";
 const BUDGET_AUTH_COMPACT_LABEL: &str = "! Accounts (sign in)";
+const BUDGET_AUTH_MINI_LABEL: &str = "! Sign in";
 const BUDGET_ACTION_LABEL: &str = "! Accounts & Budgets (action)";
 const BUDGET_ACTION_COMPACT_LABEL: &str = "! Accounts (action)";
+const BUDGET_ACTION_MINI_LABEL: &str = "! Budgets";
 const BUDGET_READY_LABEL: &str = "! Accounts & Budgets (ready)";
 const BUDGET_READY_COMPACT_LABEL: &str = "! Accounts (ready)";
+const BUDGET_READY_MINI_LABEL: &str = "! Quota ready";
 const BUDGET_LABEL_ZH: &str = "⚙ 账号与预算";
 const BUDGET_COMPACT_LABEL_ZH: &str = "⚙ 账号与预算";
 const BUDGET_AUTH_LABEL_ZH: &str = "! 账号与预算 (需登录)";
@@ -107,6 +117,7 @@ pub(super) fn render_sidebar_bottom_chrome(
             buffer,
             Rect::new(area.x, next_chrome_y, body_width, 1),
             ctrl,
+            sidebar_is_light,
             config,
             hits,
         );
@@ -147,6 +158,7 @@ pub(super) fn render_sidebar_bottom_chrome(
     render_footer(
         buffer,
         Rect::new(area.x, footer_y, body_width.saturating_sub(1), 1),
+        sidebar_is_light,
         config,
         active_snapshot.is_some_and(crate::client::shell::global_menu::global_menu_attention),
         hits,
@@ -313,26 +325,26 @@ pub(in crate::client::shell) fn render_fore_rsi_global_alert_bar(
         None
     } else if resuming {
         Some(if is_zh {
-            " ↻ 恢复中… "
+            "[↻ 恢复中…]"
         } else {
-            " ↻ Resuming… "
+            "[↻ Resuming…]"
         })
     } else {
         Some(match (kind, is_zh) {
-            (GlobalAlertKind::Deadline, true) => " +2h 并恢复 ",
-            (GlobalAlertKind::Deadline, false) => " +2h & Resume ",
-            (GlobalAlertKind::Budget, true) => " +预算并恢复 ",
-            (GlobalAlertKind::Budget, false) => " +Budget & Resume ",
-            (_, true) => " ▶ 恢复运行 ",
-            (_, false) => " ▶ Resume ",
+            (GlobalAlertKind::Deadline, true) => "[+2h 并恢复]",
+            (GlobalAlertKind::Deadline, false) => "[+2h & Resume]",
+            (GlobalAlertKind::Budget, true) => "[+预算并恢复]",
+            (GlobalAlertKind::Budget, false) => "[+Budget & Resume]",
+            (_, true) => "[▶ 恢复运行]",
+            (_, false) => "[▶ Resume]",
         })
     };
     let secondary_label = if config.mouse_capture && budget_button_target(snapshot).is_some() {
         Some(match (kind, is_zh) {
-            (GlobalAlertKind::Auth, true) => " 去登录 ",
-            (GlobalAlertKind::Auth, false) => " Sign in ",
-            (_, true) => " 账号与预算 ",
-            (_, false) => " Accounts ",
+            (GlobalAlertKind::Auth, true) => "[去登录]",
+            (GlobalAlertKind::Auth, false) => "[Sign in]",
+            (_, true) => "[账号与预算]",
+            (_, false) => "[Accounts]",
         })
     } else {
         None
@@ -494,6 +506,7 @@ fn resolve_global_alert(
 fn render_footer(
     buffer: &mut Buffer,
     area: Rect,
+    light_theme: bool,
     config: &ClientShellConfig,
     attention: bool,
     hits: &mut ShellHitMap,
@@ -502,7 +515,7 @@ fn render_footer(
         return;
     }
     if config.fore_rsi {
-        render_fore_rsi_footer(buffer, area, config, attention, hits);
+        render_fore_rsi_footer(buffer, area, light_theme, config, attention, hits);
         return;
     }
     hits.new_workspace = Rect::new(area.x, area.y, 5.min(area.width), 1);
@@ -554,76 +567,210 @@ fn render_footer(
     }
 }
 
+/// Wrap `raw` in `[...]` when `max_width` fits the bracketed button label.
+fn bracket_button_if_fits(raw: &str, max_width: u16) -> Cow<'_, str> {
+    if display_width(raw).saturating_add(2) <= max_width {
+        Cow::Owned(format!("[{raw}]"))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+/// Resolve a guaranteed light or dark pill surface color even when `config.palette` is ANSI `Palette::terminal()`.
+fn sidebar_pill_bg(light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
+    use crate::terminal_theme::{HostAppearance, RgbColor};
+    use ratatui::style::Color;
+
+    if light_theme {
+        if let Color::Rgb(r, g, b) = config.palette.active_row_bg {
+            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Light {
+                return Color::Rgb(r, g, b);
+            }
+        }
+        Color::Rgb(230, 233, 239)
+    } else {
+        if let Color::Rgb(r, g, b) = config.palette.surface0 {
+            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Dark {
+                return Color::Rgb(r, g, b);
+            }
+        }
+        Color::Rgb(36, 42, 54)
+    }
+}
+
+fn sidebar_pill_text_fg(light_theme: bool, config: &ClientShellConfig) -> ratatui::style::Color {
+    use crate::terminal_theme::{HostAppearance, RgbColor};
+    use ratatui::style::Color;
+
+    if light_theme {
+        if let Color::Rgb(r, g, b) = config.palette.text {
+            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Dark {
+                return Color::Rgb(r, g, b);
+            }
+        }
+        Color::Rgb(30, 41, 59)
+    } else {
+        if let Color::Rgb(r, g, b) = config.palette.subtext0 {
+            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Light {
+                return Color::Rgb(r, g, b);
+            }
+        }
+        Color::Rgb(203, 213, 225)
+    }
+}
+
+fn sidebar_pill_separator_fg(
+    light_theme: bool,
+    config: &ClientShellConfig,
+) -> ratatui::style::Color {
+    use crate::terminal_theme::{HostAppearance, RgbColor};
+    use ratatui::style::Color;
+
+    if light_theme {
+        if let Color::Rgb(r, g, b) = config.palette.subtext0 {
+            if (RgbColor { r, g, b }).inferred_appearance() == HostAppearance::Dark {
+                return Color::Rgb(r, g, b);
+            }
+        }
+        Color::Rgb(100, 116, 139)
+    } else if let Color::Rgb(r, g, b) = config.palette.overlay0 {
+        Color::Rgb(r, g, b)
+    } else {
+        Color::Rgb(148, 163, 184)
+    }
+}
+
 /// Lay out `EN/中文`, `detach` (`后台运行`), and `menu` (`菜单`) on the bottom sidebar row.
 fn render_fore_rsi_footer(
     buffer: &mut Buffer,
     area: Rect,
+    light_theme: bool,
     config: &ClientShellConfig,
     attention: bool,
     hits: &mut ShellHitMap,
 ) {
+    use ratatui::style::Color;
+
     let is_zh = ui_language_is_chinese();
-    let detach_label = if is_zh {
-        if area.width >= 24 {
-            DETACH_LABEL_ZH
-        } else {
-            DETACH_COMPACT_LABEL_ZH
-        }
+    let raw_menu = if is_zh { MENU_LABEL_ZH } else { MENU_LABEL };
+    let raw_menu_w = display_width(raw_menu).saturating_add(if attention { 2 } else { 0 });
+    let candidates: &[(Option<&str>, &str, bool)] = if is_zh {
+        &[
+            (Some("中文"), DETACH_LABEL_ZH, true),
+            (Some("中文"), DETACH_COMPACT_LABEL_ZH, true),
+            (Some("中"), DETACH_COMPACT_LABEL_ZH, true),
+            (None, DETACH_COMPACT_LABEL_ZH, true),
+            (Some("中文"), DETACH_COMPACT_LABEL_ZH, false),
+            (Some("中"), DETACH_COMPACT_LABEL_ZH, false),
+        ]
     } else {
-        DETACH_LABEL
+        &[
+            (Some("中文"), DETACH_LABEL, true),
+            (Some("中"), DETACH_LABEL, true),
+            (None, DETACH_LABEL, true),
+            (Some("中文"), DETACH_LABEL, false),
+            (Some("中"), DETACH_LABEL, false),
+        ]
     };
-    let menu_label = if is_zh { MENU_LABEL_ZH } else { MENU_LABEL };
-    let detach_w = display_width(detach_label);
-    let menu_w = display_width(menu_label).saturating_add(if attention { 2 } else { 0 });
-    let zh_part = if area.width >= detach_w.saturating_add(menu_w).saturating_add(9) {
-        Some("中文")
-    } else if area.width >= detach_w.saturating_add(menu_w).saturating_add(7) {
-        Some("中")
-    } else {
-        None
-    };
-    let lang_w = match zh_part {
+    let (zh_part, raw_detach, bracket_footer) = candidates
+        .iter()
+        .copied()
+        .find(|&(cand_zh, cand_detach, cand_bracket)| {
+            let cand_lang_w = match cand_zh {
+                Some(zh) => 3_u16.saturating_add(display_width(zh)),
+                None => 2,
+            };
+            let extra = if cand_bracket { 8 } else { 2 };
+            area.width
+                >= cand_lang_w
+                    .saturating_add(display_width(cand_detach))
+                    .saturating_add(raw_menu_w)
+                    .saturating_add(extra)
+        })
+        .unwrap_or((
+            None,
+            if is_zh {
+                DETACH_COMPACT_LABEL_ZH
+            } else {
+                DETACH_LABEL
+            },
+            false,
+        ));
+    let raw_lang_w = match zh_part {
         Some(zh) => 3_u16.saturating_add(display_width(zh)),
         None => 2,
     };
+    let detach_text: Cow<'_, str> = if bracket_footer {
+        Cow::Owned(format!("[{raw_detach}]"))
+    } else {
+        Cow::Borrowed(raw_detach)
+    };
+    let menu_text: Cow<'_, str> = if bracket_footer {
+        Cow::Owned(format!("[{raw_menu}]"))
+    } else {
+        Cow::Borrowed(raw_menu)
+    };
+    let detach_w = display_width(&detach_text);
+    let menu_w = raw_menu_w.saturating_add(if bracket_footer { 2 } else { 0 });
+    let lang_w = raw_lang_w.saturating_add(if bracket_footer { 2 } else { 0 });
     let total_text = lang_w.saturating_add(detach_w).saturating_add(menu_w);
     let left_pad = u16::from(area.width >= total_text.saturating_add(3));
     let right_pad = u16::from(area.width >= total_text.saturating_add(4));
-    let button_style = Style::default().fg(config.palette.subtext0);
+    let pill_bg = sidebar_pill_bg(light_theme, config);
+    let button_fg = sidebar_pill_text_fg(light_theme, config);
+    let active_lang_fg = if light_theme {
+        Color::Rgb(29, 78, 216)
+    } else if let Color::Rgb(r, g, b) = config.palette.text {
+        Color::Rgb(r, g, b)
+    } else {
+        Color::Rgb(241, 245, 249)
+    };
+    let separator_fg = sidebar_pill_separator_fg(light_theme, config);
+    let button_style = Style::default().fg(button_fg).bg(pill_bg);
     let active_lang_style = Style::default()
-        .fg(config.palette.text)
+        .fg(active_lang_fg)
+        .bg(pill_bg)
         .add_modifier(Modifier::BOLD);
-    let separator_style = Style::default().fg(config.palette.overlay0);
+    let separator_style = Style::default().fg(separator_fg).bg(pill_bg);
 
     let menu_slot_w = menu_w.saturating_add(right_pad).min(area.width);
     let menu_x = area.right().saturating_sub(menu_slot_w);
     hits.global_launcher = Rect::new(menu_x, area.y, menu_slot_w, 1);
+    let menu_pill_w = menu_w.min(hits.global_launcher.width);
+    if menu_pill_w > 0 {
+        buffer.set_style(
+            Rect::new(menu_x, area.y, menu_pill_w, 1),
+            Style::default().bg(pill_bg),
+        );
+    }
     if attention {
-        let dot_end = put_segment(
+        let menu_right = hits.global_launcher.right();
+        let mut cur_x = menu_x;
+        if bracket_footer {
+            cur_x = put_segment(buffer, cur_x, area.y, menu_right, "[", separator_style);
+        }
+        cur_x = put_segment(
             buffer,
-            menu_x,
+            cur_x,
             area.y,
-            hits.global_launcher.right(),
+            menu_right,
             "● ",
             Style::default()
                 .fg(config.palette.accent)
+                .bg(pill_bg)
                 .add_modifier(Modifier::BOLD),
         );
-        put_text(
-            buffer,
-            dot_end,
-            area.y,
-            hits.global_launcher.right().saturating_sub(dot_end),
-            menu_label,
-            button_style,
-        );
+        cur_x = put_segment(buffer, cur_x, area.y, menu_right, raw_menu, button_style);
+        if bracket_footer {
+            let _ = put_segment(buffer, cur_x, area.y, menu_right, "]", separator_style);
+        }
     } else {
         put_text(
             buffer,
             menu_x,
             area.y,
             hits.global_launcher.width,
-            menu_label,
+            &menu_text,
             button_style,
         );
     }
@@ -641,10 +788,18 @@ fn render_fore_rsi_footer(
             1,
         );
         let lang_right = lang_x.saturating_add(lang_w);
+        buffer.set_style(
+            Rect::new(lang_x, area.y, lang_w, 1),
+            Style::default().bg(pill_bg),
+        );
         if let Some(zh) = zh_part {
+            let mut cur_x = lang_x;
+            if bracket_footer {
+                cur_x = put_segment(buffer, cur_x, area.y, lang_right, "[", separator_style);
+            }
             let en_end = put_segment(
                 buffer,
-                lang_x,
+                cur_x,
                 area.y,
                 lang_right,
                 "EN",
@@ -655,11 +810,11 @@ fn render_fore_rsi_footer(
                 },
             );
             let slash_end = put_segment(buffer, en_end, area.y, lang_right, "/", separator_style);
-            put_text(
+            let zh_end = put_segment(
                 buffer,
                 slash_end,
                 area.y,
-                lang_right.saturating_sub(slash_end),
+                lang_right,
                 zh,
                 if is_zh {
                     active_lang_style
@@ -667,9 +822,17 @@ fn render_fore_rsi_footer(
                     button_style
                 },
             );
+            if bracket_footer {
+                let _ = put_segment(buffer, zh_end, area.y, lang_right, "]", separator_style);
+            }
         } else {
             let compact_lang = if is_zh { "EN" } else { "中" };
-            put_text(buffer, lang_x, area.y, lang_w, compact_lang, button_style);
+            let compact_btn = if bracket_footer {
+                Cow::Owned(format!("[{compact_lang}]"))
+            } else {
+                Cow::Borrowed(compact_lang)
+            };
+            put_text(buffer, lang_x, area.y, lang_w, &compact_btn, button_style);
         }
 
         let lang_end = hits.language_toggle.right();
@@ -677,12 +840,13 @@ fn render_fore_rsi_footer(
         if mid_span >= detach_w.saturating_add(2) {
             let detach_x = lang_end.saturating_add((mid_span - detach_w) / 2);
             hits.sidebar_detach = Rect::new(detach_x, area.y, detach_w, 1);
+            buffer.set_style(hits.sidebar_detach, Style::default().bg(pill_bg));
             put_text(
                 buffer,
                 detach_x,
                 area.y,
                 detach_w,
-                detach_label,
+                &detach_text,
                 button_style,
             );
         }
@@ -917,53 +1081,72 @@ fn render_fore_rsi_budget_bar(
                 workflow_status,
                 Some("paused_quota" | "stopped_budget" | "stopped_deadline")
             ));
-    let label = if auth_needed {
-        if is_zh {
-            if area.width >= display_width(BUDGET_AUTH_LABEL_ZH).saturating_add(1) {
-                BUDGET_AUTH_LABEL_ZH
+    let pick_budget_label =
+        |full: &'static str, compact: &'static str, mini: &'static str| -> &'static str {
+            if area.width >= display_width(full).saturating_add(3) {
+                full
+            } else if area.width >= display_width(compact).saturating_add(2) {
+                compact
             } else {
-                BUDGET_AUTH_COMPACT_LABEL_ZH
+                mini
             }
-        } else if area.width >= display_width(BUDGET_AUTH_LABEL).saturating_add(1) {
-            BUDGET_AUTH_LABEL
+        };
+    let raw_label = if auth_needed {
+        if is_zh {
+            pick_budget_label(
+                BUDGET_AUTH_LABEL_ZH,
+                BUDGET_AUTH_COMPACT_LABEL_ZH,
+                BUDGET_AUTH_COMPACT_LABEL_ZH,
+            )
         } else {
-            BUDGET_AUTH_COMPACT_LABEL
+            pick_budget_label(
+                BUDGET_AUTH_LABEL,
+                BUDGET_AUTH_COMPACT_LABEL,
+                BUDGET_AUTH_MINI_LABEL,
+            )
         }
     } else if quota_ready {
         if is_zh {
-            if area.width >= display_width(BUDGET_READY_LABEL_ZH).saturating_add(1) {
-                BUDGET_READY_LABEL_ZH
-            } else {
-                BUDGET_READY_COMPACT_LABEL_ZH
-            }
-        } else if area.width >= display_width(BUDGET_READY_LABEL).saturating_add(1) {
-            BUDGET_READY_LABEL
+            pick_budget_label(
+                BUDGET_READY_LABEL_ZH,
+                BUDGET_READY_COMPACT_LABEL_ZH,
+                BUDGET_READY_COMPACT_LABEL_ZH,
+            )
         } else {
-            BUDGET_READY_COMPACT_LABEL
+            pick_budget_label(
+                BUDGET_READY_LABEL,
+                BUDGET_READY_COMPACT_LABEL,
+                BUDGET_READY_MINI_LABEL,
+            )
         }
     } else if action_needed {
         if is_zh {
-            if area.width >= display_width(BUDGET_ACTION_LABEL_ZH).saturating_add(1) {
-                BUDGET_ACTION_LABEL_ZH
-            } else {
-                BUDGET_ACTION_COMPACT_LABEL_ZH
-            }
-        } else if area.width >= display_width(BUDGET_ACTION_LABEL).saturating_add(1) {
-            BUDGET_ACTION_LABEL
+            pick_budget_label(
+                BUDGET_ACTION_LABEL_ZH,
+                BUDGET_ACTION_COMPACT_LABEL_ZH,
+                BUDGET_ACTION_COMPACT_LABEL_ZH,
+            )
         } else {
-            BUDGET_ACTION_COMPACT_LABEL
+            pick_budget_label(
+                BUDGET_ACTION_LABEL,
+                BUDGET_ACTION_COMPACT_LABEL,
+                BUDGET_ACTION_MINI_LABEL,
+            )
         }
     } else if is_zh {
-        if area.width >= display_width(BUDGET_LABEL_ZH).saturating_add(1) {
-            BUDGET_LABEL_ZH
-        } else {
-            BUDGET_COMPACT_LABEL_ZH
-        }
-    } else if area.width >= display_width(BUDGET_LABEL).saturating_add(1) {
-        BUDGET_LABEL
+        pick_budget_label(
+            BUDGET_LABEL_ZH,
+            BUDGET_COMPACT_LABEL_ZH,
+            BUDGET_COMPACT_LABEL_ZH,
+        )
     } else {
-        BUDGET_COMPACT_LABEL
+        pick_budget_label(BUDGET_LABEL, BUDGET_COMPACT_LABEL, BUDGET_COMPACT_LABEL)
     };
+    let label = bracket_button_if_fits(raw_label, area.width);
+    let label_w = display_width(&label);
+    let pad = u16::from(area.width > label_w.saturating_add(1));
+    let btn_x = area.x.saturating_add(pad);
+    let btn_w = label_w.min(area.width.saturating_sub(pad));
     let style = if auth_needed || action_needed {
         let (fg, bg) = if light_theme {
             (Color::Rgb(146, 64, 14), Color::Rgb(255, 251, 235))
@@ -981,16 +1164,30 @@ fn render_fore_rsi_budget_bar(
         buffer.set_style(area, Style::default().bg(bg));
         Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(config.palette.accent)
+        let pill_bg = sidebar_pill_bg(light_theme, config);
+        let accent_fg = if light_theme {
+            Color::Rgb(29, 78, 216)
+        } else {
+            config.palette.accent
+        };
+        if btn_w > 0 {
+            buffer.set_style(
+                Rect::new(btn_x, area.y, btn_w, 1),
+                Style::default().bg(pill_bg),
+            );
+        }
+        Style::default()
+            .fg(accent_fg)
+            .bg(pill_bg)
+            .add_modifier(Modifier::BOLD)
     };
-    let pad = u16::from(area.width > display_width(label).saturating_add(1));
     hits.sidebar_budget = area;
     put_text(
         buffer,
-        area.x.saturating_add(pad),
+        btn_x,
         area.y,
         area.width.saturating_sub(pad),
-        label,
+        &label,
         style,
     );
 }
@@ -1000,46 +1197,86 @@ fn render_fore_rsi_control_bar(
     buffer: &mut Buffer,
     area: Rect,
     ctrl: ForeRsiControlBar<'_>,
+    light_theme: bool,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
+    use ratatui::style::Color;
+
     if area.width == 0 || area.height == 0 {
         return;
     }
     let is_zh = ui_language_is_chinese();
+    let pill_bg = sidebar_pill_bg(light_theme, config);
+    let muted_fg = sidebar_pill_text_fg(light_theme, config);
+    let resume_fg = if light_theme {
+        Color::Rgb(6, 95, 70)
+    } else {
+        config.palette.green
+    };
+    let pause_fg = if light_theme {
+        Color::Rgb(146, 64, 14)
+    } else {
+        config.palette.yellow
+    };
+    let finish_fg = if light_theme {
+        Color::Rgb(159, 18, 57)
+    } else {
+        config.palette.red
+    };
     if is_session_resuming(ctrl.session_dir.as_ref()) {
-        let label = if is_zh {
+        let raw_label = if is_zh {
             RESUMING_LABEL_ZH
         } else {
             RESUMING_LABEL
         };
-        let pad = u16::from(area.width > display_width(label).saturating_add(1));
+        let label = bracket_button_if_fits(raw_label, area.width);
+        let label_w = display_width(&label);
+        let pad = u16::from(area.width > label_w.saturating_add(1));
+        let btn_x = area.x.saturating_add(pad);
+        let btn_w = label_w.min(area.width.saturating_sub(pad));
+        if btn_w > 0 {
+            buffer.set_style(
+                Rect::new(btn_x, area.y, btn_w, 1),
+                Style::default().bg(pill_bg),
+            );
+        }
         hits.sidebar_resume = area;
         put_text(
             buffer,
-            area.x.saturating_add(pad),
+            btn_x,
             area.y,
             area.width.saturating_sub(pad),
-            label,
-            Style::default().fg(config.palette.subtext0),
+            &label,
+            Style::default().fg(muted_fg).bg(pill_bg),
         );
         return;
     }
     if let Some(finishing) = session_stopping_mode(ctrl.session_dir.as_ref()) {
-        let label = match (finishing, is_zh) {
+        let raw_label = match (finishing, is_zh) {
             (true, true) => FINISHING_LABEL_ZH,
             (true, false) => FINISHING_LABEL,
             (false, true) => PAUSING_LABEL_ZH,
             (false, false) => PAUSING_LABEL,
         };
-        let pad = u16::from(area.width > display_width(label).saturating_add(1));
+        let label = bracket_button_if_fits(raw_label, area.width);
+        let label_w = display_width(&label);
+        let pad = u16::from(area.width > label_w.saturating_add(1));
+        let btn_x = area.x.saturating_add(pad);
+        let btn_w = label_w.min(area.width.saturating_sub(pad));
+        if btn_w > 0 {
+            buffer.set_style(
+                Rect::new(btn_x, area.y, btn_w, 1),
+                Style::default().bg(pill_bg),
+            );
+        }
         put_text(
             buffer,
-            area.x.saturating_add(pad),
+            btn_x,
             area.y,
             area.width.saturating_sub(pad),
-            label,
-            Style::default().fg(config.palette.subtext0),
+            &label,
+            Style::default().fg(muted_fg).bg(pill_bg),
         );
         return;
     }
@@ -1048,7 +1285,8 @@ fn render_fore_rsi_control_bar(
         Some((
             if is_zh { RESUME_LABEL_ZH } else { RESUME_LABEL },
             Style::default()
-                .fg(config.palette.green)
+                .fg(resume_fg)
+                .bg(pill_bg)
                 .add_modifier(Modifier::BOLD),
             true,
         ))
@@ -1056,7 +1294,8 @@ fn render_fore_rsi_control_bar(
         Some((
             if is_zh { PAUSE_LABEL_ZH } else { PAUSE_LABEL },
             Style::default()
-                .fg(config.palette.yellow)
+                .fg(pause_fg)
+                .bg(pill_bg)
                 .add_modifier(Modifier::BOLD),
             false,
         ))
@@ -1064,15 +1303,15 @@ fn render_fore_rsi_control_bar(
         None
     };
 
+    let confirming = ctrl.can_finish && is_confirming_finish(ctrl.session_dir.as_ref());
     let right_btn = if ctrl.can_finish {
-        let confirming = is_confirming_finish(ctrl.session_dir.as_ref());
         let label = match (confirming, is_zh) {
             (true, true) => CONFIRM_FINISH_LABEL_ZH,
             (true, false) => CONFIRM_FINISH_LABEL,
             (false, true) => FINISH_LABEL_ZH,
             (false, false) => FINISH_LABEL,
         };
-        let mut style = Style::default().fg(config.palette.red);
+        let mut style = Style::default().fg(finish_fg).bg(pill_bg);
         if confirming {
             style = style
                 .add_modifier(Modifier::BOLD)
@@ -1084,8 +1323,18 @@ fn render_fore_rsi_control_bar(
     };
 
     match (left_btn, right_btn) {
-        (Some((label, style, is_resume)), None) => {
-            let pad = u16::from(area.width > display_width(label).saturating_add(1));
+        (Some((raw_label, style, is_resume)), None) => {
+            let label = bracket_button_if_fits(raw_label, area.width);
+            let label_w = display_width(&label);
+            let pad = u16::from(area.width > label_w.saturating_add(1));
+            let btn_x = area.x.saturating_add(pad);
+            let btn_w = label_w.min(area.width.saturating_sub(pad));
+            if btn_w > 0 {
+                buffer.set_style(
+                    Rect::new(btn_x, area.y, btn_w, 1),
+                    Style::default().bg(pill_bg),
+                );
+            }
             if is_resume {
                 hits.sidebar_resume = area;
             } else {
@@ -1093,46 +1342,151 @@ fn render_fore_rsi_control_bar(
             }
             put_text(
                 buffer,
-                area.x.saturating_add(pad),
+                btn_x,
                 area.y,
                 area.width.saturating_sub(pad),
-                label,
+                &label,
                 style,
             );
         }
-        (None, Some((label, style))) => {
-            let pad = u16::from(area.width > display_width(label).saturating_add(1));
+        (None, Some((raw_label, style))) => {
+            let label = bracket_button_if_fits(raw_label, area.width);
+            let label_w = display_width(&label);
+            let pad = u16::from(area.width > label_w.saturating_add(1));
+            let btn_x = area.x.saturating_add(pad);
+            let btn_w = label_w.min(area.width.saturating_sub(pad));
+            if btn_w > 0 {
+                buffer.set_style(
+                    Rect::new(btn_x, area.y, btn_w, 1),
+                    Style::default().bg(pill_bg),
+                );
+            }
             hits.sidebar_finish = area;
             put_text(
                 buffer,
-                area.x.saturating_add(pad),
+                btn_x,
                 area.y,
                 area.width.saturating_sub(pad),
-                label,
+                &label,
                 style,
             );
         }
-        (Some((l_label, l_style, is_resume)), Some((r_label, r_style))) => {
-            let pad = u16::from(area.width > 16);
-            let l_w = display_width(l_label).min(area.width.saturating_sub(pad));
+        (Some((_l_default, l_style, is_resume)), Some((_r_default, r_style))) => {
+            let pair_candidates: &[(&str, &str, &str)] = match (is_zh, is_resume) {
+                (true, true) => &[
+                    (RESUME_LABEL_ZH, FINISH_LABEL_ZH, CONFIRM_FINISH_LABEL_ZH),
+                    (
+                        RESUME_LABEL_ZH,
+                        FINISH_LABEL_ZH,
+                        CONFIRM_FINISH_COMPACT_LABEL_ZH,
+                    ),
+                    (
+                        RESUME_COMPACT_LABEL_ZH,
+                        FINISH_LABEL_ZH,
+                        CONFIRM_FINISH_COMPACT_LABEL_ZH,
+                    ),
+                ],
+                (true, false) => &[
+                    (PAUSE_LABEL_ZH, FINISH_LABEL_ZH, CONFIRM_FINISH_LABEL_ZH),
+                    (
+                        PAUSE_LABEL_ZH,
+                        FINISH_LABEL_ZH,
+                        CONFIRM_FINISH_COMPACT_LABEL_ZH,
+                    ),
+                    (
+                        PAUSE_COMPACT_LABEL_ZH,
+                        FINISH_LABEL_ZH,
+                        CONFIRM_FINISH_COMPACT_LABEL_ZH,
+                    ),
+                ],
+                (false, true) => &[
+                    (RESUME_LABEL, FINISH_LABEL, CONFIRM_FINISH_LABEL),
+                    (RESUME_LABEL, FINISH_COMPACT_LABEL, CONFIRM_FINISH_LABEL),
+                    (
+                        RESUME_LABEL,
+                        FINISH_COMPACT_LABEL,
+                        CONFIRM_FINISH_COMPACT_LABEL,
+                    ),
+                    (
+                        RESUME_COMPACT_LABEL,
+                        FINISH_COMPACT_LABEL,
+                        CONFIRM_FINISH_COMPACT_LABEL,
+                    ),
+                ],
+                (false, false) => &[
+                    (PAUSE_LABEL, FINISH_LABEL, CONFIRM_FINISH_LABEL),
+                    (PAUSE_LABEL, FINISH_COMPACT_LABEL, CONFIRM_FINISH_LABEL),
+                    (
+                        PAUSE_LABEL,
+                        FINISH_COMPACT_LABEL,
+                        CONFIRM_FINISH_COMPACT_LABEL,
+                    ),
+                    (
+                        PAUSE_COMPACT_LABEL,
+                        FINISH_COMPACT_LABEL,
+                        CONFIRM_FINISH_COMPACT_LABEL,
+                    ),
+                ],
+            };
+            let (l_raw, r_normal, r_confirm) = pair_candidates
+                .iter()
+                .copied()
+                .find(|&(cand_l, cand_rn, cand_rc)| {
+                    let max_r = display_width(cand_rn).max(display_width(cand_rc));
+                    area.width
+                        >= display_width(cand_l)
+                            .saturating_add(max_r)
+                            .saturating_add(5)
+                })
+                .unwrap_or_else(|| pair_candidates[pair_candidates.len() - 1]);
+            let r_raw = if confirming { r_confirm } else { r_normal };
+            let raw_pair_w = display_width(l_raw).saturating_add(display_width(r_raw));
+            let both_bracketed = area.width >= raw_pair_w.saturating_add(5);
+            let min_gap: u16 = if both_bracketed && area.width < raw_pair_w.saturating_add(6) {
+                1
+            } else {
+                2
+            };
+            let (l_label, r_label): (Cow<'_, str>, Cow<'_, str>) = if both_bracketed {
+                (
+                    Cow::Owned(format!("[{l_raw}]")),
+                    Cow::Owned(format!("[{r_raw}]")),
+                )
+            } else {
+                (Cow::Borrowed(l_raw), Cow::Borrowed(r_raw))
+            };
+            let pair_w = display_width(&l_label)
+                .saturating_add(display_width(&r_label))
+                .saturating_add(min_gap);
+            let pad = u16::from(area.width > 16 && area.width >= pair_w.saturating_add(2));
+            let l_w = display_width(&l_label).min(area.width.saturating_sub(pad));
             let l_x = area.x.saturating_add(pad);
-            put_text(buffer, l_x, area.y, l_w, l_label, l_style);
+            if l_w > 0 {
+                buffer.set_style(Rect::new(l_x, area.y, l_w, 1), Style::default().bg(pill_bg));
+            }
+            put_text(buffer, l_x, area.y, l_w, &l_label, l_style);
 
-            let r_w = display_width(r_label);
+            let r_w = display_width(&r_label);
             let avail_after_left = area
                 .right()
-                .saturating_sub(l_x.saturating_add(l_w).saturating_add(2));
-            let mut l_hit_right = l_x.saturating_add(l_w).saturating_add(1).min(area.right());
+                .saturating_sub(l_x.saturating_add(l_w).saturating_add(min_gap));
+            let mut l_hit_right = l_x
+                .saturating_add(l_w)
+                .saturating_add(u16::from(min_gap >= 2))
+                .min(area.right());
             if avail_after_left >= r_w && r_w > 0 {
                 let r_x = area
                     .right()
                     .saturating_sub(r_w.saturating_add(pad))
-                    .max(l_x + l_w + 2);
-                let r_hit_x = r_x.saturating_sub(1).max(l_x.saturating_add(l_w));
+                    .max(l_x + l_w + min_gap);
+                let r_hit_x = r_x
+                    .saturating_sub(u16::from(min_gap >= 2))
+                    .max(l_x.saturating_add(l_w));
                 l_hit_right = l_hit_right.min(r_hit_x);
                 hits.sidebar_finish =
                     Rect::new(r_hit_x, area.y, area.right().saturating_sub(r_hit_x), 1);
-                put_text(buffer, r_x, area.y, r_w, r_label, r_style);
+                buffer.set_style(Rect::new(r_x, area.y, r_w, 1), Style::default().bg(pill_bg));
+                put_text(buffer, r_x, area.y, r_w, &r_label, r_style);
             }
             let l_rect = Rect::new(area.x, area.y, l_hit_right.saturating_sub(area.x), 1);
             if is_resume {

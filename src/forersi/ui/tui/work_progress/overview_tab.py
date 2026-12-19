@@ -34,6 +34,7 @@ from .detail_widgets import (
     clean_goal_display,
     clean_inline_latex,
     display_cell_len,
+    format_action_button,
     format_metric_column_header,
     format_overview_number,
     split_balanced_chunks,
@@ -146,9 +147,12 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
             elif not details.goal_expanded:
                 snippet = summarize_goal_preview(compact_goal, GOAL_PREVIEW_CELLS)
                 preview = ProseText(snippet)
-                preview.append(
-                    f"  ▸ {app.tr('Show full goal')}",
-                    style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
+                preview.append("  ")
+                preview.append_text(
+                    format_action_button(
+                        f"▸ {app.tr('Show full goal')}",
+                        action="app.toggle_goal",
+                    )
                 )
                 parts.append(MaxWidthBlock(preview, max_width=PROSE_MAX_WIDTH, indent="  "))
             else:
@@ -157,12 +161,14 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                         details.cached_markdown(goal), max_width=PROSE_MAX_WIDTH, indent="  "
                     )
                 )
-                parts.append(
-                    Text(
-                        f"  ▾ {app.tr('Collapse goal')}",
-                        style=Style(color=COLOR_BLUE, meta={"@click": "app.toggle_goal"}),
+                collapse_line = Text("  ")
+                collapse_line.append_text(
+                    format_action_button(
+                        f"▾ {app.tr('Collapse goal')}",
+                        action="app.toggle_goal",
                     )
                 )
+                parts.append(collapse_line)
 
     active_conditions = active_benchmark_conditions(details)
 
@@ -199,7 +205,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
             max_name_w = 0
             max_wf_w = 0
             max_prog_w = 0
-            open_label = app.tr("Open →")
+            open_label = f"[{app.tr('Open →')}]"
             open_w = display_cell_len(open_label)
             for sess in inner_sessions:
                 ret_node = sess.primary_node_id or ""
@@ -248,9 +254,9 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                 prog_txt = " · ".join(progress_parts)
                 max_prog_w = max(max_prog_w, display_cell_len(prog_txt))
                 prog_cell = Text(prog_txt, style=COLOR_SKY if sess.live else "dim")
-                open_cell = Text(
-                    open_label,
-                    style=Style(color=COLOR_BLUE, meta=click_meta),
+                open_cell = format_action_button(
+                    app.tr("Open →"),
+                    action=f"app.open_inner_session({sess.name!r}, {ret_node!r})",
                 )
                 prepared_rows.append(
                     (name_cell, wf_cell, chain, clean_nm, sess.live, prog_cell, open_cell)
@@ -376,9 +382,11 @@ def render_inner_experiment_pulse(
         strip.append("   ", style="dim")
         strip.append("  ".join(stat_bits))
     strip.append("   ")
-    strip.append(
-        app.tr("Open experiments →"),
-        style=Style(color=COLOR_BLUE, bold=True, meta=open_meta),
+    strip.append_text(
+        format_action_button(
+            app.tr("Open experiments →"),
+            action=f"app.open_inner_session({pulse.session_name!r}, {ret_node!r})",
+        )
     )
     blocks.append(MaxWidthBlock(strip, max_width=TABLE_MAX_WIDTH, indent="  "))
 
@@ -508,7 +516,7 @@ def build_chart_kind_selector(
     active_kind: str,
     tr: Callable[[str], str],
 ) -> Text:
-    """Build clickable `● Milestones chart  ○ Trajectory chart` right-aligned selector."""
+    """Build clickable `[● Milestones chart]  [○ Trajectory chart]` right-aligned selector."""
     selector = Text(no_wrap=True)
     for idx, (kind_val, label_key) in enumerate(
         (("milestones", "Milestones chart"), ("search", "Trajectory chart"))
@@ -518,7 +526,7 @@ def build_chart_kind_selector(
         selected = active_kind == kind_val
         dot = "● " if selected else "○ "
         selector.append(
-            f"{dot}{tr(label_key)}",
+            f"[{dot}{tr(label_key)}]",
             style=Style(
                 color=COLOR_BLUE if selected else None,
                 bold=selected,
@@ -545,10 +553,21 @@ def render_overview_measurements(
         app.tr("Benchmark comparison"),
         section_key="overview:benchmark",
     )
+    legend = build_measurement_color_legend(app.tr)
+    selector = build_chart_kind_selector(active_kind=active_kind, tr=app.tr)
+    single_row_width = (
+        display_cell_len(bench_heading.plain)
+        + 4
+        + display_cell_len(legend.plain)
+        + 4
+        + display_cell_len(selector.plain)
+    )
+    inline_legend = single_row_width <= avail_width
     header_right = Text(no_wrap=True)
-    header_right.append_text(build_measurement_color_legend(app.tr))
-    header_right.append("    ")
-    header_right.append_text(build_chart_kind_selector(active_kind=active_kind, tr=app.tr))
+    if inline_legend:
+        header_right.append_text(legend)
+        header_right.append("    ")
+    header_right.append_text(selector)
     header_bar = Table.grid(expand=True)
     header_bar.add_column(no_wrap=True)
     header_bar.add_column(justify="right", no_wrap=True)
@@ -559,6 +578,10 @@ def render_overview_measurements(
     blocks.append(header_bar)
     if not bench_expanded:
         return blocks
+    if not inline_legend:
+        legend_line = Text("  ", no_wrap=True)
+        legend_line.append_text(legend)
+        blocks.append(legend_line)
 
     for cond_idx, (condition, series) in enumerate(active_conditions):
         if cond_idx > 0:
@@ -1051,12 +1074,12 @@ def format_overview_item_summary(
             summary.append(" · ", style="dim")
         summary.append(snippet, style="dim" if muted else "")
         if truncated:
-            summary.append(
-                f"  {app.tr('Details →')}",
-                style=Style(
-                    color=COLOR_BLUE,
-                    meta={"@click": f"app.jump_to_node({eid!r}, {target_tab!r})"},
-                ),
+            summary.append("  ")
+            summary.append_text(
+                format_action_button(
+                    app.tr("Details →"),
+                    action=f"app.jump_to_node({eid!r}, {target_tab!r})",
+                )
             )
         return summary
 

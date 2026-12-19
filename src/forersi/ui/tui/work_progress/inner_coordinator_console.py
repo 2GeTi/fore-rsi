@@ -31,6 +31,12 @@ from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.task_pool_workflow import enqueue_coordinator_prompt
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
+from .detail_widgets import (
+    install_forersi_ansi_themes,
+    resolve_tui_theme_config,
+    set_active_syntax_light_theme,
+)
+
 __all__ = [
     "InnerCoordinatorConsole",
     "main",
@@ -58,7 +64,7 @@ class InnerCoordinatorConsole(App[None]):
     #console-header-bar {
         height: 2;
         padding: 0 2;
-        border-bottom: solid #e2e8f0;
+        border-bottom: solid #64748b;
         background: $background;
         align-vertical: middle;
     }
@@ -72,20 +78,21 @@ class InnerCoordinatorConsole(App[None]):
     #btn-toggle-folds:hover,
     #btn-toggle-folds:focus,
     #btn-toggle-folds.-active {
+        width: auto;
+        min-width: 0;
         height: 1;
         min-height: 1;
-        min-width: 10;
-        padding: 0 1;
+        padding: 0;
         border: none !important;
         tint: transparent;
-        background: #f1f5f9 !important;
-        color: #334155 !important;
-        text-style: none;
+        background: $surface !important;
+        color: $text !important;
+        text-style: bold !important;
     }
     #btn-toggle-folds:hover,
     #btn-toggle-folds:focus {
-        background: #e2e8f0 !important;
-        color: #0f172a !important;
+        background: #2563eb !important;
+        color: #ffffff !important;
     }
     #transcript-scroll {
         height: 1fr;
@@ -107,7 +114,7 @@ class InnerCoordinatorConsole(App[None]):
         padding: 0;
     }
     .transcript-fold-row:hover {
-        background: #f8fafc;
+        background: $surface;
     }
     #pending-echo-block {
         width: 1fr;
@@ -117,14 +124,14 @@ class InnerCoordinatorConsole(App[None]):
     #composer-bar {
         height: 3;
         padding: 1 2 0 2;
-        border-top: solid #e2e8f0;
+        border-top: solid #64748b;
         background: $background;
         align-vertical: middle;
     }
     #composer-prompt-mark {
         width: 2;
         height: 1;
-        color: #2563eb;
+        color: #2f6fed;
         text-style: bold;
     }
     #composer-input,
@@ -134,16 +141,16 @@ class InnerCoordinatorConsole(App[None]):
         min-height: 1;
         border: none !important;
         padding: 0 1;
-        background: #f1f5f9 !important;
-        color: #0f172a !important;
+        background: $surface !important;
+        color: $text !important;
         text-style: none;
     }
     #composer-input:focus {
-        background: #eff6ff !important;
-        color: #1e3a8a !important;
+        background: $panel !important;
+        color: $text !important;
     }
     #composer-input > .input--placeholder {
-        color: #64748b !important;
+        color: $text-muted !important;
     }
     #composer-input > .input--cursor {
         background: #2563eb !important;
@@ -153,33 +160,59 @@ class InnerCoordinatorConsole(App[None]):
     #btn-send-prompt:hover,
     #btn-send-prompt:focus,
     #btn-send-prompt.-active {
+        width: auto;
+        min-width: 0;
         height: 1;
         min-height: 1;
-        min-width: 8;
         margin-left: 1;
-        padding: 0 2;
+        padding: 0;
         border: none !important;
         tint: transparent;
         background: #2563eb !important;
         color: #ffffff !important;
-        text-style: bold;
+        text-style: bold !important;
     }
     #btn-send-prompt:hover,
     #btn-send-prompt:focus {
         background: #1d4ed8 !important;
     }
-    #btn-send-prompt:disabled {
-        background: #e2e8f0 !important;
-        color: #94a3b8 !important;
+    Screen *:disabled, Screen *:disabled:can-focus {
+        opacity: 1 !important;
+        text-opacity: 1 !important;
+    }
+    #composer-input:disabled,
+    #composer-input:disabled:hover {
+        background: $surface !important;
+        color: $text-disabled !important;
+    }
+    #btn-send-prompt:disabled,
+    #btn-send-prompt:disabled:hover,
+    #btn-send-prompt:disabled:focus {
+        width: auto;
+        min-width: 0;
+        height: 1;
+        min-height: 1;
+        margin-left: 1;
+        padding: 0;
+        border: none !important;
+        tint: transparent;
+        background: $surface !important;
+        color: $text-disabled !important;
+        text-style: dim !important;
     }
     """
 
     def __init__(self, session_directory: Path) -> None:
         """Initialize the console bound to `session_directory`."""
-        super().__init__(ansi_color=True)
-        self.theme = "ansi-dark"
+        resolved_session_dir = session_directory.resolve()
+        ansi_color, theme_name = resolve_tui_theme_config(resolved_session_dir)
+        super().__init__(ansi_color=ansi_color)
+        install_forersi_ansi_themes(self)
+        if theme_name in self.available_themes:
+            self.theme = theme_name
+        set_active_syntax_light_theme(not self.current_theme.dark)
         self.animation_level = "none"
-        self.session_directory = session_directory.resolve()
+        self.session_directory = resolved_session_dir
         self.display_session_name = WorkflowRunner.display_session_name(self.session_directory)
         self.language: UiLanguage = read_ui_language(ui_language_path())
         self.last_render_signature: tuple[object, ...] | None = None
@@ -209,7 +242,7 @@ class InnerCoordinatorConsole(App[None]):
             with Horizontal(id="console-header-bar"):
                 yield Static("", id="console-header-title", markup=False)
                 yield Button(
-                    "展开详情" if is_zh else "Expand all",
+                    Text("[展开详情]" if is_zh else "[Expand all]"),
                     id="btn-toggle-folds",
                 )
             with VerticalScroll(id="transcript-scroll"):
@@ -218,7 +251,7 @@ class InnerCoordinatorConsole(App[None]):
             with Horizontal(id="composer-bar"):
                 yield Static("› ", id="composer-prompt-mark", markup=False)
                 yield Input(placeholder=placeholder, id="composer-input")
-                yield Button("发送" if is_zh else "Send", id="btn-send-prompt")
+                yield Button(Text("[发送]" if is_zh else "[Send]"), id="btn-send-prompt")
 
     async def on_mount(self) -> None:
         """Perform the initial transcript render, focus the composer, and poll disk updates."""
@@ -269,10 +302,14 @@ class InnerCoordinatorConsole(App[None]):
         all_open = bool(self.known_fold_ids) and len(self.expanded_fold_ids) >= len(
             self.known_fold_ids
         )
-        if self.is_zh:
-            toggle_button.label = "折叠详情" if all_open else "展开详情"
-        else:
-            toggle_button.label = "Collapse all" if all_open else "Expand all"
+        next_toggle_label = (
+            ("[折叠详情]" if all_open else "[展开详情]")
+            if self.is_zh
+            else ("[Collapse all]" if all_open else "[Expand all]")
+        )
+        if str(toggle_button.label) != next_toggle_label:
+            toggle_button.label = Text(next_toggle_label)
+            toggle_button.refresh(layout=True)
 
     def toggle_fold(self, fold_id: int) -> None:
         """Toggle a single `TranscriptFoldRow` in place without rebuilding the scroll container."""
@@ -398,6 +435,11 @@ class InnerCoordinatorConsole(App[None]):
     async def refresh_transcript(self, *, initial: bool = False) -> None:
         """Re-render the saved/live Coordinator transcript whenever disk state or language changes."""
         self.language = read_ui_language(ui_language_path())
+        _, desired_theme = resolve_tui_theme_config(self.session_directory)
+        if desired_theme != self.theme and desired_theme in self.available_themes:
+            self.theme = desired_theme
+            set_active_syntax_light_theme(not self.current_theme.dark)
+            self.last_rendered_body = None
         agent_state, model_badge, session_live = self.read_coordinator_status()
         file_mtimes = self.collect_coordinator_file_mtimes()
         if (
@@ -410,6 +452,7 @@ class InnerCoordinatorConsole(App[None]):
 
         render_signature: tuple[object, ...] = (
             self.language,
+            self.theme,
             self.display_session_name,
             agent_state,
             model_badge,
@@ -446,7 +489,11 @@ class InnerCoordinatorConsole(App[None]):
 
         send_button = self.query_one("#btn-send-prompt", Button)
         prompt_input = self.query_one("#composer-input", Input)
-        send_button.label = "发送" if is_zh else "Send"
+        next_send_label = "[发送]" if is_zh else "[Send]"
+        if str(send_button.label) != next_send_label:
+            send_button.label = Text(next_send_label)
+            send_button.refresh(layout=True)
+        self.update_fold_button_label()
         prompt_input.placeholder = self.composer_placeholder()
         send_button.disabled = not session_live
         prompt_input.disabled = not session_live
@@ -471,6 +518,7 @@ class InnerCoordinatorConsole(App[None]):
             self.clear_pending_echoes()
             self.last_render_signature = (
                 self.language,
+                self.theme,
                 self.display_session_name,
                 agent_state,
                 model_badge,

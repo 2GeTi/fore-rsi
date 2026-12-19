@@ -20,10 +20,10 @@ from time import time
 from typing import ClassVar
 
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, ItemGrid, Vertical, VerticalScroll
+from textual.containers import Container, Horizontal, ItemGrid, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
@@ -138,282 +138,321 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         Binding("b", "cancel", "Cancel", show=False),
     ]
 
-    DEFAULT_CSS = """
+    CSS = """
     BudgetHarnessModal {
         align: center middle;
         background: transparent;
-    }
-    #budget-dialog {
-        width: 116;
-        max-width: 98%;
-        height: auto;
-        max-height: 92%;
-        background: $background;
-        color: $text;
-        border: round #cbd5e1;
-        padding: 1 2;
-    }
-    #budget-title-row {
-        height: 1;
-        margin-bottom: 1;
-        align-vertical: middle;
-    }
-    #budget-title {
-        width: 1fr;
-        min-width: 0;
-        overflow: hidden;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-        text-style: bold;
-    }
-    #budget-banner {
-        margin-bottom: 1;
-    }
-    #budget-scroll {
-        height: auto;
-        max-height: 36;
-    }
-    .section-header-row {
-        height: 1;
-        margin-top: 1;
-        margin-bottom: 1;
-        align-vertical: middle;
-    }
-    .section-title {
-        width: 1fr;
-        min-width: 0;
-        overflow: hidden;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-        text-style: bold;
-    }
-    .field-row {
-        height: 1;
-        margin-bottom: 1;
-        align-vertical: middle;
-    }
-    .account-row {
-        height: 1;
-        margin-bottom: 1;
-        align-vertical: middle;
-    }
-    .profile-row {
-        height: auto;
-        margin-bottom: 1;
-    }
-    .account-provider {
-        width: 22;
-        min-width: 0;
-        overflow: hidden;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-        height: 1;
-        text-style: bold;
-        content-align: left middle;
-    }
-    .account-status {
-        width: 1fr;
-        min-width: 0;
-        height: 1;
-        overflow: hidden;
-        content-align: left middle;
-    }
-    .field-label {
-        width: 16;
-        color: $text-muted;
-        content-align: left middle;
-        height: 1;
-    }
-    .cap-row {
-        height: 1;
-        margin-bottom: 1;
-        align-vertical: middle;
-    }
-    .cap-label {
-        width: 26;
-        color: $text-muted;
-        height: 1;
-        content-align: left middle;
-    }
-    .account-quota {
-        display: none;
-        margin: 0 0 1 2;
-    }
 
-    #per-backend-caps-box {
-        height: auto;
-        margin-bottom: 1;
-    }
-    BudgetHarnessModal Input,
-    BudgetHarnessModal Input:hover,
-    BudgetHarnessModal Input:focus,
-    BudgetHarnessModal Input.-invalid,
-    BudgetHarnessModal Input.-invalid:focus {
-        height: 1;
-        min-height: 1;
-        border: none !important;
-        padding: 0 1;
-        background: #f1f5f9 !important;
-        color: #0f172a !important;
-        text-style: none;
-    }
-    BudgetHarnessModal Input:hover {
-        background: #e2e8f0 !important;
-        color: #0f172a !important;
-    }
-    BudgetHarnessModal Input:focus,
-    BudgetHarnessModal Input.-invalid:focus {
-        background: #dbeafe !important;
-        color: #1e3a8a !important;
-        text-style: bold;
-    }
-    BudgetHarnessModal Input > .input--placeholder {
-        color: #64748b !important;
-    }
-    BudgetHarnessModal Button,
-    BudgetHarnessModal Button:hover,
-    BudgetHarnessModal Button:focus,
-    BudgetHarnessModal Button.-active,
-    BudgetHarnessModal Button.-default,
-    BudgetHarnessModal Button:disabled {
-        height: 1;
-        min-height: 1;
-        border: none !important;
-        tint: transparent;
-    }
-    .compact-input {
-        width: 18;
-    }
-    .harness-input {
-        width: 16;
-        margin-right: 1;
-    }
-    .role-input {
-        width: 1fr;
-    }
-    .role-count {
-        width: 4;
-        height: 1;
-        content-align: center middle;
-        color: #1e3a8a;
-        text-style: bold;
-    }
-    .quick-btn {
-        min-width: 6;
-        padding: 0 1;
-        margin-left: 1;
-        background: #f1f5f9 !important;
-        color: #334155 !important;
-        text-style: none;
-    }
-    .quick-btn:hover,
-    .quick-btn:focus,
-    .quick-btn.-active {
-        background: #dbeafe !important;
-        color: #1d4ed8 !important;
-        text-style: bold;
-    }
-    .step-btn {
-        width: 3;
-        min-width: 3;
-        padding: 0;
-        margin-left: 1;
-        background: #f1f5f9 !important;
-        color: #334155 !important;
-        text-style: bold;
-    }
-    .step-btn:hover,
-    .step-btn:focus,
-    .step-btn.-active {
-        background: #dbeafe !important;
-        color: #1d4ed8 !important;
-    }
-    .login-btn {
-        width: 10;
-        min-width: 10;
-        padding: 0 1;
-        margin-left: 1;
-        background: #eff6ff !important;
-        color: #1d4ed8 !important;
-        text-style: bold;
-    }
-    .login-btn:hover,
-    .login-btn:focus,
-    .login-btn.-active {
-        background: #2563eb !important;
-        color: #ffffff !important;
-    }
-    .logout-slot {
-        width: 10;
-        min-width: 10;
-        padding: 0 1;
-        margin-left: 1;
-        background: #f1f5f9 !important;
-        color: #475569 !important;
-    }
-    .logout-slot:hover,
-    .logout-slot:focus,
-    .logout-slot.-active {
-        background: #fee2e2 !important;
-        color: #be123c !important;
-        text-style: bold;
-    }
-    .logout-spacer {
-        width: 10;
-        min-width: 10;
-        height: 1;
-        margin-left: 1;
-    }
-    #budget-error {
-        color: #e11d48;
-        height: auto;
-    }
-    #budget-footer {
-        height: 1;
-        margin-top: 1;
-        align-horizontal: right;
-    }
-    #budget-footer > Button {
-        margin-left: 1;
-        height: 1;
-        padding: 0 2;
-        border: none !important;
-    }
-    #btn-save-resume,
-    #btn-save-live {
-        background: #2563eb !important;
-        color: #ffffff !important;
-        text-style: bold;
-    }
-    #btn-save-resume:hover,
-    #btn-save-resume:focus,
-    #btn-save-resume.-active,
-    #btn-save-live:hover,
-    #btn-save-live:focus,
-    #btn-save-live.-active {
-        background: #1d4ed8 !important;
-        color: #ffffff !important;
-    }
-    #btn-save-only {
-        background: #f1f5f9 !important;
-        color: #1e293b !important;
-        text-style: bold;
-    }
-    #btn-save-only:hover,
-    #btn-save-only:focus,
-    #btn-save-only.-active {
-        background: #dbeafe !important;
-        color: #1d4ed8 !important;
-    }
-    #btn-cancel {
-        background: transparent !important;
-        color: #64748b !important;
-    }
-    #btn-cancel:hover,
-    #btn-cancel:focus,
-    #btn-cancel.-active {
-        background: #f1f5f9 !important;
-        color: #1e293b !important;
+        #budget-dialog {
+            width: 116;
+            max-width: 98%;
+            height: 90%;
+            max-height: 40;
+            background: $background;
+            color: $foreground;
+            border: round #64748b;
+            padding: 1 2;
+        }
+        #budget-title-row {
+            height: 1;
+            margin-bottom: 1;
+            align-vertical: middle;
+        }
+        #budget-title {
+            width: 1fr;
+            min-width: 0;
+            overflow: hidden;
+            text-wrap: nowrap;
+            text-overflow: ellipsis;
+            text-style: bold;
+        }
+        #budget-banner {
+            margin-bottom: 1;
+        }
+        #budget-scroll {
+            height: 1fr;
+        }
+        .section-header-row {
+            height: 1;
+            margin-top: 1;
+            margin-bottom: 1;
+            align-vertical: middle;
+        }
+        .section-title {
+            width: 1fr;
+            min-width: 0;
+            overflow: hidden;
+            text-wrap: nowrap;
+            text-overflow: ellipsis;
+            text-style: bold;
+        }
+        .field-row {
+            height: 1;
+            margin-bottom: 1;
+            align-vertical: middle;
+        }
+        .account-row {
+            height: 1;
+            margin-bottom: 1;
+            align-vertical: middle;
+        }
+        .profile-row {
+            height: auto;
+            margin-bottom: 1;
+        }
+        .account-provider {
+            width: 22;
+            min-width: 0;
+            overflow: hidden;
+            text-wrap: nowrap;
+            text-overflow: ellipsis;
+            height: 1;
+            text-style: bold;
+            content-align: left middle;
+        }
+        .account-status {
+            width: 1fr;
+            min-width: 0;
+            height: 1;
+            overflow: hidden;
+            content-align: left middle;
+        }
+        .field-label {
+            width: 19;
+            color: $text-muted;
+            content-align: left middle;
+            height: 1;
+        }
+        .cap-row {
+            height: 1;
+            margin-bottom: 1;
+            align-vertical: middle;
+        }
+        .cap-label {
+            width: 26;
+            color: $text-muted;
+            height: 1;
+            content-align: left middle;
+        }
+        .account-quota {
+            display: none;
+            margin: 0 0 1 2;
+        }
+
+        #per-backend-caps-box {
+            height: auto;
+            margin-bottom: 1;
+        }
+        Input,
+        Input:hover,
+        Input:focus,
+        Input.-invalid,
+        Input.-invalid:focus {
+            height: 1;
+            min-height: 1;
+            border: none !important;
+            padding: 0 1;
+            background: $surface !important;
+            color: $foreground !important;
+            text-style: none;
+        }
+        Input:focus,
+        Input.-invalid:focus {
+            background: $panel !important;
+            color: $foreground !important;
+            text-style: bold;
+        }
+        Input > .input--placeholder {
+            color: $text-muted !important;
+        }
+        Input > .input--cursor {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        Button {
+            width: auto;
+            min-width: 0;
+            padding: 0;
+        }
+        Button,
+        Button:hover,
+        Button:focus,
+        Button.-active,
+        Button.-default {
+            height: 1;
+            min-height: 1;
+            border: none !important;
+            tint: transparent;
+            text-style: bold !important;
+        }
+        *:disabled,
+        *:disabled:can-focus {
+            opacity: 1 !important;
+            text-opacity: 1 !important;
+        }
+        #preset-bar {
+            layout: horizontal;
+            height: auto;
+            margin-bottom: 1;
+        }
+        #preset-bar.-stacked {
+            layout: vertical;
+        }
+        .preset-cluster {
+            width: auto;
+            height: 1;
+        }
+        #preset-bar.-stacked > #preset-aux-row {
+            margin-top: 1;
+        }
+        .preset-btn {
+            margin-right: 1;
+            background: $surface !important;
+            color: $foreground !important;
+        }
+        .preset-btn:hover,
+        .preset-btn:focus,
+        .preset-btn.-active {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        .compact-input {
+            width: 18;
+        }
+        .harness-input {
+            width: 16;
+            margin-right: 1;
+        }
+        .role-input {
+            width: 1fr;
+        }
+        .role-count {
+            width: 4;
+            height: 1;
+            content-align: center middle;
+            color: #2f6fed;
+            text-style: bold;
+        }
+        .quick-btn {
+            margin-left: 1;
+            background: $surface !important;
+            color: $foreground !important;
+        }
+        .quick-btn:hover,
+        .quick-btn:focus,
+        .quick-btn.-active {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        .step-btn {
+            width: 5;
+            min-width: 5;
+            margin-left: 1;
+            background: $surface !important;
+            color: $foreground !important;
+        }
+        .step-btn:hover,
+        .step-btn:focus,
+        .step-btn.-active {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        .login-btn {
+            width: 12;
+            min-width: 12;
+            margin-left: 1;
+            background: $surface !important;
+            color: #2f6fed !important;
+        }
+        .login-btn:hover,
+        .login-btn:focus,
+        .login-btn.-active {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        .logout-slot {
+            width: 12;
+            min-width: 12;
+            margin-left: 1;
+            background: $surface !important;
+            color: $text-muted !important;
+        }
+        .logout-slot:hover,
+        .logout-slot:focus,
+        .logout-slot.-active {
+            background: #e11d48 !important;
+            color: #ffffff !important;
+        }
+        .logout-spacer {
+            width: 12;
+            min-width: 12;
+            height: 1;
+            margin-left: 1;
+        }
+        #budget-error {
+            color: #e11d48;
+            height: auto;
+        }
+        #budget-footer {
+            height: 1;
+            margin-top: 1;
+            align-horizontal: right;
+        }
+        #budget-footer > Button {
+            margin-left: 1;
+            height: 1;
+            padding: 0 1;
+            border: none !important;
+        }
+        #btn-save-resume,
+        #btn-save-live {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        #btn-save-resume:hover,
+        #btn-save-resume:focus,
+        #btn-save-resume.-active,
+        #btn-save-live:hover,
+        #btn-save-live:focus,
+        #btn-save-live.-active {
+            background: #1d4ed8 !important;
+            color: #ffffff !important;
+        }
+        #btn-save-only {
+            background: $panel !important;
+            color: $foreground !important;
+        }
+        #btn-save-only:hover,
+        #btn-save-only:focus,
+        #btn-save-only.-active {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        #btn-cancel {
+            background: $surface !important;
+            color: $text-muted !important;
+        }
+        #btn-cancel:hover,
+        #btn-cancel:focus,
+        #btn-cancel.-active {
+            background: $panel !important;
+            color: $foreground !important;
+        }
+        Button:disabled,
+        Button:disabled:hover,
+        Button:disabled:focus,
+        Button:disabled.-active,
+        #budget-footer > Button:disabled,
+        #budget-footer > Button:disabled:hover,
+        #budget-footer > Button:disabled:focus {
+            height: 1;
+            min-height: 1;
+            border: none !important;
+            tint: transparent;
+            background: $surface !important;
+            color: $text-disabled !important;
+            text-style: dim !important;
+        }
     }
     """
 
@@ -523,8 +562,19 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         return status_text
 
     def on_mount(self) -> None:
-        """Consult the quota cache only when this panel is opened."""
+        """Consult the quota cache only when this panel is opened and fit preset rows."""
+        self.sync_preset_bar_layout()
         self.query_subscription_quota()
+
+    def on_resize(self, event: events.Resize) -> None:
+        """Stack role-preset button clusters cleanly on narrow panes (`width < 98`)."""
+        self.sync_preset_bar_layout(event.size.width)
+
+    def sync_preset_bar_layout(self, viewport_width: int | None = None) -> None:
+        """Keep all 7 role-preset buttons on 1 row when wide (`>= 98`) and 2 unclipped rows when narrow."""
+        width = viewport_width if viewport_width is not None else self.size.width
+        with suppress(Exception):
+            self.query_one("#preset-bar", Container).set_class(width < 98, "-stacked")
 
     def query_subscription_quota(self, *, force: bool = False) -> None:
         """Include signed-in alternatives even before the first task revision."""
@@ -574,11 +624,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         label.update(Text(text or ("额度未知" if self.is_zh else "Quota unknown")))
         label.display = True
 
-    def caps_toggle_label(self) -> str:
-        """Return the localized label for the collapsible per-backend cap section toggle."""
+    def caps_toggle_label(self) -> Text:
+        """Return the localized `[...]` label for the collapsible per-backend cap section toggle."""
         if self.is_zh:
-            return "− 收起分项限额" if self.caps_expanded else "+ 分项限额"
-        return "− Hide per-backend caps" if self.caps_expanded else "+ Per-backend caps"
+            return Text("[− 收起分项限额]" if self.caps_expanded else "[+ 分项限额]")
+        return Text("[− Hide per-backend caps]" if self.caps_expanded else "[+ Per-backend caps]")
 
     def compose(self) -> ComposeResult:
         """Build the centered account, multi-subscription, role allocation, and budget dialog."""
@@ -609,9 +659,13 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             else f"⇄ Child {alternate_label}"
                         )
                     )
-                    yield Button(switch_label, id="btn-switch-target-session", classes="quick-btn")
+                    yield Button(
+                        Text(f"[{switch_label}]"),
+                        id="btn-switch-target-session",
+                        classes="quick-btn",
+                    )
                 yield Button(
-                    "↻ 刷新状态" if is_zh else "↻ Refresh",
+                    Text("[↻ 刷新状态]" if is_zh else "[↻ Refresh]"),
                     id="btn-refresh-auth",
                     classes="quick-btn",
                 )
@@ -656,12 +710,12 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                 for harness_key in ALL_HARNESS_KEYS:
                     account_status = self.account_statuses[harness_key]
                     login_label = (
-                        ("换号" if account_status.signed_in else "登录")
+                        ("[换号]" if account_status.signed_in else "[登录]")
                         if is_zh
-                        else ("Switch" if account_status.signed_in else "Sign in")
+                        else ("[Switch]" if account_status.signed_in else "[Sign in]")
                     )
                     logout_button = Button(
-                        "退出" if is_zh else "Sign out",
+                        Text("[退出]" if is_zh else "[Sign out]"),
                         id=f"btn-logout-{harness_key}",
                         classes="logout-slot",
                     )
@@ -684,14 +738,14 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                         )
                         if harness_key in FILE_PROFILE_HARNESSES:
                             save_profile_button = Button(
-                                "存为备选号" if is_zh else "Save profile",
+                                Text("[存为备选号]" if is_zh else "[Save profile]"),
                                 id=f"btn-saveprof-{harness_key}",
                                 classes="quick-btn",
                             )
                             save_profile_button.display = account_status.signed_in
                             yield save_profile_button
                         yield Button(
-                            login_label,
+                            Text(login_label),
                             id=f"btn-login-{harness_key}",
                             classes="login-btn",
                         )
@@ -748,42 +802,44 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             "2. 角色并发与模型" if is_zh else "2. Role concurrency & models",
                             classes="section-title",
                         )
-                    with Horizontal(classes="field-row"):
-                        yield Button(
-                            "用 agy" if is_zh else "Use agy",
-                            id="preset-switch-agy",
-                            classes="quick-btn",
-                        )
-                        yield Button(
-                            "1C+Neon",
-                            id="preset-agy-hybrid",
-                            classes="quick-btn",
-                        )
-                        yield Button(
-                            "用 Codex" if is_zh else "Use Codex",
-                            id="preset-switch-codex",
-                            classes="quick-btn",
-                        )
-                        yield Button(
-                            "用 Claude" if is_zh else "Use Claude",
-                            id="preset-switch-claude",
-                            classes="quick-btn",
-                        )
-                        yield Button(
-                            "+Codex",
-                            id="quick-standby-codex",
-                            classes="quick-btn",
-                        )
-                        yield Button(
-                            "+Claude",
-                            id="quick-standby-claude",
-                            classes="quick-btn",
-                        )
-                        yield Button(
-                            "清 x0" if is_zh else "Drop x0",
-                            id="quick-prune-zero",
-                            classes="quick-btn",
-                        )
+                    with Container(id="preset-bar"):
+                        with Horizontal(id="preset-primary-row", classes="preset-cluster"):
+                            yield Button(
+                                Text("[用 agy]" if is_zh else "[Use agy]"),
+                                id="preset-switch-agy",
+                                classes="preset-btn",
+                            )
+                            yield Button(
+                                Text("[1C+Neon]"),
+                                id="preset-agy-hybrid",
+                                classes="preset-btn",
+                            )
+                            yield Button(
+                                Text("[用 Codex]" if is_zh else "[Use Codex]"),
+                                id="preset-switch-codex",
+                                classes="preset-btn",
+                            )
+                            yield Button(
+                                Text("[用 Claude]" if is_zh else "[Use Claude]"),
+                                id="preset-switch-claude",
+                                classes="preset-btn",
+                            )
+                        with Horizontal(id="preset-aux-row", classes="preset-cluster"):
+                            yield Button(
+                                Text("[+Codex]"),
+                                id="quick-standby-codex",
+                                classes="preset-btn",
+                            )
+                            yield Button(
+                                Text("[+Claude]"),
+                                id="quick-standby-claude",
+                                classes="preset-btn",
+                            )
+                            yield Button(
+                                Text("[清 x0]" if is_zh else "[Drop x0]"),
+                                id="quick-prune-zero",
+                                classes="preset-btn",
+                            )
 
                     for role_index, role_name in enumerate(self.role_keys):
                         allocations = submission.agent_team.roles[role_name]
@@ -798,13 +854,17 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                                 id=f"in-role-{role_index}",
                                 classes="role-input",
                             )
-                            yield Button("−", id=f"role-dec-{role_index}", classes="step-btn")
+                            yield Button(
+                                Text("[−]"), id=f"role-dec-{role_index}", classes="step-btn"
+                            )
                             yield Static(
                                 count_active_role_slots(allocations),
                                 id=f"role-count-{role_index}",
                                 classes="role-count",
                             )
-                            yield Button("+", id=f"role-inc-{role_index}", classes="step-btn")
+                            yield Button(
+                                Text("[+]"), id=f"role-inc-{role_index}", classes="step-btn"
+                            )
 
                     constraints = submission.constraints
                     total_usage = self.usage_summary.total
@@ -832,10 +892,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             id="in-time-budget",
                             classes="compact-input",
                         )
-                        yield Button("+2h", id="bump-time-2h", classes="quick-btn")
-                        yield Button("+6h", id="bump-time-6h", classes="quick-btn")
+                        yield Button(Text("[+2h]"), id="bump-time-2h", classes="quick-btn")
+                        yield Button(Text("[+6h]"), id="bump-time-6h", classes="quick-btn")
                         yield Button(
-                            "不限" if is_zh else "None",
+                            Text("[不限]" if is_zh else "[None]"),
                             id="clear-time",
                             classes="quick-btn",
                         )
@@ -853,10 +913,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             id="in-cost-budget",
                             classes="compact-input",
                         )
-                        yield Button("+$200", id="bump-cost-200", classes="quick-btn")
-                        yield Button("+$500", id="bump-cost-500", classes="quick-btn")
+                        yield Button(Text("[+$200]"), id="bump-cost-200", classes="quick-btn")
+                        yield Button(Text("[+$500]"), id="bump-cost-500", classes="quick-btn")
                         yield Button(
-                            "不限" if is_zh else "None",
+                            Text("[不限]" if is_zh else "[None]"),
                             id="clear-cost",
                             classes="quick-btn",
                         )
@@ -872,10 +932,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             id="in-token-budget",
                             classes="compact-input",
                         )
-                        yield Button("+500M", id="bump-token-500m", classes="quick-btn")
-                        yield Button("+2B", id="bump-token-2b", classes="quick-btn")
+                        yield Button(Text("[+500M]"), id="bump-token-500m", classes="quick-btn")
+                        yield Button(Text("[+2B]"), id="bump-token-2b", classes="quick-btn")
                         yield Button(
-                            "不限" if is_zh else "None",
+                            Text("[不限]" if is_zh else "[None]"),
                             id="clear-token",
                             classes="quick-btn",
                         )
@@ -894,18 +954,24 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             yield Static("", id="budget-error")
             with Horizontal(id="budget-footer"):
                 if self.latest_revision is None:
-                    yield Button("关闭 (Esc)" if is_zh else "Close (Esc)", id="btn-cancel")
+                    yield Button(
+                        Text("[关闭 (Esc)]" if is_zh else "[Close (Esc)]"), id="btn-cancel"
+                    )
                 else:
-                    yield Button("取消 (Esc)" if is_zh else "Cancel (Esc)", id="btn-cancel")
+                    yield Button(
+                        Text("[取消 (Esc)]" if is_zh else "[Cancel (Esc)]"), id="btn-cancel"
+                    )
                     if self.workflow_state == WorkflowState.RUNNING:
                         yield Button(
-                            "保存并热生效" if is_zh else "Save & Apply Live",
+                            Text("[保存并热生效]" if is_zh else "[Save & Apply Live]"),
                             id="btn-save-live",
                         )
                     else:
-                        yield Button("仅保存" if is_zh else "Save Only", id="btn-save-only")
                         yield Button(
-                            "▶ 保存并恢复运行" if is_zh else "▶ Save & Resume",
+                            Text("[仅保存]" if is_zh else "[Save Only]"), id="btn-save-only"
+                        )
+                        yield Button(
+                            Text("[▶ 保存并恢复运行]" if is_zh else "[▶ Save & Resume]"),
                             id="btn-save-resume",
                         )
 
@@ -1196,10 +1262,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             self.query_one(f"#acct-head-{harness_key}", Static).update(
                 self.render_account_status(harness_key)
             )
-            self.query_one(f"#btn-login-{harness_key}", Button).label = (
-                ("换号" if account_status.signed_in else "登录")
+            self.query_one(f"#btn-login-{harness_key}", Button).label = Text(
+                ("[换号]" if account_status.signed_in else "[登录]")
                 if is_zh
-                else ("Switch" if account_status.signed_in else "Sign in")
+                else ("[Switch]" if account_status.signed_in else "[Sign in]")
             )
             self.query_one(f"#btn-logout-{harness_key}", Button).display = account_status.signed_in
             self.query_one(
@@ -1408,11 +1474,11 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         )
         self.query_one("#budget-error", Static).update(error_message)
 
-    def auto_resume_toggle_label(self) -> str:
-        """Render the current state of the rolling-quota reset auto-resume toggle button."""
+    def auto_resume_toggle_label(self) -> Text:
+        """Render the current `[...]` state of the rolling-quota reset auto-resume toggle button."""
         if self.is_zh:
-            return "✓ 已开启" if self.auto_resume_on_quota else "○ 已关闭"
-        return "✓ Enabled" if self.auto_resume_on_quota else "○ Disabled"
+            return Text("[✓ 已开启]" if self.auto_resume_on_quota else "[○ 已关闭]")
+        return Text("[✓ Enabled]" if self.auto_resume_on_quota else "[○ Disabled]")
 
     def bump_time_hours(self, delta_hours: float) -> None:
         """Increase the session time limit input by `delta_hours` above elapsed time."""
@@ -1693,9 +1759,9 @@ class SavedProfileButton(Button):
     """Keep the selected profile independent of Textual identifiers and label markup."""
 
     def __init__(self, profile: SavedAccountProfile) -> None:
-        label = Text(f"⇄ {mask_email_short(profile.label)}")
+        label = Text(f"[⇄ {mask_email_short(profile.label)}]")
         super().__init__(label, classes="quick-btn")
-        self.column_width = label.cell_len + 3  # Horizontal padding and left margin.
+        self.column_width = label.cell_len + 2
         self.profile = profile
 
 

@@ -83,17 +83,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static LAST_SSH_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
         const { std::cell::RefCell::new(None) };
+    static LAST_LIGHT_SIGNAL: std::cell::RefCell<Option<(String, bool)>> =
+        const { std::cell::RefCell::new(None) };
     static CACHED_OVERLAY_JSON: std::cell::RefCell<Option<CachedOverlaySpec>> =
         const { std::cell::RefCell::new(None) };
     static CACHED_CHART_PNGS: std::cell::RefCell<std::collections::HashMap<String, CachedChartPng>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Sync `.client-kitty` / `.client-ssh` capability markers and return active `Work progress` chart PNG placements.
+/// Sync `.client-kitty` / `.client-ssh` / `.client-light` markers and return active `Work progress` chart PNG placements.
 pub(in crate::client::shell) fn sync_and_collect_chart_placements(
     snapshot: Option<&ClientShellSnapshot>,
     pane_surface: Rect,
     kitty_active: bool,
+    light_theme: bool,
 ) -> Vec<crate::kitty_graphics::surface::ChromeGraphicPlacement> {
     let Some(snap) = snapshot else {
         return Vec::new();
@@ -118,6 +121,16 @@ pub(in crate::client::shell) fn sync_and_collect_chart_placements(
         if guard.as_ref() != Some(&desired) {
             let payload = if kitty_active { b"1\n" } else { b"0\n" };
             if write_runtime_request(root_dir.as_ref(), ".client-kitty", payload).is_ok() {
+                *guard = Some(desired);
+            }
+        }
+    });
+    LAST_LIGHT_SIGNAL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let desired = (root_dir.as_ref().to_owned(), light_theme);
+        if guard.as_ref() != Some(&desired) {
+            let payload = if light_theme { b"1\n" } else { b"0\n" };
+            if write_runtime_request(root_dir.as_ref(), ".client-light", payload).is_ok() {
                 *guard = Some(desired);
             }
         }

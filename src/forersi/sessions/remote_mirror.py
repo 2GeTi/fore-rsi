@@ -68,6 +68,7 @@ MAX_PROTOCOL_FRAME_BYTES = 134_217_728
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         ".client-kitty",
+        ".client-light",
         ".client-ssh",
         ".charts-overlay.json",
         ".host-location.json",

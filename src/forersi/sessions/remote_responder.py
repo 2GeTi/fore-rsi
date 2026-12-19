@@ -99,6 +99,7 @@ EXCLUDED_DIRECTORY_NAMES: frozenset[str] = frozenset(
 EXCLUDED_FILE_NAMES: frozenset[str] = frozenset(
     {
         ".client-kitty",
+        ".client-light",
         ".client-ssh",
         ".charts-overlay.json",
         ".host-location.json",

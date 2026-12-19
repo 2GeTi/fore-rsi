@@ -8,7 +8,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from rich.console import Group, RenderableType
-from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
@@ -29,6 +28,7 @@ from .detail_widgets import (
     TABLE_MAX_WIDTH,
     MaxWidthBlock,
     display_cell_len,
+    format_action_button,
 )
 from .i18n import (
     COLOR_AMBER,
@@ -177,14 +177,9 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
         kpi_pills.append(host_pill)
 
     if kpi_pills:
-        cfg_pill = Text(no_wrap=True)
-        cfg_pill.append(
+        cfg_pill = format_action_button(
             f"⚙ {app.tr('Models & budgets')} (b)",
-            style=Style(
-                color=COLOR_BLUE,
-                bold=True,
-                meta={"@click": "app.open_budget_settings"},
-            ),
+            action="app.open_budget_settings",
         )
         kpi_pills.append(cfg_pill)
         max_kpi_width = min(TABLE_MAX_WIDTH, details.available_content_width())

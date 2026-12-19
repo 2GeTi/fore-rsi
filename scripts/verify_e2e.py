@@ -106,6 +106,7 @@ async def verify_end_to_end(
     await verify_git_native_lineage_and_workspace_lifecycle()
     await verify_subworkflow_sidecar_invocation()
     await verify_lineage_unshackling_and_stage_pacing()
+    await verify_tui_button_affordances_and_dark_contrast()
 
     session_name = "e2e-session"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -28394,7 +28395,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await pilot.pause()
         canvas_75 = str(graph.canvas_surface.render())
         if (
-            str(zoom_reset.label) != "75%"
+            str(zoom_reset.label) != "[75%]"
             or "(+25%)" not in canvas_75
             or "explorer-1 · claude" not in canvas_75
             or "#1 #2" not in canvas_75
@@ -28407,7 +28408,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await pilot.pause()
         canvas_50 = str(graph.canvas_surface.render())
         if (
-            str(zoom_reset.label) != "50%"
+            str(zoom_reset.label) != "[50%]"
             or not zoom_out.disabled
             or graph.canvas_width >= original_width
             or graph.canvas_height >= original_height
@@ -28507,7 +28508,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         await pilot.press("plus", "equals_sign")
         await pilot.pause()
         if (
-            str(zoom_reset.label) != "150%"
+            str(zoom_reset.label) != "[150%]"
             or not zoom_in.disabled
             or graph.canvas_width <= original_width
             or graph.canvas_height <= original_height
@@ -28570,7 +28571,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         await pilot.press("0")
         await pilot.pause()
-        if str(zoom_reset.label) != "100%" or str(graph.canvas_surface.render()) != canvas_text:
+        if str(zoom_reset.label) != "[100%]" or str(graph.canvas_surface.render()) != canvas_text:
             raise AssertionError("Expected reset to restore the default lineage layout.")
 
         import io
@@ -28710,9 +28711,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 raise AssertionError(
                     f"Clipped `BudgetHarnessModal` Input {inp.id!r} (content_size={inp.content_size})"
                 )
-        if "$surface" in app.screen.DEFAULT_CSS:
-            raise AssertionError("Expected light-safe `BudgetHarnessModal` CSS without `$surface`.")
+        if "$surface" not in app.screen.CSS:
+            raise AssertionError(
+                "Expected theme-adaptive `$surface` rules on `BudgetHarnessModal.CSS`."
+            )
         caps_btn = app.screen.query_one("#btn-toggle-backend-caps", TuiButton)
+        caps_btn.scroll_visible(animate=False)
+        await pilot.pause()
         await pilot.click(caps_btn)
         await pilot.pause()
         for inp in app.screen.query(TuiInput):
@@ -36260,14 +36265,14 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         ov_console = Console(file=io.StringIO(), width=130, record=True)
         ov_console.print(render_overview_view(app.details))
         ov_text = ov_console.export_text()
-        if "● Milestones chart  ○ Trajectory chart" not in ov_text:
+        if "[● Milestones chart]  [○ Trajectory chart]" not in ov_text:
             raise AssertionError(
                 f"Expected `Overview` chart-kind selector on non-Kitty terminal, got:\n{ov_text}"
             )
         app.action_set_chart_kind("search")
         ov_search_console = Console(file=io.StringIO(), width=130, record=True)
         ov_search_console.print(render_overview_view(app.details))
-        if "○ Milestones chart  ● Trajectory chart" not in ov_search_console.export_text():
+        if "[○ Milestones chart]  [● Trajectory chart]" not in ov_search_console.export_text():
             raise AssertionError("Expected `Overview` chart-kind selector to reflect `'search'`.")
         app.action_set_chart_kind("milestones")
 
@@ -36287,11 +36292,11 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             or app.graph.display
             or app.team_graph.display
             or graphs_h_charts != graphs_h_before
-            or "● Milestones" not in charts_text
-            or "○ Search trajectory" not in charts_text
-            or "X-axis Time · Step · Cost · Calls · Tokens · Compute" not in charts_text
+            or "[● Milestones]" not in charts_text
+            or "[○ Search trajectory]" not in charts_text
+            or "X-axis [Time] [Step] [Cost] [Calls] [Tokens] [Compute]" not in charts_text
             or "X-axis Auto" in charts_text
-            or "PNG ↗" not in charts_text
+            or "[PNG ↗]" not in charts_text
         ):
             raise AssertionError(
                 f"Expected Kitty `Progress charts` tab with 6 X-axes and kind toggle, got:\n{charts_text}"
@@ -36300,7 +36305,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         charts_zh_lines = str(app.charts_view.render()).splitlines()
         app.apply_language("en")
         if not any(
-            "横轴 时间 · 步次 · 费用 · 轮次 · Token · 算力" in ln for ln in charts_zh_lines
+            "横轴 [时间] [步次] [费用] [轮次] [Token] [算力]" in ln for ln in charts_zh_lines
         ) or any("自动" in ln for ln in charts_zh_lines):
             raise AssertionError(
                 f"Expected Chinese 6-axis toolbar without `自动`, got: {charts_zh_lines!r}"
@@ -45354,6 +45359,406 @@ async def verify_lineage_unshackling_and_stage_pacing() -> None:
                     f"Stagnation case {label!r}: expected {expected}, got {count}"
                 )
     finally:
+        remove_directory_tree(root, ignore_errors=True)
+
+
+async def verify_tui_button_affordances_and_dark_contrast() -> None:
+    """Verify bracketed pill button affordances, responsive layout, and dark-theme stylesheet parsing."""
+    from rich.style import Style
+    from textual.widgets import Button, Input, Static
+
+    from forersi.config import WorkflowConfig
+    from forersi.ui.tui.work_progress.app import WorkProgressApp
+    from forersi.ui.tui.work_progress.detail_widgets import format_action_button
+    from forersi.ui.tui.work_progress.inner_coordinator_console import InnerCoordinatorConsole
+    from forersi.utils.paths import remove_directory_tree, write_private_text
+    from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
+    from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.run_state import WorkflowState
+    from forersi.workflow_runtimes.task import (
+        AgentTeam,
+        ExperimentResources,
+        Resource,
+        Task,
+        TaskConstraints,
+        TaskSubmission,
+    )
+
+    pill = format_action_button("Open →", action="app.open_report")
+    if pill.plain != "[Open →]" or not all(
+        span.style is not None
+        and isinstance(span.style, Style)
+        and span.style.meta.get("@click") == "app.open_report"
+        for span in pill.spans
+    ):
+        raise AssertionError(f"Expected full-span `@click` metadata on `[Open →]`, got {pill!r}")
+
+    root = Path(tempfile.mkdtemp(prefix="frsi-tui-btns-")).resolve()
+    prev_theme = os.environ.get("TEXTUAL_THEME")
+    prev_colorfgbg = os.environ.get("COLORFGBG")
+    prev_xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    try:
+        async with asyncio.timeout(30.0):
+            os.environ["XDG_CONFIG_HOME"] = str(root / "xdg-config")
+            from forersi.ui.tui.work_progress.budget_modal import BudgetHarnessModal
+            from forersi.ui.tui.work_progress.charts_view import ProgressChartsView
+            from forersi.ui.tui.work_progress.detail_widgets import resolve_tui_theme_config
+
+            os.environ.pop("TEXTUAL_THEME", None)
+            os.environ.pop("COLORFGBG", None)
+            if resolve_tui_theme_config() != (True, "forersi-ansi-dark"):
+                raise AssertionError("Expected default theme config `(True, 'forersi-ansi-dark')`.")
+            os.environ["COLORFGBG"] = "0;15"
+            if resolve_tui_theme_config() != (True, "forersi-ansi-light"):
+                raise AssertionError(
+                    "Expected light-terminal `COLORFGBG=0;15` to pick `forersi-ansi-light`."
+                )
+            os.environ["TEXTUAL_THEME"] = "ansi-light"
+            if resolve_tui_theme_config() != (True, "forersi-ansi-light"):
+                raise AssertionError(
+                    "Expected `TEXTUAL_THEME=ansi-light` alias to pick `(True, 'forersi-ansi-light')`."
+                )
+            os.environ["TEXTUAL_THEME"] = "textual-light"
+            if resolve_tui_theme_config() != (False, "textual-light"):
+                raise AssertionError(
+                    "Expected `TEXTUAL_THEME=textual-light` to pick `(False, 'textual-light')`."
+                )
+            os.environ.pop("COLORFGBG", None)
+            os.environ.pop("TEXTUAL_THEME", None)
+
+            sess = root / "outputs" / "tui-affordance"
+            rt = sess / WorkflowConfig.RUNTIME_DIR_NAME
+            rt.mkdir(parents=True, exist_ok=True)
+            write_private_text(
+                rt / "workflow.json",
+                json.dumps(
+                    {
+                        "session_name": "tui-affordance",
+                        "workflow_name": "task-default",
+                        "state": WorkflowState.STOPPED.value,
+                        "stop_reason": "Model quota reached for gemini-4-carbon (Resets in 1h30m).",
+                        "entry_harness": "antigravity",
+                        "entry_model": "gemini-4-carbon",
+                    }
+                )
+                + "\n",
+            )
+            Task(sess).publish_task(
+                TaskSubmission(
+                    goal="Verify unmistakable bracketed button affordances across wide and narrow viewports. "
+                    * 4,
+                    constraints=TaskConstraints(
+                        common_constraints={},
+                        resources=Resource(
+                            deployment_resources={},
+                            experiment_resources=ExperimentResources(units={"gpu0": "1xGPU"}),
+                        ),
+                        stop_conditions=[],
+                        time_budget=7200,
+                        cost_budget=250.0,
+                    ),
+                    agent_team=AgentTeam(
+                        roles={
+                            "Explorer": [
+                                AgentAllocation(
+                                    harness="antigravity",
+                                    model="gemini-4-carbon",
+                                    effort="high",
+                                    quota=1,
+                                )
+                            ]
+                        },
+                        watchdog_interval_seconds=None,
+                        team_comments=[],
+                    ),
+                    environment_variables={},
+                    task_comments=[],
+                )
+            )
+            pool = ExplorationPool(sess)
+            pool.add(
+                ExplorationItem(
+                    name="Baseline",
+                    description="Initial baseline",
+                    status="mature",
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="full",
+                            metric=f"m{idx}",
+                            unit="pts",
+                            direction="higher",
+                            status="valid",
+                            value=10.0 + idx,
+                            evidence="e0",
+                        )
+                        for idx in range(6)
+                    ],
+                ),
+                task_revision_number=1,
+            )
+            for theme_override in (None, "textual-dark", "textual-light", "ansi-light"):
+                if theme_override is None:
+                    os.environ.pop("TEXTUAL_THEME", None)
+                else:
+                    os.environ["TEXTUAL_THEME"] = theme_override
+                app = WorkProgressApp(sess)
+                async with app.run_test(size=(100, 32)) as pilot:
+                    app.apply_language("zh")
+                    await app.refresh_items()
+                    await pilot.pause()
+                    if (
+                        str(app.query_one("#pause-btn-primary", Button).label) != "[▶ 恢复运行]"
+                        or str(app.query_one("#pause-btn-settings", Button).label) != "[账号与预算]"
+                        or str(app.query_one("#graph-zoom-out", Button).label) != "[−]"
+                        or str(app.query_one("#graph-zoom-reset", Button).label) != "[100%]"
+                        or str(app.query_one("#graph-zoom-in", Button).label) != "[+]"
+                        or str(app.query_one("#toggle-details", Button).label) != "[▼]"
+                        or list(app.query("#divider-end"))
+                    ):
+                        raise AssertionError(
+                            f"Expected bracketed `[...]` labels on WorkProgressApp buttons ({theme_override})."
+                        )
+                    if theme_override is None:
+                        # Verify non-transparent ANSI `$surface` fill while `Screen` stays `ansi_default`,
+                        # and verify disabled zoom button stays dim even on hover.
+                        zoom_out = app.query_one("#graph-zoom-out", Button)
+                        zoom_out.disabled = True
+                        await pilot.pause()
+                        await pilot.hover("#graph-zoom-out")
+                        await pilot.pause()
+                        zoom_style = app.screen.get_style_at(
+                            zoom_out.region.x + 1, zoom_out.region.y
+                        )
+                        if (
+                            not zoom_style.dim
+                            or zoom_style.bgcolor is None
+                            or zoom_style.bgcolor.is_default
+                        ):
+                            raise AssertionError(
+                                f"Expected disabled hovered ANSI button to stay dim on visible `$surface` fill, got {zoom_style!r}"
+                            )
+                        zoom_out.disabled = False
+                    cost_plain = str(app.query_one("#session-cost", Static).render())
+                    if not (cost_plain.startswith("[") and cost_plain.endswith("]")):
+                        raise AssertionError(
+                            f"Expected bracketed `#session-cost` pill, got {cost_plain!r}"
+                        )
+                    charts_view = app.query_one(ProgressChartsView)
+                    charts_view.sync_selection()
+                    charts_view.selected_key = charts_view.ordered_keys[2]
+                    for test_w in range(68, 108):
+                        bar_plain = charts_view.build_toolbar_line(test_w, "step").plain
+                        has_left_edge = "[‹]" in bar_plain or "[○ m0 ↑]" in bar_plain
+                        has_right_edge = "[›]" in bar_plain or "[○ m5 ↑]" in bar_plain
+                        if not has_left_edge or not has_right_edge or "…" in bar_plain:
+                            raise AssertionError(
+                                f"Expected unclipped `[‹]` / `[›]` metric pagers at width={test_w}: {bar_plain!r}"
+                            )
+                    if theme_override == "textual-dark":
+                        app.action_open_budget_settings()
+                        await pilot.pause()
+                        if not isinstance(app.screen, BudgetHarnessModal):
+                            raise AssertionError("Expected `BudgetHarnessModal` to open.")
+                        for modal_btn in app.screen.query(Button):
+                            lbl_txt = str(modal_btn.label)
+                            if not (lbl_txt.startswith("[") and lbl_txt.endswith("]")):
+                                raise AssertionError(
+                                    f"Expected bracketed `BudgetHarnessModal` button, got id={modal_btn.id!r} label={lbl_txt!r}"
+                                )
+                        app.screen.dismiss(None)
+                        await pilot.pause()
+                    app.apply_language("en")
+                    await pilot.pause()
+                    auto_btn = app.query_one("#pause-btn-autoresume", Button)
+                    cfg_btn = app.query_one("#pause-btn-settings", Button)
+                    if (
+                        str(auto_btn.label) != "[○ Auto-resume]"
+                        or str(cfg_btn.label) != "[Accounts & budgets]"
+                        or auto_btn.region.width < len(str(auto_btn.label))
+                    ):
+                        raise AssertionError(
+                            f"Expected live EN pause button width >= label length: label={auto_btn.label!r} cfg={cfg_btn.label!r} region={auto_btn.region!r}"
+                        )
+
+            # Verify narrow 80-column `BudgetHarnessModal` stacks preset buttons with zero clipping
+            # and live `.client-light` flips `WorkProgressApp` + `EmptyBrandState` + `InnerCoordinatorConsole`.
+            os.environ.pop("TEXTUAL_THEME", None)
+            write_private_text(rt / ".client-light", "0\n")
+            narrow_app = WorkProgressApp(sess)
+            async with narrow_app.run_test(size=(80, 28)) as pilot:
+                narrow_app.apply_language("en")
+                await narrow_app.refresh_items()
+                await pilot.pause()
+                if narrow_app.theme != "forersi-ansi-dark":
+                    raise AssertionError(
+                        f"Expected `.client-light=0` -> `forersi-ansi-dark`, got {narrow_app.theme!r}"
+                    )
+                narrow_app.action_open_budget_settings()
+                await pilot.pause()
+                if not isinstance(narrow_app.screen, BudgetHarnessModal):
+                    raise AssertionError("Expected `BudgetHarnessModal` at width=80.")
+                dialog = narrow_app.screen.query_one("#budget-dialog")
+                for preset_id in (
+                    "#preset-switch-agy",
+                    "#preset-agy-hybrid",
+                    "#preset-switch-codex",
+                    "#preset-switch-claude",
+                    "#quick-standby-codex",
+                    "#quick-standby-claude",
+                    "#quick-prune-zero",
+                ):
+                    pbtn = narrow_app.screen.query_one(preset_id, Button)
+                    if pbtn.region.right > dialog.content_region.right:
+                        raise AssertionError(
+                            f"Preset button {preset_id} clipped at width=80: btn={pbtn.region!r} dialog={dialog.content_region!r}"
+                        )
+                role_inp = narrow_app.screen.query_one("#in-role-0", Input)
+                role_inp.scroll_visible(animate=False)
+                await pilot.pause()
+                inp_style = narrow_app.screen.get_style_at(role_inp.region.x + 1, role_inp.region.y)
+                if inp_style.bgcolor is None or inp_style.bgcolor.is_default:
+                    raise AssertionError(
+                        f"Expected visible non-default ANSI `$surface` fill on `BudgetHarnessModal Input`, got {inp_style!r}"
+                    )
+                # Verify non-ID modal buttons keep `height == 1`, zero borders, and solid fills under
+                # `:ansi` `.-active` press and `:disabled` states (Screen `CSS` outranks `Button.DEFAULT_CSS`).
+                agy_preset = narrow_app.screen.query_one("#preset-switch-agy", Button)
+                agy_width_before = agy_preset.region.width
+                agy_preset.add_class("-active")
+                await pilot.pause()
+                active_style = narrow_app.screen.get_style_at(
+                    agy_preset.region.x + 1, agy_preset.region.y
+                )
+                active_strip = str(agy_preset.render_line(0))
+                if (
+                    agy_preset.region.height != 1
+                    or agy_preset.region.width != agy_width_before
+                    or active_style.bgcolor is None
+                    or active_style.bgcolor.triplet != (37, 99, 235)
+                    or str(agy_preset.label) not in active_strip
+                ):
+                    raise AssertionError(
+                        f"Expected 1-row borderless `#2563eb` active press on ANSI modal button: region={agy_preset.region!r} style={active_style!r} strip={active_strip!r}"
+                    )
+                agy_preset.remove_class("-active")
+                agy_preset.disabled = True
+                await pilot.pause()
+                disabled_style = narrow_app.screen.get_style_at(
+                    agy_preset.region.x + 1, agy_preset.region.y
+                )
+                if (
+                    agy_preset.region.height != 1
+                    or agy_preset.region.width != agy_width_before
+                    or not disabled_style.dim
+                    or disabled_style.bgcolor is None
+                    or disabled_style.bgcolor.triplet != (30, 36, 48)
+                ):
+                    raise AssertionError(
+                        f"Expected 1-row borderless dim `$surface` disabled modal button: region={agy_preset.region!r} style={disabled_style!r}"
+                    )
+                agy_preset.disabled = False
+                login_btn = narrow_app.screen.query_one("#btn-login-codex", Button)
+                login_btn.scroll_visible(animate=False)
+                await pilot.pause()
+                await pilot.hover("#btn-login-codex")
+                await pilot.pause()
+                hover_w = login_btn.region.width
+                login_btn.add_class("-active")
+                await pilot.pause()
+                active_login_w = login_btn.region.width
+                login_btn.remove_class("-active")
+                login_btn.disabled = True
+                await pilot.pause()
+                disabled_login_w = login_btn.region.width
+                login_btn.disabled = False
+                if (hover_w, active_login_w, disabled_login_w) != (12, 12, 12):
+                    raise AssertionError(
+                        f"Expected `.login-btn` column width locked at 12 across hover/active/disabled, got {(hover_w, active_login_w, disabled_login_w)!r}"
+                    )
+                narrow_app.screen.dismiss(None)
+                await pilot.pause()
+                write_private_text(rt / ".client-light", "1\n")
+                await narrow_app.poll_ui_controls()
+                await pilot.pause()
+                if narrow_app.theme != "forersi-ansi-light" or narrow_app.current_theme.dark:
+                    raise AssertionError(
+                        f"Expected live `.client-light=1` poll to switch `WorkProgressApp` to light theme, got {narrow_app.theme!r}"
+                    )
+
+            if prev_theme is None:
+                os.environ.pop("TEXTUAL_THEME", None)
+            else:
+                os.environ["TEXTUAL_THEME"] = prev_theme
+
+            from forersi.config import ui_language_path
+            from forersi.sessions.remote_mirror import LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
+            from forersi.sessions.remote_responder import EXCLUDED_FILE_NAMES
+
+            if (
+                ".client-light" not in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
+                or ".client-light" not in EXCLUDED_FILE_NAMES
+            ):
+                raise AssertionError(
+                    "Expected `.client-light` to be preserved by `--ssh` mirror sync."
+                )
+            nested_sidecar = (
+                sess / "subworkflows" / "inner-task" / "subworkflows" / "sidecar-watchdog"
+            )
+            nested_sidecar.mkdir(parents=True, exist_ok=True)
+            write_private_text(rt / ".client-light", "1\n")
+            if resolve_tui_theme_config(nested_sidecar) != (True, "forersi-ansi-light"):
+                raise AssertionError(
+                    f"Expected 2-level nested sidecar to inherit root `.client-light`, got {resolve_tui_theme_config(nested_sidecar)!r}"
+                )
+
+            os.environ.pop("TEXTUAL_THEME", None)
+            for lang_code, expected_send, expected_fold in (
+                ("en", "[Send]", "[Expand all]"),
+                ("zh", "[发送]", "[展开详情]"),
+            ):
+                write_private_text(ui_language_path(), f"{lang_code}\n")
+                write_private_text(rt / ".client-light", "1\n" if lang_code == "zh" else "0\n")
+                con = InnerCoordinatorConsole(sess)
+                async with con.run_test(size=(90, 18)) as pilot:
+                    await pilot.pause()
+                    expected_con_theme = (
+                        "forersi-ansi-light" if lang_code == "zh" else "forersi-ansi-dark"
+                    )
+                    if con.theme != expected_con_theme:
+                        raise AssertionError(
+                            f"Expected `InnerCoordinatorConsole` theme {expected_con_theme!r}, got {con.theme!r}"
+                        )
+                    comp_inp = con.query_one("#composer-input", Input)
+                    comp_style = con.screen.get_style_at(comp_inp.region.x + 1, comp_inp.region.y)
+                    expected_rgb = (230, 235, 242) if lang_code == "zh" else (30, 36, 48)
+                    if (
+                        comp_style.bgcolor is None
+                        or comp_style.bgcolor.is_default
+                        or comp_style.bgcolor.triplet != expected_rgb
+                    ):
+                        raise AssertionError(
+                            f"Expected un-darkened ANSI `$surface` {expected_rgb} on disabled `#composer-input`, got {comp_style!r}"
+                        )
+                    send_lbl = str(con.query_one("#btn-send-prompt", Button).label)
+                    fold_lbl = str(con.query_one("#btn-toggle-folds", Button).label)
+                    if send_lbl != expected_send or fold_lbl != expected_fold:
+                        raise AssertionError(
+                            f"Expected {lang_code} console button labels ({expected_send!r}, {expected_fold!r}), got ({send_lbl!r}, {fold_lbl!r})"
+                        )
+    finally:
+        if prev_theme is None:
+            os.environ.pop("TEXTUAL_THEME", None)
+        else:
+            os.environ["TEXTUAL_THEME"] = prev_theme
+        if prev_colorfgbg is None:
+            os.environ.pop("COLORFGBG", None)
+        else:
+            os.environ["COLORFGBG"] = prev_colorfgbg
+        if prev_xdg_cfg is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = prev_xdg_cfg
         remove_directory_tree(root, ignore_errors=True)
 
 

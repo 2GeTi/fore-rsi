@@ -95,6 +95,12 @@ from .agent_team_graph import (
 from .brand_logo import EmptyBrandState
 from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
 from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
+from .detail_widgets import (
+    format_action_button,
+    install_forersi_ansi_themes,
+    resolve_tui_theme_config,
+    set_active_syntax_light_theme,
+)
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
     HORIZONTAL_WHEEL_CELLS,
@@ -201,6 +207,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     CSS = """
     Screen { background: $background; color: $text; }
+    Screen *:disabled, Screen *:disabled:can-focus {
+        opacity: 1 !important;
+        text-opacity: 1 !important;
+    }
     Screen > .screen--selection { background: #dbeafe; color: #1e3a8a; }
     Screen * {
         scrollbar-size: 1 1;
@@ -217,9 +227,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         link-style-hover: underline;
     }
     Tooltip, Tooltip:ansi, Toast, Toast:ansi {
-        background: $background;
+        background: $surface;
         color: $text;
-        border: round $text-muted;
+        border: round #64748b;
         padding: 0 1;
     }
     ToastRack, ToastRack:ansi {
@@ -240,62 +250,63 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     #graph-zoom > Button,
     #graph-zoom > Button:hover,
     #graph-zoom > Button:focus,
-    #graph-zoom > Button.-active,
-    #graph-zoom > Button:disabled {
+    #graph-zoom > Button.-active {
         height: 1;
+        min-height: 1;
         border: none !important;
-        background: $background !important;
+        background: $surface !important;
         tint: transparent;
-        text-style: none;
+        text-style: bold !important;
     }
     #graph-zoom { width: auto; height: 1; padding: 0 1; }
-    #toggle-details, #graph-zoom > Button { width: 3; min-width: 3; padding: 0; color: $text-muted; }
-    #graph-zoom > #graph-zoom-reset { width: 6; min-width: 6; }
+    #graph-zoom > Button { width: 5; min-width: 5; margin-left: 1; padding: 0; color: $text; }
+    #graph-zoom > #graph-zoom-reset { width: 8; min-width: 8; color: #2f6fed; }
+    #toggle-details { width: 5; min-width: 5; margin-right: 2; padding: 0; color: #2f6fed; }
     #toggle-details:hover, #graph-zoom > Button:hover {
-        background: #eff6ff !important;
-        color: #1d4ed8 !important;
+        background: #2563eb !important;
+        color: #ffffff !important;
+    }
+    #graph-zoom > Button:disabled,
+    #graph-zoom > Button:disabled:hover,
+    #graph-zoom > Button:disabled:focus {
+        height: 1;
+        min-height: 1;
+        border: none !important;
+        background: $surface !important;
+        color: $text-disabled !important;
+        tint: transparent;
+        text-style: dim !important;
     }
     #pause-bar {
         height: 1;
         margin: 0 2 1 2;
         padding: 0 1;
-        background: #fffbeb;
-        color: #78350f;
+        background: $surface;
+        color: $text;
         align-vertical: middle;
-    }
-    #pause-bar.-fault {
-        background: #fff1f2;
-        color: #881337;
-    }
-    #pause-bar.-ready {
-        background: #ecfdf5;
-        color: #065f46;
     }
     #pause-bar-text {
         width: 1fr;
         min-width: 0;
         height: 1;
-        color: #78350f;
+        color: $text;
         content-align: left middle;
         text-wrap: nowrap;
         text-overflow: ellipsis;
-    }
-    #pause-bar.-fault > #pause-bar-text {
-        color: #881337;
-    }
-    #pause-bar.-ready > #pause-bar-text {
-        color: #065f46;
     }
     #pause-bar > Button,
     #pause-bar > Button:hover,
     #pause-bar > Button:focus,
     #pause-bar > Button.-active {
+        width: auto;
+        min-width: 0;
         height: 1;
         min-height: 1;
         margin-left: 1;
-        padding: 0 1;
+        padding: 0;
         border: none !important;
         tint: transparent;
+        text-style: bold !important;
     }
     #pause-btn-primary {
         background: #2563eb !important;
@@ -309,14 +320,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         color: #ffffff !important;
     }
     .pause-secondary-btn {
-        background: #f1f5f9 !important;
-        color: #334155 !important;
+        background: $panel !important;
+        color: $text !important;
+        text-style: bold;
     }
     .pause-secondary-btn:hover,
     .pause-secondary-btn:focus,
     .pause-secondary-btn.-active {
-        background: #dbeafe !important;
-        color: #1d4ed8 !important;
+        background: #2563eb !important;
+        color: #ffffff !important;
         text-style: bold;
     }
     #progress-panels { height: 1fr; }
@@ -326,7 +338,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     #panel-divider { height: 1; }
     #resize-handle { height: 1; width: 1fr; color: $text-muted; }
     #resize-handle:hover, #resize-handle.-dragging { color: #2f6fed; }
-    #divider-end { height: 1; width: 1; color: $text-muted; }
     #detail-bar { height: 2; padding: 0 2; }
     #detail-tabs { height: 2; width: 1fr; }
     #detail-switcher { height: 1fr; }
@@ -348,12 +359,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def __init__(self, session_directory: Path) -> None:
         """Bind read-only pool, Watchdog, report, and language readers for `session_directory`."""
         install_thin_scrollbar()
-        super().__init__(ansi_color=True if not os.environ.get("TEXTUAL_THEME") else None)
-        if not os.environ.get("TEXTUAL_THEME"):
-            self.theme = "ansi-dark"
+        resolved_session_dir = session_directory.resolve()
+        ansi_color, theme_name = resolve_tui_theme_config(resolved_session_dir)
+        super().__init__(ansi_color=ansi_color)
+        install_forersi_ansi_themes(self)
+        if theme_name in self.available_themes:
+            self.theme = theme_name
+        set_active_syntax_light_theme(not self.current_theme.dark)
         self.animation_level = "none"
         self.console.push_theme(MARKDOWN_CONSOLE_THEME)
-        self.session_directory = session_directory.resolve()
+        self.session_directory = resolved_session_dir
         self.root_session_directory = self.session_directory
         self.view_stack: list[tuple[Path, str | None]] = []
         self.root_inner_sessions: tuple[InnerSessionSummary, ...] = ()
@@ -477,18 +492,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             pause_txt = Static(id="pause-bar-text", markup=False)
             pause_txt.auto_links = False
             yield pause_txt
-            primary_btn = Button("▶ 恢复运行", id="pause-btn-primary")
+            primary_btn = Button(Text("[▶ 恢复运行]"), id="pause-btn-primary")
             primary_btn.can_focus = False
             yield primary_btn
             auto_btn = Button(
-                "○ 自动续跑",
+                Text("[○ 自动续跑]"),
                 id="pause-btn-autoresume",
                 classes="pause-secondary-btn",
             )
             auto_btn.can_focus = False
             yield auto_btn
             cfg_btn = Button(
-                "账号与模型",
+                Text("[账号与预算]"),
                 id="pause-btn-settings",
                 classes="pause-secondary-btn",
             )
@@ -511,17 +526,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 yield ProgressDivider()
                 with Horizontal(id="graph-zoom"):
                     for btn_label, btn_id, btn_action in (
-                        ("−", "graph-zoom-out", "app.zoom_graph(-1)"),
-                        ("100%", "graph-zoom-reset", "app.zoom_graph(0)"),
-                        ("+", "graph-zoom-in", "app.zoom_graph(1)"),
+                        ("[−]", "graph-zoom-out", "app.zoom_graph(-1)"),
+                        ("[100%]", "graph-zoom-reset", "app.zoom_graph(0)"),
+                        ("[+]", "graph-zoom-in", "app.zoom_graph(1)"),
                     ):
-                        zoom_btn = Button(btn_label, id=btn_id, action=btn_action)
+                        zoom_btn = Button(Text(btn_label), id=btn_id, action=btn_action)
                         zoom_btn.can_focus = False
                         yield zoom_btn
-                toggle_btn = Button("─▼─", id="toggle-details")
+                toggle_btn = Button(Text("[▼]"), id="toggle-details")
                 toggle_btn.can_focus = False
                 yield toggle_btn
-                yield Static("┤", id="divider-end")
             yield ProgressDetails()
 
     async def on_mount(self) -> None:
@@ -817,8 +831,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.set_viewer_active(attached and pane_visible)
 
     async def poll_ui_controls(self) -> None:
-        """Coalesce language sync, SSH client mode, and sidebar request-file checks into one tick."""
+        """Coalesce language sync, host theme sync, SSH client mode, and sidebar request-file checks."""
         self.sync_language()
+        await self.sync_client_theme()
         ssh_now = client_ssh_active(self.root_session_directory)
         if ssh_now != self.ssh_pty_viewer_active:
             self.ssh_pty_viewer_active = ssh_now
@@ -837,6 +852,21 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         language = self.poll_language_file()
         if language != self.language:
             self.apply_language(language)
+
+    async def sync_client_theme(self) -> None:
+        """Switch between `forersi-ansi-dark` and `forersi-ansi-light` when `.client-light` updates."""
+        _, desired_theme = resolve_tui_theme_config(self.root_session_directory)
+        if desired_theme != self.theme and desired_theme in self.available_themes:
+            self.theme = desired_theme
+            set_active_syntax_light_theme(not self.current_theme.dark)
+            if hasattr(self, "details"):
+                self.details.file_cache.clear()
+                self.details.pane_signatures.clear()
+                await self.details.refresh_file()
+                self.details.show_selection()
+            with suppress(Exception):
+                self.query_one("#empty", EmptyBrandState).refresh()
+            self.redraw()
 
     def release_stale_pointer_drag(self) -> None:
         """Clear unclosed mouse-drag latches when `MouseUp` occurred outside the viewer pane."""
@@ -1573,7 +1603,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         zoom_in = self.query_one("#graph-zoom-in", Button)
         zoom_out.disabled = self.graph.zoom_percent == self.graph.ZOOM_LEVELS[0]
         zoom_in.disabled = self.graph.zoom_percent == self.graph.ZOOM_LEVELS[-1]
-        zoom_reset.label = f"{self.graph.zoom_percent}%"
+        zoom_reset.label = Text(f"[{self.graph.zoom_percent}%]")
         zoom_out.tooltip = self.tr("Zoom out (-)")
         zoom_reset.tooltip = self.tr("Reset zoom (0)")
         zoom_in.tooltip = self.tr("Zoom in (+)")
@@ -2355,29 +2385,37 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             viewed_usage=self.usage_summary,
             language=self.language,
         )
-        pause_bar.set_class(spec.is_fault, "-fault")
-        pause_bar.set_class(spec.is_ready, "-ready")
         message = Text(no_wrap=True)
         message.append(f"{spec.glyph} {spec.headline}", style=f"bold {spec.accent_color}")
         if spec.detail:
-            message.append(spec.detail, style=spec.detail_color)
+            message.append(spec.detail, style="dim")
         self.query_one("#pause-bar-text", Static).update(message)
 
         primary_button = self.query_one("#pause-btn-primary", Button)
-        primary_button.label = spec.primary_label
+        next_primary_label = f"[{spec.primary_label}]"
+        if str(primary_button.label) != next_primary_label:
+            primary_button.label = Text(next_primary_label)
+            primary_button.refresh(layout=True)
         autoresume_button = self.query_one("#pause-btn-autoresume", Button)
         if spec.autoresume_label is not None:
-            autoresume_button.label = spec.autoresume_label
+            next_auto_label = f"[{spec.autoresume_label}]"
+            if str(autoresume_button.label) != next_auto_label:
+                autoresume_button.label = Text(next_auto_label)
+                autoresume_button.refresh(layout=True)
             autoresume_button.display = True
         else:
             autoresume_button.display = False
         settings_button = self.query_one("#pause-btn-settings", Button)
         if spec.settings_label is not None:
-            settings_button.label = spec.settings_label
+            next_settings_label = f"[{spec.settings_label}]"
+            if str(settings_button.label) != next_settings_label:
+                settings_button.label = Text(next_settings_label)
+                settings_button.refresh(layout=True)
             settings_button.display = True
         else:
             settings_button.display = False
         pause_bar.display = True
+        pause_bar.refresh(layout=True)
         return True
 
     def show_session_status(self) -> None:
@@ -2406,12 +2444,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 )
             q_seg = Text(no_wrap=True)
             q_seg.append(
-                q_txt,
-                style=Style(
+                f"{q_txt} ",
+                style=Style(color=COLOR_AMBER, bold=True),
+            )
+            q_seg.append_text(
+                format_action_button(
+                    "账号与预算" if self.language == "zh" else "Accounts",
+                    action="app.open_budget_settings",
                     color=COLOR_AMBER,
-                    bold=True,
-                    meta={"@click": "app.open_budget_settings"},
-                ),
+                )
             )
             segments.append(q_seg)
             details.append(q_txt)
@@ -2454,6 +2495,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         badge_widget.display = True
         click = {"@click": "app.show_cost"}
         badge = Text(no_wrap=True)
+        badge.append("[", Style(color=COLOR_BLUE, dim=True, meta=click))
         if tot.has_cost or budgets.cost_budget is not None:
             cost_str = format_usd(tot.cost_usd, partial=bool(self.usage_summary.unpriced_models))
             badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
@@ -2475,6 +2517,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 f"{self.tr('Experiment compute')} {format_seconds(self.usage_summary.experiment_seconds)}",
                 Style(color=COLOR_AMBER, meta=click),
             )
+        badge.append("]", Style(color=COLOR_BLUE, dim=True, meta=click))
         badge_widget.update(badge)
 
         tooltip_lines = [self.tr("Click for cost & usage details")]
@@ -2622,8 +2665,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Collapse or expand the lower `#details` pane via the divider button."""
         self.details_visible = not self.details_visible
         button = self.query_one("#toggle-details", Button)
-        button.label = "─▼─" if self.details_visible else "─▲─"
-        self.query_one("#divider-end", Static).update("┤" if self.details_visible else "┘")
+        button.label = Text("[▼]" if self.details_visible else "[▲]")
         self.query_one(ProgressDivider).disabled = not self.details_visible
         self.apply_split()
         if self.details_visible:
@@ -2651,6 +2693,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Update all static headings and tab titles to `language`."""
         self.language = language
         self.sync_tab_labels()
+        self.update_pause_action_bar()
         self.redraw()
 
     def empty_message(self) -> str:

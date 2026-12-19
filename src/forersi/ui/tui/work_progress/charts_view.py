@@ -56,7 +56,7 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.task_state import read_reference_landmarks
 
-from .detail_widgets import format_overview_number
+from .detail_widgets import format_action_button, format_overview_number
 from .exploration_graph import (
     abbreviate_metric_name,
     compact_condition_label,
@@ -686,7 +686,7 @@ class ProgressChartsView(Static):
             pass
 
     def build_kind_toggle(self, delegated_inner: str | None = None) -> Text:
-        """Build clickable `● Milestones   ○ Search trajectory` header toggle for the PNG card."""
+        """Build clickable `[● Milestones]  [○ Search trajectory]` header toggle for the PNG card."""
         app = self.progress_app
         toggle = Text(no_wrap=True)
         if delegated_inner:
@@ -696,11 +696,11 @@ class ProgressChartsView(Static):
             )
         for idx, (kind_val, label_key) in enumerate(CHART_KIND_OPTIONS):
             if idx > 0:
-                toggle.append("   ")
+                toggle.append("  ")
             active = self.chart_kind == kind_val
             dot = "● " if active else "○ "
             toggle.append(
-                f"{dot}{app.tr(label_key)}",
+                f"[{dot}{app.tr(label_key)}]",
                 style=Style(
                     color=COLOR_BLUE if active else None,
                     bold=active,
@@ -883,12 +883,11 @@ class ProgressChartsView(Static):
             right_rail.append(" · ".join(stat_bits), style="dim")
             right_rail.append(" · ", style="dim")
 
-        right_rail.append(
-            app.tr("PNG ↗"),
-            style=Style(
-                color=COLOR_BLUE,
-                meta={"@click": f"app.open_chart_png({self.chart_kind!r})"},
-            ),
+        right_rail.append_text(
+            format_action_button(
+                app.tr("PNG ↗"),
+                action=f"app.open_chart_png({self.chart_kind!r})",
+            )
         )
         return right_rail
 
@@ -903,10 +902,11 @@ class ProgressChartsView(Static):
         right.append(f"{app.tr('X-axis')} ", style="dim")
         for idx, (axis_val, english_label, chinese_label) in enumerate(CHART_AXIS_OPTIONS):
             if idx > 0:
-                right.append(" · ", style="dim")
+                right.append(" ")
             active = active_axis == axis_val
+            axis_label = chinese_label if is_zh else english_label
             right.append(
-                chinese_label if is_zh else english_label,
+                f"[{axis_label}]",
                 style=Style(
                     color=COLOR_BLUE if active else None,
                     bold=active,
@@ -930,41 +930,40 @@ class ProgressChartsView(Static):
             pill_label = f"{cond_short} {metric_short} {arrow}".strip()
             pill_labels.append(pill_label)
 
+        pill_widths = [
+            cell_len(f"[{'●' if idx == selected_idx else '○'} {label}]")
+            for idx, label in enumerate(pill_labels)
+        ]
+
+        def window_width(win_start: int, win_end: int) -> int:
+            pills_total = sum(pill_widths[win_start:win_end]) + max(0, win_end - win_start - 1)
+            arrows_total = (4 if win_start > 0 else 0) + (4 if win_end < len(pill_labels) else 0)
+            return pills_total + arrows_total
+
         start = selected_idx
         end = selected_idx + 1
-        used = cell_len(pill_labels[selected_idx]) + 2
         while True:
             grew = False
-            if end < len(pill_labels):
-                need = cell_len(pill_labels[end]) + 4
-                if used + need <= left_budget - 6:
-                    used += need
-                    end += 1
-                    grew = True
-            if start > 0:
-                need = cell_len(pill_labels[start - 1]) + 4
-                if used + need <= left_budget - 6:
-                    used += need
-                    start -= 1
-                    grew = True
+            if end < len(pill_labels) and window_width(start, end + 1) <= left_budget:
+                end += 1
+                grew = True
+            if start > 0 and window_width(start - 1, end) <= left_budget:
+                start -= 1
+                grew = True
             if not grew:
                 break
 
         left = Text(no_wrap=True)
         if start > 0:
-            left.append(
-                "‹ ",
-                style=Style(
-                    color=COLOR_BLUE, bold=True, meta={"@click": "app.cycle_chart_metric(-1)"}
-                ),
-            )
+            left.append_text(format_action_button("‹", action="app.cycle_chart_metric(-1)"))
+            left.append(" ")
         for idx in range(start, end):
             if idx > start:
-                left.append("  ")
+                left.append(" ")
             is_selected = idx == selected_idx
             dot = "● " if is_selected else "○ "
             left.append(
-                f"{dot}{pill_labels[idx]}",
+                f"[{dot}{pill_labels[idx]}]",
                 style=Style(
                     color=COLOR_BLUE if is_selected else None,
                     bold=is_selected,
@@ -973,12 +972,8 @@ class ProgressChartsView(Static):
                 ),
             )
         if end < len(pill_labels):
-            left.append(
-                " ›",
-                style=Style(
-                    color=COLOR_BLUE, bold=True, meta={"@click": "app.cycle_chart_metric(1)"}
-                ),
-            )
+            left.append(" ")
+            left.append_text(format_action_button("›", action="app.cycle_chart_metric(1)"))
 
         if left.cell_len > left_budget:
             left.truncate(left_budget, overflow="ellipsis")
