@@ -7645,12 +7645,9 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
                 "feedback": None,
             },
         )
-        if (
-            "On multi-parent merges" not in inf_select
-            or "never unprobed estimates alone" not in inf_select
-        ):
+        if "On multi-parent merges" not in inf_select:
             raise AssertionError(
-                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan and direct-probe rule:\n{inf_select}"
+                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan:\n{inf_select}"
             )
 
 
@@ -25546,11 +25543,11 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"entries={list(sub_wf.experiments.entries)}"
             )
 
-        # Verify single-node turnaround compression paths end to end:
-        # (a) 1-turn unified `select_direction` (`submit_exploration_item` immediately CoW-provisions
-        #     `code_workspace_path`, rotates `record_draft_path`/`spec_draft_path`, allows
-        #     `switch_primary_parent` + `submit_exploration_update` in the same turn, and
-        #     `execute_slot_round` queues directly without a second `explore_item` turn);
+        # Verify single-node lifecycle paths end to end:
+        # (a) 2-turn split `select_direction` -> `exploration` via real `request_submission`:
+        #     `submit_exploration_item` alone completes `select_direction` (rejecting
+        #     `submit_exploration_update` and `switch_primary_parent` mid-registration), then
+        #     `exploration` runs `switch_primary_parent` and queues the experiment;
         # (b) 1-turn fast experiment settlement (`claim_experiment` -> `submit_experiment_report`
         #     without `track_experiment`, preserving `launch_note` into `unit_warm_states`);
         # (c) `#1` conclusion unblocks immediately once `#0` has measurements (before `#0` clears
@@ -25559,13 +25556,12 @@ async def verify_checker_pool_and_subagents() -> None:
         #     `pending_baseline_publications` (releasing the Explorer slot immediately so even
         #     `Explorer quota=1` has zero deadlock!), persist `baseline_snapshot` across checkpoint
         #     save/restore, and bounce to `conclude` if `#0` measurements change;
-        # (d) budget-limit stop right after unified 1-turn `submit_exploration_update(has_experiment=True)`
+        # (d) budget-limit stop right after `exploration` `submit_exploration_update(has_experiment=True)`
         #     persists `status='queued_for_experiment'` + queue hints so resume requeues into
         #     `ExperimentSubflow` instead of skipping to `conclude`, while non-budget stop after
-        #     `submit_exploration_item` reclaims the CoW-provisioned checkout cleanly;
-        # (e) transient interruption mid-unified `select_direction` preserves `successful_tools`,
-        #     blocks duplicate `submit_exploration_item`, allows `switch_primary_parent`, and emits
-        #     a dynamic post-registration retry prompt targeting `submit_exploration_update`; and
+        #     `select_direction` reclaims the CoW-provisioned checkout cleanly;
+        # (e) no-tool `select_direction` emits the registration-only retry prompt, and transient
+        #     disconnect right after `submit_exploration_item` completes `select_direction` cleanly;
         # (f) standalone `SidecarCheckerWorkflow` picks its primary `Checker` family without
         #     self-exclusion, and `AttachedCheckerSidecar` failover provisions a fresh clean
         #     `verification_workspace` per attempt.
@@ -25947,120 +25943,117 @@ async def verify_checker_pool_and_subagents() -> None:
             )
         fast_wf.checker_sidecar = orig_fast_checker
 
-        # (a) 1-turn unified `select_direction`: register -> auto-provision -> `switch_primary_parent`
-        #     -> `submit_exploration_update` in the same turn, skipping `explore_item` completely!
-        from forersi.workflows.task.default.agents.explorer.tools import switch_primary_parent
-
+        # (a) Split `select_direction` -> `exploration` through real `request_submission`.
         fast_wf.exploration.ready_to_conclude.clear()
         fast_slot.begin_round(NewExplorationRound())
-        unified_explore_calls = 0
+        split_explorer = ExplorerAgent(
+            "explorer-1",
+            fast_exp_group,
+            AgentConfig(model="gpt-5.4"),
+            workflow=fast_wf,
+        )
+        bind_noop_runtime(split_explorer)
+        split_steps: list[str] = []
+        split_select_guards: dict[str, bool] = {}
+        split_notify_count = 0
+        split_tools = {t.__name__: t for t in split_explorer.agent_runtime.tools}
+        orig_split_notify = split_explorer.agent_runtime.notify_step_completed
 
-        async def unified_propose_turn(
-            feedback: str | None, required_parent_id: str | None
-        ) -> str | None:
-            del feedback, required_parent_id
-            fast_explorer.current_exploration_item_id = None
-            fast_explorer.reported_no_viable_direction = False
-            fast_explorer.submitted_evaluation_mode = None
-            fast_explorer.turn_submitted_update_id = None
-            rec0 = fast_explorer.drafts_directory / "unified-prop.md"
-            write_private_text(rec0, "## Plan\nUnified 1-turn proposal.\n")
-            fast_explorer.record_draft_path = rec0
-            fast_explorer.spec_draft_path = None
-            fast_explorer.step_tool_calls = StepToolCalls(
-                ExpectedToolCalls(
-                    step="select_direction",
-                    tools=frozenset(
-                        {
-                            "submit_exploration_item",
-                            "submit_exploration_update",
-                            "report_no_viable_direction",
-                        }
-                    ),
-                    require_all=False,
-                ),
-                attempt_number=1,
-                completion_check=lambda: (
-                    fast_explorer.reported_no_viable_direction
-                    or (
-                        fast_explorer.current_exploration_item_id is not None
-                        and fast_explorer.turn_submitted_update_id
-                        == fast_explorer.current_exploration_item_id
+        def track_split_notify() -> None:
+            nonlocal split_notify_count
+            split_notify_count += 1
+            orig_split_notify()
+
+        split_explorer.agent_runtime.notify_step_completed = track_split_notify  # type: ignore[method-assign]
+
+        async def mock_split_send(message: str, *s_args: Any, **s_kwargs: Any) -> None:
+            del message, s_args, s_kwargs
+            split_explorer.agent_runtime.last_prompt_accepted = True
+
+        async def mock_split_settle(*s_args: Any, **s_kwargs: Any) -> None:
+            del s_args, s_kwargs
+            calls = split_explorer.step_tool_calls
+            assert calls is not None
+            split_steps.append(calls.expected.step)
+            if calls.expected.step == "select_direction":
+                assert split_explorer.record_draft_path is not None
+                write_private_text(split_explorer.record_draft_path, "## Plan\nSplit 2-turn.\n")
+                try:
+                    await split_tools["submit_exploration_update"](
+                        exploration_id="0", has_experiment=False
                     )
-                ),
-            )
-            try:
-                reg = await submit_exploration_item(
-                    name="Unified One-Turn Node",
-                    description="Register, switch primary base, implement, and submit in one turn.",
+                except ToolError:
+                    split_select_guards["reject_update"] = True
+                reg = await split_tools["submit_exploration_item"](
+                    name="Split Two-Turn Node",
+                    description="Register first, then switch primary parent and submit in exploration.",
                     parent_exploration_ids=["0", fast_p1_id],
                     code_workspace_path=None,
-                    explorer=fast_explorer,
                 )
-                fast_explorer.step_tool_calls.successful_tools.add("submit_exploration_item")
                 uid = reg["exploration_id"]
                 uws = Path(reg["code_workspace_path"])
-                if (
-                    not (uws / "engine.py").is_file()
-                    or "record_draft_path" not in reg
-                    or "spec_draft_path" not in reg
-                    or "next_step" not in reg
-                ):
-                    raise AssertionError(
-                        f"Expected `submit_exploration_item` to provision workspace and return draft paths: {reg!r}"
+                assert (
+                    (uws / "engine.py").is_file()
+                    and "record_draft_path" not in reg
+                    and "spec_draft_path" not in reg
+                    and "next_step" in reg
+                ), f"Expected registration-only `submit_exploration_item` return: {reg!r}"
+                try:
+                    await split_tools["switch_primary_parent"](
+                        exploration_id=uid,
+                        primary_parent_id=fast_p1_id,
+                        reason="Must be rejected during select_direction.",
                     )
-                await switch_primary_parent(
-                    exploration_id=uid,
-                    primary_parent_id=fast_p1_id,
-                    reason="Prefer mature Parent A as starting checkout.",
-                    explorer=fast_explorer,
-                )
-                if "VERSION = 1" not in (uws / "engine.py").read_text(encoding="utf-8"):
-                    raise AssertionError(
-                        "Expected `switch_primary_parent` during unified turn to reprovision workspace."
-                    )
-                write_private_text(uws / "engine.py", "VERSION = 42\n")
-                write_private_text(Path(reg["record_draft_path"]), "Implemented in 1 turn.\n")
-                write_private_text(Path(reg["spec_draft_path"]), "Run 30s fast benchmark.\n")
-                await submit_exploration_update(
-                    exploration_id=uid,
-                    has_experiment=True,
-                    evaluation_mode="screen",
-                    explorer=fast_explorer,
-                )
-                return uid
-            finally:
-                fast_explorer.step_tool_calls = None
+                except ToolError:
+                    split_select_guards["reject_switch"] = True
+                return
+            assert calls.expected.step == "exploration"
+            uid = split_explorer.current_exploration_item_id
+            assert uid is not None
+            uws = Path(fast_wf.exploration_pool.get(uid).code_workspace_path or "")
+            await split_tools["switch_primary_parent"](
+                exploration_id=uid,
+                primary_parent_id=fast_p1_id,
+                reason="Prefer mature Parent A as starting checkout.",
+            )
+            assert "VERSION = 1" in (uws / "engine.py").read_text(encoding="utf-8")
+            write_private_text(uws / "engine.py", "VERSION = 42\n")
+            assert split_explorer.record_draft_path is not None
+            assert split_explorer.spec_draft_path is not None
+            write_private_text(split_explorer.record_draft_path, "Implemented in exploration.\n")
+            write_private_text(split_explorer.spec_draft_path, "Run 30s fast benchmark.\n")
+            await split_tools["submit_exploration_update"](
+                exploration_id=uid,
+                has_experiment=True,
+                evaluation_mode="screen",
+            )
 
-        async def fail_if_second_turn(item_id: str, feedback: str | None) -> bool:
-            nonlocal unified_explore_calls
-            del item_id, feedback
-            unified_explore_calls += 1
-            return True
-
-        fast_explorer.propose_direction = unified_propose_turn  # type: ignore[method-assign]
-        fast_explorer.explore_item = fail_if_second_turn  # type: ignore[method-assign]
+        split_explorer.agent_runtime.send_message = mock_split_send  # type: ignore[method-assign]
+        split_explorer.agent_runtime.wait_for_settle = mock_split_settle  # type: ignore[method-assign]
         async with fast_wf.agent_scheduler.role_quota_update(fast_roles):
             pass
         fast_slot_settings = next(iter(fast_wf.agent_scheduler.quotas[ExplorerAgent]))
-        fast_wf.agent_scheduler.active_agents[fast_explorer] = (
+        fast_wf.agent_scheduler.active_agents[split_explorer] = (
             ExplorerAgent,
             fast_slot_settings,
         )
-        fast_exp_group.agents[fast_explorer.agent_name] = fast_explorer
+        fast_exp_group.agents[split_explorer.agent_name] = split_explorer
+        fast_slot.explorer = split_explorer
         fast_slot.stage = "select_direction"
         fast_slot.item_id = None
         await fast_wf.exploration.execute_slot_round(fast_slot)
         unified_id = fast_slot.awaiting_experiment_id
         if (
-            unified_explore_calls != 0
+            split_steps != ["select_direction", "exploration"]
+            or split_select_guards != {"reject_update": True, "reject_switch": True}
+            or split_notify_count != 2
             or unified_id is None
             or fast_wf.exploration_pool.get(unified_id).status != "queued_for_experiment"
             or unified_id not in fast_wf.experiments.entries
         ):
             raise AssertionError(
-                f"Expected unified 1-turn `select_direction` to skip `explore_item` and queue experiment directly: "
-                f"explore_calls={unified_explore_calls}, unified_id={unified_id}"
+                f"Expected clean 2-turn `select_direction -> exploration` flow: "
+                f"steps={split_steps}, guards={split_select_guards}, notifies={split_notify_count}, unified_id={unified_id}"
             )
 
         # (b) 1-turn fast experiment: `claim_experiment` -> `submit_experiment_report` WITHOUT
@@ -26129,10 +26122,8 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"status={settled_unified.status}, cmds={settled_unified.experiment_commands}, warm={fast_warm}"
             )
 
-        # (e) Transient reconnect mid-unified `select_direction` preserves `successful_tools`,
-        #     blocks duplicate `submit_exploration_item`, allows `switch_primary_parent`, and lets
-        #     the reconnected turn finish via `submit_exploration_update` (while a no-tool turn
-        #     triggers the `select_direction` retry prompt cleanly).
+        # (e) No-tool `select_direction` emits the registration-only retry prompt, and transient
+        #     disconnect right after `submit_exploration_item` completes `select_direction` cleanly.
         recon_explorer = ExplorerAgent(
             "explorer-recon",
             fast_exp_group,
@@ -26144,9 +26135,17 @@ async def verify_checker_pool_and_subagents() -> None:
         recon_prompts: list[str] = []
         recon_calls = 0
         recon_reg_id: str | None = None
-        recon_preserved_tools = False
-        recon_dup_rejected = False
-        recon_switched = False
+
+        recon_tools = {t.__name__: t for t in recon_explorer.agent_runtime.tools}
+        recon_notify_count = 0
+        orig_recon_notify = recon_explorer.agent_runtime.notify_step_completed
+
+        def track_recon_notify() -> None:
+            nonlocal recon_notify_count
+            recon_notify_count += 1
+            orig_recon_notify()
+
+        recon_explorer.agent_runtime.notify_step_completed = track_recon_notify  # type: ignore[method-assign]
 
         async def mock_recon_send(message: str, *r_args: Any, **r_kwargs: Any) -> None:
             del r_args, r_kwargs
@@ -26154,61 +26153,21 @@ async def verify_checker_pool_and_subagents() -> None:
             recon_explorer.agent_runtime.last_prompt_accepted = True
 
         async def mock_recon_settle(*r_args: Any, **r_kwargs: Any) -> None:
-            nonlocal \
-                recon_calls, \
-                recon_reg_id, \
-                recon_preserved_tools, \
-                recon_dup_rejected, \
-                recon_switched
+            nonlocal recon_calls, recon_reg_id
             del r_args, r_kwargs
             recon_calls += 1
             if recon_calls == 1:
-                # Attempt 1 settles with zero tool calls -> must trigger `not_submitted` retry prompt.
                 return
-            if recon_calls == 2:
-                assert recon_explorer.record_draft_path is not None
-                write_private_text(recon_explorer.record_draft_path, "## Reconnect Plan\n")
-                reg = await submit_exploration_item(
-                    name="Reconnect Unified Node",
-                    description="Test transient reconnect mid-unified select_direction.",
-                    parent_exploration_ids=["0", fast_p1_id],
-                    code_workspace_path=None,
-                    explorer=recon_explorer,
-                )
-                assert recon_explorer.step_tool_calls is not None
-                recon_explorer.step_tool_calls.successful_tools.add("submit_exploration_item")
-                recon_reg_id = reg["exploration_id"]
-                raise RuntimeError("Simulated stream disconnect after registration.")
-            assert recon_reg_id is not None
-            assert recon_explorer.step_tool_calls is not None
-            recon_preserved_tools = (
-                "submit_exploration_item" in recon_explorer.step_tool_calls.successful_tools
-            )
-            try:
-                await submit_exploration_item(
-                    name="Duplicate Registration",
-                    description="Must fail after registration.",
-                    parent_exploration_ids=["0"],
-                    code_workspace_path=None,
-                    explorer=recon_explorer,
-                )
-            except ToolError:
-                recon_dup_rejected = True
-            await switch_primary_parent(
-                exploration_id=recon_reg_id,
-                primary_parent_id=fast_p1_id,
-                reason="Switch after transient reconnect.",
-                explorer=recon_explorer,
-            )
-            recon_switched = True
             assert recon_explorer.record_draft_path is not None
-            write_private_text(recon_explorer.record_draft_path, "Completed after reconnect.\n")
-            await submit_exploration_update(
-                exploration_id=recon_reg_id,
-                has_experiment=False,
-                explorer=recon_explorer,
+            write_private_text(recon_explorer.record_draft_path, "## Reconnect Plan\n")
+            reg = await recon_tools["submit_exploration_item"](
+                name="Reconnect Registration Node",
+                description="Test transient disconnect right after registration.",
+                parent_exploration_ids=["0", fast_p1_id],
+                code_workspace_path=None,
             )
-            recon_explorer.step_tool_calls.successful_tools.add("submit_exploration_update")
+            recon_reg_id = reg["exploration_id"]
+            raise RuntimeError("Simulated stream disconnect after registration.")
 
         async def mock_recon_unhealthy() -> bool:
             return False
@@ -26226,30 +26185,25 @@ async def verify_checker_pool_and_subagents() -> None:
         if (
             recon_out_id is None
             or recon_out_id != recon_reg_id
-            or recon_explorer.turn_submitted_update_id != recon_reg_id
-            or not recon_preserved_tools
-            or not recon_dup_rejected
-            or not recon_switched
-            or len(recon_prompts) != 3
+            or recon_calls != 2
+            or recon_notify_count != 1
+            or len(recon_prompts) != 2
             or "submit_exploration_item" not in recon_prompts[1]
-            or "submit_exploration_update" not in recon_prompts[1]
-            or "interrupted by a transient API or connection error" not in recon_prompts[2]
+            or "report_no_viable_direction" not in recon_prompts[1]
+            or "submit_exploration_update" in recon_prompts[1]
         ):
             raise AssertionError(
-                f"Expected unified reconnect/retry hardening to preserve registration, block duplicates, "
-                f"allow switch_primary_parent, and complete submit_exploration_update: "
-                f"out={recon_out_id!r}, submitted_update={recon_explorer.turn_submitted_update_id!r}, "
-                f"preserved={recon_preserved_tools}, dup={recon_dup_rejected}, "
-                f"sw={recon_switched}, prompts={recon_prompts!r}"
+                f"Expected registration-only retry prompt and clean post-registration reconnect: "
+                f"out={recon_out_id!r}, calls={recon_calls}, notifies={recon_notify_count}, prompts={recon_prompts!r}"
             )
 
-        # (d) Budget-limit stop right after unified 1-turn `submit_exploration_update(has_experiment=True)`
+        # (d) Budget-limit stop right after `exploration` `submit_exploration_update(has_experiment=True)`
         #     persists `status='queued_for_experiment'` + `evaluation_mode` so resume requeues into
-        #     `ExperimentSubflow`; non-budget stop after `submit_exploration_item` reclaims the
+        #     `ExperimentSubflow`; non-budget stop after `select_direction` reclaims the
         #     CoW-provisioned checkout directory without leaking it on disk.
         from forersi.workflow_runtimes.task_state import TaskStop
 
-        budget_sess = sess.parent / "budget-unified-stop-check"
+        budget_sess = sess.parent / "budget-split-stop-check"
         budget_wf = TaskDefaultWorkflow(WorkflowConfig(), budget_sess, cache_directory=cache)
         budget_rev = budget_wf.task.publish_task(fast_sub_decl)
         budget_wf.exploration = ExplorationSubflow(budget_wf, "")
@@ -26275,41 +26229,42 @@ async def verify_checker_pool_and_subagents() -> None:
         )
         budget_slot = budget_wf.exploration.slot("explorer-1")
         budget_slot.explorer = budget_exp
-        budget_created_id: str | None = None
+        budget_cand_ws = budget_wf.workspaces_directory / "1-budget"
+        write_private_text(budget_cand_ws / "engine.py", "VERSION = 1\n")
+        budget_created_id = budget_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Budget Split Node",
+                description="Submit experiment in exploration just as budget stops.",
+                parent_exploration_ids=["0"],
+                status="exploring",
+                code_workspace_path=str(budget_cand_ws),
+            ),
+            task_revision_number=1,
+            record_entry="## Plan\nBudget pause right after exploration submit.\n",
+        )
+        assert budget_created_id is not None
 
-        async def budget_hit_propose(feedback: str | None, req_parent: str | None) -> str | None:
-            nonlocal budget_created_id
-            del feedback, req_parent
-            budget_exp.current_exploration_item_id = None
+        async def budget_hit_explore(item_id: str, feedback: str | None) -> bool:
+            del feedback
+            budget_exp.current_exploration_item_id = item_id
             budget_exp.turn_submitted_update_id = None
             budget_exp.submitted_evaluation_mode = None
-            rec = budget_exp.drafts_directory / "budget-prop.md"
-            write_private_text(rec, "## Plan\nBudget pause right after unified submit.\n")
+            rec = budget_exp.drafts_directory / f"item-{item_id}-record.md"
+            spec = budget_exp.drafts_directory / f"item-{item_id}-spec.md"
+            write_private_text(rec, "Implemented.\n")
+            write_private_text(spec, "Run screen benchmark.\n")
             budget_exp.record_draft_path = rec
-            budget_exp.spec_draft_path = None
+            budget_exp.spec_draft_path = spec
             budget_exp.step_tool_calls = StepToolCalls(
                 ExpectedToolCalls(
-                    step="select_direction",
-                    tools=frozenset({"submit_exploration_item", "submit_exploration_update"}),
-                    require_all=False,
+                    step="exploration",
+                    tools=frozenset({"submit_exploration_update"}),
                 ),
                 attempt_number=1,
-                completion_check=lambda: budget_exp.turn_submitted_update_id is not None,
             )
             try:
-                reg = await submit_exploration_item(
-                    name="Budget Unified Node",
-                    description="Submit experiment just as budget stops.",
-                    parent_exploration_ids=["0"],
-                    code_workspace_path=None,
-                    explorer=budget_exp,
-                )
-                uid = reg["exploration_id"]
-                budget_created_id = uid
-                write_private_text(Path(reg["record_draft_path"]), "Implemented.\n")
-                write_private_text(Path(reg["spec_draft_path"]), "Run screen benchmark.\n")
                 await submit_exploration_update(
-                    exploration_id=uid,
+                    exploration_id=item_id,
                     has_experiment=True,
                     evaluation_mode="screen",
                     explorer=budget_exp,
@@ -26321,12 +26276,12 @@ async def verify_checker_pool_and_subagents() -> None:
                         revision_number=1,
                     )
                 )
-                return uid
+                return True
             finally:
                 budget_exp.step_tool_calls = None
 
-        budget_exp.propose_direction = budget_hit_propose  # type: ignore[method-assign]
-        await budget_wf.exploration.select_direction(budget_slot, NewExplorationRound())
+        budget_exp.explore_item = budget_hit_explore  # type: ignore[method-assign]
+        await budget_wf.exploration.implement_item(budget_slot, budget_created_id)
         assert budget_created_id is not None
         if (
             budget_wf.exploration_pool.get(budget_created_id).status != "queued_for_experiment"
@@ -26334,7 +26289,7 @@ async def verify_checker_pool_and_subagents() -> None:
             or budget_slot.stage != "select_direction"
         ):
             raise AssertionError(
-                f"Expected budget stop after unified has_experiment=True to persist queued_for_experiment: "
+                f"Expected budget stop after exploration has_experiment=True to persist queued_for_experiment: "
                 f"status={budget_wf.exploration_pool.get(budget_created_id).status}, "
                 f"awaiting={budget_slot.awaiting_experiment_id}, stage={budget_slot.stage}"
             )
@@ -26356,7 +26311,7 @@ async def verify_checker_pool_and_subagents() -> None:
             or resumed_slot.stage == "conclude"
         ):
             raise AssertionError(
-                f"Expected budget-extended resume to requeue unified experiment instead of skipping to conclude: "
+                f"Expected budget-extended resume to requeue experiment instead of skipping to conclude: "
                 f"entry={requeued_entry!r}, slot=({resumed_slot.stage}, {resumed_slot.awaiting_experiment_id})"
             )
         for watcher_task in tuple(budget_resumed_wf.exploration.in_flight_experiments.values()):
@@ -26506,8 +26461,8 @@ async def verify_checker_pool_and_subagents() -> None:
                 f"Expected standalone SidecarCheckerWorkflow to pick primary claude-opus-4-6 without self-exclusion, got {primary_standalone_checker}"
             )
 
-        # Verify `task-inference`'s unified 1-turn `select_direction.j2` carries the GPU-lock and
-        # launch-topology safety rules (so skipping `exploration.j2` never drops ADR #169 guards).
+        # Verify `task-inference` keeps GPU-lock/launch-topology rules in `exploration.j2`
+        # while `select_direction.j2` stays strictly registration-only.
         from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
         inf_prompt_wf = TaskInferenceWorkflow(
@@ -26526,13 +26481,36 @@ async def verify_checker_pool_and_subagents() -> None:
                 "explorer_name": "explorer-1",
             },
         )
+        inf_explore_prompt = inf_prompt_wf.render_role_prompt(
+            "explorer/exploration.j2",
+            {
+                "task_file": inf_prompt_wf.session_directory / "revision_1.json",
+                "exploration_item": ExplorationItem(
+                    exploration_id="1",
+                    name="Check Guards",
+                    description="Check inference prompt guards.",
+                    parent_exploration_ids=["0"],
+                    code_workspace_path=str(fast_p1_ws),
+                ),
+                "exploration_record_path": inf_prompt_wf.session_directory / "record.md",
+                "record_draft_path": inf_prompt_wf.session_directory / "draft.md",
+                "spec_draft_path": inf_prompt_wf.session_directory / "spec.md",
+                "shared_cache": inf_prompt_wf.shared_cache,
+                "tool": "submit_exploration_update",
+                "comparison_catalog": [],
+                "feedback": None,
+            },
+        )
         if (
-            "shared lock protocol" not in inf_select_prompt
-            or str(inf_prompt_wf.inference_cache_directory) not in inf_select_prompt
-            or "launch topology" not in inf_select_prompt
+            "submit_exploration_update(" in inf_select_prompt
+            or "shared lock protocol" not in inf_explore_prompt
+            or str(inf_prompt_wf.inference_cache_directory) not in inf_explore_prompt
+            or "launch topology" not in inf_explore_prompt
+            or "never unprobed estimates alone" not in inf_explore_prompt
         ):
             raise AssertionError(
-                f"Expected task-inference unified select_direction.j2 to enforce GPU-lock and launch-topology guards:\n{inf_select_prompt}"
+                f"Expected registration-only select_direction.j2 and guarded exploration.j2:\n"
+                f"SELECT:\n{inf_select_prompt}\nEXPLORE:\n{inf_explore_prompt}"
             )
 
         # Verify `pending_baseline_publications` respects `elastic_slots=False` (`max_total_slots=2`):
@@ -45419,7 +45397,7 @@ async def verify_lineage_unshackling_and_stage_pacing() -> None:
 
             explorer.current_exploration_item_id = None
             explorer.required_parent_exploration_id = None
-            expect_tools("select_direction", "submit_exploration_item", "submit_exploration_update")
+            expect_tools("select_direction", "submit_exploration_item")
             reg = await submit_exploration_item(
                 name="Streaming 35 Bit Zipper",
                 description="Child branched from imported snapshot #3 and plateau #2.",
@@ -45434,8 +45412,11 @@ async def verify_lineage_unshackling_and_stage_pacing() -> None:
                 encoding="utf-8"
             ) == "ZIPPER_WIDTH = 36\n"
 
-            write_private_text(Path(reg["record_draft_path"]), "Verified Stage 1 slices.\n")
-            write_private_text(Path(reg["spec_draft_path"]), "Run screen.\n")
+            explorer.record_draft_path = drafts_dir / f"item-{child_id}-record.md"
+            explorer.spec_draft_path = drafts_dir / f"item-{child_id}-spec.md"
+            write_private_text(explorer.record_draft_path, "Verified Stage 1 slices.\n")
+            write_private_text(explorer.spec_draft_path, "Run screen.\n")
+            expect_tools("exploration", "submit_exploration_update")
             await expect_async_err(
                 McpToolError,
                 submit_exploration_update(
@@ -45446,7 +45427,7 @@ async def verify_lineage_unshackling_and_stage_pacing() -> None:
                 ),
             )
 
-            Path(reg["spec_draft_path"]).unlink(missing_ok=True)
+            explorer.spec_draft_path.unlink(missing_ok=True)
             await submit_exploration_update(
                 exploration_id=child_id,
                 has_experiment=False,

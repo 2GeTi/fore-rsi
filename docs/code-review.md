@@ -23,10 +23,9 @@ Once Pass 0 confirms that the premise, state ownership, and scope are sound, rev
 
 ### Pass 1: Complete Module Correctness and Symmetric Surfaces
 
-- Read complete modified modules alongside real upstream callers and downstream readers on disk; never judge correctness from isolated diff hunks or summary text alone.
-- Trace initialization, concurrency, cancellation, timeout, rollback, recovery, and resource release end to end.
-- Sweep all symmetric surfaces implied by the change in one pass, including CLI entry modes, live versus dormant views, agent backends, operating systems, packaging manifests, and localization parity.
-- Report only reachable defects backed by concrete inputs and observable failure paths, avoiding speculative defensive branches for impossible states.
+- Read complete modified modules, callers, and readers on disk rather than diff hunks or summaries alone, and trace init, concurrency, cancellation, timeout, rollback, recovery, and cleanup end to end.
+- When changing prompts, tool schemas, or step transitions, read the rendered step template directly against `ExpectedToolCalls`, `is_step_complete`, `retry_prompt`, tool guards, and turn-start inbox delivery in `base_agent.py`, judging the naive worker's easiest move first.
+- Sweep implied symmetric surfaces (CLI modes, live vs dormant views, backends, OSes, packaging, EN/ZH docs) and report only reachable defects with concrete triggers.
 
 ### Pass 2: Historical Invariants, Single Ownership, and Subtraction
 
@@ -42,9 +41,8 @@ Once Pass 0 confirms that the premise, state ownership, and scope are sound, rev
 
 ### Pass 4: End-to-End Verification and Zero-Poisoning Blind Check
 
-- Run `uv run --no-sync python scripts/verify_local.py` (formatting, static analysis, cross-platform type checking, repo hygiene, clean-room wheel packaging, and isolated end-to-end verification; see [docs/ci-cd.md](ci-cd.md)), inspecting raw command outputs and confirming zero leftover temporary build directories.
-- On major cross-module, workflow, or UI changes, run a fresh-context read-only blind review that receives only the raw user goal (or raw pull request diff), workspace path, and base Git reference, with zero author rationale or feature checklists smuggled into the prompt.
-- Whenever any pass uncovers a defect, treat it as a signal to search repository-wide for sibling occurrences of the same defect class, fix them together, and re-verify cleanly.
+- Run `uv run --no-sync python scripts/verify_local.py` (see [docs/ci-cd.md](ci-cd.md)), inspect raw output, and confirm zero leftover build directories.
+- On major changes, run a fresh read-only blind review receiving only the verbatim goal, workspace path, and base Git ref (zero author rationale or checklists); treat any defect as a class signal and fix siblings together.
 
 ## Self-Review and Pull Request Workflows
 

@@ -139,15 +139,14 @@ async def submit_exploration_item(
     deliverables; `Experimenter` dynamically claims extra idle units when parallelizing conditions),
     and `target_metrics`. For candidate branches (`#1+`), immediately CoW-provisions the isolated
     workspace from `parent_exploration_ids[0]` and returns `exploration_id`, `code_workspace_path`,
-    `exploration_record_path`, and `record_draft_path` + `spec_draft_path`: finish small focused
-    edits in the same turn via `submit_exploration_update`, or end the turn right after registration
-    so deeper multi-stage implementation runs in clean checkpointed `exploration` turns.
+    and `exploration_record_path`; end the turn immediately after registration so implementation
+    runs in a clean `exploration` turn.
     """
     explorer.require_tool_submission(submit_exploration_item.__name__)
     if explorer.current_exploration_item_id is not None:
         raise ToolError(
-            f"Exploration #{explorer.current_exploration_item_id} is already registered in this turn; "
-            "implement inside its provisioned workspace and call `submit_exploration_update` instead."
+            f"Exploration #{explorer.current_exploration_item_id} is already registered; "
+            "end this registration turn so implementation continues in the `exploration` step."
         )
     if explorer.workflow.task.should_stop:
         raise ToolError("The task has stopped; no new exploration can be registered.")
@@ -333,36 +332,12 @@ async def submit_exploration_item(
             result["primary_parent_fallback_warning"] = (
                 f"Requested primary parent #{exploration_item.parent_exploration_ids[0]} had no usable checkout; "
                 f"workspace fell back to #{exploration_item.provisioned_from_parent_id}. "
-                "Verify your merge plan or call switch_primary_parent before editing."
+                "Verify your merge plan, or call switch_primary_parent in the next exploration turn before editing."
             )
-        active_calls = explorer.active_step_calls
-        if (
-            active_calls is not None
-            and submit_exploration_update.__name__ in active_calls.expected.tools
-        ):
-            if explorer.record_draft_path is not None:
-                explorer.record_draft_path.unlink(missing_ok=True)
-            impl_record_draft = (
-                explorer.drafts_directory / f"item-{exploration_item_id}-record.md"
-            ).resolve()
-            impl_spec_draft = (
-                explorer.drafts_directory / f"item-{exploration_item_id}-spec.md"
-            ).resolve()
-            impl_record_draft.unlink(missing_ok=True)
-            impl_spec_draft.unlink(missing_ok=True)
-            explorer.record_draft_path = impl_record_draft
-            explorer.spec_draft_path = impl_spec_draft
-            result["record_draft_path"] = str(impl_record_draft)
-            result["spec_draft_path"] = str(impl_spec_draft)
-            result["next_step"] = (
-                "Workspace is provisioned and visible to peers. If this change is small and self-contained "
-                "(<= ~15-20 min), implement and locally verify inside code_workspace_path now, write notes "
-                "to record_draft_path (and spec_draft_path when has_experiment=true), and call "
-                "submit_exploration_update in this turn. For deeper multi-stage investigations or heavy "
-                "implementations, either end this registration turn now to start a clean implementation "
-                "turn, or finish Stage 1 (such as a fast diagnostic probe) and checkpoint via "
-                "submit_exploration_update(..., has_experiment=false, continue_exploring=true)."
-            )
+        result["next_step"] = (
+            "Node registered and workspace provisioned. End this turn now so implementation "
+            "starts cleanly in the next `exploration` turn."
+        )
     return result
 
 
@@ -407,7 +382,7 @@ async def report_no_viable_direction(
     if explorer.current_exploration_item_id is not None:
         raise ToolError(
             f"Exploration #{explorer.current_exploration_item_id} is already registered in this turn; "
-            "finish it via `submit_exploration_update` instead of `report_no_viable_direction`."
+            "end this registration turn instead of calling `report_no_viable_direction`."
         )
     explorer.reported_no_viable_direction = True
     logger.info("{} found no viable direction: {}", explorer.get_full_name(), reason)
@@ -810,13 +785,7 @@ async def switch_primary_parent(
     if explorer.workflow.task.should_stop:
         raise ToolError("The task has stopped; primary parent cannot be switched.")
     calls = explorer.active_step_calls
-    in_implement_window = calls is not None and (
-        calls.expected.step == "exploration"
-        or (
-            calls.expected.step == "select_direction"
-            and explorer.current_exploration_item_id is not None
-        )
-    )
+    in_implement_window = calls is not None and calls.expected.step == "exploration"
     if (
         not in_implement_window
         or calls is None

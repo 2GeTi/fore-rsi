@@ -106,7 +106,7 @@ class ExplorerSlot:
             +-- `InNodeContinuation` (`retry_experiment` / `advance_experiment`) --> `implement`
             +-- `publish=False` (`start_new_round` / `continue_exploration`)     --> self-retire
             +-- `publish=True` or `finish` --> `review_publication` (`AttachedCheckerSidecar`, or deferred until `#0` settles)
-        [Priority 2: new node] --> continuous warm session --> `select_direction` (inline `submit_exploration_update`, or `implement`)
+        [Priority 2: new node] --> continuous warm session --> `select_direction` (register) --> `implement`
             +-- `has_experiment=True`  --> detach async experiment & continue next round
             +-- `has_experiment=False` --> `conclude` immediately in same session
     """

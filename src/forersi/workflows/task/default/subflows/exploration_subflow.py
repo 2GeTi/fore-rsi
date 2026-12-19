@@ -113,8 +113,8 @@ class ExplorationSubflow(ExplorerPoolBase):
             Priority 1: pop ready `pending_baseline_publications` or `ready_to_conclude`
                         --> author-preferred continuous session --> `conclude_item`
                         (`retry_experiment` / `advance_experiment` stays in same session)
-            Priority 2: continuous warm session --> `select_direction` (inline `submit_exploration_update`, or `implement_item`)
-                        (`has_experiment=True` detaches async; `has_experiment=False` concludes)
+            Priority 2: continuous warm session --> `select_direction` (register + CoW-provision)
+                        --> `implement_item` (`has_experiment=True` detaches async; `False` concludes)
     """
 
     MIN_PUBLICATION_REVIEW_SAFETY_LIMIT: ClassVar[int] = 6
@@ -749,40 +749,8 @@ class ExplorationSubflow(ExplorerPoolBase):
             if selected is None:
                 return "task_stopped"
             seeded_high = bool(slot.suggested_direction)
-            implemented_in_same_turn = (
-                slot.explorer is not None and slot.explorer.turn_submitted_update_id == selected
-            )
-            if implemented_in_same_turn:
-                assert slot.explorer is not None
-                if self.is_stopping():
-                    self.preserve_interrupted_direction_or_update(
-                        slot,
-                        selected,
-                        high_priority=seeded_high,
-                    )
-                    return "task_stopped"
-                slot.explorer.turn_submitted_update_id = None
-                slot.required_parent_exploration_id = None
-                slot.suggested_direction = None
-                impl_outcome = await self.finalize_implemented_item(
-                    slot,
-                    selected,
-                    seeded_high=seeded_high,
-                )
-                match impl_outcome:
-                    case InNodeContinuation(feedback=fb):
-                        slot.enter_implement(selected, feedback=fb)
-                        self.workflow.save_checkpoint()
-                        return await self.drive_item(slot, selected)
-                    case ReadyToConclude(initial_feedback=fb):
-                        slot.enter_conclude(selected)
-                        self.workflow.save_checkpoint()
-                        return await self.drive_item(slot, selected, initial_conclude_feedback=fb)
-                    case decision:
-                        await self.reclaim_workspaces_if_needed()
-                        return decision
             # Re-check Priority-1 publications, conclusions, and queue backpressure before starting
-            # a separate implementation turn when `select_direction` only registered `selected`.
+            # the separate `exploration` turn for `selected`.
             if (
                 deferred_pub := self.pop_ready_baseline_publication(
                     preferred_explorer=slot.explorer_name
@@ -991,7 +959,6 @@ class ExplorationSubflow(ExplorerPoolBase):
         if self.is_stopping():
             if exploration_item_id is not None:
                 stop = self.workflow.task.stop_decision
-                already_submitted = explorer.turn_submitted_update_id == exploration_item_id
                 if stop is None or stop.is_budget_limit:
                     self.preserve_interrupted_direction_or_update(
                         slot,
@@ -999,13 +966,10 @@ class ExplorationSubflow(ExplorerPoolBase):
                         high_priority=bool(pending_suggestion),
                     )
                 else:
-                    explorer.turn_submitted_update_id = None
-                    explorer.turn_continue_exploring = False
-                    if not already_submitted:
-                        await self.retire_pending_direction(
-                            exploration_item_id,
-                            self.workflow.task.stop_reason or "Task stopped.",
-                        )
+                    await self.retire_pending_direction(
+                        exploration_item_id,
+                        self.workflow.task.stop_reason or "Task stopped.",
+                    )
             return None
 
         if exploration_item_id is None:

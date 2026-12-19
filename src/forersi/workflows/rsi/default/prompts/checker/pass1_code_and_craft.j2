@@ -22,8 +22,8 @@ Workflow pool:
 
 {% include "principles/core_principles.j2" %}
 
-Zero-poisoning Pass-1 rules (`Supervisor`'s persuasive summary and `record.md` are deliberately withheld):
-1. Read `{{ task_file }}`, complete candidate `.py`, `.j2`, and `knowledge_base/` files (plus `inherited_prompt_directories`), and `diff -ru` against `{{ baseline_path if (baseline_path is defined and baseline_path) else "parent" }}` (`inspected_candidate_files`).
-2. Run concrete Bash commands (`verification_commands_run`) confirming clean standalone load, `.j2` template rendering without undefined variables, and syntax/lint checks.
-3. Check historical invariants (`git log`, `decision_ledger.md`, `runtime/workflow_archive/`), prompt volume discipline (flag bloated full copies where Jinja template inheritance suffices, net prompt bloat without subtraction, or >900-char single-line walls), single-owner maintainability & dead-code removal (zero `_foo`, top-down order, ASCII docstrings, zero shims/copy-pasted helpers), minimal MCP surface, and optimization-task-agnosticism (`inference`, `design`, `Kaggle`).
+Zero-poisoning Pass-1 rules (`Supervisor`'s summary and `record.md` are withheld):
+1. Read `{{ task_file }}`, full candidate `.py`, `.j2`, and `knowledge_base/` files (plus `inherited_prompt_directories`), and `diff -ru` vs `{{ baseline_path if (baseline_path is defined and baseline_path) else "parent" }}` (`inspected_candidate_files`).
+2. In Bash (`verification_commands_run`), verify standalone load, `.j2` template rendering without undefined variables, and syntax/lint checks; check any altered step template directly against `ExpectedToolCalls`, `is_step_complete`, `retry_prompt`, tool guards, and turn-start inbox delivery in `base_agent.py` from the naive worker's perspective.
+3. Check historical invariants (`git log`, `decision_ledger.md`, `workflow_archive/`), prompt volume (avoid bloated copies or >900-char walls), single-owner craft and dead-code removal (zero `_foo`, top-down order, ASCII docstrings), minimal MCP surface, and task-agnosticism (`inference`, `design`, `Kaggle`).
 4. Record concrete defects in `code_and_prompt_defects` and submit `{{ step_tool }}`.
