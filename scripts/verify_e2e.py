@@ -7274,6 +7274,7 @@ def verify_same_name_worktree_switch(root: Path) -> None:
     Git checkout hook --> register and stage a sibling in the original repository
                       --> replay patch --> verify rollback or disposal through Git
     """
+    from forersi.utils.paths import write_private_bytes
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
     from forersi.workflow_runtimes.workspace_patches import WorkspaceReplacement
     from forersi.workflow_runtimes.workspace_provisioning import (
@@ -7312,7 +7313,7 @@ def verify_same_name_worktree_switch(root: Path) -> None:
     rel_forward = (
         f"gitdir: {admin.relative_to(candidate.resolve(), walk_up=True).as_posix()}\n".encode()
     )
-    (candidate / ".git").write_bytes(rel_forward)
+    write_private_bytes(candidate / ".git", rel_forward)
     common = resolve_git_common_dir(candidate)
     nested_moved = root / "moved" / "deep" / "candidate"
     nested_moved.parent.mkdir(parents=True, exist_ok=True)
@@ -7326,7 +7327,36 @@ def verify_same_name_worktree_switch(root: Path) -> None:
         raise AssertionError(
             "Cross-directory relative-pointer `move_git_worktree` round-trip failed."
         )
-    (candidate / ".git").write_bytes(pointer)
+    import forersi.workflow_runtimes.workspace_provisioning as provisioning_module
+
+    real_write_private_text = provisioning_module.write_private_text
+    for fail_on_call in (1, 2):
+        write_calls = 0
+
+        def fail_nth_pointer_write(
+            path: Path, text: str, *, newline: str | None = None, target_call: int = fail_on_call
+        ) -> None:
+            nonlocal write_calls
+            write_calls += 1
+            if write_calls == target_call:
+                raise PermissionError("simulated pointer write failure")
+            real_write_private_text(path, text, newline=newline)
+
+        provisioning_module.write_private_text = fail_nth_pointer_write  # type: ignore[assignment]
+        try:
+            moved_ok = move_git_worktree(common, candidate, nested_moved)
+        finally:
+            provisioning_module.write_private_text = real_write_private_text
+        if (
+            moved_ok
+            or not candidate.is_dir()
+            or nested_moved.exists()
+            or (candidate / ".git").read_bytes() != rel_forward
+        ):
+            raise AssertionError(
+                f"`move_git_worktree` failed to roll back directory/pointer on write step {fail_on_call}."
+            )
+    write_private_bytes(candidate / ".git", pointer)
 
     # A nested repository selects Git checkout even on hosts with copy-on-write support.
     git(parent, "init", "-q", "nested")
