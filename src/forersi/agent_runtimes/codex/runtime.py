@@ -251,12 +251,16 @@ class CodexAgentRuntime(AgentRuntime):
         recorded in `open_thread_index()` even if startup is cancelled mid-flight.
         """
         server = await self.start_app_server()
-        existing = member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
-        opening = asyncio.create_task(self.bind_conversation(server, existing))
         try:
-            await asyncio.shield(opening)
-        except asyncio.CancelledError:
-            await opening
+            existing = member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
+            opening = asyncio.create_task(self.bind_conversation(server, existing))
+            try:
+                await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                await opening
+                raise
+        except BaseException:
+            await self.close_app_server()
             raise
 
     async def start_app_server(self) -> CodexAppServer:
@@ -264,7 +268,7 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
         writable_roots = [str(directory) for directory in self.accessible_directories()]
-        server = self.app_server = CodexAppServer(
+        server = CodexAppServer(
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
             on_prompt_accepted=self.mark_prompt_accepted,
             on_model_selection=self.record_model_selection,
@@ -289,6 +293,7 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_directories = self.accessible_directories()
         self.config_restart_pending = False
         await server.start(await self.ensure_installed(), settings)
+        self.app_server = server
         return server
 
     def permission_settings(self) -> list[str]:
@@ -367,11 +372,7 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is not None and self.app_server.connection is None:
             await self.close_app_server()
         if self.app_server is None:
-            try:
-                await self.open_conversation()
-            except BaseException:
-                await self.close_app_server()
-                raise
+            await self.open_conversation()
         return True
 
     async def reset_conversation(self) -> bool:

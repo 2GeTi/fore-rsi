@@ -2614,11 +2614,16 @@ async def verify_worker_dispatch() -> None:
         DISPATCH_TIMEOUT_SECONDS = 0.5
 
         async def open_conversation(self) -> None:
+            await self.start_app_server()
+
+        async def start_app_server(self) -> CodexAppServer:
+            assert self.app_server is None
             server = CodexAppServer(on_prompt_accepted=self.mark_prompt_accepted)
             server.thread_id = "worker"
             server.connection = await connect(f"ws://127.0.0.1:{port}", proxy=None)
             server.reader = asyncio.create_task(server.read_messages(server.connection))
             self.app_server = server
+            return server
 
     class LocalPane(LocalCodex):
         async def get_agent(self) -> dict | None:
@@ -2827,6 +2832,15 @@ async def verify_worker_dispatch() -> None:
                 agent_name="coordinator",
                 tool_mcp_host=host,
             )
+            # A failed interactive bind must release the server before the pane retries.
+            opening = asyncio.create_task(CodexAgentRuntime.open_conversation(pane))
+            socket = await peers.get()
+            request = json.loads(await socket.recv())
+            assert request["method"] == "config/read"
+            await socket.send(json.dumps({"id": request["id"], "error": {"message": "rejected"}}))
+            (error,) = await asyncio.gather(opening, return_exceptions=True)
+            assert isinstance(error, CodexAppServerError) and pane.app_server is None
+            await socket.wait_closed()
             await pane.open_conversation()
             try:
                 assert await pane.is_healthy()
