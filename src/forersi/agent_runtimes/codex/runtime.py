@@ -245,13 +245,15 @@ class CodexAgentRuntime(AgentRuntime):
     async def open_conversation(self) -> None:
         """Start the member-private app-server, then create or resume its Codex thread.
 
-        Called by `AgentRuntime.open_runtime()` while `self.lifecycle` is held.
-        `stop_agent_runtime` closes the server on close, reconnect, and failed-start rollback.
+        Called by `open_runtime()`, `attach_live_pane_runtime()`, and `open_headless_turn()` while
+        `self.lifecycle` is held, closing `self.app_server` immediately if thread binding fails.
         Shielding `bind_conversation` guarantees a newly allocated native thread ID is always
         recorded in `open_thread_index()` even if startup is cancelled mid-flight.
         """
-        server = await self.start_app_server()
+        if self.app_server is not None:
+            raise RuntimeError("This runtime already owns a Codex app-server.")
         try:
+            server = await self.start_app_server()
             existing = member_thread_id(self.workflow_directory, self.get_agent_file_path(".id"))
             opening = asyncio.create_task(self.bind_conversation(server, existing))
             try:
@@ -268,7 +270,7 @@ class CodexAgentRuntime(AgentRuntime):
         if self.app_server is not None:
             raise RuntimeError("This runtime already owns a Codex app-server.")
         writable_roots = [str(directory) for directory in self.accessible_directories()]
-        server = CodexAppServer(
+        server = self.app_server = CodexAppServer(
             on_activity=lambda assistant: self.record_stream_activity(assistant_output=assistant),
             on_prompt_accepted=self.mark_prompt_accepted,
             on_model_selection=self.record_model_selection,
@@ -293,7 +295,6 @@ class CodexAgentRuntime(AgentRuntime):
         self.launched_directories = self.accessible_directories()
         self.config_restart_pending = False
         await server.start(await self.ensure_installed(), settings)
-        self.app_server = server
         return server
 
     def permission_settings(self) -> list[str]:

@@ -373,22 +373,35 @@ class AgentRuntime(ABC):
         if was_headless:
             await self.release_headless_for_pane_attach()
         executable = await self.ensure_installed()
-        await self.open_conversation()
-        command = self.build_launch_command(
-            executable, system_prompt=self.effective_system_prompt()
-        )
-        promoted_entry = self.is_entry_pane and self.current_pane_state == "paused"
-        if promoted_entry:
-            self.current_pane_state = "ready"
-        pane = await self.launch_agent_pane(
-            self.workspace_id,
-            command,
-            self.current_pane_state,
-            self.is_entry_pane,
-        )
-        self.dormant = False
-        self.headless_active = False
+        promoted_entry = False
         try:
+            await self.open_conversation()
+            command = self.build_launch_command(
+                executable, system_prompt=self.effective_system_prompt()
+            )
+            promoted_entry = self.is_entry_pane and self.current_pane_state == "paused"
+            if promoted_entry:
+                self.current_pane_state = "ready"
+            claim = asyncio.create_task(
+                self.launch_agent_pane(
+                    self.workspace_id,
+                    command,
+                    self.current_pane_state,
+                    self.is_entry_pane,
+                )
+            )
+            try:
+                pane = await asyncio.shield(claim)
+            except asyncio.CancelledError as cancellation:
+                try:
+                    await claim
+                except Exception as error:
+                    raise cancellation from error
+                self.dormant = False
+                self.headless_active = False
+                raise
+            self.dormant = False
+            self.headless_active = False
             agent = await self.wait_for_terminal_ready(pane, is_entry=self.is_entry_pane)
             await self.wait_for_dispatch_ready(agent)
         except BaseException:
@@ -396,8 +409,12 @@ class AgentRuntime(ABC):
                 self.current_pane_state = "paused"
             try:
                 await self.suspend_to_dormant_pane()
-            finally:
-                self.dormant = True
+            except Exception as cleanup_error:
+                logger.opt(exception=cleanup_error).warning(
+                    "Could not fully suspend {} after a failed pane attach: {}",
+                    self.agent_name,
+                    cleanup_error,
+                )
             raise
         self.failed_pane_id = None
         if promoted_entry and self.on_entry_pane_activated is not None:
@@ -451,26 +468,30 @@ class AgentRuntime(ABC):
             if self.workspace_id:
                 if self.headless_active:
                     self.headless_active = False
-                    await self.stop_agent_runtime(fast=True)
-                    pane = await self.mount_dormant_pane(
-                        self.workspace_id, initial_state=self.current_pane_state
-                    )
-                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                    self.dormant = True
+                    try:
+                        await self.stop_agent_runtime(fast=True)
+                    finally:
+                        pane = await self.mount_dormant_pane(
+                            self.workspace_id, initial_state=self.current_pane_state
+                        )
+                        self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                 else:
-                    pane = await self.mount_dormant_pane(
-                        self.workspace_id, initial_state=self.current_pane_state
-                    )
-                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                    self.dormant = True
-                    self.headless_active = False
-                    await self.stop_agent_runtime(fast=True)
+                    try:
+                        pane = await self.mount_dormant_pane(
+                            self.workspace_id, initial_state=self.current_pane_state
+                        )
+                        self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                        self.dormant = True
+                    finally:
+                        self.headless_active = False
+                        await self.stop_agent_runtime(fast=True)
                 manager.register(self)
-            elif not self.dormant:
+            else:
                 self.headless_active = False
                 await self.stop_agent_runtime(fast=True)
-                self.dormant = True
         finally:
+            self.dormant = True
+            self.headless_active = False
             manager.release_turn_permit(self)
 
     async def prepare_for_conversation_reset(self) -> None:
@@ -911,8 +932,9 @@ class AgentRuntime(ABC):
     async def open_conversation(self) -> None:
         """Prepare a fresh or resumed native conversation before launching the member's pane.
 
-        Called by `open_runtime()` while `self.lifecycle` is held and MCP tools are already
-        published. Backends that open conversations directly via CLI flags may leave this as a no-op.
+        Called by `open_runtime()` and `attach_live_pane_runtime()` while `self.lifecycle` is held
+        and MCP tools are already published. Backends that open conversations directly via CLI flags
+        may leave this as a no-op.
         """
 
     @abstractmethod
@@ -1144,8 +1166,9 @@ class AgentRuntime(ABC):
     ) -> PaneLocation:
         """Ensure the member's terminal pane and start its CLI process as one shielded unit.
 
-        Called by `open_runtime()` inside `asyncio.shield` so `self.pane_id`, `self.terminal_id`, and
-        `self.failed_pane_id` stay synchronized with the terminal server if cancelled mid-flight.
+        Called by `open_runtime()` and `attach_live_pane_runtime()` inside `asyncio.shield` so
+        `self.pane_id`, `self.terminal_id`, and `self.failed_pane_id` stay synchronized with the
+        terminal server if cancelled mid-flight.
         """
         pane = await self.get_pane(workspace_id, command, initial_state=initial_state)
         await self.start_agent_in_pane(pane, command, is_entry)
@@ -1224,6 +1247,8 @@ class AgentRuntime(ABC):
                 capture_output=True,
             )
         self.pane_id, self.terminal_id = pane["pane_id"], target
+        self.dormant = False
+        self.headless_active = False
         if is_entry:
             await report_terminal_metadata(
                 self.terminal_session_name,
@@ -1334,8 +1359,7 @@ class AgentRuntime(ABC):
         target = self.terminal_id
         try:
             await self.remove_failed_pane()
-            if not self.dormant:
-                await self.stop_agent_runtime(fast=fast)
+            await self.stop_agent_runtime(fast=fast)
             if target is not None:
                 with suppress(OSError, subprocess.CalledProcessError):
                     rpc_removed = await call_terminal_rpc(
