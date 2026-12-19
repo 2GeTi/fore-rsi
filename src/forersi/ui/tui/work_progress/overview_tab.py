@@ -970,8 +970,12 @@ def append_overview_branch_rows(
                 )
             )
 
-        live_elapsed = app.usage_summary.active_seconds if app.show_live_progress else None
-        node_secs = item.node_duration_seconds(live_elapsed)
+        effective_elapsed = (
+            app.usage_summary.active_seconds
+            if app.show_live_progress or item.active_work_started_at_seconds is not None
+            else None
+        )
+        node_secs = item.node_duration_seconds(effective_elapsed)
         # Single-channel status rule: leading glyph (`✓` mature, `●` active, `○` retired) and
         # session-wide `#pause-bar` already encode primary status & pause state; append text only
         # when a specific sub-phase (`queued`, `running`, `awaiting review`, `blocked`, or stage N)

@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
@@ -50,6 +50,7 @@ from forersi.workflow_runtimes.quota_recovery import (
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
     SessionMonitor,
+    SessionSnapshot,
     collect_target_accessible_directories,
     resolve_monitored_session_target,
 )
@@ -66,6 +67,16 @@ from .checkpoint import (
     load_rsi_checkpoint,
     rsi_checkpoint_path,
     save_rsi_checkpoint,
+)
+from .inner_active_work import InnerSessionActiveWorkSync
+from .inner_sessions import (
+    OuterAttemptOverlapState,
+    OuterOverlapLedger,
+    active_candidate_id_for_snapshot,
+)
+from .inner_sessions import canonical_inner_session_key as resolve_canonical_inner_session_key
+from .inner_sessions import (
+    match_candidate_id_for_workflow_path as resolve_candidate_id_for_workflow_path,
 )
 from .subflows import run_supervision_subflow
 
@@ -137,6 +148,13 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
+        self.overlap_ledger = OuterOverlapLedger(
+            session_directory=self.session_directory,
+            workspaces_directory=self.workspaces_directory,
+            exploration_pool=self.exploration_pool,
+            inner_monitor=self.inner_monitor,
+        )
+        self.inner_active_work = InnerSessionActiveWorkSync(self.overlap_ledger)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the reactive `Supervisor` + blind `Checker` workflow evolution loop."""
@@ -171,6 +189,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         """
         if self.lead_subflow_concluded or self.task.should_stop or self.stop_requested.is_set():
             await self.stop_managed_inner_sessions()
+        if not self.storage_abandoned:
+            self.sync_candidate_inner_active_work(notify=False)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
@@ -212,34 +232,26 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     # Managed detached inner-session tracking and combined budget accounting
     # ------------------------------------------------------------------
 
-    def normalize_inner_session_ref(self, session_ref: str | None) -> tuple[str, str] | None:
-        """Validate `session_ref` (rejecting empty or self-pointing refs) into `(raw_ref, session_name)`."""
-        cleaned = (session_ref or "").strip()
-        if not cleaned:
-            return None
-        resolved_name = cleaned
-        with suppress(ValueError):
-            resolved_name, _, target_directory = resolve_monitored_session_target(
-                self.session_directory.parent.resolve(), cleaned
-            )
-            if target_directory == self.session_directory.resolve():
-                return None
-        return cleaned, resolved_name
+    def canonical_inner_session_key(self, session_ref: str | None) -> str | None:
+        """Return canonical inner-session key (`session_name` under `output_root`, else resolved path)."""
+        return resolve_canonical_inner_session_key(self.session_directory, session_ref)
 
     def bind_active_inner_session(self, session_ref: str) -> None:
         """Set `active_inner_session` in memory so `SessionMonitor` tracks it."""
-        if (normalized := self.normalize_inner_session_ref(session_ref)) is not None:
-            self.checkpoint.active_inner_session = normalized[0]
+        if (canonical := self.canonical_inner_session_key(session_ref)) is not None:
+            self.checkpoint.active_inner_session = canonical
 
     def register_managed_inner_session(self, session_ref: str, *, make_active: bool = True) -> None:
         """Record a detached inner session started or switched by this outer evolution session."""
-        if (normalized := self.normalize_inner_session_ref(session_ref)) is None:
+        if (canonical := self.canonical_inner_session_key(session_ref)) is None:
             return
-        cleaned, _resolved_name = normalized
-        if cleaned not in self.checkpoint.managed_inner_sessions:
-            self.checkpoint.managed_inner_sessions.append(cleaned)
+        is_new = canonical not in self.checkpoint.managed_inner_sessions
+        if is_new:
+            self.checkpoint.managed_inner_sessions.append(canonical)
         if make_active:
-            self.checkpoint.active_inner_session = cleaned
+            self.checkpoint.active_inner_session = canonical
+        if is_new:
+            self.sync_candidate_inner_active_work(notify=False)
 
     def write_upstream_graduation_handoff(self) -> Path:
         """Publish structured `<session>/shared/upstream_graduation.md` for Layer-3 `--reference` absorption."""
@@ -390,38 +402,32 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     ) -> None:
         """Associate `session_ref` with workflow node `candidate_id` in `checkpoint.candidate_inner_sessions`."""
         clean_candidate_id = (candidate_id or "").strip()
-        normalized = self.normalize_inner_session_ref(session_ref)
-        if not clean_candidate_id or normalized is None:
+        canonical = self.canonical_inner_session_key(session_ref)
+        if not clean_candidate_id or canonical is None:
             return
-        cleaned, _ = normalized
         if register_managed:
-            self.register_managed_inner_session(cleaned, make_active=False)
+            self.register_managed_inner_session(canonical, make_active=False)
         existing = self.checkpoint.candidate_inner_sessions.setdefault(clean_candidate_id, [])
-        if cleaned not in existing:
-            existing.append(cleaned)
+        if canonical not in existing:
+            existing.append(canonical)
 
     def match_candidate_id_for_workflow_path(self, raw_path: str | None) -> str | None:
         """Return the exploration `#ID` whose `workspaces/<id>-<name>` contains `raw_path`, or `None`."""
-        if not raw_path or not raw_path.strip():
-            return None
-        candidate_path = Path(raw_path.strip()).expanduser()
-        if candidate_path.name == "workflow.py":
-            candidate_path = candidate_path.parent
-        with suppress(OSError):
-            resolved = candidate_path.resolve()
-            workspaces_root = self.workspaces_directory
-            if resolved.parent == workspaces_root:
-                prefix, separator, _ = resolved.name.partition("-")
-                if separator and prefix.isdigit():
-                    return prefix
-            for pool_item in self.exploration_pool.list():
-                if (
-                    pool_item.exploration_id
-                    and pool_item.code_workspace_path
-                    and Path(pool_item.code_workspace_path).resolve() == resolved
-                ):
-                    return pool_item.exploration_id
-        return None
+        return resolve_candidate_id_for_workflow_path(
+            raw_path,
+            session_directory=self.session_directory,
+            workspaces_directory=self.workspaces_directory,
+            pool_items=self.exploration_pool.list(),
+        )
+
+    def active_candidate_id_for_inner_snapshot(self, snapshot: SessionSnapshot) -> str | None:
+        """Resolve the currently executing workflow candidate `#ID` for an inner `SessionSnapshot`."""
+        return active_candidate_id_for_snapshot(
+            snapshot,
+            session_directory=self.session_directory,
+            workspaces_directory=self.workspaces_directory,
+            pool_items=self.exploration_pool.list(),
+        )
 
     def sync_inner_session_candidate_bindings(self) -> None:
         """Bind explicitly tracked active or managed inner sessions running `<session>/workspaces/<id>-*` to `#ID`."""
@@ -442,29 +448,205 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                 if resolved_snapshot_dir.parent != output_root
                 else snapshot.session_name
             )
+            active_cid = self.active_candidate_id_for_inner_snapshot(snapshot)
+            spec_cid = self.match_candidate_id_for_workflow_path(snapshot.workflow_spec)
             matched_candidate_id: str | None = None
-            for workflow_path in (snapshot.active_workflow_dir, snapshot.workflow_spec):
-                if (
-                    candidate_id := self.match_candidate_id_for_workflow_path(workflow_path)
-                ) is not None:
-                    matched_candidate_id = candidate_id
-                    self.record_candidate_inner_session(
-                        candidate_id,
-                        canonical_ref,
-                        register_managed=True,
-                    )
+            for cid in dict.fromkeys(c for c in (active_cid, spec_cid) if c is not None):
+                matched_candidate_id = matched_candidate_id or cid
+                self.record_candidate_inner_session(
+                    cid,
+                    canonical_ref,
+                    register_managed=True,
+                )
             if matched_candidate_id is not None and not self.checkpoint.active_inner_session:
                 self.checkpoint.active_inner_session = canonical_ref
+        self.sync_candidate_inner_active_work()
 
-    def managed_inner_usage_totals(self) -> tuple[TokenUsage, dict[str, TokenUsage]]:
-        """Sum total and per-harness `TokenUsage` across detached inner sessions."""
+    def begin_member_active_work(
+        self,
+        node_ids: Sequence[str],
+        *,
+        started_at_elapsed: float | None = None,
+    ) -> tuple[str, ...]:
+        """Allow outer `Supervisor` observation turns on seeded `"mature"` `#0` to open live 1D spans."""
+        pool = self.active_work_pool()
+        clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
+        if pool is None or self.storage_abandoned or not clean_ids:
+            return ()
+        if len(clean_ids) == 1:
+            pool.begin_active_work_span(
+                clean_ids[0],
+                started_at_elapsed=started_at_elapsed,
+                allow_settled=(clean_ids[0] == BASELINE_ID),
+            )
+        return clean_ids
+
+    @staticmethod
+    def agent_overlap_key(agent: BaseAgent | None) -> str:
+        """Return a stable per-agent key isolating concurrent outer agent attempts."""
+        if agent is None:
+            return "__workflow__"
+        if hasattr(agent, "get_full_name"):
+            return agent.get_full_name()
+        return f"agent:{id(agent)}"
+
+    def on_member_turn_attempt_started(self, agent: BaseAgent | None = None) -> None:
+        """Flush pre-step inner active work and snapshot running inner sessions for `agent`."""
+        if agent is not None and not agent.participates_in_node_active_work():
+            return
+        agent_key = self.agent_overlap_key(agent)
+        if self.overlap_ledger.has_attempt(agent_key):
+            return
+        if self.checkpoint.managed_inner_sessions and not self.storage_abandoned:
+            self.sync_candidate_inner_active_work(notify=False)
+        if not self.storage_abandoned:
+            self.overlap_ledger.begin_attempt(
+                agent_key,
+                managed_sessions=self.checkpoint.managed_inner_sessions,
+                watermarks=self.checkpoint.inner_session_active_watermarks,
+            )
+
+    def on_member_step_active_work_finished(
+        self,
+        agent: BaseAgent | None = None,
+        *,
+        unsynced_credited_by_node: Mapping[str, float] | None = None,
+    ) -> None:
+        """Release `agent`'s outer-attempt snapshot and flush any deferred inner active work."""
+        if agent is not None and not agent.participates_in_node_active_work():
+            return
+        clean_overlap, popped_state = self.overlap_ledger.consume_attempt(
+            self.agent_overlap_key(agent),
+            unsynced_credited_by_node,
+        )
+        if (
+            (popped_state is not None or clean_overlap)
+            and self.checkpoint.managed_inner_sessions
+            and not self.storage_abandoned
+        ):
+            self.sync_candidate_inner_active_work(
+                overlap_by_candidate=clean_overlap or None,
+                notify=False,
+                attempt_state=popped_state,
+            )
+
+    def flush_inner_active_work_before_handoff(self) -> None:
+        """Flush managed inner active work before branching or redeploying a candidate mid-turn."""
+        now = self.sample_active_work_clock()
+        inflight_by_agent: dict[str, dict[str, float]] = {}
+        inflight_candidates: set[str] = set()
+        for group in self.workgroups.values():
+            for agent in group.agents.values():
+                by_node = agent.inflight_active_work_by_node(now)
+                if by_node:
+                    inflight_by_agent[self.agent_overlap_key(agent)] = by_node
+                    inflight_candidates.update(by_node)
+        delta_overlap, active_state = self.overlap_ledger.record_handoff_deduction(
+            inflight_by_agent
+        )
+        self.sync_candidate_inner_active_work(
+            overlap_by_candidate=delta_overlap or None,
+            notify=False,
+            ignore_pending_for=frozenset(inflight_candidates),
+            attempt_state=active_state,
+        )
+
+    def has_pending_outer_turn_work(
+        self,
+        candidate_id: str | None,
+        *,
+        ignore_candidates: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Return whether an outer non-Coordinator agent holds open/unbound work on `candidate_id`."""
+        if not candidate_id or candidate_id in ignore_candidates:
+            return False
+        if self.exploration_pool.active_work_span_counts.get(candidate_id, 0) > 0:
+            return True
+        for group in self.workgroups.values():
+            for agent in group.agents.values():
+                already_deducted = self.overlap_ledger.deducted_for_agent(
+                    self.agent_overlap_key(agent),
+                    candidate_id,
+                )
+                if agent.has_pending_active_work_for_node(
+                    candidate_id,
+                    already_deducted=already_deducted,
+                ):
+                    return True
+        return False
+
+    def on_member_turn_attempt_finished(
+        self,
+        agent: BaseAgent | None = None,
+        *,
+        credited_by_node: Mapping[str, float],
+        started_clock: float,
+        ended_clock: float,
+    ) -> None:
+        """Advance inner watermarks strictly by `agent`'s own overlapping outer turn seconds."""
+        super().on_member_turn_attempt_finished(
+            agent,
+            credited_by_node=credited_by_node,
+            started_clock=started_clock,
+            ended_clock=ended_clock,
+        )
+        if agent is not None and not agent.participates_in_node_active_work():
+            return
+        if agent is not None and agent.has_unbound_active_work():
+            return
+        clean_overlap, popped_state = self.overlap_ledger.consume_attempt(
+            self.agent_overlap_key(agent),
+            credited_by_node,
+        )
+        if clean_overlap or popped_state is not None:
+            self.sync_candidate_inner_active_work(
+                overlap_by_candidate=clean_overlap or None,
+                notify=False,
+                attempt_state=popped_state,
+            )
+
+    def sync_candidate_inner_active_work(
+        self,
+        candidate_id: str | None = None,
+        *,
+        usage_by_directory: Mapping[Path, SessionUsageSummary] | None = None,
+        notify: bool = True,
+        min_delta_seconds: float = 0.0,
+        overlap_by_candidate: Mapping[str, float] | None = None,
+        ignore_pending_for: frozenset[str] = frozenset(),
+        attempt_state: OuterAttemptOverlapState | None = None,
+    ) -> None:
+        """Credit per-inner-session `active_seconds` deltas strictly onto each session's live candidate."""
+        self.inner_active_work.sync(
+            managed_sessions=self.checkpoint.managed_inner_sessions,
+            watermarks=self.checkpoint.inner_session_active_watermarks,
+            candidate_sessions=self.checkpoint.candidate_inner_sessions,
+            has_pending_outer_work=lambda cid: self.has_pending_outer_turn_work(
+                cid,
+                ignore_candidates=ignore_pending_for,
+            ),
+            save_checkpoint=self.save_checkpoint,
+            storage_abandoned=self.storage_abandoned,
+            candidate_id=candidate_id,
+            usage_by_directory=usage_by_directory,
+            notify=notify,
+            min_delta_seconds=min_delta_seconds,
+            overlap_by_candidate=overlap_by_candidate,
+            attempt_state=attempt_state,
+        )
+
+    def collect_managed_inner_usages(
+        self,
+    ) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
+        """Collect per-directory usage summaries and `TokenUsage` totals across detached inner sessions."""
         if not self.checkpoint.managed_inner_sessions:
-            return TokenUsage(), {}
+            return TokenUsage(), {}, {}
         subworkflow_directories = {
             binding.directory.resolve()
             for binding in discover_session_subworkflows(self.session_directory)
         }
         seen_directories: set[Path] = set()
+        usage_by_directory: dict[Path, SessionUsageSummary] = {}
         extra_total = TokenUsage()
         extra_by_harness: dict[str, TokenUsage] = {}
         output_root = self.session_directory.parent.resolve()
@@ -487,6 +669,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     and saved_usage.total.total_tokens > live_usage.total.total_tokens
                     else live_usage
                 )
+                usage_by_directory[resolved] = chosen_usage
                 extra_total = extra_total.add(chosen_usage.total)
                 for harness_key, harness_usage in normalize_harness_usage_map(
                     chosen_usage.by_harness
@@ -494,6 +677,11 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     extra_by_harness[harness_key] = extra_by_harness.get(
                         harness_key, TokenUsage()
                     ).add(harness_usage)
+        return extra_total, extra_by_harness, usage_by_directory
+
+    def managed_inner_usage_totals(self) -> tuple[TokenUsage, dict[str, TokenUsage]]:
+        """Sum total and per-harness `TokenUsage` across detached inner sessions."""
+        extra_total, extra_by_harness, _ = self.collect_managed_inner_usages()
         return extra_total, extra_by_harness
 
     def combined_spend_telemetry(self) -> dict[str, object]:
@@ -511,10 +699,19 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             "combined_cost_usd": round(outer_usage.total.cost_usd + inner_total.cost_usd, 4),
         }
 
-    def on_usage_updated(self, summary: SessionUsageSummary) -> None:
+    def on_usage_updated(
+        self,
+        summary: SessionUsageSummary,
+        *,
+        precomputed_inner: tuple[TokenUsage, dict[str, TokenUsage]] | None = None,
+    ) -> None:
         """Enforce outer `token_budget` and `cost_budget` against outer plus managed inner spend."""
         if not self.shutting_down:
-            inner_total, inner_by_harness = self.managed_inner_usage_totals()
+            inner_total, inner_by_harness = (
+                precomputed_inner
+                if precomputed_inner is not None
+                else self.managed_inner_usage_totals()
+            )
             merged_by_harness = normalize_harness_usage_map(summary.by_harness)
             for harness_key, harness_usage in inner_by_harness.items():
                 merged_by_harness[harness_key] = merged_by_harness.get(
@@ -541,8 +738,17 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         if (now - self.last_combined_budget_refresh_at) < 2.5:
             return
         self.last_combined_budget_refresh_at = now
+        inner_total, inner_by_harness, usage_by_dir = self.collect_managed_inner_usages()
+        self.sync_candidate_inner_active_work(
+            usage_by_directory=usage_by_dir,
+            notify=False,
+            min_delta_seconds=30.0,
+        )
         summary = self.cached_usage_summary or self.collect_usage()
-        self.on_usage_updated(summary)
+        self.on_usage_updated(
+            summary,
+            precomputed_inner=(inner_total, inner_by_harness),
+        )
         if self.task.should_stop:
             self.operator_interrupt.set()
             return

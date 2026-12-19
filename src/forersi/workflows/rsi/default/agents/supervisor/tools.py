@@ -330,6 +330,7 @@ async def create_workflow_candidate(
     revision = workflow.task.current_task
     if revision is None:
         raise ToolError("Cannot create a workflow candidate before a task revision is active.")
+    workflow.flush_inner_active_work_before_handoff()
 
     clean_source = source_workflow.strip() if source_workflow and source_workflow.strip() else None
     raw_parents = [
@@ -508,8 +509,10 @@ async def create_workflow_candidate(
         )
     if assigned_id == BASELINE_ID:
         workflow.checkpoint.cold_start_baseline = not is_seeded_baseline
-    if not is_seeded_baseline:
-        supervisor.active_candidate_id = assigned_id
+    if is_seeded_baseline:
+        supervisor.attribute_unbound_turn_work(BASELINE_ID)
+    supervisor.active_candidate_id = assigned_id
+    supervisor.sync_turn_active_work_bindings()
 
     workflow.shared_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     record_path = (
@@ -976,6 +979,9 @@ def commit_supervision_turn(
         except (OSError, ValueError) as error:
             raise ToolError(str(error)) from error
 
+    if clean_inner_session:
+        workflow.register_managed_inner_session(clean_inner_session, make_active=True)
+
     if clean_observed_id is not None:
         assert observed_item_target is not None
         observed_item = observed_item_target
@@ -990,6 +996,13 @@ def commit_supervision_turn(
             None if observed_item.status in ("mature", "retired") else clean_observed_id
         )
         workflow.checkpoint.observing_candidate_id = resolved_observed_id
+        if raw_decision.action == "observe":
+            if clean_observed_id == BASELINE_ID and supervisor.active_candidate_id is None:
+                supervisor.attribute_unbound_turn_work(BASELINE_ID)
+            supervisor.active_candidate_id = (
+                BASELINE_ID if clean_observed_id == BASELINE_ID else resolved_observed_id
+            )
+            supervisor.sync_turn_active_work_bindings()
         if raw_decision.action == "observe" and observed_item.status == "exploring":
             is_chinese = contains_cjk(
                 revision.task_submission.goal if revision is not None else observed_item.name
@@ -1012,16 +1025,16 @@ def commit_supervision_turn(
             )
     elif raw_decision.action == "observe":
         workflow.checkpoint.observing_candidate_id = None
-    if (
-        raw_decision.action in ("retire_candidate", "promote_candidate")
-        and clean_candidate_id
-        and clean_inner_session
-    ):
-        workflow.record_candidate_inner_session(
-            clean_candidate_id,
-            clean_inner_session,
-            register_managed=True,
-        )
+        supervisor.active_candidate_id = None
+    if raw_decision.action in ("retire_candidate", "promote_candidate") and clean_candidate_id:
+        supervisor.active_candidate_id = clean_candidate_id
+        supervisor.sync_turn_active_work_bindings()
+        if clean_inner_session:
+            workflow.record_candidate_inner_session(
+                clean_candidate_id,
+                clean_inner_session,
+                register_managed=True,
+            )
 
     return raw_decision.model_copy(
         update={

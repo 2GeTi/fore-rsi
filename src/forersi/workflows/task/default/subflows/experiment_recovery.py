@@ -304,6 +304,8 @@ def check_experiment_progress(
         if refresh_pids:
             artifacts, estimate = subflow.item_artifacts_and_estimate(entry.exploration_id)
             run.refresh_pid(now, artifacts_dir=artifacts, estimated_seconds=estimate)
+            if run.exited_at is not None:
+                subflow.finish_background_active_work(entry.exploration_id, ended_at=run.exited_at)
         if not run.stall_wake_count and now < run.last_activity_at + PROCESS_TREE_STALL_SECONDS:
             return None
     return "Experimenter missed the scheduled check and no live local PID was found."
@@ -552,6 +554,8 @@ def adopt_interrupted_runs(
         pid_alive = saved.pid is not None and is_tracked_pid_running(
             saved.pid, saved.pid_created_at
         )
+        if not pid_alive:
+            subflow.finish_background_active_work(item_id)
         owner = members_by_id.get(saved.owner) if saved.owner is not None else None
         if saved.owner is None and members_by_id:
             owner = next(iter(members_by_id.values()))
@@ -634,6 +638,7 @@ def adopt_interrupted_runs(
                     pid_exited=False,
                 ),
             )
+            subflow.start_background_active_work(item_id)
             record_unit_warm_state(
                 subflow,
                 leased_now,
@@ -729,6 +734,18 @@ def record_fast_shutdown_interruption(
     entry = subflow.entries.get(exploration_item_id)
     if entry is None or entry.mode != "team" or entry.phase == "cleanup_pending":
         return
+    running = entry.running
+    if (
+        subflow.is_stopping()
+        or subflow.workflow.shutting_down
+        or running is None
+        or running.exited_at is not None
+        or running.is_pid_alive() is not True
+    ):
+        subflow.finish_background_active_work(
+            exploration_item_id,
+            ended_at=running.exited_at if running is not None else None,
+        )
     pin = entry.suspend_for_resume(fallback_owner=fallback_owner, clear_owner=clear_owner)
     pid_part = f"PID {pin.pid}, " if pin.pid is not None else ""
     summary_text = f"{pid_part}{pin.note}".strip(", ")

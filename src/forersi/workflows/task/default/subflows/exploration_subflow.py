@@ -1267,19 +1267,23 @@ class ExplorationSubflow(ExplorerPoolBase):
 
             # Routine non-published conclusions self-retire directly, EXCEPT high-spend (>=20m)
             # abandonments lacking usable (`valid`/`reference`) measurements get one brief
-            # cross-family Socratic check first using durable `started_at_seconds`.
+            # cross-family Socratic check first using tracked per-node active work duration.
             if not is_baseline and not publish and action != "finish":
                 item_snapshot = pool.get(exploration_item_id)
-                started_at = (
-                    item_snapshot.started_at_seconds
-                    if item_snapshot.started_at_seconds is not None
-                    else slot.round_started_at
-                )
-                elapsed_node_s = (
-                    max(0.0, self.workflow.task.elapsed_seconds - started_at)
-                    if started_at is not None
-                    else 0.0
-                )
+                node_dur_s = item_snapshot.node_duration_seconds(self.workflow.task.elapsed_seconds)
+                if node_dur_s is not None:
+                    elapsed_node_s = float(node_dur_s)
+                else:
+                    started_at = (
+                        item_snapshot.started_at_seconds
+                        if item_snapshot.started_at_seconds is not None
+                        else slot.round_started_at
+                    )
+                    elapsed_node_s = (
+                        max(0.0, self.workflow.task.elapsed_seconds - started_at)
+                        if started_at is not None
+                        else 0.0
+                    )
                 has_usable_measurement = any(
                     m.status in ("valid", "reference") and m.value is not None
                     for m in item_snapshot.measurements

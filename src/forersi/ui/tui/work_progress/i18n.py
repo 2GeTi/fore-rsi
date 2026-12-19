@@ -664,6 +664,7 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Duration": "耗时",
     "estimated {duration}": "预计 {duration}",
     "actual {duration}": "实际 {duration}",
+    "{active} (span {span})": "{active}（跨度 {span}）",
     "prior stages: {stages}": "前序阶段：{stages}",
     "prior stages: {count}": "已完成 {count} 个前序阶段",
     "Adopted conditions": "采纳工况",

@@ -101,6 +101,9 @@ class SessionSnapshot:
     stop_reason: str | None = None
     active_workflow_status: str | None = None
     active_workflow_dir: str | None = None
+    active_workflow_fallback_dir: str | None = None
+    active_workflow_previous_dir: str | None = None
+    active_workflow_switched_at_seconds: float | None = None
     active_workflow_error: str | None = None
     experiment_blocker: str | None = None
     live_running_agents: int = 0
@@ -351,11 +354,55 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         if isinstance(active_wf, dict) and active_wf.get("workflow_dir")
         else None
     )
+    active_workflow_fallback_dir = (
+        str(active_wf.get("fallback_dir"))
+        if isinstance(active_wf, dict) and active_wf.get("fallback_dir")
+        else None
+    )
+    active_workflow_previous_dir = (
+        str(active_wf.get("previous_workflow_dir"))
+        if isinstance(active_wf, dict) and active_wf.get("previous_workflow_dir")
+        else None
+    )
+    raw_switched_at = (
+        active_wf.get("switched_at_elapsed_seconds") if isinstance(active_wf, dict) else None
+    )
+    active_workflow_switched_at_seconds = (
+        float(raw_switched_at)
+        if isinstance(raw_switched_at, int | float)
+        and not isinstance(raw_switched_at, bool)
+        and raw_switched_at >= 0
+        else None
+    )
     active_workflow_error = (
         str(active_wf.get("error"))
         if isinstance(active_wf, dict) and active_wf.get("error")
         else None
     )
+    if active_wf is None:
+        history_file = (
+            session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive" / "history.jsonl"
+        )
+        if history_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                non_empty_lines = [
+                    ln.strip()
+                    for ln in history_file.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                if non_empty_lines:
+                    last_hist = json.loads(non_empty_lines[-1])
+                    if isinstance(last_hist, dict) and last_hist.get("action") == "resume_reload":
+                        hist_prev = last_hist.get("previous_workflow_spec")
+                        if isinstance(hist_prev, str) and hist_prev.strip():
+                            active_workflow_previous_dir = hist_prev.strip()
+                        hist_switched = last_hist.get("switched_at_elapsed_seconds")
+                        if (
+                            isinstance(hist_switched, int | float)
+                            and not isinstance(hist_switched, bool)
+                            and hist_switched >= 0
+                        ):
+                            active_workflow_switched_at_seconds = float(hist_switched)
     running_agents = sum(1 for row in live_agents if row.get("state") in ("running", "queued"))
 
     counters = read_cached_pool_counters(session_dir)
@@ -371,6 +418,9 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         stop_reason=stop_reason,
         active_workflow_status=active_workflow_status,
         active_workflow_dir=active_workflow_dir,
+        active_workflow_fallback_dir=active_workflow_fallback_dir,
+        active_workflow_previous_dir=active_workflow_previous_dir,
+        active_workflow_switched_at_seconds=active_workflow_switched_at_seconds,
         active_workflow_error=active_workflow_error,
         experiment_blocker=counters.experiment_blocker,
         live_running_agents=running_agents,
@@ -604,6 +654,9 @@ def build_monitored_session_context(
                     "adopted_conditions": list(item.adopted_conditions),
                     "started_at_seconds": item.started_at_seconds,
                     "measured_at_seconds": item.measured_at_seconds,
+                    "node_duration_seconds": item.node_duration_seconds(
+                        active_secs if active_secs > 0 else None
+                    ),
                     "experiment_seconds": item.total_experiment_seconds(),
                     "turns": node_usage.turns if node_usage is not None else 0,
                     "cost_usd": round(node_usage.cost_usd, 4) if node_usage is not None else 0.0,

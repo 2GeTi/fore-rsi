@@ -15,7 +15,7 @@ from forersi.config import AgentConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import BaseAgent
-from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from forersi.workflow_runtimes.exploration_pool import BASELINE_ID, ExplorationItem
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
@@ -171,6 +171,12 @@ class SupervisorAgent(BaseAgent):
         self.review_number = cycle.review_number
         self.review_path = review_path
         self.active_candidate_id = self.workflow.checkpoint.observing_candidate_id
+        if (
+            self.active_candidate_id is None
+            and inner_snapshot is not None
+            and self.workflow.active_candidate_id_for_inner_snapshot(inner_snapshot) == BASELINE_ID
+        ):
+            self.active_candidate_id = BASELINE_ID
         self.current_review = None
         self.current_excavation = None
         self.current_design_plan = None
@@ -269,214 +275,224 @@ class SupervisorAgent(BaseAgent):
             self.active_candidate_id = item.candidate_id
 
         try:
-            review = await cycle.run_step(
-                "review",
-                EvidenceAndDynamicsReview,
-                template="supervisor/inspect_and_diagnose.j2",
-                context={**full_step1_context, "step_tool": EvidenceAndDynamicsReview.tool_name},
-                step="inspect_and_diagnose_inner",
-                validate=lambda item: validate_evidence_and_dynamics_review(
-                    self,
-                    item,
-                    has_inner_records=has_inner_records,
-                ),
-                retry_prompt=(
-                    f"Read raw inner transcripts/artifacts, diagnose research dynamics, and submit `{EvidenceAndDynamicsReview.tool_name}`."
-                ),
-            )
-            self.current_review = review
-            raw_anomalies = rsi_stage.get("anomalies")
-            stage_anomalies = (
-                [str(item) for item in raw_anomalies if str(item).strip()]
-                if isinstance(raw_anomalies, list)
-                else []
-            )
-            any_issue_discovered = bool(
-                review.discovered_issues
-                or review.requires_workflow_change
-                or not review.evaluation_complete_and_accurate
-                or review.inaccurate_node_ids
-                or rsi_stage.get("anomalies")
-                or (feedback and feedback.strip())
-                or "operator_steering" in wake_reasons
-            )
-            carryover_open = (
-                [*stage_anomalies, *review.discovered_issues] if any_issue_discovered else []
-            )
-            cycle.write_state_card(
-                [
-                    f"# RSI Cycle #{self.review_number} State Card",
-                    f"- Inner: `{self.workflow.checkpoint.active_inner_session}` | observing=`#{self.workflow.checkpoint.observing_candidate_id or 'none'}` | stage=`{rsi_stage['stage']}`",
-                    f"- Parity ok={review.evaluation_complete_and_accurate}, inaccurate={review.inaccurate_node_ids}, requires_change={review.requires_workflow_change}, issues={len(review.discovered_issues)}",
-                    f"- Prior workflow effect: {review.prior_workflow_effect[:320]}",
-                ],
-                carryover_items=carryover_open,
-            )
-
-            if any_issue_discovered and (review.requires_workflow_change or not pre_deadline_woken):
-                self.current_excavation = await cycle.run_step(
-                    "excavation",
-                    DeepIssueExcavation,
-                    template="supervisor/excavate_deeper_issues.j2",
+            with self.track_cycle_active_work():
+                review = await cycle.run_step(
+                    "review",
+                    EvidenceAndDynamicsReview,
+                    template="supervisor/inspect_and_diagnose.j2",
                     context={
-                        **compact_context,
-                        "inner_context": (
-                            {"session_directory": inner_context.get("session_directory")}
-                            if isinstance(inner_context, dict)
-                            and inner_context.get("session_directory")
-                            else None
-                        ),
-                        "pool_items": self.workflow.exploration_pool.list(),
-                        "review": {
-                            "discovered_issues": review.discovered_issues,
-                            "target_bottleneck_summary": review.target_bottleneck_summary,
-                            "requires_workflow_change": review.requires_workflow_change,
-                        },
-                        "step_tool": DeepIssueExcavation.tool_name,
+                        **full_step1_context,
+                        "step_tool": EvidenceAndDynamicsReview.tool_name,
                     },
-                    step="excavate_earlier_and_deeper_issues",
-                    validate=lambda item: validate_deep_issue_excavation(
+                    step="inspect_and_diagnose_inner",
+                    validate=lambda item: validate_evidence_and_dynamics_review(
                         self,
                         item,
                         has_inner_records=has_inner_records,
                     ),
                     retry_prompt=(
-                        f"Audit untouched collaborating roles and earlier records for missed issues and submit `{DeepIssueExcavation.tool_name}`."
+                        f"Read raw inner transcripts/artifacts, diagnose research dynamics, and submit `{EvidenceAndDynamicsReview.tool_name}`."
                     ),
                 )
-
-            should_evolve = (
-                self.current_excavation.requires_workflow_change
-                if self.current_excavation is not None
-                else review.requires_workflow_change
-            )
-
-            if should_evolve:
-                design_plan = await cycle.run_step(
-                    "design_plan",
-                    WorkflowDesignPlan,
-                    template="supervisor/plan_workflow_design.j2",
-                    context={
-                        **compact_context,
-                        "pool_items": self.workflow.exploration_pool.list(),
-                        "review": {
-                            "target_bottleneck_summary": review.target_bottleneck_summary,
-                        },
-                        "excavation": (
-                            {
-                                "unified_fix_surfaces": self.current_excavation.unified_fix_surfaces,
-                                "deeper_root_cause": self.current_excavation.deeper_root_cause,
-                            }
-                            if self.current_excavation is not None
-                            else None
-                        ),
-                        "step_tool": WorkflowDesignPlan.tool_name,
-                    },
-                    step="plan_workflow_design",
-                    validate=lambda item: validate_workflow_design_plan(self, item),
-                    retry_prompt=(
-                        f"Design the complete principle-guided blank-slate upgrade and submit `{WorkflowDesignPlan.tool_name}`."
-                    ),
+                self.current_review = review
+                raw_anomalies = rsi_stage.get("anomalies")
+                stage_anomalies = (
+                    [str(item) for item in raw_anomalies if str(item).strip()]
+                    if isinstance(raw_anomalies, list)
+                    else []
                 )
-                self.current_design_plan = design_plan
-                plan_artifact_path = (
-                    self.workflow.session_directory
-                    / self.workflow.config.RUNTIME_DIR_NAME
-                    / self.workflow.config.WORKFLOW_RUNTIME_DIR_NAME
-                    / f"design_plan_cycle_{self.review_number}.json"
+                any_issue_discovered = bool(
+                    review.discovered_issues
+                    or review.requires_workflow_change
+                    or not review.evaluation_complete_and_accurate
+                    or review.inaccurate_node_ids
+                    or rsi_stage.get("anomalies")
+                    or (feedback and feedback.strip())
+                    or "operator_steering" in wake_reasons
                 )
-                plan_artifact_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                write_private_text(
-                    plan_artifact_path,
-                    json.dumps(design_plan.model_dump(mode="json"), indent=2, ensure_ascii=False)
-                    + "\n",
+                carryover_open = (
+                    [*stage_anomalies, *review.discovered_issues] if any_issue_discovered else []
                 )
                 cycle.write_state_card(
                     [
                         f"# RSI Cycle #{self.review_number} State Card",
-                        f"- Bottleneck: {(review.target_bottleneck_summary or 'none')[:260]}",
-                        f"- Design plan file: `{plan_artifact_path}` (structural={design_plan.is_structural_change})",
-                        f"- Deletions planned: {design_plan.superseded_rules_or_shims_to_delete[:5]}",
-                    ]
+                        f"- Inner: `{self.workflow.checkpoint.active_inner_session}` | observing=`#{self.workflow.checkpoint.observing_candidate_id or 'none'}` | stage=`{rsi_stage['stage']}`",
+                        f"- Parity ok={review.evaluation_complete_and_accurate}, inaccurate={review.inaccurate_node_ids}, requires_change={review.requires_workflow_change}, issues={len(review.discovered_issues)}",
+                        f"- Prior workflow effect: {review.prior_workflow_effect[:320]}",
+                    ],
+                    carryover_items=carryover_open,
                 )
 
-                challenge_note: str | None = None
-                if pre_edit_challenge is not None and design_plan.is_structural_change:
-                    cached_challenge = cycle.saved_cycle.get("pre_edit_challenge")
-                    if isinstance(cached_challenge, str):
-                        challenge_note = cached_challenge or None
-                    else:
-                        challenge_note = await pre_edit_challenge(design_plan, plan_artifact_path)
-                        cycle.saved_cycle["pre_edit_challenge"] = challenge_note or ""
-                        self.workflow.persist_cycle_step(
-                            cycle.saved_cycle,
-                            expected_steering_revision=started_steering_revision,
-                        )
+                if any_issue_discovered and (
+                    review.requires_workflow_change or not pre_deadline_woken
+                ):
+                    self.current_excavation = await cycle.run_step(
+                        "excavation",
+                        DeepIssueExcavation,
+                        template="supervisor/excavate_deeper_issues.j2",
+                        context={
+                            **compact_context,
+                            "inner_context": (
+                                {"session_directory": inner_context.get("session_directory")}
+                                if isinstance(inner_context, dict)
+                                and inner_context.get("session_directory")
+                                else None
+                            ),
+                            "pool_items": self.workflow.exploration_pool.list(),
+                            "review": {
+                                "discovered_issues": review.discovered_issues,
+                                "target_bottleneck_summary": review.target_bottleneck_summary,
+                                "requires_workflow_change": review.requires_workflow_change,
+                            },
+                            "step_tool": DeepIssueExcavation.tool_name,
+                        },
+                        step="excavate_earlier_and_deeper_issues",
+                        validate=lambda item: validate_deep_issue_excavation(
+                            self,
+                            item,
+                            has_inner_records=has_inner_records,
+                        ),
+                        retry_prompt=(
+                            f"Audit untouched collaborating roles and earlier records for missed issues and submit `{DeepIssueExcavation.tool_name}`."
+                        ),
+                    )
 
-                self.current_evolution = await cycle.run_step(
-                    "evolution",
-                    WorkflowChangeExecution,
-                    template="supervisor/evolve_workflow.j2",
+                should_evolve = (
+                    self.current_excavation.requires_workflow_change
+                    if self.current_excavation is not None
+                    else review.requires_workflow_change
+                )
+
+                if should_evolve:
+                    design_plan = await cycle.run_step(
+                        "design_plan",
+                        WorkflowDesignPlan,
+                        template="supervisor/plan_workflow_design.j2",
+                        context={
+                            **compact_context,
+                            "pool_items": self.workflow.exploration_pool.list(),
+                            "review": {
+                                "target_bottleneck_summary": review.target_bottleneck_summary,
+                            },
+                            "excavation": (
+                                {
+                                    "unified_fix_surfaces": self.current_excavation.unified_fix_surfaces,
+                                    "deeper_root_cause": self.current_excavation.deeper_root_cause,
+                                }
+                                if self.current_excavation is not None
+                                else None
+                            ),
+                            "step_tool": WorkflowDesignPlan.tool_name,
+                        },
+                        step="plan_workflow_design",
+                        validate=lambda item: validate_workflow_design_plan(self, item),
+                        retry_prompt=(
+                            f"Design the complete principle-guided blank-slate upgrade and submit `{WorkflowDesignPlan.tool_name}`."
+                        ),
+                    )
+                    self.current_design_plan = design_plan
+                    plan_artifact_path = (
+                        self.workflow.session_directory
+                        / self.workflow.config.RUNTIME_DIR_NAME
+                        / self.workflow.config.WORKFLOW_RUNTIME_DIR_NAME
+                        / f"design_plan_cycle_{self.review_number}.json"
+                    )
+                    plan_artifact_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    write_private_text(
+                        plan_artifact_path,
+                        json.dumps(
+                            design_plan.model_dump(mode="json"), indent=2, ensure_ascii=False
+                        )
+                        + "\n",
+                    )
+                    cycle.write_state_card(
+                        [
+                            f"# RSI Cycle #{self.review_number} State Card",
+                            f"- Bottleneck: {(review.target_bottleneck_summary or 'none')[:260]}",
+                            f"- Design plan file: `{plan_artifact_path}` (structural={design_plan.is_structural_change})",
+                            f"- Deletions planned: {design_plan.superseded_rules_or_shims_to_delete[:5]}",
+                        ]
+                    )
+
+                    challenge_note: str | None = None
+                    if pre_edit_challenge is not None and design_plan.is_structural_change:
+                        cached_challenge = cycle.saved_cycle.get("pre_edit_challenge")
+                        if isinstance(cached_challenge, str):
+                            challenge_note = cached_challenge or None
+                        else:
+                            challenge_note = await pre_edit_challenge(
+                                design_plan, plan_artifact_path
+                            )
+                            cycle.saved_cycle["pre_edit_challenge"] = challenge_note or ""
+                            self.workflow.persist_cycle_step(
+                                cycle.saved_cycle,
+                                expected_steering_revision=started_steering_revision,
+                            )
+
+                    self.current_evolution = await cycle.run_step(
+                        "evolution",
+                        WorkflowChangeExecution,
+                        template="supervisor/evolve_workflow.j2",
+                        context={
+                            **compact_context,
+                            "pool_items": self.workflow.exploration_pool.list(),
+                            "design_plan_path": str(plan_artifact_path),
+                            "pre_edit_challenge": challenge_note,
+                            "excavation": (
+                                {
+                                    "unified_fix_surfaces": self.current_excavation.unified_fix_surfaces,
+                                    "deeper_root_cause": self.current_excavation.deeper_root_cause,
+                                }
+                                if self.current_excavation is not None
+                                else None
+                            ),
+                            "design_plan": {
+                                "superseded_rules_or_shims_to_delete": design_plan.superseded_rules_or_shims_to_delete,
+                                "forward_simulation_and_verification_plan": design_plan.forward_simulation_and_verification_plan,
+                            },
+                            "step_tool": WorkflowChangeExecution.tool_name,
+                        },
+                        step="evolve_and_verify_workflow",
+                        validate=lambda item: validate_workflow_change_execution(self, item),
+                        on_restored=sync_restored_evolution,
+                        retry_prompt=(
+                            f"Author/refine the candidate workflow per your design plan, verify it in Bash, and submit `{WorkflowChangeExecution.tool_name}`."
+                        ),
+                    )
+
+                decision = await cycle.run_step(
+                    None,
+                    SupervisionTurnDecision,
+                    template="supervisor/decide_turn.j2",
                     context={
                         **compact_context,
                         "pool_items": self.workflow.exploration_pool.list(),
-                        "design_plan_path": str(plan_artifact_path),
-                        "pre_edit_challenge": challenge_note,
-                        "excavation": (
+                        "review": {
+                            "evaluation_complete_and_accurate": review.evaluation_complete_and_accurate,
+                            "inaccurate_node_ids": review.inaccurate_node_ids,
+                            "requires_workflow_change": should_evolve,
+                            "target_bottleneck_summary": review.target_bottleneck_summary,
+                        },
+                        "evolution": (
                             {
-                                "unified_fix_surfaces": self.current_excavation.unified_fix_surfaces,
-                                "deeper_root_cause": self.current_excavation.deeper_root_cause,
+                                "candidate_id": self.current_evolution.candidate_id,
+                                "changed_files": self.current_evolution.changed_files,
+                                "deployment_mode": self.current_evolution.deployment_mode,
                             }
-                            if self.current_excavation is not None
+                            if self.current_evolution is not None
                             else None
                         ),
-                        "design_plan": {
-                            "superseded_rules_or_shims_to_delete": design_plan.superseded_rules_or_shims_to_delete,
-                            "forward_simulation_and_verification_plan": design_plan.forward_simulation_and_verification_plan,
-                        },
-                        "step_tool": WorkflowChangeExecution.tool_name,
+                        "tool": SupervisionTurnDecision.tool_name,
                     },
-                    step="evolve_and_verify_workflow",
-                    validate=lambda item: validate_workflow_change_execution(self, item),
-                    on_restored=sync_restored_evolution,
+                    step="commit_supervision_decision",
+                    validate=lambda item: commit_supervision_turn(self, item),
                     retry_prompt=(
-                        f"Author/refine the candidate workflow per your design plan, verify it in Bash, and submit `{WorkflowChangeExecution.tool_name}`."
+                        f"Submit your final turn settlement via `{SupervisionTurnDecision.tool_name}`."
                     ),
                 )
-
-            decision = await cycle.run_step(
-                None,
-                SupervisionTurnDecision,
-                template="supervisor/decide_turn.j2",
-                context={
-                    **compact_context,
-                    "pool_items": self.workflow.exploration_pool.list(),
-                    "review": {
-                        "evaluation_complete_and_accurate": review.evaluation_complete_and_accurate,
-                        "inaccurate_node_ids": review.inaccurate_node_ids,
-                        "requires_workflow_change": should_evolve,
-                        "target_bottleneck_summary": review.target_bottleneck_summary,
-                    },
-                    "evolution": (
-                        {
-                            "candidate_id": self.current_evolution.candidate_id,
-                            "changed_files": self.current_evolution.changed_files,
-                            "deployment_mode": self.current_evolution.deployment_mode,
-                        }
-                        if self.current_evolution is not None
-                        else None
-                    ),
-                    "tool": SupervisionTurnDecision.tool_name,
-                },
-                step="commit_supervision_decision",
-                validate=lambda item: commit_supervision_turn(self, item),
-                retry_prompt=(
-                    f"Submit your final turn settlement via `{SupervisionTurnDecision.tool_name}`."
-                ),
-            )
-            self.last_turn_evolved = self.current_evolution is not None
-            self.workflow.checkpoint.pending_cycle_state.clear()
-            return decision
+                self.last_turn_evolved = self.current_evolution is not None
+                self.workflow.checkpoint.pending_cycle_state.clear()
+                return decision
         finally:
             self.workflow.sync_inner_session_candidate_bindings()
             self.current_review = None

@@ -157,6 +157,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             read_only=(not self.owns_exploration_pool and not exploration_db_path.is_file()),
             elapsed_clock=lambda: self.task.elapsed_seconds,
         )
+        self.exploration_pool.clear_open_active_work_spans()
         self.frontier_brief_path = (
             self.exploration_pool.directory / FRONTIER_BRIEF_FILENAME
         ).resolve()
@@ -1131,6 +1132,10 @@ class BaseCoordinatorAgent(BaseAgent):
 
     role_name = "Coordinator"
     parse_task_tools = ExpectedToolCalls(step="parse_task", tools=frozenset({"submit_task"}))
+
+    def participates_in_node_active_work(self) -> bool:
+        """Operator intake and chat turns on `Coordinator` never bind or block exploration nodes."""
+        return False
 
     def __init__(
         self,

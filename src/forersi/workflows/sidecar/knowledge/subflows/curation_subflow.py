@@ -99,6 +99,7 @@ async def run_curation_subflow(workflow: SidecarKnowledgeWorkflow, workspace_id:
                 decision,
                 tree_diff=tree_diff,
                 workspace_id=workspace_id,
+                curator=curator,
             )
         except AgentTransientTurnError as transient_error:
             workflow.checkpoint.pending_feedback = feedback
@@ -144,6 +145,7 @@ async def execute_curation_decision(
     *,
     tree_diff: KnowledgeTreeDiff | None,
     workspace_id: str,
+    curator: CuratorAgent | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Dispatch `decision` across batch continuation, retirement, promotion, or final completion.
 
@@ -156,7 +158,7 @@ async def execute_curation_decision(
     if decision.action == "continue_curation":
         return False, ("continue_curation",)
     if decision.action == "retire_batch":
-        return retire_curation_batch(workflow, decision)
+        return retire_curation_batch(workflow, decision, curator=curator)
     if decision.action == "promote_batch":
         return await promote_curation_batch(
             workflow,
@@ -164,6 +166,7 @@ async def execute_curation_decision(
             decision,
             tree_diff=tree_diff,
             workspace_id=workspace_id,
+            curator=curator,
         )
     return await finish_curation_session(workflow, revision, decision, workspace_id=workspace_id)
 
@@ -171,6 +174,8 @@ async def execute_curation_decision(
 def retire_curation_batch(
     workflow: SidecarKnowledgeWorkflow,
     decision: CurationTurnDecision,
+    *,
+    curator: CuratorAgent | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Archive `decision.candidate_id`'s workspace diff, mark it `'retired'`, and reclaim disk."""
     assert decision.candidate_id is not None
@@ -197,6 +202,8 @@ def retire_curation_batch(
     )
     if workflow.checkpoint.active_candidate_id == decision.candidate_id:
         workflow.checkpoint.active_candidate_id = None
+    if curator is not None and curator.active_candidate_id == decision.candidate_id:
+        curator.active_candidate_id = None
     reclaim_retired_workspaces(pool, workflow.workspaces_directory)
     return False, (f"batch_{decision.candidate_id}_retired",)
 
@@ -208,6 +215,7 @@ async def promote_curation_batch(
     *,
     tree_diff: KnowledgeTreeDiff | None,
     workspace_id: str,
+    curator: CuratorAgent | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Run blind `Checker` verification on `decision.candidate_id` and mirror approved entries."""
     assert decision.candidate_id is not None
@@ -278,6 +286,8 @@ async def promote_curation_batch(
     )
     if workflow.checkpoint.active_candidate_id == decision.candidate_id:
         workflow.checkpoint.active_candidate_id = None
+    if curator is not None and curator.active_candidate_id == decision.candidate_id:
+        curator.active_candidate_id = None
     return False, (f"batch_{decision.candidate_id}_promoted",)
 
 

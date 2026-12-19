@@ -129,6 +129,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         # Single source of truth for every queued, launching, running, or cleanup-held experiment.
         self.entries: dict[str, ExperimentEntry] = {}
+        self.active_background_work_ids: set[str] = set()
+        self.parent_background_work_ids: set[str] = set()
         self.restored_pins: dict[str, InterruptedRunCheckpoint] = {}
         self.restored_hints: dict[str, ExperimentQueueHint] = {}
 
@@ -281,8 +283,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 finally:
                     self.draining_background_io = False
                     self.background_io_tasks.clear()
-            self.exploration_pool.set_experiment_blocker(None, set())
-            if self.workflow.is_resumable_shutdown:
+            if not self.workflow.storage_abandoned:
+                self.exploration_pool.set_experiment_blocker(None, set())
+            if self.workflow.is_resumable_shutdown and not self.workflow.storage_abandoned:
                 changed = False
                 for item_id, entry in tuple(self.entries.items()):
                     if entry.deferred_by:
@@ -293,6 +296,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
                         changed = True
                 if changed:
                     self.workflow.save_checkpoint()
+            for bg_id in tuple(self.active_background_work_ids):
+                self.finish_background_active_work(bg_id)
             if hasattr(self.workflow, "exploration"):
                 self.workflow.exploration.wake_dispatcher()
 
@@ -382,6 +387,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         entry.assign_launch(member, requested, monotonic(), note=reason.strip())
         member.turn_claimed_ids.add(clean_id)
+        member.sync_turn_active_work_bindings()
         member.record_turn_node_id(clean_id)
         notice = f"{member.get_full_name()} claimed item {clean_id} on {', '.join(requested)}. {reason.strip()}"
         self.exploration_pool.update(
@@ -484,6 +490,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
             self.consecutive_positive_assessments = 0
         member.turn_assessed_ids.add(clean_id)
         member.record_turn_node_id(clean_id)
+        member.attribute_unbound_turn_work(clean_id)
         if not is_duplicate_assessment and (
             prior_gain != rounded_gain or prior_rationale != clean_rationale
         ):
@@ -689,7 +696,13 @@ class ExperimentSubflow(ExperimenterPoolBase):
             entry.hint.assessed_rationale = clean_reason
             entry.hint.assessed_by = member.agent_name
             self.consecutive_positive_assessments = 0
+            if (
+                clean_id not in member.turn_claimed_ids
+                and clean_id not in member.turn_initial_target_ids
+            ):
+                member.attribute_unbound_turn_work(clean_id)
             member.turn_assessed_ids.add(clean_id)
+            member.record_turn_node_id(clean_id)
             self.exploration_pool.append_record(
                 clean_id,
                 f"\nDeferred to back of experiment queue ({member.get_full_name()}): {clean_reason}\n",
@@ -706,6 +719,11 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         # A rejected write must leave the lease, completion watcher and turn retryable.
         item = self.exploration_pool.get(clean_id)
+        if (
+            clean_id not in member.turn_claimed_ids
+            and clean_id not in member.turn_initial_target_ids
+        ):
+            member.attribute_unbound_turn_work(clean_id)
         actor = member.get_full_name()
         if effective_retire:
             self.consecutive_positive_assessments = 0
@@ -736,7 +754,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         had_leased = bool(entry.leased_units)
         was_running = entry.running is not None
+        running_exited_at = entry.running.exited_at if entry.running is not None else None
         held_units = entry.claimed_units(self.resource_units)
+        self.finish_background_active_work(clean_id, ended_at=running_exited_at)
         self.entries.pop(clean_id, None)
         if was_running:
             self.tracking_changed.set()
@@ -1254,6 +1274,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
         cleanup_ids: tuple[str, ...],
     ) -> None:
         """Dispatch an idle Experimenter to verify and release `cleanup_pending` resource holds."""
+        member.turn_settled_ids.clear()
+        member.turn_claimed_ids.clear()
         try:
             if not self.is_stopping():
                 await member.reclaim_cleanup_holds(cleanup_ids)
@@ -1454,6 +1476,11 @@ class ExperimentSubflow(ExperimenterPoolBase):
             if resolved_estimate is not None
             else None
         )
+        exited_at = (
+            existing.exited_at
+            if same_run and existing is not None and existing.exited_at is not None
+            else (now if pid_exited else None)
+        )
         entry.start_running(
             member,
             leased_units,
@@ -1464,6 +1491,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 pid=tracked_pid,
                 pid_created_at=pid_created_at,
                 pid_exited=pid_exited,
+                exited_at=exited_at,
                 last_sampled_at=existing.last_sampled_at if same_run else 0.0,
                 last_activity_at=existing.last_activity_at if same_run else now,
                 stalled_owner=existing.stalled_owner if same_run else None,
@@ -1475,6 +1503,10 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 wake_reason="pid_exited" if pid_exited else None,
             ),
         )
+        if pid_exited:
+            self.finish_background_active_work(exploration_id, ended_at=exited_at)
+        else:
+            self.start_background_active_work(exploration_id)
         entry.retry_not_before = 0.0
         if set(current_lease) - set(leased_units):
             unblock_satisfied_deferrals(self, released_owner=member)
@@ -1607,11 +1639,17 @@ class ExperimentSubflow(ExperimenterPoolBase):
             changes={k: v for k, v in pool_updates.items() if k != "record_entry"},
             record_entry=str(pool_updates["record_entry"]),
         )
+        self.finish_background_active_work(exploration_id)
         entry.defer_to_queue(
             member,
             peers=healthy_peers,
             backoff_until=backoff_until,
         )
+        if (
+            exploration_id not in member.turn_claimed_ids
+            and exploration_id not in member.turn_initial_target_ids
+        ):
+            member.attribute_unbound_turn_work(exploration_id)
         member.turn_claimed_ids.discard(exploration_id)
         member.record_turn_node_id(exploration_id)
         if had_running or backoff_until > 0.0:
@@ -1738,8 +1776,10 @@ class ExperimentSubflow(ExperimenterPoolBase):
             if entry.running is not None and entry.running.note
             else entry.launch_note
         )
+        running_exited_at = entry.running.exited_at if entry.running is not None else None
         if entry.running is not None:
             self.tracking_changed.set()
+        self.finish_background_active_work(exploration_item_id, ended_at=running_exited_at)
 
         stop_reason = self.workflow.task.stop_reason
         status = "experimenting"
@@ -1760,8 +1800,9 @@ class ExperimentSubflow(ExperimenterPoolBase):
             if report.estimated_seconds is not None
             else item.estimated_seconds
         )
+        measured_end = running_exited_at if running_exited_at is not None else monotonic()
         measured_seconds = (
-            max(0, round(monotonic() - started_at))
+            max(0, round(measured_end - started_at))
             if cleanup_evidence is None and started_at is not None
             else None
         )

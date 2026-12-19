@@ -961,11 +961,31 @@ def compact_workspace_path(details: ProgressDetails, raw_path: str) -> str:
 def format_experiment_timing(details: ProgressDetails, item: ExplorationItem) -> str | None:
     """Return localized node active duration alongside concrete estimated/actual/prior durations."""
     app = details.app
-    live_elapsed = app.usage_summary.active_seconds if app.show_live_progress else None
-    node_secs = item.node_duration_seconds(live_elapsed)
+    effective_elapsed = (
+        app.usage_summary.active_seconds
+        if app.show_live_progress or item.active_work_started_at_seconds is not None
+        else None
+    )
+    node_secs = item.node_duration_seconds(effective_elapsed)
+    lifespan_secs = item.node_lifespan_seconds(app.usage_summary.active_seconds)
     parts: list[str] = []
     if node_secs is not None and node_secs > 0:
-        parts.append(format_seconds(node_secs))
+        if (
+            (
+                item.active_work_seconds is not None
+                or item.active_work_started_at_seconds is not None
+            )
+            and lifespan_secs is not None
+            and lifespan_secs > node_secs + 60
+        ):
+            parts.append(
+                app.tr("{active} (span {span})").format(
+                    active=format_seconds(node_secs),
+                    span=format_seconds(lifespan_secs),
+                )
+            )
+        else:
+            parts.append(format_seconds(node_secs))
     if item.estimated_seconds is not None:
         parts.append(
             app.tr("estimated {duration}").format(duration=format_seconds(item.estimated_seconds))

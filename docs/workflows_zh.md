@@ -331,6 +331,7 @@ class ReviewWorkflow(BaseWorkflow):
 - 构造函数签名保持 `(self, agent_name: str, workgroup: Workgroup, agent_config: AgentConfig, *, workflow: MyWorkflow)`，将绑定好的 `tools` 传给 `super().__init__(...)`（`BaseAgent` 会自动挂载 `list_team_members`、`send_team_message` 与 `delegate_subagent`）。
 - 在 `__init__` 中设置 `self.system_prompt`，调度器创建实例后会立即传入该提示词启动终端窗格。
 - 单次强类型提交步骤可在子类上声明 `step_models = (VerdictDecision,)`（继承 `BaseModel` 并指定 `tool_name`），一行调用 `decision = await self.ask(prompt, VerdictDecision, validate=...)` 直接获取校验后的返回值；单轮需多次调用工具或多工具二选一时，使用 `await self.request_submission(prompt, ExpectedToolCalls(...))`（多工具任选其一设 `require_all=False`，补交重试通过 `retry_prompt` 传入简短提示）。
+- 使用 `ExplorationPool` 的工作流可在角色子类上重写 `active_usage_node_ids(self) -> tuple[str, ...]`（当活跃耗时节点与 Token 归属范围不同时可一并重写 `active_work_node_ids(self) -> tuple[str, ...]`），运行时会自动将每轮的 Token 成本与扣除空闲跨度后的单节点活跃工作时长归集到对应节点。
 
 #### 3. 继承 `BaseWorkflow` 编排流程
 

@@ -834,7 +834,11 @@ def match_workspace_node_id(
     """Match a workflow path against `workspaces/<id>-*` or `ExplorationItem.code_workspace_path`."""
     if not raw_wf_path or not raw_wf_path.strip():
         return None
-    cleaned = raw_wf_path.strip()
+    from forersi.workflow_runtimes.session_location import split_workflow_spec_class_suffix
+
+    cleaned, _ = split_workflow_spec_class_suffix(raw_wf_path.strip())
+    if not cleaned:
+        return None
     candidate = Path(cleaned).expanduser()
     if candidate.name == "workflow.py":
         candidate = candidate.parent
@@ -896,16 +900,19 @@ def classify_candidate_directories(
         if active_wf_file.is_file():
             with suppress(OSError, ValueError):
                 parsed_active_workflow = json.loads(active_wf_file.read_text("utf-8"))
-                if (
-                    isinstance(parsed_active_workflow, Mapping)
-                    and parsed_active_workflow.get("status") == "active"
-                ):
-                    active_candidate_id = match_workspace_node_id(
-                        str(parsed_active_workflow.get("workflow_dir") or ""),
-                        node_ids=node_ids,
-                        ws_path_to_id=ws_path_to_id,
-                        workspaces_root=workspaces_root,
+                if isinstance(parsed_active_workflow, Mapping):
+                    effective_wf_dir = (
+                        str(parsed_active_workflow.get("workflow_dir") or "")
+                        if parsed_active_workflow.get("status") == "active"
+                        else str(parsed_active_workflow.get("fallback_dir") or "")
                     )
+                    if effective_wf_dir:
+                        active_candidate_id = match_workspace_node_id(
+                            effective_wf_dir,
+                            node_ids=node_ids,
+                            ws_path_to_id=ws_path_to_id,
+                            workspaces_root=workspaces_root,
+                        )
 
         current_candidate_id = active_candidate_id or spec_candidate_id
         if (

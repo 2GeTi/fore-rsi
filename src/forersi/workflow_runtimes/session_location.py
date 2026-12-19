@@ -416,9 +416,7 @@ def resolve_session_workspace_subpath(
     if require_own_session:
         return None
 
-    sibling_base = (
-        output_root / owner_session / WorkflowConfig.WORKSPACES_DIR_NAME / candidate_leaf
-    )
+    sibling_base = output_root / owner_session / WorkflowConfig.WORKSPACES_DIR_NAME / candidate_leaf
     sibling_target = sibling_base.joinpath(*trailing_parts) if trailing_parts else sibling_base
     if sibling_target.exists():
         return sibling_target.resolve()
@@ -435,6 +433,7 @@ def rebase_workflow_spec(
     output_root: Path,
     prefer_portable: bool = False,
     prior_session_name: str | None = None,
+    allow_co_relocated_sibling: bool = False,
 ) -> str:
     """Rebase a relocated directory/file `workflow_spec` or fall back cleanly to portable/built-in specs."""
     cleaned_spec = raw_spec.strip()
@@ -455,11 +454,7 @@ def rebase_workflow_spec(
         "/" in spec_path_text
         or "\\" in spec_path_text
         or spec_path_text.endswith(".py")
-        or (
-            len(spec_path_text) >= 2
-            and spec_path_text[0].isalpha()
-            and spec_path_text[1] == ":"
-        )
+        or (len(spec_path_text) >= 2 and spec_path_text[0].isalpha() and spec_path_text[1] == ":")
     )
     if not looks_like_path:
         return cleaned_spec
@@ -471,7 +466,7 @@ def rebase_workflow_spec(
             session_root=session_root,
             output_root=output_root,
             prior_session_name=prior_session_name,
-            require_own_session=True,
+            require_own_session=not allow_co_relocated_sibling,
         )
         if in_session_workspace is not None:
             if (
@@ -545,20 +540,68 @@ def detect_unmarked_session_relocation(
     if detect_unmarked_harness_relocation(runtime_dir, session_root):
         return True
 
+    output_root = session_root.parent.resolve()
+    prior_session_name = str(record.get("session_name") or "").strip() or None
+    same_session_name = prior_session_name is None or prior_session_name == session_root.name
+
+    def points_to_foreign_co_relocated_workspace(raw_path_text: str) -> bool:
+        if not same_session_name or not raw_path_text:
+            return False
+        co_relocated = resolve_session_workspace_subpath(
+            raw_path_text,
+            session_root=session_root,
+            output_root=output_root,
+            prior_session_name=prior_session_name,
+            require_own_session=False,
+        )
+        if co_relocated is None:
+            return False
+        with suppress(OSError):
+            return Path(raw_path_text).expanduser().resolve() != co_relocated
+        return True
+
     active_path = runtime_dir / "active_workflow.json"
     if active_path.is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             active_payload = json.loads(active_path.read_text(encoding="utf-8"))
             if isinstance(active_payload, dict):
-                active_dir = str(active_payload.get("workflow_dir") or "").strip()
-                if active_dir and (
-                    not Path(active_dir).expanduser().is_dir()
-                    or (
-                        rebase_session_internal_path(active_dir, session_root) != active_dir
-                        and not is_inside(Path(active_dir).expanduser(), session_root)
-                    )
-                ):
-                    return True
+                effective_key = (
+                    "workflow_dir" if active_payload.get("status") == "active" else "fallback_dir"
+                )
+                for dir_key in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
+                    active_dir = str(active_payload.get(dir_key) or "").strip()
+                    if active_dir and (
+                        (dir_key == effective_key and not Path(active_dir).expanduser().is_dir())
+                        or (
+                            rebase_session_internal_path(active_dir, session_root) != active_dir
+                            and not is_inside(Path(active_dir).expanduser(), session_root)
+                        )
+                        or points_to_foreign_co_relocated_workspace(active_dir)
+                    ):
+                        return True
+
+    history_path = runtime_dir / "workflow_archive" / "history.jsonl"
+    if history_path.is_file():
+        with suppress(OSError, UnicodeError):
+            for raw_line in history_path.read_text(encoding="utf-8").splitlines():
+                if not raw_line.strip():
+                    continue
+                with suppress(json.JSONDecodeError):
+                    entry = json.loads(raw_line)
+                    if not isinstance(entry, dict):
+                        continue
+                    archived_dir = str(entry.get("archived_workflow_dir") or "").strip()
+                    if (
+                        archived_dir
+                        and rebase_session_internal_path(archived_dir, session_root) != archived_dir
+                        and not is_inside(Path(archived_dir).expanduser(), session_root)
+                    ):
+                        return True
+                    for spec_key in ("previous_workflow_spec", "next_workflow_dir"):
+                        spec_val = str(entry.get(spec_key) or "").strip()
+                        spec_path, _ = split_workflow_spec_class_suffix(spec_val)
+                        if points_to_foreign_co_relocated_workspace(spec_path):
+                            return True
 
     saved_working_dir = record.get("working_directory")
     if isinstance(saved_working_dir, str) and saved_working_dir.strip():
@@ -587,10 +630,12 @@ def detect_unmarked_session_relocation(
             return True
     saved_spec = str(record.get("workflow_spec") or "").strip()
     spec_path_text, _ = split_workflow_spec_class_suffix(saved_spec)
-    if (
-        saved_spec
-        and rebase_session_internal_path(spec_path_text, session_root) != spec_path_text
-        and not is_inside(Path(spec_path_text).expanduser(), session_root)
+    if saved_spec and (
+        (
+            rebase_session_internal_path(spec_path_text, session_root) != spec_path_text
+            and not is_inside(Path(spec_path_text).expanduser(), session_root)
+        )
+        or points_to_foreign_co_relocated_workspace(spec_path_text)
     ):
         return True
     return bool(

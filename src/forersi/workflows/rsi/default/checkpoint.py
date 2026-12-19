@@ -40,6 +40,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     active_inner_session: str | None = None
     managed_inner_sessions: list[str] = Field(default_factory=list)
     candidate_inner_sessions: dict[str, list[str]] = Field(default_factory=dict)
+    inner_session_active_watermarks: dict[str, float] = Field(default_factory=dict)
     observing_candidate_id: str | None = None
     current_stage: str = "bootstrap_baseline"
     next_check_after_seconds: int = 1800

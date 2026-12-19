@@ -103,9 +103,17 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
 
     def effective_target_pool(self) -> ExplorationPool | None:
         """Return the attached parent's `ExplorationPool` when companion-mounted, or `None`."""
-        if self.attached_parent is not None:
+        if (
+            self.attached_parent is not None
+            and not self.storage_abandoned
+            and not self.attached_parent.storage_abandoned
+        ):
             return self.attached_parent.exploration_pool
         return None
+
+    def active_work_pool(self) -> ExplorationPool | None:
+        """Route companion turns to the parent pool and keep standalone target IDs isolated."""
+        return self.effective_target_pool()
 
     def resolve_target_session_dir(self) -> Path:
         """Return the attached parent session directory, persisted/referenced target session, or `session_directory`."""

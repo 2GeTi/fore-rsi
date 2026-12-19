@@ -450,7 +450,12 @@ class ExplorationGraph(CanvasPanScrollView):
                     item,
                     None if self.app.inactive_exploration_label(status, item) else status,
                     reused_label=self.app.tr("Reused"),
-                    active_seconds=self.app.usage_summary.active_seconds if live else None,
+                    active_seconds=(
+                        self.app.usage_summary.active_seconds
+                        if live
+                        or (item is not None and item.active_work_started_at_seconds is not None)
+                        else None
+                    ),
                 )
                 lineage_tag, _ = self.lineage_badge(
                     key,
@@ -646,7 +651,12 @@ class ExplorationGraph(CanvasPanScrollView):
                 item,
                 None if self.app.inactive_exploration_label(status, item) else status,
                 reused_label=self.app.tr("Reused"),
-                active_seconds=self.app.usage_summary.active_seconds if live else None,
+                active_seconds=(
+                    self.app.usage_summary.active_seconds
+                    if live
+                    or (item is not None and item.active_work_started_at_seconds is not None)
+                    else None
+                ),
             )
             lineage_tag, lineage_style = self.lineage_badge(
                 key,

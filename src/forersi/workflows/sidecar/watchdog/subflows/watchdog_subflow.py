@@ -186,9 +186,7 @@ async def run_watchdog_sidecar_subflow(
                         workflow.checkpoint.next_review_after_seconds = (
                             decision.next_review_after_seconds
                         )
-                    workflow.checkpoint.wake_after_settled_nodes = (
-                        decision.wake_after_settled_nodes
-                    )
+                    workflow.checkpoint.wake_after_settled_nodes = decision.wake_after_settled_nodes
                     apply_settled_watchdog_coverage_cursor(workflow, auditor)
                     workflow.save_checkpoint()
                     cycle_completed = True
@@ -399,7 +397,10 @@ async def apply_verified_intervention(
     if parent is not None:
         target_pool: ExplorationPool | None = parent.exploration_pool
     elif (target_dir / "explorations" / "lineage.sqlite3").is_file():
-        target_pool = ExplorationPool(target_dir)
+        target_pool = ExplorationPool(
+            target_dir,
+            elapsed_clock=lambda: Task(target_dir, auto_start_clock=False).elapsed_seconds,
+        )
     else:
         target_pool = None
 

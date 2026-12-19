@@ -75,6 +75,7 @@ class RunningExperiment:
     pid: int | None = None
     pid_created_at: float | None = None
     pid_exited: bool = False
+    exited_at: float | None = None
     last_sampled_at: float = 0.0
     last_activity_at: float = 0.0
     last_activity_signature: tuple[object, ...] | None = None
@@ -113,6 +114,10 @@ class RunningExperiment:
             and (artifacts_dir.parent / EXPERIMENT_REPORT_FILENAME).is_file()
         ):
             self.report_ready_woken = True
+            if self.exited_at is None and (
+                self.pid is None or not is_tracked_pid_running(self.pid, self.pid_created_at)
+            ):
+                self.exited_at = now
             self.wake_reason = "report_file_ready"
             self.next_check_at = min(self.next_check_at, now)
             return
@@ -122,6 +127,8 @@ class RunningExperiment:
             and not is_tracked_pid_running(self.pid, self.pid_created_at)
         ):
             self.pid_exited = True
+            if self.exited_at is None:
+                self.exited_at = now
             self.wake_reason = "pid_exited"
             self.next_check_at = min(self.next_check_at, now)
             return

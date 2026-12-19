@@ -51,6 +51,7 @@ __all__ = [
     "SLUG_CLEAN_RE",
     "WORKFLOW_ENTRY_POINT_GROUP",
     "BuiltinWorkflowDeclaration",
+    "append_workflow_transition_history",
     "archive_prior_session_workflow",
     "available_workflow_names",
     "bind_directory_workflow_assets",
@@ -715,6 +716,7 @@ def archive_prior_session_workflow(
     next_workflow_spec: str | Path,
     *,
     action: str,
+    switched_at_elapsed_seconds: float | None = None,
 ) -> dict[str, object] | None:
     """Archive `session_dir`'s previously active local workflow directory before switching or reloading.
 
@@ -771,6 +773,25 @@ def archive_prior_session_workflow(
             existing_archives.append(dest_dir)
             prune_workflow_archive_directories(existing_archives)
 
+    switched_at_elapsed: float | None = (
+        round(float(switched_at_elapsed_seconds), 3)
+        if switched_at_elapsed_seconds is not None and switched_at_elapsed_seconds >= 0
+        else None
+    )
+    if switched_at_elapsed is None:
+        elapsed_file = runtime_dir / "task" / "elapsed.json"
+        if elapsed_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                parsed_elapsed = json.loads(elapsed_file.read_text(encoding="utf-8"))
+                if isinstance(parsed_elapsed, dict):
+                    raw_elapsed = parsed_elapsed.get("elapsed_seconds")
+                    if (
+                        isinstance(raw_elapsed, int | float)
+                        and not isinstance(raw_elapsed, bool)
+                        and raw_elapsed >= 0
+                    ):
+                        switched_at_elapsed = round(float(raw_elapsed), 3)
+
     entry: dict[str, object] = {
         "sequence": seq,
         "timestamp_utc": datetime.now(UTC).isoformat(),
@@ -778,12 +799,49 @@ def archive_prior_session_workflow(
         "previous_workflow_spec": prev_spec,
         "archived_workflow_dir": archived_dir_str,
         "next_workflow_dir": str(next_dir) if next_dir is not None else next_spec_str,
+        "switched_at_elapsed_seconds": switched_at_elapsed,
     }
     line = json.dumps(entry, ensure_ascii=False)
     prior = history_path.read_text(encoding="utf-8") if history_path.is_file() else ""
     merged = f"{prior.rstrip()}\n{line}\n" if prior.strip() else f"{line}\n"
     write_private_text(history_path, merged, newline="\n")
     return entry
+
+
+def append_workflow_transition_history(
+    session_dir: Path,
+    *,
+    action: str,
+    previous_workflow_spec: str,
+    next_workflow_spec: str,
+    switched_at_elapsed_seconds: float | None = None,
+) -> None:
+    """Append a lightweight transition boundary (such as `"rollback"`) to `workflow_archive/history.jsonl`."""
+    if not session_dir.is_dir() or not previous_workflow_spec.strip():
+        return
+    archive_root = session_dir / WorkflowConfig.RUNTIME_DIR_NAME / "workflow_archive"
+    archive_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    history_path = archive_root / "history.jsonl"
+    prior = ""
+    if history_path.is_file():
+        with suppress(OSError, UnicodeError):
+            prior = history_path.read_text(encoding="utf-8")
+    entry: dict[str, object] = {
+        "sequence": None,
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "action": action,
+        "previous_workflow_spec": previous_workflow_spec.strip(),
+        "archived_workflow_dir": None,
+        "next_workflow_dir": next_workflow_spec.strip(),
+        "switched_at_elapsed_seconds": (
+            round(float(switched_at_elapsed_seconds), 3)
+            if switched_at_elapsed_seconds is not None and switched_at_elapsed_seconds >= 0
+            else None
+        ),
+    }
+    line = json.dumps(entry, ensure_ascii=False)
+    merged = f"{prior.rstrip()}\n{line}\n" if prior.strip() else f"{line}\n"
+    write_private_text(history_path, merged, newline="\n")
 
 
 def detect_active_session_workflow_spec(session_dir: Path) -> str | None:
@@ -793,8 +851,12 @@ def detect_active_session_workflow_spec(session_dir: Path) -> str | None:
     if active_file.is_file():
         with suppress(OSError, UnicodeError, json.JSONDecodeError):
             parsed = json.loads(active_file.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict) and parsed.get("status") == "active":
-                wf_dir = parsed.get("workflow_dir")
+            if isinstance(parsed, dict):
+                wf_dir = (
+                    parsed.get("workflow_dir")
+                    if parsed.get("status") == "active"
+                    else parsed.get("fallback_dir")
+                )
                 if isinstance(wf_dir, str) and wf_dir.strip():
                     return wf_dir.strip()
     record_file = runtime_dir / WorkflowConfig.SESSION_RECORD_NAME

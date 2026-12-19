@@ -587,7 +587,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if task.current_task is None:
             return
         stop = task.record_operator_stop(reason.strip())
-        pool = ExplorationPool(session_directory)
+        pool = ExplorationPool(
+            session_directory,
+            elapsed_clock=lambda: task.elapsed_seconds,
+        )
+        pool.clear_open_active_work_spans()
         checkpoint = load_checkpoint(session_directory)
         interrupted_ids = set(checkpoint.interrupted_runs)
         for item in pool.list():
@@ -670,20 +674,34 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if state_file.is_file():
             with suppress(OSError, ValueError, TypeError, json.JSONDecodeError):
                 payload = json.loads(state_file.read_text(encoding="utf-8"))
-                if isinstance(payload, dict) and payload.get("status") == "active":
-                    raw_dir = str(payload.get("workflow_dir") or "").strip()
+                if isinstance(payload, dict):
                     saved_host = str(payload.get("host_workflow_spec") or "").strip()
                     current_host = str(self.config.workflow_name).strip()
-                    if (
-                        raw_dir
-                        and Path(raw_dir).is_dir()
-                        and (not saved_host or saved_host == current_host)
-                        and Path(raw_dir).resolve()
-                        != (Path(current_host).resolve() if Path(current_host).exists() else None)
-                    ):
-                        self.mount_workflow_overlay(Path(raw_dir))
-                    elif saved_host and saved_host != current_host:
+                    if saved_host and saved_host != current_host:
                         state_file.unlink(missing_ok=True)
+                    else:
+                        status_val = payload.get("status")
+                        raw_dir = (
+                            str(payload.get("workflow_dir") or "").strip()
+                            if status_val == "active"
+                            else str(payload.get("fallback_dir") or "").strip()
+                        )
+                        current_host_resolved = (
+                            Path(current_host).resolve() if Path(current_host).exists() else None
+                        )
+                        if (
+                            raw_dir
+                            and Path(raw_dir).is_dir()
+                            and Path(raw_dir).resolve() != current_host_resolved
+                        ):
+                            restored_overlay = self.build_workflow_overlay(Path(raw_dir))
+                            self.active_overlay = restored_overlay
+                            self.apply_active_overlay_assets()
+                            with suppress(OSError):
+                                snapshot_active_workflow_overlay(self.session_directory)
+                        elif status_val != "active" and payload.get("fallback_dir"):
+                            payload["fallback_dir"] = None
+                            write_private_text(state_file, json.dumps(payload, indent=2) + "\n")
         self.restore_pinned_node_overlays()
 
     def build_resume_notice(
@@ -1558,8 +1576,19 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Load `<candidate_dir>/workflow.py` in an isolated namespace and activate it onto `self`."""
         return self.commit_workflow_overlay(self.build_workflow_overlay(candidate_dir))
 
-    def commit_workflow_overlay(self, overlay: WorkflowOverlay) -> WorkflowOverlay:
+    def commit_workflow_overlay(
+        self,
+        overlay: WorkflowOverlay,
+        *,
+        switched_at_elapsed_seconds: float | None = None,
+    ) -> WorkflowOverlay:
         """Activate an already-validated `WorkflowOverlay` onto `self` and persist switch state."""
+        previous_dir = (
+            self.active_overlay.package_dir
+            if self.active_overlay is not None
+            and self.active_overlay.package_dir != overlay.package_dir
+            else None
+        )
         evicted_fallbacks: list[WorkflowOverlay] = []
         if (
             self.active_overlay is not None
@@ -1579,6 +1608,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "active",
             workflow_dir=overlay.package_dir,
             class_name=overlay.workflow_cls.__name__,
+            previous_dir=previous_dir,
+            switched_at_elapsed_seconds=switched_at_elapsed_seconds,
         )
         logger.info(
             "Activated live workflow directory {} ({})",
@@ -1590,16 +1621,18 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     async def activate_workflow_directory(self, candidate_dir: Path) -> WorkflowOverlay:
         """Hot-switch this live session to `candidate_dir` while keeping in-flight nodes on their start version."""
         overlay = self.build_workflow_overlay(candidate_dir)
+        switched_at = round(self.task.elapsed_seconds, 3)
         with suppress(OSError):
             archive_prior_session_workflow(
                 self.session_directory,
                 overlay.package_dir,
                 action="hot_switch",
+                switched_at_elapsed_seconds=switched_at,
             )
         for item in self.exploration_pool.list():
             if item.exploration_id and item.status in ACTIVE_EXPLORATION_STATUSES:
                 self.pin_node_workflow(item.exploration_id)
-        self.commit_workflow_overlay(overlay)
+        self.commit_workflow_overlay(overlay, switched_at_elapsed_seconds=switched_at)
         await self.sync_live_overlay_team()
         return overlay
 
@@ -1624,6 +1657,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                         self.write_workflow_switch_state(
                             "rejected",
                             workflow_dir=Path(raw_target).expanduser(),
+                            fallback_dir=(
+                                self.active_overlay.package_dir
+                                if self.active_overlay is not None
+                                else None
+                            ),
                             error=tb,
                         )
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
@@ -1742,14 +1780,31 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             error,
         )
         if was_active:
+            fallback_target = (
+                self.active_overlay.package_dir if self.active_overlay is not None else None
+            )
+            switched_at = round(self.task.elapsed_seconds, 3)
+            with suppress(OSError):
+                from forersi.workflow_runtimes.loader import append_workflow_transition_history
+
+                append_workflow_transition_history(
+                    self.session_directory,
+                    action="rollback",
+                    previous_workflow_spec=str(failed_overlay.package_dir),
+                    next_workflow_spec=(
+                        str(fallback_target)
+                        if fallback_target is not None
+                        else str(self.config.workflow_name)
+                    ),
+                    switched_at_elapsed_seconds=switched_at,
+                )
             self.write_workflow_switch_state(
                 "rolled_back",
                 workflow_dir=failed_overlay.package_dir,
                 class_name=failed_overlay.workflow_cls.__name__,
-                fallback_dir=self.active_overlay.package_dir
-                if self.active_overlay is not None
-                else None,
+                fallback_dir=fallback_target,
                 error=tb,
+                switched_at_elapsed_seconds=switched_at,
             )
         self.evict_overlay_if_unused(failed_overlay)
 
@@ -1760,23 +1815,54 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         workflow_dir: Path,
         class_name: str = "",
         fallback_dir: Path | None = None,
+        previous_dir: Path | None = None,
         error: str | None = None,
+        switched_at_elapsed_seconds: float | None = None,
     ) -> None:
         """Persist `<session>/runtime/active_workflow.json` for companion/outer workflow inspection."""
         if self.storage_abandoned:
             return
+        state_file = self.active_workflow_state_path()
+        effective_previous: str | None = str(previous_dir) if previous_dir is not None else None
+        effective_switched_at = round(
+            (
+                float(switched_at_elapsed_seconds)
+                if switched_at_elapsed_seconds is not None
+                else self.task.elapsed_seconds
+            ),
+            3,
+        )
+        if status == "rejected" and state_file.is_file():
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                prior_payload = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(prior_payload, dict):
+                    prior_status = prior_payload.get("status")
+                    prior_prev = (
+                        prior_payload.get("workflow_dir")
+                        if prior_status == "rolled_back"
+                        else prior_payload.get("previous_workflow_dir")
+                    )
+                    if effective_previous is None and isinstance(prior_prev, str) and prior_prev:
+                        effective_previous = prior_prev
+                    prior_switched = prior_payload.get("switched_at_elapsed_seconds")
+                    if (
+                        isinstance(prior_switched, int | float)
+                        and not isinstance(prior_switched, bool)
+                        and prior_switched >= 0
+                    ):
+                        effective_switched_at = round(float(prior_switched), 3)
         payload = {
             "status": status,
             "workflow_dir": str(workflow_dir),
             "class_name": class_name,
             "host_workflow_spec": str(self.config.workflow_name),
             "fallback_dir": str(fallback_dir) if fallback_dir is not None else None,
+            "previous_workflow_dir": effective_previous,
+            "switched_at_elapsed_seconds": effective_switched_at,
             "error": error,
         }
         with suppress(OSError):
-            write_private_text(
-                self.active_workflow_state_path(), json.dumps(payload, indent=2) + "\n"
-            )
+            write_private_text(state_file, json.dumps(payload, indent=2) + "\n")
             snapshot_active_workflow_overlay(self.session_directory)
 
     def invoke_overlay_hook(
@@ -2425,6 +2511,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Finalize exploration items on completion/task-stop, or checkpoint resumable state on pause."""
         if self.storage_abandoned or self.task.current_task is None:
             return
+        self.exploration_pool.clear_open_active_work_spans()
         if completed:
             self.exploration.clear_group_states()
             self.workgroups.clear_pending_inboxes()

@@ -83,6 +83,8 @@ class ExperimenterPoolBase:
     workspace_id: str
     exploration_pool: ExplorationPool
     entries: dict[str, ExperimentEntry]
+    active_background_work_ids: set[str]
+    parent_background_work_ids: set[str]
     restored_pins: dict[str, InterruptedRunCheckpoint]
     restored_hints: dict[str, ExperimentQueueHint]
     resource_units: dict[str, str]
@@ -643,6 +645,8 @@ class ExperimenterPoolBase:
                     artifacts_dir=artifacts_dir,
                     estimated_seconds=estimated_seconds,
                 )
+                if run.exited_at is not None:
+                    self.finish_background_active_work(entry.exploration_id, ended_at=run.exited_at)
 
     def dispatch_to_idle_experimenters(
         self,
@@ -1095,6 +1099,8 @@ class ExperimenterPoolBase:
                     artifacts_dir=artifacts_dir,
                     estimated_seconds=estimated_seconds,
                 )
+                if run.exited_at is not None:
+                    self.finish_background_active_work(item_id, ended_at=run.exited_at)
             if run.pid_exited or now >= run.next_check_at:
                 due.append(item_id)
         return tuple(due)
@@ -1146,6 +1152,40 @@ class ExperimenterPoolBase:
     def unassigned_waiting_ids(self) -> tuple[str, ...]:
         """Return unassigned queued IDs (`#0`/resumed first, then candidate arrival order)."""
         return ordered_waiting_ids(cast("Any", self))
+
+    def start_background_active_work(self, exploration_id: str) -> None:
+        """Open a 1D active-work span on `ExplorationPool` for a detached background experiment run."""
+        if exploration_id in self.active_background_work_ids:
+            return
+        self.active_background_work_ids.add(exploration_id)
+        self.exploration_pool.begin_active_work_span(exploration_id)
+        if self.workflow.begin_parent_subworkflow_active_work():
+            self.parent_background_work_ids.add(exploration_id)
+
+    def finish_background_active_work(
+        self,
+        exploration_id: str,
+        *,
+        ended_at: float | None = None,
+    ) -> None:
+        """Close the background 1D active-work span at actual exit time on the session clock."""
+        if exploration_id not in self.active_background_work_ids:
+            return
+        self.active_background_work_ids.discard(exploration_id)
+        had_parent = exploration_id in self.parent_background_work_ids
+        self.parent_background_work_ids.discard(exploration_id)
+        if self.workflow.storage_abandoned:
+            return
+        if had_parent:
+            self.workflow.end_parent_subworkflow_active_work()
+        ended_at_elapsed = self.exploration_pool.sample_elapsed_seconds()
+        if ended_at_elapsed is not None and ended_at is not None:
+            lag = max(0.0, monotonic() - float(ended_at))
+            ended_at_elapsed = max(0.0, ended_at_elapsed - lag)
+        self.exploration_pool.end_active_work_span(
+            exploration_id,
+            ended_at_elapsed=ended_at_elapsed,
+        )
 
     def ensure_experimenter_workgroup(
         self, workgroup_name: str = EXPERIMENTERS_WORKGROUP_NAME

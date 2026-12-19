@@ -19032,6 +19032,1217 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             raise AssertionError(
                 f"Unexpected per-node duration or stage evaluation tracking: #5={item5!r}, #2={item2!r}"
             )
+        # Verify active_work_seconds excludes long parked/suspended spans while preserving lifespan,
+        # ticks live during open active spans, and syncs `<id>-<name>/progress.md`.
+        clock_now[0] = 100.0
+        parked_id = timed_pool.add(
+            ExplorationItem(
+                name="Parked branch",
+                description="Active briefly then parked across 10h of sibling work",
+                parent_exploration_ids=["0"],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        timed_pool.record_active_work_seconds(parked_id, 120.0)
+        timed_pool.begin_active_work_span(parked_id)
+        clock_now[0] = 120.0
+        # Overlapping background + foreground span (`1 -> 2 -> 1 -> 0`) must not double-count.
+        timed_pool.begin_active_work_span(parked_id)
+        clock_now[0] = 135.0
+        timed_pool.end_active_work_span(parked_id)
+        clock_now[0] = 160.0
+        live_ticking_item = timed_pool.get(parked_id)
+        if (
+            live_ticking_item.active_work_started_at_seconds != 100.0
+            or live_ticking_item.active_work_seconds != 120.0
+            or live_ticking_item.node_duration_seconds(160.0) != 180
+        ):
+            raise AssertionError(
+                f"Expected overlapping 1D span union to tick 120s + 60s = 180s without double-counting: {live_ticking_item!r}"
+            )
+        timed_pool.end_active_work_span(parked_id)
+        clock_now[0] = 36_100.0
+        timed_pool.update(parked_id, status="retired", branch_stop_reason="Superseded by sibling")
+        parked_item = timed_pool.get(parked_id)
+        if (
+            parked_item.active_work_seconds is None
+            or parked_item.active_work_started_at_seconds is not None
+            or parked_item.node_duration_seconds() != 180
+            or parked_item.node_lifespan_seconds() != 36_000
+        ):
+            raise AssertionError(
+                f"Expected active_work_seconds to report 180s active work instead of 36000s parked lifespan: {parked_item!r}"
+            )
+        timed_pool.record_active_work_seconds(parked_id, 60.0)
+        parked_progress_text = (
+            timed_pool.item_directory(parked_id, parked_item.name) / "progress.md"
+        ).read_text(encoding="utf-8")
+        if "- Node duration: 4m" not in parked_progress_text:
+            raise AssertionError(
+                f"Expected record_active_work_seconds to sync progress.md duration to 4m: {parked_progress_text!r}"
+            )
+        # Verify legacy SQLite sessions missing `active_work_seconds` open cleanly read-only
+        # (falling back to lifespan), preserve in-flight accrued time on read-write migration,
+        # and fold pre-crash open spans on recovery.
+        legacy_clock = [100.0]
+        legacy_pool_dir = timed_sess / "legacy_no_active_work"
+        legacy_seed = ExplorationPool(
+            legacy_pool_dir,
+            elapsed_clock=lambda: legacy_clock[0],
+        )
+        legacy_seed.add(
+            ExplorationItem(
+                name="Legacy baseline",
+                description="Pre-migration baseline row",
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        with sqlite3.connect(legacy_seed.database_path) as legacy_conn:
+            legacy_conn.execute("ALTER TABLE explorations DROP COLUMN active_work_seconds")
+            legacy_conn.execute(
+                "ALTER TABLE explorations DROP COLUMN active_work_started_at_seconds"
+            )
+            legacy_conn.commit()
+        legacy_ro = ExplorationPool(legacy_pool_dir, read_only=True)
+        legacy_ro_item = legacy_ro.get("0")
+        if (
+            legacy_ro_item.active_work_seconds is not None
+            or legacy_ro_item.node_duration_seconds(1000.0) != 900
+        ):
+            raise AssertionError(
+                f"Expected legacy read-only pool to fall back to lifespan 900s: {legacy_ro_item!r}"
+            )
+        legacy_clock[0] = 1000.0
+        legacy_rw = ExplorationPool(
+            legacy_pool_dir,
+            read_only=False,
+            elapsed_clock=lambda: legacy_clock[0],
+        )
+        legacy_rw.record_active_work_seconds("0", 45.0)
+        legacy_rw_item = legacy_rw.get("0")
+        if (
+            legacy_rw_item.active_work_seconds != 945.0
+            or legacy_rw_item.node_duration_seconds(1000.0) != 945
+        ):
+            raise AssertionError(
+                f"Expected legacy in-flight migration to preserve 900s + 45s = 945s: {legacy_rw_item!r}"
+            )
+        legacy_rw.begin_active_work_span("0")
+        legacy_clock[0] = 1030.0
+        legacy_rw.clear_open_active_work_spans()
+        recovered_legacy = legacy_rw.get("0")
+        if (
+            recovered_legacy.active_work_started_at_seconds is not None
+            or recovered_legacy.active_work_seconds != 975.0
+        ):
+            raise AssertionError(
+                f"Expected clear_open_active_work_spans() to fold 30s into 975.0s and clear marker: {recovered_legacy!r}"
+            )
+        legacy_rw.begin_active_work_span("99999")
+        legacy_rw.end_active_work_span("99999")
+
+        # Verify live 1D turn-span transitions conserve 100% of active turn time across
+        # validation retries, mid-turn unsettled switches (`#1 -> #2`), and short background PIDs.
+        turn_clock = [200.0]
+        turn_pool = ExplorationPool(
+            timed_sess / "live_turn_spans",
+            elapsed_clock=lambda: turn_clock[0],
+        )
+        node_a = turn_pool.add(
+            ExplorationItem(name="Branch A", description="First branch", status="exploring"),
+            task_revision_number=1,
+        )
+        node_b = turn_pool.add(
+            ExplorationItem(name="Branch B", description="Second branch", status="exploring"),
+            task_revision_number=1,
+        )
+        from forersi.workflow_runtimes.base_agent import BaseAgent, TurnActiveWorkTracker
+        from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+
+        class StubSpanWorkflow:
+            storage_abandoned = False
+            parent_active_work_target: tuple[Any, str] | None = None
+
+            def active_work_pool(self) -> ExplorationPool:
+                return turn_pool
+
+            sample_active_work_clock = BaseWorkflow.sample_active_work_clock
+            begin_member_active_work = BaseWorkflow.begin_member_active_work
+            end_member_active_work_span = BaseWorkflow.end_member_active_work_span
+            begin_parent_subworkflow_active_work = BaseWorkflow.begin_parent_subworkflow_active_work
+            end_parent_subworkflow_active_work = BaseWorkflow.end_parent_subworkflow_active_work
+            credit_multi_node_segment = BaseWorkflow.credit_multi_node_segment
+            on_member_turn_attempt_started = BaseWorkflow.on_member_turn_attempt_started
+            on_member_step_active_work_finished = BaseWorkflow.on_member_step_active_work_finished
+            on_member_turn_attempt_finished = BaseWorkflow.on_member_turn_attempt_finished
+
+        class StubSpanAgent:
+            def __init__(self, wf: Any, *, track_nodes: bool = True, name: str = "stub") -> None:
+                self.base_workflow = wf
+                self.active_turn_work: TurnActiveWorkTracker | None = None
+                self.temporary_bound_node_ids: tuple[str, ...] = ()
+                self.accumulated_turn_seconds: float = 0.0
+                self.bound: tuple[str, ...] = ()
+                self.active_candidate_id: str | None = None
+                self.track_nodes = track_nodes
+                self.member_name = name
+
+            def get_full_name(self) -> str:
+                return self.member_name
+
+            def participates_in_node_active_work(self) -> bool:
+                return self.track_nodes
+
+            def active_work_node_ids(self) -> tuple[str, ...]:
+                if self.active_candidate_id:
+                    return (self.active_candidate_id,)
+                return self.bound
+
+            track_cycle_active_work = BaseAgent.track_cycle_active_work
+            track_step_active_work = BaseAgent.track_step_active_work
+            track_turn_active_work = BaseAgent.track_turn_active_work
+            share_pre_binding_active_work = BaseAgent.share_pre_binding_active_work
+            resolved_active_work_node_ids = BaseAgent.resolved_active_work_node_ids
+            has_unbound_active_work = BaseAgent.has_unbound_active_work
+            inflight_active_work_by_node = BaseAgent.inflight_active_work_by_node
+            has_pending_active_work_for_node = BaseAgent.has_pending_active_work_for_node
+            begin_turn_active_work_attempt = BaseAgent.begin_turn_active_work_attempt
+            sync_turn_active_work_bindings = BaseAgent.sync_turn_active_work_bindings
+            attribute_unbound_turn_work = BaseAgent.attribute_unbound_turn_work
+            end_turn_active_work_attempt = BaseAgent.end_turn_active_work_attempt
+
+        stub_wf = StubSpanWorkflow()
+        stub_agent = StubSpanAgent(stub_wf)
+        with stub_agent.track_step_active_work():
+            # Attempt 1: 15s unbound work before validation retry (followed by 25s backoff sleep).
+            with stub_agent.track_turn_active_work():
+                turn_clock[0] = 215.0
+            turn_clock[0] = 240.0
+            # Attempt 2: 5s unbound -> binds node_a ( + short PID 246..248 ) -> switches to node_b at 250 -> ends 260.
+            with stub_agent.track_turn_active_work():
+                turn_clock[0] = 245.0
+                stub_agent.bound = (node_a,)
+                stub_agent.sync_turn_active_work_bindings()
+                turn_clock[0] = 246.0
+                turn_pool.begin_active_work_span(node_a)
+                turn_clock[0] = 248.0
+                turn_pool.end_active_work_span(node_a)
+                turn_clock[0] = 250.0
+                stub_agent.bound = (node_b,)
+                stub_agent.sync_turn_active_work_bindings()
+                turn_clock[0] = 260.0
+        got_a = turn_pool.get(node_a).active_work_seconds
+        got_b = turn_pool.get(node_b).active_work_seconds
+        if got_a != 25.0 or got_b != 10.0 or stub_agent.accumulated_turn_seconds != 35.0:
+            raise AssertionError(
+                f"Expected exact 100% turn conservation (A=25.0s, B=10.0s, total=35.0s), got A={got_a}, B={got_b}, total={stub_agent.accumulated_turn_seconds}"
+            )
+        # Mid-turn node creation must backdate `started_at_seconds` to `first_unbound_started_clock`
+        # so `node_lifespan_seconds >= node_duration_seconds` holds strictly.
+        stub_agent.bound = ()
+        with stub_agent.track_step_active_work(), stub_agent.track_turn_active_work():
+            turn_clock[0] = 280.0
+            node_c = turn_pool.add(
+                ExplorationItem(
+                    name="Mid-turn C", description="Created mid-turn", status="exploring"
+                ),
+                task_revision_number=1,
+            )
+            stub_agent.bound = (node_c,)
+            stub_agent.sync_turn_active_work_bindings()
+            turn_clock[0] = 290.0
+        item_c = turn_pool.get(node_c)
+        if (
+            item_c.started_at_seconds != 260.0
+            or item_c.active_work_seconds != 30.0
+            or (item_c.node_lifespan_seconds(290.0) or 0)
+            < (item_c.node_duration_seconds(290.0) or 0)
+        ):
+            raise AssertionError(
+                f"Expected mid-turn node C started_at_seconds=260.0 and active_work_seconds=30.0: {item_c!r}"
+            )
+        # Post-turn `ExperimenterAgent.turn_claimed_ids` retained for `ExperimentSubflow` `finally:`
+        # inspection must never leak into non-experiment turns (`study_framework`) or `reclaim_cleanup_holds`.
+        from forersi.workflows.task.default.agents.experimenter.agent import ExperimenterAgent
+
+        probe_exp = object.__new__(ExperimenterAgent)
+        probe_exp.tracking_experiment_turn = False
+        probe_exp.turn_initial_target_ids = ()
+        probe_exp.turn_claimed_ids = {"4"}
+        probe_exp.turn_settled_ids = {"4"}
+        if probe_exp.active_work_node_ids() != ():
+            raise AssertionError(
+                f"Expected non-experiment turn to report () active_work_node_ids, got {probe_exp.active_work_node_ids()}"
+            )
+        probe_exp.turn_settled_ids = set()
+        if probe_exp.active_work_node_ids() != ():
+            raise AssertionError(
+                f"Expected tracking_experiment_turn=False to block stale turn_claimed_ids, got {probe_exp.active_work_node_ids()}"
+            )
+        probe_exp.tracking_experiment_turn = True
+        probe_exp.turn_claimed_ids = set()
+        probe_exp.turn_initial_target_ids = ("2",)
+        if probe_exp.active_work_node_ids() != ("2",):
+            raise AssertionError(
+                f"Expected active cleanup turn to report ('2',), got {probe_exp.active_work_node_ids()}"
+            )
+        probe_exp.turn_settled_ids.add("2")
+        if probe_exp.active_work_node_ids() != ():
+            raise AssertionError(
+                f"Expected settled cleanup turn to report (), got {probe_exp.active_work_node_ids()}"
+            )
+        # Nested Socratic Checker span `[350, 365]` mid-turn must never wipe pre-span unbound
+        # work `[300, 350]` on `attribute_unbound_turn_work` OR retroactive `begin_active_work_span`,
+        # and a 2-node turn `[400, 460]` overlapping a short `[440, 455]` PID must preserve full share.
+        turn_clock[0] = 300.0
+        node_d = turn_pool.add(
+            ExplorationItem(name="Socratic return", description="Unbound + nested span"),
+            task_revision_number=1,
+        )
+        node_e = turn_pool.add(
+            ExplorationItem(name="Socratic claim", description="Retroactive + nested span"),
+            task_revision_number=1,
+        )
+        stub_agent.bound = ()
+        with stub_agent.track_step_active_work(), stub_agent.track_turn_active_work():
+            turn_clock[0] = 350.0
+            turn_pool.begin_active_work_span(node_d, started_at_elapsed=350.0)
+            turn_clock[0] = 365.0
+            turn_pool.end_active_work_span(node_d, ended_at_elapsed=365.0)
+            stub_agent.attribute_unbound_turn_work(node_d)
+        if turn_pool.get(node_d).active_work_seconds != 65.0:
+            raise AssertionError(
+                f"Expected nested Socratic span + attribute_unbound_turn_work to conserve 65.0s, got {turn_pool.get(node_d)!r}"
+            )
+        turn_clock[0] = 300.0
+        stub_agent.bound = ()
+        with stub_agent.track_step_active_work(), stub_agent.track_turn_active_work():
+            turn_clock[0] = 350.0
+            turn_pool.begin_active_work_span(node_e, started_at_elapsed=350.0)
+            turn_clock[0] = 365.0
+            turn_pool.end_active_work_span(node_e, ended_at_elapsed=365.0)
+            turn_clock[0] = 385.0
+            stub_agent.bound = (node_e,)
+            stub_agent.sync_turn_active_work_bindings()
+            turn_clock[0] = 400.0
+        if turn_pool.get(node_e).active_work_seconds != 100.0:
+            raise AssertionError(
+                f"Expected retroactive claim across nested Socratic span to conserve 100.0s, got {turn_pool.get(node_e)!r}"
+            )
+        node_f1 = turn_pool.add(
+            ExplorationItem(name="Multi F1", description="2-node peer 1"),
+            task_revision_number=1,
+        )
+        node_f2 = turn_pool.add(
+            ExplorationItem(name="Multi F2", description="2-node peer 2 with short PID"),
+            task_revision_number=1,
+        )
+        stub_agent.bound = (node_f1, node_f2)
+        with stub_agent.track_step_active_work(), stub_agent.track_turn_active_work():
+            turn_clock[0] = 440.0
+            turn_pool.begin_active_work_span(node_f2, started_at_elapsed=440.0)
+            turn_clock[0] = 455.0
+            turn_pool.end_active_work_span(node_f2, ended_at_elapsed=455.0)
+            turn_clock[0] = 460.0
+        if (
+            turn_pool.get(node_f1).active_work_seconds != 30.0
+            or turn_pool.get(node_f2).active_work_seconds != 45.0
+        ):
+            raise AssertionError(
+                f"Expected 2-node turn + 15s PID to yield F1=30.0s, F2=45.0s, got F1={turn_pool.get(node_f1).active_work_seconds}, F2={turn_pool.get(node_f2).active_work_seconds}"
+            )
+
+        # Verify RsiDefaultWorkflow `.workflow-switch` active work isolates pre-switch #0 runtime,
+        # ignores `rolled_back` / `rejected` overlays in favor of `fallback_dir`, and deduplicates outer-turn overlap.
+        from forersi.config import WorkflowConfig
+        from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
+
+        rsi_root = timed_sess / "rsi_switch_accounting"
+        outer_dir = rsi_root / "outer-rsi"
+        inner_dir = rsi_root / "inner-task"
+        (inner_dir / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            inner_dir / "runtime" / "workflow.json",
+            json.dumps({"state": "running", "workflow_spec": "task-default"}) + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 120.0}) + "\n",
+        )
+        rsi_wf = RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            outer_dir,
+        )
+        cand1_ws = (rsi_wf.workspaces_directory / "1-cand-one").resolve()
+        cand2_ws = (rsi_wf.workspaces_directory / "2-cand-two").resolve()
+        cand1_ws.mkdir(parents=True, exist_ok=True)
+        cand2_ws.mkdir(parents=True, exist_ok=True)
+        rsi_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Baseline wf",
+                description="Baseline",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        rsi_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="1",
+                name="Cand one",
+                description="First overlay",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(cand1_ws),
+                status="experimenting",
+            ),
+            task_revision_number=1,
+        )
+        rsi_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="2",
+                name="Cand two",
+                description="Broken overlay",
+                parent_exploration_ids=["1"],
+                code_workspace_path=str(cand2_ws),
+                status="experimenting",
+            ),
+            task_revision_number=1,
+        )
+        # Register inner session by full path while running `task-default` at 120s (#0 pre-switch).
+        rsi_wf.register_managed_inner_session(str(inner_dir))
+        # Hot-switch to #1 at inner t=120s and advance inner clock 120s -> 170s (+50s on #1),
+        # while a multi-node outer turn spends 20s on #1 and 90s authoring #2.
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "active",
+                    "workflow_dir": str(cand1_ws),
+                    "fallback_dir": None,
+                    "switched_at_elapsed_seconds": 120.0,
+                }
+            )
+            + "\n",
+        )
+        rsi_wf.record_candidate_inner_session("1", str(inner_dir), register_managed=True)
+        rsi_wf.exploration_pool.record_active_work_seconds("1", 20.0, notify=False)
+        rsi_wf.on_member_turn_attempt_finished(
+            credited_by_node={"1": 20.0, "2": 90.0},
+            started_clock=10.0,
+            ended_clock=120.0,
+        )
+        # Delayed inner `elapsed.json` flush arrives after outer turn (`120 -> 170` = 50s total, 20s already credited outer).
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 170.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        # Mid-turn Bash `.workflow-switch` from #1 to #2 at inner t=180s while Step 4 ends at t=185s:
+        # [170, 180] = 10s belongs to #1; [180, 185] = 5s belongs to #2!
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "active",
+                    "workflow_dir": str(cand2_ws),
+                    "previous_workflow_dir": str(cand1_ws),
+                    "switched_at_elapsed_seconds": 180.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 185.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        # Now simulate #2 rolling back to #1 (`fallback_dir=cand1_ws`) and running 15s (`185 -> 200`).
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rolled_back",
+                    "workflow_dir": str(cand2_ws),
+                    "fallback_dir": str(cand1_ws),
+                    "switched_at_elapsed_seconds": 185.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 200.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        c1_work = rsi_wf.exploration_pool.get("1").active_work_seconds
+        c2_work = rsi_wf.exploration_pool.get("2").active_work_seconds
+        if c1_work != 75.0 or c2_work != 5.0:
+            raise AssertionError(
+                f"Expected #1 active_work_seconds=75.0 (20s outer + 30s non-overlap + 10s pre-switch + 15s fallback) and #2=5.0, got #1={c1_work}, #2={c2_work}"
+            )
+        # Mid-turn `sync_candidate_inner_active_work(min_delta_seconds=30.0)` while an outer span
+        # is open on #1 must NOT double-deduct overlap or drop subsequent solo inner work (`290 -> 360`).
+        rsi_wf.exploration_pool.begin_active_work_span("1", started_at_elapsed=200.0)
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 270.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work(notify=False, min_delta_seconds=30.0)
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 290.0}) + "\n",
+        )
+        rsi_wf.exploration_pool.end_active_work_span("1", ended_at_elapsed=290.0)
+        rsi_wf.on_member_turn_attempt_finished(
+            credited_by_node={"1": 90.0},
+            started_clock=200.0,
+            ended_clock=290.0,
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 360.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        c1_after_midturn = rsi_wf.exploration_pool.get("1").active_work_seconds
+        if c1_after_midturn != 235.0:
+            raise AssertionError(
+                f"Expected #1 active_work_seconds=235.0 (75 + 90 concurrent outer/inner + 70 solo inner) without mid-turn double-deduction, got {c1_after_midturn}"
+            )
+        # Mid-turn candidate authoring (`100s` authoring `#2` before `resume_reload` at inner `t=480.0`,
+        # followed by `10s` verification `[480 -> 490]` and `100s` solo inner execution `[490 -> 590]`):
+        # pre-switch `[360 -> 480]` (minus `20s` outer `#1` overlap) belongs to `#1`, `#2`'s watermark
+        # must NEVER inflate ahead of `490.0`, and `#2` must receive all `100.0s` of solo `[490 -> 590]`.
+        rsi_wf.on_member_turn_attempt_started()
+        rsi_wf.exploration_pool.record_active_work_seconds("1", 20.0, notify=False)
+        rsi_wf.exploration_pool.record_active_work_seconds("2", 110.0, notify=False)
+        (inner_dir / "runtime" / "active_workflow.json").unlink(missing_ok=True)
+        write_private_text(
+            inner_dir / "runtime" / "workflow.json",
+            json.dumps({"state": "running", "workflow_spec": str(cand2_ws)}) + "\n",
+        )
+        (inner_dir / "runtime" / "workflow_archive").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            inner_dir / "runtime" / "workflow_archive" / "history.jsonl",
+            json.dumps(
+                {
+                    "sequence": 1,
+                    "action": "resume_reload",
+                    "previous_workflow_spec": str(cand1_ws),
+                    "next_workflow_dir": str(cand2_ws),
+                    "switched_at_elapsed_seconds": 480.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 490.0}) + "\n",
+        )
+        rsi_wf.on_member_turn_attempt_finished(
+            credited_by_node={"1": 20.0, "2": 110.0},
+            started_clock=360.0,
+            ended_clock=490.0,
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 590.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        c1_after_reload = rsi_wf.exploration_pool.get("1").active_work_seconds
+        c2_after_reload = rsi_wf.exploration_pool.get("2").active_work_seconds
+        if c1_after_reload != 355.0 or c2_after_reload != 215.0:
+            raise AssertionError(
+                f"Expected resume_reload mid-turn authoring to yield #1=355.0 and #2=215.0 without future-watermark inflation, got #1={c1_after_reload}, #2={c2_after_reload}"
+            )
+        # Verify:
+        # (a) `"rolled_back"` overlay fault at `switched_at=630.0` attributes pre-rollback `[590 -> 630]` (`+40s`)
+        #     to `#2` (`workflow_dir`) and post-rollback `[630 -> 645]` (`+15s`) to `#1` (`fallback_dir`);
+        # (b) Seeded `#0` baseline (`status="mature"`) accrues inner benchmark active work;
+        # (c) Child subworkflow bound to parent node via `parent_active_work_target` excludes child idle/backoff sleeps.
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rolled_back",
+                    "workflow_dir": str(cand2_ws),
+                    "fallback_dir": str(cand1_ws),
+                    "switched_at_elapsed_seconds": 630.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 645.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        c1_rb = rsi_wf.exploration_pool.get("1").active_work_seconds
+        c2_rb = rsi_wf.exploration_pool.get("2").active_work_seconds
+        if c1_rb != 370.0 or c2_rb != 255.0:
+            raise AssertionError(
+                f"Expected rolled_back split [590->630] on #2 (+40s => 255.0) and [630->645] on #1 (+15s => 370.0), got #1={c1_rb}, #2={c2_rb}"
+            )
+        base0_ws = (rsi_wf.workspaces_directory / "0-base-wf").resolve()
+        base0_ws.mkdir(parents=True, exist_ok=True)
+        rsi_wf.exploration_pool.update("0", code_workspace_path=str(base0_ws))
+        base0_inner = rsi_root / "inner-base0"
+        (base0_inner / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            base0_inner / "runtime" / "workflow.json",
+            json.dumps({"state": "running", "workflow_spec": str(base0_ws)}) + "\n",
+        )
+        write_private_text(
+            base0_inner / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 0.0}) + "\n",
+        )
+        rsi_wf.record_candidate_inner_session("0", str(base0_inner), register_managed=True)
+        write_private_text(
+            base0_inner / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 55.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        if rsi_wf.exploration_pool.get("0").active_work_seconds != 55.0:
+            raise AssertionError(
+                f"Expected seeded mature #0 to accrue 55.0s inner benchmark work, got {rsi_wf.exploration_pool.get('0').active_work_seconds}"
+            )
+        parent_sub_node = turn_pool.add(
+            ExplorationItem(name="Parent subwf node", description="Excludes child idle"),
+            task_revision_number=1,
+        )
+        child_stub_wf = StubSpanWorkflow()
+        child_stub_wf.parent_active_work_target = (stub_wf, parent_sub_node)
+        child_stub_agent = StubSpanAgent(child_stub_wf)
+        child_stub_agent.bound = ()
+        turn_clock[0] = 500.0
+        with child_stub_agent.track_step_active_work():
+            with child_stub_agent.track_turn_active_work():
+                turn_clock[0] = 520.0
+            # 80s child backoff/idle sleep `[520 -> 600]` MUST NOT count on parent node!
+            turn_clock[0] = 600.0
+            with child_stub_agent.track_turn_active_work():
+                turn_clock[0] = 615.0
+        if turn_pool.get(parent_sub_node).active_work_seconds != 35.0:
+            raise AssertionError(
+                f"Expected subworkflow parent node to count only 35.0s active child turns (excluding 80s idle), got {turn_pool.get(parent_sub_node).active_work_seconds}"
+            )
+        # Verify:
+        # (1) Seeded `"mature"` `#0` accrues post-creation `attribute_unbound_turn_work("0")` segments;
+        # (2) Multi-transition inner `.workflow-switch` + `"rolled_back"` AND `"rejected"` inside one
+        #     outer sync window (`[645 -> 945]` on `#1`, `[945 -> 947]` on `#2`, rollback to `#1` at `947`,
+        #     `"rejected"` to `#2` at `955`, sync at `965`) credits `#1` +318s and `#2` +2s;
+        # (3) `storage_abandoned=True` cancellation teardown never writes or resurrects `lineage.sqlite3`.
+        turn_clock[0] = 700.0
+        seeded_pool = ExplorationPool(
+            timed_sess / "seeded_mature_base0",
+            elapsed_clock=lambda: turn_clock[0],
+        )
+        seeded_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Seeded Base",
+                description="Mature at creation",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+
+        class SeededBaseWorkflow(StubSpanWorkflow):
+            def active_work_pool(self) -> ExplorationPool | None:
+                return None if self.storage_abandoned else seeded_pool
+
+        seeded_wf = SeededBaseWorkflow()
+        seeded_agent = StubSpanAgent(seeded_wf)
+        turn_clock[0] = 680.0
+        with seeded_agent.track_step_active_work(), seeded_agent.track_turn_active_work():
+            turn_clock[0] = 700.0
+            seeded_agent.attribute_unbound_turn_work("0")
+            turn_clock[0] = 730.0
+            seeded_agent.attribute_unbound_turn_work("0")
+        if seeded_pool.get("0").active_work_seconds != 50.0:
+            raise AssertionError(
+                f"Expected seeded mature #0 to accrue both [680->700] and post-creation [700->730] (=50.0s), got {seeded_pool.get('0').active_work_seconds}"
+            )
+        from forersi.workflow_runtimes.loader import append_workflow_transition_history
+
+        append_workflow_transition_history(
+            inner_dir,
+            action="hot_switch",
+            previous_workflow_spec=str(cand1_ws),
+            next_workflow_spec=str(cand2_ws),
+            switched_at_elapsed_seconds=945.0,
+        )
+        append_workflow_transition_history(
+            inner_dir,
+            action="rollback",
+            previous_workflow_spec=str(cand2_ws),
+            next_workflow_spec=str(cand1_ws),
+            switched_at_elapsed_seconds=947.0,
+        )
+        write_private_text(
+            inner_dir / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rejected",
+                    "workflow_dir": str(cand2_ws),
+                    "fallback_dir": str(cand1_ws),
+                    "previous_workflow_dir": str(cand2_ws),
+                    "switched_at_elapsed_seconds": 947.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            inner_dir / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 965.0}) + "\n",
+        )
+        rsi_wf.sync_candidate_inner_active_work()
+        if (
+            rsi_wf.exploration_pool.get("1").active_work_seconds != 688.0
+            or rsi_wf.exploration_pool.get("2").active_work_seconds != 257.0
+        ):
+            raise AssertionError(
+                "Expected multi-transition sync window to credit #1 +318s (=>688.0) and #2 +2s (=>257.0), "
+                f"got #1={rsi_wf.exploration_pool.get('1').active_work_seconds}, #2={rsi_wf.exploration_pool.get('2').active_work_seconds}"
+            )
+        abandoned_child_wf = StubSpanWorkflow()
+        abandoned_child_wf.parent_active_work_target = (seeded_wf, "0")
+        abandoned_child_agent = StubSpanAgent(abandoned_child_wf)
+        with (
+            abandoned_child_agent.track_step_active_work(),
+            abandoned_child_agent.track_turn_active_work(),
+        ):
+            seeded_wf.storage_abandoned = True
+            shutil.rmtree(seeded_pool.directory)
+        if seeded_pool.directory.exists():
+            raise AssertionError(
+                "Expected storage_abandoned=True teardown to never recreate unlinked explorations directory."
+            )
+        # Verify `build_resource_ledger` forwards `usage.active_seconds` so open-span nodes report live duration,
+        # and `commit_curation_turn` rebinds `curator.active_candidate_id` when settling an existing batch.
+        from forersi.agent_runtimes.usage import SessionUsageSummary
+        from forersi.reporting.chart_layout import build_resource_ledger
+        from forersi.workflows.sidecar.knowledge.agents.curator.agent import CuratorAgent
+        from forersi.workflows.sidecar.knowledge.agents.curator.tools import (
+            CurationTurnDecision,
+            commit_curation_turn,
+        )
+        from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
+
+        open_ledger_item = ExplorationItem(
+            exploration_id="7",
+            name="Open span node",
+            description="Open active span",
+            status="experimenting",
+            started_at_seconds=100.0,
+            active_work_seconds=120.0,
+            active_work_started_at_seconds=300.0,
+        )
+        ledger_entries = build_resource_ledger(
+            [open_ledger_item],
+            SessionUsageSummary(active_seconds=400.0),
+        )
+        if not ledger_entries or ledger_entries[0].node_duration_seconds != 220:
+            raise AssertionError(
+                f"Expected build_resource_ledger open-span node_duration_seconds=220, got {ledger_entries!r}"
+            )
+        kb_wf = SidecarKnowledgeWorkflow(
+            WorkflowConfig(workflow_name="sidecar-knowledge"),
+            timed_sess / "curator_rebind_check",
+        )
+        kb_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Base KB",
+                description="Base",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        kb_wf.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="1",
+                name="Batch 1",
+                description="Existing batch",
+                parent_exploration_ids=["0"],
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        stub_curator = object.__new__(CuratorAgent)
+        stub_curator.workflow = kb_wf
+        stub_curator.active_candidate_id = None
+        commit_curation_turn(
+            stub_curator,
+            CurationTurnDecision(action="retire_batch", candidate_id="1", analysis_summary="Drop"),
+        )
+        if stub_curator.active_usage_node_ids() != ("1",):
+            raise AssertionError(
+                f"Expected commit_curation_turn to rebind curator.active_candidate_id='1', got {stub_curator.active_usage_node_ids()}"
+            )
+        # Verify R9 edge cases:
+        # (1) Post-tool settle tail (`seg_start < now`) on an unbound `attribute_unbound_turn_work("0")`
+        #     turn credits the tail to `"0"` AND passes full `credited_by_node` to `RsiDefaultWorkflow`;
+        # (2) Seeded `"mature"` `#0` ticks live in `node_duration_seconds(now)` while an observation span
+        #     is open and `clear_open_active_work_spans()` folds post-creation open spans without clamping;
+        # (3) Managed inner session stopping mid-outer-turn deducts concurrent overlap, and
+        #     `after_lead_subflow()` flushes `< 30s` final inner deltas.
+        rsi_clock = [0.0]
+        rsi_wf.exploration_pool.elapsed_clock = lambda: rsi_clock[0]
+        rsi_stub_agent = StubSpanAgent(rsi_wf)
+        rsi_stub_agent.bound = ()
+        rsi_clock[0] = 100.0
+        with rsi_stub_agent.track_step_active_work(), rsi_stub_agent.track_turn_active_work():
+            rsi_clock[0] = 144.0
+            rsi_stub_agent.attribute_unbound_turn_work("0")
+            write_private_text(
+                base0_inner / "runtime" / "task" / "elapsed.json",
+                json.dumps({"elapsed_seconds": 100.2}) + "\n",
+            )
+            # Clock advances 1.2s after tool call returns before turn closes (`now=145.2 > 144.0`).
+            rsi_clock[0] = 145.2
+        if rsi_wf.exploration_pool.get("0").active_work_seconds != 100.2:
+            raise AssertionError(
+                f"Expected unbound #0 turn with post-tool tail to conserve 100.2s without double-counting concurrent inner 45.2s, got {rsi_wf.exploration_pool.get('0').active_work_seconds}"
+            )
+        rsi_clock[0] = 600.0
+        rsi_wf.begin_member_active_work(("0",), started_at_elapsed=600.0)
+        rsi_clock[0] = 640.0
+        live_base0_dur = rsi_wf.exploration_pool.get("0").node_duration_seconds(640.0)
+        rsi_wf.exploration_pool.clear_open_active_work_spans()
+        folded_base0 = rsi_wf.exploration_pool.get("0").active_work_seconds
+        if live_base0_dur != 140 or folded_base0 != 140.2:
+            raise AssertionError(
+                f"Expected live seeded #0 duration=140s and folded crash recovery=140.2s, got live={live_base0_dur}, folded={folded_base0}"
+            )
+        # Inner session `base0_inner` runs 50s (`100.2 -> 150.2`) and STOPS mid-outer-turn (`55s` outer on #0):
+        rsi_clock[0] = 700.0
+        rsi_stub_agent.bound = ("0",)
+        with rsi_stub_agent.track_step_active_work(), rsi_stub_agent.track_turn_active_work():
+            write_private_text(
+                base0_inner / "runtime" / "task" / "elapsed.json",
+                json.dumps({"elapsed_seconds": 150.2}) + "\n",
+            )
+            write_private_text(
+                base0_inner / "runtime" / "workflow.json",
+                json.dumps({"state": "stopped", "workflow_spec": str(base0_ws)}) + "\n",
+            )
+            rsi_clock[0] = 755.0
+        if rsi_wf.exploration_pool.get("0").active_work_seconds != 195.2:
+            raise AssertionError(
+                f"Expected mid-turn STOPPED inner session to deduct 50s concurrent overlap (140.2 + 55 = 195.2), got {rsi_wf.exploration_pool.get('0').active_work_seconds}"
+            )
+        write_private_text(
+            base0_inner / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 162.2}) + "\n",
+        )
+        await rsi_wf.after_lead_subflow()
+        if rsi_wf.exploration_pool.get("0").active_work_seconds != 207.2:
+            raise AssertionError(
+                f"Expected after_lead_subflow() to flush <30s (+12s) inner tail to 207.2s, got {rsi_wf.exploration_pool.get('0').active_work_seconds}"
+            )
+        # Co-relocated `outer-rsi` + `inner-run` across `/host_a/outputs` -> `/host_b/outputs`
+        # (including same-host `outputs/` copies while `/host_a` still exists, hot-switch + rollback
+        # `history.jsonl`, `portable_active_workflow`, and reclaimed workspace path-segment fallback).
+        from forersi.workflow_runtimes.loader import archive_prior_session_workflow
+        from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
+        from forersi.workflow_runtimes.session_snapshots import snapshot_active_workflow_overlay
+
+        co_host_a = timed_sess / "co_host_a" / "outputs"
+        co_host_b = timed_sess / "co_host_b" / "outputs"
+        co_outer_a = co_host_a / "outer-rsi"
+        co_inner_a = co_host_a / "inner-run"
+        co_inner_rolled_a = co_host_a / "inner-rolled"
+        co_cand1_a = co_outer_a / "workspaces" / "1-cand"
+        co_cand2_a = co_outer_a / "workspaces" / "2-cand"
+        for ws_dir, cls_name, wf_slug in (
+            (co_cand1_a, "CoRelocCand1Workflow", "co-reloc-cand1"),
+            (co_cand2_a, "CoRelocCand2Workflow", "co-reloc-cand2"),
+        ):
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            write_private_text(
+                ws_dir / "workflow.py",
+                "from forersi import TaskDefaultWorkflow\n\n"
+                f"class {cls_name}(TaskDefaultWorkflow):\n"
+                f"    workflow_name = {wf_slug!r}\n",
+            )
+        (co_outer_a / "runtime").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            co_outer_a / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "outer-rsi",
+                    "workflow_name": "rsi-default",
+                    "workflow_spec": "rsi-default",
+                    "state": "stopped",
+                }
+            )
+            + "\n",
+        )
+        co_outer_wf_a = RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            co_outer_a,
+        )
+        co_outer_wf_a.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="0",
+                name="Co Base",
+                description="Base",
+                status="mature",
+            ),
+            task_revision_number=1,
+        )
+        co_outer_wf_a.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="1",
+                name="Co Cand 1",
+                description="First candidate",
+                parent_exploration_ids=["0"],
+                code_workspace_path=str(co_cand1_a),
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        co_outer_wf_a.exploration_pool.add(
+            ExplorationItem(
+                exploration_id="2",
+                name="Co Cand 2",
+                description="Second candidate",
+                parent_exploration_ids=["1"],
+                code_workspace_path=str(co_cand2_a),
+                status="exploring",
+            ),
+            task_revision_number=1,
+        )
+        co_outer_wf_a.register_managed_inner_session("inner-run", make_active=True)
+        co_outer_wf_a.record_candidate_inner_session("1", "inner-run")
+        co_outer_wf_a.checkpoint.inner_session_active_watermarks["inner-run"] = 0.0
+        co_outer_wf_a.save_checkpoint()
+
+        (co_inner_a / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            co_inner_a / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "inner-run",
+                    "workflow_name": "co-reloc-cand1",
+                    "workflow_spec": str(co_cand1_a),
+                    "state": "stopped",
+                }
+            )
+            + "\n",
+        )
+        archive_prior_session_workflow(
+            co_inner_a,
+            co_cand2_a,
+            action="switch",
+            switched_at_elapsed_seconds=300.0,
+        )
+        write_private_text(
+            co_inner_a / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "active",
+                    "workflow_dir": str(co_cand2_a),
+                    "fallback_dir": str(co_cand1_a),
+                    "previous_workflow_dir": str(co_cand1_a),
+                    "host_workflow_spec": str(co_cand1_a),
+                    "switched_at_elapsed_seconds": 300.0,
+                }
+            )
+            + "\n",
+        )
+        snapshot_active_workflow_overlay(co_inner_a)
+        write_private_text(
+            co_inner_a / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 420.0}) + "\n",
+        )
+
+        (co_inner_rolled_a / "runtime").mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            co_inner_rolled_a / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "inner-rolled",
+                    "workflow_name": "co-reloc-cand1",
+                    "workflow_spec": str(co_cand1_a),
+                    "state": "stopped",
+                }
+            )
+            + "\n",
+        )
+        append_workflow_transition_history(
+            co_inner_rolled_a,
+            action="rollback",
+            previous_workflow_spec=str(co_cand2_a),
+            next_workflow_spec=str(co_cand1_a),
+            switched_at_elapsed_seconds=210.0,
+        )
+        write_private_text(
+            co_inner_rolled_a / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rolled_back",
+                    "workflow_dir": str(co_cand2_a),
+                    "fallback_dir": str(co_cand1_a),
+                    "previous_workflow_dir": str(co_cand2_a),
+                    "switched_at_elapsed_seconds": 210.0,
+                }
+            )
+            + "\n",
+        )
+
+        shutil.copytree(co_host_a, co_host_b)
+        co_outer_b = co_host_b / "outer-rsi"
+        co_inner_b = co_host_b / "inner-run"
+        co_inner_rolled_b = co_host_b / "inner-rolled"
+        co_cand1_b = (co_outer_b / "workspaces" / "1-cand").resolve()
+        co_cand2_b = (co_outer_b / "workspaces" / "2-cand").resolve()
+        for relocated_dir in (co_outer_b, co_inner_b, co_inner_rolled_b):
+            rebase_relocated_session_directory(relocated_dir, output_dir=co_host_b)
+
+        rebased_inner_active = json.loads(
+            (co_inner_b / "runtime" / "active_workflow.json").read_text(encoding="utf-8")
+        )
+        rebased_rolled_active = json.loads(
+            (co_inner_rolled_b / "runtime" / "active_workflow.json").read_text(encoding="utf-8")
+        )
+        rebased_history_entry = json.loads(
+            (co_inner_b / "runtime" / "workflow_archive" / "history.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()[0]
+        )
+        if (
+            rebased_inner_active.get("workflow_dir") != str(co_cand2_b)
+            or rebased_inner_active.get("fallback_dir") != str(co_cand1_b)
+            or rebased_inner_active.get("previous_workflow_dir") != str(co_cand1_b)
+            or rebased_rolled_active.get("workflow_dir") != str(co_cand2_b)
+            or rebased_rolled_active.get("fallback_dir") != str(co_cand1_b)
+            or rebased_rolled_active.get("previous_workflow_dir") != str(co_cand2_b)
+            or rebased_history_entry.get("previous_workflow_spec") != str(co_cand1_b)
+            or rebased_history_entry.get("next_workflow_dir") != str(co_cand2_b)
+        ):
+            raise AssertionError(
+                f"Expected co-relocated sessions to rebase onto `/co_host_b/outputs/outer-rsi/workspaces/...`, got active={rebased_inner_active}, rolled={rebased_rolled_active}, history={rebased_history_entry}"
+            )
+        shutil.rmtree(co_host_a)
+        co_outer_wf_b = RsiDefaultWorkflow(
+            WorkflowConfig(workflow_name="rsi-default"),
+            co_outer_b,
+        )
+        co_outer_wf_b.restore_saved_checkpoint()
+        if (
+            co_outer_wf_b.match_candidate_id_for_workflow_path(
+                "/foreign_host/outputs/outer-rsi/workspaces/1-cand/workflow.py:CoRelocCand1Workflow"
+            )
+            != "1"
+        ):
+            raise AssertionError(
+                "Expected `match_candidate_id_for_workflow_path` to resolve foreign/reclaimed `workspaces/<id>-<slug>` paths."
+            )
+        co_outer_wf_b.sync_candidate_inner_active_work()
+        if (
+            co_outer_wf_b.exploration_pool.get("1").active_work_seconds != 300.0
+            or co_outer_wf_b.exploration_pool.get("2").active_work_seconds != 120.0
+        ):
+            raise AssertionError(
+                f"Expected co-relocated RSI outer session to credit #1=300.0s and #2=120.0s after relocation, got #1={co_outer_wf_b.exploration_pool.get('1').active_work_seconds}, #2={co_outer_wf_b.exploration_pool.get('2').active_work_seconds}"
+            )
+
+        # Verify R11 invariants:
+        # (1) Multi-step `track_cycle_active_work` + pre-edit `Checker` `share_pre_binding_active_work`
+        #     conserves Stage 1 + Socratic challenge + Stage 2 pre-tool seconds onto the newly created
+        #     candidate `#3` and backdates `started_at_seconds` to Stage 1's start (`1000.0`), while
+        #     rework `bound_candidate_id="3"` opens a live 1D span directly on `Checker`;
+        # (2) Concurrent `Coordinator` turn (`participates_in_node_active_work() == False`) running
+        #     mid-Supervisor-turn neither blocks `has_pending_outer_turn_work`, nor inflates `Checker`'s
+        #     `accumulated_turn_seconds`, nor resets `Supervisor`'s overlap snapshot (preventing 30s
+        #     future-watermark inflation on newly launched `inner-fresh` and double-deduction on `#1`);
+        # (3) Fresh `0.0s` detached inner session (`inner-fresh`) persists `watermarks["inner-fresh"] = 0.0`
+        #     immediately at launch so a `< 30s` rollback (`25.0s`) to `task-default` credits all `25.0s`
+        #     to `#3` instead of losing pre-rollback execution.
+        r11_clock = [1000.0]
+        co_outer_wf_b.exploration_pool.elapsed_clock = lambda: r11_clock[0]
+        co_outer_wf_b.sample_active_work_clock = lambda: r11_clock[0]  # type: ignore[method-assign]
+        lead_sup = StubSpanAgent(co_outer_wf_b, name="supervisors/supervisor-1")
+        comp_chk = StubSpanAgent(co_outer_wf_b, name="checkers/checker-1")
+        coord_stub = StubSpanAgent(co_outer_wf_b, track_nodes=False, name="global/coordinator")
+
+        with lead_sup.track_cycle_active_work():
+            # Stage 1 (unbound diagnosis/design: 1000 -> 1020 = 20s).
+            with lead_sup.track_step_active_work(), lead_sup.track_turn_active_work():
+                r11_clock[0] = 1020.0
+            # Pre-edit Socratic Checker challenge (1025 -> 1040 = 15s; 5s idle gap excluded).
+            r11_clock[0] = 1025.0
+            with (
+                comp_chk.share_pre_binding_active_work(lead_sup, bound_candidate_id=None),
+                comp_chk.track_turn_active_work(),
+            ):
+                # Concurrent Coordinator operator chat turn (1028 -> 1033 = 5s) must NOT inflate comp_chk!
+                r11_clock[0] = 1028.0
+                with coord_stub.track_step_active_work(), coord_stub.track_turn_active_work():
+                    r11_clock[0] = 1033.0
+                r11_clock[0] = 1040.0
+            if comp_chk.accumulated_turn_seconds != 15.0:
+                raise AssertionError(
+                    f"Expected Checker accumulated_turn_seconds=15.0 isolated from 5s Coordinator turn, got {comp_chk.accumulated_turn_seconds}"
+                )
+            # Stage 2 (1040 -> 1160 = 120s): creates `#3` at 1050, launches fresh `0.0s` `inner-fresh`
+            # on `#3` at 1150 (which runs 10s by 1160), while Coordinator runs mid-turn at 1080..1090!
+            co_cand3_b = (co_outer_b / "workspaces" / "3-cand").resolve()
+            co_cand3_b.mkdir(parents=True, exist_ok=True)
+            write_private_text(
+                co_cand3_b / "workflow.py",
+                "from forersi import TaskDefaultWorkflow\n\n"
+                "class CoRelocCand3Workflow(TaskDefaultWorkflow):\n"
+                "    workflow_name = 'co-reloc-cand3'\n",
+            )
+            with lead_sup.track_step_active_work(), lead_sup.track_turn_active_work():
+                r11_clock[0] = 1050.0
+                co_outer_wf_b.exploration_pool.add(
+                    ExplorationItem(
+                        exploration_id="3",
+                        name="Co Cand 3",
+                        description="Multi-step candidate",
+                        parent_exploration_ids=["2"],
+                        code_workspace_path=str(co_cand3_b),
+                        status="exploring",
+                        started_at_seconds=1050.0,
+                    ),
+                    task_revision_number=1,
+                )
+                lead_sup.active_candidate_id = "3"
+                lead_sup.sync_turn_active_work_bindings()
+                r11_clock[0] = 1080.0
+                with coord_stub.track_step_active_work(), coord_stub.track_turn_active_work():
+                    if co_outer_wf_b.has_pending_outer_turn_work("1"):
+                        raise AssertionError(
+                            "Concurrent Coordinator turn must never mark unrelated candidates as blocked."
+                        )
+                    r11_clock[0] = 1090.0
+                co_inner_fresh = co_host_b / "inner-fresh"
+                (co_inner_fresh / "runtime" / "task").mkdir(parents=True, exist_ok=True)
+                write_private_text(
+                    co_inner_fresh / "runtime" / "workflow.json",
+                    json.dumps(
+                        {
+                            "session_name": "inner-fresh",
+                            "workflow_name": "co-reloc-cand3",
+                            "workflow_spec": str(co_cand3_b),
+                            "state": "running",
+                            "pid": 777001,
+                            "process_created_at": 1150.0,
+                        }
+                    )
+                    + "\n",
+                )
+                write_private_text(
+                    co_inner_fresh / "runtime" / "task" / "elapsed.json",
+                    json.dumps({"elapsed_seconds": 0.0}) + "\n",
+                )
+                co_outer_wf_b.record_candidate_inner_session(
+                    "3", "inner-fresh", register_managed=True
+                )
+                if (
+                    co_outer_wf_b.checkpoint.inner_session_active_watermarks.get("inner-fresh")
+                    != 0.0
+                ):
+                    raise AssertionError(
+                        f"Expected fresh 0.0s inner session to persist initial 0.0 watermark immediately, got {co_outer_wf_b.checkpoint.inner_session_active_watermarks}"
+                    )
+                write_private_text(
+                    co_inner_fresh / "runtime" / "task" / "elapsed.json",
+                    json.dumps({"elapsed_seconds": 10.0}) + "\n",
+                )
+                r11_clock[0] = 1160.0
+
+        cand3_after_cycle = co_outer_wf_b.exploration_pool.get("3")
+        fresh_wm_after_cycle = co_outer_wf_b.checkpoint.inner_session_active_watermarks.get(
+            "inner-fresh"
+        )
+        # `#3` active work = 20s (Stage 1) + 15s (pre-edit Checker) + 120s (Stage 2) = 155.0s,
+        # `started_at_seconds` backdated to 1000.0, and `inner-fresh` watermark clamped to 10.0s (NOT 40.0s!).
+        if (
+            cand3_after_cycle.active_work_seconds != 155.0
+            or cand3_after_cycle.started_at_seconds != 1000.0
+            or fresh_wm_after_cycle != 10.0
+        ):
+            raise AssertionError(
+                f"Expected R11 multi-step + concurrent Coordinator cycle to yield #3=155.0s (started=1000.0) and inner-fresh wm=10.0, got item={cand3_after_cycle!r}, wm={fresh_wm_after_cycle}"
+            )
+        # Rework Socratic challenge with `bound_candidate_id="3"` opens a live 1D span (+12.0s => 167.0s).
+        r11_clock[0] = 1200.0
+        with (
+            comp_chk.share_pre_binding_active_work(lead_sup, bound_candidate_id="3"),
+            comp_chk.track_turn_active_work(),
+        ):
+            r11_clock[0] = 1212.0
+        # Fresh `0.0s`-seeded session (`wm=10.0`) runs `#3` to `25.0s` (+15.0s solo) and rolls back to `task-default`!
+        append_workflow_transition_history(
+            co_inner_fresh,
+            action="rollback",
+            previous_workflow_spec=str(co_cand3_b),
+            next_workflow_spec="task-default",
+            switched_at_elapsed_seconds=25.0,
+        )
+        write_private_text(
+            co_inner_fresh / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "session_name": "inner-fresh",
+                    "workflow_name": "task-default",
+                    "workflow_spec": "task-default",
+                    "state": "running",
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            co_inner_fresh / "runtime" / "active_workflow.json",
+            json.dumps(
+                {
+                    "status": "rolled_back",
+                    "workflow_dir": str(co_cand3_b),
+                    "fallback_dir": None,
+                    "previous_workflow_dir": str(co_cand3_b),
+                    "switched_at_elapsed_seconds": 25.0,
+                }
+            )
+            + "\n",
+        )
+        write_private_text(
+            co_inner_fresh / "runtime" / "task" / "elapsed.json",
+            json.dumps({"elapsed_seconds": 40.0}) + "\n",
+        )
+        co_outer_wf_b.sync_candidate_inner_active_work()
+        if co_outer_wf_b.exploration_pool.get("3").active_work_seconds != 182.0:
+            raise AssertionError(
+                f"Expected #3 to retain +12.0s rework challenge and +15.0s pre-rollback inner execution (=>182.0s), got {co_outer_wf_b.exploration_pool.get('3').active_work_seconds}"
+            )
+
+        # Zero-delta span closure must materialize `active_work_seconds = 0.0` (never reverting to `None` lifespan)
+        # and settled items must ignore `begin_active_work_span`.
+        zero_span_id = turn_pool.add(
+            ExplorationItem(
+                name="Zero delta", description="Fast zero-clock span", status="exploring"
+            ),
+            task_revision_number=1,
+        )
+        turn_pool.begin_active_work_span(zero_span_id)
+        turn_pool.end_active_work_span(zero_span_id)
+        turn_clock[0] = 5000.0
+        zero_item = turn_pool.get(zero_span_id)
+        turn_pool.update(zero_span_id, status="mature")
+        turn_pool.begin_active_work_span(zero_span_id)
+        if (
+            zero_item.active_work_seconds != 0.0
+            or zero_item.node_duration_seconds(5000.0) != 0
+            or zero_span_id in turn_pool.active_work_span_counts
+        ):
+            raise AssertionError(
+                f"Expected zero-delta span to materialize 0.0s and settled node to reject new spans: {zero_item!r}"
+            )
         t_bidx, t_grouped = group_measurements(
             timed_items, include_stage_history=True, current_elapsed_seconds=1800.0
         )
@@ -33425,8 +34636,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 "Expected `action_toggle_record` to expand `Design & iteration log`."
             )
         app.action_toggle_record()
+        from dataclasses import replace as dc_replace
+
         from forersi.ui.tui.work_progress.i18n import compact_node_owner_badge
-        from forersi.ui.tui.work_progress.node_tabs import format_branch_stop_reason
+        from forersi.ui.tui.work_progress.node_tabs import (
+            format_branch_stop_reason,
+            format_experiment_timing,
+        )
 
         sup_badge = compact_node_owner_badge(
             app,
@@ -33481,6 +34697,72 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         if format_branch_stop_reason(dup_stop_item) != "Stopped by task revision":
             raise AssertionError(
                 f"Expected deduplicated branch_stop_reason, got {format_branch_stop_reason(dup_stop_item)!r}"
+            )
+
+        parked_ui_item = node_1.model_copy(
+            update={
+                "started_at_seconds": 100.0,
+                "completed_at_seconds": 36_100.0,
+                "active_work_seconds": 180.0,
+                "estimated_seconds": None,
+                "experiment_duration_seconds": None,
+                "prior_stage_durations": [],
+            }
+        )
+        paused_unsettled_ui_item = parked_ui_item.model_copy(
+            update={
+                "status": "exploring",
+                "completed_at_seconds": None,
+                "measured_at_seconds": None,
+            }
+        )
+        crashed_open_span_ui_item = paused_unsettled_ui_item.model_copy(
+            update={
+                "active_work_seconds": 120.0,
+                "active_work_started_at_seconds": 36_000.0,
+            }
+        )
+        tight_ui_item = parked_ui_item.model_copy(update={"completed_at_seconds": 310.0})
+        legacy_ui_item = parked_ui_item.model_copy(update={"active_work_seconds": None})
+        saved_lang = app.language
+        saved_usage = app.usage_summary
+        saved_wf_state = app.workflow_state
+        try:
+            app.language = "en"
+            en_parked = format_experiment_timing(app.details, parked_ui_item) or ""
+            en_tight = format_experiment_timing(app.details, tight_ui_item) or ""
+            en_legacy = format_experiment_timing(app.details, legacy_ui_item) or ""
+            app.workflow_state = WorkflowState.STOPPED
+            app.usage_summary = dc_replace(saved_usage, active_seconds=36_100)
+            en_paused_unsettled = (
+                format_experiment_timing(app.details, paused_unsettled_ui_item) or ""
+            )
+            en_crashed_open = format_experiment_timing(app.details, crashed_open_span_ui_item) or ""
+            app.workflow_state = saved_wf_state
+            app.usage_summary = saved_usage
+            app.language = "zh"
+            zh_parked = format_experiment_timing(app.details, parked_ui_item) or ""
+            zh_tight = format_experiment_timing(app.details, tight_ui_item) or ""
+        finally:
+            app.language = saved_lang
+            app.usage_summary = saved_usage
+            app.workflow_state = saved_wf_state
+        if (
+            "3m (span 10h)" not in en_parked
+            or "3m (span 10h)" not in en_paused_unsettled
+            or "3m 40s (span 10h)" not in en_crashed_open
+            or "span" in en_tight
+            or "10h" not in en_legacy
+            or "span" in en_legacy
+            or "3m（跨度 10h）" not in zh_parked
+            or "跨度" in zh_tight
+        ):
+            raise AssertionError(
+                "Unexpected format_experiment_timing output: "
+                f"en_parked={en_parked!r}, en_paused_unsettled={en_paused_unsettled!r}, "
+                f"en_crashed_open={en_crashed_open!r}, "
+                f"en_tight={en_tight!r}, en_legacy={en_legacy!r}, "
+                f"zh_parked={zh_parked!r}, zh_tight={zh_tight!r}"
             )
 
         from forersi.agent_runtimes.saved_transcript import (

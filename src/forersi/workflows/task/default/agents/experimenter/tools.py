@@ -131,6 +131,13 @@ async def return_queued_experiment(
         )
         if challenge_note:
             clean_id = exploration_id.strip().lstrip("#")
+            if (
+                clean_id
+                and clean_id not in experimenter.turn_claimed_ids
+                and clean_id not in experimenter.turn_initial_target_ids
+            ):
+                experimenter.attribute_unbound_turn_work(clean_id)
+                experimenter.record_turn_node_id(clean_id)
             effective_disposition = disposition or ("retire" if retire else "bounce")
             raise ToolError(
                 f"{challenge_note}\n\n"
@@ -326,6 +333,7 @@ async def confirm_experiment_cleanup(
             measured_workspace_fingerprint=measured_fp,
             fingerprint_checked=True,
         )
+        experimenter.turn_settled_ids.add(exploration_id.strip().lstrip("#"))
     except ValueError as error:
         raise ToolError(str(error)) from error
     return {"exploration_id": exploration_id}

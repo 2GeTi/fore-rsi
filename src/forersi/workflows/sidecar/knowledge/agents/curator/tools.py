@@ -169,24 +169,54 @@ def commit_curation_turn(
     if decision.action == "continue_curation":
         if decision.sync_target_dir == "":
             workflow.checkpoint.sync_target_dir = None
-        cid = (decision.candidate_id or workflow.checkpoint.active_candidate_id or "").strip()
+        cid = (
+            (
+                decision.candidate_id
+                or curator.active_candidate_id
+                or workflow.checkpoint.active_candidate_id
+                or ""
+            )
+            .strip()
+            .lstrip("#")
+        )
         if cid:
             cand = require_batch_item(workflow, cid)
             if cand.status == "exploring":
                 workflow.checkpoint.active_candidate_id = cid
+                curator.active_candidate_id = cid
+            return decision.model_copy(update={"candidate_id": cid})
         return decision
 
     if decision.action == "retire_batch":
-        cid = (decision.candidate_id or "").strip()
+        cid = (
+            (
+                decision.candidate_id
+                or curator.active_candidate_id
+                or workflow.checkpoint.active_candidate_id
+                or ""
+            )
+            .strip()
+            .lstrip("#")
+        )
         if not cid or cid == BASELINE_ID:
             raise ToolError("Pass a non-baseline `candidate_id` when `action='retire_batch'`.")
         cand = require_batch_item(workflow, cid)
         if cand.status == "mature":
             raise ToolError(f"Batch #{cid} is already `'mature'` and cannot be retired.")
-        return decision
+        curator.active_candidate_id = cid
+        return decision.model_copy(update={"candidate_id": cid})
 
     if decision.action == "promote_batch":
-        cid = (decision.candidate_id or workflow.checkpoint.active_candidate_id or "").strip()
+        cid = (
+            (
+                decision.candidate_id
+                or curator.active_candidate_id
+                or workflow.checkpoint.active_candidate_id
+                or ""
+            )
+            .strip()
+            .lstrip("#")
+        )
         if not cid or cid == BASELINE_ID:
             raise ToolError(
                 "Pass a non-baseline `candidate_id` (`#1`, `#2`, ...) when `action='promote_batch'`."
@@ -207,6 +237,7 @@ def commit_curation_turn(
                 f"Batch #{cid} makes zero entry additions, updates, or removals relative to its parent; "
                 "edit `knowledge_base/` before promoting or use `action='retire_batch'`."
             )
+        curator.active_candidate_id = cid
         curator.last_validated_diff = diff
         return decision.model_copy(update={"candidate_id": cid})
 
@@ -310,6 +341,7 @@ def initialize_baseline_knowledge_batch(
         explorer_model=curator_model,
     )
     pool.add(baseline_item, task_revision_number=revision.revision_number)
+    curator.attribute_unbound_turn_work(BASELINE_ID)
     pool.append_record(BASELINE_ID, f"## Baseline Inventory\n\n{summary}")
     workflow.request_report_refresh()
     return {

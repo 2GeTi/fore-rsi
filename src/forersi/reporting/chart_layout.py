@@ -147,6 +147,11 @@ def build_resource_ledger(
     include_stage_history: bool = True,
 ) -> tuple[NodeResourceEntry, ...]:
     """Build session-wide per-node/per-stage timing and resource entries across `items`."""
+    live_elapsed = (
+        usage.active_seconds
+        if usage is not None and usage.active_seconds is not None and usage.active_seconds > 0
+        else None
+    )
     entries: list[NodeResourceEntry] = []
     for index, item in enumerate(items):
         eid = item.exploration_id
@@ -213,7 +218,7 @@ def build_resource_ledger(
                     final_placed,
                     final_meas,
                     item.evaluation_step,
-                    latest_dur if latest_dur > 0 else item.node_duration_seconds(),
+                    latest_dur if latest_dur > 0 else item.node_duration_seconds(live_elapsed),
                     max(1, latest_dur),
                     max(0, latest_u),
                 )
@@ -276,7 +281,7 @@ def build_resource_ledger(
                     placed=placed,
                     measured_at_seconds=meas_at,
                     evaluation_step=item.evaluation_step,
-                    node_duration_seconds=item.node_duration_seconds(),
+                    node_duration_seconds=item.node_duration_seconds(live_elapsed),
                     reused_from=item.reused_from,
                     cost_usd=node_cost,
                     turns=node_turns,

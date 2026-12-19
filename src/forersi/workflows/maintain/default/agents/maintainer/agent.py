@@ -132,6 +132,7 @@ class MaintainerAgent(BaseAgent):
         )
         self.review_number = cycle.review_number
         self.review_path = cycle.review_path
+        self.active_candidate_id = self.workflow.checkpoint.active_candidate_id
         self.current_plan = None
         self.current_execution = None
 
@@ -181,131 +182,134 @@ class MaintainerAgent(BaseAgent):
             self.active_candidate_id = item.candidate_id
 
         try:
-            self.workflow.checkpoint.current_stage = "scope_and_design"
-            plan = await cycle.run_step(
-                "plan",
-                ScopeAndDesignPlan,
-                template="maintainer/scope_and_design.j2",
-                context={**stage1_context, "step_tool": ScopeAndDesignPlan.tool_name},
-                step="scope_and_design_plan",
-                validate=lambda item: validate_scope_and_design_plan(self, item),
-                on_restored=lambda item: validate_scope_and_design_plan(self, item),
-                retry_prompt=(
-                    "Complete primary archaeology, 3-route design, and verification plan via "
-                    f"`{ScopeAndDesignPlan.tool_name}`."
-                ),
-            )
-            self.current_plan = plan
-            plan_artifact_path = (
-                self.workflow.session_directory
-                / self.workflow.config.RUNTIME_DIR_NAME
-                / self.workflow.config.WORKFLOW_RUNTIME_DIR_NAME
-                / f"plan_cycle_{self.review_number}.json"
-            )
-            plan_artifact_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(
-                plan_artifact_path,
-                json.dumps(plan.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
-            )
-            cycle.write_state_card(
-                [
-                    f"# Layer-3 Cycle #{self.review_number} State Card",
-                    f"- Mode: `{plan.mode}` | Scope: `{plan.scope}` | Repo: `{plan.repository_root}`",
-                    f"- Plan artifact: `{plan_artifact_path}`",
-                    f"- Planned deletions: {plan.superseded_paths_to_delete[:6]}",
-                ]
-            )
-
-            challenge_note: str | None = None
-            if (
-                pre_edit_challenge is not None
-                and plan.requires_new_worktree_execution
-                and plan.scope == "major_structural"
-                and plan.mode != "review_pr"
-            ):
-                cached_note = cycle.saved_cycle.get("pre_edit_challenge")
-                if isinstance(cached_note, str):
-                    challenge_note = cached_note or None
-                else:
-                    challenge_note = await pre_edit_challenge(plan, plan_artifact_path)
-                    cycle.saved_cycle["pre_edit_challenge"] = challenge_note or ""
-                    self.workflow.persist_cycle_step(
-                        cycle.saved_cycle,
-                        expected_steering_revision=started_steering_revision,
-                    )
-
-            if plan.requires_new_worktree_execution:
-                self.workflow.checkpoint.current_stage = "execute_and_audit"
-                execution = await cycle.run_step(
-                    "execution",
-                    WorktreeExecutionAndAudit,
-                    template="maintainer/execute_and_audit.j2",
-                    context={
-                        "mode": plan.mode,
-                        "scope": plan.scope,
-                        "repository_root": plan.repository_root,
-                        "allow_remote_pr_actions": self.workflow.checkpoint.allow_remote_pr_actions,
-                        "plan_artifact_path": str(plan_artifact_path),
-                        "superseded_paths_to_delete": plan.superseded_paths_to_delete,
-                        "verification_plan": plan.verification_plan,
-                        "pre_edit_challenge": challenge_note,
-                        "principle_paths": principle_paths,
-                        "create_tool": create_maintenance_candidate.__name__,
-                        "step_tool": WorktreeExecutionAndAudit.tool_name,
-                    },
-                    step="execute_and_audit_worktree",
-                    validate=lambda item: validate_worktree_execution_and_audit(self, item),
-                    on_restored=sync_restored_candidate,
+            with self.track_cycle_active_work():
+                self.workflow.checkpoint.current_stage = "scope_and_design"
+                plan = await cycle.run_step(
+                    "plan",
+                    ScopeAndDesignPlan,
+                    template="maintainer/scope_and_design.j2",
+                    context={**stage1_context, "step_tool": ScopeAndDesignPlan.tool_name},
+                    step="scope_and_design_plan",
+                    validate=lambda item: validate_scope_and_design_plan(self, item),
+                    on_restored=lambda item: validate_scope_and_design_plan(self, item),
                     retry_prompt=(
-                        "Complete isolated worktree edits, dead-code subtraction, and local "
-                        f"verification, then submit `{WorktreeExecutionAndAudit.tool_name}`."
+                        "Complete primary archaeology, 3-route design, and verification plan via "
+                        f"`{ScopeAndDesignPlan.tool_name}`."
                     ),
                 )
-                self.current_execution = execution
+                self.current_plan = plan
+                plan_artifact_path = (
+                    self.workflow.session_directory
+                    / self.workflow.config.RUNTIME_DIR_NAME
+                    / self.workflow.config.WORKFLOW_RUNTIME_DIR_NAME
+                    / f"plan_cycle_{self.review_number}.json"
+                )
+                plan_artifact_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                write_private_text(
+                    plan_artifact_path,
+                    json.dumps(plan.model_dump(mode="json"), indent=2, ensure_ascii=False) + "\n",
+                )
                 cycle.write_state_card(
                     [
                         f"# Layer-3 Cycle #{self.review_number} State Card",
-                        f"- Candidate: `#{execution.candidate_id}` | local_verified={execution.local_verification_passed} | unresolved={len(execution.unresolved_defects)}",
-                        f"- Touched files: {execution.touched_or_reviewed_files[:6]}",
-                    ],
-                    carryover_items=execution.unresolved_defects,
+                        f"- Mode: `{plan.mode}` | Scope: `{plan.scope}` | Repo: `{plan.repository_root}`",
+                        f"- Plan artifact: `{plan_artifact_path}`",
+                        f"- Planned deletions: {plan.superseded_paths_to_delete[:6]}",
+                    ]
                 )
 
-            self.workflow.checkpoint.current_stage = "settlement"
-            decision = await cycle.run_step(
-                None,
-                MaintenanceTurnDecision,
-                template="maintainer/decide_turn.j2",
-                context={
-                    "mode": plan.mode,
-                    "scope": plan.scope,
-                    "active_candidate_id": (
-                        self.current_execution.candidate_id
-                        if self.current_execution is not None
-                        else self.active_candidate_id
-                    ),
-                    "active_worktree_path": str(resolve_active_maintainer_worktree(self)),
-                    "local_verification_passed": (
-                        self.current_execution.local_verification_passed
-                        if self.current_execution is not None
-                        else None
-                    ),
-                    "unresolved_defects": (
-                        self.current_execution.unresolved_defects
-                        if self.current_execution is not None
-                        else []
-                    ),
-                    "review_path": self.review_path,
-                    "pool_items": self.workflow.exploration_pool.list(),
-                    "stop_conditions": tuple(revision.task_submission.constraints.stop_conditions),
-                    "tool": MaintenanceTurnDecision.tool_name,
-                },
-                step="commit_maintenance_decision",
-                validate=lambda item: commit_maintenance_turn(self, item),
-                retry_prompt=f"Finalize this cycle via `{MaintenanceTurnDecision.tool_name}`.",
-            )
-            self.workflow.checkpoint.pending_cycle_state.clear()
-            return decision
+                challenge_note: str | None = None
+                if (
+                    pre_edit_challenge is not None
+                    and plan.requires_new_worktree_execution
+                    and plan.scope == "major_structural"
+                    and plan.mode != "review_pr"
+                ):
+                    cached_note = cycle.saved_cycle.get("pre_edit_challenge")
+                    if isinstance(cached_note, str):
+                        challenge_note = cached_note or None
+                    else:
+                        challenge_note = await pre_edit_challenge(plan, plan_artifact_path)
+                        cycle.saved_cycle["pre_edit_challenge"] = challenge_note or ""
+                        self.workflow.persist_cycle_step(
+                            cycle.saved_cycle,
+                            expected_steering_revision=started_steering_revision,
+                        )
+
+                if plan.requires_new_worktree_execution:
+                    self.workflow.checkpoint.current_stage = "execute_and_audit"
+                    execution = await cycle.run_step(
+                        "execution",
+                        WorktreeExecutionAndAudit,
+                        template="maintainer/execute_and_audit.j2",
+                        context={
+                            "mode": plan.mode,
+                            "scope": plan.scope,
+                            "repository_root": plan.repository_root,
+                            "allow_remote_pr_actions": self.workflow.checkpoint.allow_remote_pr_actions,
+                            "plan_artifact_path": str(plan_artifact_path),
+                            "superseded_paths_to_delete": plan.superseded_paths_to_delete,
+                            "verification_plan": plan.verification_plan,
+                            "pre_edit_challenge": challenge_note,
+                            "principle_paths": principle_paths,
+                            "create_tool": create_maintenance_candidate.__name__,
+                            "step_tool": WorktreeExecutionAndAudit.tool_name,
+                        },
+                        step="execute_and_audit_worktree",
+                        validate=lambda item: validate_worktree_execution_and_audit(self, item),
+                        on_restored=sync_restored_candidate,
+                        retry_prompt=(
+                            "Complete isolated worktree edits, dead-code subtraction, and local "
+                            f"verification, then submit `{WorktreeExecutionAndAudit.tool_name}`."
+                        ),
+                    )
+                    self.current_execution = execution
+                    cycle.write_state_card(
+                        [
+                            f"# Layer-3 Cycle #{self.review_number} State Card",
+                            f"- Candidate: `#{execution.candidate_id}` | local_verified={execution.local_verification_passed} | unresolved={len(execution.unresolved_defects)}",
+                            f"- Touched files: {execution.touched_or_reviewed_files[:6]}",
+                        ],
+                        carryover_items=execution.unresolved_defects,
+                    )
+
+                self.workflow.checkpoint.current_stage = "settlement"
+                decision = await cycle.run_step(
+                    None,
+                    MaintenanceTurnDecision,
+                    template="maintainer/decide_turn.j2",
+                    context={
+                        "mode": plan.mode,
+                        "scope": plan.scope,
+                        "active_candidate_id": (
+                            self.current_execution.candidate_id
+                            if self.current_execution is not None
+                            else self.active_candidate_id
+                        ),
+                        "active_worktree_path": str(resolve_active_maintainer_worktree(self)),
+                        "local_verification_passed": (
+                            self.current_execution.local_verification_passed
+                            if self.current_execution is not None
+                            else None
+                        ),
+                        "unresolved_defects": (
+                            self.current_execution.unresolved_defects
+                            if self.current_execution is not None
+                            else []
+                        ),
+                        "review_path": self.review_path,
+                        "pool_items": self.workflow.exploration_pool.list(),
+                        "stop_conditions": tuple(
+                            revision.task_submission.constraints.stop_conditions
+                        ),
+                        "tool": MaintenanceTurnDecision.tool_name,
+                    },
+                    step="commit_maintenance_decision",
+                    validate=lambda item: commit_maintenance_turn(self, item),
+                    retry_prompt=f"Finalize this cycle via `{MaintenanceTurnDecision.tool_name}`.",
+                )
+                self.workflow.checkpoint.pending_cycle_state.clear()
+                return decision
         finally:
             self.current_plan = None
             self.current_execution = None

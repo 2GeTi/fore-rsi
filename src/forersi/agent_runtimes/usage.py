@@ -81,6 +81,7 @@ __all__ = [
     "format_usd",
     "latest_member_prompt_tokens",
     "normalize_harness_usage_map",
+    "read_active_elapsed_seconds",
     "read_fast_initial_session_usage",
     "read_saved_session_usage",
     "resolve_model_pricing",

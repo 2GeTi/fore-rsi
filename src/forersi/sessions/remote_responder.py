@@ -1262,15 +1262,19 @@ def detect_remote_unmarked_relocation(
 
     active_payload = read_json_dictionary(runtime_dir / "active_workflow.json")
     if isinstance(active_payload, dict):
-        active_dir = str(active_payload.get("workflow_dir") or "").strip()
-        if active_dir and (
-            not Path(active_dir).expanduser().is_dir()
-            or (
-                remote_path_has_session_internal_marker(active_dir, session_root)
-                and not remote_path_is_inside(Path(active_dir).expanduser(), session_root)
-            )
-        ):
-            return True
+        effective_key = (
+            "workflow_dir" if active_payload.get("status") == "active" else "fallback_dir"
+        )
+        for dir_key in ("workflow_dir", "fallback_dir", "previous_workflow_dir"):
+            active_dir = str(active_payload.get(dir_key) or "").strip()
+            if active_dir and (
+                (dir_key == effective_key and not Path(active_dir).expanduser().is_dir())
+                or (
+                    remote_path_has_session_internal_marker(active_dir, session_root)
+                    and not remote_path_is_inside(Path(active_dir).expanduser(), session_root)
+                )
+            ):
+                return True
 
     working_dir = record.get("working_directory")
     if (
