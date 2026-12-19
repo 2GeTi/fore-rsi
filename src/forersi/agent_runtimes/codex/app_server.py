@@ -101,7 +101,7 @@ class CodexAppServer:
         self.pending_inputs: dict[str, str | None] = {}
         self.completed_step_turns: set[str] = set()
         self.in_flight_items: dict[str, str] = {}
-        self.last_settled_turn: str | None = None
+        self.reconciled_turns: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
         self.collab_running_threads: set[str] = set()
         self.known_subagent_threads: set[str] = set()
@@ -363,28 +363,46 @@ class CodexAppServer:
                 logger.warning("Could not interrupt Codex turn {}: {}", turn_id, error)
                 reconcile = True
 
-        if not reconcile or self.pending_inputs != pending or self.in_flight_items:
-            return
-        # Paginated threads can span days. Request items only to recover a missing start.
-        result = await self.request(
-            "thread/turns/list",
-            {
-                "threadId": thread_id,
-                "limit": len(pending),
-                "itemsView": "full" if None in pending.values() else "notLoaded",
-            },
-        )
-        if self.thread_id != thread_id or self.pending_inputs != pending or self.in_flight_items:
-            return
-        for turn in result["data"]:
-            self.bind_turn_inputs(turn)
-            if turn["id"] in self.pending_inputs.values() and turn["status"] in {
-                "completed",
-                "failed",
-                "interrupted",
-                "cancelled",
-            }:
-                await self.record_event("turn/completed", {"threadId": thread_id, "turn": turn})
+        if reconcile:
+            await self.reconcile_turns(thread_id, pending)
+
+    async def reconcile_turns(self, thread_id: str, pending: dict[str, str | None]) -> None:
+        """Walk newest-first pages until the submitted inputs are found or state changes.
+
+        A pane can append unrelated turns after submission. Only request full items
+        for an input whose start notification never supplied its native turn ID.
+        """
+        remaining = set(pending)
+        cursor = None
+        while remaining and self.pending_inputs == pending and not self.in_flight_items:
+            result = await self.request(
+                "thread/turns/list",
+                {
+                    "threadId": thread_id,
+                    "cursor": cursor,
+                    "itemsView": "full" if None in pending.values() else "notLoaded",
+                },
+            )
+            if (
+                self.thread_id != thread_id
+                or self.pending_inputs != pending
+                or self.in_flight_items
+            ):
+                return
+            for turn in result["data"]:
+                self.bind_turn_inputs(turn)
+                turn_id = turn["id"]
+                clients = {key for key in remaining if self.pending_inputs.get(key) == turn_id}
+                if not clients:
+                    continue
+                remaining.difference_update(clients)
+                if turn["status"] in {"completed", "failed", "interrupted", "cancelled"}:
+                    await self.record_event("turn/completed", {"threadId": thread_id, "turn": turn})
+                    self.reconciled_turns.add(turn_id)
+            cursor = result.get("nextCursor")
+            if not cursor:
+                return
+            pending = self.pending_inputs.copy()
 
     def bind_turn_inputs(self, turn: dict[str, Any]) -> None:
         """Recover a missing userMessage start only from the original client ID."""
@@ -581,8 +599,11 @@ class CodexAppServer:
             self.on_activity(is_agent_message)
         if method == "turn/completed":
             turn = parameters["turn"]
-            self.bind_turn_inputs(turn)
             turn_id = turn["id"]
+            if turn_id in self.reconciled_turns:
+                self.reconciled_turns.remove(turn_id)
+                return
+            self.bind_turn_inputs(turn)
             was_completed_step = turn_id in self.completed_step_turns
             self.completed_step_turns.discard(turn_id)
             accepted_statuses = (
@@ -605,7 +626,7 @@ class CodexAppServer:
         if (
             not completed
             and error is not None
-            and turn_id != self.last_settled_turn
+            and turn_id not in self.reconciled_turns
             and not any(
                 item.get("type") == "userMessage" and item.get("clientId")
                 for item in parameters.get("turn", {}).get("items", ())
@@ -614,7 +635,6 @@ class CodexAppServer:
         ):
             completed = [client for client, target in self.pending_inputs.items() if target is None]
         if completed:
-            self.last_settled_turn = turn_id
             if error is None and self.on_prompt_accepted is not None:
                 self.on_prompt_accepted()
             async with self.settled:

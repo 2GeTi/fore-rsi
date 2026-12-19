@@ -2740,21 +2740,35 @@ async def verify_worker_dispatch() -> None:
                 settling = asyncio.create_task(server.interrupt_completed_turns())
                 request = json.loads(await socket.recv())
                 assert request["method"] == "thread/turns/list"
+                page = {"data": [{"id": "manual", "status": "completed"}], "nextCursor": "older"}
+                await socket.send(json.dumps({"id": request["id"], "result": page}))
+                request = json.loads(await socket.recv())
+                assert request["method"] == "thread/turns/list"
+                assert request["params"]["cursor"] == "older"
                 previous = {"id": "submitted", "status": "interrupted"}
                 await socket.send(json.dumps({"id": request["id"], "result": {"data": [previous]}}))
                 await settling
                 await runtime.wait_for_settle()
                 assert not runtime.step_completed
 
+                sending = asyncio.create_task(runtime.send_message("intervening"))
+                await accept_input(socket, "intervening")
+                await sending
+                middle = {
+                    "threadId": "worker",
+                    "turn": {"id": "intervening", "status": "completed"},
+                }
+                await socket.send(json.dumps({"method": "turn/completed", "params": middle}))
+                await runtime.wait_for_settle()
                 async with server.register_input() as client:
                     delayed = {"threadId": "worker", "turn": previous}
-                    await server.record_event("turn/completed", delayed)
-                    assert server.pending_inputs == {client: None} and server.turn_failure is None
                     command = {"type": "commandExecution", "id": "new-command"}
                     started = {"threadId": "worker", "turnId": "queued", "item": command}
                     await server.record_event("item/started", started)
                     await server.record_event("turn/completed", delayed)
                     assert runtime.has_active_foreground_work()
+                    assert server.pending_inputs == {client: None} and server.turn_failure is None
+                    assert not server.reconciled_turns
                     item = {"type": "userMessage", "clientId": client}
                     finished = {"id": "queued", "status": "completed", "items": [item]}
                     await server.record_event(
