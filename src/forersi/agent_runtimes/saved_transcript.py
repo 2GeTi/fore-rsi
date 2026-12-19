@@ -57,7 +57,6 @@ __all__ = [
     "mount_saved_member_panes",
     "normalize_model_and_effort",
     "normalize_transcript_model_label",
-    "parse_dormant_transcript_blocks",
     "read_tail_lines",
     "render_saved_member_transcript",
     "resolve_external_session_member_roster",
@@ -94,6 +93,7 @@ async def mount_saved_member_panes(
     default_state: str = "retired",
     role_configs: Mapping[str, AgentConfig] | None = None,
     skip_members: Collection[tuple[str, str]] = (),
+    inner_session_name: str | None = None,
 ) -> None:
     """Mount zero-PTY transcript panes on canonical `member_pane_key`s for saved workflow members.
 
@@ -128,6 +128,14 @@ async def mount_saved_member_panes(
             "forersi_member": agent_name,
             AGENT_STATE_METADATA_KEY: state,
         }
+        base_key = member_pane_key(workgroup_name, agent_name)
+        if inner_session_name:
+            tokens["forersi_inner_session"] = inner_session_name
+            pane_key = f"forersi.inner.{inner_session_name}.{base_key}"
+            pane_label = f"{inner_session_name}:{workgroup_name}/{agent_name}"
+        else:
+            pane_key = base_key
+            pane_label = f"{workgroup_name}/{agent_name}"
         role_cfg = configs_by_role.get(
             infer_member_role_name(workgroup_name, agent_name, role_lookup)
         )
@@ -143,10 +151,10 @@ async def mount_saved_member_panes(
         )
         await ensure_terminal_pane(
             terminal_session_name,
-            key=member_pane_key(workgroup_name, agent_name),
+            key=pane_key,
             working_directory=cwd,
             workspace_id=workspace_id,
-            label=f"{workgroup_name}/{agent_name}",
+            label=pane_label,
             tokens=tokens,
             dormant=True,
             dormant_text=rendered,
@@ -835,36 +843,6 @@ def normalize_transcript_model_label(
     if not model:
         return effort
     return f"{model} · {effort}" if effort else model
-
-
-def parse_dormant_transcript_blocks(
-    rendered_body: str,
-) -> list[tuple[int | None, str, list[str]]]:
-    """Decode `rendered_body` into `(fold_id | None, summary_ansi, detail_ansi_lines)` blocks.
-
-    Strips OSC-777 Base64 fold payloads cleanly so Textual viewers (`InnerCoordinatorConsole`)
-    render interactive foldable rows without leaking OSC sequences into `Rich` `Text.from_ansi`.
-    """
-    entries: list[tuple[int | None, str, list[str]]] = []
-    for raw_line in rendered_body.splitlines():
-        clean_line = raw_line.rstrip("\r")
-        if clean_line.startswith(DORMANT_FOLD_OSC_PREFIX):
-            after_prefix = clean_line[len(DORMANT_FOLD_OSC_PREFIX) :]
-            osc_body, sep, summary_rest = after_prefix.partition("\x07")
-            if sep:
-                fold_id_raw, semi, encoded_payload = osc_body.partition(";")
-                if semi and fold_id_raw.isdigit():
-                    try:
-                        decoded_bytes = base64.standard_b64decode(encoded_payload)
-                        detail_lines = decoded_bytes.decode("utf-8", errors="replace").splitlines()
-                        entries.append((int(fold_id_raw), summary_rest, detail_lines))
-                        continue
-                    except ValueError:
-                        pass
-                entries.append((None, summary_rest, []))
-                continue
-        entries.append((None, clean_line, []))
-    return entries
 
 
 def encode_dormant_fold_marker(fold_id: int, detail_lines: Sequence[str]) -> str:

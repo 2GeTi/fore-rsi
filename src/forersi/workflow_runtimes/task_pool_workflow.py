@@ -110,13 +110,11 @@ SCHEDULING_TASK_FIELDS: dict[str, Any] = {
 }
 DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
-COORDINATOR_PROMPTS_FILENAME = ".coordinator-prompts.jsonl"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
     {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Curator"}
 )
 
 __all__ = [
-    "COORDINATOR_PROMPTS_FILENAME",
     "DECISION_LEDGER_FILENAME",
     "BaseCoordinatorAgent",
     "TaskPoolWorkflow",
@@ -124,7 +122,6 @@ __all__ = [
     "commit_coordinator_task_submission",
     "coordinator_transcript_paths",
     "decision_ledger_file_path",
-    "enqueue_coordinator_prompt",
     "operator_intent_digest",
     "operator_intent_file_path",
     "read_operator_intent_revision",
@@ -149,6 +146,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     """
 
     supports_standby = True
+    supports_progress_charts: ClassVar[bool] = True
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     owns_exploration_pool: ClassVar[bool] = True
 
@@ -196,8 +194,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.report_outcome: str | None = None
         self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
-        self.external_coordinator_queue: asyncio.Queue[str] = asyncio.Queue()
-        self.external_coordinator_worker: asyncio.Task[None] | None = None
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
 
@@ -213,8 +209,13 @@ class TaskPoolWorkflow(BaseWorkflow):
 
         if self.standby:
             expected_coord = saved_coordinator_name or coordinator_class.role_name.lower()
-            coord_key = member_pane_key(
+            base_coord_key = member_pane_key(
                 self.workgroups.global_workgroup.workgroup_name, expected_coord
+            )
+            coord_key = (
+                f"forersi.inner.{self.subworkflow_pane_prefix}.{base_coord_key}"
+                if self.subworkflow_pane_prefix
+                else base_coord_key
             )
             await self.focus_work_progress_if_viewing_key(coord_key)
             coordinator, _ = await asyncio.gather(
@@ -226,7 +227,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     initial_state=AgentState.PAUSED,
                 ),
                 mount_saved_member_panes(
-                    self.session_directory.name,
+                    self.terminal_session_name,
                     self.session_directory,
                     workspace_id,
                     paused_members=self.paused_checkpoint_members(),
@@ -234,6 +235,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     skip_members=(
                         (self.workgroups.global_workgroup.workgroup_name, expected_coord),
                     ),
+                    inner_session_name=self.subworkflow_pane_prefix,
                 ),
             )
             coordinator.on_entry_activated = self.on_standby_coordinator_activated
@@ -241,12 +243,12 @@ class TaskPoolWorkflow(BaseWorkflow):
             coordinator = await self.start_entry_agent(
                 coordinator_class,
                 workspace_id,
-                focus_pane=True,
+                focus_pane=(self.subworkflow_pane_prefix is None),
                 initial_state=None,
             )
             if self.resume:
                 await mount_saved_member_panes(
-                    self.session_directory.name,
+                    self.terminal_session_name,
                     self.session_directory,
                     workspace_id,
                     default_state="sleeping",
@@ -257,6 +259,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                             coordinator.agent_name,
                         ),
                     ),
+                    inner_session_name=self.subworkflow_pane_prefix,
                 )
         self.coordinator = coordinator
         self.workgroups.global_workgroup.saved_agent_names[coordinator_class.role_name] = (
@@ -273,7 +276,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         `Work progress` while `coordinator` rests dormant in `PAUSED`, so clicking `coordinator`
         in the sidebar reliably emits `pane.focused` and wakes its interactive CLI into `READY`.
         """
-        session_name = self.session_directory.name
+        session_name = self.terminal_session_name
         with suppress(Exception):
             snapshot = await terminal_session_snapshot(session_name)
             if snapshot is None:
@@ -604,13 +607,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         return mode
 
     async def watch_stop_requests(self) -> None:
-        """Watch `<session>/runtime/.stop-request`, external task revisions, and Coordinator steering."""
+        """Watch `<session>/runtime/.stop-request` and external task revisions."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
         while not self.shutting_down:
             ext_rev = self.task.reload_external_revisions()
             if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
                 await self.on_external_task_revision(ext_rev)
-            self.collect_external_coordinator_prompts()
             if request_file.is_file():
                 try:
                     raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -623,69 +625,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.request_operator_stop(reason, finish_task=finish_task)
                 return
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-
-    def collect_external_coordinator_prompts(self) -> None:
-        """Drain `<session>/runtime/.coordinator-prompts.jsonl` into `self.coordinator` turns."""
-        queue_file = coordinator_prompts_path(self.session_directory)
-        if (
-            self.shutting_down
-            or self.standby
-            or self.coordinator is None
-            or not queue_file.is_file()
-        ):
-            return
-        drain_path = queue_file.with_name(f"{COORDINATOR_PROMPTS_FILENAME}.draining")
-        try:
-            queue_file.replace(drain_path)
-            raw_lines = drain_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return
-        finally:
-            with suppress(OSError):
-                drain_path.unlink(missing_ok=True)
-
-        queued_any = False
-        for line in raw_lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            prompt_text = ""
-            try:
-                payload = json.loads(stripped)
-                if isinstance(payload, dict):
-                    prompt_text = str(payload.get("prompt") or "").strip()
-            except json.JSONDecodeError:
-                prompt_text = stripped
-            if not prompt_text:
-                continue
-            record_operator_intent(
-                self.session_directory,
-                source="coordinator_console",
-                note=prompt_text,
-            )
-            self.external_coordinator_queue.put_nowait(prompt_text)
-            queued_any = True
-
-        if queued_any and (
-            self.external_coordinator_worker is None or self.external_coordinator_worker.done()
-        ):
-            self.external_coordinator_worker = self.subflow_tasks.create_task(
-                self.run_external_coordinator_turns()
-            )
-
-    async def run_external_coordinator_turns(self) -> None:
-        """Execute externally submitted operator prompts sequentially on `self.coordinator`."""
-        while not self.shutting_down and not self.external_coordinator_queue.empty():
-            prompt_text = await self.external_coordinator_queue.get()
-            coordinator = self.coordinator
-            if coordinator is None or self.shutting_down:
-                return
-            try:
-                await coordinator.run_unstructured_turn(prompt_text, step="operator_message")
-            except TURN_RUNTIME_EXCEPTIONS as error:
-                logger.warning("External Coordinator prompt turn failed: {}", error)
-                if not self.shutting_down and coordinator.state == AgentState.FAILED:
-                    await coordinator.set_state(coordinator.idle_state)
 
     async def watch_resume_requests(self) -> None:
         """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
@@ -1467,19 +1406,6 @@ async def commit_coordinator_task_submission(
     return previous, revision
 
 
-def enqueue_coordinator_prompt(session_directory: Path, prompt: str) -> bool:
-    """Append `prompt` to `<session>/runtime/.coordinator-prompts.jsonl` for live Coordinator execution."""
-    cleaned = prompt.strip()
-    if not cleaned:
-        return False
-    target = coordinator_prompts_path(session_directory)
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    record = json.dumps({"prompt": cleaned}, ensure_ascii=False) + "\n"
-    with target.open("a", encoding="utf-8") as handle:
-        handle.write(record)
-    return True
-
-
 def operator_intent_file_path(session_directory: Path) -> Path:
     """Return `<session>/shared/operator_intent.md` holding durable user-to-Coordinator directives."""
     return (session_directory / "shared" / OPERATOR_INTENT_FILENAME).resolve()
@@ -1667,11 +1593,6 @@ def stop_pool_workflow(
         return {"stopping": True, "mode": "finished" if finish_task else "paused"}
     mode = workflow.request_operator_stop(reason, finish_task=finish_task)
     return {"stopping": True, "mode": mode, "reason": reason}
-
-
-def coordinator_prompts_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/.coordinator-prompts.jsonl` for cross-pane operator steering."""
-    return WorkflowRunner.runtime_directory(session_directory) / COORDINATOR_PROMPTS_FILENAME
 
 
 def sync_live_session_record_flags(

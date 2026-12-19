@@ -145,6 +145,17 @@ class ProgressChartsView(Static):
         """Return `True` when at least one comparable series has numeric measurements."""
         return bool(self.sorted_numeric_keys())
 
+    def charts_tab_available(self) -> bool:
+        """Return `True` when `#charts-graph-tab` should be shown on a Kitty-PNG terminal.
+
+        Shown from session startup for chart-producing workflows (`Task` and `RSI` sessions) so the
+        top tab bar stays stable and presents the empty state before `#0` lands measurements, while
+        omitting the tab on non-Kitty terminals and chart-less sidecar or maintenance sessions.
+        """
+        if not self.client_kitty_active():
+            return False
+        return self.has_chart_data() or self.progress_app.supports_progress_charts
+
     def inline_charts_available(self) -> bool:
         """Return `True` only when the attached terminal supports inline Kitty PNGs and data exists."""
         return self.client_kitty_active() and self.has_chart_data()

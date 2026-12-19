@@ -411,6 +411,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.task_goal_sig: tuple[Path, int, int] | None = None
         self.task_stop: TaskStop | None = None
         self.workflow_name: str = ""
+        self.supports_progress_charts: bool = False
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
         self.standby_live = False
@@ -596,6 +597,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.task_goal_sig = None
         self.task_stop = None
         self.workflow_name = ""
+        self.supports_progress_charts = False
         self.workflow_state = None
         self.stop_reason = None
         self.standby_live = False
@@ -764,8 +766,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.graph_tabs_ready = True
 
     async def on_unmount(self) -> None:
-        """Clear Kitty chart overlays and close the read-only SQLite change generator."""
+        """Clear Kitty chart overlays, stop focus listeners, and close the SQLite change generator."""
         self.refresh_pending = False
+        await self.inner_panes.close()
         force_hide = inside_forersi_pane()
         if hasattr(self, "charts_view"):
             self.charts_view.hide_overlay(force=force_hide)
@@ -1018,6 +1021,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.pool_changes_closed or not self.query("#session-status"):
             return
         workflow_name = str(workflow.get("workflow_name") or "") if workflow is not None else ""
+        if workflow is not None:
+            raw_chart_support = workflow.get("supports_progress_charts")
+            if isinstance(raw_chart_support, bool):
+                supports_progress_charts = raw_chart_support
+            else:
+                supports_progress_charts = bool(
+                    workflow_name
+                    and not workflow_name.startswith("sidecar-")
+                    and workflow_name != "forersi-maintain"
+                )
+        else:
+            supports_progress_charts = bool(self.items and not paths)
         state = (
             None
             if workflow is None
@@ -1037,6 +1052,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             task_budgets,
             task_stop,
             workflow_name,
+            supports_progress_charts,
             state,
             standby_live,
             stop_reason,
@@ -1055,6 +1071,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.task_budgets,
             self.task_stop,
             self.workflow_name,
+            self.supports_progress_charts,
             self.workflow_state,
             self.standby_live,
             self.stop_reason,
@@ -1074,6 +1091,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.task_budgets,
                 self.task_stop,
                 self.workflow_name,
+                self.supports_progress_charts,
                 self.workflow_state,
                 self.standby_live,
                 self.stop_reason,
@@ -1090,6 +1108,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 task_budgets,
                 task_stop,
                 workflow_name,
+                supports_progress_charts,
                 state,
                 standby_live,
                 stop_reason,
@@ -1222,7 +1241,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     self.auto_resumed_child_quota_sigs.add((child.name, due_sig))
                     spawn_detached_session_resume(child.name, child_dir.parent)
 
-        if self.charts_view.inline_charts_available() != self.charts_tab.display:
+        if self.charts_view.charts_tab_available() != self.charts_tab.display or (
+            self.active_graph_mode == "charts"
+            and self.charts_view.inline_charts_available() != self.charts_view.display
+        ):
             changed = True
 
         if changed or (self.selected is None and (self.items or self.report_paths)):
@@ -1505,10 +1527,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
+        charts_tab_supported = self.charts_view.charts_tab_available()
         has_chart_nodes = self.charts_view.inline_charts_available()
-        self.charts_tab.display = has_chart_nodes
+        self.charts_tab.display = charts_tab_supported
         if not self.user_selected_graph_tab or (
-            self.active_graph_mode == "charts" and not has_chart_nodes
+            self.active_graph_mode == "charts" and not charts_tab_supported
         ):
             self.active_graph_mode = (
                 "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
@@ -1636,13 +1659,28 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
+        charts_tab_supported = self.charts_view.charts_tab_available()
         has_chart_nodes = self.charts_view.inline_charts_available()
-        self.charts_tab.display = has_chart_nodes
-        if self.active_graph_mode == "charts" and not has_chart_nodes:
+        self.charts_tab.display = charts_tab_supported
+        if self.active_graph_mode == "charts" and not charts_tab_supported:
             self.active_graph_mode = (
                 "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
             )
-            self.graph.show_items(self.items, self.selected, frozenset(), self.report_paths)
+            fallback_tab = (
+                "team-graph-tab" if self.active_graph_mode == "team" else "exploration-graph-tab"
+            )
+            graph_tabs = self.query_one("#graph-tabs", Tabs)
+            if graph_tabs.active != fallback_tab:
+                with graph_tabs.prevent(Tabs.TabActivated):
+                    graph_tabs.active = fallback_tab
+            if self.active_graph_mode == "team":
+                self.team_graph.show_team(
+                    self.team_snapshot,
+                    live=self.show_live_progress,
+                    completed=self.workflow_state == WorkflowState.COMPLETED,
+                )
+            else:
+                self.graph.show_items(self.items, self.selected, frozenset(), self.report_paths)
         self.sync_upper_graph_visibility(
             has_graph_nodes=has_graph_nodes,
             has_team_nodes=has_team_nodes,
@@ -2231,7 +2269,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             logger.debug("Skipping sidebar resume metadata sync: {}", error)
 
     async def sync_inner_session_sidebar_panes(self) -> None:
-        """Mount or refresh zero-PTY dormant member panes for subordinate sessions."""
+        """Mount or refresh zero-PTY dormant member panes and on-focus Coordinator attaches."""
+        if inside_forersi_pane():
+            terminal_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
+            self.inner_panes.ensure_focus_listener(
+                terminal_session,
+                self.sync_inner_session_sidebar_panes,
+            )
         await self.inner_panes.sync(
             root_session_directory=self.root_session_directory,
             inner_sessions=self.root_inner_sessions,

@@ -32,15 +32,13 @@ ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
 
 async def run_attached_watchdog_sidecar(
     parent: TaskPoolWorkflow,
-    workspace_id: str,
 ) -> None:
     """Supervise `<session>/subworkflows/sidecar-watchdog/` whenever `parent` allocates `Watchdog` quota.
 
     When `Watchdog` is omitted or has `quota == 0`, sleeps at zero cost on `quota_changed` without
-    spawning a subworkflow directory. When enabled, mounts `SidecarWatchdogWorkflow` headless under
+    spawning a subworkflow directory. When enabled, mounts `SidecarWatchdogWorkflow` under
     `<session>/subworkflows/sidecar-watchdog/` and stops it cleanly when `parent` shuts down.
     """
-    _ = workspace_id
     while (
         not parent.shutting_down
         and not parent.task.should_stop

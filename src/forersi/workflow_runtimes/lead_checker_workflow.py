@@ -116,6 +116,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
     checker_workgroup_name: ClassVar[str] = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field: ClassVar[str]
     session_concluded_reason: ClassVar[str] = "Workflow session concluded."
+    supports_progress_charts: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -355,6 +356,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
 
         needs_operator_update = (
             bool(workspace_id)
+            and self.subworkflow_pane_prefix is None
             and self.resume
             and not self.standby
             and (
@@ -365,8 +367,12 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         )
         self.can_clear_task_stop = bool(self.resume or self.standby)
 
-        skip_headless_coordinator = (
-            not workspace_id
+        has_interactive_subworkflow_coordinator = bool(
+            workspace_id and self.checkpoint.coordinator_name
+        )
+        skip_subworkflow_coordinator = (
+            (not workspace_id or self.subworkflow_pane_prefix is not None)
+            and not has_interactive_subworkflow_coordinator
             and not self.standby
             and not needs_operator_update
             and self.task.current_task is not None
@@ -374,7 +380,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         )
         coordinator = (
             None
-            if skip_headless_coordinator
+            if skip_subworkflow_coordinator
             else await self.start_coordinator_or_standby(
                 self.coordinator_role_cls,
                 workspace_id,

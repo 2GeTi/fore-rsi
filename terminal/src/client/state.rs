@@ -66,7 +66,6 @@ pub(super) struct ClientState {
         crate::protocol::SurfaceGraphicsAssetKey,
     >,
     pub(super) attach_escape: Option<AttachEscapeState>,
-    #[cfg(unix)]
     pub(super) mouse_scroll_lines: usize,
     pub(super) remote_image_paste_key:
         Option<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
@@ -131,7 +130,6 @@ impl ClientState {
             #[cfg(unix)]
             pending_surface_graphics: HashMap::new(),
             attach_escape: None,
-            #[cfg(unix)]
             mouse_scroll_lines: 3,
             remote_image_paste_key: None,
             redraw_on_focus_gained: false,

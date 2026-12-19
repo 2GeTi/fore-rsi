@@ -34,6 +34,7 @@ from typing import Any
 
 __all__ = [
     "REMOTE_PROTOCOL_PREFIX",
+    "resolve_workflow_record_python",
 ]
 
 WINDOWS_KERNEL32: Any = None
@@ -67,6 +68,7 @@ WINDOWS_REPLACE_RETRY_DELAYS_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.1, 0.15, 0.2, 
 REMOTE_SUBPROCESS_CREATIONFLAGS = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 )
+CACHED_REMOTE_FORERSI_PYTHON: str | None = None
 WORKFLOW_STATE_SIGNATURE_CODES: dict[str, int] = {
     "running": 1,
     "stopped": 2,
@@ -268,14 +270,24 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
             decoded_line = raw_command.decode("utf-8", errors="replace").strip()
             if not decoded_line:
                 continue
-            with suppress(Exception):
+            try:
                 command_message = json.loads(decoded_line)
-                if not isinstance(command_message, dict):
-                    continue
-                if command_message.get("cmd") == "quit":
-                    return
+            except Exception:
+                continue
+            if not isinstance(command_message, dict):
+                continue
+            command_name = str(command_message.get("cmd") or "")
+            if command_name == "quit":
+                return
+            command_error: str | None = None
+            try:
                 handle_remote_control_command(command_message, session_directory, session_name)
-                emit_protocol_frame({"type": "ack", "cmd": str(command_message.get("cmd") or "")})
+            except Exception as error:
+                command_error = str(error)
+            ack_frame: dict[str, object] = {"type": "ack", "cmd": command_name}
+            if command_error is not None:
+                ack_frame["error"] = command_error
+            emit_protocol_frame(ack_frame)
 
         updates, removed = collect_session_delta(
             session_directory, known_signatures, codex_rollout_cache
@@ -825,9 +837,15 @@ def read_syncable_file_bytes(
             raw_record = read_json_dictionary(full_path)
             if not raw_record:
                 return full_path.read_bytes() if file_size <= MAX_SYNCED_FILE_BYTES else None
+            target_session_dir = full_path.parent.parent
             reconciled_record, _, _ = reconcile_remote_workflow_record(
                 raw_record,
-                session_directory=full_path.parent.parent,
+                session_directory=target_session_dir,
+            )
+            reconciled_record["remote_session_directory"] = str(target_session_dir)
+            reconciled_record["remote_python_executable"] = resolve_workflow_record_python(
+                reconciled_record,
+                session_directory=target_session_dir,
             )
             return (json.dumps(reconciled_record, indent=2, ensure_ascii=False) + "\n").encode(
                 "utf-8"
@@ -898,48 +916,60 @@ def handle_remote_control_command(
 
     if command_kind == "stop_request":
         stop_mode = "finish" if command_message.get("mode") == "finish" else "pause"
+        raw_record = read_json_dictionary(record_file)
         _, effective_state, standby_live = reconcile_remote_workflow_record(
-            read_json_dictionary(record_file),
+            raw_record,
             session_directory=target_workflow_dir,
         )
         if stop_mode == "finish" and effective_state != "running" and not standby_live:
-            finalized = subprocess.run(
-                [
-                    discover_remote_forersi_python(),
-                    "-m",
-                    "forersi.workflow_runtimes.quota_recovery",
-                    "--finalize-paused-stop",
-                    str(target_workflow_dir),
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15.0,
-                check=False,
-                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+            remote_python = resolve_workflow_record_python(
+                raw_record,
+                session_directory=target_workflow_dir,
             )
-            if finalized.returncode != 0:
+            try:
+                finalized = subprocess.run(
+                    [
+                        remote_python,
+                        "-m",
+                        "forersi.workflow_runtimes.quota_recovery",
+                        "--finalize-paused-stop",
+                        str(target_workflow_dir),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=15.0,
+                    check=False,
+                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                )
+                finalized_ok = finalized.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                finalized_ok = False
+            if not finalized_ok:
                 write_atomic_remote_bytes(
                     target_workflow_dir / "runtime" / ".stop-request", b"finish\n"
                 )
-                subprocess.Popen(
-                    build_remote_forersi_cli_command(
-                        "stop",
-                        session_name=target_session_name,
-                        session_directory=target_workflow_dir,
-                    ),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=(os.name != "nt"),
-                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-                )
+                with suppress(OSError, subprocess.SubprocessError):
+                    subprocess.Popen(
+                        build_remote_forersi_cli_command(
+                            "stop",
+                            session_name=target_session_name,
+                            session_directory=target_workflow_dir,
+                            record=raw_record,
+                        ),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=(os.name != "nt"),
+                        creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                    )
         else:
             write_atomic_remote_bytes(
                 target_workflow_dir / "runtime" / ".stop-request", f"{stop_mode}\n".encode()
             )
     elif command_kind == "resume_request":
+        raw_record = read_json_dictionary(record_file)
         _, _, standby_live = reconcile_remote_workflow_record(
-            read_json_dictionary(record_file),
+            raw_record,
             session_directory=target_workflow_dir,
         )
         if standby_live:
@@ -947,19 +977,21 @@ def handle_remote_control_command(
                 target_workflow_dir / "runtime" / ".resume-request", b"resume\n"
             )
         else:
-            subprocess.Popen(
-                build_remote_forersi_cli_command(
-                    "resume",
-                    "--detach",
-                    session_name=target_session_name,
-                    session_directory=target_workflow_dir,
-                ),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=(os.name != "nt"),
-                creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
-            )
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.Popen(
+                    build_remote_forersi_cli_command(
+                        "resume",
+                        "--detach",
+                        session_name=target_session_name,
+                        session_directory=target_workflow_dir,
+                        record=raw_record,
+                    ),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=(os.name != "nt"),
+                    creationflags=REMOTE_SUBPROCESS_CREATIONFLAGS,
+                )
     elif command_kind == "push_task_revision":
         file_name = str(command_message.get("filename") or "")
         if (
@@ -972,21 +1004,6 @@ def handle_remote_control_command(
             if not destination.exists():
                 decoded_bytes = base64.b64decode(str(command_message.get("content_b64") or ""))
                 write_atomic_remote_bytes(destination, decoded_bytes)
-    elif command_kind == "push_coordinator_prompts":
-        raw_lines = command_message.get("lines")
-        if isinstance(raw_lines, list):
-            valid_lines = [
-                str(entry).strip()
-                for entry in raw_lines
-                if isinstance(entry, str) and str(entry).strip()
-            ]
-            if valid_lines:
-                prompts_destination = target_workflow_dir / "runtime" / ".coordinator-prompts.jsonl"
-                prompts_destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                payload = ("\n".join(valid_lines) + "\n").encode("utf-8")
-                with prompts_destination.open("ab") as handle:
-                    handle.write(payload)
-                    handle.flush()
     elif command_kind == "update_workflow_preferences" and record_file.is_file():
         apply_remote_workflow_preferences(
             session_name=target_session_name,
@@ -1090,7 +1107,10 @@ def apply_remote_workflow_preferences(
         )
     )
     if should_sync_quota_watcher:
-        remote_python = discover_remote_forersi_python()
+        remote_python = resolve_workflow_record_python(
+            parsed_record,
+            session_directory=session_directory,
+        )
         with suppress(Exception):
             subprocess.run(
                 [
@@ -1667,8 +1687,68 @@ def discover_remote_forersi_executable() -> Path | None:
     return None
 
 
+def resolve_workflow_record_python(
+    record: Mapping[str, object],
+    *,
+    session_directory: Path,
+) -> str:
+    """Resolve the remote Python executable owning `record` without dereferencing venv symlinks."""
+    raw_recorded_python = record.get("python_executable")
+    if isinstance(raw_recorded_python, str) and raw_recorded_python.strip():
+        recorded_path = Path(raw_recorded_python.strip())
+        with suppress(OSError):
+            if recorded_path.is_file():
+                return str(recorded_path)
+
+    pid_value = record.get("pid")
+    if (
+        os.name != "nt"
+        and isinstance(pid_value, int)
+        and not isinstance(pid_value, bool)
+        and pid_value > 0
+    ):
+        proc_cmdline = Path(f"/proc/{pid_value}/cmdline")
+        with suppress(OSError):
+            if proc_cmdline.is_file():
+                raw_cmdline = proc_cmdline.read_bytes()
+                first_arg = (
+                    raw_cmdline.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+                )
+                if first_arg:
+                    arg0_path = Path(first_arg)
+                    if arg0_path.is_file() and "python" in arg0_path.name.lower():
+                        return str(arg0_path)
+
+    bin_subdir = Path("Scripts") if os.name == "nt" else Path("bin")
+    python_name = "python.exe" if os.name == "nt" else "python"
+    cli_name = "forersi.exe" if os.name == "nt" else "forersi"
+    search_roots: list[Path] = []
+    raw_workdir = record.get("working_directory")
+    if isinstance(raw_workdir, str) and raw_workdir.strip():
+        search_roots.append(Path(raw_workdir.strip()))
+    search_roots.append(session_directory.parent.parent)
+    for root_dir in search_roots:
+        with suppress(OSError):
+            venv_bin = root_dir / ".venv" / bin_subdir
+            venv_python = venv_bin / python_name
+            if venv_python.is_file() and (venv_bin / cli_name).is_file():
+                return str(venv_python)
+    return discover_remote_forersi_python()
+
+
 def discover_remote_forersi_python() -> str:
-    """Resolve the Python interpreter backing the remote `forersi` installation."""
+    """Resolve and cache the Python interpreter backing the remote `forersi` installation."""
+    global CACHED_REMOTE_FORERSI_PYTHON
+    if CACHED_REMOTE_FORERSI_PYTHON is not None:
+        return CACHED_REMOTE_FORERSI_PYTHON
+
+    resolved = discover_remote_forersi_python_uncached()
+    CACHED_REMOTE_FORERSI_PYTHON = resolved
+    return resolved
+
+
+def discover_remote_forersi_python_uncached() -> str:
+    """Locate the Python interpreter for remote `forersi` across `uv` tool dirs and `$PATH`."""
     cli_path = discover_remote_forersi_executable()
     uv_tool_dir = os.environ.get("UV_TOOL_DIR")
     if os.name == "nt":
@@ -1705,6 +1785,10 @@ def discover_remote_forersi_python() -> str:
             interpreter = extract_shebang_python_interpreter(header_bytes)
             if interpreter is not None and Path(interpreter).is_file():
                 return interpreter
+        for sibling_name in ("python", "python3"):
+            sibling_python = cli_path.with_name(sibling_name)
+            if sibling_python.is_file():
+                return str(sibling_python)
     posix_candidates: list[Path] = []
     if uv_tool_dir:
         posix_candidates.append(Path(uv_tool_dir) / "forersi" / "bin" / "python")
@@ -1766,13 +1850,18 @@ def build_remote_forersi_cli_command(
     *subcommand_tokens: str,
     session_name: str,
     session_directory: Path,
+    record: Mapping[str, object] | None = None,
 ) -> list[str]:
     """Construct a remote `forersi <subcommand> --session ... --output-dir ...` argv vector."""
     cli_path = discover_remote_forersi_executable()
     launcher = (
         [str(cli_path)]
         if cli_path is not None
-        else [discover_remote_forersi_python(), "-m", "forersi"]
+        else [
+            resolve_workflow_record_python(record or {}, session_directory=session_directory),
+            "-m",
+            "forersi",
+        ]
     )
     return [
         *launcher,

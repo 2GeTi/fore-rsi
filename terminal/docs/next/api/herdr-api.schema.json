@@ -794,6 +794,10 @@
                 "null"
               ]
             },
+            "dormant": {
+              "description": "True when this pane is reconciled in zero-PTY dormant mode without a live child PTY.",
+              "type": "boolean"
+            },
             "focused": {
               "type": "boolean"
             },
@@ -8036,6 +8040,10 @@
                 "string",
                 "null"
               ]
+            },
+            "dormant": {
+              "description": "True when this pane is reconciled in zero-PTY dormant mode without a live child PTY.",
+              "type": "boolean"
             },
             "focused": {
               "type": "boolean"

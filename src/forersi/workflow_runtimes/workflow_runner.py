@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Collection, Sequence
 from contextlib import suppress
@@ -1276,7 +1277,9 @@ class WorkflowRunner:
         stop_request: Path,
     ) -> WorkflowState:
         """Run `self.workflow.run` while monitoring cooperative stops, record ownership, and terminal liveness."""
-        terminal_socket = user_state_dir() / "sessions" / self.session_name / "herdr.sock"
+        terminal_socket = (
+            user_state_dir() / "sessions" / self.workflow.terminal_session_name / "herdr.sock"
+        )
         had_terminal_socket = bool(workspace_id) and terminal_socket.exists()
         host_pid = process.pid
 
@@ -1458,9 +1461,11 @@ class WorkflowRunner:
             "max_attempts": workflow_config.max_attempts,
             "elastic_slots": workflow_config.elastic_slots,
             "auto_resume_on_quota_reset": workflow_config.auto_resume_on_quota_reset,
+            "supports_progress_charts": self.workflow.has_progress_charts(),
             "task": str(workflow_config.task) if workflow_config.task is not None else None,
             "cache_dir": str(self.workflow.cache_directory),
             "working_directory": str(self.working_directory),
+            "python_executable": sys.executable,
             "state": state,
         }
         if self.auto_resume_configured:

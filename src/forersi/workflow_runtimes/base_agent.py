@@ -360,6 +360,10 @@ class BaseAgent:
             tools=self.core_observed_tools,
             extra_directories=self.extra_accessible_directories(),
         )
+        self.agent_runtime.bind_terminal_scope(
+            terminal_session_name=workflow.terminal_session_name,
+            inner_session_name=workflow.subworkflow_pane_prefix,
+        )
         self.sync_extra_role_tools(workflow.extra_role_tools(self), initial=True)
         self.agent_runtime.on_model_selection_changed = workflow.publish_agent_states
         self.agent_runtime.on_auth_required_changed = lambda required: (

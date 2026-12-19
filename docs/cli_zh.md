@@ -300,3 +300,5 @@ ForeRSI 将单次会话产物（`--output-dir`）、跨会话共享缓存（`--c
 ### 用户级配置与运行状态
 
 用户配置存放在 `~/.config/forersi/`（设置了 `$XDG_CONFIG_HOME` 时为 `$XDG_CONFIG_HOME/forersi`，Windows 为 `%APPDATA%\forersi`），包含终端配置 `config.toml`、自定义单价 `pricing.toml` 与界面语言 `ui-language`。会话索引与进程运行状态（`sessions.sqlite3`、`session-locks/` 及终端套接字与快照 `sessions/<session>/`）存放在 `~/.local/state/forersi/`（`$XDG_STATE_HOME/forersi` 或 Windows `%LOCALAPPDATA%\forersi`）。
+
+在本机桌面环境从不支持 Kitty 内嵌图形协议的终端打开交互会话时，ForeRSI 会自动切换到已安装的图形终端（macOS 依次选用封装 `Ghostty.app` 的 `ForeRSI.app`、`kitty.app`、`WezTerm.app`；Linux 桌面依次选用 `ghostty`、`kitty`、`wezterm`；Windows 选用 `wezterm-gui.exe`）。可通过环境变量 `FORERSI_HOST_TERMINAL` 指定 `ghostty`、`kitty`、`wezterm`、macOS 下的 `iterm`，或设为 `current` 留在当前终端（默认 `auto`）。

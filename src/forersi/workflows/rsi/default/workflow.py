@@ -134,6 +134,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     checker_workgroup_name = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field = "supervisor_name"
     session_concluded_reason = "RSI workflow session concluded."
+    supports_progress_charts: ClassVar[bool] = True
 
     def __init__(
         self,

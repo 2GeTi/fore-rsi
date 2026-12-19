@@ -730,6 +730,7 @@ async def verify_dormant_pane_and_persistent_ipc(
     tmp_root: Path,
 ) -> None:
     """Verify persistent socket RPCs and zero-PTY `dormant -> live -> dormant` pane transitions."""
+    from forersi.utils.paths import write_private_text
     from forersi.utils.terminal import (
         call_terminal_rpc,
         ensure_terminal_pane,
@@ -837,7 +838,6 @@ async def verify_dormant_pane_and_persistent_ipc(
         import signal as host_signal
 
         from forersi.agent_runtimes.antigravity.native_status import stage_agy_script
-        from forersi.utils.paths import write_private_text
 
         reaper_pid_file = tmp_root / "agy_reaper_child.pid"
         reaper_pid_file.unlink(missing_ok=True)
@@ -1031,6 +1031,151 @@ async def verify_dormant_pane_and_persistent_ipc(
                     raise AssertionError(
                         "Expected viewer detach to notify `PaneActivationManager` (`attached_clients=0`)."
                     )
+
+                attach_marker = rt_session_dir / "direct-attach-prefix.txt"
+                attach_pane = await ensure_terminal_pane(
+                    session_name,
+                    key="forersi.test/direct_attach_no_prefix",
+                    working_directory=rt_session_dir,
+                    workspace_id=workspace_id,
+                    label="direct-attach-test",
+                    command=[
+                        sys.executable,
+                        "-u",
+                        "-c",
+                        (
+                            "import pathlib, sys; "
+                            "sys.stdout.write('READY\\n'); sys.stdout.flush(); "
+                            f"m = pathlib.Path({str(attach_marker)!r}); "
+                            "tmp = m.with_suffix('.tmp'); "
+                            "tmp.write_bytes(sys.stdin.buffer.readline()); "
+                            "tmp.replace(m)"
+                        ),
+                    ],
+                )
+                attach_fd, attach_proc = spawn_unix_pty(
+                    terminal_command(
+                        [
+                            "terminal",
+                            "attach",
+                            attach_pane["terminal_id"],
+                            "--takeover",
+                            "--no-detach-prefix",
+                        ],
+                        session_name,
+                    ),
+                    env={**(sanitized_terminal_env() or os.environ), "TERM": "xterm-256color"},
+                    dimensions=(24, 80),
+                )
+                try:
+                    ready_buf = bytearray()
+                    ready_deadline = time.monotonic() + 5.0
+                    while b"READY" not in ready_buf and time.monotonic() < ready_deadline:
+                        if select.select([attach_fd], [], [], 0.05)[0]:
+                            with suppress(OSError):
+                                ready_buf.extend(os.read(attach_fd, 4096))
+                    os.write(attach_fd, b"\x02q\n")
+                    marker_deadline = time.monotonic() + 5.0
+                    while not attach_marker.is_file() and time.monotonic() < marker_deadline:
+                        if select.select([attach_fd], [], [], 0.05)[0]:
+                            with suppress(OSError):
+                                os.read(attach_fd, 4096)
+                    if not attach_marker.is_file() or b"\x02q" not in attach_marker.read_bytes():
+                        raise AssertionError(
+                            f"Expected `terminal attach --no-detach-prefix` to forward `Ctrl+B, q` verbatim, got {attach_marker.read_bytes() if attach_marker.is_file() else None!r}"
+                        )
+                finally:
+                    close_unix_pty(attach_fd, attach_proc)
+
+                from forersi.ui.tui.coordinator_attach import query_outer_pane_views
+                from forersi.ui.tui.work_progress.subworkflow_sessions import (
+                    InnerSessionPaneRegistry,
+                    InnerSessionSummary,
+                )
+                from forersi.utils.terminal import terminal_socket_path
+
+                ext_child_dir = tmp_root / "ext-child-live"
+                write_private_text(
+                    ext_child_dir / "runtime" / "workflow.json",
+                    json.dumps(
+                        {"session_name": "ext-child-live", "state": "running", "pid": 99999991}
+                    )
+                    + "\n",
+                )
+                write_private_text(
+                    ext_child_dir / "runtime" / "agent_states.json",
+                    json.dumps(
+                        {
+                            "members": [
+                                {
+                                    "workgroup": "global",
+                                    "agent": "coordinator",
+                                    "state": "ready",
+                                    "model": "gpt-5.4",
+                                    "effort": "high",
+                                }
+                            ]
+                        }
+                    )
+                    + "\n",
+                )
+                ext_summary = InnerSessionSummary(
+                    name="ext-child-live",
+                    directory=ext_child_dir,
+                    live=True,
+                    state="running",
+                    node_ids=("0",),
+                    primary_node_id="0",
+                    primary_node_name="Baseline",
+                    inner_node_count=1,
+                    inner_mature_count=1,
+                )
+                inner_registry = InnerSessionPaneRegistry()
+                herdr_overrides = {
+                    "HERDR_ENV": "1",
+                    "HERDR_SESSION": session_name,
+                    "HERDR_SOCKET_PATH": str(terminal_socket_path(session_name)),
+                    "HERDR_WORKSPACE_ID": workspace_id,
+                }
+                saved_herdr_vars = {key: os.environ.get(key) for key in herdr_overrides}
+                os.environ.update(herdr_overrides)
+                try:
+                    await inner_registry.sync(
+                        root_session_directory=rt_session_dir,
+                        inner_sessions=(ext_summary,),
+                        language="en",
+                        entry_archive_path=None,
+                    )
+                    _, panes_after_lazy = await query_outer_pane_views(session_name)
+                    ext_coord_key = "forersi.inner.ext-child-live.forersi.agent/global/coordinator"
+                    lazy_entry = panes_after_lazy.get(ext_coord_key)
+                    if lazy_entry is None or not lazy_entry[2]:
+                        raise AssertionError(
+                            f"Expected unviewed external child Coordinator to mount `dormant=True`, got {lazy_entry!r}"
+                        )
+                    await run_terminal(
+                        ["pane", "remove", "--key", ext_coord_key, "--terminal-id", lazy_entry[1]],
+                        session_name,
+                        capture_output=True,
+                    )
+                    await inner_registry.sync(
+                        root_session_directory=rt_session_dir,
+                        inner_sessions=(ext_summary,),
+                        language="en",
+                        entry_archive_path=None,
+                    )
+                    _, panes_after_recreate = await query_outer_pane_views(session_name)
+                    if ext_coord_key not in panes_after_recreate:
+                        raise AssertionError(
+                            "Expected `InnerSessionPaneRegistry.sync` to recreate a removed Coordinator pane."
+                        )
+                finally:
+                    await inner_registry.close()
+                    for key, prev_val in saved_herdr_vars.items():
+                        if prev_val is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = prev_val
 
             await pi_rt.publish_agent_state_to_pane("sleeping")
             suspend_deadline = time.monotonic() + 5.0
@@ -11201,7 +11346,7 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
             wf.resume = True
             wf.subflows_restored = False
             wf.prepare_resumed_identities()
-        wf.checker_sidecar = wf.build_checker_sidecar("w1")
+        wf.checker_sidecar = wf.build_checker_sidecar()
         wf.exploration = ExplorationSubflow(wf, "w1")
         wf.exploration.PAUSED_SLOT_COOLDOWN_SECONDS = 0.05  # type: ignore[misc]
         wf.experiments = ExperimentSubflow(wf, "w1")
@@ -18489,7 +18634,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     f"Expected only unmanaged CLI references excluded, got {excl!r}"
                 )
 
-            from forersi.ui.tui.tui_runner import resolve_forersi_macos_icon
+            from forersi.ui.tui.macos_bundle import resolve_forersi_macos_icon
 
             bundled_icon = resolve_forersi_macos_icon()
             if bundled_icon is None or not bundled_icon.is_file():
@@ -23237,7 +23382,7 @@ async def verify_checker_pool_and_subagents() -> None:
                 exe_path.chmod(0o755)
 
         wf = TaskDefaultWorkflow(WorkflowConfig(), sess, cache_directory=cache)
-        wf.checker_sidecar = wf.build_checker_sidecar("w1")
+        wf.checker_sidecar = wf.build_checker_sidecar()
         wf.exploration = ExplorationSubflow(wf, "w1")
         roles = {
             "Explorer": [
@@ -24894,7 +25039,7 @@ async def verify_checker_pool_and_subagents() -> None:
 
         sub_sess = sess.parent / "slot-subflow-session"
         sub_wf = TaskDefaultWorkflow(WorkflowConfig(), sub_sess, cache_directory=cache)
-        sub_wf.checker_sidecar = sub_wf.build_checker_sidecar("w1")
+        sub_wf.checker_sidecar = sub_wf.build_checker_sidecar()
         sub_wf.exploration = ExplorationSubflow(sub_wf, "w1")
         sub_wf.experiments = ExperimentSubflow(sub_wf, "w1")
         slot_roles = {
@@ -28761,11 +28906,21 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             save_current_account_profile,
         )
         from forersi.agent_runtimes.antigravity.auth_gate import is_agy_models_table_output
-        from forersi.agent_runtimes.saved_transcript import (
-            format_prose_block,
-            parse_dormant_transcript_blocks,
-        )
+        from forersi.agent_runtimes.saved_transcript import format_prose_block
         from forersi.sessions.manager import unbind_session_storage
+        from forersi.sessions.remote_responder import resolve_workflow_record_python
+        from forersi.ui.tui.coordinator_attach import (
+            build_coordinator_attach_command,
+            build_interactive_ssh_invocation,
+            remote_coordinator_attach_shell_command,
+        )
+        from forersi.ui.tui.host_terminal import (
+            host_terminal_supports_kitty_graphics,
+            maybe_handoff_to_gpu_terminal,
+            resolve_linux_gpu_terminal,
+            resolve_macos_gpu_terminal_app,
+            resolve_windows_gpu_terminal,
+        )
         from forersi.ui.tui.work_progress.overview_tab import render_overview_view
         from forersi.workflow_runtimes.session_portability import (
             resolve_cli_session_target,
@@ -28773,10 +28928,6 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         from forersi.workflow_runtimes.session_snapshots import (
             snapshot_portable_harness_storage,
             snapshot_portable_session_assets,
-        )
-        from forersi.workflow_runtimes.task_pool_workflow import (
-            coordinator_prompts_path,
-            enqueue_coordinator_prompt,
         )
 
         if (
@@ -28797,11 +28948,6 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError(
                 f"Expected `format_prose_block` to preserve multi-line Markdown cleanly, got {md_rendered!r}"
             )
-        parsed_folds = parse_dormant_transcript_blocks(
-            "\x1b]777;fold;7;SGVsbG8=\x07  • run_command · ssh zxcpu6"
-        )
-        if parsed_folds != [(7, "  • run_command · ssh zxcpu6", ["Hello"])]:
-            raise AssertionError(f"Unexpected `parse_dormant_transcript_blocks`: {parsed_folds!r}")
 
         with tempfile.TemporaryDirectory() as port_tmp:
             port_root = Path(port_tmp).resolve()
@@ -28867,9 +29013,182 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 else:
                     os.environ["XDG_STATE_HOME"] = prev_state_env
 
-            enqueue_coordinator_prompt(port_root / "coord-sess", "Focus on high-sensitivity merges")
-            if not coordinator_prompts_path(port_root / "coord-sess").is_file():
-                raise AssertionError("Expected `enqueue_coordinator_prompt` to write prompt queue.")
+            local_attach_cmd = build_coordinator_attach_command(app.session_directory)
+            metachar_ssh_cmd = remote_coordinator_attach_shell_command(
+                ["--session", "s1", "--session-dir", "/tmp/exp(v2)/$HOME's dir/outputs/s1"],
+                python_executable="C:/Program Files/Python313/python.exe",
+            )
+            if (
+                "--session" not in local_attach_cmd
+                or "--session-dir" not in local_attach_cmd
+                or "exp(v2)" in metachar_ssh_cmd
+                or "$HOME" in metachar_ssh_cmd
+                or not metachar_ssh_cmd.startswith('"C:/Program Files/Python313/python.exe" -P -c ')
+            ):
+                raise AssertionError(
+                    f"Unexpected coordinator attach command formatting: local={local_attach_cmd!r}, ssh={metachar_ssh_cmd!r}"
+                )
+
+            kitty_cases: tuple[tuple[dict[str, str], bool], ...] = (
+                ({"TERM_PROGRAM": "ghostty"}, True),
+                ({"TERM": "xterm-kitty"}, True),
+                ({"TERM": "xterm-wezterm"}, True),
+                ({"WEZTERM_PANE": "1"}, True),
+                ({"GHOSTTY_RESOURCES_DIR": "/Applications/Ghostty.app", "TMUX": "/tmp/t"}, False),
+                ({"KITTY_WINDOW_ID": "1", "ZELLIJ": "0"}, False),
+                (
+                    {
+                        "GHOSTTY_RESOURCES_DIR": "/Applications/Ghostty.app",
+                        "TERM_PROGRAM": "vscode",
+                    },
+                    False,
+                ),
+                ({"WEZTERM_PANE": "1", "WT_SESSION": "win-term-1"}, False),
+                ({"TERM_PROGRAM": "Apple_Terminal"}, False),
+                ({"WT_SESSION": "win-term-1"}, False),
+            )
+            for kitty_env, expected_kitty in kitty_cases:
+                if host_terminal_supports_kitty_graphics(kitty_env) is not expected_kitty:
+                    raise AssertionError(
+                        f"Expected `host_terminal_supports_kitty_graphics({kitty_env!r}) == {expected_kitty}`."
+                    )
+
+            venv_bin_rel = Path(".venv") / ("Scripts" if os.name == "nt" else "bin")
+            py_exe_name = "python.exe" if os.name == "nt" else "python"
+            cli_exe_name = "forersi.exe" if os.name == "nt" else "forersi"
+            non_forersi_proj = port_root / "ml_target_repo"
+            forersi_proj = port_root / "forersi_venv_repo"
+            write_private_text(non_forersi_proj / venv_bin_rel / py_exe_name, "#!/bin/sh\n")
+            forersi_py = forersi_proj / venv_bin_rel / py_exe_name
+            write_private_text(forersi_py, "#!/bin/sh\n")
+            write_private_text(forersi_proj / venv_bin_rel / cli_exe_name, "#!/bin/sh\n")
+            if (
+                resolve_workflow_record_python(
+                    {"working_directory": str(non_forersi_proj)},
+                    session_directory=non_forersi_proj / "outputs" / "s1",
+                )
+                == str(non_forersi_proj / venv_bin_rel / py_exe_name)
+                or resolve_workflow_record_python(
+                    {"working_directory": str(forersi_proj)},
+                    session_directory=forersi_proj / "outputs" / "s1",
+                )
+                != str(forersi_py)
+                or resolve_workflow_record_python(
+                    {
+                        "python_executable": str(forersi_py),
+                        "working_directory": str(non_forersi_proj),
+                    },
+                    session_directory=non_forersi_proj / "outputs" / "s1",
+                )
+                != str(forersi_py)
+            ):
+                raise AssertionError(
+                    "Expected `resolve_workflow_record_python` to preserve recorded Python and require `forersi` inside discovered `.venv`."
+                )
+
+            fake_apps = port_root / "fake_apps"
+            (fake_apps / "iTerm.app").mkdir(parents=True, exist_ok=True)
+            if (
+                resolve_macos_gpu_terminal_app("auto", search_roots=(fake_apps,)) is not None
+                or resolve_macos_gpu_terminal_app("iterm", search_roots=(fake_apps,)) is None
+            ):
+                raise AssertionError(
+                    "Expected `auto` to skip `iTerm.app` while preserving `iterm`."
+                )
+            (fake_apps / "WezTerm.app").mkdir(parents=True, exist_ok=True)
+            fake_win_prog = port_root / "ProgramFiles"
+            write_private_text(fake_win_prog / "WezTerm" / "wezterm-gui.exe", "MZ")
+            if (
+                resolve_macos_gpu_terminal_app("auto", search_roots=(fake_apps,))
+                != ("wezterm", fake_apps / "WezTerm.app")
+                or resolve_windows_gpu_terminal(
+                    "auto", environ={"ProgramFiles": str(fake_win_prog)}, search_path=""
+                )
+                is None
+                or maybe_handoff_to_gpu_terminal(
+                    "guard-check",
+                    (),
+                    platform_name="darwin",
+                    allow_non_tty=True,
+                    environ={
+                        "TERM": "xterm-256color",
+                        "TERM_PROGRAM": "Apple_Terminal",
+                        "SSH_CONNECTION": "10.0.0.1 55111 10.0.0.2 22",
+                    },
+                    macos_app_roots=(fake_apps,),
+                )
+                is not None
+            ):
+                raise AssertionError(
+                    "Unexpected cross-platform GPU terminal discovery or SSH guard."
+                )
+            if os.name != "nt":
+                win_handoff_marker = port_root / "win_wezterm_launched.json"
+                fake_bin = port_root / "fake_bin"
+                fake_bin.mkdir(parents=True, exist_ok=True)
+                for exe_name, body in (
+                    ("wezterm", "#!/bin/sh\nexit 0\n"),
+                    (
+                        "wezterm-gui.exe",
+                        f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
+                        f"m = pathlib.Path({str(win_handoff_marker)!r})\n"
+                        "tmp = m.with_suffix('.json.tmp')\n"
+                        "tmp.write_text(json.dumps({"
+                        "'host': os.environ.get('FORERSI_HOST_TERMINAL'), "
+                        "'argv': sys.argv[1:], "
+                        "'wt': os.environ.get('WT_SESSION'), "
+                        "'tmux': os.environ.get('TMUX')"
+                        "}), encoding='utf-8')\n"
+                        "tmp.replace(m)\n",
+                    ),
+                ):
+                    exe_path = fake_bin / exe_name
+                    exe_path.write_text(body, encoding="utf-8")
+                    exe_path.chmod(0o755)
+                win_notice = maybe_handoff_to_gpu_terminal(
+                    "win-session",
+                    ("run", "--session", "win-session"),
+                    platform_name="win32",
+                    allow_non_tty=True,
+                    environ={
+                        "WT_SESSION": "win-wt-1",
+                        "TMUX": "/tmp/tmux-1000/default,1,0",
+                        "PATH": str(fake_bin),
+                    },
+                    search_path=str(fake_bin),
+                )
+                win_wait_deadline = time.monotonic() + 3.0
+                while not win_handoff_marker.is_file() and time.monotonic() < win_wait_deadline:
+                    await asyncio.sleep(0.05)
+                win_payload = (
+                    json.loads(win_handoff_marker.read_text("utf-8"))
+                    if win_handoff_marker.is_file()
+                    else {}
+                )
+                same_wezterm_notice = maybe_handoff_to_gpu_terminal(
+                    "already-wezterm",
+                    ("run", "--session", "already-wezterm"),
+                    platform_name="win32",
+                    allow_non_tty=True,
+                    environ={
+                        "FORERSI_HOST_TERMINAL": "wezterm",
+                        "WEZTERM_EXECUTABLE": str(fake_bin / "wezterm-gui.exe"),
+                        "PATH": str(fake_bin),
+                    },
+                    search_path=str(fake_bin),
+                )
+                if (
+                    resolve_linux_gpu_terminal("auto", search_path=str(fake_bin)) is None
+                    or win_notice is None
+                    or win_payload.get("host") != "current"
+                    or "--always-new-process" not in (win_payload.get("argv") or [])
+                    or win_payload.get("wt") is not None
+                    or win_payload.get("tmux") is not None
+                    or same_wezterm_notice is not None
+                ):
+                    raise AssertionError(
+                        f"Expected clean WezTerm handoff (`--always-new-process`, stripped mux/WT env, no same-host loop): notice={win_notice!r} payload={win_payload!r} same={same_wezterm_notice!r}"
+                    )
 
             # Cross-machine zero-ceremony folder copy relocation check (SQLite workspaces, dangling
             # `.git`, foreign-host transient marker/lock cleanup, and live in-run `$CODEX_HOME`
@@ -34972,9 +35291,6 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     )
                     from forersi.utils.process import process_create_time, read_stream_line
                     from forersi.workflow_runtimes import WorkflowRunner
-                    from forersi.workflow_runtimes.task_pool_workflow import (
-                        enqueue_coordinator_prompt,
-                    )
 
                     compact_ssh_cmd = remote_python_shell_command({"mode": "list"})
                     spaced_python_cmd = remote_python_shell_command(
@@ -35276,7 +35592,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                     write_private_text(stale_cached_file, '{"obsolete": true}\n')
                     local_kitty_flag = mirror.mirror_directory / "runtime" / ".client-kitty"
                     write_private_text(local_kitty_flag, "1\n")
-                    paused_live = await mirror.start(resume_remote=False)
+                    paused_live = await asyncio.wait_for(
+                        mirror.start(resume_remote=False), timeout=15.0
+                    )
                     try:
                         if stale_cached_file.exists() or not local_kitty_flag.is_file():
                             raise AssertionError(
@@ -35573,18 +35891,40 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             WorkflowRunner.stop_request_path(mirror.mirror_directory),
                             "pause\n",
                         )
-                        enqueue_coordinator_prompt(
-                            mirror.mirror_directory, "Steer root coordinator over SSH"
-                        )
-                        (
-                            mirror.mirror_directory / "subworkflows" / "sidecar-checker" / "runtime"
-                        ).mkdir(parents=True, exist_ok=True)
-                        enqueue_coordinator_prompt(
-                            mirror.mirror_directory / "subworkflows" / "sidecar-checker",
-                            "Steer subworkflow coordinator over SSH",
-                        )
                         mirror_record_file = mirror.mirror_directory / "runtime" / "workflow.json"
                         mirror_record = json.loads(mirror_record_file.read_text("utf-8"))
+                        ssh_attach_cmd = build_coordinator_attach_command(
+                            mirror.mirror_directory,
+                            fallback_session_name="migrated-session",
+                        )
+                        if (
+                            "--ssh-target" not in ssh_attach_cmd
+                            or "tester@gpu-host" not in ssh_attach_cmd
+                            or "--remote-session-dir" not in ssh_attach_cmd
+                            or str(imp_dir) not in ssh_attach_cmd
+                            or "--remote-python" not in ssh_attach_cmd
+                        ):
+                            raise AssertionError(
+                                f"Expected SSH mirror `build_coordinator_attach_command` with remote Python and session directory, got {ssh_attach_cmd!r} (record={mirror_record!r})"
+                            )
+                        prev_ssh_override = os.environ.pop("FORERSI_SSH_COMMAND", None)
+                        try:
+                            default_tty_ssh = build_interactive_ssh_invocation("tester@gpu-host")
+                            os.environ["FORERSI_SSH_COMMAND"] = "ssh -T -p 2222"
+                            upgraded_tty_ssh = build_interactive_ssh_invocation("tester@gpu-host")
+                        finally:
+                            if prev_ssh_override is None:
+                                os.environ.pop("FORERSI_SSH_COMMAND", None)
+                            else:
+                                os.environ["FORERSI_SSH_COMMAND"] = prev_ssh_override
+                        if (
+                            "-tt" not in default_tty_ssh
+                            or "-tt" not in upgraded_tty_ssh
+                            or "-T" in upgraded_tty_ssh
+                        ):
+                            raise AssertionError(
+                                f"Expected `build_interactive_ssh_invocation` to allocate TTY `-tt`, got {default_tty_ssh!r} / {upgraded_tty_ssh!r}"
+                            )
                         mirror_record["auto_resume_on_quota_reset"] = True
                         mirror_record["harness"] = "codex"
                         mirror_record["entry_model"] = "gpt-5.4"
@@ -35593,42 +35933,35 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         assert mirror.process is not None
                         ack_sequence: list[str] = []
                         seen_acks: set[str] = set()
-                        prompt_ack_count = 0
                         spurious_sqlite_deltas = 0
-                        while (
-                            not {"stop_request", "update_workflow_preferences"}.issubset(seen_acks)
-                            or prompt_ack_count < 2
-                        ):
-                            next_frame = await asyncio.wait_for(
-                                read_next_protocol_frame(
-                                    mirror.process, ssh_target="tester@gpu-host"
-                                ),
-                                timeout=5.0,
-                            )
-                            if next_frame.get("type") == "ack":
-                                ack_cmd = str(next_frame.get("cmd") or "")
-                                ack_sequence.append(ack_cmd)
-                                seen_acks.add(ack_cmd)
-                                if ack_cmd == "push_coordinator_prompts":
-                                    prompt_ack_count += 1
-                            elif next_frame.get("type") == "delta":
-                                frame_updates = next_frame.get("updates")
-                                if (
-                                    isinstance(frame_updates, dict)
-                                    and "explorations/lineage.sqlite3" in frame_updates
-                                ):
-                                    spurious_sqlite_deltas += 1
+                        async with asyncio.timeout(15.0):
+                            while not {"stop_request", "update_workflow_preferences"}.issubset(
+                                seen_acks
+                            ):
+                                next_frame = await asyncio.wait_for(
+                                    read_next_protocol_frame(
+                                        mirror.process, ssh_target="tester@gpu-host"
+                                    ),
+                                    timeout=5.0,
+                                )
+                                if next_frame.get("type") == "ack":
+                                    if next_frame.get("error"):
+                                        raise AssertionError(
+                                            f"Remote control ack returned error: {next_frame!r}"
+                                        )
+                                    ack_cmd = str(next_frame.get("cmd") or "")
+                                    ack_sequence.append(ack_cmd)
+                                    seen_acks.add(ack_cmd)
+                                elif next_frame.get("type") == "delta":
+                                    frame_updates = next_frame.get("updates")
+                                    if (
+                                        isinstance(frame_updates, dict)
+                                        and "explorations/lineage.sqlite3" in frame_updates
+                                    ):
+                                        spurious_sqlite_deltas += 1
                         remote_stop = WorkflowRunner.stop_request_path(imp_dir)
                         remote_wf_path = imp_dir / "runtime" / "workflow.json"
                         remote_record = json.loads(remote_wf_path.read_text("utf-8"))
-                        remote_root_prompts = imp_dir / "runtime" / ".coordinator-prompts.jsonl"
-                        remote_sub_prompts = (
-                            imp_dir
-                            / "subworkflows"
-                            / "sidecar-checker"
-                            / "runtime"
-                            / ".coordinator-prompts.jsonl"
-                        )
                         if (
                             spurious_sqlite_deltas != 0
                             or ack_sequence.index("update_workflow_preferences")
@@ -35639,15 +35972,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                             or remote_record.get("harness") != "codex"
                             or remote_record.get("entry_model") != "gpt-5.4"
                             or remote_wf_path.stat().st_mtime_ns != prior_remote_mtime_ns
-                            or not remote_root_prompts.is_file()
-                            or "Steer root coordinator over SSH"
-                            not in remote_root_prompts.read_text("utf-8")
-                            or not remote_sub_prompts.is_file()
-                            or "Steer subworkflow coordinator over SSH"
-                            not in remote_sub_prompts.read_text("utf-8")
                         ):
                             raise AssertionError(
-                                f"Expected local mirror controls, migrated harness, steering prompts & quota prefs to forward over SSH in mutation-before-lifecycle order preserving pause mtime (ack_sequence={ack_sequence!r}, spurious_sqlite={spurious_sqlite_deltas}, record={remote_record!r})."
+                                f"Expected local mirror controls, migrated harness & quota prefs to forward over SSH in mutation-before-lifecycle order preserving pause mtime (ack_sequence={ack_sequence!r}, spurious_sqlite={spurious_sqlite_deltas}, record={remote_record!r})."
                             )
                         remote_stop.unlink(missing_ok=True)
                         # Verify `stop_request` with `mode="finish"` on a paused remote session
@@ -35658,18 +35985,23 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         )
                         await mirror.forward_local_controls()
                         seen_finish_ack = False
-                        while not seen_finish_ack:
-                            finish_frame = await asyncio.wait_for(
-                                read_next_protocol_frame(
-                                    mirror.process, ssh_target="tester@gpu-host"
-                                ),
-                                timeout=20.0,
-                            )
-                            if (
-                                finish_frame.get("type") == "ack"
-                                and finish_frame.get("cmd") == "stop_request"
-                            ):
-                                seen_finish_ack = True
+                        async with asyncio.timeout(25.0):
+                            while not seen_finish_ack:
+                                finish_frame = await asyncio.wait_for(
+                                    read_next_protocol_frame(
+                                        mirror.process, ssh_target="tester@gpu-host"
+                                    ),
+                                    timeout=10.0,
+                                )
+                                if (
+                                    finish_frame.get("type") == "ack"
+                                    and finish_frame.get("cmd") == "stop_request"
+                                ):
+                                    if finish_frame.get("error"):
+                                        raise AssertionError(
+                                            f"Remote finish stop_request ack returned error: {finish_frame!r}"
+                                        )
+                                    seen_finish_ack = True
                         if not (imp_dir / "runtime" / "task" / "stop.json").is_file():
                             raise AssertionError(
                                 "Expected `stop_request` (`mode='finish'`) on a paused remote session to finalize `runtime/task/stop.json`."
@@ -35698,7 +36030,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         imp_name,
                         remote_output_dir=str(machine_b_outputs),
                     )
-                    is_dead_started = await dead_mirror.start(resume_remote=False)
+                    is_dead_started = await asyncio.wait_for(
+                        dead_mirror.start(resume_remote=False), timeout=15.0
+                    )
                     try:
                         dead_observed = WorkflowRunner.read_workflow_session(
                             dead_mirror.mirror_directory
@@ -35732,7 +36066,9 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                         imp_name,
                         remote_output_dir=str(machine_b_outputs),
                     )
-                    is_live_started = await live_mirror.start(resume_remote=False)
+                    is_live_started = await asyncio.wait_for(
+                        live_mirror.start(resume_remote=False), timeout=15.0
+                    )
                     try:
                         live_observed = WorkflowRunner.read_workflow_session(
                             live_mirror.mirror_directory
@@ -36301,6 +36637,37 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         app.action_set_chart_kind("milestones")
 
         write_private_text(kitty_marker, "1\n")
+        saved_comparable = app.comparable_groups
+        saved_baselines = app.baselines
+        try:
+            app.comparable_groups = {}
+            app.baselines = {}
+            app.redraw()
+            await pilot.pause()
+            if not app.charts_tab.display or app.charts_view.inline_charts_available():
+                raise AssertionError(
+                    "Expected `#charts-graph-tab` visible on Turn 0 when `.client-kitty == '1'` before measurements arrive."
+                )
+            await pilot.click("#charts-graph-tab")
+            await pilot.pause()
+            if app.charts_view.display or not app.query_one("#empty").display:
+                raise AssertionError(
+                    "Expected Turn-0 `Progress charts` tab to present `#empty` state before numeric measurements arrive."
+                )
+            saved_supports_charts = app.supports_progress_charts
+            try:
+                app.supports_progress_charts = False
+                app.redraw()
+                await pilot.pause()
+                if app.charts_tab.display or app.active_graph_mode == "charts":
+                    raise AssertionError(
+                        "Expected `#charts-graph-tab` omitted and `active_graph_mode` exited for chart-less workflows (`supports_progress_charts=False`)."
+                    )
+            finally:
+                app.supports_progress_charts = saved_supports_charts
+        finally:
+            app.comparable_groups = saved_comparable
+            app.baselines = saved_baselines
         await app.refresh_items()
         await pilot.pause()
         if not app.charts_tab.display:
@@ -40286,7 +40653,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         cold_wf = TaskDefaultWorkflow(WorkflowConfig(), cold_sess, cache_directory=cache)
         cold_wf.task.publish_task(rev2.task_submission)
         cold_wf.agent_scheduler.exhausted_harnesses["claude"] = "Cold-start 5h limit"
-        cold_wf.checker_sidecar = cold_wf.build_checker_sidecar("w1")
+        cold_wf.checker_sidecar = cold_wf.build_checker_sidecar()
         try:
             cold_sub = await cold_wf.checker_sidecar.ensure_started()
             if "claude" not in cold_sub.agent_scheduler.exhausted_harnesses:
@@ -43766,6 +44133,7 @@ async def verify_subworkflow_sidecar_execution_and_async_reparse(
 
     audited_candidates: list[tuple[Path, str]] = []
     watchdog_audits: list[tuple[Path, str]] = []
+    started_watchdog_coordinators: list[tuple[str, str]] = []
     knowledge_references_seen: list[Path] = []
 
     def configure_checker(child_workflow: BaseWorkflow) -> None:
@@ -43882,6 +44250,32 @@ async def verify_subworkflow_sidecar_execution_and_async_reparse(
 
         child_workflow.ensure_auditor_member = ensure_stub_auditor  # type: ignore[method-assign]
 
+        async def fake_start_coord(
+            coordinator_class: Any,
+            workspace_id: str,
+            *,
+            saved_coordinator_name: str | None = None,
+        ) -> Any:
+            del workspace_id
+            chosen_name = saved_coordinator_name or coordinator_class.role_name.lower()
+            stub_coord = coordinator_class(
+                chosen_name,
+                child_workflow.workgroups.global_workgroup,
+                child_workflow.default_agent_config,
+                workflow=child_workflow,
+            )
+            child_workflow.coordinator = stub_coord
+            child_workflow.workgroups.global_workgroup.saved_agent_names[
+                coordinator_class.role_name
+            ] = chosen_name
+            child_workflow.save_checkpoint()
+            started_watchdog_coordinators.append(
+                (child_workflow.session_directory.name, chosen_name)
+            )
+            return stub_coord
+
+        child_workflow.start_coordinator_or_standby = fake_start_coord  # type: ignore[method-assign]
+
     def configure_knowledge(child_workflow: BaseWorkflow) -> None:
         assert isinstance(child_workflow, forersi.SidecarKnowledgeWorkflow)
         knowledge_references_seen.extend(
@@ -43930,6 +44324,7 @@ async def verify_subworkflow_sidecar_execution_and_async_reparse(
         },
     )
 
+    parent_workflow.active_workspace_id = "ws-parent-live"
     async with parent_workflow.tool_mcp_host.serve():
         checker_result = await asyncio.wait_for(
             parent_workflow.run_subworkflow(
@@ -44002,6 +44397,11 @@ async def verify_subworkflow_sidecar_execution_and_async_reparse(
             assert isinstance(child_workflow, forersi.SidecarWatchdogWorkflow)
 
             async def fake_async_receive_markdown(coordinator_self: Any) -> None:
+                if (
+                    child_workflow.task.current_task is not None
+                    and not child_workflow.subworkflow_reparse_task
+                ):
+                    return
                 await asyncio.sleep(0.03)
                 if should_fault_markdown_intake:
                     coordinator_self.workflow.shutting_down = True
@@ -44053,7 +44453,34 @@ async def verify_subworkflow_sidecar_execution_and_async_reparse(
                 ),
                 timeout=15.0,
             )
+            watchdog_wave4_result = await asyncio.wait_for(
+                parent_workflow.run_subworkflow(
+                    "sidecar-watchdog",
+                    name="sidecar-watchdog",
+                    task="Run wave-3 async markdown oversight.",
+                    references=[parent_session_dir],
+                    resume=True,
+                    configure_workflow=configure_watchdog_async_markdown_wave,
+                ),
+                timeout=15.0,
+            )
+            if (
+                watchdog_wave4_result.state != WorkflowState.COMPLETED
+                or started_watchdog_coordinators
+                != [
+                    ("sidecar-watchdog", "coordinator"),
+                    ("sidecar-watchdog", "coordinator"),
+                    ("sidecar-watchdog", "coordinator"),
+                ]
+            ):
+                raise AssertionError(
+                    "Expected pre-published TaskSubmission waves to skip Coordinator while "
+                    "Markdown intake + resumed waves start/restore Coordinator: "
+                    f"{started_watchdog_coordinators!r}"
+                )
+            watchdog_audits.pop()
         finally:
+            parent_workflow.active_workspace_id = ""
             forersi.SidecarWatchdogWorkflow.coordinator_role_cls.receive_task = original_receive  # type: ignore[method-assign]
 
     if checker_result.state != WorkflowState.COMPLETED or audited_candidates != [
@@ -44168,8 +44595,8 @@ async def verify_task_default_subworkflow_async_reparse(
         child_workflow.agent_roles["Coordinator"].receive_task = fake_async_receive  # type: ignore[method-assign]
         original_build_checker = child_workflow.build_checker_sidecar
 
-        def configure_exploration_stub(workspace_id: str) -> Any:
-            checker_sidecar = original_build_checker(workspace_id)
+        def configure_exploration_stub() -> Any:
+            checker_sidecar = original_build_checker()
 
             async def fake_exploration_run() -> None:
                 current_rev = child_workflow.task.current_task
@@ -45394,7 +45821,6 @@ async def verify_tui_button_affordances_and_dark_contrast() -> None:
     from forersi.config import WorkflowConfig
     from forersi.ui.tui.work_progress.app import WorkProgressApp
     from forersi.ui.tui.work_progress.detail_widgets import format_action_button
-    from forersi.ui.tui.work_progress.inner_coordinator_console import InnerCoordinatorConsole
     from forersi.utils.paths import remove_directory_tree, write_private_text
     from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
     from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
@@ -45606,7 +46032,7 @@ async def verify_tui_button_affordances_and_dark_contrast() -> None:
                         )
 
             # Verify narrow 80-column `BudgetHarnessModal` stacks preset buttons with zero clipping
-            # and live `.client-light` flips `WorkProgressApp` + `EmptyBrandState` + `InnerCoordinatorConsole`.
+            # and live `.client-light` flips `WorkProgressApp` and `EmptyBrandState`.
             os.environ.pop("TEXTUAL_THEME", None)
             write_private_text(rt / ".client-light", "0\n")
             narrow_app = WorkProgressApp(sess)
@@ -45715,7 +46141,6 @@ async def verify_tui_button_affordances_and_dark_contrast() -> None:
             else:
                 os.environ["TEXTUAL_THEME"] = prev_theme
 
-            from forersi.config import ui_language_path
             from forersi.sessions.remote_mirror import LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
             from forersi.sessions.remote_responder import EXCLUDED_FILE_NAMES
 
@@ -45735,41 +46160,6 @@ async def verify_tui_button_affordances_and_dark_contrast() -> None:
                 raise AssertionError(
                     f"Expected 2-level nested sidecar to inherit root `.client-light`, got {resolve_tui_theme_config(nested_sidecar)!r}"
                 )
-
-            os.environ.pop("TEXTUAL_THEME", None)
-            for lang_code, expected_send, expected_fold in (
-                ("en", "[Send]", "[Expand all]"),
-                ("zh", "[发送]", "[展开详情]"),
-            ):
-                write_private_text(ui_language_path(), f"{lang_code}\n")
-                write_private_text(rt / ".client-light", "1\n" if lang_code == "zh" else "0\n")
-                con = InnerCoordinatorConsole(sess)
-                async with con.run_test(size=(90, 18)) as pilot:
-                    await pilot.pause()
-                    expected_con_theme = (
-                        "forersi-ansi-light" if lang_code == "zh" else "forersi-ansi-dark"
-                    )
-                    if con.theme != expected_con_theme:
-                        raise AssertionError(
-                            f"Expected `InnerCoordinatorConsole` theme {expected_con_theme!r}, got {con.theme!r}"
-                        )
-                    comp_inp = con.query_one("#composer-input", Input)
-                    comp_style = con.screen.get_style_at(comp_inp.region.x + 1, comp_inp.region.y)
-                    expected_rgb = (230, 235, 242) if lang_code == "zh" else (30, 36, 48)
-                    if (
-                        comp_style.bgcolor is None
-                        or comp_style.bgcolor.is_default
-                        or comp_style.bgcolor.triplet != expected_rgb
-                    ):
-                        raise AssertionError(
-                            f"Expected un-darkened ANSI `$surface` {expected_rgb} on disabled `#composer-input`, got {comp_style!r}"
-                        )
-                    send_lbl = str(con.query_one("#btn-send-prompt", Button).label)
-                    fold_lbl = str(con.query_one("#btn-toggle-folds", Button).label)
-                    if send_lbl != expected_send or fold_lbl != expected_fold:
-                        raise AssertionError(
-                            f"Expected {lang_code} console button labels ({expected_send!r}, {expected_fold!r}), got ({send_lbl!r}, {fold_lbl!r})"
-                        )
     finally:
         if prev_theme is None:
             os.environ.pop("TEXTUAL_THEME", None)

@@ -97,10 +97,12 @@ class AgentRuntime(ABC):
         """
         self.workgroup_name = workgroup_name
         self.agent_name = agent_name
+        self.inner_session_name: str | None = None
         self.pane_key = member_pane_key(workgroup_name, agent_name)
+        self.pane_label = f"{workgroup_name}/{agent_name}"
         self.terminal_session_name = workflow_directory.name
         # Native session pickers list conversations across workflows; prefix with session and workgroup.
-        self.session_display_name = f"{self.terminal_session_name}/{workgroup_name}/{agent_name}"
+        self.session_display_name = f"{workflow_directory.name}/{workgroup_name}/{agent_name}"
         self.workflow_directory = workflow_directory
         self.extra_directories: tuple[Path, ...] = tuple(
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
@@ -144,6 +146,30 @@ class AgentRuntime(ABC):
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
         self.config_restart_pending = False
+
+    def bind_terminal_scope(
+        self,
+        *,
+        terminal_session_name: str,
+        inner_session_name: str | None = None,
+    ) -> None:
+        """Scope this runtime's terminal server target and inner-session sidebar key/label."""
+        self.terminal_session_name = terminal_session_name
+        self.inner_session_name = inner_session_name
+        base_key = member_pane_key(self.workgroup_name, self.agent_name)
+        if inner_session_name:
+            self.pane_key = f"forersi.inner.{inner_session_name}.{base_key}"
+            self.pane_label = f"{inner_session_name}:{self.workgroup_name}/{self.agent_name}"
+            self.session_display_name = (
+                f"{terminal_session_name}/{inner_session_name}/"
+                f"{self.workgroup_name}/{self.agent_name}"
+            )
+        else:
+            self.pane_key = base_key
+            self.pane_label = f"{self.workgroup_name}/{self.agent_name}"
+            self.session_display_name = (
+                f"{terminal_session_name}/{self.workgroup_name}/{self.agent_name}"
+            )
 
     # -------------------------------------------------------------------------
     # Core workflow lifecycle (startup, turn dispatch, settlement, teardown)
@@ -225,7 +251,7 @@ class AgentRuntime(ABC):
                 else:
                     pane = await self.mount_dormant_pane(workspace_id, initial_state=initial_state)
                     self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                    if self.is_entry_pane:
+                    if self.is_entry_pane and self.inner_session_name is None:
                         await report_terminal_metadata(
                             self.terminal_session_name,
                             "workspace",
@@ -271,9 +297,10 @@ class AgentRuntime(ABC):
                     raise cancellation from error
                 raise
 
-            # Step 5: Focus the entry pane before waiting so workspace-trust or hook-review
+            # Step 5: Focus the root entry pane before waiting so workspace-trust or hook-review
             # dialogs are immediately visible to the human operator.
-            if focus_pane if focus_pane is not None else is_entry:
+            is_root_entry = is_entry and self.inner_session_name is None
+            if focus_pane if focus_pane is not None else is_root_entry:
                 rpc_focused = await call_terminal_rpc(
                     self.terminal_session_name,
                     "agent.focus",
@@ -1130,6 +1157,8 @@ class AgentRuntime(ABC):
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
         }
+        if self.inner_session_name:
+            pane_metadata["forersi_inner_session"] = self.inner_session_name
         model_name, effort_name = self.model_selection()
         model_label = normalize_transcript_model_label(model_name, effort_name)
         live_headless = (
@@ -1148,7 +1177,7 @@ class AgentRuntime(ABC):
             key=self.pane_key,
             working_directory=Path.cwd(),
             workspace_id=workspace_id,
-            label=f"{self.workgroup_name}/{self.agent_name}",
+            label=self.pane_label,
             tokens=pane_metadata,
             dormant=True,
             dormant_text=rendered,
@@ -1194,13 +1223,15 @@ class AgentRuntime(ABC):
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
         }
+        if self.inner_session_name:
+            pane_metadata["forersi_inner_session"] = self.inner_session_name
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
             working_directory=Path.cwd(),
             workspace_id=workspace_id,
             command=command,
-            label=f"{self.workgroup_name}/{self.agent_name}",
+            label=self.pane_label,
             tokens=pane_metadata,
             environment=self.launch_environment(),
         )
@@ -1249,7 +1280,7 @@ class AgentRuntime(ABC):
         self.pane_id, self.terminal_id = pane["pane_id"], target
         self.dormant = False
         self.headless_active = False
-        if is_entry:
+        if is_entry and self.inner_session_name is None:
             await report_terminal_metadata(
                 self.terminal_session_name,
                 "workspace",
@@ -1265,8 +1296,9 @@ class AgentRuntime(ABC):
     ) -> dict[str, object]:
         """Wait for the terminal server to confirm the native CLI in `pane` is interactive-ready."""
         target = pane["terminal_id"]
+        is_root_entry = is_entry and self.inner_session_name is None
         wait_params: dict[str, object] = {"target": target, "until_ready": True}
-        if not is_entry:
+        if not is_root_entry:
             wait_params["timeout_ms"] = self.TERMINAL_READY_TIMEOUT_MS
         rpc_res = await call_terminal_rpc(
             self.terminal_session_name,
@@ -1277,7 +1309,7 @@ class AgentRuntime(ABC):
             raw_agent = rpc_res.get("agent")
             agent: dict[str, object] = raw_agent if isinstance(raw_agent, dict) else {}
         else:
-            timeout = [] if is_entry else ["--timeout", str(self.TERMINAL_READY_TIMEOUT_MS)]
+            timeout = [] if is_root_entry else ["--timeout", str(self.TERMINAL_READY_TIMEOUT_MS)]
             result = await run_terminal(
                 ["agent", "wait", target, "--until-ready", *timeout],
                 self.terminal_session_name,

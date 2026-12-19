@@ -75,9 +75,9 @@ async def main(args: Sequence[str] | None = None) -> None:
         stop_inactive_session,
         stop_session,
     )
+    from forersi.ui.tui.host_terminal import maybe_handoff_to_gpu_terminal
     from forersi.ui.tui.tui_runner import (
         TuiRunner,
-        maybe_handoff_to_gpu_terminal,
         nested_forersi_blocked,
     )
     from forersi.workflow_runtimes.session_portability import (

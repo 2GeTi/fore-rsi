@@ -79,7 +79,6 @@ class AttachedCheckerSidecar:
     def __init__(
         self,
         parent: TaskPoolWorkflow,
-        workspace_id: str,
         *,
         parent_prompts_getter: Callable[[], Sequence[Path]] | None = None,
         conversation_records_getter: Callable[[], dict[str, tuple[str, tuple[Path, ...]]]]
@@ -88,7 +87,6 @@ class AttachedCheckerSidecar:
     ) -> None:
         """Bind `parent` task workflow hooks and initialize lazy concurrent sidecar state."""
         self.parent = parent
-        self.workspace_id = workspace_id
         self.parent_prompts_getter = parent_prompts_getter
         self.conversation_records_getter = conversation_records_getter
         self.validate_conclusion_fn = validate_conclusion_fn
@@ -617,7 +615,7 @@ class AttachedCheckerSidecar:
                             agent_class=CheckerAgent,
                             workgroup=group,
                             workflow=sub_wf,
-                            workspace_id="",
+                            workspace_id=sub_wf.active_workspace_id,
                             is_entry_agent=False,
                             saved_agent_name=saved_name,
                             preferred_exclude_family=prefer_exclude_family,

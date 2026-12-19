@@ -66,7 +66,6 @@ TRANSIENT_RELOCATED_RUNTIME_NAMES = frozenset(
         ".resume-request",
         ".stop-request",
         ".workflow-switch",
-        ".coordinator-prompts.jsonl",
         ".quota-auto-resume.json",
         ".host-guardian.json",
         ".host-crash-recovery.json",
@@ -569,7 +568,13 @@ def rebase_workflow_record_fields(
     )
     raw_state = str(record.get("state") or "")
     if is_ssh_mirror:
-        for process_key in ("pid", "process_created_at", "standby_pid", "standby_created_at"):
+        for process_key in (
+            "pid",
+            "process_created_at",
+            "standby_pid",
+            "standby_created_at",
+            "python_executable",
+        ):
             if process_key in record:
                 record.pop(process_key, None)
                 record_changed = True
@@ -578,7 +583,13 @@ def rebase_workflow_record_fields(
             record["state"] = WorkflowState.STOPPED.value
             record.setdefault("paused_at", original_mtime_ns / 1_000_000_000.0)
             record_changed = True
-        for process_key in ("pid", "process_created_at", "standby_pid", "standby_created_at"):
+        for process_key in (
+            "pid",
+            "process_created_at",
+            "standby_pid",
+            "standby_created_at",
+            "python_executable",
+        ):
             if process_key in record:
                 record.pop(process_key, None)
                 record_changed = True

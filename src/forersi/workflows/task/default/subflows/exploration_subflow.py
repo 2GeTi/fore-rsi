@@ -149,7 +149,7 @@ class ExplorationSubflow(ExplorerPoolBase):
         self.reclaim_lock = asyncio.Lock()
 
         if workflow.checker_sidecar is None:
-            workflow.checker_sidecar = workflow.build_checker_sidecar(workspace_id)
+            workflow.checker_sidecar = workflow.build_checker_sidecar()
         workflow.agent_scheduler.on_capacity_change = self.publish_explorer_slots
 
     async def run(self) -> None:

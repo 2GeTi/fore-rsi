@@ -233,11 +233,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 f"'forersi delete --session {session_directory.name}' or choose a new session name."
             ) from error
 
-    def build_checker_sidecar(self, workspace_id: str) -> AttachedCheckerSidecar:
+    def build_checker_sidecar(self) -> AttachedCheckerSidecar:
         """Instantiate the resident `AttachedCheckerSidecar` bound to this session's hooks."""
         return AttachedCheckerSidecar(
             self,
-            workspace_id,
             parent_prompts_getter=self.active_prompts_dirs,
             conversation_records_getter=self.conversation_records,
             validate_conclusion_fn=lambda *, item, publish, is_finish, approved, adopted_conditions, conclusion: (
@@ -302,7 +301,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     `Watchdog`, `relay_task_revisions`, and `publish_task_reports`
                 --> [finally] pause clock, cancel workers, and `finalize_progress`
         """
-        self.checker_sidecar = self.build_checker_sidecar(workspace_id)
+        self.checker_sidecar = self.build_checker_sidecar()
         self.exploration = ExplorationSubflow(self, workspace_id)
         self.experiments = ExperimentSubflow(self, workspace_id)
         self.subflows_restored = not self.resume
@@ -317,6 +316,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
         needs_operator_update = (
             bool(workspace_id)
+            and self.subworkflow_pane_prefix is None
             and self.resume
             and (self.task.recorded_stop is not None or self.prior_state == WorkflowState.COMPLETED)
         )
@@ -398,9 +398,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                                     self.relay_task_revisions(start_revision)
                                 ),
                                 self.subflow_tasks.create_task(self.experiments.run()),
-                                self.subflow_tasks.create_task(
-                                    run_attached_watchdog_sidecar(self, workspace_id)
-                                ),
+                                self.subflow_tasks.create_task(run_attached_watchdog_sidecar(self)),
                                 self.subflow_tasks.create_task(self.publish_task_reports()),
                                 *(self.subflow_tasks.create_task(coro) for coro in extra_workers),
                             )

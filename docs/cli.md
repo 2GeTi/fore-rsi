@@ -302,3 +302,5 @@ Reusable assets shared across branches and sessions live under `--cache-dir` (de
 ### User configuration and state
 
 Static user configuration lives in `~/.config/forersi/` (`$XDG_CONFIG_HOME/forersi` when set, or `%APPDATA%\forersi` on Windows), including `config.toml` (terminal settings), `pricing.toml` (optional per-model USD rate overrides), and `ui-language`. Runtime user state for both Python and `forersi-terminal` (`sessions.sqlite3`, `session-locks/`, and `sessions/<session>/` terminal sockets, snapshots, and logs) is unified under `~/.local/state/forersi/` (`$XDG_STATE_HOME/forersi` when set, or `%LOCALAPPDATA%\forersi` on Windows).
+
+When opening an interactive local desktop workspace from a terminal without inline Kitty PNG graphics, ForeRSI automatically launches an installed GPU terminal (`ForeRSI.app` wrapping `Ghostty.app`, `kitty.app`, or `WezTerm.app` on macOS; `ghostty`, `kitty`, or `wezterm` on Linux desktop; `wezterm-gui.exe` on Windows). Set `FORERSI_HOST_TERMINAL` to `ghostty`, `kitty`, `wezterm`, `iterm` on macOS, or `current` to stay in the calling terminal (`auto` by default).

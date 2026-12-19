@@ -539,6 +539,9 @@ pub struct PaneInfo {
     /// Set only in pane.ensure replies when this request created the terminal.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub created: bool,
+    /// True when this pane is reconciled in zero-PTY dormant mode without a live child PTY.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub dormant: bool,
     pub workspace_id: String,
     pub tab_id: String,
     pub focused: bool,

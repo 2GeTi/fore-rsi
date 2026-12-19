@@ -189,6 +189,7 @@ class BaseWorkflow(ABC):
     # Opening a saved session runs `run_workflow` in standby only when the workflow keeps its
     # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
     supports_standby: ClassVar[bool] = False
+    supports_progress_charts: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
 
     def __init__(
@@ -228,6 +229,9 @@ class BaseWorkflow(ABC):
             default_elastic_slots=config.elastic_slots,
         )
         self.workgroups: Workgroups = Workgroups(self)
+        self.terminal_session_name: str = self.session_directory.name
+        self.subworkflow_pane_prefix: str | None = None
+        self.active_workspace_id: str = ""
         self.resume = False
         self.subworkflow_reparse_task = False
         self.standby = False
@@ -261,6 +265,10 @@ class BaseWorkflow(ABC):
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
+
+    def has_progress_charts(self) -> bool:
+        """Return whether this workflow produces or proxies numeric benchmark progress charts."""
+        return self.supports_progress_charts
 
     def save_checkpoint(self) -> None:
         """Persist workflow-specific checkpoint state to disk (overridden by stateful subclasses)."""
@@ -355,7 +363,7 @@ class BaseWorkflow(ABC):
         self.standby_last_client_check = now
         from forersi.utils.terminal import terminal_attached_clients
 
-        attached = await terminal_attached_clients(self.session_directory.name)
+        attached = await terminal_attached_clients(self.terminal_session_name)
         if attached is None:
             return self.standby_saw_terminal_server
         self.standby_saw_terminal_server = True
@@ -1485,10 +1493,11 @@ class BaseWorkflow(ABC):
         resume: bool | None = None,
         configure_workflow: Callable[[BaseWorkflow], None] | None = None,
     ) -> SubworkflowResult:
-        """Execute or resume a subordinate workflow headless under `<session>/subworkflows/<name>/`.
+        """Execute or resume a subordinate workflow under `<session>/subworkflows/<name>/`.
 
-        Shares this session's loopback `ToolMcpHost` and `SharedCache`, rolls token/USD spend up
-        into this session (and `node_id` when supplied) for unified cost accounting and budget
+        Shares this session's loopback `ToolMcpHost` and `SharedCache` (plus the active terminal
+        workspace under `forersi.inner.<name>.*` for 1st-level subworkflows), rolls token/USD spend
+        up into this session (and `node_id` when supplied) for unified cost accounting and budget
         enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
         displays the run directly with 1-click drill-down.
         """
@@ -1601,7 +1610,13 @@ class BaseWorkflow(ABC):
             else self.parent_active_work_target
         )
         try:
-            final_state = await runner.run("")
+            child_workspace_id = (
+                self.active_workspace_id if self.subworkflow_pane_prefix is None else ""
+            )
+            if child_workspace_id:
+                runner.workflow.terminal_session_name = self.terminal_session_name
+                runner.workflow.subworkflow_pane_prefix = sub_name
+            final_state = await runner.run(child_workspace_id)
         except asyncio.CancelledError:
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
@@ -1657,6 +1672,7 @@ class BaseWorkflow(ABC):
         """
         outcome: WorkflowState | None = None
         failed = False
+        self.active_workspace_id = workspace_id
         if not self.standby:
             with suppress(OSError):
                 self.cache_directory.mkdir(parents=True, exist_ok=True)
@@ -1740,7 +1756,7 @@ class BaseWorkflow(ABC):
         """Keep agent entries visible in the left sidebar as read-only transcripts after live panes close."""
         if not workspace_id:
             return
-        session_name = self.session_directory.name
+        session_name = self.terminal_session_name
         try:
             from forersi.agent_runtimes.saved_transcript import (
                 discover_saved_members,
@@ -1765,6 +1781,7 @@ class BaseWorkflow(ABC):
                 workspace_id,
                 paused_members=paused_set,
                 role_configs=self.saved_standby_role_configs(),
+                inner_session_name=self.subworkflow_pane_prefix,
             )
         except Exception as exc:
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)
