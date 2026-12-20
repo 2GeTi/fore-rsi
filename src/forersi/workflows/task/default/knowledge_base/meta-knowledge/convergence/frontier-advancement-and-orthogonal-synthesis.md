@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Advance Leading Frontier Nodes and Synthesize Orthogonal Gains
 
-Structure parallel exploration as a cumulative directed acyclic graph (DAG) rather than disconnected single-step trials from baseline `#0`. Branch new directions from the strongest compatible `mature` node on the frontier, and proactively combine orthogonal `mature` improvements into unified child nodes so independent wins compound and hidden interactions surface early.
+Structure parallel exploration as a cumulative directed acyclic graph (DAG) rather than disconnected single-step trials from baseline `#0`. Merge compatible proven improvements on top of the strongest compatible `mature` trunk so independent wins compound early, while keeping `#0`, earlier clean ancestors, and under-explored nodes open for distinct representations or architectures.
 
 ## Motivation
 
@@ -20,10 +20,10 @@ Once a `mature` node improves a dominant component, the system's bottleneck prof
 Parallel workgroups should orthogonalize by hypothesis, operating regime, or cohesive pipeline stage—never by slicing a codebase into tiny peripheral files:
 
 - Multiple workgroups may attack the same dominant bottleneck (`f >= 20%`) simultaneously when testing genuinely distinct mechanisms, algorithmic trade-offs, or cross-stage designs; retreating to a `<2-3%` peripheral module just to avoid file overlap wastes compute and fragments the codebase.
-- Default to the strongest compatible `mature` branch when investigating or optimizing a complementary stage.
-- Bank verified component or architectural stepping stones (`adopted_conditions=[]`) into `mature` immediately when a branch builds a clean higher-ceiling subsystem, component solver, or fast-evaluation foundation before every sibling component is combined to surpass the composite global score—keeping its checkout alive in `workspaces/` without overwriting `best_value` so multi-parent synthesis can combine component breakthroughs cleanly.
-- Consolidate compatible diverged `mature` branches (both metric leaders and `adopted_conditions=[]` foundation stepping stones) in a multi-parent synthesis (`parent_exploration_ids` listing all merged parents) promptly rather than letting isolated leaves multiply indefinitely.
-- Return to baseline `#0` (or an earlier ancestor) only when cleanly isolating an alternative mechanism that directly conflicts with changes on the current frontier leader, or when diagnosing an unexpected regression introduced along a branch.
+- Default to the strongest compatible `mature` branch when optimizing a complementary stage or merging proven component gains; you may also branch from any reconstructible `retired` plateau/stepping-stone branch or immutable `--reference` snapshot as `parent_exploration_ids[0]`.
+- Bank verified component or architectural stepping stones (`adopted_conditions=[]`) into `mature` when a branch builds a clean higher-ceiling subsystem, component solver, or fast-evaluation foundation before surpassing the composite global score.
+- Consolidate compatible diverged `mature` branches (metric leaders and `adopted_conditions=[]` stepping stones) promptly via multi-parent synthesis (`parent_exploration_ids` listing all merged parents).
+- Branch directly from `#0`, an earlier clean ancestor, or an under-explored `mature`/`retired` node whenever testing an alternative representation, algorithm, or architecture (especially when the leading trunk is already crowded with attempts that did not move primary metrics); never treat single-trunk merging as a blanket ban on alternative-representation forks.
 
 ## Practice
 

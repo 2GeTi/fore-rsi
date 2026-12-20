@@ -1226,6 +1226,7 @@ mod tests {
         crate::api::schema::PaneInfo {
             managed_key: None,
             created: false,
+            dormant: false,
             pane_id: pane_id.into(),
             terminal_id: "term_1".into(),
             workspace_id: "ws_1".into(),

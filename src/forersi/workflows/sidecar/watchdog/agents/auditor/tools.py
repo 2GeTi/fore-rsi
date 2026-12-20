@@ -224,7 +224,7 @@ class WatchdogAuditDecision(BaseModel):
     action: WatchdogAction = Field(
         description=(
             "`'observe'` to publish the review directly without waking `Checker` (including peer "
-            "`nudges` and companion `requested_directions`); `'intervene'` whenever staging edits "
+            "`nudges` and attached-mode `requested_directions`); `'intervene'` whenever staging edits "
             "under `<staging_root>/{shared,knowledge_base}/`, invalidating measurements, demoting "
             "tainted `mature` nodes, cancelling queued experiments, or rebalancing quotas/resources "
             "so blind `Checker` verifies them before commit."
@@ -501,20 +501,36 @@ def commit_watchdog_audit(
             "Standalone `sidecar-watchdog` operates over saved/external session files and supports "
             "staged `shared/` & `knowledge_base/` edits, `invalidate_measurements`, "
             "`demote_mature_nodes`, and `nudges`; live queue cancellation, quota rebalancing, and "
-            "`requested_directions` require companion mode."
+            "`requested_directions` require attached subworkflow mode."
         )
 
-    if parent is not None and has_rebalance:
-        validator = getattr(parent, "validate_watchdog_rebalance_inputs", None)
-        if callable(validator):
-            try:
-                validator(
-                    role_quotas=decision.role_quotas,
-                    role_allocations=decision.role_allocations,
-                    experiment_resource_units=decision.experiment_resource_units,
+    if parent is not None:
+        if decision.cancel_queued_experiments and getattr(parent, "experiments", None) is None:
+            raise ToolError(
+                "Attached parent workflow does not manage an `experiments` queue "
+                "(`cancel_queued_experiments` is unsupported)."
+            )
+        if clean_directions and getattr(parent, "exploration", None) is None:
+            raise ToolError(
+                "Attached parent workflow does not manage an `exploration` queue "
+                "(`requested_directions` is unsupported; deliver guidance via `nudges` instead)."
+            )
+        if has_rebalance:
+            rebalance_hook = getattr(parent, "apply_watchdog_rebalance", None)
+            if not callable(rebalance_hook):
+                raise ToolError(
+                    "Attached parent workflow does not support live Watchdog quota or resource rebalancing."
                 )
-            except ValueError as error:
-                raise ToolError(str(error)) from error
+            validator = getattr(parent, "validate_watchdog_rebalance_inputs", None)
+            if callable(validator):
+                try:
+                    validator(
+                        role_quotas=decision.role_quotas,
+                        role_allocations=decision.role_allocations,
+                        experiment_resource_units=decision.experiment_resource_units,
+                    )
+                except ValueError as error:
+                    raise ToolError(str(error)) from error
 
     draft_path = auditor.current_draft_report_path
     if draft_path is not None and (not draft_path.is_file() or draft_path.stat().st_size == 0):
@@ -553,7 +569,7 @@ def reject_disallowed_declared_paths(
     target_dir: Path | None = None,
     staging_root: Path | None = None,
 ) -> None:
-    """Reject `.workflow-switch` (Layer-2 owned) and `workspaces/` (Explorer owned) edits."""
+    """Reject `.workflow-switch` (Workflow-layer owned) and `workspaces/` (working-role owned) edits."""
     resolved_bases = tuple(
         base.expanduser().resolve() for base in (staging_root, target_dir) if base is not None
     )
@@ -563,9 +579,10 @@ def reject_disallowed_declared_paths(
             continue
         if ".workflow-switch" in normalized:
             raise ToolError(
-                "Watchdog does not write `runtime/.workflow-switch`: Layer-2 `rsi-default` "
-                "exclusively owns workflow code changes and live switches. Record workflow "
-                "improvement recommendations in your review report instead."
+                "Watchdog repairs single-session state and does not write "
+                "`runtime/.workflow-switch`: Workflow-layer `rsi-default` exclusively owns "
+                "reusable workflow code changes and live switches. Record workflow improvement "
+                "recommendations in your review report instead."
             )
         candidate = Path(normalized)
         rel_parts: tuple[str, ...] = candidate.parts
@@ -577,9 +594,9 @@ def reject_disallowed_declared_paths(
                     break
         if "workspaces" in rel_parts:
             raise ToolError(
-                f"Watchdog cannot edit candidate workspace path `{raw_path}` directly: Explorers "
-                "own candidate workspaces. Steer Explorers via `nudges`/`requested_directions` or "
-                "demote/invalidate broken nodes instead."
+                f"Watchdog cannot edit candidate workspace path `{raw_path}` directly: the target "
+                "session's working roles own candidate workspaces. Steer them via "
+                "`nudges`/`requested_directions` or demote/invalidate broken nodes instead."
             )
 
 

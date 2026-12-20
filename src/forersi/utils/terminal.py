@@ -27,6 +27,7 @@ __all__ = [
     "call_terminal_rpc",
     "can_subscribe_terminal_events",
     "ensure_terminal_pane",
+    "list_terminal_panes",
     "report_terminal_metadata",
     "run_terminal",
     "subscribe_terminal_events",
@@ -193,6 +194,23 @@ async def subscribe_terminal_events(
                 yield parsed
     finally:
         await conn.close()
+
+
+async def list_terminal_panes(session: str) -> list[dict[str, object]] | None:
+    """Return `pane.list` entries across POSIX socket RPC and Windows CLI fallback, or `None` if stopped."""
+    result = await call_terminal_rpc(session, "pane.list", {})
+    if result is None:
+        try:
+            proc = await run_terminal(["pane", "list"], session, capture_output=True)
+            parsed = json.loads(proc.stdout)
+            raw_result = parsed.get("result") if isinstance(parsed, dict) else None
+            result = raw_result if isinstance(raw_result, dict) else None
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            return None
+    raw_panes = result.get("panes") if isinstance(result, dict) else None
+    if not isinstance(raw_panes, list):
+        return None
+    return [entry for entry in raw_panes if isinstance(entry, dict)]
 
 
 async def terminal_session_snapshot(session: str) -> dict[str, object] | None:

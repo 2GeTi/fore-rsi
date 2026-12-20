@@ -3,205 +3,228 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# ForeRSI 用户指南
+# 用户指南
 
 [English](guide.md) | 简体中文
 
-本指南介绍如何选择任务工作流与 RSI 工作流、编写任务说明、配置各 Agent 后端、在运行中调控团队，以及查看工作进展页（`Work progress`）与汇总报告 `report.md`。安装与首次启动见[快速开始](../README_zh.md#快速开始)；完整命令语法、退出码与目录结构见 [CLI 参考](cli_zh.md)。
+本指南说明如何在 ForeRSI 的三层工作流之间做选择、编写任务文件、配置后端认证与额度预算、在运行中调控团队，以及查看 `Work progress` 与 `report.md`。
 
-## 选择工作流：任务工作流与 RSI 工作流
+- 初次安装与示例试跑：见[快速开始](../README_zh.md#快速开始)
+- 命令语法、参数默认值、退出码与目录结构：见 [CLI 参考](cli_zh.md)
+- 自定义工作流、多角色流水线与内置步骤细节：见[工作流手册](workflows_zh.md)
 
-启动会话前，通过 `--workflow` 选择匹配目标的工作流类别（完整机制见[工作流架构与自定义扩展](workflows_zh.md)）：
+## 选择工作流
 
-- 任务工作流（求解具体业务或研究课题）：由 `Coordinator`、`Explorer`、`Experimenter` 及伴随 `Checker`、`Watchdog` 子工作流协同在目标代码库上并行探索与实验验证。通用课题使用默认的 `--workflow task-default`，大模型推理定制使用 `--workflow task-inference`，也可传入 `--workflow <dir>` 加载自定义或演进产出的任务工作流目录。
-- RSI 工作流（构建与演进任务工作流本身）：使用 `--workflow rsi-default`，由 `Coordinator`、`Supervisor`、`Checker` 将某个任务工作流目录作为起始 `#0` 代码库，复盘真实运行轨迹、消除流程瓶颈，并在真实任务会话上验收产出可复用的新工作流目录。
-- 仓库维护工作流（整理重构仓库与四遍 PR 审查）：使用 `--workflow forersi-maintain`（与 `.agents/skills/forersi-maintain/SKILL.md` 一一对应；在 `fore-rsi` 仓库内使用 Antigravity、Codex、Claude Code、Pi 开发维护时首轮默认启用该规范），在隔离 Git worktree 中通过 `scripts/verify_local.py` 本地验证与完整模块盲审。
-- 伴随子工作流（独立审查、巡检与知识编纂）：`sidecar-checker` 与 `sidecar-watchdog` 在任务工作流内自动挂载，也可配合 `--reference <session>` 独立运行；`--workflow sidecar-knowledge` 用于离线编纂或合流正式 `knowledge_base/`。
+ForeRSI 将自主改进拆为三个层次，并提供可独立运行或挂载为子工作流的通用 Sidecar。
+
+| 目标 | 内置工作流 | 典型场景 |
+| --- | --- | --- |
+| 解决具体工程或研究任务 | `task-default`、`task-inference` | 优化代码、算法模型、评测基准或推理吞吐 |
+| 改进工作流包自身 | `rsi-default` | 基于真实任务运行记录定位并修改工作流代码与提示词瓶颈 |
+| 维护 ForeRSI 本身 | `forersi-maintain` | 改进 ForeRSI 运行时、CLI、TUI、内置终端、工作流或文档 |
+| 独立复核、巡检或整理知识 | `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 检查节点变更、诊断并修复运行中会话或整理知识库 |
+
+大多数代码优化、算法竞赛与评测调优任务优先选用 `task-default`。若目标涉及大模型推理延迟、并发吞吐或显存利用率等需先摸底硬件与服务的场景，选用 `task-inference`。
+
+启动内置推理优化工作流运行任务文件：
+
+```bash
+forersi --session vllm-opt \
+  --workflow task-inference \
+  --task tasks/inference/sglang-throughput_zh.md
+```
+
+命令会创建名为 `vllm-opt` 的会话，先摸底环境再开展迭代，产物保存在 `outputs/vllm-opt/`。
+
+使用 `rsi-default` 改进指定工作流包：
+
+```bash
+forersi --session refine-task-flow \
+  --workflow rsi-default \
+  --task tasks/rsi-default/rsi-inference_zh.md
+```
+
+ForeRSI 会在真实内层任务试跑中验证改版效果，并将候选工作流目录保存在 `outputs/refine-task-flow/workspaces/`。
 
 ## 编写任务说明
 
-你可以在启动后直接在 Coordinator 对话窗格里口述任务，也可以用 `--task FILE` 传入 Markdown 任务文件。把优化目标、固定约束和可复现的评测命令写清楚，团队就能直接建立初始基线 `#0` 并开展可对比的迭代。
+省略 `--task` 可直接在 Coordinator 对话框输入需求。对于耗时较长的任务，建议把目标、约束、预算和评测命令写进 Markdown 文件并通过 `--task path/to/task.md` 传入，便于团队持续执行与复盘。
 
-| 要素 | 建议写明的内容 |
-| --- | --- |
-| 目标与指标 | 目标系统或模型、量化指标、优化方向（越高越好或越低越好）及评测工况 |
-| 固定约束 | 所有方案必须遵守的前提，例如模型权重、数值精度、接口兼容性或部署资源上限 |
-| 实验资源 | 可用硬件或集群容量、可并发分配的设备槽位，以及实验结束后的清理核验要求 |
-| 评测方式 | 基线 `#0` 与完整验收使用的参考命令、数据集、随机种子、预热方式及质量检查项，以及可选的快速验证手段（Experimenter 会在开局搭建宿主机共享环境、持久化缓存与快速初筛/探针脚本，并在后续轮次遇到更深层瓶颈或评测耗时上升时持续演进 `shared/` 评测工具） |
-| 团队与预算 | 各角色并发配额（`Explorer`、`Checker`、`Experimenter`，以及默认每 30 分钟巡检一次的 `Watchdog`）、可选后端（`harness`）、模型、推理强度、单成员并发子代理上限（`max_subagents`，默认 `5`）、时间/Token/美元预算及全任务停止条件 |
+```markdown
+# 降低表格数据五折交叉验证 RMSE
 
-### 最小任务模板
+## 优化目标
+基于 data/train.csv 开展特征工程与梯度提升树调优，降低五折交叉验证 RMSE，不要读取或使用测试集标签。
 
-将下面内容保存为 `task.md`，按你的项目修改命令与资源范围，再执行 `forersi --session my-task --task task.md` 即可启动：
+## 约束与预算
+- 仅使用 CPU，最多 8 线程，单次评测耗时控制在 120 秒以内
+- 停止条件：保留折交叉验证 RMSE <= 0.115
+- 全局预算：活跃运行时长上限 2 小时，总 API 预估花费上限 $30
+- 分后端上限：claude 累计费用达到 $15 后自动切向 codex 继续跑
 
-````markdown
-# 优化服务吞吐与请求延迟
+## 团队分工
+- Explorer：1 名 claude (claude-opus-4-6, medium)，1 名 codex (gpt-5.3-codex, medium)
+- Experimenter：1 名，codex (gpt-5.3-codex, medium)
+- Checker：1 名，pi (deepseek-chat, medium)
+- Watchdog：1 名，codex (gpt-5.4-mini, low)
 
-## 目标与约束
+## 评测命令
+评测结果写入节点对应的 ARTIFACTS_DIR 目录：
 
-- 目标对象：当前仓库中的服务端实现，保持现有接口返回格式与单元测试全部通过。
-- 优化指标：在请求并发 16 下提高吞吐量（req/s，越高越好），降低 P95 延迟（ms，越低越好）。
-- 固定约束：不修改外部协议格式，不关闭请求参数校验。
-- 时间预算：总计 4 小时。
-
-## Agent 团队
-
-2 个 Explorer、1 个 Checker、1 个 Experimenter 与 1 个 Watchdog。
-
-## 实验资源
-
-- 在本机使用 18000-18010 端口范围运行压测，同一时间只运行一个候选服务实例。
-- 每次实验结束前停止候选服务进程，并确认端口已释放。
-
-## 基线与评测命令
-
-为每个候选方案准备独立的 Git worktree，先测量未修改基线 `#0` 再评估改动：
-
-```bash
-pytest -q
-python benchmarks/run_load.py --concurrency 16 --requests 200 --seed 0
-```
-````
-
-大模型推理优化的完整示例见[示例任务](../tasks/README_zh.md)。
-
-## 选择 Agent 后端
-
-新建会话时通过 `--harness` 选择默认 Agent CLI（供入口 Coordinator 以及未单独指定后端的角色使用），并可指定入口模型和推理强度：
-
-```bash
-forersi --session my-task --harness claude --model sonnet --effort high
+python eval.py --output-dir "$ARTIFACTS_DIR"
 ```
 
-同一个会话里，不同角色甚至同一角色的不同并发槽位都可以混搭不同后端（`pi`、`codex`、`claude`、`agy`）。启动前，ForeRSI 会检查所需 CLI 是否已安装；缺失时自动调用官方用户级安装器，并在当前终端引导登录。团队在任务中用到其他后端时，系统也会在采纳任务前自动准备对应 CLI 并校验凭据。进入运行后，ForeRSI 会统一关闭各后端的交互式提问弹窗和计划审批拦截，避免无人值守流程卡住。
+编写任务时注意以下四点，能减少返工与评审阻塞：
 
-| `--harness` | 原生 CLI | 支持的登录与认证方式 | 说明 |
+- 合理配置团队规模：通常设置 2 到 4 名 Explorer 并行探索不同方向，搭配 1 名 Experimenter 统一调度实验资源和 1 名 Checker 把关即可，过多并发反而增加排队争抢。Coordinator 的后端与模型通过启动命令的 `--harness`、`--model`、`--effort` 指定，`## 团队分工` 用于分配其余执行、实验、审查和巡检角色。
+- 跨模型家族核验：让 Checker 使用与 Explorer 不同的模型家族，更容易独立发现代码缺陷与评测偏差。
+- 区分停机条件与资源预算：只有代表最终达标的科学指标才写进停止条件；时间、Token 和费用上限写在预算里，后续加预算时无需改动任务目标。
+- 隔离评测产物：将预测结果、日志与临时文件统一写到 `$ARTIFACTS_DIR`，不要污染节点源码目录。
+
+运行内置示例任务可直接观察完整协作效果：
+
+```bash
+forersi --session house-prices \
+  --workflow task-default \
+  --task house-prices-cpu_zh
+```
+
+## 配置 Agent 后端
+
+ForeRSI 原生支持 `pi`、`codex`、`claude` 与 `agy` 四个 CLI 后端。未在任务中按角色单独指定时，所有角色默认使用 `--harness` 指定的后端。
+
+### 首次登录与无头环境凭据
+
+在前景终端启动 `forersi` 时，未登录的后端会引导你登录。在远程服务器或后台 `--detach` 模式运行前，可提前配置环境变量或凭据目录。
+
+| 后端 | 前景交互登录方式 | 无头环境常用凭据变量 | 配置目录覆盖变量 |
 | --- | --- | --- | --- |
-| `pi`（默认） | Pi (`pi`) | 通过 `pi auth login` 登录订阅账号或配置 API Key | 读取 `PI_CODING_AGENT_DIR` 或 `~/.pi/agent`，不改动个人默认配置 |
-| `codex` | OpenAI Codex (`codex`) | ChatGPT 浏览器登录、设备码登录、OpenAI API Key 或自定义 `model_provider` | 复用已有 Codex 配置；项目 hook 变更时按原生提示确认 |
-| `claude` | Claude Code (`claude`) | Claude 订阅（`--claudeai`）、Anthropic Console（`--console`）或云厂商配置 | 可通过 `FORERSI_CLAUDE_EXECUTABLE` 指定自定义启动脚本 |
-| `agy` | Google Antigravity (`agy`) | Google / Gemini Enterprise 登录、`GEMINI_API_KEY` 或 ADC（`AGY_ADC_AUTH=true`） | 兼容 `antigravity` 别名；首次目录信任确认直接在 Coordinator 窗格内完成 |
+| `pi` | 内置供应商选择界面 | `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `codex` | 浏览器登录、设备码或 API Key | `OPENAI_API_KEY` 或先执行 `codex login --with-api-key` | `CODEX_HOME` |
+| `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
+| `agy` | Antigravity 登录或 `GEMINI_API_KEY` | `GEMINI_API_KEY`，或启用 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 默认用户配置目录 |
 
-### 各后端说明
+以 `codex` 作为默认后端启动混合团队任务（具体按角色混用 `claude` / `pi` 的分工写在任务文件或首条消息中）：
 
-- Pi（`--harness pi`）：未检测到可用凭据，或 `--model` 对应的提供商尚未登录时，启动前会自动打开 Pi 提供商列表并运行 `pi auth login`。
-- Codex（`--harness codex`）：沿用本机已有 Codex 配置与 hook 授权记录；遇到新增或改动的项目 hook 时在原生界面确认即可。若自定义 `model_provider` 依赖某个环境变量（`env_key`）但当前未设置，启动前会直接提示缺失的变量名。
-- Claude Code（`--harness claude`）：默认调用 `claude`；如需改用转发参数的封装脚本，将 `FORERSI_CLAUDE_EXECUTABLE` 设为命令名或绝对路径。工作流消息直接注入会话，不占用底部输入框。若在某个 Claude Code 窗格按 `Esc` 手动打断了当前回合，向该窗格发一条消息即可恢复自动派工。
-- Antigravity（`--harness agy`）：默认复用已登录的 Google 或 Gemini Enterprise 账号，未登录时执行 `agy acp --login`；也可设置 `GEMINI_API_KEY`，或开启 `AGY_ADC_AUTH=true` 使用 [Google Cloud 应用默认凭据](https://antigravity.google/docs/install/#application-default-credentials-adc)（未配置时会引导执行 `gcloud auth application-default login`）。后台未聚焦回合以无头模式运行，点击切换到成员窗格时按需切回原生 `agy` 交互界面。
+```bash
+forersi --session mixed-team \
+  --harness codex \
+  --task path/to/task.md
+```
 
-### 上下文窗口与自动压缩
+若本机 `claude` 命令放在包装脚本或自定义路径里而不在 `PATH` 中，可先指定可执行路径：
 
-ForeRSI 默认按 500K token 为各成员配置上下文窗口（可通过 `agent_team.context_window_tokens` 修改），并在用量达到有效窗口 80%（`agent_team.auto_compact_percent`）时自动把早期历史压缩为摘要：
+```bash
+export FORERSI_CLAUDE_EXECUTABLE="$HOME/.local/bin/claude-work"
+forersi --session work --harness claude
+```
 
-- Pi：自动识别各模型的上下文上限，在默认 500K 目标内设置窗口并按 80% 阈值压缩，不改写个人配置文件；若你在 `models.json` 里显式指定了窗口大小，以显式配置为准。
-- Codex：从 `model_catalog_json`、`models_cache.json` 或内置模型规格读取最大可用窗口（默认上限 500K），并在用户未手动覆盖时开启 80% 自动压缩。
-- Claude Code：目标窗口超过 200K 且账号支持时自动选用 `[1m]` 变体，按目标窗口与模型上限的较小值开启 `--autocompact`；非 Claude 网关模型会自动注入 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 与 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80`。
-- Antigravity：使用模型原生最大窗口，并在未设置时注入 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（默认 500K 预算对应 400K token 触发压缩）。
+### 多账号切换
 
-## 运行中调控任务
+切到 `Work progress` 窗格按 `b` 或点击左侧栏 `[⚙ 账号与预算]` 入口，可查看各后端当前登录账号并切换账号。
 
-任务运行期间，随时可在侧栏切到 Coordinator 窗格，用自然语言下达调整指令。每次修订生效都会写入新的 `runtime/task/revision_<N>.json`，历史版本完整保留。
+- 文件型凭据后端（`codex`、`pi`）：点击 `[存为备选号]` 为常用账号建立本地快照，后续点一次即可切换订阅配置，无需反复走浏览器登录。
+- 系统钥匙串后端（`claude`、`agy`）：点击 `[登录]` 或 `[换号]` 会在临时窗格中呼出原生登录命令，登录后自动回到 `Work progress`。
 
-### 修改目标与约束
+### 上下文窗口与自定义计费单价
 
-优化指标、可改范围或评测规则需要调整时，直接告诉 Coordinator。新要求会实时传达给正在工作的成员；已在跑的实验不会被强行打断重跑，只有当资源授权收窄波及在途作业时，Experimenter 才会停掉受影响的任务并汇报清理结果。
+团队成员默认上下文窗口为 `500,000` Token，达到 `80%` 时自动压缩早期对话。你可以在任务描述或向 Coordinator 发送指令来修改 `context_window_tokens` 与 `auto_compact_percent`。
 
-### 调整团队规模、混搭模型与设置巡检周期
+若会话使用了自部署模型或内置价目表未收录的模型并设置了费用预算，可在 `~/.config/forersi/pricing.toml` 补充每百万 Token 的美元单价：
 
-你可以随时让 Coordinator 增减各角色并发数、为不同角色或不同槽位指定后端、模型、推理强度和子代理上限（`max_subagents`，默认 `5`，设为 `0` 即禁用），或修改 Watchdog 巡检周期。例如：
+```toml
+[models."deepseek/deepseek-reasoner"]
+input = 0.55
+cache_read = 0.07
+output = 2.19
+```
 
-> 配置 3 个 Explorer 用 claude 的 opus（每个最多 3 个子代理）、3 个 Explorer 用 codex 的 gpt-5.4（均为 high），2 个 Checker（1 个 claude opus、1 个 codex gpt-5.4），2 个 Experimenter 用 pi 共用 4 张 GPU，并启用 1 个 Watchdog 每小时巡检一次。
+<details>
+<summary>各后端上下文窗口接管细节</summary>
 
-Coordinator 会根据任务复杂度、预算规模、本机可用后端与跨厂商交叉审查需要排定各角色配置。运行过程中，Watchdog 也会结合各模型的实际产出效率动态建议或调整配额。四个后端的后台回合均以无头模式运行，点击侧栏窗格时再原地切为交互界面。在 `max_subagents` 限额内，每个成员既可按子任务轻重使用自带子代理，也可调用带 `timeout_seconds` 超时保护的 `delegate_subagent` 跨后端委派独立子任务。
+- `codex`：当 `$CODEX_HOME/config.toml` 未设置 `model_context_window` 时，ForeRSI 会按 `model_catalog_json`、标准 OpenAI 供应商的 `$CODEX_HOME/models_cache.json` 或内置容量表限制 `context_window_tokens`，未识别的自定义模型保留 Codex 原生窗口。未设置 `model_auto_compact_token_limit` 与 `model_post_turn_compact_threshold_percent` 时，ForeRSI 会将压缩阈值设为 `auto_compact_percent`。
+- `claude`：当凭据具备 1M 上下文权限（如 API Key、自定义网关、开启额外用量的订阅或支持 Opus 1M 的订阅组织）且未将 `CLAUDE_CODE_DISABLE_1M_CONTEXT` 设为真值（`1`、`true`、`yes`、`on`）时，ForeRSI 会为 `Opus 4.6`、`Sonnet 4.6`、`Sonnet 4.5` 以及 `opus` / `sonnet` 别名自动开启 `[1m]` 窗口。设置 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 可保留自定义网关模型上限，设置 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 或 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 可单独调整自动压缩阈值。
+- `pi`：内置供应商跟随模型目录上限；如果在 `$PI_CODING_AGENT_DIR/models.json`（默认 `~/.pi/agent/models.json`）里定义了自定义 `models` 或 `modelOverrides.<id>.contextWindow`，`pi` 会保留你设置的值。
+- `agy`：ForeRSI 会把成员运行时配置写到 `<session>/runtime/harnesses/agy/`（从 `~/.gemini/antigravity-cli/settings.json` 读取 `statusLine`，并在使用 `GEMINI_API_KEY` 且未开启 `AGY_ADC_AUTH=true` 时写入 `modelProvider="gemini"`），同时按任务窗口与压缩比例自动设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE`；若环境变量已显式设置该变量则保留你的值。
 
-修改了 Experimenter 数量或实验资源池时，系统会先暂停派发新实验，等正在运行的评测收尾后更新资源池与团队规模，再继续执行排队实验。
+</details>
 
-### 暂停派发新实验
+## 监控额度、暂停恢复与跨机迁移
 
-如果想让正在跑的测试自然结束，但暂时不再启动新实验，可以告诉 Coordinator：
+ForeRSI 把会话消耗统计与账号真实额度分开记录，支持随时暂停、额度用尽后一键恢复、无头后台托管以及带着已有探索成果跨会话或跨机器续跑。
 
-> 把 Experimenter 配额设为 0，先不要启动新实验。
+### 查看账号额度与余额
 
-在途实验跑完后会正常释放设备，新候选留在队列里等待，把配额改回正整数即可恢复执行。
+在本地运行中或可恢复的会话里，切到 `Work progress` 按 `b` 或点击左侧栏 `[⚙ 账号与预算]` 按钮查看实时额度（已结束的本地根会话与 `--ssh` 远程镜像不查本机额度）：
 
-### 追加指定探索方向
+- 订阅窗口用量：显示 `codex`、`claude` 与 `agy` 的滚动剩余百分比和预计重置时间。
+- 按量 API 余额：启用标准配置下的 `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY` 或 `MOONSHOT_API_KEY` 时，界面同步展示 `pi` 的账号可用余额。
+- 查询缓存机制：额度结果在本地缓存 5 分钟，关闭弹窗后不会后台空转查询；需要最新读数时点击弹窗内 `[↻ 刷新状态]` 按钮。
 
-探索池默认自主选择下一步方向。如果你想专门验证某个想法，直接告诉 Coordinator：
+### 暂停、恢复与后台托管
 
-> 新增一条独立分支，测试开启 CUDA Graph 并把 chunked prefill 设为 4096 的效果。
+会话运行时，左侧栏底部显示 `当前状态：运行中`、`[|| 暂停]` 与 `[■ 终止]` 按钮，暂停后显示 `[▶ 恢复运行]`。
 
-Coordinator 会把这条方向排进待探索队列，由下一名空闲的 Explorer 接手，不影响现有并发配额。
+因超时、预算耗尽、模型限流或掉登录而暂停时，顶部提示栏提供一键恢复动作：
 
-### 查看账号余量
+- 上限或登录暂停：点击 `[+2h 并恢复]`、`[+$200 并恢复]`、`[+500M 并恢复]`、`[+$200/+500M 并恢复]` 或 `[去登录 / 换号]` 按钮处理当前暂停并续跑，或按 `b` 修改自定义上限与按后端分项限额。
+- 额度重置自动续跑：默认关闭自动续跑，以免额度刚恢复就意外消耗；打开顶部提示栏的 `[○ 自动续跑]`、`账号与预算` 弹窗里的 `额度重置自动续跑`，或在命令行传 `--auto-resume-on-quota-reset`，可让会话在重置时间到来后自动从断点接续。
+- 意外进程中断恢复：开启 `--auto-resume-on-quota-reset` 后，宿主进程遭意外杀死时也会自动拉起，但不会误重启手动 `[|| 暂停]` 或 `forersi stop` 命令停下的会话。
 
-按 `b` 打开「账号、模型与预算」。各账号下方会显示剩余百分比或余额、查询时间和服务商返回的重置时间，均为本地时间。服务商未返回的周期不会显示。各后端独立展示余量，不改变任务预算或调度策略。
+在本机桌面环境从不支持 Kitty 内联 PNG 图形的终端启动交互会话时，如果装有 Ghostty、Kitty 或 WezTerm（Windows 下为 WezTerm），ForeRSI 会自动切到该图形终端以支持流畅鼠标交互与内联图表；需要留在当前终端时设置 `FORERSI_HOST_TERMINAL=current`。
 
-打开面板时会查询所有已安装且已登录的后端，包括尚未分配给角色的账号。启动或恢复本地任务前也可以查看余量。多个窗口共用本机私有缓存，最长五分钟。点击「刷新状态」可重新查询，切换已保存的账号会刷新对应后端。本地根会话仍在运行或可以恢复时，已完成的子会话也会显示额度。已完成的根会话、SSH 镜像和主机或路径与记录不符的副本会跳过本机查询。系统不会在后台轮询，也不会把账号余量写入会话用量记录。
+后台启动长任务：
 
-- Codex 通过本机应用服务器的 `account/rateLimits/read` 查询。Antigravity 通过 `agy usage --json` 查询，可分别显示 Gemini 和 Claude/GPT 的额度。
-- Claude Code 2.1.273 及以上版本在订阅支持时通过 `/usage` 查询。使用自定义启动程序、网关或云后端时跳过查询。
-- Pi 通过公开接口查询 [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/)、[OpenRouter](https://openrouter.ai/docs/api/reference/limits) 和 Moonshot（[国际站](https://platform.moonshot.ai/docs/api/balance)、[国内站](https://platform.moonshot.cn/docs/api/balance)）。`openrouter/key` 表示密钥剩余额度。密钥未设上限时，若有权限则显示账户余额。使用 `MOONSHOT_API_KEY` 时，如果只保存了一个 Moonshot 服务商，就使用该服务商的区域。其他情况下，请将 Pi 默认服务商设为 `moonshotai` 或 `moonshotai-cn` 来指定区域。Pi 跳过自定义路由、需要执行命令的密钥及 OAuth 令牌。
+```bash
+forersi --session nightly-run --task path/to/task.md --detach
+```
 
-### 设置时间、Token、金额预算与停止条件
+后台启动成功后只打印会话名和输出路径，随时可查看状态或重新挂接界面：
 
-你可以单独或组合设置时长、累计 Token、估算美元金额与指标停止条件，任一上限先达到即平稳收尾停机：
+```bash
+forersi list
+forersi --session nightly-run
+```
 
-- 时间预算（`time_budget`）：例如 "总时间预算设为 6 小时"。从首个任务版本生效开始累计活跃运行时长，会话暂停期间不计时。
-- Token 预算（`token_budget`）：例如 "总模型用量上限设为 5000 万 Token"。按全队去重后的累计输入加输出 Token 封顶，适合包月订阅、内网自建端点或未配置单价的模型。
-- 金额预算（`cost_budget`）：例如 "模型总开销控制在 $50 以内"。按未缓存输入、缓存读写、输出和长上下文阶梯价实时累计美元成本；启用该项时所有在岗模型都需有单价配置（内置或写在 `pricing.toml` 中），否则 `submit_task` 会提示补充单价或改用 `token_budget`。
-- 动态调整与续跑：中途修订任务不会清零已消耗额度。运行中可随时调高、调低（需高于已消耗值）或取消预算；因预算到点停机后，执行 `forersi resume` 并在 Coordinator 中调高上限即可从原断点继续跑。
-- 指标停止条件（`stop_conditions`）：例如 "当某个方案通过 GSM8K 质量检查且 C16 输出吞吐较基线 #0 提升 15% 时结束任务"。须经 Checker 核实实验证据后才会触发全队收尾。
+点击左侧栏底部的 `[后台运行]`，或依次按 `Ctrl+B` 再按 `q`，可仅关闭当前终端视图而让后台工作流继续运行。`Ctrl+C` 的响应取决于当前会话状态：团队运行中需连续按两次 `Ctrl+C` 才会安全停止整个会话；处于暂停、待命浏览、已结束或归档视角时按一次即退出。
 
-### 暂停、终止与异常自动恢复
+### 延续历史会话与跨机迁移
 
-运行期间可随时在对话或终端中停下任务，遇到网络抖动或模型额度耗尽时系统也会自动保护现场：
+支持通过 `--reference` 继承以往运行成果，也支持直接打包搬迁整个会话目录到新机器续跑。
 
-- 口头暂停或结项：告诉 Coordinator "先暂停工作流"，系统会停下执行并保留全部在途分支与断点；告诉 Coordinator "结束整个任务"，系统会归档未完分支并生成最终 `report.md`。
-- 网络重连、额度递补与无人值守自动恢复：遇到瞬时断网、流断开或短时限流（`429`）时，Agent 会按指数退避自动重连本地原对话，不丢上下文。如果同一角色配置了多款模型（或配置了 `quota: 0` 的后备模型），某款模型额度用尽（`402` 或订阅限额）时会自动把槽位递补给其余可用模型，原地接手在途分支与实验；当必选角色的全部模型均耗尽额度时，系统会暂停计时、保存全部断点并平稳进入 `stopped` 状态，可随时执行 `forersi resume --model <新模型>` 继续，或开启 `--auto-resume-on-quota-reset`（亦可在 `账号与预算` 弹窗或 `constraints.auto_resume_on_quota_reset` 中随时开关）在跨小时或跨天滚动额度重置后自动从断点恢复运行，并对宿主机意外进程强杀（`SIGKILL` / OOM）执行自动拉起恢复。
-
-### 跨机器继续运行或参考历史会话新开一轮实验
-
-把 `<output-dir>/<session>/` 会话文件夹直接复制到另一台电脑后，把文件夹名或文件夹路径传给 `forersi --session ...` 或 `forersi resume --session ...` 即可打开或继续运行，无需额外的 `export` 或 `import` 命令。如果上一轮会话跑了很多分支、想基于已有成果干干净净新开一轮，可用 `--reference` 传入一个或多个历史会话名或历史会话目录路径：
+基于既有会话开启新一轮优化：
 
 ```bash
 forersi --session sglang-round2 \
-  --workflow task-inference \
-  --reference sglang-round1 sglang-exp-alt \
+  --reference sglang-round1 outputs/other-run \
   --task tasks/inference/sglang-throughput_zh.md
 ```
 
-ForeRSI 会把历史会话的 `report.md`、`explorations/`、`workspaces/`、`knowledge_base/` 和 `shared/` 以只读方式挂载给新团队，绝不修改原会话。开局时，首名 `Explorer` 与 `Checker` 会核对历史会话与当前任务的约束和评测规则是否一致：一致时直接将历史会话中最强的有效节点立为新会话的 `mature` `#0`（即使原代码目录已回收，也会从 `workspace.patch` 自动还原提交，免去重测 `#0`），同时按需迁入互补前沿节点、共享画像与知识库条目；若约束或评测方式已变，则重新建立 `#0`，保留历史资料供团队只读参考和移植代码。
+ForeRSI 会将所有 `--reference` 会话以只读方式挂载给新团队，不会改动原会话（`rsi-default` 与 `sidecar-*` 直接读取这些记录）。在 `task-default` 与 `task-inference` 中，只要约束与评测标准兼容，首名 Explorer 与 Checker 可从其中一个兼容 `--reference` 会话迁入节点池：既可将已验证的 `mature` 或带有效测量结果的 `retired` 节点直接立为新基线 `#0`，也可保留 `#0` 或已验证祖先作为共同起点，按需迁入互补 `mature` 前沿节点、可还原的 `retired` 平台期分支或中断前的半成品快照。非 `mature` 分支一律导入为只读 `retired` 快照，后续改进会在干净子节点上推进；同时原会话 `shared/` 文档保持可读，`knowledge_base/` 经验支持跨多个 `--reference` 会话同时迁入。
 
-### 监督、改进并复用工作流目录
-
-内置的 `--workflow rsi-default` 由 `Coordinator`、`Supervisor`、`Checker` 三个角色组成，既能从零编写首版工作流，也能结合正在运行或 `--reference` 传入的任务会话持续改进已有工作流：
+需要把算力环境迁移到更大规模的机器时，拷贝整个 `<output-dir>/<session>/` 目录并在新机器执行：
 
 ```bash
-# 启动 RSI 工作流会话，监督并改进推理工作流
-forersi --session rsi-inference \
-  --workflow rsi-default \
-  --reference sglang-round1 \
-  --task tasks/rsi-default/rsi-inference_zh.md
-
-# 将验证成熟的候选工作流目录直接用于新任务
-forersi --session sglang-next \
-  --workflow outputs/rsi-inference/workspaces/3-streamlined-inference \
-  --harness pi \
-  --model gpt-5.4 \
-  --task tasks/inference/sglang-throughput_zh.md
+forersi resume --session /data/runs/sglang-round1
 ```
 
-- 统一架构演进与独立终审：`Supervisor` 保持连续上下文，统一负责查阅内层原始对话与实验产物、在 `workspaces/<id>-<name>/` 中直接编写与验证候选工作流，并通过原生命令和运行时控制文件启动和切换内层任务会话；`Checker` 按需在全新上下文中唤醒，在候选工作流晋级 `mature`（`promote_candidate`）或会话结束（`finish`）前独立核验完整源码与内层实验结果。
-- 目录直载与平滑切换：任何包含 `workflow.py`（及可选 `agents/`、`subflows/`、`prompts/`、`knowledge_base/`）的目录都能直接传给 `--workflow <dir>` 运行，无需额外包装清单。候选工作流可写入 `runtime/.workflow-switch` 在线热切换（旧工作流自动备份至 `runtime/workflow_archive/`，在途节点按原快照收尾，报错自动回退），也可通过 `forersi resume --detach --workflow <dir>` 重载完整工作流类，或基于 `--reference` 最强节点新开干净会话。
+如果目录内的运行手册或路径指向旧机器路径，在 Coordinator 对话窗发一句话提示更新即可继续。
 
-### 由外部人工执行实验
+## 在运行中调控团队
 
-如果实验必须在受控环境中由人工手动运行，可让 Coordinator 在团队配置里去掉 `Experimenter` 角色（若当前有在跑实验，等其结束后再切换）。
+工作流启动后无需等到整轮跑完，随时在 Coordinator 对话窗用自然语言下达指令即可调整方向或配置。
 
-候选方案通过审核进入 `queued_for_experiment` 后，节点目录下的 `record.md` 会写明代码路径、实验要求以及报告写入位置（`<output-dir>/<session>/explorations/<id>-<name>/experiment_report.json`）：
+- 调整探索重点：直接通知 Coordinator 放弃低收益方向、停掉指定分支或开关弹性并发槽位 `elastic_slots`。
+- 热更新预算与团队配置：按 `b` 打开 `账号与预算` 弹窗，即可在不中断运行中成员的前提下调整时间、Token 或费用上限、各后端分项上限、角色并发数与模型，以及切换 `额度重置自动续跑`（也可直接在聊天窗通知 Coordinator 修改）。
+- 自动巡检与独立 Sidecar：内置 Watchdog 会定期巡查跨分支进度、纠正低效实验并把验证结论写进 `knowledge_base/`。你也可以随时用 `sidecar-watchdog` 搭配 `--reference <session>` 对外部会话做体检，或单独启动 `sidecar-knowledge` 整理离线知识。
 
-1. 按要求完成测试，停掉服务并确认硬件资源已释放。
-2. 将实验说明写入同目录的 `experiment_report.md`，将结构化指标写入 `experiment_report.json`（`resources_released` 填 `true`）：
+<details>
+<summary>手动运行外部实验与解除资源清理受阻状态</summary>
+
+- 外部手动实验：若实验需在外部集群或受控环境中由人工执行，可在当前在跑实验结束后让 Coordinator 去掉 `Experimenter` 角色。候选节点进入 `queued_for_experiment` 后，查看 `<output-dir>/<session>/explorations/<id>-<name>/record.md` 中的工作区路径与评测要求。完成测试并释放硬件后，将实验说明写入同目录 `experiment_report.md`（不超过 `1 MiB`），将结构化结果写入 `experiment_report.json`，再通知 Coordinator 转交结果。与 `#0` 同等工作量且零报错的正式评测填 `"status": "valid"`，局部快筛填 `"reference"`，崩溃或超时截断填 `"failed"` 且 `"value": null`，纯定性检查填 `"measurements": []`。
+- 解除受阻（`待确认资源清理`）：若实验中断时上报了 `resources_released: false`，系统会保留资源占用标记并将节点标为 `受阻`（在 `Work progress` 与 `report.md` 显示 `待确认资源清理`），防止后续实验撞上残留进程。登录机器确认相关进程已退出、GPU 与端口已释放后，在聊天窗告知 Coordinator 确认清理即可放行排队实验，原有测量数据无需重跑。
+
+`experiment_report.json` 示例：
 
 ```json
 {
@@ -229,53 +252,30 @@ forersi --session sglang-next \
 }
 ```
 
-3. 在对话中告知 Coordinator（例如 "探索项 #1 的实验报告已写好，请转交结果"），校验通过后结果会发回对应的 Explorer 继续分析。完整跑完 `#0` 同等工作量且零报错的正式工况填 `"status": "valid"`，完整跑完的局部快筛或微基准工况填 `"status": "reference"`（定性检查填 `"measurements": []`），崩溃、提前中止或被超时截断的正式工况填 `"status": "failed"` 且 `"value": null`。
+</details>
 
-## 查看进展与实验结果
+## 查看 Work progress 与 report.md
 
-### 终端工作区与工作进展页
+连接任意运行中或已保存的会话，可通过交互式 `Work progress` 画面或磁盘上的 Markdown 报告查看完整实验脉络。
 
-点击侧栏顶部的 `工作进展`，或在 Shell 中执行 `forersi --session NAME` 即可打开会话界面（查看远程服务器会话时可在本机执行 `forersi --ssh user@host --session NAME` 增量拉取数据并在本地渲染）；执行 `forersi resume --session NAME` 则直接从断点恢复运行。
+### Work progress 界面与快捷键
 
-侧栏把会话中的所有窗格按角色池分组管理（任务工作流分为 `全局`、`探索池`、`实验池`，并在 `子工作流` 下挂载 `sidecar-checker` 与 `sidecar-watchdog` 伴随子工作流；RSI 工作流分为 `全局`、`监督池`、`审查池`，并在下方挂载可展开切换的下辖 `任务会话` 树）。后台和待命窗格直接只读呈现保存的会话记录（支持鼠标拖选复制），仅在按需进入交互时唤醒 CLI。左侧栏底部上方显示当前状态（`● 运行中`、`⏸ 已暂停`、`■ 已停止`、`✓ 已完成`、`✕ 运行失败`）以及 `⏸ 暂停`、`▶ 恢复运行`、`■ 终止` 按钮；底栏可一键切换 `EN/中文`，或点击 `后台运行`（快捷键 `Ctrl+B` 后按 `q`）退回 Shell。
+左侧栏列有所有 Agent 对话窗格、实时状态、`[|| 暂停]` / `[▶ 恢复运行]` / `[■ 终止]` 按钮、`[后台运行]`、`[⚙ 账号与预算]` 入口，以及运行中或已保存的 `子会话` 列表（例如 `sidecar-checker`、`sidecar-watchdog` 或 `rsi-default` 调度的内层任务）。点击任意条目即可切换窗格（选中运行中的子会话或 `--ssh` 远端会话 `Coordinator` 时会按需直连原生交互终端），点击左下角 `EN/中文` 可切换双语界面。
 
-`工作进展` 页面分为上下两栏：
+常用快捷键：
 
-- 顶栏视图切换、状态过滤与成本摘要：顶部切换 `探索图` 与 `Agent 团队`（在支持 Kitty 图形协议的终端中自动增加 `进展曲线`），下方左侧显示活跃配额（如 `3/4`）、受阻提示及可点击过滤显隐的状态圆点（`● 探索中`、`● 实验中`、`○ 未采纳`）；右侧常驻成本与 Token 徽标（如 `$1.52 · 567K Token (55% 缓存)`，设了预算时一并显示上限），点击可直达 `成本与用量`。
-- 上半区视图（`探索图`、`Agent 团队` 与按终端能力启用的 `进展曲线`）：
-  - `探索图` 从左到右展示基线 `#0` 与各代派生节点（右上角标注作者与模型），用虚线桥（`┄ #ID ┄`）、多父汇流线（`├►`）和选中高亮呈现继承与合并关系，下方按图宽折行排列 `巡查报告` 链；在 RSI 工作流会话中，每个节点卡片还会直接标明关联的下辖任务会话。分隔栏上的 `−` / `+` 支持 50%–150% 缩放，画布支持触控板/滚轮二维滚动与鼠标拖拽平移。
-  - `Agent 团队` 展示各角色池成员的运行步骤、关联 `#ID` 节点与在跑子代理数（`子代理 K/M`），在 `#0` 建立前的初始化阶段默认打开。
-  - `进展曲线` 仅在支持 Kitty 图形协议的终端中显示，以全宽单图形式内嵌高清 PNG，支持在 `里程碑演进` 与 `探索轨迹` 间切换，并提供 `时间`、`步次`、`费用`、`轮次`、`Token`、`算力` 六种横轴；不支持内嵌 PNG 的终端不显示该栏，可直接在下半区 `概览` 的实验对比表选择 `里程碑图` 或 `轨迹图` 后点击任意指标列头打开对应高清 PNG 文件。
-  - 支持点击或方向键选卡片，点击分隔栏箭头收起下半区，拖动分隔栏调整上下高度。
-- 下半区详情标签：
-  - 左侧固定四个会话级标签：`概览`（可折叠的优化目标、下辖子工作流列表、带 `里程碑图` / `轨迹图` 切换与可点击指标列头的按工况实验对比表，以及探索进展与未采纳分组）、`成本与用量`（总开销、缓存命中率、预算进度，以及均可折叠的 `按角色查看`、`按模型查看`、`按节点查看`、`按成员查看` 表格）、`消息空间`（可按作用域分组折叠并逐条展开 `<session>/shared/` 下的共享文档与脚本）和 `任务知识库`（可按领域知识、元知识与类别分组折叠并展开 `<session>/knowledge_base/` 下的条目）。
-  - 选中节点后右侧出现 `节点方案` 与 `实验数据`（顶部列出负责成员、父节点、耗时与单节点成本，下方提供可折叠的 `子工作流` 列表以点击原地下钻查看该节点调用的子工作流并按 `Esc` 返回，同时方案结论、方案说明、推进记录、测量指标、父节点对照、实验记录、实验需求和执行命令均支持折叠）；选中巡查卡片则打开支持按小节折叠的 `巡查报告`。在下半区任意文字（含可点击标题与表格行）上按住鼠标拖动选区即可自动复制到系统剪贴板，不会误触折叠或跳转。
+- 顶部主视图切换：按 `1` 切到 `探索图`，按 `2` 切到 `团队`；在支持 Kitty 图形协议的终端（Ghostty、Kitty、WezTerm）中，产出指标曲线的工作流自启动起常驻展示 `进展曲线` 标签页（按 `3` 切换）。在 `团队` 视图点击任意成员卡片可直达该成员的对话窗格。
+- 图谱缩放与平移：点击上下分区横线上的 `[−]` / `[100%]` / `[+]` 按钮（或按 `-`、`0`、`+`/`=` 键）缩放，按 `h`/`l` 或 `[`/`]`（大写 `H`/`L` 为大步长）左右平移，点击任意探索卡片可查看其节点方案、推进记录与实验数据。
+- 下方详情标签页：按 `o` 切到 `概览`，`c` 切到 `成本与用量`，`m` 切到 `消息空间`，`k` 切到 `任务知识库`；选中探索节点时还会显示 `节点方案` 与 `实验数据` 标签页，选中巡检节点时则显示 `巡查报告`。
+- 快捷控制键：按 `b` 打开 `账号与预算` 弹窗，按 `r` 恢复已暂停或中断的会话，在子会话内按 `Esc` 或 `Backspace` 返回父会话。
 
-### 处理受阻项与清理确认
+在 `进展曲线` 视图中，可将横轴切换为活跃时间、评测步数、美元成本、调用次数、Token 总量或算力消耗，点击 `[高清图 ↗]` 按钮可用系统图片查看器打开当前图表的静态高清图或动画版 PNG；在不支持 Kitty 内联图形的终端（如 macOS 自带 `Terminal.app` 或 iTerm2）中，点击 `概览` 标签页中 `实验对比` 表格的指标列标题即可直接打开 PNG 图表。
 
-节点出现 `受阻`（`Blocked`）标记时，说明需要人工核实或由 Coordinator 处理：
+### 实时 report.md 与进展图表
 
-- 实验清理未确认：若实验中断时未能确认资源释放（`resources_released: false`），系统会保留占用标记，防止后续实验撞上残留进程。请登录机器确认相关进程已退出、GPU 与端口已释放，再告知 Coordinator 确认放行，原有实验数据可直接复用而无需重测。
-- 共享资源槽位不足：若待测实验因未确认清理的旧实验占住槽位，或任务配置的 `experiment_resources.units` 少于多卡评测需求而无法启动，请先确认清理或让 Coordinator 更新 `experiment_resources`。
+每次有新节点测出有效数据或分支收敛时，ForeRSI 都会自动刷新 `<output-dir>/<session>/report.md` 与 `report_assets/`：
 
-### 阅读 report.md 与趋势图
-
-工作流运行期间会在 `<output-dir>/<session>/report.md` 实时生成汇总报告，并在 `<output-dir>/<session>/report_assets/` 输出趋势图表：
-
-- 全局摘要与成本拆解：包含任务目标、结束原因、最新巡查报告链接、并排对比初始基线 `#0` 与当前最好节点的 `核心指标进展` 表、活跃运行时长与实验设备耗时、去重 Token 与美元成本（按角色、模型、节点拆分）、各节点耗时总表（直链 `progress.md` 与 `record.md`），以及 `<session>/knowledge_base/` 知识条目索引。
-- 相对 `#0` 的实验对比：`实验对比` 按评测工况（`condition`）分组制表，把测量值与相对 `#0` 的涨跌百分比合在同一格（如 `1250 (+25%)`）。涨跌仅在相同工况、指标、单位与方向下对比 `valid` 实验值与 `#0` 基线；正数始终代表改善（`↑` 越高越好，`↓` 越低越好），局部快筛（`reference`）保留在各节点自己的记录文件中。
-- 里程碑图与搜索历史图：每个指标小节附带按突破顺序绘制的采纳里程碑图（标注关键跃升分数与方法简写）和按活跃运行时间绘制的搜索轨迹图（若任务声明了外部参考基准 `reference_benchmarks`，还会一并绘制水平对比参考线），展开折叠区还可切换时间轴与步数轴视图。
-
-### 模型定价与自定义单价
-
-ForeRSI 自动汇总 `pi`、`codex`、`claude`、`agy` 四个后端的主对话与子代理记录，按内置公开单价（含长上下文阶梯价）与本地 Pi 模型目录估算等价 API 美元成本。使用无公开单价的内部模型或自建网关时，系统仍会精确统计各类 Token 数并标出未定价模型名。
-
-如需为内部模型或折扣网关配置每百万 Token 美元单价，可在 `~/.config/forersi/pricing.toml`（设置了 `$XDG_CONFIG_HOME` 时位于 `$XDG_CONFIG_HOME/forersi/pricing.toml`，Windows 下位于 `%APPDATA%\forersi\pricing.toml`）中填写：
-
-```toml
-[models."internal-coder-70b"]
-input = 2.0
-output = 10.0
-cache_read = 0.2
-cache_write = 0.0
-```
+- 任务概览与核心指标进展：呈现当前目标、最新巡查报告链接，以及各工况相对初始基线 `#0` 的最佳成绩。
+- 效率与成本：按角色、模型与探索节点汇总活跃运行时长、实验评测耗时（实际耗时与设备单元时长）、跨分支去重后的 Token 消耗、调用次数和预估美元花费。
+- 探索进展、任务知识库与实验对比：展示关键节点表格（保留基线、活跃、领先、成熟与最近节点；未精简的全量历史保存在 `explorations/lineage.sqlite3`）、已收录的领域知识与元知识条目、按工况分组的实验对比表，以及提前停止的分支或待确认资源清理提示。
+- 里程碑与搜索轨迹图表：以 SVG 和动图 PNG 形式提供每项指标的采纳里程碑与全量搜索曲线，并折叠提供活跃时间与评测步数两套备选横轴视图。

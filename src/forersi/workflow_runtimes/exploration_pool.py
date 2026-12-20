@@ -489,7 +489,11 @@ class ExplorationItem(ExplorationSubmission):
             )
             work_secs = max(1, round(live_delta)) if live_delta > 0.0 else 0
             return max(experiment_seconds, work_secs)
-        if self.status in ("mature", "retired", "rejected") and self.reused_from:
+        if (
+            self.status in ("mature", "retired", "rejected")
+            and self.reused_from
+            and self.started_at_seconds is None
+        ):
             return experiment_seconds if experiment_seconds > 0 else None
         lifespan_secs = self.node_lifespan_seconds(current_elapsed_seconds)
         if lifespan_secs is not None:
@@ -635,15 +639,20 @@ class ExplorationPool:
                 allocated_ws = allocate_item_workspace(workspace_root, directory.name, undo)
                 updates["code_workspace_path"] = str(allocated_ws)
             now = self.sample_elapsed_seconds()
+            is_prior_settled_reuse = bool(exploration.reused_from) and exploration.status in (
+                "mature",
+                "retired",
+                "rejected",
+            )
             if (
                 exploration.started_at_seconds is None
-                and not exploration.reused_from
+                and not is_prior_settled_reuse
                 and now is not None
             ):
                 updates["started_at_seconds"] = round(now, 3)
             if (
                 exploration.measurements or exploration.experiment_result is not None
-            ) and not exploration.reused_from:
+            ) and not is_prior_settled_reuse:
                 raw_start = updates.get("started_at_seconds", exploration.started_at_seconds)
                 start_ref = float(raw_start) if isinstance(raw_start, int | float) else 0.0
                 if exploration.measured_at_seconds is None and now is not None:
@@ -657,7 +666,7 @@ class ExplorationPool:
             if (
                 exploration.status in ("mature", "retired", "rejected")
                 and exploration.completed_at_seconds is None
-                and not exploration.reused_from
+                and not is_prior_settled_reuse
                 and now is not None
             ):
                 raw_start = updates.get("started_at_seconds", exploration.started_at_seconds)
@@ -848,7 +857,10 @@ class ExplorationPool:
                         float(item.active_work_seconds or 0.0) + pre_credit, 3
                     )
                 if (
-                    item.reused_from is None
+                    (
+                        item.reused_from is None
+                        or item.status not in ("mature", "retired", "rejected")
+                    )
                     and item.started_at_seconds is not None
                     and requested_start < float(item.started_at_seconds)
                 ):
@@ -922,7 +934,7 @@ class ExplorationPool:
                     float(item.active_work_seconds or 0.0) + pre_credit, 3
                 )
             if (
-                item.reused_from is None
+                (item.reused_from is None or item.status not in ("mature", "retired", "rejected"))
                 and item.started_at_seconds is not None
                 and requested_start < float(item.started_at_seconds)
             ):
@@ -1087,7 +1099,9 @@ class ExplorationPool:
                 if earliest_started_at is not None and math.isfinite(earliest_started_at)
                 else segment_start
             )
-            if item.reused_from is None and item.started_at_seconds is not None:
+            if (
+                item.reused_from is None or item.status not in ("mature", "retired", "rejected")
+            ) and item.started_at_seconds is not None:
                 clamped_start = round(max(0.0, backdate_ref), 3)
                 if clamped_start < float(item.started_at_seconds):
                     updates["started_at_seconds"] = clamped_start
@@ -1131,7 +1145,9 @@ class ExplorationPool:
             if (
                 earliest_started_at is not None
                 and math.isfinite(earliest_started_at)
-                and item.reused_from is None
+                and (
+                    item.reused_from is None or item.status not in ("mature", "retired", "rejected")
+                )
                 and item.started_at_seconds is not None
             ):
                 clamped_start = round(max(0.0, float(earliest_started_at)), 3)
@@ -1180,11 +1196,13 @@ class ExplorationPool:
             item = self.fetch_item(database, exploration_id)
             merged_changes: dict[str, object] = {**(changes or {}), **fields}
             now = self.sample_elapsed_seconds()
-            is_reused = bool(merged_changes.get("reused_from", item.reused_from))
+            is_prior_settled_reuse = bool(
+                merged_changes.get("reused_from", item.reused_from)
+            ) and item.status in ("mature", "retired", "rejected")
             if (
                 item.started_at_seconds is None
                 and "started_at_seconds" not in merged_changes
-                and not is_reused
+                and not is_prior_settled_reuse
                 and now is not None
             ):
                 merged_changes["started_at_seconds"] = round(now, 3)
@@ -1205,7 +1223,7 @@ class ExplorationPool:
                 )
             )
             timing_patches: dict[str, object] = {}
-            if recording_eval and not is_reused:
+            if recording_eval and not is_prior_settled_reuse:
                 if "measured_at_seconds" not in merged_changes and now is not None:
                     timing_patches["measured_at_seconds"] = round(
                         max(now, candidate.started_at_seconds or 0.0), 3
@@ -1220,7 +1238,7 @@ class ExplorationPool:
                 if (
                     item.status not in ("mature", "retired", "rejected")
                     and "completed_at_seconds" not in merged_changes
-                    and not is_reused
+                    and not is_prior_settled_reuse
                     and now is not None
                 ):
                     raw_meas = timing_patches.get(

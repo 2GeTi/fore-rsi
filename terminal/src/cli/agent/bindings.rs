@@ -216,12 +216,14 @@ cli_projection! {
 pub(crate) struct Attach {
     pub(crate) target: String,
     pub(crate) takeover: bool,
+    pub(crate) detach_prefix: bool,
 }
 
 cli_projection! {
     AttachProjection for Attach {
         target => Field::new(String::new()).input(target()),
         takeover => Field::new(false).input(Input::flag("takeover", |slot, _| { *slot = true; Ok(()) })),
+        detach_prefix => Field::new(true).input(Input::flag("no-detach-prefix", |slot, _| { *slot = false; Ok(()) })),
     }
 }
 

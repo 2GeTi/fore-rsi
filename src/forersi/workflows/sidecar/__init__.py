@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in companion sidecar workflows (`sidecar-watchdog`, `sidecar-checker`, `sidecar-knowledge`)."""
+"""General-purpose reusable sidecar workflows (`sidecar-watchdog`, `sidecar-checker`, `sidecar-knowledge`)."""
 
 from pkgutil import resolve_name
 from typing import TYPE_CHECKING

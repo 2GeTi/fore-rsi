@@ -32,6 +32,7 @@ from .detail_widgets import (
     MaxWidthBlock,
     ProseText,
     clean_inline_latex,
+    format_action_button,
     format_overview_number,
     split_balanced_chunks,
 )
@@ -439,9 +440,9 @@ def render_node_subworkflows_section(
             " · ".join(progress_bits),
             style=COLOR_SKY if sess.live else "dim",
         )
-        open_cell = Text(
+        open_cell = format_action_button(
             app.tr("Open →"),
-            style=Style(color=COLOR_BLUE, meta=click_meta),
+            action=f"app.open_inner_session({sess.name!r}, {exploration_id!r})",
         )
         grid.add_row(name_cell, wf_cell, prog_cell, open_cell)
     blocks.append(MaxWidthBlock(grid, max_width=TABLE_MAX_WIDTH))

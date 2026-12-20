@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Selectable Rich/Textual detail surfaces, Markdown blocks, and safe file-preview helpers."""
+"""Selectable Rich/Textual detail surfaces, ANSI/truecolor TUI themes, action pills, and safe file previews."""
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
+from contextlib import suppress
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from rich.cells import cell_len, chop_cells
 from rich.console import (
@@ -26,11 +28,14 @@ from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text, TextType
 from textual import events
+from textual.app import App
 from textual.content import Content
 from textual.geometry import Size
 from textual.selection import Selection
+from textual.theme import Theme
 from textual.widgets import Static
 
+from forersi.config import WorkflowConfig
 from forersi.utils.math_text import (
     CODE_SPAN_OR_FENCE_RE,
     clean_inline_latex,
@@ -41,6 +46,8 @@ from forersi.utils.math_text import (
 from .i18n import COLOR_BLUE
 
 __all__ = [
+    "FORERSI_ANSI_DARK_THEME",
+    "FORERSI_ANSI_LIGHT_THEME",
     "PROSE_MAX_WIDTH",
     "TABLE_MAX_WIDTH",
     "CleanCodeBlock",
@@ -56,25 +63,149 @@ __all__ = [
     "clean_inline_latex",
     "display_cell_len",
     "divide_cjk_line",
+    "format_action_button",
     "format_inline_code_title",
     "format_metric_column_header",
     "format_overview_number",
+    "install_forersi_ansi_themes",
     "normalize_prose_markdown",
+    "read_client_light_signal",
     "read_companion_preview",
     "read_document",
     "render_latex_math",
     "render_markdown_math",
     "renderable_to_selectable_text",
+    "resolve_tui_theme_config",
     "section_heading",
+    "set_active_syntax_light_theme",
     "split_balanced_chunks",
     "split_markdown_h2_sections",
     "strip_markdown_inline",
     "summarize_goal_preview",
     "summarize_lead_text",
+    "syntax_theme_for_light",
 ]
 
 PROSE_MAX_WIDTH = 108
 TABLE_MAX_WIDTH = 116
+CLIENT_LIGHT_FILENAME = ".client-light"
+FORERSI_ANSI_DARK_THEME = "forersi-ansi-dark"
+FORERSI_ANSI_LIGHT_THEME = "forersi-ansi-light"
+ANSI_THEME_ALIASES: dict[str, str] = {
+    "ansi-dark": FORERSI_ANSI_DARK_THEME,
+    "ansi-light": FORERSI_ANSI_LIGHT_THEME,
+    FORERSI_ANSI_DARK_THEME: FORERSI_ANSI_DARK_THEME,
+    FORERSI_ANSI_LIGHT_THEME: FORERSI_ANSI_LIGHT_THEME,
+}
+ACTIVE_SYNTAX_LIGHT_THEME = False
+
+
+def syntax_theme_for_light(light_theme: bool) -> str:
+    """Return the Rich `Syntax` ANSI theme matching `light_theme`."""
+    return "ansi_light" if light_theme else "ansi_dark"
+
+
+def set_active_syntax_light_theme(light_theme: bool) -> None:
+    """Sync the active dark/light syntax palette used by Rich `CleanCodeBlock` renders."""
+    global ACTIVE_SYNTAX_LIGHT_THEME
+    ACTIVE_SYNTAX_LIGHT_THEME = bool(light_theme)
+
+
+def install_forersi_ansi_themes(app: App[Any]) -> None:
+    """Register ANSI-background themes (`Screen` `ansi_default`) with crisp dark/light `$surface` & `$panel` fills."""
+    app.register_theme(
+        Theme(
+            name=FORERSI_ANSI_DARK_THEME,
+            primary="#2f6fed",
+            secondary="#0ea5e9",
+            warning="#f59e0b",
+            error="#e11d48",
+            success="#10b981",
+            accent="#22c55e",
+            foreground="ansi_default",
+            background="ansi_default",
+            surface="#1e2430",
+            panel="#283244",
+            dark=True,
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#94a3b8",
+                "text-disabled": "#64748b",
+            },
+        )
+    )
+    app.register_theme(
+        Theme(
+            name=FORERSI_ANSI_LIGHT_THEME,
+            primary="#2563eb",
+            secondary="#0284c7",
+            warning="#b45309",
+            error="#be123c",
+            success="#047857",
+            accent="#059669",
+            foreground="ansi_default",
+            background="ansi_default",
+            surface="#e6ebf2",
+            panel="#d8e0ec",
+            dark=False,
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#64748b",
+                "text-disabled": "#94a3b8",
+            },
+        )
+    )
+
+
+def read_client_light_signal(session_directory: Path | None) -> bool | None:
+    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
+    if session_directory is None:
+        return None
+    current = session_directory.resolve()
+    candidates = [current]
+    while current.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        current = current.parent.parent
+        candidates.append(current)
+    for root_dir in candidates:
+        marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
+        with suppress(OSError, UnicodeError):
+            if marker.is_file():
+                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw == "1":
+                    return True
+                if raw == "0":
+                    return False
+    return None
+
+
+def resolve_tui_theme_config(session_directory: Path | None = None) -> tuple[bool, str]:
+    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, live `.client-light`, or `COLORFGBG`."""
+    env_theme = (os.environ.get("TEXTUAL_THEME") or "").strip()
+    if env_theme:
+        mapped = ANSI_THEME_ALIASES.get(env_theme, env_theme)
+        return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
+    client_light = read_client_light_signal(session_directory)
+    if client_light is not None:
+        return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
+    colorfgbg = (os.environ.get("COLORFGBG") or "").strip()
+    if ";" in colorfgbg and colorfgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
+        return True, FORERSI_ANSI_LIGHT_THEME
+    return True, FORERSI_ANSI_DARK_THEME
+
+
+def format_action_button(
+    label: str,
+    *,
+    action: str,
+    color: str = COLOR_BLUE,
+) -> Text:
+    """Build a crisp bracketed `[label]` clickable Rich action pill with full-span `@click` metadata."""
+    meta = {"@click": action}
+    pill = Text(no_wrap=True)
+    pill.append("[", style=Style(color=color, dim=True, meta=meta))
+    pill.append(label, style=Style(color=color, bold=True, meta=meta))
+    pill.append("]", style=Style(color=color, dim=True, meta=meta))
+    return pill
 
 
 class SelectableBody(Static):
@@ -87,7 +218,7 @@ class SelectableBody(Static):
         self.cached_width: int = -1
         self.cached_lines: int = 1
         self.cached_visual: Content | None = None
-        self.visual_cache: dict[int, tuple[Content, int]] = {}
+        self.visual_cache: dict[tuple[int, bool], tuple[Content, int]] = {}
 
     def set_renderable(self, renderable: RenderableType) -> None:
         """Store `renderable`, invalidate cached visual strips, and trigger layout refresh."""
@@ -110,7 +241,8 @@ class SelectableBody(Static):
     def ensure_visual(self, width: int) -> Content:
         """Render `self.raw_renderable` into a `Content` visual at `width`, caching +/-1 scrollbar widths."""
         target_width = max(20, width)
-        hit = self.visual_cache.get(target_width)
+        cache_key = (target_width, ACTIVE_SYNTAX_LIGHT_THEME)
+        hit = self.visual_cache.get(cache_key)
         if hit is not None:
             self.cached_visual, self.cached_lines = hit
             self.cached_width = target_width
@@ -120,9 +252,9 @@ class SelectableBody(Static):
         )
         line_count = rendered.plain.count("\n") + 1
         visual = Content.from_rich_text(rendered, console=self.app.console)
-        if len(self.visual_cache) >= 3:
+        if len(self.visual_cache) >= 4:
             self.visual_cache.pop(next(iter(self.visual_cache)))
-        self.visual_cache[target_width] = (visual, line_count)
+        self.visual_cache[cache_key] = (visual, line_count)
         self.cached_width = target_width
         self.cached_lines = line_count
         self.cached_visual = visual
@@ -237,7 +369,11 @@ class DisclosureBody:
             options.max_width if self.max_width is None else min(options.max_width, self.max_width)
         )
         inner_width = max(12, effective_outer - 4)
-        full_key = (*self.cache_key, inner_width) if self.cache_key is not None else None
+        full_key = (
+            (*self.cache_key, inner_width, ACTIVE_SYNTAX_LIGHT_THEME)
+            if self.cache_key is not None
+            else None
+        )
         lines: list[list[Segment]] | None = (
             self.cache_store.get(full_key)
             if (full_key is not None and self.cache_store is not None)
@@ -274,7 +410,7 @@ class CleanCodeBlock(CodeBlock):
         syntax = Syntax(
             code,
             self.lexer_name,
-            theme="ansi_light",
+            theme=syntax_theme_for_light(ACTIVE_SYNTAX_LIGHT_THEME),
             word_wrap=True,
             background_color="default",
         )

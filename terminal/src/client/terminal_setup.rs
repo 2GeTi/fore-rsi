@@ -97,7 +97,7 @@ pub(super) fn setup_terminal_with_capabilities(
     };
 
     #[cfg(windows)]
-    if enable_client_protocols && !windows_ssh_session {
+    if !windows_ssh_session {
         windows_virtual_terminal_input = enable_windows_virtual_terminal_input(
             &terminal_guard.restore_claimed,
             &terminal_guard.restore_windows_input_mode,
@@ -105,10 +105,7 @@ pub(super) fn setup_terminal_with_capabilities(
     }
 
     #[cfg(windows)]
-    if enable_client_protocols
-        && windows_virtual_terminal_input.active
-        && windows_win32_input_mode_enabled()
-    {
+    if windows_virtual_terminal_input.active && windows_win32_input_mode_enabled() {
         enable_windows_win32_input_mode(&mut io::stdout())?;
     }
 

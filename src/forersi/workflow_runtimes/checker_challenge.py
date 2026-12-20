@@ -6,7 +6,7 @@
 Provides a single Pydantic schema (`SocraticChallengeDecision`), pure file-path-only prompt
 context builder (`build_challenge_prompt_context`), deterministic validation
 (`validate_socratic_challenge`), and non-intrusive feedback formatter (`format_challenge_injection`)
-so Layer 1, Layer 2, and Layer 3 `Checker` agents challenge any role at key lifecycle inflections
+so Task-layer, Workflow-layer, Infrastructure-layer, and sidecar `Checker` agents challenge any role at key lifecycle inflections
 without injecting truncated transcript excerpts or introducing a new resident polling role.
 """
 
@@ -75,11 +75,7 @@ def build_challenge_prompt_context(
     """
     resolved_intents = normalize_existing_paths(
         (
-            *(
-                (operator_intent_path,)
-                if operator_intent_path is not None
-                else ()
-            ),
+            *((operator_intent_path,) if operator_intent_path is not None else ()),
             *operator_intent_paths,
         )
     )

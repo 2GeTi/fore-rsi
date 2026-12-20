@@ -27,17 +27,17 @@ uv tool install --python 3.13 -e .
 | `src/forersi/cli/`、`main.py` | 命令行参数解析、合法性校验与顶层命令分发。 |
 | `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复编排（`host.py`）、会话文件锁、基于 SQLite 的会话路径绑定管理（`manager.py`：`list`、`stop`、`delete`），以及 `--ssh` 远程增量流同步与本地镜像管理（`remote_responder.py`、`remote_mirror.py`、`remote_ssh.py`）。 |
 | `src/forersi/workflow_runtimes/` | 与具体工作流无关的核心运行时和工作流加载器（`loader.py`：支持 AST 自动发现自声明 `workflow_name` 的内置工作流、`forersi.workflows` 入口点、含 `workflow.py` 的目录、`<file.py>[:ClassName]` 与 `module:ClassName`），包含 `BaseWorkflow`、`TaskPoolWorkflow`、`LeadCheckerPoolWorkflow`、`BaseCoordinatorAgent`、`SharedCache`、`SessionMonitor`、`KnowledgeTreeDiff`、`WorkflowRunner`、`BaseAgent`、`Workgroups`、`AgentScheduler`、`Task`、`ExplorationPool`、`ExperimentReport`、`WatchdogReports` 与 `KnowledgeBase`。 |
-| `src/forersi/workflows/` | 按四类正交职责组织的内置工作流：`task/`（`TaskDefaultWorkflow`，`--workflow task-default`；`TaskInferenceWorkflow`，`--workflow task-inference`）、`rsi/`（`RsiDefaultWorkflow`，`--workflow rsi-default`）、`maintain/`（`ForersiMaintainWorkflow`，`--workflow forersi-maintain`，配套 `.agents/skills/forersi-maintain/SKILL.md`）与 `sidecar/`（`SidecarCheckerWorkflow`，`--workflow sidecar-checker`；`SidecarWatchdogWorkflow`，`--workflow sidecar-watchdog`；`SidecarKnowledgeWorkflow`，`--workflow sidecar-knowledge`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
+| `src/forersi/workflows/` | 覆盖三层改进闭环与通用子工作流的内置包：任务层 `task/`（`TaskDefaultWorkflow`，`--workflow task-default`；`TaskInferenceWorkflow`，`--workflow task-inference`）、工作流层 `rsi/`（`RsiDefaultWorkflow`，`--workflow rsi-default`）、基础设施层 `maintain/`（`ForersiMaintainWorkflow`，`--workflow forersi-maintain`，配套 `.agents/skills/forersi-maintain/SKILL.md`），以及任意工作流和命令行都可复用的通用子工作流 `sidecar/`（`SidecarCheckerWorkflow`，`--workflow sidecar-checker`；`SidecarWatchdogWorkflow`，`--workflow sidecar-watchdog`；`SidecarKnowledgeWorkflow`，`--workflow sidecar-knowledge`）。详见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层（`pi`、`codex`、`claude_code`、`antigravity`）、安装与登录检查、跨后端用量统计与模型定价（`usage.py`、`usage_store.py`、`pricing.py` 及各适配器的 `<adapter>/usage.py`），以及本地回环 MCP 工具宿主（[tool_mcp.py](src/forersi/agent_runtimes/tool_mcp.py)、`tool_stdio.py`）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 生成、基线对比汇总表与趋势图绘制。 |
 | `src/forersi/ui/tui/` | 终端工作区编排，以及基于 Textual 的 `Work progress` 界面（探索图、团队拓扑、概览、成本、消息空间与知识库）。 |
 | `src/forersi/utils/` | 跨工作流命名空间的分层 Jinja2 提示词模板渲染（`prompt_renderer.py`）、原子安全文件写入（`paths.py`）与跨平台进程生命周期工具（`process.py`）。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游第三方 crate 与补丁）。 |
-| `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`code-review`、`ci-cd`）与示例任务。 |
+| `docs/`、`tasks/` | 用户与开发者文档（`guide`、`cli`、`workflows`、`code-style`、`doc-style`、`code-review`、`architecture-decisions`、`ci-cd`）与示例任务。 |
 
 ## 代码与文档规范
 
-详细的模块布局、核心逻辑前置、docstring、ASCII 流程图与文档要求见 [docs/code-style_zh.md](docs/code-style_zh.md)：
+详细的模块布局、核心逻辑前置、docstring、ASCII 流程图与 `.j2` 提示词规范见 [docs/code-style_zh.md](docs/code-style_zh.md)，面向人类读者的双语文档写作与去 AI 味要求见 [docs/doc-style_zh.md](docs/doc-style_zh.md)：
 
 - 结构与注释：`src/forersi/` 根下只保留顶层入口，子系统按领域归入子包。文件和类内部把核心类、主入口与编排方法放在最上方，辅助实现放在后面；为公开函数和阶段级辅助函数编写清晰的英文 docstring，并在多阶段工作流、子流程与生命周期函数中附上 ASCII 流程图（`-->`、`+--`、`+->`）。
 - 诊断日志与标准流：Python 诊断日志统一使用 `from loguru import logger`，由 [src/forersi/logging.py](src/forersi/logging.py) 在进程入口初始化，独立进程各自写独立日志文件。正式命令结果写入 `stdout`，用法错误写入 `stderr`，Agent 对话记录与实验产物由会话存储模块管理。
@@ -109,7 +109,7 @@ Pull Request 标题与 Git 提交信息统一使用英文方括号标签格式�
 
 ## 社区交流、行为准则与安全
 
-- 讨论与问题反馈：使用答疑、工作流思路交流与案例分享请前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)；提交 Bug、新功能或工作流提案及可复现实验报告请通过 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
+- 社区讨论与问题反馈：实时交流可加入 [Discord](https://discord.gg/kqXHuqgfhU)，使用答疑、工作流思路交流与案例分享请前往 [GitHub Discussions](https://github.com/shiweijiezero/fore-rsi/discussions)；提交 Bug、新功能或工作流提案及可复现实验报告请通过 [GitHub Issues 模板](https://github.com/shiweijiezero/fore-rsi/issues/new/choose)。
 - 行为准则：参与 ForeRSI 社区互动请遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - 安全漏洞披露：发现安全漏洞请按 [SECURITY.md](SECURITY.md) 的指引私下报告，切勿直接提交公开 Issue。
 

@@ -67,7 +67,7 @@ class WatchdogReports:
         """Validate a non-empty Markdown report inside `self.directory` and record it in `published.json`.
 
         When `is_intervention=True`, also appends the report name to `interventions.json` so
-        Layer-2 `SessionMonitor` can distinguish verified interventions from routine `observe` pulses.
+        Workflow-layer `SessionMonitor` can distinguish verified interventions from routine `observe` pulses.
         """
         # Stage 1: Verify `report_path` is an absolute, non-empty `.md` file matching `review_target`.
         if not report_path.is_absolute():

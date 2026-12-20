@@ -9,7 +9,7 @@ Every candidate workflow directory under `<session>/workspaces/<id>-<name>/` sho
 
 ## Motivation
 
-When evolving a workflow in Layer 2 (`rsi-default`), two packaging mistakes commonly break deployment. First, copying and editing entire base prompt files or scattering ad-hoc helper scripts outside the workflow package causes drift against runtime prompt variables, resulting in Jinja2 `StrictUndefined` rendering errors mid-run or missing files when a user later launches `forersi --workflow <candidate-dir>` standalone. Second, mutating `BaseWorkflow` internals or changing `agent_roles` inside a candidate intended for live `.workflow-switch` deployment causes hot-mounting to fail or silently ignore the un-delegated methods, wasting outer-loop observation windows.
+When evolving a workflow at the Workflow layer (`rsi-default`), two packaging mistakes commonly break deployment. First, copying and editing entire base prompt files or scattering ad-hoc helper scripts outside the workflow package causes drift against runtime prompt variables, resulting in Jinja2 `StrictUndefined` rendering errors mid-run or missing files when a user later launches `forersi --workflow <candidate-dir>` standalone. Second, mutating `BaseWorkflow` internals or changing `agent_roles` inside a candidate intended for live `.workflow-switch` deployment causes hot-mounting to fail or silently ignore the un-delegated methods, wasting outer-loop observation windows.
 
 ## Principles and Analysis
 

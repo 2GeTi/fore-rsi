@@ -2422,6 +2422,32 @@ impl HeadlessServer {
                 }
                 true
             }
+            ServerEvent::TerminalAttachInputEvents { client_id, events } => {
+                if self.handoff_in_progress {
+                    debug!(
+                        client_id,
+                        count = events.len(),
+                        "ignored direct terminal event batch during handoff"
+                    );
+                    return false;
+                }
+                let Some(ClientConnection {
+                    mode: ClientConnectionMode::TerminalAttach { terminal_id },
+                    ..
+                }) = self.clients.get(&client_id)
+                else {
+                    return false;
+                };
+                let terminal_id = terminal_id.clone();
+                let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
+                    return false;
+                };
+                let scroll_before = runtime.scroll_metrics();
+                if let Err(err) = apply_client_pane_input_events(runtime, &events) {
+                    warn!(client_id, terminal_id = %terminal_id, err = %err);
+                }
+                runtime.scroll_metrics() != scroll_before || !events.is_empty()
+            }
             ServerEvent::ClientPasteRejected {
                 client_id,
                 size,

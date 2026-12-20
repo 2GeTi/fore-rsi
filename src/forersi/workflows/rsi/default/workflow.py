@@ -134,6 +134,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     checker_workgroup_name = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field = "supervisor_name"
     session_concluded_reason = "RSI workflow session concluded."
+    supports_progress_charts: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -254,7 +255,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             self.sync_candidate_inner_active_work(notify=False)
 
     def write_upstream_graduation_handoff(self) -> Path:
-        """Publish structured `<session>/shared/upstream_graduation.md` for Layer-3 `--reference` absorption."""
+        """Publish structured `<session>/shared/upstream_graduation.md` for Infrastructure-layer `--reference` absorption."""
         handoff_path = (self.session_directory / "shared" / "upstream_graduation.md").resolve()
         handoff_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         pool_items = self.exploration_pool.list()
@@ -757,7 +758,25 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             self.config.auto_resume_on_quota_reset
             or is_quota_auto_resume_enabled(self.session_directory)
         )
-        for session_ref in tuple(self.checkpoint.managed_inner_sessions):
+        for existing_ref in tuple(self.checkpoint.managed_inner_sessions):
+            with suppress(Exception):
+                existing_snap = self.inner_monitor.snapshot(existing_ref)
+                if (
+                    existing_snap is not None
+                    and existing_snap.exists
+                    and existing_snap.state == WorkflowState.RUNNING.value
+                ):
+                    return
+        resumable_refs = (
+            (self.checkpoint.active_inner_session,)
+            if self.checkpoint.active_inner_session
+            else (
+                (self.checkpoint.managed_inner_sessions[-1],)
+                if self.checkpoint.managed_inner_sessions
+                else ()
+            )
+        )
+        for session_ref in resumable_refs:
             with suppress(Exception):
                 snapshot = self.inner_monitor.snapshot(session_ref)
                 if (

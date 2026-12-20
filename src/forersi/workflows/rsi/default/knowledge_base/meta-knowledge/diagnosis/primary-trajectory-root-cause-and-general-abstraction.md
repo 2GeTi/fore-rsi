@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Trace Inner Root Causes in Primary Transcripts and Abstract General Workflow Mechanisms
 
-Full Layer-1 task sessions are expensive and scarce, often allowing only one to three live inner runs per workflow-evolution session. Diagnose inner bottlenecks directly from complete raw conversation trajectories, source checkouts, and raw evaluation outputs, then resolve upstream causes through owning-module Python mechanics, concise principle-level prompts, and autonomous self-repair rather than static workspace linters or single-incident constants.
+Full Task-layer sessions are expensive and scarce, often allowing only one to three live inner runs per workflow-evolution session. Diagnose inner bottlenecks directly from complete raw conversation trajectories, source checkouts, and raw evaluation outputs, then resolve upstream causes through owning-module Python mechanics, concise principle-level prompts, and autonomous self-repair rather than static workspace linters or single-incident constants.
 
 ## Motivation
 
@@ -32,8 +32,8 @@ Observable warning signs show immediately when upstream diagnosis or abstraction
    - Trace full Turn-1+ transcripts across `Explorer`, `Experimenter`, `Checker`, and `Watchdog` alongside `nodes_summary`, `stateful_role_resets`, and `usage` role/node breakdowns.
 2. Design the smallest general upstream upgrade from a blank slate and verify locally:
    - Check `git log` and parent `record.md` rationale, implement owning-module hook overrides and concise block-inherited `.j2` cues, and verify `load_workflow_class_from_directory`, `validate_knowledge_tree`, representative `render_role_prompt` calls, `ruff`, and `ty` directly in Bash.
-3. Deploy at the matched lifecycle boundary and record quantitative Layer-2 measurements:
-   - Deploy via `.workflow-switch`, `stop` + `resume --workflow`, or a clean `--reference` relaunch when `#0` is poisoned, and record quantitative inner frontier and velocity `measurements` on `#0` and promoted `mature` nodes so Layer-2 tracks causal gains objectively.
+3. Deploy at the matched lifecycle boundary and record quantitative Workflow-layer measurements:
+   - Deploy via `.workflow-switch`, `stop` + `resume --workflow`, or a clean `--reference` relaunch when `#0` is poisoned, and record quantitative inner frontier and velocity `measurements` on `#0` and promoted `mature` nodes so the Workflow layer tracks causal gains objectively.
 
 ## Boundaries and Exceptions
 

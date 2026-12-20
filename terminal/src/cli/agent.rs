@@ -373,7 +373,11 @@ fn agent_focus(params: AgentTarget) -> std::io::Result<i32> {
 }
 
 fn agent_attach(params: bindings::Attach) -> std::io::Result<i32> {
-    let bindings::Attach { target, takeover } = params;
+    let bindings::Attach {
+        target,
+        takeover,
+        detach_prefix,
+    } = params;
 
     let response = resolve_agent_target(&target, "cli:agent:attach:resolve")?;
     if response.get("error").is_some() {
@@ -384,7 +388,7 @@ fn agent_attach(params: bindings::Attach) -> std::io::Result<i32> {
         eprintln!("agent attach failed: response did not include terminal_id");
         return Ok(1);
     };
-    crate::client::run_terminal_attach(terminal_id.to_owned(), takeover)?;
+    crate::client::run_terminal_attach(terminal_id.to_owned(), takeover, detach_prefix)?;
     Ok(0)
 }
 

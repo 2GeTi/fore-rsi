@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 
@@ -49,17 +50,20 @@ __all__ = [
     "QUOTA_RESET_ETA_RE",
     "ROLLING_QUOTA_KEYWORDS",
     "compact_reset_eta",
+    "detached_recovery_process_env",
+    "effective_quota_auto_resume_enabled",
     "format_compact_eta_seconds",
     "is_quota_auto_resume_enabled",
     "parse_quota_stop_actor_and_model",
     "parse_reset_eta_seconds",
     "quota_auto_resume_due_signature",
+    "quota_auto_resume_preference",
     "read_saved_paused_at_epoch",
+    "set_quota_auto_resume_enabled",
     "spawn_detached_host_guardian",
     "spawn_detached_quota_resume_watcher",
     "spawn_detached_session_resume",
     "stop_detached_recovery_helpers",
-    "toggle_quota_auto_resume",
 ]
 
 QUOTA_MEMBER_MODEL_RE = re.compile(
@@ -292,7 +296,11 @@ def stop_detached_recovery_helpers(session_directory: Path) -> None:
                 payload = parsed
         if payload is not None and is_background_helper_alive(payload):
             raw_pid = payload.get("pid")
-            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid != os.getpid():
+            if (
+                isinstance(raw_pid, int)
+                and not isinstance(raw_pid, bool)
+                and raw_pid != os.getpid()
+            ):
                 with suppress(psutil.Error, OSError):
                     helper_process = psutil.Process(raw_pid)
                     descendants: list[psutil.Process] = []
@@ -316,15 +324,6 @@ def stop_detached_recovery_helpers(session_directory: Path) -> None:
             lock_path.unlink(missing_ok=True)
 
 
-def toggle_quota_auto_resume(session_directory: Path) -> bool:
-    """Flip `auto_resume_on_quota_reset` for `session_directory` and return the updated boolean."""
-    resolved_directory = session_directory.resolve()
-    return set_quota_auto_resume_enabled(
-        resolved_directory,
-        not is_quota_auto_resume_enabled(resolved_directory),
-    )
-
-
 def quota_auto_resume_due_signature(
     session_directory: Path,
     *,
@@ -332,7 +331,10 @@ def quota_auto_resume_due_signature(
     fallback_enabled: bool = False,
 ) -> tuple[int, int] | None:
     """Return `workflow.json` `(mtime_ns, size)` when an opted-in quota-paused session is due to resume."""
-    if not (is_quota_auto_resume_enabled(session_directory) or fallback_enabled):
+    if not effective_quota_auto_resume_enabled(
+        session_directory,
+        fallback_enabled=fallback_enabled,
+    ):
         return None
     countdown = quota_reset_remaining_seconds(session_directory, now_epoch=now_epoch)
     if countdown is None:
@@ -341,8 +343,31 @@ def quota_auto_resume_due_signature(
     return workflow_signature if remaining_seconds <= 0.0 else None
 
 
+def effective_quota_auto_resume_enabled(
+    session_directory: Path,
+    *,
+    fallback_enabled: bool = False,
+) -> bool:
+    """Resolve tri-state `quota_auto_resume_preference` falling back to `fallback_enabled` when unset."""
+    preference = quota_auto_resume_preference(session_directory)
+    return preference if preference is not None else fallback_enabled
+
+
 def is_quota_auto_resume_enabled(session_directory: Path) -> bool:
     """Return whether `session_directory` opted into automatic resume after a quota reset window."""
+    return effective_quota_auto_resume_enabled(session_directory, fallback_enabled=False)
+
+
+def quota_auto_resume_preference(session_directory: Path) -> bool | None:
+    """Return explicit `auto_resume_on_quota_reset` boolean for `session_directory`, or `None` when unset.
+
+    `WorkflowRunner.write_session_record` writes default `"auto_resume_on_quota_reset": false` into
+    every session's `runtime/workflow.json` while `TaskConstraints.auto_resume_on_quota_reset` stays
+    `null` until configured. Treat `workflow.json` `false` as an explicit opt-out only when marked
+    `"auto_resume_configured": true` (or when `revision_<N>.json` stores explicit `false`), so
+    untouched managed inner sessions inherit outer RSI `fallback_enabled=True` while explicit user
+    or task opt-outs remain authoritative.
+    """
     revision_flag: bool | None = None
     revision_mtime = -1
     task_directory = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / "task"
@@ -369,7 +394,7 @@ def is_quota_auto_resume_enabled(session_directory: Path) -> bool:
                         ):
                             revision_flag = bool(constraints["auto_resume_on_quota_reset"])
 
-    record_flag: bool | None = None
+    record_explicit_flag: bool | None = None
     record_mtime = -1
     record_path = (
         session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
@@ -380,15 +405,15 @@ def is_quota_auto_resume_enabled(session_directory: Path) -> bool:
         if isinstance(raw_record, dict) and isinstance(
             raw_record.get("auto_resume_on_quota_reset"), bool
         ):
-            record_flag = bool(raw_record["auto_resume_on_quota_reset"])
+            raw_flag = bool(raw_record["auto_resume_on_quota_reset"])
+            if raw_flag or bool(raw_record.get("auto_resume_configured")):
+                record_explicit_flag = raw_flag
 
-    if revision_flag is not None and record_flag is not None:
-        return record_flag if record_mtime >= revision_mtime else revision_flag
+    if revision_flag is not None and record_explicit_flag is not None:
+        return record_explicit_flag if record_mtime >= revision_mtime else revision_flag
     if revision_flag is not None:
         return revision_flag
-    if record_flag is not None:
-        return record_flag
-    return False
+    return record_explicit_flag
 
 
 def read_saved_paused_at_epoch(session_directory: Path) -> float | None:
@@ -498,20 +523,7 @@ def set_quota_auto_resume_enabled(
 
     resolved_directory = session_directory.resolve()
     task_store = Task(resolved_directory, auto_start_clock=False)
-    if (
-        (current_revision := task_store.current_task) is not None
-        and current_revision.task_submission.constraints.auto_resume_on_quota_reset != enabled
-    ):
-        updated_constraints = current_revision.task_submission.constraints.model_copy(
-            update={"auto_resume_on_quota_reset": enabled}
-        )
-        with suppress(ValueError):
-            task_store.publish_task(
-                current_revision.task_submission.model_copy(
-                    update={"constraints": updated_constraints}
-                ),
-                allow_clear_stop=True,
-            )
+    task_store.update_runtime_preferences(auto_resume_on_quota_reset=enabled)
 
     record_path = (
         resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
@@ -520,12 +532,13 @@ def set_quota_auto_resume_enabled(
         with suppress(OSError, ValueError):
             original_stat = record_path.stat()
             raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-            if (
-                isinstance(raw_record, dict)
-                and raw_record.get("auto_resume_on_quota_reset") != enabled
+            if isinstance(raw_record, dict) and (
+                raw_record.get("auto_resume_on_quota_reset") != enabled
+                or not raw_record.get("auto_resume_configured")
             ):
                 preserve_mtime = str(raw_record.get("state") or "") != WorkflowState.RUNNING.value
                 raw_record["auto_resume_on_quota_reset"] = enabled
+                raw_record["auto_resume_configured"] = True
                 write_private_text(
                     record_path,
                     json.dumps(raw_record, indent=2, ensure_ascii=False) + "\n",
@@ -556,9 +569,7 @@ def should_recover_unexpected_host_death(
         return False
     if WorkflowRunner.stop_request_path(session_directory).is_file():
         return False
-    if (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}"
-    ).is_file():
+    if (session_directory / WorkflowConfig.RUNTIME_DIR_NAME / f".stop-{expected_pid}").is_file():
         return False
     if read_task_stop(session_directory) is not None:
         return False
@@ -646,7 +657,11 @@ def session_crash_progress_signature(session_directory: Path) -> list[list[str]]
     if task_directory.is_dir():
         with suppress(OSError):
             for entry in sorted(task_directory.iterdir()):
-                if entry.name.startswith("revision_") and entry.name.endswith(".json") and entry.is_file():
+                if (
+                    entry.name.startswith("revision_")
+                    and entry.name.endswith(".json")
+                    and entry.is_file()
+                ):
                     with suppress(OSError):
                         digest = hashlib.sha256(entry.read_bytes()).hexdigest()
                         fingerprint.append(
@@ -686,9 +701,7 @@ def hash_semantic_usage_progress(usage_path: Path) -> str | None:
         return None
     if not isinstance(raw_usage, dict):
         return None
-    semantic_payload = {
-        key: value for key, value in raw_usage.items() if key != "active_seconds"
-    }
+    semantic_payload = {key: value for key, value in raw_usage.items() if key != "active_seconds"}
     encoded = json.dumps(
         semantic_payload,
         sort_keys=True,
@@ -928,8 +941,7 @@ def is_current_process_helper_lock_owner(lock_payload: dict[str, object]) -> boo
             if ancestor.pid != raw_pid:
                 continue
             return (
-                expected_created_at is None
-                or process_create_time(ancestor) == expected_created_at
+                expected_created_at is None or process_create_time(ancestor) == expected_created_at
             )
     return False
 
@@ -969,39 +981,30 @@ def is_background_helper_alive(lock_payload: dict[str, object]) -> bool:
         return False
 
 
-def detached_recovery_process_env() -> dict[str, str] | None:
-    """Build sanitized background-process environment preserving active macOS `.pyz` `PYTHONPATH`."""
+def detached_recovery_process_env(
+    *,
+    extra: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Build sanitized background-process environment preserving active macOS runtime `PYTHONPATH`."""
     # Defer UI module import so headless CLI and quota watcher startup avoid loading Textual.
     from forersi.ui.tui.tui_runner import sanitized_terminal_env
+    from forersi.ui.tui.work_progress.work_progress_runtime import resolve_active_progress_runtime
 
-    extra: dict[str, str] | None = None
-    pyz_archive = resolve_active_pyz_archive()
-    if pyz_archive is not None:
-        archive_entry = str(pyz_archive)
-        existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    merged_extra: dict[str, str] = dict(extra) if extra else {}
+    runtime_entry = resolve_active_progress_runtime()
+    if runtime_entry is not None:
+        archive_entry = str(runtime_entry)
+        existing_pythonpath = merged_extra.get("PYTHONPATH") or os.environ.get("PYTHONPATH", "")
         existing_parts = [part for part in existing_pythonpath.split(os.pathsep) if part]
         if archive_entry not in existing_parts:
             merged_pythonpath = os.pathsep.join([archive_entry, *existing_parts])
         else:
             merged_pythonpath = existing_pythonpath
-        extra = {"PYTHONPATH": merged_pythonpath}
-    return sanitized_terminal_env(extra=extra, strip_forersi_pane=True)
-
-
-def resolve_active_pyz_archive() -> Path | None:
-    """Return the active `.pyz` archive serving `forersi` when running inside a packaged macOS pane."""
-    if sys.argv and sys.argv[0].endswith(".pyz"):
-        candidate = Path(sys.argv[0]).expanduser()
-        if candidate.is_file():
-            return candidate.resolve()
-    # Defer top-level package import to avoid circular import during `forersi` initialization.
-    import forersi
-
-    module_path = Path(getattr(forersi, "__file__", "") or "")
-    for ancestor in (module_path, *module_path.parents):
-        if ancestor.suffix == ".pyz" and ancestor.is_file():
-            return ancestor.resolve()
-    return None
+        merged_extra["PYTHONPATH"] = merged_pythonpath
+    return sanitized_terminal_env(
+        extra=merged_extra or None,
+        strip_forersi_pane=True,
+    )
 
 
 if __name__ == "__main__":

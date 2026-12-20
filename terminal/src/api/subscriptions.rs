@@ -696,6 +696,7 @@ mod tests {
         PaneInfo {
             managed_key: None,
             created: false,
+            dormant: false,
             pane_id: "pane_1".into(),
             terminal_id: "terminal_1".into(),
             workspace_id: "workspace_1".into(),

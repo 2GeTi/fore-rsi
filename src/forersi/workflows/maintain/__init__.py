@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in Layer-3 repository maintenance workflow package."""
+"""Built-in Infrastructure-layer repository maintenance workflow package (`forersi-maintain`)."""
 
 from typing import TYPE_CHECKING
 

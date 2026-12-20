@@ -28,7 +28,7 @@ Inner session compact summary (`O(1)`): `{{ inner_context | tojson }}`
 {% endif %}{% endif %}
 
 Zero-poisoning Pass-2 rules (`Supervisor`'s narrative summaries are deliberately withheld):
-1. Open raw inner `all_transcript_paths` (including companion `subworkflows/` transcripts), `lineage.sqlite3`, `stateful_role_resets`, `usage`, `disk_free_gib`, `shared/` scripts, inner workspaces/patches, and raw `artifacts/` directly (`inspected_inner_records`, never derived reports alone).
+1. Open raw inner `all_transcript_paths` (including `subworkflows/` transcripts), `lineage.sqlite3`, `stateful_role_resets`, `usage`, `disk_free_gib`, `shared/` scripts, inner workspaces/patches, and raw `artifacts/` directly (`inspected_inner_records`, never derived reports alone).
 2. Verify 100% `#0` workload or deliverable parity without timeout truncation or leakage (`evaluation_workload_parity_verified`; leave `true` for a cold-start `#0` workflow before an inner run has executed).
 3. Verify real frontier, deliverable, or behavioral progress rather than busy-slot micro-tweaks, unmerged `mature` leaders, abandoned fixable failures, `stateful_role_resets > 0`, or resource/disk leaks (`substantive_velocity_and_synthesis_verified`), listing any concrete defects in `evidence_and_dynamics_defects`.
 4. Submit your final verdict via `{{ tool }}(approved=..., reason=..., ...)`: approve (`approved=true`) only when Pass 1 and Pass 2 both passed with zero defects; otherwise set `approved=false` with actionable rework instructions for `Supervisor`.

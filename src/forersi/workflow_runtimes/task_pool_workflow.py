@@ -3,7 +3,7 @@
 
 """Shared `Task` + `ExplorationPool` workflow base class and `Coordinator` lifecycle primitives.
 
-Both Layer-1 task workflows (`TaskDefaultWorkflow`, `TaskInferenceWorkflow`) and Layer-2 RSI workflows
+Both Task-layer workflows (`TaskDefaultWorkflow`, `TaskInferenceWorkflow`) and Workflow-layer RSI workflows
 (`RsiDefaultWorkflow`) operate over the same session stores (`Task`, `ExplorationPool`,
 `SharedDocs`, `KnowledgeBase`), standby/resume/stop control files, singleflight `report.md` /
 `frontier_brief.md` publishing, and entry `Coordinator` task intake. `TaskPoolWorkflow` and
@@ -93,15 +93,28 @@ from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspac
 CoordinatorT = TypeVar("CoordinatorT", bound="BaseAgent")
 
 OPERATOR_INTENT_FILENAME = "operator_intent.md"
+SCHEDULING_TASK_FIELDS: dict[str, Any] = {
+    "agent_team": {
+        "roles",
+        "watchdog_interval_seconds",
+        "context_window_tokens",
+        "auto_compact_percent",
+    },
+    "constraints": {
+        "resources": {"experiment_resources"},
+        "time_budget": True,
+        "token_budget": True,
+        "cost_budget": True,
+        "harness_budgets": True,
+    },
+}
 DECISION_LEDGER_FILENAME = "decision_ledger.md"
 OPERATOR_INTENT_STATE_FILENAME = ".operator-intent-revision.json"
-COORDINATOR_PROMPTS_FILENAME = ".coordinator-prompts.jsonl"
 LEAD_STANDBY_ROLE_NAMES: frozenset[str] = frozenset(
     {"Supervisor", "Maintainer", "Checker", "Watchdog", "Auditor", "Curator"}
 )
 
 __all__ = [
-    "COORDINATOR_PROMPTS_FILENAME",
     "DECISION_LEDGER_FILENAME",
     "BaseCoordinatorAgent",
     "TaskPoolWorkflow",
@@ -109,7 +122,6 @@ __all__ = [
     "commit_coordinator_task_submission",
     "coordinator_transcript_paths",
     "decision_ledger_file_path",
-    "enqueue_coordinator_prompt",
     "operator_intent_digest",
     "operator_intent_file_path",
     "read_operator_intent_revision",
@@ -134,6 +146,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     """
 
     supports_standby = True
+    supports_progress_charts: ClassVar[bool] = True
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     owns_exploration_pool: ClassVar[bool] = True
 
@@ -181,8 +194,6 @@ class TaskPoolWorkflow(BaseWorkflow):
         self.last_published_kb_sig: tuple[tuple[str, int, int], ...] = ()
         self.report_outcome: str | None = None
         self.cached_standby_targets: tuple[tuple[CanonicalHarness, str, str], ...] | None = None
-        self.external_coordinator_queue: asyncio.Queue[str] = asyncio.Queue()
-        self.external_coordinator_worker: asyncio.Task[None] | None = None
         self.exploration_pool.on_update = self.request_report_refresh
         self.knowledge_base.on_update = self.request_report_refresh
 
@@ -198,8 +209,13 @@ class TaskPoolWorkflow(BaseWorkflow):
 
         if self.standby:
             expected_coord = saved_coordinator_name or coordinator_class.role_name.lower()
-            coord_key = member_pane_key(
+            base_coord_key = member_pane_key(
                 self.workgroups.global_workgroup.workgroup_name, expected_coord
+            )
+            coord_key = (
+                f"forersi.inner.{self.subworkflow_pane_prefix}.{base_coord_key}"
+                if self.subworkflow_pane_prefix
+                else base_coord_key
             )
             await self.focus_work_progress_if_viewing_key(coord_key)
             coordinator, _ = await asyncio.gather(
@@ -211,7 +227,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     initial_state=AgentState.PAUSED,
                 ),
                 mount_saved_member_panes(
-                    self.session_directory.name,
+                    self.terminal_session_name,
                     self.session_directory,
                     workspace_id,
                     paused_members=self.paused_checkpoint_members(),
@@ -219,6 +235,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                     skip_members=(
                         (self.workgroups.global_workgroup.workgroup_name, expected_coord),
                     ),
+                    inner_session_name=self.subworkflow_pane_prefix,
                 ),
             )
             coordinator.on_entry_activated = self.on_standby_coordinator_activated
@@ -226,12 +243,12 @@ class TaskPoolWorkflow(BaseWorkflow):
             coordinator = await self.start_entry_agent(
                 coordinator_class,
                 workspace_id,
-                focus_pane=True,
+                focus_pane=(self.subworkflow_pane_prefix is None),
                 initial_state=None,
             )
             if self.resume:
                 await mount_saved_member_panes(
-                    self.session_directory.name,
+                    self.terminal_session_name,
                     self.session_directory,
                     workspace_id,
                     default_state="sleeping",
@@ -242,6 +259,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                             coordinator.agent_name,
                         ),
                     ),
+                    inner_session_name=self.subworkflow_pane_prefix,
                 )
         self.coordinator = coordinator
         self.workgroups.global_workgroup.saved_agent_names[coordinator_class.role_name] = (
@@ -258,7 +276,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         `Work progress` while `coordinator` rests dormant in `PAUSED`, so clicking `coordinator`
         in the sidebar reliably emits `pane.focused` and wakes its interactive CLI into `READY`.
         """
-        session_name = self.session_directory.name
+        session_name = self.terminal_session_name
         with suppress(Exception):
             snapshot = await terminal_session_snapshot(session_name)
             if snapshot is None:
@@ -476,7 +494,14 @@ class TaskPoolWorkflow(BaseWorkflow):
     async def on_external_task_revision(self, revision: TaskRevision) -> None:
         """Apply externally persisted `TaskRevision` updates (such as live UI budget/model edits)."""
         await self.apply_saved_task_quotas(revision)
-        sync_live_session_record_flags(self)
+        has_revision_auto_resume = (
+            revision.task_submission.constraints.auto_resume_on_quota_reset is not None
+        )
+        sync_live_session_record_flags(
+            self,
+            sync_auto_resume=has_revision_auto_resume,
+            auto_resume_configured=has_revision_auto_resume,
+        )
         self.request_report_refresh()
 
     def extra_prompt_context(self) -> dict[str, Any]:
@@ -512,7 +537,7 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
         self.operator_pause_reason = None
         self.stop_reason = None
-        self.can_clear_task_stop = False
+        self.can_clear_task_stop = bool(self.subworkflow_reparse_task)
         if self.standby:
             self.standby = False
             self.resume = True
@@ -582,13 +607,12 @@ class TaskPoolWorkflow(BaseWorkflow):
         return mode
 
     async def watch_stop_requests(self) -> None:
-        """Watch `<session>/runtime/.stop-request`, external task revisions, and Coordinator steering."""
+        """Watch `<session>/runtime/.stop-request` and external task revisions."""
         request_file = WorkflowRunner.stop_request_path(self.session_directory)
         while not self.shutting_down:
             ext_rev = self.task.reload_external_revisions()
             if ext_rev is not None and self.active_event.is_set() and not self.shutting_down:
                 await self.on_external_task_revision(ext_rev)
-            self.collect_external_coordinator_prompts()
             if request_file.is_file():
                 try:
                     raw = request_file.read_text(encoding="utf-8", errors="replace").strip().lower()
@@ -601,69 +625,6 @@ class TaskPoolWorkflow(BaseWorkflow):
                 self.request_operator_stop(reason, finish_task=finish_task)
                 return
             await asyncio.sleep(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS)
-
-    def collect_external_coordinator_prompts(self) -> None:
-        """Drain `<session>/runtime/.coordinator-prompts.jsonl` into `self.coordinator` turns."""
-        queue_file = coordinator_prompts_path(self.session_directory)
-        if (
-            self.shutting_down
-            or self.standby
-            or self.coordinator is None
-            or not queue_file.is_file()
-        ):
-            return
-        drain_path = queue_file.with_name(f"{COORDINATOR_PROMPTS_FILENAME}.draining")
-        try:
-            queue_file.replace(drain_path)
-            raw_lines = drain_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return
-        finally:
-            with suppress(OSError):
-                drain_path.unlink(missing_ok=True)
-
-        queued_any = False
-        for line in raw_lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            prompt_text = ""
-            try:
-                payload = json.loads(stripped)
-                if isinstance(payload, dict):
-                    prompt_text = str(payload.get("prompt") or "").strip()
-            except json.JSONDecodeError:
-                prompt_text = stripped
-            if not prompt_text:
-                continue
-            record_operator_intent(
-                self.session_directory,
-                source="coordinator_console",
-                note=prompt_text,
-            )
-            self.external_coordinator_queue.put_nowait(prompt_text)
-            queued_any = True
-
-        if queued_any and (
-            self.external_coordinator_worker is None or self.external_coordinator_worker.done()
-        ):
-            self.external_coordinator_worker = self.subflow_tasks.create_task(
-                self.run_external_coordinator_turns()
-            )
-
-    async def run_external_coordinator_turns(self) -> None:
-        """Execute externally submitted operator prompts sequentially on `self.coordinator`."""
-        while not self.shutting_down and not self.external_coordinator_queue.empty():
-            prompt_text = await self.external_coordinator_queue.get()
-            coordinator = self.coordinator
-            if coordinator is None or self.shutting_down:
-                return
-            try:
-                await coordinator.run_unstructured_turn(prompt_text, step="operator_message")
-            except TURN_RUNTIME_EXCEPTIONS as error:
-                logger.warning("External Coordinator prompt turn failed: {}", error)
-                if not self.shutting_down and coordinator.state == AgentState.FAILED:
-                    await coordinator.set_state(coordinator.idle_state)
 
     async def watch_resume_requests(self) -> None:
         """Watch `<session>/runtime/.resume-request` and client presence while in standby."""
@@ -819,6 +780,15 @@ class TaskPoolWorkflow(BaseWorkflow):
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Enforce cumulative whole-task and per-harness `token_budget` / `cost_budget` caps."""
         if self.shutting_down:
+            return
+        if self.subworkflow_reparse_task:
+            self.task.sync_usage(
+                total_tokens=summary.total.total_tokens,
+                cost_usd=summary.total.cost_usd,
+                by_harness=summary.by_harness,
+                priced_tokens=summary.total.priced_tokens,
+                unpriced_tokens=summary.total.unpriced_tokens,
+            )
             return
         self.task.record_usage(
             total_tokens=summary.total.total_tokens,
@@ -1126,6 +1096,121 @@ class TaskPoolWorkflow(BaseWorkflow):
             knowledge_base=KnowledgeBase(session_directory, builtin_roots=cls.knowledge_base_dirs),
         )
 
+    @staticmethod
+    def same_task_requirements(
+        first: TaskRevision | None,
+        second: TaskRevision | None,
+    ) -> bool:
+        """Return True when `first` and `second` share identical non-scheduling task requirements."""
+        if first is None or second is None:
+            return False
+        if first is second:
+            return True
+        return first.task_submission.model_dump(
+            exclude=SCHEDULING_TASK_FIELDS
+        ) == second.task_submission.model_dump(exclude=SCHEDULING_TASK_FIELDS)
+
+    def base_watchdog_interval_seconds(
+        self,
+        interval_seconds: int | None,
+        *,
+        time_budget: float | None = None,
+    ) -> float:
+        """Return default Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
+        base_interval = float(interval_seconds if interval_seconds is not None else 1800)
+        if time_budget is not None:
+            return min(base_interval, max(300.0, time_budget / 3.0))
+        return base_interval
+
+    def effective_watchdog_interval_seconds(
+        self,
+        interval_seconds: int | None,
+        *,
+        time_budget: float | None = None,
+    ) -> float:
+        """Return effective Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
+        return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
+
+    async def deliver_watchdog_nudges(
+        self,
+        *,
+        reviewed_revision: TaskRevision | None,
+        review_number: int,
+        report_path: Path,
+        nudges: Mapping[str, str] | None,
+        sender_label: str = "sidecar-watchdog/auditor-1",
+    ) -> None:
+        """Deliver Watchdog review nudges to active, dormant, and saved internal teammates."""
+        if not nudges or not self.same_task_requirements(reviewed_revision, self.task.current_task):
+            return
+        live_members = (
+            *tuple(self.agent_scheduler.active_agents),
+            *tuple(self.agent_scheduler.dormant_agents),
+        )
+        by_full_name = {agent.get_full_name(): agent for agent in live_members}
+        by_short_name: dict[str, list[BaseAgent]] = {}
+        for agent in live_members:
+            by_short_name.setdefault(agent.agent_name, []).append(agent)
+
+        header = f"[Watchdog #{review_number} (`{report_path}`)]"
+        stashed_saved = False
+        for raw_target, raw_text in nudges.items():
+            target = raw_target.strip().strip("'\"`").strip()
+            text = raw_text.strip()
+            if not target or not text:
+                continue
+            notice = f"{header}\n{text}"
+            member = by_full_name.get(target)
+            if member is None and "/" not in target:
+                candidates = by_short_name.get(target, ())
+                if len(candidates) == 1:
+                    member = candidates[0]
+            if member is not None:
+                if (
+                    member is self.coordinator
+                    or member.role_name in ("Coordinator", "Checker", "Watchdog")
+                    or member.agent_runtime.is_entry_pane
+                ):
+                    continue
+                if member in self.agent_scheduler.active_agents:
+                    await self.deliver_agent_notice(member, notice, sender=sender_label, steer=True)
+                elif member.state != AgentState.FAILED:
+                    member.add_to_inbox(notice, sender=sender_label)
+                    stashed_saved = True
+                continue
+
+            saved_workgroup = None
+            saved_agent = ""
+            if "/" in target:
+                workgroup_part, agent_part = target.split("/", 1)
+                candidate_workgroup = self.workgroups.workgroups_by_name.get(workgroup_part.strip())
+                if (
+                    candidate_workgroup is not None
+                    and agent_part.strip() in candidate_workgroup.saved_member_names
+                ):
+                    saved_workgroup, saved_agent = candidate_workgroup, agent_part.strip()
+            else:
+                matches = [
+                    (candidate_workgroup, target)
+                    for candidate_workgroup in self.workgroups.values()
+                    if target in candidate_workgroup.saved_member_names
+                ]
+                if len(matches) == 1:
+                    saved_workgroup, saved_agent = matches[0]
+            if (
+                saved_workgroup is not None
+                and saved_workgroup.workgroup_name
+                not in (self.config.GLOBAL_WORKGROUP_NAME, "checkers", "watchdogs")
+                and not saved_agent.startswith(("coordinator", "checker-", "watchdog-"))
+            ):
+                saved_workgroup.stash_saved_inbox(
+                    saved_agent,
+                    [{"sender": sender_label, "message": notice}],
+                )
+                stashed_saved = True
+        if stashed_saved:
+            self.save_checkpoint()
+
 
 class BaseCoordinatorAgent(BaseAgent):
     """Shared user-facing `Coordinator` entry agent for `TaskPoolWorkflow` subclasses."""
@@ -1164,11 +1249,13 @@ class BaseCoordinatorAgent(BaseAgent):
     async def receive_task(self) -> None:
         """Parse `--task` once when configured; subsequent Coordinator turns are operator-driven."""
         task_file = self.workflow_config.task
-        if task_file is None or self.task.current_task is not None:
+        reparse = bool(getattr(self.workflow, "subworkflow_reparse_task", False))
+        if task_file is None or (self.task.current_task is not None and not reparse):
             return
         if self.workflow.standby:
             await self.workflow.wait_until_active()
-        if self.workflow.shutting_down or self.task.current_task is not None:
+        reparse = bool(getattr(self.workflow, "subworkflow_reparse_task", False))
+        if self.workflow.shutting_down or (self.task.current_task is not None and not reparse):
             return
         from forersi.workflow_runtimes.session_location import PORTABLE_TASK_FILENAME
         from forersi.workflow_runtimes.starter_tasks import builtin_task_data_dir
@@ -1218,6 +1305,7 @@ class BaseCoordinatorAgent(BaseAgent):
             raise RuntimeError(
                 f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts."
             )
+        self.workflow.subworkflow_reparse_task = False
 
 
 async def commit_coordinator_task_submission(
@@ -1228,18 +1316,32 @@ async def commit_coordinator_task_submission(
     before_backend_check: Callable[[], None] | None = None,
 ) -> tuple[TaskRevision | None, TaskRevision]:
     """Validate pricing, custom pre-checks, and backend auth, then commit quotas and `TaskRevision`."""
-    if (
-        workflow.task.current_task is None
-        and workflow.config.auto_resume_on_quota_reset
-        and not task_submission.constraints.auto_resume_on_quota_reset
-    ):
-        task_submission = task_submission.model_copy(
-            update={
-                "constraints": task_submission.constraints.model_copy(
-                    update={"auto_resume_on_quota_reset": True}
+    # Break import cycle with quota_recovery -> workflow_runtimes.
+    from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
+
+    if workflow.task.current_task is None:
+        disk_auto_resume = quota_auto_resume_preference(workflow.session_directory)
+        if disk_auto_resume is not None:
+            workflow.config.auto_resume_on_quota_reset = disk_auto_resume
+            if task_submission.constraints.auto_resume_on_quota_reset is None:
+                task_submission = task_submission.model_copy(
+                    update={
+                        "constraints": task_submission.constraints.model_copy(
+                            update={"auto_resume_on_quota_reset": disk_auto_resume}
+                        )
+                    }
                 )
-            }
-        )
+        elif (
+            workflow.config.auto_resume_on_quota_reset
+            and task_submission.constraints.auto_resume_on_quota_reset is None
+        ):
+            task_submission = task_submission.model_copy(
+                update={
+                    "constraints": task_submission.constraints.model_copy(
+                        update={"auto_resume_on_quota_reset": True}
+                    )
+                }
+            )
     usage_summary = workflow.collect_usage()
     workflow.task.sync_usage(
         total_tokens=usage_summary.total.total_tokens,
@@ -1281,34 +1383,27 @@ async def commit_coordinator_task_submission(
                 task_submission,
                 allow_clear_stop=workflow.can_clear_task_stop,
             )
-            if task_submission.constraints.auto_resume_on_quota_reset is not None:
+            workflow.subworkflow_reparse_task = False
+            workflow.can_clear_task_stop = False
+            has_submission_auto_resume = (
+                task_submission.constraints.auto_resume_on_quota_reset is not None
+            )
+            if has_submission_auto_resume:
                 workflow.config.auto_resume_on_quota_reset = bool(
                     task_submission.constraints.auto_resume_on_quota_reset
                 )
             if team.elastic_slots is not None:
                 workflow.config.elastic_slots = bool(team.elastic_slots)
-            if (
-                task_submission.constraints.auto_resume_on_quota_reset is not None
-                or team.elastic_slots is not None
-            ):
-                sync_live_session_record_flags(workflow)
+            if has_submission_auto_resume or team.elastic_slots is not None:
+                sync_live_session_record_flags(
+                    workflow,
+                    sync_auto_resume=has_submission_auto_resume,
+                    auto_resume_configured=has_submission_auto_resume,
+                )
     except ValueError as error:
         raise ToolError(f"Task declaration was not accepted: {error}") from error
     record_task_submission_intent(workflow.session_directory, previous, revision)
     return previous, revision
-
-
-def enqueue_coordinator_prompt(session_directory: Path, prompt: str) -> bool:
-    """Append `prompt` to `<session>/runtime/.coordinator-prompts.jsonl` for live Coordinator execution."""
-    cleaned = prompt.strip()
-    if not cleaned:
-        return False
-    target = coordinator_prompts_path(session_directory)
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    record = json.dumps({"prompt": cleaned}, ensure_ascii=False) + "\n"
-    with target.open("a", encoding="utf-8") as handle:
-        handle.write(record)
-    return True
 
 
 def operator_intent_file_path(session_directory: Path) -> Path:
@@ -1500,12 +1595,12 @@ def stop_pool_workflow(
     return {"stopping": True, "mode": mode, "reason": reason}
 
 
-def coordinator_prompts_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/.coordinator-prompts.jsonl` for cross-pane operator steering."""
-    return WorkflowRunner.runtime_directory(session_directory) / COORDINATOR_PROMPTS_FILENAME
-
-
-def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
+def sync_live_session_record_flags(
+    workflow: TaskPoolWorkflow,
+    *,
+    sync_auto_resume: bool = True,
+    auto_resume_configured: bool = False,
+) -> None:
     """Persist `auto_resume_on_quota_reset` and `elastic_slots` into `runtime/workflow.json` and sync helpers."""
     # Break import cycle with quota_recovery -> workflow_runtimes.
     from forersi.workflow_runtimes.quota_recovery import (
@@ -1523,14 +1618,20 @@ def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
             payload = json.loads(record_path.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
                 changed = False
-                if (
-                    payload.get("auto_resume_on_quota_reset")
-                    != workflow.config.auto_resume_on_quota_reset
-                ):
-                    payload["auto_resume_on_quota_reset"] = (
-                        workflow.config.auto_resume_on_quota_reset
-                    )
-                    changed = True
+                if sync_auto_resume:
+                    if (
+                        payload.get("auto_resume_on_quota_reset")
+                        != workflow.config.auto_resume_on_quota_reset
+                    ):
+                        payload["auto_resume_on_quota_reset"] = (
+                            workflow.config.auto_resume_on_quota_reset
+                        )
+                        changed = True
+                    if (
+                        auto_resume_configured or workflow.config.auto_resume_on_quota_reset
+                    ) and not payload.get("auto_resume_configured"):
+                        payload["auto_resume_configured"] = True
+                        changed = True
                 if payload.get("elastic_slots") != workflow.config.elastic_slots:
                     payload["elastic_slots"] = workflow.config.elastic_slots
                     changed = True
@@ -1545,10 +1646,14 @@ def sync_live_session_record_flags(workflow: TaskPoolWorkflow) -> None:
                             record_path,
                             ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
                         )
-    if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
-        spawn_detached_host_guardian(workflow.session_directory.name, workflow.session_directory)
-    elif not workflow.config.auto_resume_on_quota_reset:
-        stop_detached_recovery_helpers(workflow.session_directory)
+    if sync_auto_resume:
+        if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
+            spawn_detached_host_guardian(
+                workflow.session_directory.name,
+                workflow.session_directory,
+            )
+        elif not workflow.config.auto_resume_on_quota_reset:
+            stop_detached_recovery_helpers(workflow.session_directory)
 
 
 def format_task_comments(raw_comments: Sequence[str] | str | None) -> str:

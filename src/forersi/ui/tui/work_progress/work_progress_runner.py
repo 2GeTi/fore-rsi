@@ -29,7 +29,7 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
 
     Called by `TuiRunner.prepare()`. Runs Python with `-P` (`sys.flags.safe_path`) so user-site
     packages remain importable without prepending the project's working directory to `sys.path`,
-    using `archive` (`.pyz`) on macOS when provided by `prepare_progress_runtime()`.
+    using `archive` (`work-progress-runtime/`) on macOS when provided by `prepare_progress_runtime()`.
     """
     from forersi.workflow_runtimes.task_state import read_task_stop
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -62,6 +62,7 @@ async def ensure_work_progress_pane(session_name: str, archive: Path | None) -> 
             "forersi_can_finish": "1" if can_finish else "0",
         },
         command=[sys.executable, "-P", *entry, session_name],
+        environment={"PYTHONPATH": str(archive)} if archive is not None else None,
     )
     return pane["workspace_id"]
 
@@ -70,7 +71,7 @@ def run_embedded_page() -> None:
     """Run `WorkProgressApp` inside a ForeRSI terminal pane.
 
     Invoked either via `python -P -m forersi.ui.tui.work_progress.work_progress_runner ...`
-    or from the macOS `work-progress-pane.pyz` `__main__.py` bootstrap. Clears
+    or from the macOS `work-progress-runtime` `__main__.py` bootstrap. Clears
     `TEXTUAL_ALLOW_SIGNALS` so `Ctrl+C` is handled by the enclosing ForeRSI terminal client.
     """
     import sqlite3
@@ -79,12 +80,13 @@ def run_embedded_page() -> None:
 
     from forersi.__main__ import configure_utf8_stdio
     from forersi.ui.tui.work_progress.app import WorkProgressApp
+    from forersi.ui.tui.work_progress.work_progress_runtime import resolve_active_progress_runtime
 
     configure_utf8_stdio()
     (session_name,) = sys.argv[1:]
     os.environ.pop("TEXTUAL_ALLOW_SIGNALS", None)
     session_dir = get_workflow_session_directory(session_name)
-    entry_path = Path(sys.argv[0]) if sys.argv and sys.argv[0].endswith(".pyz") else None
+    entry_path = resolve_active_progress_runtime()
     while True:
         try:
             app = WorkProgressApp(session_dir)
@@ -98,7 +100,8 @@ def run_embedded_page() -> None:
         except Exception:
             logger.exception("Work progress viewer crashed; restarting in place.")
             time.sleep(1.0)
-            if entry_path is not None and entry_path.is_file() and zipfile.is_zipfile(entry_path):
+            if is_valid_runtime_entry(entry_path):
+                ensure_runtime_entry_pythonpath(entry_path)
                 os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
             continue
         if result == "reload" or app.return_code not in (None, 0):
@@ -108,11 +111,34 @@ def run_embedded_page() -> None:
                     app.return_code,
                 )
                 time.sleep(0.5)
-            if entry_path is None or (entry_path.is_file() and zipfile.is_zipfile(entry_path)):
+            if entry_path is None or is_valid_runtime_entry(entry_path):
+                ensure_runtime_entry_pythonpath(entry_path)
                 os.execv(sys.executable, [sys.executable, "-P", *sys.argv])
             time.sleep(0.3)
             continue
         break
+
+
+def is_valid_runtime_entry(entry_path: Path | None) -> bool:
+    """Return `True` when `entry_path` is a runnable `work-progress-runtime` directory or `.pyz`."""
+    if entry_path is None:
+        return False
+    if entry_path.is_dir():
+        return (entry_path / "__main__.py").is_file()
+    return entry_path.is_file() and zipfile.is_zipfile(entry_path)
+
+
+def ensure_runtime_entry_pythonpath(entry_path: Path | None) -> None:
+    """Prepend `entry_path` onto `PYTHONPATH` so `sitecustomize.py` strips editable roots before `site.main()`."""
+    if entry_path is None or not entry_path.is_dir():
+        return
+    entry_str = str(entry_path.resolve())
+    existing = [
+        item
+        for item in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+        if item and item != entry_str and not item.endswith(".pyz")
+    ]
+    os.environ["PYTHONPATH"] = os.pathsep.join([entry_str, *existing])
 
 
 if __name__ == "__main__":

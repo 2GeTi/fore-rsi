@@ -49,7 +49,7 @@ type PreEditChallengeRunner = Callable[
 
 
 class MaintainerAgent(BaseAgent):
-    """Primary Layer-3 maintainer consolidating discoveries into blank-slate code or reviewing PRs.
+    """Primary Infrastructure-layer maintainer consolidating discoveries into blank-slate code or reviewing PRs.
 
     Adaptive 3-stage state machine per cycle:
         Stage 1 `maintainer/scope_and_design.j2`
@@ -143,7 +143,7 @@ class MaintainerAgent(BaseAgent):
         principle_paths = [
             str(path)
             for path in resolve_principle_paths(
-                ("code_style", "code_review", "decisions", "ui_copy"),
+                ("code_style", "doc_style", "code_review", "decisions", "ui_copy"),
                 repository_root=repository_root,
             )
         ]
@@ -211,7 +211,7 @@ class MaintainerAgent(BaseAgent):
                 )
                 cycle.write_state_card(
                     [
-                        f"# Layer-3 Cycle #{self.review_number} State Card",
+                        f"# Infrastructure-Layer Cycle #{self.review_number} State Card",
                         f"- Mode: `{plan.mode}` | Scope: `{plan.scope}` | Repo: `{plan.repository_root}`",
                         f"- Plan artifact: `{plan_artifact_path}`",
                         f"- Planned deletions: {plan.superseded_paths_to_delete[:6]}",
@@ -266,7 +266,7 @@ class MaintainerAgent(BaseAgent):
                     self.current_execution = execution
                     cycle.write_state_card(
                         [
-                            f"# Layer-3 Cycle #{self.review_number} State Card",
+                            f"# Infrastructure-Layer Cycle #{self.review_number} State Card",
                             f"- Candidate: `#{execution.candidate_id}` | local_verified={execution.local_verification_passed} | unresolved={len(execution.unresolved_defects)}",
                             f"- Touched files: {execution.touched_or_reviewed_files[:6]}",
                         ],

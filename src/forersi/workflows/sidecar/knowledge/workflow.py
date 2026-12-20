@@ -15,16 +15,22 @@ focused 3-role team (`Coordinator`, `Curator`, `Checker`) to solve two unified k
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import ClassVar, cast
 
+from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_workflow import ReferenceSession
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.subworkflows import (
+    read_persisted_session_references,
+    resolve_enclosing_parent_session_dir,
+)
 
 from . import PROMPTS_DIR
 from .agents import CheckerAgent, CoordinatorAgent, CuratorAgent
@@ -89,6 +95,30 @@ class SidecarKnowledgeWorkflow(LeadCheckerPoolWorkflow[KnowledgeCheckpoint]):
     checker_workgroup_name = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field = "curator_name"
     session_concluded_reason = "Knowledge curation session concluded."
+
+    def __init__(
+        self,
+        config: WorkflowConfig,
+        session_directory: Path,
+        *,
+        cache_directory: Path | None = None,
+    ) -> None:
+        """Initialize knowledge curation state and auto-bind any enclosing `run_subworkflow` parent."""
+        super().__init__(config, session_directory, cache_directory=cache_directory)
+        self.bind_reference_sessions(())
+
+    def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
+        """Bind `--reference` sessions, defaulting to the enclosing parent session under `run_subworkflow`."""
+        if not reference_sessions:
+            enclosing_parent = resolve_enclosing_parent_session_dir(self.session_directory)
+            if enclosing_parent is not None and not read_persisted_session_references(
+                self.session_directory
+            ):
+                super().bind_reference_sessions(
+                    (ReferenceSession(name=enclosing_parent.name, directory=enclosing_parent),)
+                )
+                return
+        super().bind_reference_sessions(reference_sessions)
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
         """Drive the continuous `Curator` + blind `Checker` curation loop."""

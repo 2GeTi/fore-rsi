@@ -5,8 +5,9 @@
 
 `SidecarCheckerWorkflow` (`--workflow sidecar-checker`) runs on `LeadCheckerPoolWorkflow` with a
 2-role verification team (`Coordinator`, `Checker`) and serves as both:
-1. Companion verification sidecar attached to `TaskDefaultWorkflow` / `TaskInferenceWorkflow` under
-   `<session>/subworkflows/sidecar-checker/` (`AttachedCheckerSidecar`):
+1. Attached verification subworkflow mounted by any parent workflow (such as `TaskDefaultWorkflow` /
+   `TaskInferenceWorkflow` or custom workflows) under `<session>/subworkflows/sidecar-checker/`
+   (`AttachedCheckerSidecar`):
    - `--reference` adoption, `#0` baseline, and pre-edit Socratic challenges run in 1 blind
      cross-family `Checker` turn.
    - Candidate `#1+` (`publish=True` or `is_finish=True`) runs in 1 dedicated independent
@@ -38,6 +39,10 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.subworkflows import (
+    read_persisted_session_references,
+    resolve_enclosing_parent_session_dir,
+)
 
 from . import PROMPTS_DIR
 from .agents import CheckerAgent, CoordinatorAgent
@@ -98,11 +103,11 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         self.attached_close_event = asyncio.Event()
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Host resident companion reviews when attached, or run standalone `--reference` verification."""
+        """Host resident attached reviews, or run one-shot `run_subworkflow` / `--reference` verification."""
         await run_checker_subflow(self, workspace_id)
 
     def effective_target_pool(self) -> ExplorationPool | None:
-        """Return the attached parent's `ExplorationPool` when companion-mounted, or `None`."""
+        """Return the attached parent's `ExplorationPool` when mounted in-process, or `None`."""
         if (
             self.attached_parent is not None
             and not self.storage_abandoned
@@ -112,26 +117,39 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         return None
 
     def active_work_pool(self) -> ExplorationPool | None:
-        """Route companion turns to the parent pool and keep standalone target IDs isolated."""
+        """Route attached turns to the parent pool and keep standalone target IDs isolated."""
         return self.effective_target_pool()
 
     def resolve_target_session_dir(self) -> Path:
-        """Return the attached parent session directory, persisted/referenced target session, or `session_directory`."""
+        """Return the attached parent, explicit/persisted `--reference` target, enclosing `run_subworkflow` parent, or `session_directory`."""
         if self.attached_parent is not None:
             return self.attached_parent.session_directory.resolve()
-        raw_target = (self.checkpoint.target_session or "").strip()
-        if raw_target:
-            _, _, candidate = resolve_monitored_session_target(
-                self.session_directory.parent,
-                raw_target,
-            )
-            if candidate.is_dir() or not self.reference_sessions:
-                return candidate
+        enclosing_parent = resolve_enclosing_parent_session_dir(self.session_directory)
+        sibling_root = (
+            enclosing_parent.parent
+            if enclosing_parent is not None
+            else self.session_directory.parent
+        )
+        persisted_refs = read_persisted_session_references(self.session_directory)
         if self.reference_sessions:
             _, _, resolved = resolve_monitored_session_target(
-                self.session_directory.parent,
+                sibling_root,
                 str(self.reference_sessions[0].directory),
             )
+            self.checkpoint.target_session = str(resolved)
+            return resolved
+        if enclosing_parent is not None and not persisted_refs:
+            self.checkpoint.target_session = str(enclosing_parent)
+            return enclosing_parent
+        raw_target = (self.checkpoint.target_session or "").strip()
+        if raw_target:
+            _, _, candidate = resolve_monitored_session_target(sibling_root, raw_target)
+            if candidate.is_dir() or not persisted_refs:
+                self.checkpoint.target_session = str(candidate)
+                return candidate
+        if persisted_refs:
+            _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
+            self.checkpoint.target_session = str(resolved)
             return resolved
         return self.session_directory.resolve()
 

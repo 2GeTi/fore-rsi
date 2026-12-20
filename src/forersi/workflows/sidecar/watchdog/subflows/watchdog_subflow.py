@@ -25,6 +25,7 @@ from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME, Kn
 from forersi.workflow_runtimes.knowledge_trees import mirror_knowledge_tree
 from forersi.workflow_runtimes.session_monitor import capture_session_snapshot
 from forersi.workflow_runtimes.shared_docs import SharedDocs
+from forersi.workflow_runtimes.subworkflows import resolve_enclosing_parent_session_dir
 from forersi.workflow_runtimes.task import Task
 from forersi.workflow_runtimes.task_pool_workflow import BaseCoordinatorAgent
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
@@ -502,6 +503,8 @@ async def wait_for_next_watchdog_trigger(
     if parent is None:
         if last_review_monotonic is None:
             return ("initial_audit",)
+        if resolve_enclosing_parent_session_dir(workflow.session_directory) is not None:
+            return ()
         snapshot, reasons = await workflow.target_monitor.wait_for_wakeup(
             str(target_dir),
             timeout_seconds=float(max(300, workflow.checkpoint.next_review_after_seconds)),
@@ -705,7 +708,7 @@ def compute_companion_watchdog_wait_seconds(
     parent: TaskPoolWorkflow,
     last_review_monotonic: float | None,
 ) -> tuple[float, float]:
-    """Compute `(base_interval, scheduled_wait)` for the next companion Watchdog tick."""
+    """Compute `(base_interval, scheduled_wait)` for the next attached Watchdog tick."""
     effective_interval_hook = getattr(parent, "effective_watchdog_interval_seconds", None)
     parent_revision = parent.task.current_task
     base_interval = (
@@ -724,7 +727,9 @@ def compute_companion_watchdog_wait_seconds(
         settled_non_baseline = sum(
             1
             for item in parent.exploration_pool.list()
-            if item.exploration_id != "0" and item.status in ("mature", "retired")
+            if item.exploration_id != "0"
+            and item.reused_from is None
+            and item.status in ("mature", "retired")
         )
         if last_review_monotonic is None:
             scheduled_wait = min(scheduled_wait, INITIAL_WAVE_WATCHDOG_SECONDS)
@@ -825,7 +830,9 @@ def check_companion_watchdog_stall_wakeup(
         else fallback_base_elapsed + max(0.0, monotonic() - fallback_started_at)
     )
     raw_last_elapsed = getattr(parent, "watchdog_last_review_elapsed_seconds", None)
-    last_actual_elapsed = elapsed_now if raw_last_elapsed is None else float(raw_last_elapsed)
+    last_actual_elapsed = (
+        fallback_base_elapsed if raw_last_elapsed is None else float(raw_last_elapsed)
+    )
     elapsed_since_actual_review = max(0.0, elapsed_now - last_actual_elapsed)
     experiment_subflow = getattr(parent, "experiments", None)
     has_leased_units = experiment_subflow is not None and any(
@@ -921,7 +928,7 @@ async def deliver_nudges_to_target(
     published_sequence: int,
     nudges: dict[str, str],
 ) -> None:
-    """Deliver peer `nudges` natively when companion-attached, or persist to `shared/messages/` standalone."""
+    """Deliver peer `nudges` natively when attached, or persist to `shared/messages/` standalone."""
     if not nudges:
         return
     parent = workflow.attached_parent
@@ -935,7 +942,7 @@ async def deliver_nudges_to_target(
                 nudges=nudges,
                 sender_label=f"sidecar-watchdog/{auditor.agent_name}",
             )
-        return
+            return
 
     target_docs = SharedDocs(target_dir)
     for raw_member, text in nudges.items():

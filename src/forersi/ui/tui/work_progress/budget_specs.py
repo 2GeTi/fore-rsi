@@ -273,7 +273,7 @@ from forersi.agent_runtimes.account_profiles import (
     auto_snapshot_current_profile,
 )
 from forersi.utils.paths import stage_runtime_asset
-from forersi.utils.terminal import call_terminal_rpc
+from forersi.utils.terminal import call_terminal_rpc, list_terminal_panes, run_terminal
 
 harness_name = {normalized_harness!r}
 term_session = {term_session!r}
@@ -283,23 +283,22 @@ async def return_to_progress() -> None:
     if not term_session:
         return
     try:
-        listing = await call_terminal_rpc(term_session, "pane.list", {{}})
-        panes = (listing or {{}}).get("panes", []) if isinstance(listing, dict) else []
+        panes = await list_terminal_panes(term_session) or []
         work_progress_id = None
         self_pane_id = None
         for pane_entry in panes:
-            if not isinstance(pane_entry, dict):
-                continue
-            pane_id = pane_entry.get("pane_id")
+            pane_id = str(pane_entry.get("pane_id") or "")
             managed_key = str(pane_entry.get("managed_key") or pane_entry.get("key") or "")
             if managed_key == "forersi.work-progress":
                 work_progress_id = pane_id
             elif pane_key and managed_key == pane_key:
                 self_pane_id = pane_id
         if work_progress_id:
-            await call_terminal_rpc(term_session, "pane.focus", {{"pane_id": work_progress_id}})
+            if await call_terminal_rpc(term_session, "pane.focus", {{"pane_id": work_progress_id}}) is None:
+                await run_terminal(["pane", "focus", work_progress_id], term_session, capture_output=True)
         if self_pane_id:
-            await call_terminal_rpc(term_session, "pane.close", {{"pane_id": self_pane_id}})
+            if await call_terminal_rpc(term_session, "pane.close", {{"pane_id": self_pane_id}}) is None:
+                await run_terminal(["pane", "close", self_pane_id], term_session, capture_output=True)
     except Exception:
         pass
 

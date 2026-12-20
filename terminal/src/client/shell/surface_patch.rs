@@ -68,6 +68,18 @@ fn fast_path_blocker(
         Some("client_surface_patch.fallback.fore_rsi_stop_armed")
     } else if state.config_diagnostic.is_some() {
         Some("client_surface_patch.fallback.config_diagnostic")
+    } else if state.endpoints.iter().any(|endpoint| {
+        endpoint.endpoint_id == state.active_endpoint_id
+            && endpoint.status != ClientEndpointStatus::Online
+    }) {
+        Some("client_surface_patch.fallback.endpoint_lifecycle")
+    } else if state.config.fore_rsi
+        && state
+            .snapshot
+            .as_deref()
+            .is_some_and(render::sidebar_fore_rsi::has_non_progress_global_alert)
+    {
+        Some("client_surface_patch.fallback.fore_rsi_alert")
     } else if state.visible_endpoint_notice.is_some() {
         Some("client_surface_patch.fallback.endpoint_notice")
     } else if state.visible_notification.is_some() {

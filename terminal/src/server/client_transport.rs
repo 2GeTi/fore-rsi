@@ -511,6 +511,11 @@ pub(crate) enum ServerEvent {
         terminal_id: String,
         events: Vec<ClientPaneInputEvent>,
     },
+    /// A direct-attach client delivered semantic pane input events for its attached terminal.
+    TerminalAttachInputEvents {
+        client_id: u64,
+        events: Vec<ClientPaneInputEvent>,
+    },
     /// A client-owned shell published one host terminal theme observation.
     ClientShellHostTheme {
         client_id: u64,
@@ -1336,6 +1341,58 @@ fn client_read_loop_with_endpoint_controls(
                         code,
                         message,
                     },
+                }
+            }
+            ClientMessage::EndpointControl { kind, data }
+                if kind == crate::protocol::endpoint::TERMINAL_ATTACH_INPUT_EVENTS_KIND =>
+            {
+                let Ok(events) = serde_json::from_str::<Vec<ClientPaneInputEvent>>(&data) else {
+                    warn!(
+                        client_id,
+                        "malformed direct-attach input event batch, closing"
+                    );
+                    let _ = server_event_tx
+                        .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                    break;
+                };
+                match pane_input_event_limit(&events) {
+                    InputEventLimit::WithinLimits => {
+                        ServerEvent::TerminalAttachInputEvents { client_id, events }
+                    }
+                    InputEventLimit::TooManyEvents => {
+                        warn!(
+                            client_id,
+                            count = events.len(),
+                            "oversized direct-attach input batch, closing"
+                        );
+                        let _ = server_event_tx
+                            .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                        break;
+                    }
+                    InputEventLimit::PasteTooLarge { size } => {
+                        warn!(
+                            client_id,
+                            size,
+                            max = MAX_INPUT_PAYLOAD,
+                            "oversized direct-attach paste, rejecting"
+                        );
+                        ServerEvent::ClientPasteRejected {
+                            client_id,
+                            size,
+                            max: MAX_INPUT_PAYLOAD,
+                        }
+                    }
+                    InputEventLimit::InputPayloadTooLarge { size } => {
+                        warn!(
+                            client_id,
+                            size,
+                            max = MAX_INPUT_PAYLOAD,
+                            "oversized direct-attach input, closing"
+                        );
+                        let _ = server_event_tx
+                            .blocking_send(ServerEvent::ClientDisconnected { client_id });
+                        break;
+                    }
                 }
             }
             ClientMessage::EndpointControl { kind, data }

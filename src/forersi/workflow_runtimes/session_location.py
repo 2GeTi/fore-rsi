@@ -14,7 +14,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import closing, suppress
 from pathlib import Path
 
@@ -35,6 +35,7 @@ __all__ = [
     "is_inside",
     "is_relocated_session_directory",
     "is_valid_terminal_session_name",
+    "match_session_workspace_node_id",
     "owns_native_harness_storage",
     "rebase_session_internal_path",
     "rebase_task_file_path",
@@ -382,6 +383,75 @@ def rebase_task_file_path(
     if portable_task.is_file():
         return portable_task.resolve()
     return None
+
+
+def match_session_workspace_node_id(
+    raw_workflow_path: str | None,
+    *,
+    session_directory: Path,
+    workspaces_directory: Path,
+    node_ids: Collection[str],
+    workspace_path_to_id: Mapping[Path, str],
+    allow_unregistered_numeric_prefix: bool = False,
+) -> str | None:
+    """Return the exploration `#ID` owned by `session_directory` whose `workspaces/<id>-*` matches `raw_workflow_path`.
+
+    Called by `ui.tui.work_progress.subworkflow_sessions` and `workflows.rsi.default.inner_sessions`
+    to attribute inner task sessions and `.workflow-switch` transitions onto their owning outer
+    exploration node without claiming sibling `outputs/<other-session>/workspaces/<id>-*` trees.
+    """
+    if not raw_workflow_path or not raw_workflow_path.strip():
+        return None
+    spec_path_text, _ = split_workflow_spec_class_suffix(raw_workflow_path.strip())
+    if not spec_path_text:
+        return None
+    candidate_path = Path(spec_path_text).expanduser()
+    if candidate_path.name == "workflow.py":
+        candidate_path = candidate_path.parent
+    with suppress(OSError):
+        resolved = candidate_path.resolve()
+        if (direct_id := workspace_path_to_id.get(resolved)) is not None:
+            return direct_id
+        if resolved.parent == workspaces_directory.resolve():
+            prefix, separator, _ = resolved.name.partition("-")
+            if separator and (
+                prefix in node_ids or (allow_unregistered_numeric_prefix and prefix.isdigit())
+            ):
+                return prefix
+
+    normalized = spec_path_text.replace("\\", "/").rstrip("/").removesuffix("/workflow.py")
+    parts = [part for part in normalized.split("/") if part]
+    if WorkflowConfig.WORKSPACES_DIR_NAME not in parts:
+        return None
+    workspaces_index = len(parts) - 1 - parts[::-1].index(WorkflowConfig.WORKSPACES_DIR_NAME)
+    if workspaces_index + 1 >= len(parts):
+        return None
+    owner_segment = parts[workspaces_index - 1] if workspaces_index >= 1 else None
+    if owner_segment is not None and owner_segment not in allowed_workspace_owner_names(
+        session_directory
+    ):
+        return None
+    workspace_leaf = parts[workspaces_index + 1]
+    for workspace_path, exploration_id in workspace_path_to_id.items():
+        if workspace_path.name == workspace_leaf:
+            return exploration_id
+    prefix, separator, _ = workspace_leaf.partition("-")
+    if separator and prefix in node_ids:
+        return prefix
+    return None
+
+
+def allowed_workspace_owner_names(session_directory: Path) -> set[str]:
+    """Return valid `<owner>` directory names for `session_directory` across local, relocated, and `--ssh` mirrors."""
+    session_root = session_directory.expanduser().resolve()
+    allowed = {session_root.name}
+    record = read_session_workflow_record(session_root)
+    if isinstance(record, Mapping):
+        for key in ("session_name", "remote_session_name"):
+            raw_name = record.get(key)
+            if isinstance(raw_name, str) and raw_name.strip():
+                allowed.add(raw_name.strip())
+    return allowed
 
 
 def resolve_session_workspace_subpath(

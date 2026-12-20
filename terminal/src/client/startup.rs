@@ -34,12 +34,15 @@ pub(crate) fn run_fore_rsi_client(progress: bool, confirm_stop: bool) -> io::Res
 }
 
 /// Attach to one terminal and retain failures before returning them to the CLI.
-#[cfg(unix)]
-pub fn run_terminal_attach(terminal_id: String, takeover: bool) -> io::Result<()> {
+pub fn run_terminal_attach(
+    terminal_id: String,
+    takeover: bool,
+    detach_prefix: bool,
+) -> io::Result<()> {
     init_logging();
     run_client_with_mode(
         Some((terminal_id, takeover)),
-        Some(AttachEscapeState::default()),
+        Some(AttachEscapeState::new(detach_prefix)),
         None,
         "attaching to terminal",
     )
@@ -47,13 +50,4 @@ pub fn run_terminal_attach(terminal_id: String, takeover: bool) -> io::Result<()
     .inspect_err(|err| {
         tracing::error!(err = %err, "terminal attachment failed");
     })
-}
-
-#[cfg(windows)]
-pub fn run_terminal_attach(_terminal_id: String, _takeover: bool) -> io::Result<()> {
-    debug_assert!(!crate::platform::capabilities().direct_terminal_attach);
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "direct terminal attach is not supported on Windows yet",
-    ))
 }

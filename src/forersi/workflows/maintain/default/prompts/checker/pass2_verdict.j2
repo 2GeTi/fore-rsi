@@ -11,8 +11,8 @@ Blind Review Pass 2: Code quality, bilingual docs, real local verification, and 
 - Pass-1 non-blocking follow-up notes: `{{ p1_followups | length }}`
 
 Actions:
-- Inspect naming (zero `_foo`), top-down layout, SPDX headers, ASCII flow docstrings, UI/copy clarity, plain prose without insider buzzwords or `**` bold in repo docs, and EN/ZH doc sync directly on disk.
-- Run concrete local checks directly on the candidate worktree (`uv run --no-sync python scripts/verify_local.py` or `--hygiene-only` + targeted lint/typecheck/E2E commands), confirm zero leftover `dist/`/`build/`/`_site/`/`*.egg-info` directories, and verify zero unauthorized remote `git push`/`gh pr` actions ran.
+- Inspect code against `docs/code-style.md` (naming with zero `_foo`, top-down layout, SPDX headers, ASCII flow docstrings) and docs/UI copy against the matching `docs/doc-style.md` / `docs/doc-style_zh.md` guide (plain human prose, zero `**` bold, `4`-space sublists, pure click-to-copy `bash` blocks without `$ `, zero AI/insider clichés, and idiomatic EN/ZH parity) directly on disk.
+- Run concrete local checks directly on the candidate worktree (`uv run --no-sync python scripts/verify_local.py` or `--hygiene-only` + targeted lint/typecheck/E2E commands, plus `scripts/build_site.py --out /tmp/forersi-site-check` when Markdown docs or `site/` changed), confirm zero leftover `dist/`/`build/`/`_site/`/`*.egg-info` or `/tmp/forersi-site-check` directories, and verify zero unauthorized remote `git push`/`gh pr` actions ran.
 - Set `approved=true` ONLY when Pass 1 and Pass 2 have zero `blocking_defects` and all real checks pass (non-empty `followup_notes` are allowed with `approved=true`).
 
 Submit via `{{ tool }}`.

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Companion lifecycle mounting `SidecarWatchdogWorkflow` onto `TaskDefaultWorkflow`."""
+"""Resident lifecycle mounting `SidecarWatchdogWorkflow` onto `TaskPoolWorkflow` parents."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from forersi.config import WorkflowConfig
-from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 
@@ -33,15 +32,13 @@ ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
 
 async def run_attached_watchdog_sidecar(
     parent: TaskPoolWorkflow,
-    workspace_id: str,
 ) -> None:
     """Supervise `<session>/subworkflows/sidecar-watchdog/` whenever `parent` allocates `Watchdog` quota.
 
     When `Watchdog` is omitted or has `quota == 0`, sleeps at zero cost on `quota_changed` without
-    spawning a subworkflow directory. When enabled, mounts `SidecarWatchdogWorkflow` headless under
+    spawning a subworkflow directory. When enabled, mounts `SidecarWatchdogWorkflow` under
     `<session>/subworkflows/sidecar-watchdog/` and stops it cleanly when `parent` shuts down.
     """
-    _ = workspace_id
     while (
         not parent.shutting_down
         and not parent.task.should_stop
@@ -90,10 +87,6 @@ async def run_attached_watchdog_sidecar(
             sub_base.parent_prompts_dirs = bound_prompts
             sub_base.synced_parent_revision = bound_rev
             sub_base.synced_parent_prompts = bound_prompts
-            if sub_base.task.recorded_stop is not None:
-                sub_base.task.clear_stop()
-            if sub_base.prior_state == WorkflowState.COMPLETED:
-                sub_base.prior_state = WorkflowState.STOPPED
             bound_mounted.append(sub_base)
 
         existing_record = (

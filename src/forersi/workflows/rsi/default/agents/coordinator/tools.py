@@ -37,10 +37,10 @@ async def submit_task(
     """Convert the user's RSI workflow requirements into a structured task declaration.
 
     Submit every field on initial intake and on updates. `rsi-default` uses a 3-role team
-    (`Coordinator`, `Supervisor`, `Checker`) without Task-Layer `Explorer`, `Experimenter`, or
-    `Watchdog` roles (`Supervisor` serves as unified workflow architect and inner-session lead, and
-    `Checker` independently audits `mature` promotions and final `finish` claims). Allocate flagship
-    reasoning models (`effort='high'` or `'xhigh'`) for `Supervisor` (quota 1) and `Checker`
+    (`Coordinator`, `Supervisor`, `Checker`) without inner Task-layer `Explorer` or `Experimenter`
+    roles or sidecar `Watchdog` (`Supervisor` serves as unified workflow architect and inner-session
+    lead, and `Checker` independently audits `mature` promotions and final `finish` claims). Allocate
+    flagship reasoning models (`effort='high'` or `'xhigh'`) for `Supervisor` (quota 1) and `Checker`
     (quota 1, preferentially a distinct model family when available). Omit `Coordinator` from
     `agent_team.roles`. Set `watchdog_interval_seconds` to the fallback supervision ceiling (default
     `1800`, since inner settlements and alerts wake `Supervisor` immediately via `SessionMonitor`) or
@@ -50,8 +50,8 @@ async def submit_task(
         task_submission,
         workflow=workflow,
         role_guidance=(
-            "(do not allocate Task-Layer `Explorer`, `Experimenter`, or `Watchdog` roles; "
-            "`Supervisor` authors workflow directories and leads inner sessions while "
+            "(do not allocate inner Task-layer `Explorer` or `Experimenter` roles or sidecar "
+            "`Watchdog`; `Supervisor` authors workflow directories and leads inner sessions while "
             "`Checker` independently audits `mature` promotions and `finish` claims)."
         ),
     )

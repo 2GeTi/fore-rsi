@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `task-default` workflow orchestrating task intake, exploration, experiments, and companion sidecars.
+"""Built-in Task-layer `task-default` workflow orchestrating task intake, exploration, experiments, and attached sidecars.
 
 `TaskDefaultWorkflow` binds the session's `Task` history and `ExplorationPool` store to core
-working roles (`Coordinator`, `Explorer`, `Experimenter`) paired with companion `sidecar-checker`
+working roles (`Coordinator`, `Explorer`, `Experimenter`) paired with attached `sidecar-checker`
 and `sidecar-watchdog` subworkflows, keeping `<session>/report.md` synchronized live.
 """
 
@@ -41,7 +41,6 @@ from forersi.utils.prompt_renderer import (
 )
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
-    AgentState,
     AgentTurnError,
     BaseAgent,
     first_recoverable_fault,
@@ -121,21 +120,6 @@ HOT_SWITCH_INCOMPATIBLE_OVERRIDES: tuple[str, ...] = (
     "agent_roles",
     "extra_subflow_workers",
 )
-SCHEDULING_TASK_FIELDS: dict[str, Any] = {
-    "agent_team": {
-        "roles",
-        "watchdog_interval_seconds",
-        "context_window_tokens",
-        "auto_compact_percent",
-    },
-    "constraints": {
-        "resources": {"experiment_resources"},
-        "time_budget": True,
-        "token_budget": True,
-        "cost_budget": True,
-        "harness_budgets": True,
-    },
-}
 OVERLAY_HOOK_RUNTIME_ERRORS = (
     ArithmeticError,
     AttributeError,
@@ -147,7 +131,7 @@ OVERLAY_HOOK_RUNTIME_ERRORS = (
 
 
 class TaskDefaultWorkflow(TaskPoolWorkflow):
-    """Coordinate task intake, exploration, async experiments, and companion verification/oversight sidecars.
+    """Coordinate task intake, exploration, async experiments, and attached verification/oversight sidecar subworkflows.
 
     Role responsibilities:
     Coordinator      --> parse user prompts / `--task` file into versioned `TaskSubmission`s
@@ -249,11 +233,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 f"'forersi delete --session {session_directory.name}' or choose a new session name."
             ) from error
 
-    def build_checker_sidecar(self, workspace_id: str) -> AttachedCheckerSidecar:
+    def build_checker_sidecar(self) -> AttachedCheckerSidecar:
         """Instantiate the resident `AttachedCheckerSidecar` bound to this session's hooks."""
         return AttachedCheckerSidecar(
             self,
-            workspace_id,
             parent_prompts_getter=self.active_prompts_dirs,
             conversation_records_getter=self.conversation_records,
             validate_conclusion_fn=lambda *, item, publish, is_finish, approved, adopted_conditions, conclusion: (
@@ -318,18 +301,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     `Watchdog`, `relay_task_revisions`, and `publish_task_reports`
                 --> [finally] pause clock, cancel workers, and `finalize_progress`
         """
-        self.checker_sidecar = self.build_checker_sidecar(workspace_id)
+        self.checker_sidecar = self.build_checker_sidecar()
         self.exploration = ExplorationSubflow(self, workspace_id)
         self.experiments = ExperimentSubflow(self, workspace_id)
         self.subflows_restored = not self.resume
 
         if self.resume:
             self.prepare_resumed_identities()
-            if (existing_revision := self.task.current_task) is not None:
+            if (
+                not self.subworkflow_reparse_task
+                and (existing_revision := self.task.current_task) is not None
+            ):
                 await self.apply_saved_task_quotas(existing_revision)
 
-        needs_operator_update = self.resume and (
-            self.task.recorded_stop is not None or self.prior_state == WorkflowState.COMPLETED
+        needs_operator_update = (
+            bool(workspace_id)
+            and self.subworkflow_pane_prefix is None
+            and self.resume
+            and (self.task.recorded_stop is not None or self.prior_state == WorkflowState.COMPLETED)
         )
         self.can_clear_task_stop = self.resume
 
@@ -348,12 +337,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             coordinator.add_to_inbox(self.build_resume_notice(needs_operator_update))
 
         operator_stop_waiter = self.subflow_tasks.create_task(self.stop_requested.wait())
+        receive_task_worker = self.subflow_tasks.create_task(coordinator.receive_task())
         workers: list[asyncio.Task[object]] = [
             operator_stop_waiter,
             self.subflow_tasks.create_task(self.watch_resume_requests()),
             self.subflow_tasks.create_task(self.watch_stop_requests()),
             self.subflow_tasks.create_task(self.watch_workflow_switches()),
-            self.subflow_tasks.create_task(coordinator.receive_task()),
+            receive_task_worker,
         ]
         if not self.standby and needs_operator_update:
             workers.append(
@@ -368,14 +358,34 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if not self.stop_requested.is_set():
                 self.ensure_subflows_restored()
 
-                self.task.start_clock()
-                self.on_usage_updated(self.collect_usage())
-                task_stop_waiter = self.subflow_tasks.create_task(self.task.wait_for_stop())
-                workers.append(task_stop_waiter)
+                if self.subworkflow_reparse_task:
+                    done_reparse, _ = await asyncio.wait(
+                        (receive_task_worker, operator_stop_waiter),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if receive_task_worker in done_reparse and not receive_task_worker.cancelled():
+                        receive_error = receive_task_worker.exception()
+                        if receive_error is not None:
+                            raise receive_error
+                        if not self.shutting_down and not self.stop_requested.is_set():
+                            self.subworkflow_reparse_task = False
+                self.can_clear_task_stop = False
 
-                # Stage 2: Start team subflows once revision 1 (or the resumed revision) is active.
-                start_revision = await self.task.wait_for_revision()
-                if start_revision is not None and not self.stop_requested.is_set():
+                start_revision = None
+                task_stop_waiter: asyncio.Task[object] | None = None
+                if not self.subworkflow_reparse_task and not self.stop_requested.is_set():
+                    self.task.start_clock()
+                    self.on_usage_updated(self.collect_usage())
+                    task_stop_waiter = self.subflow_tasks.create_task(self.task.wait_for_stop())
+                    workers.append(task_stop_waiter)
+
+                    # Stage 2: Start team subflows once revision 1 (or the resumed revision) is active.
+                    start_revision = await self.task.wait_for_revision()
+                if (
+                    start_revision is not None
+                    and task_stop_waiter is not None
+                    and not self.stop_requested.is_set()
+                ):
                     self.task.start_clock()
                     self.on_usage_updated(self.collect_usage())
                     if not self.task.should_stop and not self.stop_requested.is_set():
@@ -388,9 +398,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                                     self.relay_task_revisions(start_revision)
                                 ),
                                 self.subflow_tasks.create_task(self.experiments.run()),
-                                self.subflow_tasks.create_task(
-                                    run_attached_watchdog_sidecar(self, workspace_id)
-                                ),
+                                self.subflow_tasks.create_task(run_attached_watchdog_sidecar(self)),
                                 self.subflow_tasks.create_task(self.publish_task_reports()),
                                 *(self.subflow_tasks.create_task(coro) for coro in extra_workers),
                             )
@@ -956,20 +964,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         )
         self.pulse_watchdog_lifecycle()
 
-    @staticmethod
-    def same_task_requirements(
-        first: TaskRevision | None,
-        second: TaskRevision | None,
-    ) -> bool:
-        """Return True when `first` and `second` share identical non-scheduling task requirements."""
-        if first is None or second is None:
-            return False
-        if first is second:
-            return True
-        return first.task_submission.model_dump(
-            exclude=SCHEDULING_TASK_FIELDS
-        ) == second.task_submission.model_dump(exclude=SCHEDULING_TASK_FIELDS)
-
     def broadcast_demoted_node_notice(
         self,
         exploration_item_id: str,
@@ -995,93 +989,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 include_experimenters=True,
             )
             self.exploration.wake_dispatcher()
-
-    async def deliver_watchdog_nudges(
-        self,
-        *,
-        reviewed_revision: TaskRevision | None,
-        review_number: int,
-        report_path: Path,
-        nudges: Mapping[str, str] | None,
-        sender_label: str = "sidecar-watchdog/auditor-1",
-    ) -> None:
-        """Deliver Watchdog review nudges to active, dormant, and saved internal teammates.
-
-        Skips delivery if task requirements changed mid-audit or if a target names `Coordinator`,
-        `Checker`, or `Watchdog`. `RUNNING` teammates receive an immediate native `steer` (falling
-        back to `inbox`), dormant members receive `inbox` notices, and saved uninstantiated members
-        stash notices into `pending_inboxes` for resume.
-        """
-        if not nudges or not self.same_task_requirements(reviewed_revision, self.task.current_task):
-            return
-        live_members = (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        )
-        by_full_name = {agent.get_full_name(): agent for agent in live_members}
-        by_short_name: dict[str, list[BaseAgent]] = {}
-        for agent in live_members:
-            by_short_name.setdefault(agent.agent_name, []).append(agent)
-
-        header = f"[Watchdog #{review_number} (`{report_path}`)]"
-        stashed_saved = False
-        for raw_target, raw_text in nudges.items():
-            target = raw_target.strip().strip("'\"`").strip()
-            text = raw_text.strip()
-            if not target or not text:
-                continue
-            notice = f"{header}\n{text}"
-            member = by_full_name.get(target)
-            if member is None and "/" not in target:
-                candidates = by_short_name.get(target, ())
-                if len(candidates) == 1:
-                    member = candidates[0]
-            if member is not None:
-                if (
-                    member is self.coordinator
-                    or member.role_name in ("Coordinator", "Checker", "Watchdog")
-                    or member.agent_runtime.is_entry_pane
-                ):
-                    continue
-                if member in self.agent_scheduler.active_agents:
-                    await self.deliver_agent_notice(member, notice, sender=sender_label, steer=True)
-                elif member.state != AgentState.FAILED:
-                    member.add_to_inbox(notice, sender=sender_label)
-                    stashed_saved = True
-                continue
-
-            # Check saved uninstantiated workgroup members on resumed/dormant sessions.
-            saved_workgroup = None
-            saved_agent = ""
-            if "/" in target:
-                workgroup_part, agent_part = target.split("/", 1)
-                candidate_workgroup = self.workgroups.workgroups_by_name.get(workgroup_part.strip())
-                if (
-                    candidate_workgroup is not None
-                    and agent_part.strip() in candidate_workgroup.saved_member_names
-                ):
-                    saved_workgroup, saved_agent = candidate_workgroup, agent_part.strip()
-            else:
-                matches = [
-                    (candidate_workgroup, target)
-                    for candidate_workgroup in self.workgroups.values()
-                    if target in candidate_workgroup.saved_member_names
-                ]
-                if len(matches) == 1:
-                    saved_workgroup, saved_agent = matches[0]
-            if (
-                saved_workgroup is not None
-                and saved_workgroup.workgroup_name
-                not in (self.config.GLOBAL_WORKGROUP_NAME, "checkers", "watchdogs")
-                and not saved_agent.startswith(("coordinator", "checker-", "watchdog-"))
-            ):
-                saved_workgroup.stash_saved_inbox(
-                    saved_agent,
-                    [{"sender": sender_label, "message": notice}],
-                )
-                stashed_saved = True
-        if stashed_saved:
-            self.save_checkpoint()
 
     def validate_watchdog_rebalance_inputs(
         self,
@@ -1819,7 +1726,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         error: str | None = None,
         switched_at_elapsed_seconds: float | None = None,
     ) -> None:
-        """Persist `<session>/runtime/active_workflow.json` for companion/outer workflow inspection."""
+        """Persist `<session>/runtime/active_workflow.json` for attached sidecar and outer workflow inspection."""
         if self.storage_abandoned:
             return
         state_file = self.active_workflow_state_path()
@@ -2036,18 +1943,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 publish=publish,
                 conclusion_markdown=conclusion_markdown,
             )
-
-    def base_watchdog_interval_seconds(
-        self,
-        interval_seconds: int | None,
-        *,
-        time_budget: float | None = None,
-    ) -> float:
-        """Return default Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
-        base_interval = float(interval_seconds if interval_seconds is not None else 1800)
-        if time_budget is not None:
-            return min(base_interval, max(300.0, time_budget / 3.0))
-        return base_interval
 
     def effective_watchdog_interval_seconds(
         self,

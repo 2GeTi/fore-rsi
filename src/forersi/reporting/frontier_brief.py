@@ -37,7 +37,12 @@ from forersi.workflow_runtimes.task_state import (
     CostBudgetRemaining,
     compute_cost_budget_remaining,
 )
-from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
+from forersi.workflow_runtimes.workspace_provisioning import (
+    is_imported_code_snapshot,
+    is_populated_checkout_directory,
+    is_screen_verified_lookahead,
+    settled_trunk_exploration_ids,
+)
 
 from . import (
     BASELINE_ID,
@@ -204,6 +209,29 @@ def write_frontier_brief(
         item.exploration_id for item in selected_mature if item.exploration_id is not None
     )
     active_items = [item for item in resolved_items if item.status in ACTIVE_EXPLORATION_STATUSES]
+    brief_items_by_id = {
+        item.exploration_id: item for item in resolved_items if item.exploration_id is not None
+    }
+    imported_snapshot_ids = frozenset(
+        eid
+        for eid, item in brief_items_by_id.items()
+        if item.status == "retired" and is_imported_code_snapshot(pool, item)
+    )
+    brief_trunk_ids = settled_trunk_exploration_ids(
+        pool,
+        brief_items_by_id,
+        leader_ids=catalog_leader_ids,
+    )
+    lookahead_eligible_ids = {
+        item.exploration_id
+        for item in active_items
+        if item.exploration_id is not None
+        and is_screen_verified_lookahead(
+            item.exploration_id,
+            brief_items_by_id,
+            brief_trunk_ids,
+        )
+    }
     clean_focuses = [f.strip() for f in selecting_focuses if f and f.strip()]
     settled_items = [
         item
@@ -296,7 +324,7 @@ def write_frontier_brief(
                     f"（成熟 {counts['mature']}、在途 {active_count}、"
                     f"未采纳 {counts['retired']}、已驳回 {counts['rejected']}）"
                 ),
-                "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、成熟代码目录 `workspaces/<id>-<slug>/`、共享脚手架 `shared/`、分类知识库 `knowledge_base/`（直接用文件工具或 `git diff` 按需读取）。",
+                "目录约定：节点记录 `explorations/<id>-<slug>/record.md`、节点代码目录 `workspaces/<id>-<slug>/`、共享脚手架 `shared/`、分类知识库 `knowledge_base/`（直接用文件工具或 `git diff` 按需读取）。",
             ]
             if budget_line:
                 lines.append(budget_line)
@@ -313,7 +341,7 @@ def write_frontier_brief(
                     f"({counts['mature']} mature, {active_count} active, "
                     f"{counts['retired']} retired, {counts['rejected']} rejected)"
                 ),
-                "Directory layout: node records `explorations/<id>-<slug>/record.md`, mature checkouts `workspaces/<id>-<slug>/`, shared tools `shared/`, knowledge base `knowledge_base/` (inspect directly via file tools or `git diff`).",
+                "Directory layout: node records `explorations/<id>-<slug>/record.md`, node checkouts `workspaces/<id>-<slug>/`, shared tools `shared/`, knowledge base `knowledge_base/` (inspect directly via file tools or `git diff`).",
             ]
             if budget_line:
                 lines.append(budget_line)
@@ -423,6 +451,7 @@ def write_frontier_brief(
             pareto_ids=metrics.pareto_ids,
             leader_ids=valid_leader_ids,
             reference_leader_ids=reference_leader_ids,
+            imported_snapshot_ids=imported_snapshot_ids,
             ranked_mature_ids=ranked_mature_ids,
             is_zh=is_zh,
             max_tree_lines=profile.graph_line_limit,
@@ -491,12 +520,18 @@ def write_frontier_brief(
                         if ws_p.is_relative_to(directory)
                         else ws_p.as_posix()
                     )
-                    lookahead_lbl = (
-                        f"阶段{latest_stage.stage}已筛查可前瞻分支"
-                        if is_zh
-                        else f"lookahead stage {latest_stage.stage}"
-                    )
-                    lookahead_note = f" [{lookahead_lbl}{f': {stage_vals}' if stage_vals else ''} | code: `{rel_ws}`]"
+                    if eid in lookahead_eligible_ids:
+                        lookahead_lbl = (
+                            f"阶段{latest_stage.stage}已筛查可前瞻分支"
+                            if is_zh
+                            else f"lookahead stage {latest_stage.stage}"
+                        )
+                        lookahead_note = f" [{lookahead_lbl}{f': {stage_vals}' if stage_vals else ''} | code: `{rel_ws}`]"
+                    elif stage_vals:
+                        stage_lbl = (
+                            f"阶段{latest_stage.stage}" if is_zh else f"stage {latest_stage.stage}"
+                        )
+                        lookahead_note = f" [{stage_lbl}: {stage_vals}]"
                 lines.append(
                     f"- `#{eid}` {item.name} (`{item.status}`, {owner}, {'父节点' if is_zh else 'parents'}: {parents}){lookahead_note}: "
                     f"{compact_report_cell(item.description, max_chars=profile.active_desc_chars)}"
@@ -519,7 +554,10 @@ def write_frontier_brief(
             pinned_leaders = [
                 item
                 for item in settled_items
-                if item.exploration_id in catalog_leader_ids
+                if (
+                    item.exploration_id in catalog_leader_ids
+                    or item.exploration_id in imported_snapshot_ids
+                )
                 and item.exploration_id not in recent_ids
             ][-MAX_FRONTIER_PINNED_LEADERS:]
             displayed_settled = [*pinned_leaders, *recent_settled]
@@ -534,36 +572,49 @@ def write_frontier_brief(
                 parents = ", ".join(f"#{p}" for p in item.parent_exploration_ids) or (
                     "根节点" if is_zh else "root"
                 )
+                rel_rec = (
+                    pool.item_directory(eid, item.name).relative_to(directory)
+                    / EXPLORATION_RECORD_FILENAME
+                )
+                code_hint = ""
+                if is_populated_checkout_directory(item.code_workspace_path):
+                    assert item.code_workspace_path is not None
+                    ws_p = Path(item.code_workspace_path)
+                    rel_ws = (
+                        ws_p.relative_to(directory).as_posix()
+                        if ws_p.is_relative_to(directory)
+                        else ws_p.as_posix()
+                    )
+                    code_hint = f" | code: `{rel_ws}`"
+                else:
+                    patch_p = pool.item_directory(eid, item.name) / "workspace.patch"
+                    if patch_p.is_file():
+                        code_hint = f" | patch: `{patch_p.relative_to(directory).as_posix()}`"
                 leader_badge = ""
                 if eid in catalog_leader_ids:
-                    rel_rec = (
-                        pool.item_directory(eid, item.name).relative_to(directory)
-                        / EXPLORATION_RECORD_FILENAME
-                    )
-                    code_hint = ""
-                    if is_populated_checkout_directory(item.code_workspace_path):
-                        assert item.code_workspace_path is not None
-                        ws_p = Path(item.code_workspace_path)
-                        rel_ws = (
-                            ws_p.relative_to(directory).as_posix()
-                            if ws_p.is_relative_to(directory)
-                            else ws_p.as_posix()
-                        )
-                        code_hint = f" | code: `{rel_ws}`"
-                    else:
-                        patch_p = pool.item_directory(eid, item.name) / "workspace.patch"
-                        if patch_p.is_file():
-                            code_hint = f" | patch: `{patch_p.relative_to(directory).as_posix()}`"
                     if eid in valid_leader_ids:
                         leader_tag = "单项最强纪录" if is_zh else "metric leader"
                     else:
                         leader_tag = "快筛领先待转正" if is_zh else "reference leader (needs valid)"
                     leader_badge = f" [{leader_tag} | record: `{rel_rec.as_posix()}`{code_hint}]"
+                elif eid in imported_snapshot_ids:
+                    snap_tag = (
+                        f"导入只读快照 ({item.reused_from})"
+                        if is_zh
+                        else f"imported snapshot ({item.reused_from})"
+                    )
+                    leader_badge = f" [{snap_tag} | record: `{rel_rec.as_posix()}`{code_hint}]"
                 elif (
                     item.status == "retired" and not item.measurements and item.checker_name is None
                 ):
                     unverified_tag = "未复核单方退役" if is_zh else "unverified self-retirement"
-                    leader_badge = f" [{unverified_tag}]"
+                    leader_badge = (
+                        f" [{unverified_tag} | record: `{rel_rec.as_posix()}`{code_hint}]"
+                        if code_hint
+                        else f" [{unverified_tag}]"
+                    )
+                elif item.status == "retired" and code_hint:
+                    leader_badge = f" [record: `{rel_rec.as_posix()}`{code_hint}]"
                 note = (
                     item.experiment_summary
                     or item.analysis_summary
@@ -603,7 +654,7 @@ def write_frontier_brief(
                 )
                 lines.append("")
 
-        kb_lines = render_knowledge_digest_lines(
+        kb_lines = render_knowledge_index_lines(
             resolved_kb,
             session_directory=directory,
             is_zh=is_zh,
@@ -1006,6 +1057,7 @@ def render_frontier_lineage_graph(
     pareto_ids: frozenset[str],
     leader_ids: AbstractSet[str] = frozenset(),
     reference_leader_ids: AbstractSet[str] = frozenset(),
+    imported_snapshot_ids: AbstractSet[str] = frozenset(),
     ranked_mature_ids: Sequence[str] = (),
     is_zh: bool,
     max_tree_lines: int = MAX_FRONTIER_GRAPH_LINES,
@@ -1043,7 +1095,9 @@ def render_frontier_lineage_graph(
             or (
                 item.status == "retired"
                 and (
-                    item.exploration_id in leader_ids or item.exploration_id in reference_leader_ids
+                    item.exploration_id in leader_ids
+                    or item.exploration_id in reference_leader_ids
+                    or item.exploration_id in imported_snapshot_ids
                 )
             )
         )
@@ -1189,6 +1243,8 @@ def render_frontier_lineage_graph(
                 tags.append("retired, 单项最强" if is_zh else "retired, metric leader")
             elif nid in reference_leader_ids:
                 tags.append("retired, 快筛领先待转正" if is_zh else "retired, reference leader")
+            elif nid in imported_snapshot_ids:
+                tags.append("retired, 导入只读快照" if is_zh else "retired, imported snapshot")
             else:
                 tags.append("retired 桥接" if is_zh else "retired bridge")
         else:
@@ -1580,14 +1636,14 @@ def render_shared_infrastructure_lines(
     return out
 
 
-def render_knowledge_digest_lines(
+def render_knowledge_index_lines(
     knowledge_base: KnowledgeBase,
     *,
     session_directory: Path,
     is_zh: bool,
     max_entries: int = MAX_FRONTIER_KNOWLEDGE_ENTRIES,
 ) -> list[str]:
-    """Render an always-visible digest of session and built-in `knowledge_base/` entries."""
+    """Render a compact path-and-title index of session and built-in `knowledge_base/` entries."""
     session_domain = knowledge_base.list_session(KNOWLEDGE_KIND)
     session_meta = knowledge_base.list_session(META_KNOWLEDGE_KIND)
     builtin_domain = knowledge_base.list_builtin(KNOWLEDGE_KIND)
@@ -1602,13 +1658,13 @@ def render_knowledge_digest_lines(
             (
                 f"（知识库共 {total_entries} 条记录已折叠，详见 `knowledge_base/`。）"
                 if is_zh
-                else f"(Knowledge base digest of {total_entries} entries omitted to stay compact; inspect `knowledge_base/` directly.)"
+                else f"(Knowledge base index of {total_entries} entries omitted to stay compact; inspect `knowledge_base/` directly.)"
             ),
             "",
         ]
 
     out: list[str] = [
-        "## 知识库摘要索引" if is_zh else "## Knowledge Base Digest",
+        "## 知识库索引" if is_zh else "## Knowledge Base Index",
         "",
     ]
     for kind, entries, tag_en, tag_zh in (
@@ -1625,10 +1681,7 @@ def render_knowledge_digest_lines(
                 if entry.path.is_relative_to(session_directory)
                 else entry.path.as_posix()
             )
-            out.append(
-                f"- [{tag}] `{rel_entry}` ({entry.title}): "
-                f"{compact_report_cell(entry.summary, max_chars=140)}"
-            )
+            out.append(f"- [{tag}] `{rel_entry}` ({entry.title})")
         if len(entries) > len(shown):
             omitted = len(entries) - len(shown)
             idx_path = knowledge_base.session_index_path(kind)

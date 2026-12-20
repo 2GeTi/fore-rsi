@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Layer-3 `MaintainerAgent` and adaptive 3-stage schema exports."""
+"""Infrastructure-layer `MaintainerAgent` and adaptive 3-stage schema exports."""
 
 from .agent import MaintainerAgent
 from .tools import (

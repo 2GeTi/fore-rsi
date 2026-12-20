@@ -3,18 +3,18 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# ForeRSI 代码与文档规范
+# ForeRSI 代码规范
 
 [English](code-style.md) | 简体中文
 
-本文说明 ForeRSI 的目录组织、代码可读性、函数注释、错误处理与文档规范，与介绍本地开发、验证命令及提交流程的[贡献指南](../CONTRIBUTING_zh.md)配套使用。
+本文规定 ForeRSI 的目录组织、代码可读性、函数注释、错误处理与工作流提示词模板规范。面向人类读者的文档写作标准见 [docs/doc-style_zh.md](doc-style_zh.md)；本地开发、验证命令及提交流程见[贡献指南](../CONTRIBUTING_zh.md)。
 
 ## 包与模块布局
 
 目录结构应直观反映职责边界，让维护者无需逐个翻看文件就能找到入口和所属模块：
 
 - 包根只放顶层入口：`src/forersi/` 根下仅保留应用入口、进程配置和按需导出的公开 SDK（`main.py`、`__main__.py`、`config.py`、`logging.py`、`__init__.py`），不把子系统实现散落在包根。
-- 同领域模块归入子包：按领域与生命周期划分子包（`cli/`、`sessions/`、`workflow_runtimes/`、`workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`、`utils/`）。内置工作流在 `workflows/{task,rsi,maintain,sidecar}/` 下按四类职责划分并自声明 `workflow_name`，各包内部统一按 `workflow.py`、`agents/<role>/{agent.py,tools.py}`、`subflows/`、`prompts/` 与 `knowledge_base/` 分层，不将角色文件平铺在根目录。
+- 同领域模块归入子包：按领域与生命周期划分子包（`cli/`、`sessions/`、`workflow_runtimes/`、`workflows/`、`agent_runtimes/`、`reporting/`、`ui/tui/`、`utils/`）。内置工作流按任务层 `workflows/task/`、工作流层 `workflows/rsi/`、基础设施层 `workflows/maintain/` 与跨工作流通用的 `workflows/sidecar/` 子工作流划分并自声明 `workflow_name`，各包内部统一按 `workflow.py`、`agents/<role>/{agent.py,tools.py}`、`subflows/`、`prompts/` 与 `knowledge_base/` 分层，不将角色文件平铺在根目录。
 - 明确职责边界与最简 MCP 工具：`workflow_runtimes/` 与具体工作流解耦，`agent_runtimes/` 只做原生 CLI 薄适配，`ui/tui/` 只读读取会话存储。MCP 工具仅用于工作流状态推进、跨工作组唤醒与共享存储写入；Agent 自带 Bash、Python 与文件工具即可完成的操作不再额外包装，也不在 `terminal/vendor/` 第三方源码中写入业务逻辑。
 - 顺着执行逻辑审视代码价值：有调用和测试不代表代码值得保留。应顺着真实执行路径检查每个模块、钩子与状态字段是否对迭代质量、推进速度或资源开销有通用收益，删除静态预检套组、假状态渲染或重复的生命周期胶水。
 - 修改前先核查历史设计与过往踩坑：重构或删除既有代码前，先查 `git log`（`-L` / `-S`）、历史 PR、`knowledge_base/meta-knowledge/` 与过往会话复盘，既确认存活代码保护的跨平台、后端差异、子工作流模板继承、额度恢复或存储约束不被误删，又防止已证伪的旧坑重演。
@@ -79,18 +79,9 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
 - 直接暴露异常状态：只捕获当前调用方能处理或需要回滚清理的异常，不用宽泛捕获、空结果或静默默认值掩盖缺失状态与逻辑错误。
 - 区分输出流：Python 诊断日志统一使用经 `logging.py` 配置的 `from loguru import logger`；正式命令输出（`forersi list`、`--version`、`stopped session ...`）写入 `stdout`，参数用法错误写入 `stderr`。
 
-## 文档标准
+## 工作流提示词与内置知识库
 
-文档写给使用或扩展最终系统的读者，不是补丁记录或免责声明清单：
+工作流 `.j2` 模板与随包分发的 `knowledge_base/` 目录属于可执行的工作流源码，遵循严格的职责边界：
 
-- 每篇文档只负责一件事：
-  - `README.md` / `README_zh.md`：项目定位，以及从安装、启动、查看进展到停止清理的一条默认最短路径。
-  - `docs/guide.md` / `docs/guide_zh.md`：编写任务、配置各 Agent 后端、运行中调控团队，以及查看工作进展页与 `report.md`。
-  - `docs/cli.md` / `docs/cli_zh.md`：命令语法、参数、退出码与会话目录速查。
-  - `docs/workflows.md` / `docs/workflows_zh.md`：运行时架构、内置工作流机制与自定义 Python 工作流 SDK 指南。
-  - `tasks/*.md`：以清爽易读的自然语言写明具体任务的目标、评测标准、资源与时间预算、团队规模及启动评测命令，不复述系统默认值、内部 JSON 字段名、底层 MCP 工具/阶段名、语言样板话或内置提示词已执行的通用规则。
-  - `CONTRIBUTING.md`、`docs/code-style.md` 与 `docs/code-review.md`（及对应 `_zh.md`）：本地开发流程、验证方法、代码文档规范及自我审查与 PR 评审规范。
-- 表达直白精简：先给最短可执行路径和明确结果，不生造数字口号、内部简称或学术包装词。同一事实只在唯一归属页面写一次，其余位置用链接指向；修改旧段落时先做减法，拆掉长从句与多层括号。
-- 清晰分离常驻职责与单步指令：角色提示词中，`system.j2` 仅保留常驻职责边界、目录结构与核心状态契约；每轮 `<step>.j2` 只交代当轮现场状态、提交格式与两三句平实的决策原则。通用范式与硬约束边界归 `prompts/`（只划边界与优化动力，不点名具体案例，也不把单个案例换成泛化同义词菜单跨文件复述，写出后放到完全无关的任务领域仍须一字不改自然成立），领域生态导航与配套工具脚本归对应 `knowledge_base/`，确定性契约归工作流 Python 代码。
-- 排版清爽，不使用加粗：用标题、短段落、列表、代码块与表格组织层次，不在 Markdown 正文或列表中使用粗体。
-- 中英文原生撰写：同步更新 `*.md` 与 `*_zh.md` 并在顶部保留互链，保持命令、参数、公开 API 与路径完全一致，中文直接用简短自然的母语句式表达。
+- 分离常驻职责与单步指令：角色提示词中，`system.j2` 仅保留利于缓存复用的常驻职责边界、目录结构与核心状态契约；每轮 `<step>.j2` 只交代当轮现场状态、提交格式与两三句平实的决策原则。
+- 每类规则只归属唯一一层：通用工作范式与优化动力归 `prompts/`（不硬编码偶发个案或后端文件名，也不把单个案例改写成同义词菜单跨模板复述，放到完全无关的任务领域仍须自然成立），领域生态导航与配套工具脚本归对应 `knowledge_base/`，确定性状态契约归工作流 Python 代码。

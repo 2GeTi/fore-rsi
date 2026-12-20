@@ -37,7 +37,7 @@ Choose among the three deployment boundaries using two criteria—whether the in
 
 ## Boundaries and Exceptions
 
-Never edit an active inner session's candidate checkouts, `shared/` scripts, or agent panes manually from Layer 2 to "help" a candidate workflow look good. Any intervention that lives outside `<candidate-dir>` breaks standalone reproducibility when a user runs `forersi --workflow <candidate-dir>` on a new session.
+Never edit an active inner session's candidate checkouts, `shared/` scripts, or agent panes manually from the Workflow layer to "help" a candidate workflow look good. Any intervention that lives outside `<candidate-dir>` breaks standalone reproducibility when a user runs `forersi --workflow <candidate-dir>` on a new session.
 
 ## Examples and References
 

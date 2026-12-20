@@ -45,6 +45,7 @@ from .detail_widgets import (
     split_markdown_h2_sections,
     strip_markdown_inline,
     summarize_lead_text,
+    syntax_theme_for_light,
 )
 from .i18n import COLOR_BLUE, localize_knowledge_category, localize_workgroup_name
 from .node_tabs import render_experiments_view, render_proposal_view
@@ -1041,7 +1042,7 @@ class ProgressDetails(Vertical):
                 rendered_doc = Syntax(
                     preview_text,
                     lexer,
-                    theme="ansi_light",
+                    theme=syntax_theme_for_light(not self.app.current_theme.dark),
                     word_wrap=True,
                     background_color="default",
                 )

@@ -97,10 +97,12 @@ class AgentRuntime(ABC):
         """
         self.workgroup_name = workgroup_name
         self.agent_name = agent_name
+        self.inner_session_name: str | None = None
         self.pane_key = member_pane_key(workgroup_name, agent_name)
+        self.pane_label = f"{workgroup_name}/{agent_name}"
         self.terminal_session_name = workflow_directory.name
         # Native session pickers list conversations across workflows; prefix with session and workgroup.
-        self.session_display_name = f"{self.terminal_session_name}/{workgroup_name}/{agent_name}"
+        self.session_display_name = f"{workflow_directory.name}/{workgroup_name}/{agent_name}"
         self.workflow_directory = workflow_directory
         self.extra_directories: tuple[Path, ...] = tuple(
             dict.fromkeys(Path(directory).expanduser().resolve() for directory in extra_directories)
@@ -144,6 +146,30 @@ class AgentRuntime(ABC):
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
         self.config_restart_pending = False
+
+    def bind_terminal_scope(
+        self,
+        *,
+        terminal_session_name: str,
+        inner_session_name: str | None = None,
+    ) -> None:
+        """Scope this runtime's terminal server target and inner-session sidebar key/label."""
+        self.terminal_session_name = terminal_session_name
+        self.inner_session_name = inner_session_name
+        base_key = member_pane_key(self.workgroup_name, self.agent_name)
+        if inner_session_name:
+            self.pane_key = f"forersi.inner.{inner_session_name}.{base_key}"
+            self.pane_label = f"{inner_session_name}:{self.workgroup_name}/{self.agent_name}"
+            self.session_display_name = (
+                f"{terminal_session_name}/{inner_session_name}/"
+                f"{self.workgroup_name}/{self.agent_name}"
+            )
+        else:
+            self.pane_key = base_key
+            self.pane_label = f"{self.workgroup_name}/{self.agent_name}"
+            self.session_display_name = (
+                f"{terminal_session_name}/{self.workgroup_name}/{self.agent_name}"
+            )
 
     # -------------------------------------------------------------------------
     # Core workflow lifecycle (startup, turn dispatch, settlement, teardown)
@@ -225,7 +251,7 @@ class AgentRuntime(ABC):
                 else:
                     pane = await self.mount_dormant_pane(workspace_id, initial_state=initial_state)
                     self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                    if self.is_entry_pane:
+                    if self.is_entry_pane and self.inner_session_name is None:
                         await report_terminal_metadata(
                             self.terminal_session_name,
                             "workspace",
@@ -271,9 +297,10 @@ class AgentRuntime(ABC):
                     raise cancellation from error
                 raise
 
-            # Step 5: Focus the entry pane before waiting so workspace-trust or hook-review
+            # Step 5: Focus the root entry pane before waiting so workspace-trust or hook-review
             # dialogs are immediately visible to the human operator.
-            if focus_pane if focus_pane is not None else is_entry:
+            is_root_entry = is_entry and self.inner_session_name is None
+            if focus_pane if focus_pane is not None else is_root_entry:
                 rpc_focused = await call_terminal_rpc(
                     self.terminal_session_name,
                     "agent.focus",
@@ -373,22 +400,35 @@ class AgentRuntime(ABC):
         if was_headless:
             await self.release_headless_for_pane_attach()
         executable = await self.ensure_installed()
-        await self.open_conversation()
-        command = self.build_launch_command(
-            executable, system_prompt=self.effective_system_prompt()
-        )
-        promoted_entry = self.is_entry_pane and self.current_pane_state == "paused"
-        if promoted_entry:
-            self.current_pane_state = "ready"
-        pane = await self.launch_agent_pane(
-            self.workspace_id,
-            command,
-            self.current_pane_state,
-            self.is_entry_pane,
-        )
-        self.dormant = False
-        self.headless_active = False
+        promoted_entry = False
         try:
+            await self.open_conversation()
+            command = self.build_launch_command(
+                executable, system_prompt=self.effective_system_prompt()
+            )
+            promoted_entry = self.is_entry_pane and self.current_pane_state == "paused"
+            if promoted_entry:
+                self.current_pane_state = "ready"
+            claim = asyncio.create_task(
+                self.launch_agent_pane(
+                    self.workspace_id,
+                    command,
+                    self.current_pane_state,
+                    self.is_entry_pane,
+                )
+            )
+            try:
+                pane = await asyncio.shield(claim)
+            except asyncio.CancelledError as cancellation:
+                try:
+                    await claim
+                except Exception as error:
+                    raise cancellation from error
+                self.dormant = False
+                self.headless_active = False
+                raise
+            self.dormant = False
+            self.headless_active = False
             agent = await self.wait_for_terminal_ready(pane, is_entry=self.is_entry_pane)
             await self.wait_for_dispatch_ready(agent)
         except BaseException:
@@ -396,8 +436,12 @@ class AgentRuntime(ABC):
                 self.current_pane_state = "paused"
             try:
                 await self.suspend_to_dormant_pane()
-            finally:
-                self.dormant = True
+            except Exception as cleanup_error:
+                logger.opt(exception=cleanup_error).warning(
+                    "Could not fully suspend {} after a failed pane attach: {}",
+                    self.agent_name,
+                    cleanup_error,
+                )
             raise
         self.failed_pane_id = None
         if promoted_entry and self.on_entry_pane_activated is not None:
@@ -451,26 +495,30 @@ class AgentRuntime(ABC):
             if self.workspace_id:
                 if self.headless_active:
                     self.headless_active = False
-                    await self.stop_agent_runtime(fast=True)
-                    pane = await self.mount_dormant_pane(
-                        self.workspace_id, initial_state=self.current_pane_state
-                    )
-                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                    self.dormant = True
+                    try:
+                        await self.stop_agent_runtime(fast=True)
+                    finally:
+                        pane = await self.mount_dormant_pane(
+                            self.workspace_id, initial_state=self.current_pane_state
+                        )
+                        self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
                 else:
-                    pane = await self.mount_dormant_pane(
-                        self.workspace_id, initial_state=self.current_pane_state
-                    )
-                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
-                    self.dormant = True
-                    self.headless_active = False
-                    await self.stop_agent_runtime(fast=True)
+                    try:
+                        pane = await self.mount_dormant_pane(
+                            self.workspace_id, initial_state=self.current_pane_state
+                        )
+                        self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                        self.dormant = True
+                    finally:
+                        self.headless_active = False
+                        await self.stop_agent_runtime(fast=True)
                 manager.register(self)
-            elif not self.dormant:
+            else:
                 self.headless_active = False
                 await self.stop_agent_runtime(fast=True)
-                self.dormant = True
         finally:
+            self.dormant = True
+            self.headless_active = False
             manager.release_turn_permit(self)
 
     async def prepare_for_conversation_reset(self) -> None:
@@ -911,8 +959,9 @@ class AgentRuntime(ABC):
     async def open_conversation(self) -> None:
         """Prepare a fresh or resumed native conversation before launching the member's pane.
 
-        Called by `open_runtime()` while `self.lifecycle` is held and MCP tools are already
-        published. Backends that open conversations directly via CLI flags may leave this as a no-op.
+        Called by `open_runtime()` and `attach_live_pane_runtime()` while `self.lifecycle` is held
+        and MCP tools are already published. Backends that open conversations directly via CLI flags
+        may leave this as a no-op.
         """
 
     @abstractmethod
@@ -1108,6 +1157,8 @@ class AgentRuntime(ABC):
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
         }
+        if self.inner_session_name:
+            pane_metadata["forersi_inner_session"] = self.inner_session_name
         model_name, effort_name = self.model_selection()
         model_label = normalize_transcript_model_label(model_name, effort_name)
         live_headless = (
@@ -1126,7 +1177,7 @@ class AgentRuntime(ABC):
             key=self.pane_key,
             working_directory=Path.cwd(),
             workspace_id=workspace_id,
-            label=f"{self.workgroup_name}/{self.agent_name}",
+            label=self.pane_label,
             tokens=pane_metadata,
             dormant=True,
             dormant_text=rendered,
@@ -1144,8 +1195,9 @@ class AgentRuntime(ABC):
     ) -> PaneLocation:
         """Ensure the member's terminal pane and start its CLI process as one shielded unit.
 
-        Called by `open_runtime()` inside `asyncio.shield` so `self.pane_id`, `self.terminal_id`, and
-        `self.failed_pane_id` stay synchronized with the terminal server if cancelled mid-flight.
+        Called by `open_runtime()` and `attach_live_pane_runtime()` inside `asyncio.shield` so
+        `self.pane_id`, `self.terminal_id`, and `self.failed_pane_id` stay synchronized with the
+        terminal server if cancelled mid-flight.
         """
         pane = await self.get_pane(workspace_id, command, initial_state=initial_state)
         await self.start_agent_in_pane(pane, command, is_entry)
@@ -1171,13 +1223,15 @@ class AgentRuntime(ABC):
             "forersi_member": self.agent_name,
             AGENT_STATE_METADATA_KEY: initial_state,
         }
+        if self.inner_session_name:
+            pane_metadata["forersi_inner_session"] = self.inner_session_name
         pane = await ensure_terminal_pane(
             self.terminal_session_name,
             key=self.pane_key,
             working_directory=Path.cwd(),
             workspace_id=workspace_id,
             command=command,
-            label=f"{self.workgroup_name}/{self.agent_name}",
+            label=self.pane_label,
             tokens=pane_metadata,
             environment=self.launch_environment(),
         )
@@ -1224,7 +1278,9 @@ class AgentRuntime(ABC):
                 capture_output=True,
             )
         self.pane_id, self.terminal_id = pane["pane_id"], target
-        if is_entry:
+        self.dormant = False
+        self.headless_active = False
+        if is_entry and self.inner_session_name is None:
             await report_terminal_metadata(
                 self.terminal_session_name,
                 "workspace",
@@ -1240,8 +1296,9 @@ class AgentRuntime(ABC):
     ) -> dict[str, object]:
         """Wait for the terminal server to confirm the native CLI in `pane` is interactive-ready."""
         target = pane["terminal_id"]
+        is_root_entry = is_entry and self.inner_session_name is None
         wait_params: dict[str, object] = {"target": target, "until_ready": True}
-        if not is_entry:
+        if not is_root_entry:
             wait_params["timeout_ms"] = self.TERMINAL_READY_TIMEOUT_MS
         rpc_res = await call_terminal_rpc(
             self.terminal_session_name,
@@ -1252,7 +1309,7 @@ class AgentRuntime(ABC):
             raw_agent = rpc_res.get("agent")
             agent: dict[str, object] = raw_agent if isinstance(raw_agent, dict) else {}
         else:
-            timeout = [] if is_entry else ["--timeout", str(self.TERMINAL_READY_TIMEOUT_MS)]
+            timeout = [] if is_root_entry else ["--timeout", str(self.TERMINAL_READY_TIMEOUT_MS)]
             result = await run_terminal(
                 ["agent", "wait", target, "--until-ready", *timeout],
                 self.terminal_session_name,
@@ -1334,8 +1391,7 @@ class AgentRuntime(ABC):
         target = self.terminal_id
         try:
             await self.remove_failed_pane()
-            if not self.dormant:
-                await self.stop_agent_runtime(fast=fast)
+            await self.stop_agent_runtime(fast=fast)
             if target is not None:
                 with suppress(OSError, subprocess.CalledProcessError):
                     rpc_removed = await call_terminal_rpc(

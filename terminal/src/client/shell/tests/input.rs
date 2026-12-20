@@ -1486,9 +1486,9 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         let en_text = en_rows.join("\n");
         assert!(en_text.contains("global"));
         assert!(en_text.contains("coordinator  running"));
-        assert!(en_text.contains("EN/中文"), "{en_text}");
-        assert!(en_text.contains("detach"));
-        assert!(en_text.contains("menu"));
+        assert!(en_text.contains("[EN/中]"), "{en_text}");
+        assert!(en_text.contains("[detach]"), "{en_text}");
+        assert!(en_text.contains("[menu]"), "{en_text}");
 
         // Open global menu: ForeRSI omits duplicate "detach" from popup menu.
         let launcher = state.hits.global_launcher;
@@ -1551,13 +1551,26 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
         assert!(exp1_pos < exp2_pos, "{zh_text}");
         assert!(zh_text.contains("探索池"), "{zh_text}");
         assert!(zh_text.contains("explorer-1  就绪"), "{zh_text}");
-        assert!(zh_text.contains("EN/中文"), "{zh_text}");
-        assert!(zh_text.contains("后台运行"), "{zh_text}");
-        assert!(zh_text.contains("菜单"), "{zh_text}");
+        assert!(zh_text.contains("[EN/中文]"), "{zh_text}");
+        assert!(zh_text.contains("[后台]"), "{zh_text}");
+        assert!(zh_text.contains("[菜单]"), "{zh_text}");
         assert!(zh_text.contains("设置"), "{zh_text}");
         assert!(zh_text.contains("快捷键"), "{zh_text}");
         assert!(zh_text.contains("重载配置"), "{zh_text}");
         assert!(state.hits.sidebar_resume.is_empty());
+
+        state.sidebar_width = 29;
+        state.sidebar_width_manual = true;
+        let zh_wide_frame = state
+            .compose(106, 30)
+            .expect("compose wide chinese footer")
+            .frame;
+        let zh_wide_text = rendered_lines(&zh_wide_frame).join("\n");
+        assert!(zh_wide_text.contains("[EN/中文]"), "{zh_wide_text}");
+        assert!(zh_wide_text.contains("[后台运行]"), "{zh_wide_text}");
+        assert!(zh_wide_text.contains("[菜单]"), "{zh_wide_text}");
+        state.sidebar_width = 26;
+        state.sidebar_width_manual = false;
 
         // Expired login projects `"auth_required"` (`coordinator  需登录`) onto Coordinator in sidebar.
         let mut auth_snap = snap.clone();
@@ -1643,9 +1656,12 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             focused_zh_text.contains("|| 当前状态：已暂停"),
             "{focused_zh_text}"
         );
-        assert!(focused_zh_text.contains("▶ 恢复运行"), "{focused_zh_text}");
         assert!(
-            focused_zh_text.contains("⚙ 账号与预算"),
+            focused_zh_text.contains("[▶ 恢复运行]"),
+            "{focused_zh_text}"
+        );
+        assert!(
+            focused_zh_text.contains("[⚙ 账号与预算]"),
             "{focused_zh_text}"
         );
         assert!(!state.hits.sidebar_budget.is_empty());
@@ -1712,8 +1728,78 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             running_text.contains("● 当前状态：运行中"),
             "{running_text}"
         );
-        assert!(running_text.contains("|| 暂停"), "{running_text}");
-        assert!(running_text.contains("■ 终止"), "{running_text}");
+        assert!(running_text.contains("[|| 暂停]"), "{running_text}");
+        assert!(running_text.contains("[■ 终止]"), "{running_text}");
+        let prev_palette = state.config.palette.clone();
+        state.config.palette = Palette::catppuccin_latte();
+        state.host_appearance = Some(crate::terminal_theme::HostAppearance::Light);
+        let light_running_frame = state
+            .compose(106, 24)
+            .expect("compose light running controls")
+            .frame;
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".client-light"))
+                .expect("written .client-light signal"),
+            "1\n"
+        );
+        let light_buf = light_running_frame
+            .to_ratatui_buffer()
+            .expect("light buffer");
+        let pause_cell = &light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
+        assert_eq!(pause_cell.fg, ratatui::style::Color::Rgb(146, 64, 14));
+        assert_eq!(pause_cell.bg, state.config.palette.active_row_bg);
+
+        // Under `Palette::terminal()` (ANSI `DarkGray`) + `HostAppearance::Light`, pills must use
+        // a guaranteed soft light RGB fill (`#e6e9ef`) rather than dark-on-dark `Color::DarkGray`.
+        state.config.palette = Palette::terminal();
+        let ansi_light_frame = state
+            .compose(106, 24)
+            .expect("compose ansi light running controls")
+            .frame;
+        let ansi_light_buf = ansi_light_frame
+            .to_ratatui_buffer()
+            .expect("ansi light buffer");
+        let ansi_pause_cell =
+            &ansi_light_buf[(state.hits.sidebar_pause.x + 2, state.hits.sidebar_pause.y)];
+        assert_eq!(ansi_pause_cell.fg, ratatui::style::Color::Rgb(146, 64, 14));
+        assert_eq!(
+            ansi_pause_cell.bg,
+            ratatui::style::Color::Rgb(230, 233, 239)
+        );
+
+        state.config.palette = prev_palette;
+        state.host_appearance = None;
+        let _ = state
+            .compose(106, 24)
+            .expect("restore dark running controls");
+        assert_eq!(
+            std::fs::read_to_string(resume_session_dir.join("runtime").join(".client-light"))
+                .expect("written dark .client-light signal"),
+            "0\n"
+        );
+        // Across narrow sidebar widths (`18..=25`), both left and right control buttons remain
+        // bracketed and `sidebar_finish` stays reachable before and after confirmation click.
+        let prev_sidebar_w = state.config.sidebar_width;
+        for narrow_w in [18_u16, 20, 22, 25] {
+            state.config.sidebar_width = narrow_w;
+            let narrow_frame = state
+                .compose(106, 24)
+                .expect("compose narrow running controls")
+                .frame;
+            assert!(
+                !state.hits.sidebar_finish.is_empty(),
+                "missing finish hit at sidebar_width={narrow_w}"
+            );
+            let narrow_text = rendered_lines(&narrow_frame).join("\n");
+            assert!(
+                narrow_text.contains("[■ 终止]"),
+                "expected bracketed terminate at width={narrow_w}:\n{narrow_text}"
+            );
+        }
+        state.config.sidebar_width = prev_sidebar_w;
+        let _ = state
+            .compose(106, 24)
+            .expect("restore standard width running controls");
         let finish_hit = state.hits.sidebar_finish;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -1726,7 +1812,8 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .expect("compose confirm finish")
             .frame;
         let confirm_text = rendered_lines(&confirm_frame).join("\n");
-        assert!(confirm_text.contains("■ 确认终止"), "{confirm_text}");
+        assert!(confirm_text.contains("[|| 暂停]"), "{confirm_text}");
+        assert!(confirm_text.contains("[■ 确认终止]"), "{confirm_text}");
         let confirm_hit = state.hits.sidebar_finish;
         let _ = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -1931,6 +2018,88 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "resume_alert\n"
         );
 
+        // Incremental row-0 `PaneSurfacePatch` updates from an underlying PTY console must fall
+        // back to full shell composition (`Applied(None)`) while the top-right global alert pill
+        // is active, rather than blitting raw pane cells directly through the alert banner.
+        let base_surface = state
+            .pane_surface
+            .as_ref()
+            .expect("active alert surface")
+            .clone();
+        let mut overwritten_cell = base_surface.frame.cells[0].clone();
+        overwritten_cell.symbol = "X".into();
+        let row0_patch = crate::protocol::PaneSurfacePatch {
+            boot_id: base_surface.boot_id.clone(),
+            projection_revision: base_surface.projection_revision,
+            base_surface_revision: base_surface.surface_revision,
+            surface_revision: base_surface.surface_revision + 1,
+            panes: base_surface.panes.clone(),
+            rows: vec![crate::protocol::PaneSurfacePatchRow {
+                x: 0,
+                y: 0,
+                cells: vec![overwritten_cell; usize::from(base_surface.frame.width)],
+            }],
+            cursor: base_surface.frame.cursor.clone(),
+        };
+        assert!(
+            matches!(
+                state.apply_pane_surface_patch(row0_patch),
+                super::super::surface_patch::ClientPaneSurfacePatchOutcome::Applied(None)
+            ),
+            "Active global alert pill must block direct row-0 surface patch blitting"
+        );
+        let recomposed_alert_frame = state
+            .compose(116, 30)
+            .expect("recompose alert after row-0 patch")
+            .frame;
+        let recomposed_alert_text = rendered_lines(&recomposed_alert_frame).join("\n");
+        assert!(
+            recomposed_alert_text.contains("● gemini-4-neon 额度预计已重置")
+                && recomposed_alert_text.contains("↻ 恢复中…")
+                && recomposed_alert_text.contains("账号与预算")
+                && state.hits.fore_rsi_alert_resume.is_empty(),
+            "{recomposed_alert_text}"
+        );
+
+        // Clearing `forersi_alert_kind` while an agent pane remains focused must immediately reset
+        // `RESUMING_ALERT`, so a subsequent pause of the same kind within the 6s TTL renders a
+        // clickable `▶ 恢复运行` action rather than latching stale `↻ 恢复中…`.
+        let mut cleared_alert = state.snapshot.as_deref().expect("alert snapshot").clone();
+        cleared_alert.revision = 8;
+        for (name, value) in &mut cleared_alert.panes[0].tokens {
+            if name == "forersi_alert_kind" || name == "forersi_alert_text" {
+                value.clear();
+            }
+        }
+        let mut cleared_surface = surface();
+        cleared_surface.projection_revision = 8;
+        state.set_snapshot(Box::new(cleared_alert.clone()));
+        state.set_pane_surface(cleared_surface);
+        let _ = state.compose(116, 30).expect("compose cleared alert");
+
+        let mut reraised_alert = cleared_alert;
+        reraised_alert.revision = 9;
+        for (name, value) in &mut reraised_alert.panes[0].tokens {
+            if name == "forersi_alert_kind" {
+                *value = "quota_ready".into();
+            } else if name == "forersi_alert_text" {
+                *value = "gemini-4-neon 额度预计已重置".into();
+            }
+        }
+        let mut reraised_surface = surface();
+        reraised_surface.projection_revision = 9;
+        state.set_snapshot(Box::new(reraised_alert));
+        state.set_pane_surface(reraised_surface);
+        let reraised_frame = state
+            .compose(116, 30)
+            .expect("compose reraised alert")
+            .frame;
+        let reraised_text = rendered_lines(&reraised_frame).join("\n");
+        assert!(
+            reraised_text.contains("▶ 恢复运行") && !state.hits.fore_rsi_alert_resume.is_empty(),
+            "{reraised_text}"
+        );
+
         // Legacy 80-char server token truncation recovery: when a running server truncated
         // `forersi_root_session_dir` (> 80 chars) and `forersi_inner_catalog` at 80 chars,
         // the client resolves the real sibling session directory containing `runtime/workflow.json`,
@@ -1970,7 +2139,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             "{truncated_catalog}"
         );
         let mut trunc_snap = state.snapshot.as_deref().expect("snapshot").clone();
-        trunc_snap.revision = 8;
+        trunc_snap.revision = 10;
         trunc_snap.panes[0].focused = true;
         trunc_snap.panes[0].tokens.retain(|(k, _)| {
             !matches!(
@@ -1992,7 +2161,7 @@ fn fore_rsi_sidebar_footer_actions_and_bilingual_chrome() {
             .tokens
             .push(("forersi_inner_catalog".into(), truncated_catalog));
         let mut trunc_surface = surface();
-        trunc_surface.projection_revision = 8;
+        trunc_surface.projection_revision = 10;
         state.set_snapshot(Box::new(trunc_snap));
         state.set_pane_surface(trunc_surface);
         let trunc_frame = state.compose(106, 44).expect("compose truncated rsi").frame;

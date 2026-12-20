@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `forersi-maintain` workflow for Layer-3 ForeRSI repository maintenance and blind PR review.
+"""Built-in `forersi-maintain` workflow for Infrastructure-layer ForeRSI repository maintenance and blind PR review.
 
 `ForersiMaintainWorkflow` (`--workflow forersi-maintain`, sharing `scripts/verify_local.py` and
 standalone topic standards with `.agents/skills/forersi-maintain/SKILL.md`) consolidates
@@ -50,7 +50,7 @@ __all__ = [
 class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]):
     """Orchestrate adaptive 3-stage `Maintainer` work and 2-pass blind `Checker` verification.
 
-    End-to-end Layer-3 `forersi-maintain` flow:
+    End-to-end Infrastructure-layer `forersi-maintain` flow:
         Coordinator (`global`)     --> `submit_task` (`Maintainer` + `Checker`, `allow_remote_pr_actions=False`)
             --> [Adaptive 3-Stage Maintainer Loop (`Maintainer`)]
                   Stage 1 (`ScopeAndDesignPlan`): `git log -S/-L`, `--reference` evidence, 3-route comparison, & protected invariants

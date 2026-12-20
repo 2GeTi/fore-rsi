@@ -112,6 +112,8 @@ use terminal_setup::{
 #[cfg(unix)]
 use attach::direct_attach_pixel_mouse;
 use attach::AttachEscapeState;
+#[cfg(windows)]
+use attach::AttachEventsAction;
 #[cfg(unix)]
 use attach::{write_attach_semantic_action, AttachInputAction};
 use clipboard_images::{
@@ -479,8 +481,6 @@ async fn run_client_loop(
     attach_escape: Option<AttachEscapeState>,
     _terminal_guard: &TerminalGuard,
 ) -> Result<ClientExit, ClientError> {
-    #[cfg(windows)]
-    let _ = config.mouse_scroll_lines;
     let draw_host_cursor = attach_escape.is_none() && should_draw_host_cursor(config.host_cursor);
     let is_remote_client = is_remote_client_process();
     let local_unavailable = initial.is_none();
@@ -514,7 +514,6 @@ async fn run_client_loop(
         #[cfg(unix)]
         pending_surface_graphics: HashMap::new(),
         attach_escape,
-        #[cfg(unix)]
         mouse_scroll_lines: config.mouse_scroll_lines,
         remote_image_paste_key: config.remote_image_paste_key,
         redraw_on_focus_gained: config.redraw_on_focus_gained,
@@ -888,7 +887,10 @@ async fn run_client_loop(
             ClientLoopEvent::StdinInput(mut data) => {
                 // Coalesce back-to-back SGR trackpad scroll/motion bursts already queued in `event_rx`
                 // so high-frequency mouse streams render and forward in one frame without input lag.
-                if deferred_loop_event.is_none() && data.starts_with(b"\x1b[<") {
+                if state.shell.is_some()
+                    && deferred_loop_event.is_none()
+                    && data.starts_with(b"\x1b[<")
+                {
                     while data.len() < 16 * 1024 {
                         match event_rx.try_recv() {
                             Ok(ClientLoopEvent::StdinInput(more))
@@ -1300,7 +1302,57 @@ async fn run_client_loop(
                     }
                     continue;
                 }
-                // Direct terminal attach is Unix-only; every Windows client uses ClientShell.
+                if should_bridge_clipboard_image_events(
+                    &events,
+                    image_bridge_active,
+                    state.remote_image_paste_key,
+                ) {
+                    if let Some(image) = crate::platform::read_clipboard_image() {
+                        write_remote_image_to_server(
+                            &mut write_stream,
+                            crate::protocol::ClientClipboardImageTarget::DirectTerminal,
+                            image,
+                            "clipboard paste",
+                        )?;
+                        continue;
+                    }
+                    info!(
+                        "clipboard image paste trigger received, but local clipboard has no image"
+                    );
+                }
+                if let Some(image) =
+                    read_image_file_from_client_events(&events, image_bridge_active)
+                {
+                    write_remote_image_to_server(
+                        &mut write_stream,
+                        crate::protocol::ClientClipboardImageTarget::DirectTerminal,
+                        image,
+                        "file drop",
+                    )?;
+                    continue;
+                }
+                if let Some(attach_escape) = state.attach_escape.as_mut() {
+                    match attach_escape.filter_client_events(events, state.mouse_scroll_lines) {
+                        AttachEventsAction::Forward(pane_events) => {
+                            let data = serde_json::to_string(&pane_events).map_err(|err| {
+                                ClientError::ConnectionLost(io::Error::other(err))
+                            })?;
+                            let message = ClientMessage::EndpointControl {
+                                kind: crate::protocol::endpoint::TERMINAL_ATTACH_INPUT_EVENTS_KIND
+                                    .into(),
+                                data,
+                            };
+                            if let Err(err) = write_to_server(&mut write_stream, &message) {
+                                return Err(ClientError::ConnectionLost(err));
+                            }
+                        }
+                        AttachEventsAction::Detach => {
+                            let _ = write_to_server(&mut write_stream, &ClientMessage::Detach);
+                            return Ok(ClientExit::Closed);
+                        }
+                        AttachEventsAction::None => {}
+                    }
+                }
             }
             #[cfg(windows)]
             ClientLoopEvent::NotificationActivated(target) => {

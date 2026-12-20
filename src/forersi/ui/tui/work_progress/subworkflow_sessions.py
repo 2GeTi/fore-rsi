@@ -4,7 +4,7 @@
 """Subworkflow and subordinate task-session discovery, caching, and node attribution for `Work progress`.
 
 Resolves child subworkflows (`<session>/subworkflows/<name>/` and `runtime/subworkflows.json`) and
-Layer-2 managed inner sessions (`checkpoint.json`, sibling `workflow.json`, and `workflow_archive/`)
+Workflow-layer managed inner sessions (`checkpoint.json`, sibling `workflow.json`, and `workflow_archive/`)
 onto their owning exploration `#ID`s (`NodeInnerSession`) and session-wide `Overview` / sidebar
 summaries (`InnerSessionSummary`) while caching SQLite and `knowledge_base/` counts by `mtime_ns`.
 """
@@ -15,7 +15,6 @@ import asyncio
 import json
 import os
 import subprocess
-import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -35,12 +34,18 @@ from forersi.agent_runtimes.saved_transcript import (
 )
 from forersi.config import UiLanguage, WorkflowConfig
 from forersi.sessions.manager import resolve_session_storage
+from forersi.ui.tui.coordinator_attach import (
+    build_coordinator_attach_command,
+    query_outer_pane_views,
+)
 from forersi.ui.tui.tui_runner import inside_forersi_pane
 from forersi.utils.terminal import (
     call_terminal_rpc,
+    can_subscribe_terminal_events,
     ensure_terminal_pane,
-    report_terminal_metadata,
+    list_terminal_panes,
     run_terminal,
+    subscribe_terminal_events,
 )
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.knowledge_base import (
@@ -48,6 +53,7 @@ from forersi.workflow_runtimes.knowledge_base import (
     META_KNOWLEDGE_KIND,
     KnowledgeBase,
 )
+from forersi.workflow_runtimes.session_location import match_session_workspace_node_id
 from forersi.workflow_runtimes.subworkflows import (
     SubworkflowBinding,
     discover_session_subworkflows,
@@ -104,30 +110,87 @@ class InnerSessionSummary:
     workflow_name: str = ""
     knowledge_count: int = 0
     summary: str = ""
+    managed: bool = False
+    actionable: bool = True
 
 
 type ChildSessionStatsCache = dict[Path, CachedChildStats]
 
 
 class InnerSessionPaneRegistry:
-    """Synchronize zero-PTY dormant member panes and live coordinator consoles for child sessions.
+    """Synchronize zero-PTY dormant member panes and on-focus native Coordinator attach panes.
 
     Synchronization flow:
         `sync(root_session_directory, inner_sessions, language, entry_archive_path)`
           --> evict removed inner sessions (`pane.remove` + drop `MountedInnerSessionPanes`)
-          --> for each active inner session whose `(live, state, agent_states, transcripts)` changed:
-                +-- live `global/coordinator` --> ensure `inner_coordinator_console` PTY pane
-                +-------------------------------> ensure zero-PTY `dormant` transcript pane
+          --> query outer `viewed_pane_ids` + `panes_by_key` (`session.snapshot`)
+          --> for each active inner session:
+                +-- in-process live subworkflow (same host PID) --> track native `AgentRuntime` panes
+                +-- external live `global/coordinator` (viewed) --> promote `coordinator_attach` PTY pane
+                +-----------------------------------------------> mount/suspend zero-PTY `dormant` pane
     """
 
     def __init__(self) -> None:
         """Initialize an empty per-session terminal-pane mount map."""
         self.sessions: dict[str, MountedInnerSessionPanes] = {}
+        self.reconciled_server_panes = False
+        self.focus_listener_task: asyncio.Task[None] | None = None
+        self.sync_lock = asyncio.Lock()
+        self.closed = False
 
     @property
     def has_mounted_panes(self) -> bool:
         """Return `True` when any subordinate inner session currently owns terminal panes."""
         return bool(self.sessions)
+
+    async def close(self) -> None:
+        """Cancel any active focus-event listener when `WorkProgressApp` unmounts."""
+        self.closed = True
+        listener, self.focus_listener_task = self.focus_listener_task, None
+        if listener is not None:
+            if not listener.done():
+                listener.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await listener
+
+    def ensure_focus_listener(
+        self,
+        terminal_session: str,
+        on_focus_change: Any,
+    ) -> None:
+        """Subscribe to `pane.focused` / `pane.closed` so clicking an inner Coordinator wakes in `<10 ms`."""
+        if self.closed or not callable(on_focus_change):
+            return
+        if self.focus_listener_task is not None and not self.focus_listener_task.done():
+            return
+        if not can_subscribe_terminal_events(terminal_session):
+            return
+        self.focus_listener_task = asyncio.create_task(
+            self.watch_focus_events(terminal_session, on_focus_change)
+        )
+
+    async def watch_focus_events(self, terminal_session: str, on_focus_change: Any) -> None:
+        """Invoke `on_focus_change` whenever a pane gains focus or closes in `terminal_session`."""
+        while not self.closed:
+            try:
+                async for envelope in subscribe_terminal_events(
+                    terminal_session,
+                    [{"type": "pane.focused"}, {"type": "pane.closed"}],
+                ):
+                    if self.closed:
+                        return
+                    if envelope.get("event") in ("pane_focused", "pane_closed"):
+                        await on_focus_change()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug(
+                    "Inner-session focus listener for {} disconnected: {}",
+                    terminal_session,
+                    error,
+                )
+            if not self.closed:
+                await asyncio.sleep(1.0)
 
     async def sync(
         self,
@@ -138,16 +201,40 @@ class InnerSessionPaneRegistry:
         entry_archive_path: Path | None,
     ) -> None:
         """Mount, refresh, or tear down sidebar member panes for `inner_sessions`."""
+        async with self.sync_lock:
+            await self.sync_locked(
+                root_session_directory=root_session_directory,
+                inner_sessions=inner_sessions,
+                language=language,
+                entry_archive_path=entry_archive_path,
+            )
+
+    async def sync_locked(
+        self,
+        *,
+        root_session_directory: Path,
+        inner_sessions: Sequence[InnerSessionSummary],
+        language: UiLanguage,
+        entry_archive_path: Path | None,
+    ) -> None:
+        """Execute one serialized sidebar pane synchronization pass while holding `sync_lock`."""
         if not inside_forersi_pane():
+            self.reconciled_server_panes = True
             return
         terminal_session = os.environ.get("HERDR_SESSION") or root_session_directory.name
         workspace_id = os.environ.get("HERDR_WORKSPACE_ID")
         if not workspace_id:
+            self.reconciled_server_panes = True
             return
         working_directory = Path(tempfile.gettempdir())
         active_session_names = {
             session.name for session in inner_sessions if session.directory.is_dir()
         }
+        if not self.reconciled_server_panes:
+            self.reconciled_server_panes = await self.evict_orphaned_server_inner_panes(
+                terminal_session=terminal_session,
+                active_session_names=active_session_names,
+            )
         for stale_name in tuple(self.sessions):
             if stale_name not in active_session_names:
                 stale_state = self.sessions.pop(stale_name)
@@ -165,8 +252,16 @@ class InnerSessionPaneRegistry:
                                 capture_output=True,
                             )
 
+        viewed_pane_ids, panes_by_key = await query_outer_pane_views(terminal_session)
         console_environment = (
             {"PYTHONPATH": str(entry_archive_path)} if entry_archive_path is not None else None
+        )
+        raw_root_record = read_raw_workflow_record(root_session_directory) or {}
+        raw_root_pid = raw_root_record.get("pid")
+        root_host_pid = (
+            raw_root_pid
+            if isinstance(raw_root_pid, int) and not isinstance(raw_root_pid, bool)
+            else 0
         )
         for inner_session in inner_sessions:
             session_directory = inner_session.directory
@@ -180,6 +275,29 @@ class InnerSessionPaneRegistry:
             )
             raw_inner_record = read_raw_workflow_record(session_directory) or {}
             is_ssh_mirror = bool(str(raw_inner_record.get("remote_ssh_target") or "").strip())
+            raw_inner_pid = raw_inner_record.get("pid")
+            inner_host_pid = (
+                raw_inner_pid
+                if isinstance(raw_inner_pid, int) and not isinstance(raw_inner_pid, bool)
+                else 0
+            )
+            if (
+                inner_session.live
+                and not is_ssh_mirror
+                and root_host_pid > 0
+                and inner_host_pid == root_host_pid
+            ):
+                mounted_state = self.sessions.setdefault(
+                    inner_session.name,
+                    MountedInnerSessionPanes(),
+                )
+                prefix = f"forersi.inner.{inner_session.name}."
+                for managed_key, (_, terminal_id, _) in panes_by_key.items():
+                    if managed_key.startswith(prefix):
+                        mounted_state.pane_terminals[managed_key] = terminal_id
+                mounted_state.member_signatures.clear()
+                mounted_state.session_signature = ("in_process_live", inner_host_pid)
+                continue
             states_signature = file_stat_signature(states_file)
             harnesses_signature = harnesses_tree_signature(harnesses_directory)
             raw_states: Mapping[str, Any] | None = None
@@ -198,9 +316,20 @@ class InnerSessionPaneRegistry:
                                 transcript_signatures.append(
                                     (transcript_path, file_stat_signature(Path(transcript_path)))
                                 )
+            coord_pane_key = (
+                f"forersi.inner.{inner_session.name}.{member_pane_key('global', 'coordinator')}"
+            )
+            existing_coord = panes_by_key.get(coord_pane_key)
+            coord_attach_live = bool(
+                inner_session.live
+                and existing_coord is not None
+                and existing_coord[0]
+                and existing_coord[0] in viewed_pane_ids
+            )
             combined_signature = (
                 inner_session.live,
                 inner_session.state,
+                coord_attach_live,
                 states_signature,
                 harnesses_signature,
                 tuple(transcript_signatures),
@@ -209,7 +338,11 @@ class InnerSessionPaneRegistry:
                 inner_session.name,
                 MountedInnerSessionPanes(),
             )
-            if mounted_state.session_signature == combined_signature:
+            mounted_panes_intact = all(
+                panes_by_key.get(pane_key, ("", "", True))[1] == terminal_id
+                for pane_key, terminal_id in mounted_state.pane_terminals.items()
+            ) and (existing_coord is None or existing_coord[2] == (not coord_attach_live))
+            if mounted_panes_intact and mounted_state.session_signature == combined_signature:
                 continue
 
             saved_pairs = await asyncio.to_thread(discover_saved_members, session_directory)
@@ -219,6 +352,8 @@ class InnerSessionPaneRegistry:
                 session_live=inner_session.live,
                 saved_pairs=saved_pairs,
             )
+            all_mounted = True
+            active_pane_keys: set[str] = set()
             for (
                 workgroup_name,
                 agent_name,
@@ -226,17 +361,28 @@ class InnerSessionPaneRegistry:
                 model_badge,
                 transcript_path,
             ) in roster:
+                pane_key = (
+                    f"forersi.inner.{inner_session.name}."
+                    f"{member_pane_key(workgroup_name, agent_name)}"
+                )
+                active_pane_keys.add(pane_key)
+                existing_pane = panes_by_key.get(pane_key)
+                existing_pane_id = existing_pane[0] if existing_pane is not None else ""
+                existing_dormant = existing_pane[2] if existing_pane is not None else True
                 is_live_coordinator = (
                     inner_session.live
                     and workgroup_name == "global"
                     and agent_name == "coordinator"
+                )
+                attach_live_now = bool(
+                    is_live_coordinator and existing_pane_id and existing_pane_id in viewed_pane_ids
                 )
                 transcript_signature: object = (
                     file_stat_signature(Path(transcript_path))
                     if (transcript_path and not is_ssh_mirror)
                     else None
                 )
-                if transcript_signature is None and not is_live_coordinator:
+                if transcript_signature is None and not attach_live_now:
                     saved_files = await asyncio.to_thread(
                         list_saved_member_transcript_files,
                         session_directory,
@@ -250,20 +396,21 @@ class InnerSessionPaneRegistry:
                 member_signature = (
                     inner_session.live,
                     is_live_coordinator,
+                    attach_live_now,
                     member_state,
                     model_badge,
                     language,
                     transcript_signature,
                 )
+                server_matches_mode = existing_pane is not None and (
+                    existing_dormant == (not attach_live_now)
+                )
                 if (
-                    mounted_state.member_signatures.get((workgroup_name, agent_name))
+                    server_matches_mode
+                    and mounted_state.member_signatures.get((workgroup_name, agent_name))
                     == member_signature
                 ):
                     continue
-                pane_key = (
-                    f"forersi.inner.{inner_session.name}."
-                    f"{member_pane_key(workgroup_name, agent_name)}"
-                )
                 pane_tokens = {
                     "forersi_inner_session": inner_session.name,
                     "forersi_group": workgroup_name,
@@ -272,45 +419,29 @@ class InnerSessionPaneRegistry:
                     AGENT_STATE_METADATA_KEY: member_state,
                 }
                 try:
-                    if is_live_coordinator:
-                        existing_pane_id = mounted_state.live_coordinator_pane_id
-                        if existing_pane_id:
-                            await report_terminal_metadata(
-                                terminal_session,
-                                "pane",
-                                existing_pane_id,
-                                pane_tokens,
-                            )
-                        else:
-                            pane_location = await ensure_terminal_pane(
-                                terminal_session,
-                                key=pane_key,
-                                working_directory=working_directory,
-                                workspace_id=workspace_id,
-                                label=f"{inner_session.name}:{workgroup_name}/{agent_name}",
-                                command=[
-                                    sys.executable,
-                                    "-P",
-                                    "-m",
-                                    "forersi.ui.tui.work_progress.inner_coordinator_console",
-                                    str(session_directory),
-                                ],
-                                environment=console_environment,
-                                tokens=pane_tokens,
-                            )
-                            mounted_state.live_coordinator_pane_id = pane_location["pane_id"]
-                            mounted_state.pane_terminals[pane_key] = pane_location["terminal_id"]
+                    if attach_live_now:
+                        pane_location = await ensure_terminal_pane(
+                            terminal_session,
+                            key=pane_key,
+                            working_directory=working_directory,
+                            workspace_id=workspace_id,
+                            label=f"{inner_session.name}:{workgroup_name}/{agent_name}",
+                            command=build_coordinator_attach_command(
+                                session_directory,
+                                fallback_session_name=inner_session.name,
+                            ),
+                            environment=console_environment,
+                            tokens=pane_tokens,
+                            dormant=False,
+                        )
+                        mounted_state.pane_terminals[pane_key] = pane_location["terminal_id"]
                         mounted_state.member_signatures[workgroup_name, agent_name] = (
                             member_signature
                         )
                         continue
 
-                    if workgroup_name == "global" and agent_name == "coordinator":
-                        mounted_state.live_coordinator_pane_id = None
-                    live_headless = (
-                        inner_session.live
-                        and member_state == "running"
-                        and workgroup_name != "global"
+                    live_headless = inner_session.live and (
+                        member_state == "running" or is_live_coordinator
                     )
                     rendered_transcript = await asyncio.to_thread(
                         format_dormant_member_transcript,
@@ -333,6 +464,7 @@ class InnerSessionPaneRegistry:
                     mounted_state.pane_terminals[pane_key] = pane_location["terminal_id"]
                     mounted_state.member_signatures[workgroup_name, agent_name] = member_signature
                 except (OSError, subprocess.CalledProcessError) as error:
+                    all_mounted = False
                     logger.debug(
                         "Skipping inner pane mount for {}/{}/{}: {}",
                         inner_session.name,
@@ -340,7 +472,50 @@ class InnerSessionPaneRegistry:
                         agent_name,
                         error,
                     )
-            mounted_state.session_signature = combined_signature
+            for stale_key in set(mounted_state.pane_terminals) - active_pane_keys:
+                mounted_state.pane_terminals.pop(stale_key, None)
+            if all_mounted:
+                mounted_state.session_signature = combined_signature
+
+    async def evict_orphaned_server_inner_panes(
+        self,
+        *,
+        terminal_session: str,
+        active_session_names: set[str],
+    ) -> bool:
+        """Remove `forersi.inner.<name>.*` panes left in `terminal_session` across viewer reloads."""
+        raw_panes = await list_terminal_panes(terminal_session)
+        if raw_panes is None:
+            return False
+        for entry in raw_panes:
+            managed_key = str(entry.get("managed_key") or entry.get("key") or "")
+            terminal_id = str(entry.get("terminal_id") or "")
+            if not managed_key.startswith("forersi.inner.") or not terminal_id:
+                continue
+            tokens = entry.get("tokens")
+            inner_name = (
+                str(tokens.get("forersi_inner_session") or "").strip()
+                if isinstance(tokens, Mapping)
+                else ""
+            )
+            if not inner_name:
+                remainder = managed_key.removeprefix("forersi.inner.")
+                inner_name = remainder.split(".forersi.agent/", 1)[0].strip()
+            if not inner_name or inner_name in active_session_names:
+                continue
+            with suppress(OSError, subprocess.CalledProcessError):
+                removed = await call_terminal_rpc(
+                    terminal_session,
+                    "pane.remove",
+                    {"key": managed_key, "terminal_id": terminal_id},
+                )
+                if removed is None:
+                    await run_terminal(
+                        ["pane", "remove", "--key", managed_key, "--terminal-id", terminal_id],
+                        terminal_session,
+                        capture_output=True,
+                    )
+        return True
 
 
 def resolve_node_inner_sessions(
@@ -386,7 +561,11 @@ def resolve_node_inner_sessions(
         if sub.node_id and sub.node_id in node_ids:
             explicit_by_node.setdefault(sub.node_id, []).append(sub.name)
 
-    excluded_refs = excluded_reference_session_names(session_root, raw_checkpoint)
+    excluded_refs = excluded_reference_session_names(
+        session_root,
+        raw_checkpoint,
+        output_root=output_root,
+    )
     collect_checkpoint_bindings(
         raw_checkpoint,
         session_root=session_root,
@@ -407,6 +586,7 @@ def resolve_node_inner_sessions(
                     candidate_dirs.setdefault(sibling_dir.name, sibling_dir.resolve())
 
     live_by_node, historical_by_node = classify_candidate_directories(
+        session_root=session_root,
         candidate_dirs=candidate_dirs,
         subworkflow_by_name=subworkflow_by_name,
         node_ids=node_ids,
@@ -514,21 +694,37 @@ def summarize_inner_sessions(
             existing_node_meta.setdefault(inner_entry.name, inner_entry)
             register(inner_entry.name, inner_entry.directory)
 
+    has_rsi_checkpoint = isinstance(raw_checkpoint, Mapping) and any(
+        key in raw_checkpoint for key in RSI_CHECKPOINT_KEYS
+    )
     active_name: str | None = None
+    managed_order: list[str] = []
+    managed_names: set[str] = set()
     if isinstance(raw_checkpoint, Mapping):
-        raw_active = raw_checkpoint.get("active_inner_session")
-        if isinstance(raw_active, str):
-            active_name = register(raw_active)
         raw_managed = raw_checkpoint.get("managed_inner_sessions")
         if isinstance(raw_managed, list):
             for entry in raw_managed:
-                if isinstance(entry, str):
-                    register(entry)
+                if (
+                    isinstance(entry, str)
+                    and (registered := register(entry)) is not None
+                    and registered not in managed_names
+                ):
+                    managed_names.add(registered)
+                    managed_order.append(registered)
+        raw_active = raw_checkpoint.get("active_inner_session")
+        if isinstance(raw_active, str):
+            active_name = register(raw_active)
+            if active_name is not None and active_name not in managed_names:
+                managed_names.add(active_name)
+                managed_order.append(active_name)
+    actionable_managed_name = active_name or (managed_order[-1] if managed_order else None)
 
     if not target_dirs:
         return ()
 
-    summaries: list[InnerSessionSummary] = []
+    staged_entries: list[
+        tuple[str, Path, bool, str, tuple[str, ...], str | None, str, int, int, str, int, str]
+    ] = []
     for child_name, child_directory in target_dirs.items():
         bound_nodes: list[str] = []
         live_node_id: str | None = None
@@ -584,13 +780,61 @@ def summarize_inner_sessions(
         summary_text = (bound_sub.summary if (bound_sub and bound_sub.summary) else "") or (
             cached_summary if not is_live else ""
         )
+        staged_entries.append(
+            (
+                child_name,
+                child_directory,
+                is_live,
+                state,
+                tuple(bound_nodes),
+                primary_id,
+                primary_name,
+                total_nodes,
+                mature_nodes,
+                workflow_name,
+                knowledge_count,
+                summary_text,
+            )
+        )
+
+    any_live_detached = any(
+        is_live and child_directory.resolve().parent != sub_root
+        for _, child_directory, is_live, *_ in staged_entries
+    )
+    summaries: list[InnerSessionSummary] = []
+    for (
+        child_name,
+        child_directory,
+        is_live,
+        state,
+        bound_nodes_tuple,
+        primary_id,
+        primary_name,
+        total_nodes,
+        mature_nodes,
+        workflow_name,
+        knowledge_count,
+        summary_text,
+    ) in staged_entries:
+        is_subworkflow = child_directory.resolve().parent == sub_root
+        is_managed = child_name in managed_names
+        if is_subworkflow:
+            is_actionable = False
+        elif has_rsi_checkpoint or actionable_managed_name is not None:
+            is_actionable = (
+                actionable_managed_name is not None
+                and child_name == actionable_managed_name
+                and (is_live or not any_live_detached)
+            )
+        else:
+            is_actionable = is_live or not any_live_detached
         summaries.append(
             InnerSessionSummary(
                 name=child_name,
                 directory=child_directory,
                 live=is_live,
                 state=state,
-                node_ids=tuple(bound_nodes),
+                node_ids=bound_nodes_tuple,
                 primary_node_id=primary_id,
                 primary_node_name=primary_name,
                 inner_node_count=total_nodes,
@@ -598,6 +842,8 @@ def summarize_inner_sessions(
                 workflow_name=workflow_name,
                 knowledge_count=knowledge_count,
                 summary=summary_text,
+                managed=is_managed,
+                actionable=is_actionable,
             )
         )
 
@@ -662,7 +908,6 @@ class MountedInnerSessionPanes:
     session_signature: object = None
     pane_terminals: dict[str, str] = field(default_factory=dict)
     member_signatures: dict[tuple[str, str], object] = field(default_factory=dict)
-    live_coordinator_pane_id: str | None = None
 
 
 def index_node_workspaces(
@@ -737,38 +982,55 @@ def resolve_session_ref_dir(
 def excluded_reference_session_names(
     session_root: Path,
     raw_checkpoint: Mapping[str, Any] | None,
+    *,
+    output_root: Path | None = None,
 ) -> set[str]:
     """Return CLI `--reference` archive names that are not managed child sessions of `session_root`."""
-    raw_wf = read_raw_workflow_record(session_root)
-    if not isinstance(raw_wf, Mapping):
-        return set()
-    ref_names: set[str] = set()
-    for key in ("references", "reference_sessions"):
-        raw_refs = raw_wf.get(key)
-        if not isinstance(raw_refs, list):
-            continue
-        for entry in raw_refs:
-            if isinstance(entry, Mapping):
-                ref_name = str(entry.get("name") or "").strip()
-                if ref_name:
-                    ref_names.add(ref_name)
-                raw_dir = str(entry.get("directory") or "").strip()
-                if raw_dir:
-                    ref_names.add(Path(raw_dir).name)
-            elif isinstance(entry, str) and entry.strip():
-                ref_names.add(Path(entry.strip()).name)
-    if not ref_names:
-        return set()
+    resolved_output_root = (output_root or session_root.parent).resolve()
+    sub_root = (session_root / WorkflowConfig.SUBWORKFLOWS_DIR_NAME).resolve()
     managed: set[str] = set()
+    managed_dirs: list[Path] = []
     if isinstance(raw_checkpoint, Mapping):
+        raw_refs: list[str] = []
         active_session = raw_checkpoint.get("active_inner_session")
         if isinstance(active_session, str) and active_session.strip():
-            managed.add(Path(active_session.strip()).name)
+            raw_refs.append(active_session.strip())
         managed_sessions = raw_checkpoint.get("managed_inner_sessions")
         if isinstance(managed_sessions, list):
             for item in managed_sessions:
                 if isinstance(item, str) and item.strip():
-                    managed.add(Path(item.strip()).name)
+                    raw_refs.append(item.strip())
+        for raw_ref in raw_refs:
+            managed.add(Path(raw_ref).name)
+            resolved_dir = resolve_session_ref_dir(
+                raw_ref,
+                session_root=session_root,
+                output_root=resolved_output_root,
+                sub_root=sub_root,
+            )
+            if resolved_dir is not None and resolved_dir.is_dir():
+                managed.add(resolved_dir.name)
+                managed_dirs.append(resolved_dir)
+
+    ref_names: set[str] = set()
+    for owner_dir in (session_root, *managed_dirs):
+        raw_wf = read_raw_workflow_record(owner_dir)
+        if not isinstance(raw_wf, Mapping):
+            continue
+        for key in ("references", "reference_sessions"):
+            raw_refs_field = raw_wf.get(key)
+            if not isinstance(raw_refs_field, list):
+                continue
+            for entry in raw_refs_field:
+                if isinstance(entry, Mapping):
+                    ref_name = str(entry.get("name") or "").strip()
+                    if ref_name:
+                        ref_names.add(ref_name)
+                    raw_dir = str(entry.get("directory") or "").strip()
+                    if raw_dir:
+                        ref_names.add(Path(raw_dir).name)
+                elif isinstance(entry, str) and entry.strip():
+                    ref_names.add(Path(entry.strip()).name)
     return ref_names - managed
 
 
@@ -824,52 +1086,9 @@ def collect_checkpoint_bindings(
         explicit_by_node.setdefault(observing_candidate_id, []).append(active_name)
 
 
-def match_workspace_node_id(
-    raw_wf_path: str | None,
-    *,
-    node_ids: set[str],
-    ws_path_to_id: Mapping[Path, str],
-    workspaces_root: Path,
-) -> str | None:
-    """Match a workflow path against `workspaces/<id>-*` or `ExplorationItem.code_workspace_path`."""
-    if not raw_wf_path or not raw_wf_path.strip():
-        return None
-    from forersi.workflow_runtimes.session_location import split_workflow_spec_class_suffix
-
-    cleaned, _ = split_workflow_spec_class_suffix(raw_wf_path.strip())
-    if not cleaned:
-        return None
-    candidate = Path(cleaned).expanduser()
-    if candidate.name == "workflow.py":
-        candidate = candidate.parent
-    with suppress(OSError):
-        resolved = candidate.resolve()
-        if (direct := ws_path_to_id.get(resolved)) is not None:
-            return direct
-        if resolved.parent == workspaces_root:
-            prefix, sep, _ = resolved.name.partition("-")
-            if sep and prefix in node_ids:
-                return prefix
-
-    normalized = cleaned.replace("\\", "/").rstrip("/")
-    if normalized.endswith("/workflow.py"):
-        normalized = normalized[: -len("/workflow.py")]
-    path_parts = [part for part in normalized.split("/") if part]
-    if WorkflowConfig.WORKSPACES_DIR_NAME in path_parts:
-        ws_index = len(path_parts) - 1 - path_parts[::-1].index(WorkflowConfig.WORKSPACES_DIR_NAME)
-        if ws_index + 1 < len(path_parts):
-            workspace_leaf = path_parts[ws_index + 1]
-            for workspace_path, exploration_id in ws_path_to_id.items():
-                if workspace_path.name == workspace_leaf:
-                    return exploration_id
-            prefix, sep, _ = workspace_leaf.partition("-")
-            if sep and prefix in node_ids:
-                return prefix
-    return None
-
-
 def classify_candidate_directories(
     *,
+    session_root: Path,
     candidate_dirs: Mapping[str, Path],
     subworkflow_by_name: Mapping[str, SubworkflowBinding],
     node_ids: set[str],
@@ -886,11 +1105,12 @@ def classify_candidate_directories(
         raw_inner_wf = read_raw_workflow_record(child_directory)
         is_running = bool(wf_info and str(wf_info.get("state") or "") == "running")
         spec_candidate_id = (
-            match_workspace_node_id(
+            match_session_workspace_node_id(
                 str(raw_inner_wf.get("workflow_spec") or ""),
+                session_directory=session_root,
+                workspaces_directory=workspaces_root,
                 node_ids=node_ids,
-                ws_path_to_id=ws_path_to_id,
-                workspaces_root=workspaces_root,
+                workspace_path_to_id=ws_path_to_id,
             )
             if isinstance(raw_inner_wf, Mapping)
             else None
@@ -907,11 +1127,12 @@ def classify_candidate_directories(
                         else str(parsed_active_workflow.get("fallback_dir") or "")
                     )
                     if effective_wf_dir:
-                        active_candidate_id = match_workspace_node_id(
+                        active_candidate_id = match_session_workspace_node_id(
                             effective_wf_dir,
+                            session_directory=session_root,
+                            workspaces_directory=workspaces_root,
                             node_ids=node_ids,
-                            ws_path_to_id=ws_path_to_id,
-                            workspaces_root=workspaces_root,
+                            workspace_path_to_id=ws_path_to_id,
                         )
 
         current_candidate_id = active_candidate_id or spec_candidate_id
@@ -939,11 +1160,12 @@ def classify_candidate_directories(
                             "previous_workflow_dir",
                             "next_workflow_dir",
                         ):
-                            archived_candidate_id = match_workspace_node_id(
+                            archived_candidate_id = match_session_workspace_node_id(
                                 str(row.get(key) or ""),
+                                session_directory=session_root,
+                                workspaces_directory=workspaces_root,
                                 node_ids=node_ids,
-                                ws_path_to_id=ws_path_to_id,
-                                workspaces_root=workspaces_root,
+                                workspace_path_to_id=ws_path_to_id,
                             )
                             if (
                                 archived_candidate_id is not None

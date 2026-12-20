@@ -107,7 +107,7 @@ class CheckerAgent(BaseAgent):
         ).resolve()
         intent_path = operator_intent_file_path(self.workflow.session_directory)
         principle_paths = resolve_principle_paths(
-            ("code_style", "code_review", "decisions"),
+            ("code_style", "doc_style", "code_review", "decisions"),
             repository_root=repository_root,
         )
         context = build_challenge_prompt_context(
@@ -171,7 +171,7 @@ class CheckerAgent(BaseAgent):
             principle_paths = [
                 str(path)
                 for path in resolve_principle_paths(
-                    ("code_style", "code_review", "decisions", "ui_copy"),
+                    ("code_style", "doc_style", "code_review", "decisions", "ui_copy"),
                     repository_root=audit_base,
                 )
             ]

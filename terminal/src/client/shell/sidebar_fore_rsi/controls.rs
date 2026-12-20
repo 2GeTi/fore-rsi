@@ -43,6 +43,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static RESUMING_SESSION: std::cell::RefCell<Option<(String, std::time::Instant)>> =
         const { std::cell::RefCell::new(None) };
+    static RESUMING_ALERT: std::cell::RefCell<Option<(String, String, std::time::Instant)>> =
+        const { std::cell::RefCell::new(None) };
     static STOPPING_SESSION: std::cell::RefCell<Option<(String, bool, std::time::Instant)>> =
         const { std::cell::RefCell::new(None) };
     static CONFIRM_FINISH_SESSION: std::cell::RefCell<Option<(String, std::time::Instant)>> =
@@ -191,6 +193,12 @@ pub(in crate::client::shell) fn session_controls(
     snapshot: &ClientShellSnapshot,
 ) -> Option<ForeRsiControlBar<'_>> {
     let pane = progress_pane(snapshot)?;
+    if token(&pane.tokens, ALERT_KIND_TOKEN)
+        .filter(|value| !value.is_empty())
+        .is_none()
+    {
+        clear_resuming_alert();
+    }
     let session_dir = resolve_session_dir_token(token(&pane.tokens, SESSION_DIR_TOKEN)?);
     let can_resume = progress_flag(pane, CAN_RESUME_TOKEN);
     let can_pause = progress_flag(pane, CAN_PAUSE_TOKEN);
@@ -369,6 +377,44 @@ pub(super) fn is_confirming_finish(session_dir: &str) -> bool {
     })
 }
 
+/// Return the explicit `forersi_alert_kind` metadata token advertised by `Work progress`, if any.
+pub(in crate::client::shell) fn active_alert_kind_token(
+    snapshot: &ClientShellSnapshot,
+) -> Option<&str> {
+    let pane = progress_pane(snapshot)?;
+    token(&pane.tokens, ALERT_KIND_TOKEN).filter(|value| !value.is_empty())
+}
+
+pub(super) fn clear_resuming_alert() {
+    RESUMING_ALERT.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+pub(super) fn is_alert_resuming(root_session_dir: &str, current_alert_kind: Option<&str>) -> bool {
+    let Some(expected_kind) = current_alert_kind.filter(|value| !value.is_empty()) else {
+        clear_resuming_alert();
+        return false;
+    };
+    RESUMING_ALERT.with(|slot| {
+        let mut active = slot.borrow_mut();
+        match active.as_ref() {
+            Some((dir, kind, until))
+                if dir == root_session_dir
+                    && kind == expected_kind
+                    && std::time::Instant::now() < *until =>
+            {
+                true
+            }
+            Some(_) => {
+                *active = None;
+                false
+            }
+            None => false,
+        }
+    })
+}
+
 /// Return the earliest optimistic sidebar badge deadline (`Confirm`, `Resuming…`, `Pausing…`, view switch).
 pub(in crate::client::shell) fn next_optimistic_deadline() -> Option<std::time::Instant> {
     let mut earliest: Option<std::time::Instant> = None;
@@ -378,6 +424,7 @@ pub(in crate::client::shell) fn next_optimistic_deadline() -> Option<std::time::
         }
     };
     consider(RESUMING_SESSION.with(|s| s.borrow().as_ref().map(|(_, u)| *u)));
+    consider(RESUMING_ALERT.with(|s| s.borrow().as_ref().map(|(_, _, u)| *u)));
     consider(STOPPING_SESSION.with(|s| s.borrow().as_ref().map(|(_, _, u)| *u)));
     consider(CONFIRM_FINISH_SESSION.with(|s| s.borrow().as_ref().map(|(_, u)| *u)));
     consider(OPTIMISTIC_VIEWED_INNER.with(|s| s.borrow().as_ref().map(|(_, _, u)| *u)));
@@ -390,6 +437,13 @@ pub(in crate::client::shell) fn expire_optimistic_deadlines(now: std::time::Inst
     RESUMING_SESSION.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.as_ref().is_some_and(|(_, u)| now >= *u) {
+            *guard = None;
+            expired = true;
+        }
+    });
+    RESUMING_ALERT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(_, _, u)| now >= *u) {
             *guard = None;
             expired = true;
         }
@@ -480,14 +534,18 @@ pub(in crate::client::shell) fn request_fore_rsi_open_budget(
 /// Write `<root_session_dir>/runtime/.view-request` (`resume_alert`) to trigger 1-click alert recovery.
 pub(in crate::client::shell) fn request_fore_rsi_resume_alert(
     root_session_dir: &str,
+    alert_kind: &str,
 ) -> std::io::Result<()> {
     write_runtime_request(root_session_dir, ".view-request", b"resume_alert\n")?;
-    RESUMING_SESSION.with(|slot| {
-        *slot.borrow_mut() = Some((
-            root_session_dir.to_owned(),
-            std::time::Instant::now() + RESUME_OPTIMISTIC_TTL,
-        ));
-    });
+    if !alert_kind.is_empty() {
+        RESUMING_ALERT.with(|slot| {
+            *slot.borrow_mut() = Some((
+                root_session_dir.to_owned(),
+                alert_kind.to_owned(),
+                std::time::Instant::now() + RESUME_OPTIMISTIC_TTL,
+            ));
+        });
+    }
     Ok(())
 }
 

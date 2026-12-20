@@ -129,21 +129,24 @@ async def submit_exploration_item(
     chars or `3-8` English words using Arabic digits, without coined compound pileups or cryptic
     abbreviations), `description` (2-3 short everyday sentences without internal symbol dumps),
     `parent_exploration_ids` (ordered direct parent IDs where `parent_exploration_ids[0]` is the
-    primary parent whose checkout initializes the candidate workspace; for multi-parent merges, place
-    the chosen starting base first), `code_workspace_path` (absolute path for `#0`, or `null` to
-    auto-allocate `<session>/workspaces/<id>-<name>`), `required_units` (minimum units required by
-    one candidate instance: `1` for single-device deliverables; `Experimenter` dynamically claims
-    extra idle units when parallelizing conditions), and `target_metrics`. For candidate branches
-    (`#1+`), immediately CoW-provisions the isolated workspace from `parent_exploration_ids[0]` and
-    returns `exploration_id`, `code_workspace_path`, `exploration_record_path`, and (during unified
-    turns) `record_draft_path` + `spec_draft_path` so you can implement, locally verify, and call
-    `submit_exploration_update` in the same turn.
+    primary parent whose checkout initializes the candidate workspace: any `mature` node, any
+    reconstructible `retired` node including plateau/stepping-stone branches and immutable
+    `--reference` imported snapshots, or any screen-verified in-flight lookahead branch; for
+    multi-parent merges, place the chosen starting base first), `code_workspace_path` (absolute
+    path for `#0`, or `null` to auto-allocate `<session>/workspaces/<id>-<name>`; always pass `null`
+    when branching from an imported `--reference` snapshot so it remains unmodified),
+    `required_units` (minimum units required by one candidate instance: `1` for single-device
+    deliverables; `Experimenter` dynamically claims extra idle units when parallelizing conditions),
+    and `target_metrics`. For candidate branches (`#1+`), immediately CoW-provisions the isolated
+    workspace from `parent_exploration_ids[0]` and returns `exploration_id`, `code_workspace_path`,
+    and `exploration_record_path`; end the turn immediately after registration so implementation
+    runs in a clean `exploration` turn.
     """
     explorer.require_tool_submission(submit_exploration_item.__name__)
     if explorer.current_exploration_item_id is not None:
         raise ToolError(
-            f"Exploration #{explorer.current_exploration_item_id} is already registered in this turn; "
-            "implement inside its provisioned workspace and call `submit_exploration_update` instead."
+            f"Exploration #{explorer.current_exploration_item_id} is already registered; "
+            "end this registration turn so implementation continues in the `exploration` step."
         )
     if explorer.workflow.task.should_stop:
         raise ToolError("The task has stopped; no new exploration can be registered.")
@@ -204,7 +207,7 @@ async def submit_exploration_item(
             for existing_item in existing_items
             if existing_item.exploration_id is not None
         }
-        item.parent_exploration_ids, _ = validate_candidate_parent_ids(
+        item.parent_exploration_ids = validate_candidate_parent_ids(
             exploration_pool,
             item.parent_exploration_ids,
             items_by_id=items_by_id,
@@ -329,33 +332,12 @@ async def submit_exploration_item(
             result["primary_parent_fallback_warning"] = (
                 f"Requested primary parent #{exploration_item.parent_exploration_ids[0]} had no usable checkout; "
                 f"workspace fell back to #{exploration_item.provisioned_from_parent_id}. "
-                "Verify your merge plan or call switch_primary_parent before editing."
+                "Verify your merge plan, or call switch_primary_parent in the next exploration turn before editing."
             )
-        active_calls = explorer.active_step_calls
-        if (
-            active_calls is not None
-            and submit_exploration_update.__name__ in active_calls.expected.tools
-        ):
-            if explorer.record_draft_path is not None:
-                explorer.record_draft_path.unlink(missing_ok=True)
-            impl_record_draft = (
-                explorer.drafts_directory / f"item-{exploration_item_id}-record.md"
-            ).resolve()
-            impl_spec_draft = (
-                explorer.drafts_directory / f"item-{exploration_item_id}-spec.md"
-            ).resolve()
-            impl_record_draft.unlink(missing_ok=True)
-            impl_spec_draft.unlink(missing_ok=True)
-            explorer.record_draft_path = impl_record_draft
-            explorer.spec_draft_path = impl_spec_draft
-            result["record_draft_path"] = str(impl_record_draft)
-            result["spec_draft_path"] = str(impl_spec_draft)
-            result["next_step"] = (
-                "Workspace is provisioned and ready to edit. Continue in this same turn: implement and "
-                "locally verify your changes inside code_workspace_path, write implementation notes to "
-                "record_draft_path (and experiment_spec to spec_draft_path if has_experiment=true), "
-                "then call submit_exploration_update."
-            )
+        result["next_step"] = (
+            "Node registered and workspace provisioned. End this turn now so implementation "
+            "starts cleanly in the next `exploration` turn."
+        )
     return result
 
 
@@ -400,7 +382,7 @@ async def report_no_viable_direction(
     if explorer.current_exploration_item_id is not None:
         raise ToolError(
             f"Exploration #{explorer.current_exploration_item_id} is already registered in this turn; "
-            "finish it via `submit_exploration_update` instead of `report_no_viable_direction`."
+            "end this registration turn instead of calling `report_no_viable_direction`."
         )
     explorer.reported_no_viable_direction = True
     logger.info("{} found no viable direction: {}", explorer.get_full_name(), reason)
@@ -414,13 +396,16 @@ async def submit_reference_adoption(
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, object]:
-    """Stage selected `mature` or `valid`-verified nodes and/or `knowledge_base/` sessions from `--reference`.
+    """Stage selected frontier, plateau, stepping-stone, or partial nodes and/or `knowledge_base/` from `--reference`.
 
     Pass `nodes=[{"session": "<ref>", "exploration_id": "<strongest_id>"}]` to seed `#0` directly
-    from the strongest verified prior node without re-benchmarking old `#0` (or include `'0'`
-    alongside orthogonal unmerged frontier nodes; use `[]` when importing only
-    `knowledge_sessions`), `knowledge_sessions=["<ref>", ...]`, and a concise `rationale`
-    justifying constraint and evaluation parity.
+    from the strongest verified prior node without re-benchmarking old `#0`, or include `'0'`
+    alongside orthogonal `mature` nodes, `retired` plateau/stepping-stone branches, or interrupted
+    partial/queued code snapshots backed by a checkout, Git snapshot, or `workspace.patch` (imported
+    non-`mature` nodes become immutable `status='retired'` snapshots so follow-up work opens a new
+    child node instead of editing them in place; use `[]` when importing only `knowledge_sessions`),
+    `knowledge_sessions=["<ref>", ...]`, and a concise `rationale` justifying constraint and
+    evaluation parity.
     """
     explorer.require_tool_submission(submit_reference_adoption.__name__)
     if explorer.workflow.task.should_stop:
@@ -460,19 +445,24 @@ async def submit_exploration_update(
     parent_notes: list[ParentNote] | None = None,
     supersede_queued_ids: list[SingleLineText] | None = None,
     parent_exploration_ids: list[RequiredText] | None = None,
+    continue_exploring: bool = False,
     *,
     explorer: "ExplorerAgent",
 ) -> dict[str, str]:
-    """Submit an item's Markdown implementation notes and optional experiment spec.
+    """Submit an item's Markdown implementation notes, stage checkpoint, or experiment spec.
 
     Write implementation notes directly to your assigned `record` `.md` file, and when
     `has_experiment=True`, write the evaluation request directly to your assigned `spec` `.md` file
-    (pass `has_experiment=False` when no measurement run is needed). Optionally set
-    `evaluation_mode` to `"screen"` for a fast targeted single-unit `reference` probe or `"full"`
-    for full task evaluation, pass `parent_exploration_ids` to reconcile actual integrated
-    secondary sources (adding cherry-picked completed retired nodes or omitting dropped secondary
-    parents while keeping the provisioned primary parent first), and pass `supersede_queued_ids`
-    to withdraw any of your own still-queued weaker branches when compute slots are scarce.
+    (pass `has_experiment=False` when no measurement run is needed). When tackling a multi-stage
+    implementation or diagnostic probe on `#1+` that is not ready for `Experimenter` evaluation yet
+    and should not conclude, pass `has_experiment=False` and `continue_exploring=True` to checkpoint
+    the current stage to `record.md`, flush inbox notices/compaction re-anchoring, and continue the
+    next stage cleanly in a fresh turn on the same node. Optionally set `evaluation_mode` to
+    `"screen"` for a fast targeted single-unit `reference` probe or `"full"` for full task
+    evaluation, pass `parent_exploration_ids` to reconcile actual integrated secondary sources
+    (adding cherry-picked completed `retired` nodes or omitting dropped secondary parents while
+    keeping the provisioned primary parent first), and pass `supersede_queued_ids` to withdraw any
+    of your own still-queued weaker branches when compute slots are scarce.
     """
     explorer.require_tool_submission(submit_exploration_update.__name__)
     if explorer.primary_parent_lock.locked():
@@ -506,6 +496,22 @@ async def submit_exploration_update(
                 raise ValueError(
                     f"Submission must target active exploration {exploration_item_id!r}, not {exploration_id!r}."
                 )
+            if continue_exploring:
+                if exploration_item_id == BASELINE_ID:
+                    raise ValueError(
+                        "Baseline #0 cannot use `continue_exploring=true`; submit `#0`'s evaluation "
+                        "spec (`has_experiment=true`) or conclude `#0` (`has_experiment=false`)."
+                    )
+                if has_experiment:
+                    raise ValueError(
+                        "Set `has_experiment=false` when checkpointing an intermediate stage with "
+                        "`continue_exploring=true` (queueing an experiment already detaches this turn)."
+                    )
+                if exploration_item.reused_from is not None:
+                    raise ValueError(
+                        f"Exploration #{exploration_item_id} is an immutable `--reference` snapshot "
+                        f"(`{exploration_item.reused_from}`); open a new child node instead of editing it in place."
+                    )
             record_text = read_markdown_draft(
                 explorer.record_draft_path, required=True, label="record"
             )
@@ -518,10 +524,14 @@ async def submit_exploration_update(
                 else None
             )
             effective_units = (
-                (required_units or exploration_item.required_units) if has_experiment else 1
+                (required_units or exploration_item.required_units)
+                if (has_experiment or continue_exploring)
+                else 1
             )
             revision = explorer.workflow.task.current_task
-            if has_experiment and revision is not None:
+            if (
+                has_experiment or (continue_exploring and required_units is not None)
+            ) and revision is not None:
                 validate_required_units(revision.task_submission, effective_units)
             exp_subflow = getattr(explorer.workflow, "experiments", None)
             superseded_targets: list[str] = []
@@ -559,7 +569,7 @@ async def submit_exploration_update(
                     in exploration_item.parent_exploration_ids
                     else None
                 )
-                effective_parents, _ = validate_candidate_parent_ids(
+                effective_parents = validate_candidate_parent_ids(
                     exploration_pool,
                     parent_exploration_ids,
                     items_by_id=items_by_id,
@@ -639,7 +649,13 @@ async def submit_exploration_update(
                 heading = "Baseline evaluation request"
             else:
                 stage_number = len(exploration_item.prior_stage_durations) + 1
-                if exploration_item.experiment_result is not None:
+                if continue_exploring:
+                    heading = (
+                        "Rework stage checkpoint"
+                        if exploration_item.experiment_result is not None
+                        else f"Stage {stage_number} checkpoint"
+                    )
+                elif exploration_item.experiment_result is not None:
                     heading = "Experiment request revision"
                 elif exploration_item.prior_stage_durations and has_experiment:
                     heading = f"Stage {stage_number} submission"
@@ -655,7 +671,22 @@ async def submit_exploration_update(
                 record += f"\nReconciled parents: {old_p} -> {new_p}\n"
             for parent_id, entry in parent_entries.items():
                 record += f"\nFinding about parent #{parent_id}:\n\n{entry}\n"
-            if exploration_item.experiment_result is not None:
+
+            def next_checkpoint_stage_lists() -> tuple[list[int], list[int]]:
+                padded_prior_units = [
+                    *exploration_item.prior_stage_unit_durations,
+                    *(
+                        exploration_item.prior_stage_durations[i]
+                        * max(1, exploration_item.required_units)
+                        for i in range(
+                            len(exploration_item.prior_stage_unit_durations),
+                            len(exploration_item.prior_stage_durations),
+                        )
+                    ),
+                ]
+                return [*exploration_item.prior_stage_durations, 0], [*padded_prior_units, 0]
+
+            if exploration_item.experiment_result is not None and not continue_exploring:
                 if not experiment_spec:
                     raise ValueError(
                         f"Experiment retry requires has_experiment=true and a non-empty spec file; conclude item #{exploration_item_id} instead if no run is needed."
@@ -670,6 +701,25 @@ async def submit_exploration_update(
                     submitted_workspace_fingerprint=submitted_fingerprint,
                     parent_entries=parent_entries or None,
                 )
+            elif exploration_item.experiment_result is not None and continue_exploring:
+                next_durations, next_unit_durations = next_checkpoint_stage_lists()
+                rework_extra: dict[str, object] = {
+                    "submitted_workspace_fingerprint": submitted_fingerprint,
+                    "prior_stage_durations": next_durations,
+                    "prior_stage_unit_durations": next_unit_durations,
+                }
+                if parents_changed:
+                    rework_extra["parent_exploration_ids"] = effective_parents
+                if required_units is not None:
+                    rework_extra["required_units"] = effective_units
+                if target_metrics is not None:
+                    rework_extra["target_metrics"] = target_metrics
+                exploration_pool.update(
+                    exploration_item_id,
+                    rework_extra,
+                    record_entry=record,
+                    parent_entries=parent_entries or None,
+                )
             else:
                 extra: dict[str, object] = {
                     "experiment_spec": experiment_spec,
@@ -682,6 +732,10 @@ async def submit_exploration_update(
                     extra["estimated_seconds"] = None
                 if target_metrics is not None:
                     extra["target_metrics"] = target_metrics
+                if continue_exploring:
+                    next_durations, next_unit_durations = next_checkpoint_stage_lists()
+                    extra["prior_stage_durations"] = next_durations
+                    extra["prior_stage_unit_durations"] = next_unit_durations
                 exploration_pool.update(
                     exploration_item_id,
                     extra,
@@ -700,6 +754,7 @@ async def submit_exploration_update(
                 actor=explorer.agent_name,
             )
     explorer.submitted_evaluation_mode = evaluation_mode if has_experiment else None
+    explorer.turn_continue_exploring = continue_exploring
     explorer.turn_submitted_update_id = exploration_item_id
     return {"exploration_id": exploration_item_id}
 
@@ -730,13 +785,7 @@ async def switch_primary_parent(
     if explorer.workflow.task.should_stop:
         raise ToolError("The task has stopped; primary parent cannot be switched.")
     calls = explorer.active_step_calls
-    in_implement_window = calls is not None and (
-        calls.expected.step == "exploration"
-        or (
-            calls.expected.step == "select_direction"
-            and explorer.current_exploration_item_id is not None
-        )
-    )
+    in_implement_window = calls is not None and calls.expected.step == "exploration"
     if (
         not in_implement_window
         or calls is None
@@ -799,7 +848,7 @@ async def switch_primary_parent(
         raise ToolError("Provide a non-empty `primary_parent_id`.")
     if new_primary_id == item_id:
         raise ToolError(f"Exploration #{item_id} cannot use itself as its primary parent.")
-    _, settled_trunk_ids = validate_candidate_parent_ids(
+    validate_candidate_parent_ids(
         pool,
         [new_primary_id],
         items_by_id=items_by_id,
@@ -830,8 +879,9 @@ async def switch_primary_parent(
         existing_parents=item.parent_exploration_ids,
         new_primary_id=new_primary_id,
         items_by_id=items_by_id,
-        settled_trunk_ids=settled_trunk_ids,
-        required_parent_id=item.required_parent_exploration_id,
+        required_parent_id=(
+            item.required_parent_exploration_id or explorer.required_parent_exploration_id
+        ),
     )
     record_path = pool.exploration_record_path(item_id, name=item.name)
     record_text = record_path.read_text(encoding="utf-8") if record_path.is_file() else ""
@@ -968,13 +1018,27 @@ async def submit_next_action(
             explorer.record_draft_path, required=False, label="conclusion record"
         )
         clear_empty_workspace = False
+        if (
+            item_id != BASELINE_ID
+            and item.reused_from is not None
+            and action in ("retry_experiment", "advance_experiment")
+        ):
+            raise ValueError(
+                f"Exploration #{item_id} is an immutable `--reference` snapshot (`{item.reused_from}`); "
+                f"finalize it with `action='start_new_round'` and open a new child node "
+                f"(`parent_exploration_ids=[{item_id!r}]`) instead of modifying it in place."
+            )
         if action in ("retry_experiment", "advance_experiment"):
             if item_id == BASELINE_ID and action == "advance_experiment":
                 raise ValueError(
                     "Baseline item '0' cannot use 'advance_experiment'; use 'retry_experiment' to revise "
                     "baseline setup or finalize '#0' with publish=true."
                 )
-            if action == "retry_experiment" and item.experiment_result is None:
+            if (
+                action == "retry_experiment"
+                and item.experiment_result is None
+                and item_id != BASELINE_ID
+            ):
                 raise ValueError(
                     "Cannot use 'retry_experiment' when no experiment report has been recorded on this item; "
                     "use 'advance_experiment' to continue to the next stage in place."

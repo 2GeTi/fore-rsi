@@ -34,8 +34,11 @@ __all__ = [
     "build_subworkflow_result",
     "discover_session_subworkflows",
     "materialize_subworkflow_task",
+    "read_persisted_session_references",
     "read_subworkflow_bindings",
+    "resolve_enclosing_parent_session_dir",
     "resolve_resumable_subworkflow_name",
+    "resolve_session_sibling_root",
     "resolve_subworkflow_target",
     "subworkflows_directory",
     "subworkflows_record_path",
@@ -286,6 +289,21 @@ def materialize_subworkflow_task(task: str | Path, *, subworkflow_directory: Pat
     return task_path
 
 
+def derive_subworkflow_base_slug(
+    workflow_name: str,
+    *,
+    requested_name: str | None = None,
+    node_id: str | None = None,
+) -> str:
+    """Derive the canonical single-segment slug for a named, `node_id`-scoped, or default subworkflow."""
+    raw_base = (
+        requested_name.strip()
+        if requested_name and requested_name.strip()
+        else (f"node-{node_id}-{workflow_name}" if node_id else workflow_name)
+    )
+    return SUBWORKFLOW_SLUG_RE.sub("-", raw_base.lower()).strip("-") or "subworkflow"
+
+
 def resolve_resumable_subworkflow_name(
     session_directory: Path,
     *,
@@ -294,13 +312,16 @@ def resolve_resumable_subworkflow_name(
     node_id: str | None = None,
     resume: bool | None = None,
 ) -> tuple[str, bool]:
-    """Resolve `(subworkflow_name, should_resume)` so named companion sidecars resume in place."""
+    """Resolve `(subworkflow_name, should_resume)` so named, `node_id`-scoped, or `resume=True` runs resume in place."""
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-    if requested_name and requested_name.strip() and resume is not False:
-        slug = (
-            SUBWORKFLOW_SLUG_RE.sub("-", requested_name.strip().lower()).strip("-") or "subworkflow"
-        )
+    has_requested_name = bool(requested_name and requested_name.strip())
+    slug = derive_subworkflow_base_slug(
+        workflow_name,
+        requested_name=requested_name,
+        node_id=node_id,
+    )
+    if (has_requested_name and resume is not False) or resume is True:
         candidate_dir = (subworkflows_directory(session_directory) / slug).resolve()
         wf_json = (
             candidate_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
@@ -314,7 +335,7 @@ def resolve_resumable_subworkflow_name(
                 return slug, True
     if resume is True:
         raise ValueError(
-            f"Cannot resume subworkflow {requested_name or workflow_name!r}: no saved runtime/workflow.json found."
+            f"Cannot resume subworkflow {slug!r}: no saved runtime/workflow.json found."
         )
     return (
         allocate_subworkflow_name(
@@ -335,12 +356,11 @@ def allocate_subworkflow_name(
     node_id: str | None = None,
 ) -> str:
     """Choose a collision-free single-segment directory name under `<session>/subworkflows/`."""
-    raw_base = (
-        requested_name.strip()
-        if requested_name and requested_name.strip()
-        else (f"node-{node_id}-{workflow_name}" if node_id else workflow_name)
+    slug = derive_subworkflow_base_slug(
+        workflow_name,
+        requested_name=requested_name,
+        node_id=node_id,
     )
-    slug = SUBWORKFLOW_SLUG_RE.sub("-", raw_base.lower()).strip("-") or "subworkflow"
     root = subworkflows_directory(session_directory)
     existing_names = {entry.name for entry in read_subworkflow_bindings(session_directory)}
     if root.is_dir():
@@ -433,6 +453,62 @@ def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str 
     if bits:
         return " · ".join(bits)
     return fallback_reason.strip()[:160]
+
+
+def resolve_enclosing_parent_session_dir(session_directory: Path) -> Path | None:
+    """Return `<parent_session>` when `session_directory` lives under `<parent_session>/subworkflows/<name>`."""
+    resolved = session_directory.expanduser().resolve()
+    parent_dir = resolved.parent
+    if parent_dir.name != WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        return None
+    enclosing = parent_dir.parent
+    if any(
+        (enclosing / marker).is_dir()
+        for marker in (
+            WorkflowConfig.RUNTIME_DIR_NAME,
+            "explorations",
+            "workspaces",
+            "knowledge_base",
+        )
+    ):
+        return enclosing
+    return None
+
+
+def resolve_session_sibling_root(session_directory: Path) -> Path:
+    """Return `<outputs>` sibling root (`<enclosing_parent>.parent` for subworkflows, else `session_directory.parent`)."""
+    enclosing = resolve_enclosing_parent_session_dir(session_directory)
+    return (
+        enclosing.parent
+        if enclosing is not None
+        else session_directory.expanduser().resolve().parent
+    )
+
+
+def read_persisted_session_references(session_directory: Path) -> tuple[str, ...]:
+    """Return persisted `references[*].directory` (or `name`) values from `runtime/workflow.json`."""
+    record_file = (
+        session_directory.expanduser().resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.SESSION_RECORD_NAME
+    )
+    if not record_file.is_file():
+        return ()
+    try:
+        payload = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return ()
+    raw_refs = payload.get("references") if isinstance(payload, dict) else None
+    if not isinstance(raw_refs, list):
+        return ()
+    persisted: list[str] = []
+    for entry in raw_refs:
+        if not isinstance(entry, dict):
+            continue
+        target = str(entry.get("directory") or entry.get("name") or "").strip()
+        if target:
+            persisted.append(target)
+    return tuple(persisted)
 
 
 def subworkflows_directory(session_directory: Path) -> Path:

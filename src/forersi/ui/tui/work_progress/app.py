@@ -7,7 +7,6 @@ import asyncio
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -68,11 +67,12 @@ from forersi.workflow_runtimes.knowledge_base import (
     KnowledgeEntry,
 )
 from forersi.workflow_runtimes.quota_recovery import (
+    effective_quota_auto_resume_enabled,
     is_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
     read_saved_paused_at_epoch,
+    set_quota_auto_resume_enabled,
     spawn_detached_session_resume,
-    toggle_quota_auto_resume,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocEntry, SharedDocs
@@ -95,6 +95,12 @@ from .agent_team_graph import (
 from .brand_logo import EmptyBrandState
 from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
 from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
+from .detail_widgets import (
+    format_action_button,
+    install_forersi_ansi_themes,
+    resolve_tui_theme_config,
+    set_active_syntax_light_theme,
+)
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
     HORIZONTAL_WHEEL_CELLS,
@@ -137,7 +143,11 @@ from .subworkflow_sessions import (
     resolve_node_inner_sessions,
     summarize_inner_sessions,
 )
-from .work_progress_runtime import installed_ui_package_mtime_ns
+from .work_progress_runtime import (
+    installed_ui_package_mtime_ns,
+    progress_runtime_stamp_path,
+    resolve_active_progress_runtime,
+)
 
 __all__ = [
     "WorkProgressApp",
@@ -197,6 +207,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
 
     CSS = """
     Screen { background: $background; color: $text; }
+    Screen *:disabled, Screen *:disabled:can-focus {
+        opacity: 1 !important;
+        text-opacity: 1 !important;
+    }
     Screen > .screen--selection { background: #dbeafe; color: #1e3a8a; }
     Screen * {
         scrollbar-size: 1 1;
@@ -213,9 +227,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         link-style-hover: underline;
     }
     Tooltip, Tooltip:ansi, Toast, Toast:ansi {
-        background: $background;
+        background: $surface;
         color: $text;
-        border: round $text-muted;
+        border: round #64748b;
         padding: 0 1;
     }
     ToastRack, ToastRack:ansi {
@@ -236,62 +250,63 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     #graph-zoom > Button,
     #graph-zoom > Button:hover,
     #graph-zoom > Button:focus,
-    #graph-zoom > Button.-active,
-    #graph-zoom > Button:disabled {
+    #graph-zoom > Button.-active {
         height: 1;
+        min-height: 1;
         border: none !important;
-        background: $background !important;
+        background: $surface !important;
         tint: transparent;
-        text-style: none;
+        text-style: bold !important;
     }
     #graph-zoom { width: auto; height: 1; padding: 0 1; }
-    #toggle-details, #graph-zoom > Button { width: 3; min-width: 3; padding: 0; color: $text-muted; }
-    #graph-zoom > #graph-zoom-reset { width: 6; min-width: 6; }
+    #graph-zoom > Button { width: 5; min-width: 5; margin-left: 1; padding: 0; color: $text; }
+    #graph-zoom > #graph-zoom-reset { width: 8; min-width: 8; color: #2f6fed; }
+    #toggle-details { width: 5; min-width: 5; margin-right: 2; padding: 0; color: #2f6fed; }
     #toggle-details:hover, #graph-zoom > Button:hover {
-        background: #eff6ff !important;
-        color: #1d4ed8 !important;
+        background: #2563eb !important;
+        color: #ffffff !important;
+    }
+    #graph-zoom > Button:disabled,
+    #graph-zoom > Button:disabled:hover,
+    #graph-zoom > Button:disabled:focus {
+        height: 1;
+        min-height: 1;
+        border: none !important;
+        background: $surface !important;
+        color: $text-disabled !important;
+        tint: transparent;
+        text-style: dim !important;
     }
     #pause-bar {
         height: 1;
         margin: 0 2 1 2;
         padding: 0 1;
-        background: #fffbeb;
-        color: #78350f;
+        background: $surface;
+        color: $text;
         align-vertical: middle;
-    }
-    #pause-bar.-fault {
-        background: #fff1f2;
-        color: #881337;
-    }
-    #pause-bar.-ready {
-        background: #ecfdf5;
-        color: #065f46;
     }
     #pause-bar-text {
         width: 1fr;
         min-width: 0;
         height: 1;
-        color: #78350f;
+        color: $text;
         content-align: left middle;
         text-wrap: nowrap;
         text-overflow: ellipsis;
-    }
-    #pause-bar.-fault > #pause-bar-text {
-        color: #881337;
-    }
-    #pause-bar.-ready > #pause-bar-text {
-        color: #065f46;
     }
     #pause-bar > Button,
     #pause-bar > Button:hover,
     #pause-bar > Button:focus,
     #pause-bar > Button.-active {
+        width: auto;
+        min-width: 0;
         height: 1;
         min-height: 1;
         margin-left: 1;
-        padding: 0 1;
+        padding: 0;
         border: none !important;
         tint: transparent;
+        text-style: bold !important;
     }
     #pause-btn-primary {
         background: #2563eb !important;
@@ -305,14 +320,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         color: #ffffff !important;
     }
     .pause-secondary-btn {
-        background: #f1f5f9 !important;
-        color: #334155 !important;
+        background: $panel !important;
+        color: $text !important;
+        text-style: bold;
     }
     .pause-secondary-btn:hover,
     .pause-secondary-btn:focus,
     .pause-secondary-btn.-active {
-        background: #dbeafe !important;
-        color: #1d4ed8 !important;
+        background: #2563eb !important;
+        color: #ffffff !important;
         text-style: bold;
     }
     #progress-panels { height: 1fr; }
@@ -322,7 +338,6 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     #panel-divider { height: 1; }
     #resize-handle { height: 1; width: 1fr; color: $text-muted; }
     #resize-handle:hover, #resize-handle.-dragging { color: #2f6fed; }
-    #divider-end { height: 1; width: 1; color: $text-muted; }
     #detail-bar { height: 2; padding: 0 2; }
     #detail-tabs { height: 2; width: 1fr; }
     #detail-switcher { height: 1fr; }
@@ -344,12 +359,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     def __init__(self, session_directory: Path) -> None:
         """Bind read-only pool, Watchdog, report, and language readers for `session_directory`."""
         install_thin_scrollbar()
-        super().__init__(ansi_color=True if not os.environ.get("TEXTUAL_THEME") else None)
-        if not os.environ.get("TEXTUAL_THEME"):
-            self.theme = "ansi-dark"
+        resolved_session_dir = session_directory.resolve()
+        ansi_color, theme_name = resolve_tui_theme_config(resolved_session_dir)
+        super().__init__(ansi_color=ansi_color)
+        install_forersi_ansi_themes(self)
+        if theme_name in self.available_themes:
+            self.theme = theme_name
+        set_active_syntax_light_theme(not self.current_theme.dark)
         self.animation_level = "none"
         self.console.push_theme(MARKDOWN_CONSOLE_THEME)
-        self.session_directory = session_directory.resolve()
+        self.session_directory = resolved_session_dir
         self.root_session_directory = self.session_directory
         self.view_stack: list[tuple[Path, str | None]] = []
         self.root_inner_sessions: tuple[InnerSessionSummary, ...] = ()
@@ -375,10 +394,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.active_graph_mode: Literal["exploration", "team", "charts"] = "exploration"
         self.user_selected_graph_tab = False
         self.graph_tabs_ready = False
-        self.entry_archive_path = (
-            Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0].endswith(".pyz") else None
+        self.entry_archive_path = resolve_active_progress_runtime()
+        self.entry_archive_sig = file_stat_signature(
+            progress_runtime_stamp_path(self.entry_archive_path)
         )
-        self.entry_archive_sig = file_stat_signature(self.entry_archive_path)
         self.ui_package_mtime_ns = installed_ui_package_mtime_ns()
         self.pool = ExplorationPool(self.session_directory, read_only=True)
         self.pool_changes = self.pool.changes()
@@ -392,6 +411,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.task_goal_sig: tuple[Path, int, int] | None = None
         self.task_stop: TaskStop | None = None
         self.workflow_name: str = ""
+        self.supports_progress_charts: bool = False
         self.workflow_state: WorkflowState | None = None
         self.stop_reason: str | None = None
         self.standby_live = False
@@ -473,18 +493,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             pause_txt = Static(id="pause-bar-text", markup=False)
             pause_txt.auto_links = False
             yield pause_txt
-            primary_btn = Button("▶ 恢复运行", id="pause-btn-primary")
+            primary_btn = Button(Text("[▶ 恢复运行]"), id="pause-btn-primary")
             primary_btn.can_focus = False
             yield primary_btn
             auto_btn = Button(
-                "○ 自动续跑",
+                Text("[○ 自动续跑]"),
                 id="pause-btn-autoresume",
                 classes="pause-secondary-btn",
             )
             auto_btn.can_focus = False
             yield auto_btn
             cfg_btn = Button(
-                "账号与模型",
+                Text("[账号与预算]"),
                 id="pause-btn-settings",
                 classes="pause-secondary-btn",
             )
@@ -507,17 +527,16 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 yield ProgressDivider()
                 with Horizontal(id="graph-zoom"):
                     for btn_label, btn_id, btn_action in (
-                        ("−", "graph-zoom-out", "app.zoom_graph(-1)"),
-                        ("100%", "graph-zoom-reset", "app.zoom_graph(0)"),
-                        ("+", "graph-zoom-in", "app.zoom_graph(1)"),
+                        ("[−]", "graph-zoom-out", "app.zoom_graph(-1)"),
+                        ("[100%]", "graph-zoom-reset", "app.zoom_graph(0)"),
+                        ("[+]", "graph-zoom-in", "app.zoom_graph(1)"),
                     ):
-                        zoom_btn = Button(btn_label, id=btn_id, action=btn_action)
+                        zoom_btn = Button(Text(btn_label), id=btn_id, action=btn_action)
                         zoom_btn.can_focus = False
                         yield zoom_btn
-                toggle_btn = Button("─▼─", id="toggle-details")
+                toggle_btn = Button(Text("[▼]"), id="toggle-details")
                 toggle_btn.can_focus = False
                 yield toggle_btn
-                yield Static("┤", id="divider-end")
             yield ProgressDetails()
 
     async def on_mount(self) -> None:
@@ -578,6 +597,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.task_goal_sig = None
         self.task_stop = None
         self.workflow_name = ""
+        self.supports_progress_charts = False
         self.workflow_state = None
         self.stop_reason = None
         self.standby_live = False
@@ -746,8 +766,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         self.graph_tabs_ready = True
 
     async def on_unmount(self) -> None:
-        """Clear Kitty chart overlays and close the read-only SQLite change generator."""
+        """Clear Kitty chart overlays, stop focus listeners, and close the SQLite change generator."""
         self.refresh_pending = False
+        await self.inner_panes.close()
         force_hide = inside_forersi_pane()
         if hasattr(self, "charts_view"):
             self.charts_view.hide_overlay(force=force_hide)
@@ -813,8 +834,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.set_viewer_active(attached and pane_visible)
 
     async def poll_ui_controls(self) -> None:
-        """Coalesce language sync, SSH client mode, and sidebar request-file checks into one tick."""
+        """Coalesce language sync, host theme sync, SSH client mode, and sidebar request-file checks."""
         self.sync_language()
+        await self.sync_client_theme()
         ssh_now = client_ssh_active(self.root_session_directory)
         if ssh_now != self.ssh_pty_viewer_active:
             self.ssh_pty_viewer_active = ssh_now
@@ -834,6 +856,21 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if language != self.language:
             self.apply_language(language)
 
+    async def sync_client_theme(self) -> None:
+        """Switch between `forersi-ansi-dark` and `forersi-ansi-light` when `.client-light` updates."""
+        _, desired_theme = resolve_tui_theme_config(self.root_session_directory)
+        if desired_theme != self.theme and desired_theme in self.available_themes:
+            self.theme = desired_theme
+            set_active_syntax_light_theme(not self.current_theme.dark)
+            if hasattr(self, "details"):
+                self.details.file_cache.clear()
+                self.details.pane_signatures.clear()
+                await self.details.refresh_file()
+                self.details.show_selection()
+            with suppress(Exception):
+                self.query_one("#empty", EmptyBrandState).refresh()
+            self.redraw()
+
     def release_stale_pointer_drag(self) -> None:
         """Clear unclosed mouse-drag latches when `MouseUp` occurred outside the viewer pane."""
         self.pointer_button_down = False
@@ -848,9 +885,9 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.call_later(self.refresh_items)
 
     def check_runtime_reload(self) -> bool:
-        """Exit with `'reload'` immediately when the `.pyz` archive or UI package upgraded on disk."""
+        """Exit with `'reload'` immediately when the staged runtime or UI package upgraded on disk."""
         if self.entry_archive_path is not None:
-            archive_sig = file_stat_signature(self.entry_archive_path)
+            archive_sig = file_stat_signature(progress_runtime_stamp_path(self.entry_archive_path))
             if archive_sig is not None and archive_sig != self.entry_archive_sig:
                 self.exit("reload")
                 return True
@@ -984,6 +1021,18 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.pool_changes_closed or not self.query("#session-status"):
             return
         workflow_name = str(workflow.get("workflow_name") or "") if workflow is not None else ""
+        if workflow is not None:
+            raw_chart_support = workflow.get("supports_progress_charts")
+            if isinstance(raw_chart_support, bool):
+                supports_progress_charts = raw_chart_support
+            else:
+                supports_progress_charts = bool(
+                    workflow_name
+                    and not workflow_name.startswith("sidecar-")
+                    and workflow_name != "forersi-maintain"
+                )
+        else:
+            supports_progress_charts = bool(self.items and not paths)
         state = (
             None
             if workflow is None
@@ -1003,6 +1052,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             task_budgets,
             task_stop,
             workflow_name,
+            supports_progress_charts,
             state,
             standby_live,
             stop_reason,
@@ -1021,6 +1071,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.task_budgets,
             self.task_stop,
             self.workflow_name,
+            self.supports_progress_charts,
             self.workflow_state,
             self.standby_live,
             self.stop_reason,
@@ -1040,6 +1091,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 self.task_budgets,
                 self.task_stop,
                 self.workflow_name,
+                self.supports_progress_charts,
                 self.workflow_state,
                 self.standby_live,
                 self.stop_reason,
@@ -1056,6 +1108,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 task_budgets,
                 task_stop,
                 workflow_name,
+                supports_progress_charts,
                 state,
                 standby_live,
                 stop_reason,
@@ -1153,25 +1206,33 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if self.is_root_view:
                 changed = True
 
+        root_allows_child_auto_resume = self.root_task_stop is None and (
+            self.root_workflow_state == WorkflowState.RUNNING
+            or (
+                self.root_workflow_state == WorkflowState.STOPPED
+                and root_diag is not None
+                and root_diag.kind == "quota"
+            )
+        )
         if (
             self.stopping_mode is None
             and inside_forersi_pane()
             and self.root_inner_sessions
-            and self.root_workflow_state in (WorkflowState.RUNNING, WorkflowState.STOPPED)
+            and root_allows_child_auto_resume
         ):
             subwf_root = (
                 self.root_session_directory / WorkflowConfig.SUBWORKFLOWS_DIR_NAME
             ).resolve()
             root_auto_resume = is_quota_auto_resume_enabled(self.root_session_directory)
             for child in self.root_inner_sessions:
-                if child.live or child.state != WorkflowState.STOPPED.value:
+                if not child.actionable or child.live or child.state != WorkflowState.STOPPED.value:
                     continue
                 child_dir = child.directory.resolve()
                 if child_dir.parent == subwf_root:
                     continue
                 due_sig = quota_auto_resume_due_signature(
                     child_dir,
-                    fallback_enabled=root_auto_resume,
+                    fallback_enabled=root_auto_resume and child.managed,
                 )
                 if (
                     due_sig is not None
@@ -1180,7 +1241,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     self.auto_resumed_child_quota_sigs.add((child.name, due_sig))
                     spawn_detached_session_resume(child.name, child_dir.parent)
 
-        if self.charts_view.inline_charts_available() != self.charts_tab.display:
+        if self.charts_view.charts_tab_available() != self.charts_tab.display or (
+            self.active_graph_mode == "charts"
+            and self.charts_view.inline_charts_available() != self.charts_view.display
+        ):
             changed = True
 
         if changed or (self.selected is None and (self.items or self.report_paths)):
@@ -1194,7 +1258,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         if self.presence_poll_tick >= 3:
             self.presence_poll_tick = 0
             await self.sync_terminal_client_presence()
-        if self.root_inner_sessions or self.inner_panes.has_mounted_panes:
+        if (
+            self.root_inner_sessions
+            or self.inner_panes.has_mounted_panes
+            or not self.inner_panes.reconciled_server_panes
+        ):
             await self.sync_inner_session_sidebar_panes()
         if self.details_visible:
             await self.details.refresh_file()
@@ -1459,10 +1527,11 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
+        charts_tab_supported = self.charts_view.charts_tab_available()
         has_chart_nodes = self.charts_view.inline_charts_available()
-        self.charts_tab.display = has_chart_nodes
+        self.charts_tab.display = charts_tab_supported
         if not self.user_selected_graph_tab or (
-            self.active_graph_mode == "charts" and not has_chart_nodes
+            self.active_graph_mode == "charts" and not charts_tab_supported
         ):
             self.active_graph_mode = (
                 "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
@@ -1557,7 +1626,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         zoom_in = self.query_one("#graph-zoom-in", Button)
         zoom_out.disabled = self.graph.zoom_percent == self.graph.ZOOM_LEVELS[0]
         zoom_in.disabled = self.graph.zoom_percent == self.graph.ZOOM_LEVELS[-1]
-        zoom_reset.label = f"{self.graph.zoom_percent}%"
+        zoom_reset.label = Text(f"[{self.graph.zoom_percent}%]")
         zoom_out.tooltip = self.tr("Zoom out (-)")
         zoom_reset.tooltip = self.tr("Reset zoom (0)")
         zoom_in.tooltip = self.tr("Zoom in (+)")
@@ -1590,13 +1659,28 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
         )
+        charts_tab_supported = self.charts_view.charts_tab_available()
         has_chart_nodes = self.charts_view.inline_charts_available()
-        self.charts_tab.display = has_chart_nodes
-        if self.active_graph_mode == "charts" and not has_chart_nodes:
+        self.charts_tab.display = charts_tab_supported
+        if self.active_graph_mode == "charts" and not charts_tab_supported:
             self.active_graph_mode = (
                 "team" if (not has_graph_nodes and has_team_nodes) else "exploration"
             )
-            self.graph.show_items(self.items, self.selected, frozenset(), self.report_paths)
+            fallback_tab = (
+                "team-graph-tab" if self.active_graph_mode == "team" else "exploration-graph-tab"
+            )
+            graph_tabs = self.query_one("#graph-tabs", Tabs)
+            if graph_tabs.active != fallback_tab:
+                with graph_tabs.prevent(Tabs.TabActivated):
+                    graph_tabs.active = fallback_tab
+            if self.active_graph_mode == "team":
+                self.team_graph.show_team(
+                    self.team_snapshot,
+                    live=self.show_live_progress,
+                    completed=self.workflow_state == WorkflowState.COMPLETED,
+                )
+            else:
+                self.graph.show_items(self.items, self.selected, frozenset(), self.report_paths)
         self.sync_upper_graph_visibility(
             has_graph_nodes=has_graph_nodes,
             has_team_nodes=has_team_nodes,
@@ -1849,13 +1933,19 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 task_stop_reason=task_stop.reason if task_stop is not None else None,
                 language=self.language,
                 paused_at_epoch=read_saved_paused_at_epoch(active_target),
-                auto_resume_enabled=is_quota_auto_resume_enabled(active_target),
+                auto_resume_enabled=self.effective_session_auto_resume(active_target),
             )
             target_notices = ()
+        is_managed_target = any(
+            entry.managed and entry.directory.resolve() == active_target.resolve()
+            for entry in self.root_inner_sessions
+        )
         modal = BudgetHarnessModal(
             session_directory=active_target,
             root_session_directory=self.root_session_directory,
             child_session_directories=[s.directory for s in self.root_inner_sessions],
+            fallback_auto_resume=is_managed_target
+            and is_quota_auto_resume_enabled(self.root_session_directory),
             output_dir=self.root_session_directory.parent,
             language=self.language,
             usage_summary=target_usage,
@@ -1920,7 +2010,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             if target is not None
             else self.session_directory.resolve()
         )
-        toggle_quota_auto_resume(target_directory)
+        current_enabled = (
+            target.auto_resume_enabled
+            if target is not None
+            else self.effective_session_auto_resume(target_directory)
+        )
+        set_quota_auto_resume_enabled(target_directory, not current_enabled)
         self.show_session_status()
 
     @on(Button.Pressed, "#pause-btn-settings")
@@ -1956,6 +2051,21 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Resume either the root interactive session or the currently viewed detached inner session."""
         await self.resume_target_session(self.session_directory)
 
+    def effective_session_auto_resume(self, target_directory: Path) -> bool:
+        """Return effective `auto_resume_on_quota_reset` for `target_directory`, including outer RSI inheritance."""
+        resolved_target = target_directory.resolve()
+        root_auto = is_quota_auto_resume_enabled(self.root_session_directory)
+        if resolved_target == self.root_session_directory.resolve():
+            return root_auto
+        is_managed_child = any(
+            entry.managed and entry.directory.resolve() == resolved_target
+            for entry in self.root_inner_sessions
+        )
+        return effective_quota_auto_resume_enabled(
+            resolved_target,
+            fallback_enabled=root_auto and is_managed_child,
+        )
+
     def current_pause_diagnostic(self) -> PauseDiagnostic | None:
         """Return localized pause/stop diagnosis for the currently viewed session."""
         paused_at = read_saved_paused_at_epoch(self.session_directory)
@@ -1968,7 +2078,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             task_stop_reason=self.task_stop.reason if self.task_stop is not None else None,
             language=self.language,
             paused_at_epoch=paused_at,
-            auto_resume_enabled=is_quota_auto_resume_enabled(self.session_directory),
+            auto_resume_enabled=self.effective_session_auto_resume(self.session_directory),
         )
 
     def root_pause_diagnostic(self) -> PauseDiagnostic | None:
@@ -1996,6 +2106,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             self.effective_root_workflow_state in (None, WorkflowState.RUNNING)
             and self.effective_root_task_stop is None
         )
+        root_auto = is_quota_auto_resume_enabled(self.root_session_directory)
+        viewed_auto = (
+            root_auto
+            if self.is_root_view
+            else self.effective_session_auto_resume(self.session_directory)
+        )
         return resolve_pause_alert_targets(
             viewed_directory=self.session_directory,
             root_directory=self.root_session_directory,
@@ -2006,6 +2122,8 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             root_diagnostic=self.root_pause_diagnostic(),
             inner_sessions=self.root_inner_sessions,
             language=self.language,
+            viewed_auto_resume=viewed_auto,
+            root_auto_resume=root_auto,
         )
 
     async def action_show_cost(self) -> None:
@@ -2085,11 +2203,10 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         resolved = self.resolve_pause_alerts() if resolution is None else resolution
         return resolve_sidebar_budget_attention(
             root_diag=self.root_pause_diagnostic(),
-            current_diag=self.current_pause_diagnostic(),
             child_diag=resolved.child_target.diagnostic
             if resolved.child_target is not None
             else None,
-            quota_notices=self.team_snapshot.quota_notices,
+            quota_notices=self.team_snapshot.quota_notices if self.show_live_progress else (),
         )
 
     async def sync_sidebar_resume_metadata(self) -> None:
@@ -2152,7 +2269,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             logger.debug("Skipping sidebar resume metadata sync: {}", error)
 
     async def sync_inner_session_sidebar_panes(self) -> None:
-        """Mount or refresh zero-PTY dormant member panes for subordinate sessions."""
+        """Mount or refresh zero-PTY dormant member panes and on-focus Coordinator attaches."""
+        if inside_forersi_pane():
+            terminal_session = os.environ.get("HERDR_SESSION") or self.root_session_directory.name
+            self.inner_panes.ensure_focus_listener(
+                terminal_session,
+                self.sync_inner_session_sidebar_panes,
+            )
         await self.inner_panes.sync(
             root_session_directory=self.root_session_directory,
             inner_sessions=self.root_inner_sessions,
@@ -2284,7 +2407,12 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         pause_bar = self.query_one("#pause-bar", Horizontal)
         if pause_diag is not None:
             target = (
-                PauseAlertTarget(self.session_directory, pause_diag, is_delegated=False)
+                PauseAlertTarget(
+                    self.session_directory,
+                    pause_diag,
+                    is_delegated=False,
+                    auto_resume_enabled=self.effective_session_auto_resume(self.session_directory),
+                )
                 if pause_diag.kind in ACTIONABLE_PAUSE_KINDS
                 else None
             )
@@ -2301,29 +2429,37 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             viewed_usage=self.usage_summary,
             language=self.language,
         )
-        pause_bar.set_class(spec.is_fault, "-fault")
-        pause_bar.set_class(spec.is_ready, "-ready")
         message = Text(no_wrap=True)
         message.append(f"{spec.glyph} {spec.headline}", style=f"bold {spec.accent_color}")
         if spec.detail:
-            message.append(spec.detail, style=spec.detail_color)
+            message.append(spec.detail, style="dim")
         self.query_one("#pause-bar-text", Static).update(message)
 
         primary_button = self.query_one("#pause-btn-primary", Button)
-        primary_button.label = spec.primary_label
+        next_primary_label = f"[{spec.primary_label}]"
+        if str(primary_button.label) != next_primary_label:
+            primary_button.label = Text(next_primary_label)
+            primary_button.refresh(layout=True)
         autoresume_button = self.query_one("#pause-btn-autoresume", Button)
         if spec.autoresume_label is not None:
-            autoresume_button.label = spec.autoresume_label
+            next_auto_label = f"[{spec.autoresume_label}]"
+            if str(autoresume_button.label) != next_auto_label:
+                autoresume_button.label = Text(next_auto_label)
+                autoresume_button.refresh(layout=True)
             autoresume_button.display = True
         else:
             autoresume_button.display = False
         settings_button = self.query_one("#pause-btn-settings", Button)
         if spec.settings_label is not None:
-            settings_button.label = spec.settings_label
+            next_settings_label = f"[{spec.settings_label}]"
+            if str(settings_button.label) != next_settings_label:
+                settings_button.label = Text(next_settings_label)
+                settings_button.refresh(layout=True)
             settings_button.display = True
         else:
             settings_button.display = False
         pause_bar.display = True
+        pause_bar.refresh(layout=True)
         return True
 
     def show_session_status(self) -> None:
@@ -2352,12 +2488,15 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 )
             q_seg = Text(no_wrap=True)
             q_seg.append(
-                q_txt,
-                style=Style(
+                f"{q_txt} ",
+                style=Style(color=COLOR_AMBER, bold=True),
+            )
+            q_seg.append_text(
+                format_action_button(
+                    "账号与预算" if self.language == "zh" else "Accounts",
+                    action="app.open_budget_settings",
                     color=COLOR_AMBER,
-                    bold=True,
-                    meta={"@click": "app.open_budget_settings"},
-                ),
+                )
             )
             segments.append(q_seg)
             details.append(q_txt)
@@ -2400,6 +2539,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         badge_widget.display = True
         click = {"@click": "app.show_cost"}
         badge = Text(no_wrap=True)
+        badge.append("[", Style(color=COLOR_BLUE, dim=True, meta=click))
         if tot.has_cost or budgets.cost_budget is not None:
             cost_str = format_usd(tot.cost_usd, partial=bool(self.usage_summary.unpriced_models))
             badge.append(cost_str, Style(color=COLOR_GREEN, bold=True, meta=click))
@@ -2421,6 +2561,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 f"{self.tr('Experiment compute')} {format_seconds(self.usage_summary.experiment_seconds)}",
                 Style(color=COLOR_AMBER, meta=click),
             )
+        badge.append("]", Style(color=COLOR_BLUE, dim=True, meta=click))
         badge_widget.update(badge)
 
         tooltip_lines = [self.tr("Click for cost & usage details")]
@@ -2568,8 +2709,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Collapse or expand the lower `#details` pane via the divider button."""
         self.details_visible = not self.details_visible
         button = self.query_one("#toggle-details", Button)
-        button.label = "─▼─" if self.details_visible else "─▲─"
-        self.query_one("#divider-end", Static).update("┤" if self.details_visible else "┘")
+        button.label = Text("[▼]" if self.details_visible else "[▲]")
         self.query_one(ProgressDivider).disabled = not self.details_visible
         self.apply_split()
         if self.details_visible:
@@ -2597,6 +2737,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         """Update all static headings and tab titles to `language`."""
         self.language = language
         self.sync_tab_labels()
+        self.update_pause_action_bar()
         self.redraw()
 
     def empty_message(self) -> str:

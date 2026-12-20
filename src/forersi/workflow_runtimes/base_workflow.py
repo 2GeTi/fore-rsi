@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 import time
@@ -188,6 +189,7 @@ class BaseWorkflow(ABC):
     # Opening a saved session runs `run_workflow` in standby only when the workflow keeps its
     # team idle until `self.standby` clears; other workflows open the read-only viewer instead.
     supports_standby: ClassVar[bool] = False
+    supports_progress_charts: ClassVar[bool] = False
     PORTABLE_SNAPSHOT_MIN_INTERVAL_SECONDS: ClassVar[float] = 180.0
 
     def __init__(
@@ -227,7 +229,11 @@ class BaseWorkflow(ABC):
             default_elastic_slots=config.elastic_slots,
         )
         self.workgroups: Workgroups = Workgroups(self)
+        self.terminal_session_name: str = self.session_directory.name
+        self.subworkflow_pane_prefix: str | None = None
+        self.active_workspace_id: str = ""
         self.resume = False
+        self.subworkflow_reparse_task = False
         self.standby = False
         self.prior_state: WorkflowState | None = None
         self.on_resumed: Callable[[], None] | None = None
@@ -259,6 +265,10 @@ class BaseWorkflow(ABC):
     def bind_reference_sessions(self, reference_sessions: Sequence[ReferenceSession]) -> None:
         """Bind read-only prior sessions supplied via `--reference` onto this workflow."""
         self.reference_sessions = tuple(reference_sessions)
+
+    def has_progress_charts(self) -> bool:
+        """Return whether this workflow produces or proxies numeric benchmark progress charts."""
+        return self.supports_progress_charts
 
     def save_checkpoint(self) -> None:
         """Persist workflow-specific checkpoint state to disk (overridden by stateful subclasses)."""
@@ -353,7 +363,7 @@ class BaseWorkflow(ABC):
         self.standby_last_client_check = now
         from forersi.utils.terminal import terminal_attached_clients
 
-        attached = await terminal_attached_clients(self.session_directory.name)
+        attached = await terminal_attached_clients(self.terminal_session_name)
         if attached is None:
             return self.standby_saw_terminal_server
         self.standby_saw_terminal_server = True
@@ -1483,10 +1493,11 @@ class BaseWorkflow(ABC):
         resume: bool | None = None,
         configure_workflow: Callable[[BaseWorkflow], None] | None = None,
     ) -> SubworkflowResult:
-        """Execute or resume a subordinate workflow headless under `<session>/subworkflows/<name>/`.
+        """Execute or resume a subordinate workflow under `<session>/subworkflows/<name>/`.
 
-        Shares this session's loopback `ToolMcpHost` and `SharedCache`, rolls token/USD spend up
-        into this session (and `node_id` when supplied) for unified cost accounting and budget
+        Shares this session's loopback `ToolMcpHost` and `SharedCache` (plus the active terminal
+        workspace under `forersi.inner.<name>.*` for 1st-level subworkflows), rolls token/USD spend
+        up into this session (and `node_id` when supplied) for unified cost accounting and budget
         enforcement, and publishes `<session>/runtime/subworkflows.json` so `Work progress`
         displays the run directly with 1-click drill-down.
         """
@@ -1514,12 +1525,18 @@ class BaseWorkflow(ABC):
             resume=resume,
         )
         sub_dir = (sub_root / sub_name).resolve()
+        digest_file = sub_dir / WorkflowConfig.RUNTIME_DIR_NAME / "subworkflow_task.sha256"
+        previous_task_digest = (
+            digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else None
+        )
+        current_task_digest: str | None = None
         if isinstance(task, TaskSubmission):
             pre_submission: TaskSubmission | None = task
             task_path: Path | None = None
         else:
             pre_submission = None
             task_path = materialize_subworkflow_task(task, subworkflow_directory=sub_dir)
+            current_task_digest = hashlib.sha256(task_path.read_bytes()).hexdigest()
 
         child_config = WorkflowConfig(
             workflow_name=workflow_spec,
@@ -1532,6 +1549,8 @@ class BaseWorkflow(ABC):
             elastic_slots=self.config.elastic_slots,
             auto_resume_on_quota_reset=self.config.auto_resume_on_quota_reset,
         )
+        if not self.storage_abandoned:
+            self.runtime_directory.mkdir(parents=True, exist_ok=True)
         runner = WorkflowRunner(
             workflow_class=workflow_cls,
             workflow_config=child_config,
@@ -1542,12 +1561,29 @@ class BaseWorkflow(ABC):
             workflow_spec=workflow_spec,
             shared_tool_mcp_host=self.tool_mcp_host,
             parent_node_id=clean_node_id,
+            override_references=bool(child_config.references),
         )
         child_task_store = getattr(runner.workflow, "task", None)
+        if should_resume:
+            if isinstance(child_task_store, Task) and child_task_store.recorded_stop is not None:
+                child_task_store.clear_stop()
+            if runner.prior_state == WorkflowState.COMPLETED:
+                runner.prior_state = WorkflowState.STOPPED
+                runner.workflow.prior_state = WorkflowState.STOPPED
         if pre_submission is not None and isinstance(child_task_store, Task):
             current_rev = child_task_store.current_task
             if current_rev is None or current_rev.task_submission != pre_submission:
                 child_task_store.publish_task(pre_submission, allow_clear_stop=True)
+            with suppress(OSError):
+                digest_file.unlink(missing_ok=True)
+        elif (
+            should_resume
+            and current_task_digest is not None
+            and isinstance(child_task_store, Task)
+            and child_task_store.current_task is not None
+            and previous_task_digest != current_task_digest
+        ):
+            runner.workflow.subworkflow_reparse_task = True
         if configure_workflow is not None:
             configure_workflow(runner.workflow)
         runner.workflow.parent_usage_listener = self.refresh_from_subworkflow_usage
@@ -1574,7 +1610,13 @@ class BaseWorkflow(ABC):
             else self.parent_active_work_target
         )
         try:
-            final_state = await runner.run("")
+            child_workspace_id = (
+                self.active_workspace_id if self.subworkflow_pane_prefix is None else ""
+            )
+            if child_workspace_id:
+                runner.workflow.terminal_session_name = self.terminal_session_name
+                runner.workflow.subworkflow_pane_prefix = sub_name
+            final_state = await runner.run(child_workspace_id)
         except asyncio.CancelledError:
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
@@ -1584,6 +1626,15 @@ class BaseWorkflow(ABC):
             runner.workflow.parent_active_work_target = None
             if self.storage_abandoned:
                 runner.workflow.storage_abandoned = True
+            if (
+                current_task_digest is not None
+                and not runner.workflow.storage_abandoned
+                and isinstance(child_task_store, Task)
+                and child_task_store.current_task is not None
+                and not runner.workflow.subworkflow_reparse_task
+            ):
+                with suppress(OSError):
+                    write_private_text(digest_file, f"{current_task_digest}\n")
             runner.workflow.parent_usage_listener = None
             runner.workflow.parent_auth_listener = None
             summary = summarize_subworkflow_outcome(
@@ -1621,6 +1672,7 @@ class BaseWorkflow(ABC):
         """
         outcome: WorkflowState | None = None
         failed = False
+        self.active_workspace_id = workspace_id
         if not self.standby:
             with suppress(OSError):
                 self.cache_directory.mkdir(parents=True, exist_ok=True)
@@ -1704,7 +1756,7 @@ class BaseWorkflow(ABC):
         """Keep agent entries visible in the left sidebar as read-only transcripts after live panes close."""
         if not workspace_id:
             return
-        session_name = self.session_directory.name
+        session_name = self.terminal_session_name
         try:
             from forersi.agent_runtimes.saved_transcript import (
                 discover_saved_members,
@@ -1729,6 +1781,7 @@ class BaseWorkflow(ABC):
                 workspace_id,
                 paused_members=paused_set,
                 role_configs=self.saved_standby_role_configs(),
+                inner_session_name=self.subworkflow_pane_prefix,
             )
         except Exception as exc:
             logger.warning("Skipping post-run transcript pane mount for {}: {}", session_name, exc)

@@ -101,11 +101,13 @@ class CheckerAgent(BaseAgent):
     def refresh_system_prompt(self) -> None:
         """Render or refresh `Checker` system instructions against active prompt directories."""
         target_pool = self.workflow.effective_target_pool()
-        db_path = (
-            target_pool.database_path.resolve()
-            if target_pool is not None
-            else self.workflow.exploration_pool.database_path.resolve()
-        )
+        target_dir = self.workflow.resolve_target_session_dir()
+        if target_pool is not None:
+            db_path = target_pool.database_path.resolve()
+        elif target_dir != self.workflow.session_directory.resolve():
+            db_path = (target_dir / "explorations" / "lineage.sqlite3").resolve()
+        else:
+            db_path = self.workflow.exploration_pool.database_path.resolve()
         self.update_system_prompt(
             merge_prompts(
                 [

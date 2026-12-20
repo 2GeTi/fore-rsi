@@ -21,7 +21,6 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import zlib
@@ -44,11 +43,14 @@ from forersi.sessions.manager import unbind_session_storage
 from forersi.sessions.remote_responder import REMOTE_PROTOCOL_PREFIX
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import read_stream_line
-from forersi.utils.terminal import ensure_terminal_pane, report_terminal_metadata
-from forersi.workflow_runtimes.quota_recovery import is_quota_auto_resume_enabled
+from forersi.utils.terminal import (
+    can_subscribe_terminal_events,
+    ensure_terminal_pane,
+    subscribe_terminal_events,
+)
+from forersi.workflow_runtimes.quota_recovery import quota_auto_resume_preference
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
-from forersi.workflow_runtimes.task_pool_workflow import COORDINATOR_PROMPTS_FILENAME
 from forersi.workflow_runtimes.task_state import TASK_DIR_NAME
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
@@ -68,10 +70,10 @@ MAX_PROTOCOL_FRAME_BYTES = 134_217_728
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         ".client-kitty",
+        ".client-light",
         ".client-ssh",
         ".charts-overlay.json",
         ".host-location.json",
-        COORDINATOR_PROMPTS_FILENAME,
     }
 )
 
@@ -108,16 +110,16 @@ class RemoteSessionMirror:
         self.mirror_directory = (self.mirror_output_dir / self.local_session_name).resolve()
         self.process: asyncio.subprocess.Process | None = None
         self.synced_revisions: set[str] = set()
-        self.synced_preferences: dict[str, tuple[bool, str | None, str | None]] = {}
+        self.synced_preferences: dict[str, tuple[bool | None, str | None, str | None]] = {}
         self.mounted_workspace_id: str | None = None
         self.entry_archive_path: Path | None = None
-        self.live_coordinator_pane_id: str | None = None
         self.member_pane_signatures: dict[tuple[str, str], tuple[object, ...]] = {}
         self.pending_initial_paths: set[str] | None = None
         self.pending_batch_updates: dict[str, str] = {}
         self.pending_batch_removed: set[str] = set()
         self.batch_in_progress = False
         self.pane_sync_task: asyncio.Task[None] | None = None
+        self.pane_focus_task: asyncio.Task[None] | None = None
         self.pane_sync_pending = False
 
     async def start(self, *, resume_remote: bool = False) -> bool:
@@ -335,29 +337,15 @@ class RemoteSessionMirror:
             if previous_preferences is not None and current_preferences != previous_preferences:
                 self.synced_preferences[subworkflow_name] = current_preferences
                 auto_resume, harness_name, entry_model = current_preferences
-                await self.send_command(
-                    {
-                        "cmd": "update_workflow_preferences",
-                        "subworkflow": subworkflow_name,
-                        "auto_resume_on_quota_reset": auto_resume,
-                        "harness": harness_name,
-                        "entry_model": entry_model,
-                    }
-                )
-
-            prompts_file = (
-                target_root / WorkflowConfig.RUNTIME_DIR_NAME / COORDINATOR_PROMPTS_FILENAME
-            )
-            if prompts_file.is_file():
-                drained_lines = drain_local_coordinator_prompts(prompts_file)
-                if drained_lines:
-                    await self.send_command(
-                        {
-                            "cmd": "push_coordinator_prompts",
-                            "subworkflow": subworkflow_name,
-                            "lines": drained_lines,
-                        }
-                    )
+                preference_command: dict[str, object] = {
+                    "cmd": "update_workflow_preferences",
+                    "subworkflow": subworkflow_name,
+                    "harness": harness_name,
+                    "entry_model": entry_model,
+                }
+                if auto_resume is not None:
+                    preference_command["auto_resume_on_quota_reset"] = auto_resume
+                await self.send_command(preference_command)
 
         for subworkflow_name, target_root in workflow_roots:
             stop_file = WorkflowRunner.stop_request_path(target_root)
@@ -404,6 +392,41 @@ class RemoteSessionMirror:
         self.pane_sync_pending = True
         if self.pane_sync_task is None or self.pane_sync_task.done():
             self.pane_sync_task = asyncio.create_task(self.drain_member_pane_sync())
+        if self.pane_focus_task is None or self.pane_focus_task.done():
+            self.pane_focus_task = asyncio.create_task(self.watch_member_pane_focus())
+
+    async def watch_member_pane_focus(self) -> None:
+        """Promote or suspend `global/coordinator` when its sidebar row gains or loses focus."""
+        from forersi.ui.tui.coordinator_attach import query_outer_pane_views
+
+        prior_viewed: frozenset[str] | None = None
+        while self.mounted_workspace_id is not None and self.process is not None:
+            try:
+                if can_subscribe_terminal_events(self.local_session_name):
+                    async for envelope in subscribe_terminal_events(
+                        self.local_session_name,
+                        [{"type": "pane.focused"}, {"type": "pane.closed"}],
+                    ):
+                        if self.mounted_workspace_id is None or self.process is None:
+                            return
+                        if envelope.get("event") in ("pane_focused", "pane_closed"):
+                            self.schedule_member_pane_sync()
+                else:
+                    await asyncio.sleep(0.6)
+                    viewed_now, _ = await query_outer_pane_views(self.local_session_name)
+                    if viewed_now != prior_viewed:
+                        prior_viewed = viewed_now
+                        self.schedule_member_pane_sync()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.debug(
+                    "SSH mirror focus listener disconnected ({}): {}",
+                    self.local_session_name,
+                    error,
+                )
+            if self.mounted_workspace_id is not None and self.process is not None:
+                await asyncio.sleep(0.5)
 
     async def drain_member_pane_sync(self) -> None:
         """Run serialized `synchronize_member_panes()` passes until no further refreshes are queued."""
@@ -421,9 +444,15 @@ class RemoteSessionMirror:
                 )
 
     async def synchronize_member_panes(self) -> None:
-        """Mount interactive `InnerCoordinatorConsole` (when live) and hydrated member panes."""
+        """Mount on-focus SSH `coordinator_attach` (when viewed) and zero-PTY transcript panes."""
+        from forersi.ui.tui.coordinator_attach import (
+            build_coordinator_attach_command,
+            query_outer_pane_views,
+        )
+
         if self.mounted_workspace_id is None:
             return
+        viewed_pane_ids, panes_by_key = await query_outer_pane_views(self.local_session_name)
         record = WorkflowRunner.read_workflow_session(self.mirror_directory) or {}
         workflow_state = str(record.get("state") or WorkflowState.STOPPED.value)
         session_live = workflow_state == WorkflowState.RUNNING.value
@@ -449,11 +478,18 @@ class RemoteSessionMirror:
             model_badge,
             *_,
         ) in roster:
+            pane_key = member_pane_key(workgroup_name, agent_name)
+            existing_pane = panes_by_key.get(pane_key)
+            existing_pane_id = existing_pane[0] if existing_pane is not None else ""
+            existing_dormant = existing_pane[2] if existing_pane is not None else True
             is_live_coordinator = (
                 session_live and workgroup_name == "global" and agent_name == "coordinator"
             )
+            attach_live_now = bool(
+                is_live_coordinator and existing_pane_id and existing_pane_id in viewed_pane_ids
+            )
             transcript_signature: object = None
-            if not is_live_coordinator:
+            if not attach_live_now:
                 saved_files = await asyncio.to_thread(
                     list_saved_member_transcript_files,
                     self.mirror_directory,
@@ -467,14 +503,21 @@ class RemoteSessionMirror:
             member_signature = (
                 session_live,
                 is_live_coordinator,
+                attach_live_now,
                 member_state,
                 model_badge,
                 language,
                 transcript_signature,
             )
-            if self.member_pane_signatures.get((workgroup_name, agent_name)) == member_signature:
+            server_matches_mode = existing_pane is not None and (
+                existing_dormant == (not attach_live_now)
+            )
+            if (
+                server_matches_mode
+                and self.member_pane_signatures.get((workgroup_name, agent_name))
+                == member_signature
+            ):
                 continue
-            pane_key = member_pane_key(workgroup_name, agent_name)
             pane_tokens = {
                 "forersi_group": workgroup_name,
                 "forersi_group_order": workgroup_order(workgroup_name),
@@ -482,40 +525,25 @@ class RemoteSessionMirror:
                 AGENT_STATE_METADATA_KEY: member_state,
             }
             try:
-                if is_live_coordinator:
-                    if self.live_coordinator_pane_id:
-                        await report_terminal_metadata(
-                            self.local_session_name,
-                            "pane",
-                            self.live_coordinator_pane_id,
-                            pane_tokens,
-                        )
-                    else:
-                        pane_location = await ensure_terminal_pane(
-                            self.local_session_name,
-                            key=pane_key,
-                            working_directory=working_directory,
-                            workspace_id=self.mounted_workspace_id,
-                            label=f"{workgroup_name}/{agent_name}",
-                            command=[
-                                sys.executable,
-                                "-P",
-                                "-m",
-                                "forersi.ui.tui.work_progress.inner_coordinator_console",
-                                str(self.mirror_directory),
-                            ],
-                            environment=console_environment,
-                            tokens=pane_tokens,
-                        )
-                        self.live_coordinator_pane_id = pane_location["pane_id"]
+                if attach_live_now:
+                    await ensure_terminal_pane(
+                        self.local_session_name,
+                        key=pane_key,
+                        working_directory=working_directory,
+                        workspace_id=self.mounted_workspace_id,
+                        label=f"{workgroup_name}/{agent_name}",
+                        command=build_coordinator_attach_command(
+                            self.mirror_directory,
+                            fallback_session_name=self.remote_session_name,
+                        ),
+                        environment=console_environment,
+                        tokens=pane_tokens,
+                        dormant=False,
+                    )
                     self.member_pane_signatures[workgroup_name, agent_name] = member_signature
                     continue
 
-                if workgroup_name == "global" and agent_name == "coordinator":
-                    self.live_coordinator_pane_id = None
-                live_headless = (
-                    session_live and member_state == "running" and workgroup_name != "global"
-                )
+                live_headless = session_live and (member_state == "running" or is_live_coordinator)
                 rendered_transcript = await asyncio.to_thread(
                     format_dormant_member_transcript,
                     self.mirror_directory,
@@ -579,14 +607,16 @@ class RemoteSessionMirror:
             await self.cancel_member_pane_sync()
 
     async def cancel_member_pane_sync(self) -> None:
-        """Cancel any in-flight background member pane hydration task cleanly."""
+        """Cancel any in-flight background member pane hydration or focus listener tasks cleanly."""
         self.pane_sync_pending = False
         active_task, self.pane_sync_task = self.pane_sync_task, None
-        if active_task is not None:
-            if not active_task.done():
-                active_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await active_task
+        focus_task, self.pane_focus_task = self.pane_focus_task, None
+        for task in (focus_task, active_task):
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
 
     async def close(self) -> None:
         """Close the persistent SSH stdio connection without stopping the remote workflow."""
@@ -797,9 +827,9 @@ def encode_remote_responder_stdin_line() -> bytes:
 
 def read_local_workflow_preferences(
     workflow_directory: Path,
-) -> tuple[bool, str | None, str | None]:
-    """Read `(auto_resume_on_quota_reset, harness, entry_model)` for `workflow_directory`."""
-    auto_resume = is_quota_auto_resume_enabled(workflow_directory)
+) -> tuple[bool | None, str | None, str | None]:
+    """Read `(auto_resume_preference, harness, entry_model)` for `workflow_directory`."""
+    auto_resume = quota_auto_resume_preference(workflow_directory)
     harness_name: str | None = None
     entry_model: str | None = None
     record_file = (
@@ -828,20 +858,6 @@ def iter_mirror_workflow_roots(mirror_directory: Path) -> list[tuple[str, Path]]
                 if child.is_dir():
                     roots.append((child.name, child))
     return roots
-
-
-def drain_local_coordinator_prompts(prompts_file: Path) -> list[str]:
-    """Atomically drain queued prompt JSONL lines from `prompts_file` for SSH forwarding."""
-    drain_path = prompts_file.with_name(f"{COORDINATOR_PROMPTS_FILENAME}.forwarding")
-    try:
-        prompts_file.replace(drain_path)
-        raw_lines = drain_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    finally:
-        with suppress(OSError):
-            drain_path.unlink(missing_ok=True)
-    return [line.strip() for line in raw_lines if line.strip()]
 
 
 def mirror_file_stat_signature(file_path: Path) -> tuple[int, int] | None:
@@ -963,12 +979,20 @@ def rewrite_mirrored_workflow_record(
         return raw_bytes
     if not isinstance(payload, dict):
         return raw_bytes
-    for process_key in ("pid", "process_created_at", "standby_pid", "standby_created_at"):
+    for process_key in (
+        "pid",
+        "process_created_at",
+        "standby_pid",
+        "standby_created_at",
+        "python_executable",
+    ):
         payload.pop(process_key, None)
     payload["remote_ssh_target"] = ssh_target
     if is_root:
         payload["session_name"] = local_session_name
         payload["remote_session_name"] = remote_session_name
+    elif isinstance(payload.get("session_name"), str) and payload["session_name"]:
+        payload.setdefault("remote_session_name", payload["session_name"])
     remote_standby = bool(payload.pop("remote_standby_live", False))
     state = str(payload.get("state") or "")
     payload["standby_live"] = remote_standby or state in (

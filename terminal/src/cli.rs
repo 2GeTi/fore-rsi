@@ -565,14 +565,14 @@ fn session_delete(args: &[String]) -> std::io::Result<i32> {
 }
 
 fn terminal_attach(args: &[String]) -> std::io::Result<i32> {
-    let (terminal_id, takeover) = match parse_attach_target(
+    let (terminal_id, takeover, detach_prefix) = match parse_attach_target(
         args,
-        "usage: herdr terminal attach <terminal_id> [--takeover]",
+        "usage: herdr terminal attach <terminal_id> [--takeover] [--no-detach-prefix]",
     ) {
         Ok(parsed) => parsed,
         Err(code) => return Ok(code),
     };
-    crate::client::run_terminal_attach(terminal_id, takeover)?;
+    crate::client::run_terminal_attach(terminal_id, takeover, detach_prefix)?;
     Ok(0)
 }
 
@@ -719,15 +719,20 @@ fn terminal_title(args: &[String]) -> std::io::Result<i32> {
     title::run(args)
 }
 
-pub(super) fn parse_attach_target(args: &[String], usage: &str) -> Result<(String, bool), i32> {
+pub(super) fn parse_attach_target(
+    args: &[String],
+    usage: &str,
+) -> Result<(String, bool, bool), i32> {
     let Some(target) = args.first() else {
         eprintln!("{usage}");
         return Err(2);
     };
     let mut takeover = false;
+    let mut detach_prefix = true;
     for arg in &args[1..] {
         match arg.as_str() {
             "--takeover" => takeover = true,
+            "--no-detach-prefix" => detach_prefix = false,
             "help" | "--help" | "-h" => {
                 eprintln!("{usage}");
                 return Err(0);
@@ -738,7 +743,7 @@ pub(super) fn parse_attach_target(args: &[String], usage: &str) -> Result<(Strin
             }
         }
     }
-    Ok((target.clone(), takeover))
+    Ok((target.clone(), takeover, detach_prefix))
 }
 
 pub(super) fn print_response(response: &serde_json::Value) -> std::io::Result<i32> {
@@ -998,7 +1003,7 @@ fn print_config_help() {
 
 fn print_terminal_help() {
     eprintln!("herdr terminal commands:");
-    eprintln!("  herdr terminal attach <terminal_id> [--takeover]");
+    eprintln!("  herdr terminal attach <terminal_id> [--takeover] [--no-detach-prefix]");
     eprintln!("  herdr terminal session control <target> [--takeover] [--cols N] [--rows N]");
     eprintln!("  herdr terminal session observe <target> [--cols N] [--rows N]");
     eprintln!("  herdr terminal title set <title>");

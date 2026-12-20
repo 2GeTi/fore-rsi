@@ -23,9 +23,9 @@ use chrome::{prepare_sidebar_bottom_chrome, render_sidebar_bottom_chrome};
 #[cfg(test)]
 pub(in crate::client::shell) use controls::with_test_ui_language_path;
 pub(in crate::client::shell) use controls::{
-    arm_or_confirm_workflow_finish, budget_button_target, expand_inner_session,
-    expire_optimistic_deadlines, has_active_workflow_agents, has_workflow_agent_panes,
-    is_inner_session_expanded, next_optimistic_deadline, progress_pane,
+    active_alert_kind_token, arm_or_confirm_workflow_finish, budget_button_target,
+    expand_inner_session, expire_optimistic_deadlines, has_active_workflow_agents,
+    has_workflow_agent_panes, is_inner_session_expanded, next_optimistic_deadline, progress_pane,
     request_fore_rsi_open_budget, request_fore_rsi_resume_alert, request_fore_rsi_view_switch,
     request_workflow_resume, request_workflow_stop, resumable_session_dir, session_controls,
     toggle_inner_session_expanded, toggle_ui_language, ui_language_is_chinese,

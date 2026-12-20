@@ -62,7 +62,7 @@ class ExplorerAgent(BaseAgent):
         [Wave-0 cold start] `explorer-1` `prepare_baseline` (`#0`) || `explorer-2` `study_framework`
                             (`target_profile.md`, when quota >= 2; else `explorer-1` after `#0` queues or concludes)
                             --> [optional `#0` measurement & `conclude_exploration`] --> candidate rounds
-        [explorer-k] `propose_direction` (1-turn register + implement fast path, or fallback `explore_item`)
+        [explorer-k] `propose_direction` (register + CoW-provision) --> `explore_item` (implement / checkpoint)
                      --> [async experiment queue] --> `conclude_exploration`
     """
 
@@ -88,6 +88,7 @@ class ExplorerAgent(BaseAgent):
         self.spec_draft_path: Path | None = None
         self.submitted_evaluation_mode: EvaluationMode | None = None
         self.turn_submitted_update_id: str | None = None
+        self.turn_continue_exploring: bool = False
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         self.unadopted_reflection: dict[str, object] | None = None
@@ -232,21 +233,17 @@ class ExplorerAgent(BaseAgent):
         feedback: str | None,
         required_parent_exploration_id: str | None,
     ) -> str | None:
-        """Select, register, and (in the same turn) implement a candidate node, or return `None`.
+        """Select and register a candidate node (and provision its checkout), or return `None`.
 
         Called concurrently across workgroups by `ExplorationSubflow.select_direction`:
             prompt `select_direction.j2`
-                +-- `submit_exploration_item` (provisions workspace immediately)
-                |     --> edit + local preflight + `submit_exploration_update` (1-turn fast path)
-                |     --> or return after registration for fallback `implement_item`
-                +-- calls `report_no_viable_direction` --> `None`
+                +-- `submit_exploration_item` (provisions workspace immediately) --> item ID
+                +-- `report_no_viable_direction` --> `None`
                 +-- attempts exhausted without tool call --> `None`
         """
         self.current_exploration_item_id = None
         self.required_parent_exploration_id = required_parent_exploration_id
         self.reported_no_viable_direction = False
-        self.submitted_evaluation_mode = None
-        self.turn_submitted_update_id = None
         try:
             prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
             selecting_peers = (
@@ -254,37 +251,14 @@ class ExplorerAgent(BaseAgent):
                 if hasattr(self.workflow, "exploration")
                 else []
             )
-            explorer_lane: str | None = None
-            if hasattr(self.workflow, "exploration"):
-                slot_names = sorted(
-                    {self.agent_name, *self.workflow.exploration.slots.keys()},
-                    key=lambda name: (
-                        (0, int(name.rsplit("-", 1)[-1]))
-                        if "-" in name and name.rsplit("-", 1)[-1].isdecimal()
-                        else (1, name)
-                    ),
-                )
-                quota = self.workflow.exploration.explorer_pool_quota()
-                lane_total = max(len(slot_names), quota if isinstance(quota, int) else 0)
-                if lane_total > 1 and self.agent_name in slot_names:
-                    explorer_lane = f"{slot_names.index(self.agent_name) + 1}/{lane_total}"
             if await self.request_step(
                 "select_direction",
                 submit_exploration_item,
-                submit_exploration_update,
                 report_no_viable_direction,
                 record_draft_path=self.drafts_directory / f"{prefix}-record.md",
-                is_step_complete=lambda: (
-                    self.reported_no_viable_direction
-                    or (
-                        self.current_exploration_item_id is not None
-                        and self.turn_submitted_update_id == self.current_exploration_item_id
-                    )
-                ),
                 exploration_item_id=required_parent_exploration_id,
                 feedback=feedback,
                 explorer_name=self.agent_name,
-                explorer_lane=explorer_lane,
                 selecting_peers=selecting_peers,
                 active_items=self.workflow.exploration_pool.active_items_summary(),
                 unmerged_component_leaders=find_unmerged_component_leaders(
@@ -296,13 +270,13 @@ class ExplorerAgent(BaseAgent):
             return None
         finally:
             self.required_parent_exploration_id = None
-            await self.drain_primary_parent_switch()
 
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
         """Implement or revise `exploration_item_id` and submit its `.md` notes + optional spec."""
         self.current_exploration_item_id = exploration_item_id
         self.submitted_evaluation_mode = None
         self.turn_submitted_update_id = None
+        self.turn_continue_exploring = False
         try:
             return await self.request_step(
                 "exploration",
@@ -384,7 +358,6 @@ class ExplorerAgent(BaseAgent):
         record_draft_path: Path,
         spec_draft_path: Path | None = None,
         exploration_item_id: str | None = None,
-        is_step_complete: Callable[[], bool] | None = None,
         **context: object,
     ) -> bool:
         """Prepare `.md` draft paths under `runtime/workflow/drafts/`, render prompt, and await MCP call.
@@ -532,8 +505,8 @@ class ExplorerAgent(BaseAgent):
             )
         elif step == "select_direction":
             retry_note = (
-                f"Ensure `{record_draft_path}` is written and call `{name}` (then implement and call "
-                f"`{submit_exploration_update.__name__}` in this same turn), or call "
+                f"Ensure `{record_draft_path}` is written and call `{name}` to register your node "
+                f"(implementation starts in the next `exploration` turn), or call "
                 f"`{report_no_viable_direction.__name__}` if no viable direction remains."
             )
         else:
@@ -547,17 +520,10 @@ class ExplorerAgent(BaseAgent):
                 prompt,
                 expected,
                 retry_prompt=retry_note,
-                is_step_complete=is_step_complete,
             )
         finally:
-            active_record_draft = self.record_draft_path
-            active_spec_draft = self.spec_draft_path
             self.record_draft_path = None
             self.spec_draft_path = None
             record_draft_path.unlink(missing_ok=True)
             if spec_draft_path is not None:
                 spec_draft_path.unlink(missing_ok=True)
-            if active_record_draft is not None and active_record_draft != record_draft_path:
-                active_record_draft.unlink(missing_ok=True)
-            if active_spec_draft is not None and active_spec_draft != spec_draft_path:
-                active_spec_draft.unlink(missing_ok=True)
