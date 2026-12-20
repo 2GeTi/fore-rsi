@@ -140,10 +140,10 @@ output = 2.19
 ```
 
 <details>
-<summary>各后端上下文窗口接管细节</summary>
+<summary>各后端默认接管与上下文窗口细节</summary>
 
-- `codex`：当 `$CODEX_HOME/config.toml` 未设置 `model_context_window` 时，ForeRSI 会按 `model_catalog_json`、标准 OpenAI 供应商的 `$CODEX_HOME/models_cache.json` 或内置容量表限制 `context_window_tokens`，未识别的自定义模型保留 Codex 原生窗口。未设置 `model_auto_compact_token_limit` 与 `model_post_turn_compact_threshold_percent` 时，ForeRSI 会将压缩阈值设为 `auto_compact_percent`。
-- `claude`：当凭据具备 1M 上下文权限（如 API Key、自定义网关、开启额外用量的订阅或支持 Opus 1M 的订阅组织）且未将 `CLAUDE_CODE_DISABLE_1M_CONTEXT` 设为真值（`1`、`true`、`yes`、`on`）时，ForeRSI 会为 `Opus 4.6`、`Sonnet 4.6`、`Sonnet 4.5` 以及 `opus` / `sonnet` 别名自动开启 `[1m]` 窗口。设置 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 可保留自定义网关模型上限，设置 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 或 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 可单独调整自动压缩阈值。
+- `codex`：当 `$CODEX_HOME/config.toml` 未设置 `model_context_window` 时，ForeRSI 会按 `model_catalog_json`、标准 OpenAI 供应商的 `$CODEX_HOME/models_cache.json` 或内置容量表限制 `context_window_tokens`，未识别的自定义模型保留 Codex 原生窗口。未设置 `model_auto_compact_token_limit` 与 `model_post_turn_compact_threshold_percent` 时，ForeRSI 会将压缩阈值设为 `auto_compact_percent`。当未显式配置 `web_search` 与 `[features]` 搜索开关（`web_search_cached = true`、`web_search_request = false` 或 `web_search = false`）且管理策略允许 `"live"` 时，ForeRSI 默认启用 `web_search = "live"`；如需在沙箱内直接执行 `git clone` 或 `curl`，可在配置中开启 `sandbox_workspace_write.network_access = true`。
+- `claude`：当凭据具备 1M 上下文权限（如 API Key、自定义网关、开启额外用量的订阅或支持 Opus 1M 的订阅组织）且未将 `CLAUDE_CODE_DISABLE_1M_CONTEXT` 设为真值（`1`、`true`、`yes`、`on`）时，ForeRSI 会为 `Opus 4.6`、`Sonnet 4.6`、`Sonnet 4.5` 以及 `opus` / `sonnet` 别名自动开启 `[1m]` 窗口。设置 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` 可保留自定义网关模型上限，设置 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 或 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 可单独调整自动压缩阈值。ForeRSI 会在 `--allowedTools` 中默认传入只读 `WebSearch` 与 `WebFetch`，仍由你本机与企业级的 `permissions.deny` 和 `permissions.ask` 规则最终决定是否放行；Shell 命令仍受原有 `Bash` 权限约束。
 - `pi`：内置供应商跟随模型目录上限；如果在 `$PI_CODING_AGENT_DIR/models.json`（默认 `~/.pi/agent/models.json`）里定义了自定义 `models` 或 `modelOverrides.<id>.contextWindow`，`pi` 会保留你设置的值。
 - `agy`：ForeRSI 会把成员运行时配置写到 `<session>/runtime/harnesses/agy/`（从 `~/.gemini/antigravity-cli/settings.json` 读取 `statusLine`，并在使用 `GEMINI_API_KEY` 且未开启 `AGY_ADC_AUTH=true` 时写入 `modelProvider="gemini"`），同时按任务窗口与压缩比例自动设置 `AGY_CLI_AUTO_COMPACT_OVERRIDE`；若环境变量已显式设置该变量则保留你的值。
 

@@ -2995,6 +2995,59 @@ async def verify_worker_dispatch() -> None:
             assert isinstance(error, CodexAppServerError) and pane.app_server is None
             await socket.wait_closed()
 
+            # Verify `open_member` sets read-only `web_search="live"` only when unset and permitted.
+            for native_search, features, reqs, expected_search in (
+                (None, {}, None, "live"),
+                ("disabled", {}, None, None),
+                ("cached", {}, None, None),
+                (None, {"web_search_cached": True}, None, None),
+                (None, {"web_search_request": False}, None, None),
+                (None, {"web_search": False}, None, None),
+                (None, {}, {"allowedWebSearchModes": ["cached"]}, None),
+                (None, {}, "error", None),
+            ):
+                async with asyncio.timeout(5):
+                    probe_srv = await pane.start_app_server()
+                    probe_srv.codex_home = Path(folder)
+                    probe_task = asyncio.create_task(
+                        probe_srv.open_member(thread_id=None, model="gpt-5", effort=None)
+                    )
+                    socket = await peers.get()
+                    req = json.loads(await socket.recv())
+                    assert req["method"] == "config/read"
+                    cfg = {
+                        "model_context_window": 200_000,
+                        "model_auto_compact_token_limit": 160_000,
+                        "web_search": native_search,
+                        "features": features,
+                    }
+                    await socket.send(json.dumps({"id": req["id"], "result": {"config": cfg}}))
+                    req = json.loads(await socket.recv())
+                    checks_reqs = (
+                        native_search is None
+                        and features.get("web_search_cached") is not True
+                        and features.get("web_search_request") is not False
+                        and features.get("web_search") is not False
+                    )
+                    if checks_reqs:
+                        assert req["method"] == "configRequirements/read"
+                        reply = (
+                            {"error": {"message": "unsupported"}}
+                            if reqs == "error"
+                            else {"result": {"requirements": reqs}}
+                        )
+                        await socket.send(json.dumps({"id": req["id"], **reply}))
+                        req = json.loads(await socket.recv())
+                    assert req["method"] == "thread/start"
+                    cfg_overrides = req["params"]["config"]
+                    assert cfg_overrides.get("web_search") == expected_search
+                    assert "sandbox_workspace_write" not in cfg_overrides
+                    thread = {"id": "ws-probe", "path": str(Path(folder) / "r.jsonl")}
+                    await socket.send(json.dumps({"id": req["id"], "result": {"thread": thread}}))
+                    await probe_task
+                    await pane.close_app_server()
+                    await socket.wait_closed()
+
             # A failure during `attach_live_pane_runtime` after `open_conversation` must also release `app_server`.
             class FailingAttachPane(LocalCodex):
                 async def ensure_installed(self) -> Path:
@@ -6123,13 +6176,27 @@ async def verify_submit_and_failure_reporting() -> None:
                 "resource_units": {"gpu0": "A100"},
             },
         )
+        rendered_refresh_study = hb_wf.render_role_prompt(
+            "explorer/study_framework.j2",
+            {
+                "task_file": hb_wf.task.current_revision_file,
+                "refresh_existing": True,
+                "baseline_registered": True,
+                "baseline_workspace_path": None,
+                "has_experimenter": False,
+            },
+        )
         if (
             "Cold-start Wave-0 coordination" in rendered_post_base_study
             or "prepared in parallel by `explorer-1`" in rendered_post_base_exp_study
+            or "incremental external search" not in rendered_refresh_study
+            or "read-only web fetch/open tools" not in rendered_refresh_study
+            or rendered_refresh_study.count("temp sibling") != 1
         ):
             raise AssertionError(
-                f"Unexpected parallel Wave-0 banner when `baseline_registered=True`: "
-                f"explorer={rendered_post_base_study!r}, experimenter={rendered_post_base_exp_study!r}"
+                f"Unexpected Wave-0 or `--reference` incremental-search banner: "
+                f"explorer={rendered_post_base_study!r}, experimenter={rendered_post_base_exp_study!r}, "
+                f"refresh={rendered_refresh_study!r}"
             )
 
         wf.task.publish_task(
@@ -6336,6 +6403,17 @@ async def verify_submit_and_failure_reporting() -> None:
                 "explorer_name": "explorer-1",
                 "selecting_peers": ["explorer-2", "explorer-3"],
                 "active_items": active_sibs,
+                "unadopted_reflection": {
+                    "streak": 2,
+                    "items": [
+                        {
+                            "exploration_id": "2",
+                            "name": "Local tweak",
+                            "parents": ["0"],
+                            "reason": "plateaued",
+                        }
+                    ],
+                },
             },
         )
         rendered_conc_spend = wf.render_role_prompt(
@@ -6380,6 +6458,9 @@ async def verify_submit_and_failure_reporting() -> None:
             or "Session resource telemetry:" not in rendered_sel
             or "Active in-flight branches" not in rendered_sel
             or "Parallel Explorer lane" in rendered_sel
+            or "echo chamber" not in rendered_sel
+            or "read-only web fetch/open tools" not in rendered_sel
+            or rendered_sel.count("temp sibling") != 1
             or "Concurrent Explorers currently selecting" not in rendered_sel
             or "Session resource telemetry:" not in rendered_conc_spend
             or "Current node usage:" not in rendered_conc_spend
@@ -7645,9 +7726,12 @@ async def verify_multi_parent_merge_and_fingerprint_gates() -> None:
                 "feedback": None,
             },
         )
-        if "On multi-parent merges" not in inf_select:
+        if (
+            "On multi-parent merges" not in inf_select
+            or "read-only web fetch/open tools" not in inf_select
+        ):
             raise AssertionError(
-                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan:\n{inf_select}"
+                f"Expected `task-inference` select_direction.j2 to inherit multi-parent plan and external-pull rule:\n{inf_select}"
             )
 
 
@@ -22385,6 +22469,25 @@ def build_e2e_workflow_class() -> type:
                             raise AssertionError(
                                 f"Expected `max_subagents=0` rebuild to disallow Task,Agent: {claude_cmd}"
                             )
+                        claude_headless_cmd, _ = claude_live.build_headless_command(
+                            Path("/usr/bin/claude")
+                        )
+                        for label, argv in (
+                            ("launch", claude_cmd),
+                            ("headless", claude_headless_cmd),
+                        ):
+                            allowed_flag = next(
+                                (a for a in argv if a.startswith("--allowedTools=")), ""
+                            )
+                            allowed_tokens = allowed_flag.split("=", 1)[-1].split(",")
+                            if (
+                                "WebSearch" not in allowed_tokens
+                                or "WebFetch" not in allowed_tokens
+                                or "Bash" in allowed_tokens
+                            ):
+                                raise AssertionError(
+                                    f"Unexpected Claude {label} read-only web policy: {allowed_flag!r}"
+                                )
                         if (
                             agy_live.agent_config.context_window_tokens != 500_000
                             or agy_live.agent_config.auto_compact_percent != 80
@@ -23196,7 +23299,10 @@ async def verify_checker_pool_and_subagents() -> None:
             "    print(json.dumps({'loggedIn': True}))\n"
             "    raise SystemExit(0)\n"
             "disallowed = [a.split('=', 1)[1] for a in args if a.startswith('--disallowedTools=')]\n"
+            "allowed = [a.split('=', 1)[1] for a in args if a.startswith('--allowedTools=')]\n"
             "if not disallowed or any(tok in disallowed[0].split(',') for tok in ('Edit', 'Write', 'Bash')):\n"
+            "    raise SystemExit(2)\n"
+            "if not allowed or not {'WebSearch', 'WebFetch'} <= set(allowed[0].split(',')) or 'Bash' in allowed[0].split(','):\n"
             "    raise SystemExit(2)\n"
             "prompt = sys.stdin.read().strip()\n"
             f"bg = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)'])\n"

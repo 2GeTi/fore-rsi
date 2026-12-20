@@ -55,7 +55,8 @@ class CodexAppServer:
             --> parse bound port from stderr --> open WebSocket & start `read_messages()`
             --> RPC `initialize` + notification `initialized`
         open_member()
-            --> RPC `config/read` --> `thread/resume` | `thread/start` | `thread/fork` --> CodexThread
+            --> RPC `config/read` [+ `configRequirements/read` if `web_search` unset]
+            --> `thread/resume` | `thread/start` | `thread/fork` --> CodexThread
         submit_message(client_id, mode)
             +-- "queue" --> `thread/queue/add` (`item/started` later maps `client_id -> turnId`)
             +-- "start" --> `turn/start` on an idle private worker
@@ -215,7 +216,7 @@ class CodexAppServer:
         Called by `CodexAgentRuntime.bind_conversation()` before attaching the TUI pane.
 
         Thread allocation flow:
-            `config/read` --> resolve active model & context/compaction overrides
+            `config/read` --> resolve active model, context/compaction & unset `web_search`
                 +-- `thread_id` present --> `thread/resume(excludeTurns=True)`
                 +-- fresh member        --> `thread/start(historyMode="paginated")`
         """
@@ -245,6 +246,31 @@ class CodexAppServer:
             context_window_tokens=context_window_tokens,
             auto_compact_percent=auto_compact_percent,
         )
+        features = native.get("features")
+        if native.get("web_search") is None and (
+            not isinstance(features, dict)
+            or (
+                features.get("web_search_cached") is not True
+                and features.get("web_search_request") is not False
+                and features.get("web_search") is not False
+            )
+        ):
+            try:
+                requirements = (await self.request("configRequirements/read", {})).get(
+                    "requirements"
+                )
+            except CodexAppServerError:
+                requirements = False
+            if requirements is not False:
+                allowed_modes = (
+                    requirements.get("allowedWebSearchModes")
+                    if isinstance(requirements, dict)
+                    else None
+                )
+                if allowed_modes is None or (
+                    isinstance(allowed_modes, list) and "live" in allowed_modes
+                ):
+                    overrides["web_search"] = "live"
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
         if self.writable_roots:

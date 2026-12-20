@@ -74,6 +74,8 @@ __all__ = [
     "ClaudeCodeAgentRuntime",
 ]
 
+READ_ONLY_WEB_TOOLS = ("WebSearch", "WebFetch")
+
 
 class ClaudeCodeAgentRuntime(AgentRuntime):
     """Drive one visible Claude Code TUI session over private `/inputs` and `/turn` HTTP routes.
@@ -1336,19 +1338,21 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.on_model_selection_changed()
 
     def tool_mcp_args(self) -> list[str]:
-        """Build `--mcp-config` and `--allowedTools` flags for this member's ForeRSI role tools.
+        """Build `--mcp-config` and `--allowedTools` for ForeRSI role tools and read-only web search.
 
-        Auto-allows only `mcp__forersi__*` role tools while preserving user-configured MCP servers
-        and explicit ask/deny rules in the operator's Claude profile.
+        Passes `mcp__forersi__*` plus `WebSearch,WebFetch`; Claude Code evaluates `deny` and `ask`
+        rules (including managed enterprise settings) ahead of `--allowedTools`.
         """
-        if not self.tools:
-            return []
-        config = {"mcpServers": {"forersi": self.tool_stdio_server()}}
-        role_tools = ",".join(f"mcp__forersi__{tool.__name__}" for tool in self.tools)
-        return [
-            f"--mcp-config={json.dumps(config, ensure_ascii=False)}",
-            f"--allowedTools={role_tools}",
+        allowed_entries = [
+            *(f"mcp__forersi__{tool.__name__}" for tool in self.tools),
+            *READ_ONLY_WEB_TOOLS,
         ]
+        args: list[str] = []
+        if self.tools:
+            config = {"mcpServers": {"forersi": self.tool_stdio_server()}}
+            args.append(f"--mcp-config={json.dumps(config, ensure_ascii=False)}")
+        args.append(f"--allowedTools={','.join(allowed_entries)}")
+        return args
 
     @classmethod
     async def is_authenticated(cls, executable: Path, environment: dict[str, str]) -> bool:
@@ -1412,6 +1416,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             "--permission-mode",
             "dontAsk",
             *add_dir_args,
+            f"--allowedTools={','.join(READ_ONLY_WEB_TOOLS)}",
             f"--disallowedTools={','.join(disallowed)}",
         ]
         if model is not None:
