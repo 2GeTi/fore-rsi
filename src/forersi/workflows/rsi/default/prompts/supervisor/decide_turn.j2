@@ -15,7 +15,7 @@ Pre-edit independent `Checker` premise challenge (resolve before editing candida
 {% endif %}
 {% if review is defined and review and review.requires_workflow_change %}
 Delta workflow evolution & deployment rules:
-1. Branch from a `'mature'` parent via `{{ create_tool | default("create_workflow_candidate") }}` (or refine an active `'exploring'` draft in place) under `{{ workspaces_directory }}`. Keep only modified delta files in the overlay (zero unchanged copies of inherited `.py`, `.j2`, or `knowledge_base/` files) and satisfy the `.j2` equal-byte compression budget relative to `#0`.
+1. Branch from a `'mature'` parent via `{{ create_tool | default("create_workflow_candidate") }}` (or refine an active `'exploring'` draft in place) under `{{ workspaces_directory }}`. Keep only modified delta files in the overlay (zero unchanged copies of inherited `.py`, `.j2`, or `knowledge_base/` files) and subtract superseded rules or redundant prose whenever clarifying workflow contracts (no arbitrary `.j2` byte ceiling, zero append-only patch walls).
 2. Delete every item in `superseded_rules_or_shims_to_delete`, verify standalone load, `.j2` rendering, and lints in Bash (`verification_commands`), re-read every modified `.py`/`.j2` end to end for subtraction (`inspected_candidate_modules`), deploy (`deployment_mode`: `'hot_switch'` via `<inner>/runtime/.workflow-switch`, `'resume_reload'`, `'clean_relaunch'` with `deployed_inner_session`, or `'ready_for_promotion'`), and confirm `<inner>/runtime/active_workflow.json` on disk.
 {% else %}
 Confirm `<inner>/runtime/active_workflow.json` and `workflow.json` on disk without modifying candidate workflow files.

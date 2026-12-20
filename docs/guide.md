@@ -216,7 +216,7 @@ Once a session is running, talk to the Coordinator in plain language in its chat
 
 - Priority shifts: Ask the Coordinator to drop a dead-end line of work, toggle `elastic_slots`, or stop a specific exploration branch.
 - Live budget and team updates: Press `b` in `Work progress` to adjust time, token, or USD limits, per-harness caps, role concurrency and models, or `Quota auto-resume` without restarting running agents (you can also ask the Coordinator in chat).
-- Built-in oversight: Watchdog periodically checks cross-branch progress, sends feedback to Explorers, flags invalid measurements, and promotes verified findings into `knowledge_base/`.
+- Built-in oversight: Watchdog sleeps at zero idle tokens during healthy runs and wakes on physical progress anomalies to audit raw diffs and exit codes, preempt-steer healthy slots, reset poisoned turns with clean Turn-1 briefings, and flag invalid measurements (while breakthrough knowledge notes are co-verified by Checker during promotion).
 - On-demand sidecars: Run `sidecar-watchdog` against an existing session with `--reference <session>` to review progress externally, or run `sidecar-knowledge` offline to curate findings across sessions.
 
 <details>

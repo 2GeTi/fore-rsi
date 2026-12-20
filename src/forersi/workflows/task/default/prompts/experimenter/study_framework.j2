@@ -30,4 +30,4 @@ Targeted infrastructure maintenance turn (woken by unread `Workflow notices` abo
    - Replace or snapshot scripts atomically (`mv`) so mid-run upgrades never break active jobs; enforce bounded timeouts, process-group cleanup, and default-enabled validation/hygiene checks without overwriting preserved artifacts.
    - Enable progressive fast screening (`status="reference"` fast screen -> `status="valid"` full run) and amortized idle-TTL warm caches/services, then write verified all-host environments, asset paths, commands, and timings to `{{ runbook_path }}`.{% endblock %}
 
-Brief peers concisely via `send_team_message(scope="workgroup", ...)` (and `scope="global"` for shared environments, reference assets, and probes); Watchdog curates `<session>/knowledge_base/` as single KB writer.{% endif %}
+Brief peers concisely via `send_team_message(scope="workgroup", ...)` (and `scope="global"` for shared environments, reference assets, and probes), then call `complete_environment_study(resource_units=..., summary=...)` once `{{ runbook_path }}` is written on disk.{% endif %}

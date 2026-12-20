@@ -20,4 +20,4 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 | [代码规范](code-style_zh.md) | 包与模块布局、核心逻辑前置、函数注释、ASCII 流程图、错误处理与 `.j2` 提示词分工 |
 | [文档规范](doc-style_zh.md) | 页面职责划分、心智模型先行、正文与代码分工、自然中文节奏与站点渲染约定 |
 | [代码与 PR 审查规范](code-review_zh.md) | 第 0 轮前提与范围核查、四轮审查与免重复盲审的 Pull Request 流程 |
-| [测试、CI 与 CD](ci-cd_zh.md) | 契约与风洞端到端验证（`tests/`）、单任务 CI 检查与多平台打包发布流水线 |
+| [测试、CI 与 CD](ci-cd_zh.md) | 隔离沙盒契约测试套件（`tests/`）、单任务 CI 检查与多平台打包发布流水线 |

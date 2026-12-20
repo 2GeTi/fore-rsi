@@ -15,7 +15,7 @@ ForeRSI 直接针对用户实际安装的发行包做自动化测试：每次 CI
 - 真实进程，零 Mock，零接口费用：测试直接跑在真实的 SQLite 数据库、本地套接字与终端服务进程上，不打假桩，也不在测试或 CI 中请求外部付费大模型接口。
 - 在仓库外验证构建产物：可编辑安装（`-e .`）直接读取源码目录，容易漏掉未写进 `package-data` 的资源文件；CI 统一先构建 `.whl`，再装进仓库外独立目录运行测试。
 
-## Pytest 测试套件与风洞模拟（`tests/`）
+## Pytest 契约测试套件（`tests/`）
 
 在本地运行完整测试套件：
 
@@ -23,11 +23,11 @@ ForeRSI 直接针对用户实际安装的发行包做自动化测试：每次 CI
 uv run pytest tests/
 ```
 
-每项测试都在短路径临时系统沙盒（`tests/conftest.py`）中执行，独立隔离用户主目录与 XDG 状态目录，不会影响本机在跑会话或个人配置。套件先跑内存级契约测试，再通过最外层本地 CLI 可执行程序（`pi` 与 `claude`）驱动未经修改的内置生产工作流完成 `@pytest.mark.e2e` 端到端风洞模拟：
+每项测试都在短路径临时系统沙盒（`tests/conftest.py`）中执行，独立隔离用户主目录与 XDG 状态目录，不会影响本机在跑会话或个人配置：
 
-1. CLI、存储与运行时契约：检查 `forersi --version` 与命令别名、非法参数退出码 `2`、内置工作流发现、本地回环 MCP 调用、`ExplorationPool` SQLite 与 Git 快照谱系、目录迁移自动重定位、`--ssh` 增量同步，以及 `WorkProgressApp` 离屏渲染。
-2. `task-default` 多角色并发风洞流程：启动后台 `forersi-terminal` 服务并运行完整 `TaskDefaultWorkflow`、`SidecarCheckerWorkflow` 与 `SidecarWatchdogWorkflow`，覆盖多路 `Explorer` 与 `Experimenter` 并发、硬件单元租约、目录隔离多账号额度耗尽自动切换、回合边界干净上下文轮换、跨家族 `Checker` 盲审退回与晋升、`Watchdog` 更新 `knowledge_base/`，以及 `report.md` 与进展图表生成。
-3. 暂停恢复、`--reference` 继承与 `rsi-default` 在线切流：验证 `forersi stop`、`forersi resume`、`--reference` 前沿节点继承、`RsiDefaultWorkflow` 实时 `.workflow-switch` 演进、亚毫秒级故障自动回滚与 `forersi delete` 会话清理。
+1. CLI、存储与运行时契约：检查 `forersi --version` 与命令别名、非法参数退出码 `2`、内置工作流发现、本地回环 MCP 调用、运行中途带外抢占插话与去毒踢人重开、`InFlightPulseMonitor` 增量异常唤醒、`ExplorationPool` SQLite 与 Git 快照谱系、目录迁移自动重定位，以及 `--ssh` 增量同步。
+2. 工作流状态图、在线切流与报告渲染：验证声明式多分支小步 `StateGraph` 转移守卫、按形势动态扩缩槽位、零散文物理账单与全局态势快照、四段式 `Turn1Briefing` 交接书合成、`--reference` 前沿节点继承、实时 `.workflow-switch` 挂载与亚毫秒级故障自动回滚、`report.md` 与进展图表生成，以及 `WorkProgressApp` 离屏渲染。
+3. 内置终端进程生命周期：验证 `forersi-terminal` 服务端启动、套接字移除后的自动干净退出与子进程树回收。
 
 ## 持续集成（`ci.yaml`）
 

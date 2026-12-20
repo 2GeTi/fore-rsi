@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Durable `RsiCheckpoint` persistence for `RsiDefaultWorkflow` (`Coordinator`, `Supervisor`, `Checker`)."""
+"""Durable `RsiCheckpoint` persistence for `RsiDefaultWorkflow` (`Coordinator`, `Supervisor`, `Checker`).
+
+Preserves all `RSI_CHECKPOINT_KEYS` (`candidate_inner_sessions`, `managed_inner_sessions`,
+`active_inner_session`, `observing_candidate_id`) read by `Work progress` (`subworkflow_sessions.py`
+and `resource_status.py`).
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
@@ -34,6 +39,8 @@ SUPERVISORS_WORKGROUP_NAME = "supervisors"
 class RsiCheckpoint(LeadCheckerCheckpoint):
     """Durable runtime checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
 
+    model_config = ConfigDict(extra="ignore")
+
     supervisor_name: str | None = None
     supervisor_review_number: int = 0
     cold_start_baseline: bool = False
@@ -42,7 +49,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     candidate_inner_sessions: dict[str, list[str]] = Field(default_factory=dict)
     inner_session_active_watermarks: dict[str, float] = Field(default_factory=dict)
     observing_candidate_id: str | None = None
-    current_stage: str = "bootstrap_baseline"
+    current_stage: str = "diagnose_inner"
     next_check_after_seconds: int = 1800
     wake_after_inner_events: int = 4
     upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)

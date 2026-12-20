@@ -7,10 +7,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import model_validator
+from pydantic import ConfigDict, Field
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
-    CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     LeadCheckerCheckpoint,
     load_pool_checkpoint,
@@ -18,9 +17,10 @@ from forersi.workflow_runtimes.lead_checker_workflow import (
     save_pool_checkpoint,
 )
 
+AUDITORS_WORKGROUP_NAME = "watchdogs"
+
 __all__ = [
     "AUDITORS_WORKGROUP_NAME",
-    "CHECKERS_WORKGROUP_NAME",
     "CHECKPOINT_FILENAME",
     "SidecarWatchdogCheckpoint",
     "load_watchdog_checkpoint",
@@ -28,34 +28,17 @@ __all__ = [
     "watchdog_checkpoint_path",
 ]
 
-AUDITORS_WORKGROUP_NAME = "auditors"
-
 
 class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
-    """Durable runtime checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
+    """Checkpoint persisted at `<sidecar>/runtime/workflow/checkpoint.json`."""
+
+    model_config = ConfigDict(extra="ignore")
 
     auditor_name: str | None = None
-    review_number: int = 0
     target_session: str | None = None
-    next_review_after_seconds: int = 1800
-    wake_after_settled_nodes: int | None = 4
-    current_stage: str = "review"
-    last_audited_node_id: str | None = None
-    last_audited_total_turns: int = 0
-    last_audited_cost_usd: float = 0.0
-
-    @model_validator(mode="before")
-    @classmethod
-    def drop_retired_checkpoint_fields(cls, data: object) -> object:
-        """Ignore retired `active_candidate_id` and `plane_last_audited_review` fields."""
-        if isinstance(data, dict) and (
-            "active_candidate_id" in data or "plane_last_audited_review" in data
-        ):
-            cleaned = dict(data)
-            cleaned.pop("active_candidate_id", None)
-            cleaned.pop("plane_last_audited_review", None)
-            return cleaned
-        return data
+    review_number: int = 0
+    observed_node_ids: list[str] = Field(default_factory=list)
+    seen_retired_streak_watermark: int = 0
 
 
 def watchdog_checkpoint_path(session_directory: Path) -> Path:
@@ -64,7 +47,7 @@ def watchdog_checkpoint_path(session_directory: Path) -> Path:
 
 
 def load_watchdog_checkpoint(session_directory: Path) -> SidecarWatchdogCheckpoint:
-    """Read `SidecarWatchdogCheckpoint` from disk, returning an empty checkpoint if absent."""
+    """Read `SidecarWatchdogCheckpoint` from disk, returning defaults if absent."""
     return load_pool_checkpoint(session_directory, SidecarWatchdogCheckpoint)
 
 
@@ -72,5 +55,5 @@ def save_watchdog_checkpoint(
     session_directory: Path,
     checkpoint: SidecarWatchdogCheckpoint,
 ) -> None:
-    """Atomically write `SidecarWatchdogCheckpoint` to `<session>/runtime/workflow/checkpoint.json`."""
+    """Atomically write `SidecarWatchdogCheckpoint` to `checkpoint.json`."""
     save_pool_checkpoint(session_directory, checkpoint)

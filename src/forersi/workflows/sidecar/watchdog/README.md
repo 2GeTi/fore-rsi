@@ -5,20 +5,19 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-watchdog`
 
-`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) monitors a live or saved session in a single-step audit turn, nudges teammates when branches stall or drift, and repairs broken shared scripts or knowledge articles without editing workflow source code.
+`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) acts as a zero-idle-token Priority-0 work-logic circuit-breaker over live or saved sessions without fixed-interval polling or file-ghostwriting bloat.
 
-## Ways to run it
+## Package layout
 
-Built-in task workflows attach it automatically under `<session>/subworkflows/sidecar-watchdog/`. Custom workflows can call `self.run_subworkflow("sidecar-watchdog", ...)`, or you can run a standalone inspection against any saved session:
+- `workflow.py`: `SidecarWatchdogWorkflow` binding target-session directories and overlay prompts.
+- `attach.py`: `run_attached_watchdog_sidecar` mounting `<session>/subworkflows/sidecar-watchdog/` whenever `Watchdog` quota is active.
+- `watchdog_loop.py`: `AuditorAgent`, `InFlightPulseMonitor` anomaly-only wakeups, `<1s` decentralized `kick_and_respawn` / `preempt_and_steer`, and purely causal missed-interception self-rotation.
+- `checkpoint.py` and `prompts/`: durable checkpointing and overridable Jinja2 templates.
+
+## Standalone usage
 
 ```bash
-forersi --session watchdog-audit \
+forersi --session watchdog-forensics \
   --workflow sidecar-watchdog \
   --reference sglang-round1
 ```
-
-## How repairs stay safe
-
-Auditor wakes on settled node or spend deltas with compact telemetry and submits a single-step audit decision. Routine course-corrections go out immediately as targeted teammate nudges or new open exploration directions without interrupting active turns.
-
-When Auditor needs to edit `shared/` harness files, update `<session>/knowledge_base/`, or invalidate a bad measurement, it stages those edits inside `runtime/workflow/staging/` first. ForeRSI applies the staged changes to the live session only after a fresh Checker approves them and the target files' hashes still match.

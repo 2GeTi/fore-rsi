@@ -3,24 +3,30 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Oversight, Blind Verification, and Knowledge Hygiene
+# Stigmergy Oversight, De-Poisoned Turn-1 Briefings, and Blind Verification
 
-This reference defines how ForeRSI separates working memory, blind verification, Watchdog oversight, and cross-layer workflow ownership.
+This guide defines how ForeRSI coordinates autonomous roles through shared on-disk truth (Stigmergy), zero-prose blind review, mid-turn preemption, and causal accountability.
 
-## Working Continuity vs Fresh Blind Verification
+## 1. Decentralized Stigmergy and Natural Single-Writer Ownership
 
-- Keep continuous conversations across active units of work for stateful working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`, `Maintainer`, `Curator`) so multi-node context and prompt caches survive transient errors and initial auto-compaction. Deliver urgent factual updates mid-turn via `BaseAgent.preempt_and_steer()` when reasoning remains healthy, terminate and clean-reset poisoned mid-turn runs via `BaseAgent.kick_and_respawn()` (recorded in `kick_respawns`), and rotate degraded conversations at settled boundaries via `BaseAgent.rotate_conversation_if_needed()` (recorded in `planned_context_rotations`), passing a structured `<= 24 KB` four-section Turn-1 briefing on disk so `stateful_role_resets` flags only unexpected bare resets.
-- Reset `Checker` conversations before every blind verification and Socratic challenge, preferring a distinct flagship model family from the author whenever diverse quotas are configured.
-- Enforce real information asymmetry on every final blind review: omit author persuasion summaries, `record.md` claims, and upstream praise summaries so `Checker` reconstructs the change independently from raw task rules, diffs, workspaces, and primary logs.
-- Separate `blocking_defects` (any item blocks approval) from `followup_notes` (non-blocking improvements permitted alongside approval) so reviewers never suppress minor observations out of fear of triggering a full rework loop.
+- Never funnel concurrent worker slots or mid-turn recoveries through a centralized `Coordinator` approval queue. Workers coordinate asynchronously at zero lock cost by reading shared on-disk truth, where each artifact has one natural primary-contact author:
+  1. `shared/operator_intent.md` & `shared/decision_ledger.md`: authored solely by `Coordinator`, expanding terse user remarks and implicit quality bars into a thorough, unambiguous task charter while reading `GlobalSituationSnapshot` in zero-blocking read-only mode.
+  2. `shared/target_profile.md`: authored solely by the `Explorer` holding the `STUDY_PRIMARY` single-writer token (`cold_start`, `calibrate_baseline`, `restudy_impasse`); peer slots broadcast newly falsified assumptions via `send_team_message`.
+  3. `shared/experiment_runbook.md` & `shared/` evaluation harnesses: authored solely by `Experimenter` during `STUDY_ENVIRONMENT` and host updates (or `PREPARE_BASELINE` `Explorer` when `Experimenter` is omitted).
+  4. `explorations/<id>-<label>/record.md`: authored by the owning `ExplorerSlot`; `experiment_report.{json,md}` authored by the measuring `Experimenter`.
+  5. `explorations/frontier_brief.md` & `report.md`: generated 100% deterministically by the host singleflight publisher from SQLite measurements and usage ledgers.
+  6. `<session>/knowledge_base/`: proposed first-hand via optional `KnowledgeNote` when an `Explorer` concludes a verified `mature` breakthrough, checked in the same blind `sidecar-checker` turn at zero extra turn cost, and committed under the single `KnowledgeBase` lock. Heavy multi-session deduplication and external literature surveys run offline via `sidecar-knowledge`.
 
-## Watchdog Oversight, Staging, and Cross-Layer Ownership
+## 2. Mid-Turn Preemption vs De-Poisoned Respawn (`16-24 KB` `Turn1Briefing`)
 
-- Cover the core oversight dimensions without routine bloat:
-  1. Task rules, `operator_intent.md`, baseline/workload parity, and `Checker` depth.
-  2. Active role health: `Explorer` stalls or costly zero-measurement self-retirements; `Experimenter` queue starvation or unverified host/runbook setup; `Checker` fast rubber-stamp drift.
-  3. Portfolio balance, deep-work protection, multi-parent synthesis, and on-demand external SOTA/ceiling checks (Wave-1 launch or plateaus, skipped during urgent crash/stall incidents).
-  4. Resource/disk hygiene, role quotas, and single-writer `<session>/knowledge_base/` curation.
-- Stage file edits strictly in isolation: Watchdog (`sidecar-watchdog`, usable attached inside a session, called via `run_subworkflow`, or run standalone via `--reference <session>`) writes edits to `shared/` and `<session>/knowledge_base/` inside `<sidecar>/runtime/workflow/staging/review-<N>/` and commits them atomically with conflict checks only after blind `Checker` approves; candidate `workspaces/` belong to the target session's working roles.
-- Keep team messaging open to everyone (`Explorer`, `Experimenter`, `Coordinator`, `Watchdog`), while keeping `<session>/knowledge_base/` single-writer under Watchdog during live runs; cross-session or external SOTA curation runs through general-purpose `sidecar-knowledge`.
-- Separate single-session Watchdog repairs from Workflow-layer evolution (`rsi-default`) and Infrastructure-layer maintenance (`forersi-maintain`): Watchdog repairs one target session's live state under its current workflow rules (teammate nudges, pool repairs, staged `shared/` and `<session>/knowledge_base/`) without editing workflow `.py`/`.j2` code, whereas the Workflow layer (`rsi-default`) modifies reusable workflow code and prompts and exclusively owns `<inner>/runtime/.workflow-switch`.
+- Keep continuous conversations for healthy stateful workers (`Explorer`, `Experimenter`), rotating at clean unit-of-work boundaries on physical context degradation via `Turn1Briefing(kind="boundary")`.
+- Separate the two mid-turn control primitives strictly:
+  1. `preempt_and_steer`: use ONLY when the worker's reasoning direction and code are healthy and an urgent objective fact (updated `operator_intent.md`, newly measured hardware limit, demoted parent node) must be injected in place without losing conversation context.
+  2. `kick_and_respawn(KickDirective)`: use immediately (`<1s` process-tree kill, lossless transcript/token archiving, `attempts/attempt-<k>.patch` archive, clean parent checkout reset) when a worker skips primary study, piles glue wrappers, loops on repeated errors, or fails blind `Checker` review on direction/premise/bloat (Option A: retire falsified node `#k` intact and respawn fresh Turn 1 on `#k+1` from a clean state origin).
+- Author rich `16-24 KB` four-section `Turn1Briefing` documents (Section A clarified stage goal, principles & objective defect phenomena; Section B verified code map, signatures & environment/probe commands; Section C predecessor `DeadEndAutopsy` without raw poisoned code; Section D historical invariants & acceptance checks). Never prescribe triple-backtick code patch recipes.
+
+## 3. Zero-Prose Telemetry Header, Pure Priority-0 Watchdog, and Causal Rotation
+
+- Feed `Checker`, `Watchdog`, and `rsi-default Supervisor` the deterministic `Zero-Prose Telemetry Header` (frontier vs `#0` deltas, cost-per-1% gain, raw `git diff --numstat`, raw exit codes, and `InFlightPulseMonitor` streaks) before any author narrative so reviewers never fall into sycophantic agreement.
+- Keep `Watchdog` (`sidecar-watchdog`) strictly on zero-token sleep when runs are healthy—never wake on fixed periodic timers just to say `observe`. Wake `Watchdog` only on hard `InFlightPulseMonitor` anomalies, consecutive non-advancing node settlements, or urgent integrity alerts to enforce Priority-0 work logic directly via `<1s` `kick_and_respawn` or pool integrity repair.
+- Reset `Checker` to zero context before every blind review (preferring cross-family models). Rotate `Watchdog` strictly on causal evidence—missed-interception joint accountability (when `Checker` rejects on `premise_or_bloat` a node `Watchdog` previously passed), `rsi-default` catching rubber-stamping or patch micromanagement, or physical context high-water mark—never on arbitrary round-count caps.

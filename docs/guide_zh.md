@@ -211,7 +211,7 @@ forersi resume --session /data/runs/sglang-round1
 
 - 调整探索重点：直接通知 Coordinator 放弃低收益方向、停掉指定分支或开关弹性并发槽位 `elastic_slots`。
 - 热更新预算与团队配置：按 `b` 打开 `账号与预算` 弹窗，即可在不中断运行中成员的前提下调整时间、Token 或费用上限、各后端分项上限、角色并发数与模型，以及切换 `额度重置自动续跑`（也可直接在聊天窗通知 Coordinator 修改）。
-- 自动巡检与独立 Sidecar：内置 Watchdog 会定期巡查跨分支进度、纠正低效实验并把验证结论写进 `knowledge_base/`。你也可以随时用 `sidecar-watchdog` 搭配 `--reference <session>` 对外部会话做体检，或单独启动 `sidecar-knowledge` 整理离线知识。
+- 异常触发巡检与独立 Sidecar：内置 Watchdog 在进展顺利时保持零空闲开销休眠，仅在捕获物理进度异常时唤醒，核对原始代码改动与退出码、向健康槽位同步客观事实、打断跑偏回合以干净交接书重开并修正无效测量记录（突破性经验笔记则在节点晋升时由 Checker 一并核验入库）。你也可以随时用 `sidecar-watchdog` 搭配 `--reference <session>` 对外部会话做体检，或单独启动 `sidecar-knowledge` 整理离线知识。
 
 <details>
 <summary>手动运行外部实验与解除资源清理受阻状态</summary>

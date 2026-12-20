@@ -89,6 +89,12 @@ if TYPE_CHECKING:
         SharedDocs,
         SharedVisibilityScope,
     )
+    from forersi.workflow_runtimes.state_graph import (
+        StateGraph,
+        StateTransitionError,
+        StepSpec,
+        TransitionRecord,
+    )
     from forersi.workflow_runtimes.subworkflows import (
         SubworkflowBinding,
         SubworkflowResult,
@@ -104,6 +110,11 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import (
         BaseCoordinatorAgent,
         TaskPoolWorkflow,
+    )
+    from forersi.workflow_runtimes.telemetry_header import (
+        build_global_situation_snapshot,
+        build_zero_prose_telemetry_header,
+        collect_workspace_numstat_lines,
     )
     from forersi.workflow_runtimes.turn1_briefing import (
         MAX_TURN1_BRIEFING_BYTES,
@@ -171,6 +182,9 @@ LAZY_EXPORTS = {
     "SharedDocEntry": "forersi.workflow_runtimes.shared_docs:SharedDocEntry",
     "SharedDocs": "forersi.workflow_runtimes.shared_docs:SharedDocs",
     "SharedVisibilityScope": "forersi.workflow_runtimes.shared_docs:SharedVisibilityScope",
+    "StateGraph": "forersi.workflow_runtimes.state_graph:StateGraph",
+    "StateTransitionError": "forersi.workflow_runtimes.state_graph:StateTransitionError",
+    "StepSpec": "forersi.workflow_runtimes.state_graph:StepSpec",
     "SubworkflowBinding": "forersi.workflow_runtimes.subworkflows:SubworkflowBinding",
     "SubworkflowResult": "forersi.workflow_runtimes.subworkflows:SubworkflowResult",
     "Task": "forersi.workflow_runtimes.task:Task",
@@ -180,6 +194,7 @@ LAZY_EXPORTS = {
     "TaskStop": "forersi.workflow_runtimes.task:TaskStop",
     "TaskSubmission": "forersi.workflow_runtimes.task:TaskSubmission",
     "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
+    "TransitionRecord": "forersi.workflow_runtimes.state_graph:TransitionRecord",
     "Turn1Briefing": "forersi.workflow_runtimes.turn1_briefing:Turn1Briefing",
     "VerifiedFact": "forersi.workflow_runtimes.turn1_briefing:VerifiedFact",
     "WORKGROUPS_SHARED_DIR_NAME": "forersi.workflow_runtimes.shared_docs:WORKGROUPS_SHARED_DIR_NAME",
@@ -189,10 +204,13 @@ LAZY_EXPORTS = {
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
+    "build_global_situation_snapshot": "forersi.workflow_runtimes.telemetry_header:build_global_situation_snapshot",
     "build_monitored_session_context": "forersi.workflow_runtimes.session_monitor:build_monitored_session_context",
+    "build_zero_prose_telemetry_header": "forersi.workflow_runtimes.telemetry_header:build_zero_prose_telemetry_header",
     "capture_session_snapshot": "forersi.workflow_runtimes.session_monitor:capture_session_snapshot",
     "check_workflow_hygiene": "forersi.workflow_runtimes.hygiene:check_workflow_hygiene",
     "collect_session_usage": "forersi.agent_runtimes.usage:collect_session_usage",
+    "collect_workspace_numstat_lines": "forersi.workflow_runtimes.telemetry_header:collect_workspace_numstat_lines",
     "copy_knowledge_tree": "forersi.workflow_runtimes.knowledge_trees:copy_knowledge_tree",
     "delegate_subagent": "forersi.workflow_runtimes.ephemeral_subagent:delegate_subagent",
     "diff_knowledge_trees": "forersi.workflow_runtimes.knowledge_trees:diff_knowledge_trees",
@@ -258,6 +276,9 @@ __all__ = [
     "SharedDocEntry",
     "SharedDocs",
     "SharedVisibilityScope",
+    "StateGraph",
+    "StateTransitionError",
+    "StepSpec",
     "SubworkflowBinding",
     "SubworkflowResult",
     "Task",
@@ -267,6 +288,7 @@ __all__ = [
     "TaskStop",
     "TaskSubmission",
     "TokenUsage",
+    "TransitionRecord",
     "Turn1Briefing",
     "VerifiedFact",
     "WatchdogReports",
@@ -275,10 +297,13 @@ __all__ = [
     "WorkflowState",
     "Workgroup",
     "Workgroups",
+    "build_global_situation_snapshot",
     "build_monitored_session_context",
+    "build_zero_prose_telemetry_header",
     "capture_session_snapshot",
     "check_workflow_hygiene",
     "collect_session_usage",
+    "collect_workspace_numstat_lines",
     "copy_knowledge_tree",
     "delegate_subagent",
     "diff_knowledge_trees",

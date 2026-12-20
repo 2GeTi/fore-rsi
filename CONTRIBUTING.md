@@ -39,7 +39,7 @@ For prebuilt wheels or virtual-environment `pip install -e .` instructions, see 
 | `src/forersi/ui/tui/`, `src/forersi/ui/web/` | Terminal workspace management, the read-only Textual `Work progress` viewer, and the sibling read-only Web frontend package. |
 | `src/forersi/utils/` | Layered Jinja2 prompt rendering (`prompt_renderer.py`), atomic file writes, and cross-platform process utilities. |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` holds upstream crates without ForeRSI business logic). |
-| `tests/` | Contract tests and zero-cost wind-tunnel lifecycle simulations (`pytest`). |
+| `tests/` | Isolated sandbox contract and subprocess lifecycle tests (`pytest`). |
 | `docs/`, `tasks/` | Paired English and Chinese user guides, contributor references, and runnable task templates. |
 
 ## Code and documentation conventions

@@ -838,7 +838,7 @@ def stage_controllable_claude_cli(bin_dir: Path, log_file: Path) -> Path:
         "print(json.dumps({'type': 'result', 'result': 'ok', 'is_error': False}), flush=True)\n",
         encoding="utf-8",
     )
-    from tests.wind_tunnel_cli import write_cli_launcher
+    from tests.conftest import write_cli_launcher
 
     return write_cli_launcher(bin_dir / "claude", script)
 
@@ -1191,3 +1191,97 @@ async def test_inflight_pulse_monitor_incremental_seek_git_numstat_and_wakeup(
         str(session_dir.resolve()), pulses
     )
     assert any("inflight_unprobed_edits(explorers/explorer-1" in s for s in unprobed_signals)
+
+
+def test_agy_checkpoint_billing_compaction_tracking_and_call_count_rotation() -> None:
+    """Verify Antigravity `CHECKPOINT` billing/compaction tracking and `call_count >= 200` rotation."""
+    from forersi.agent_runtimes.antigravity.usage import apply_agy_record
+    from forersi.agent_runtimes.usage_store import IncrementalFileLedger
+    from forersi.workflow_runtimes.turn1_briefing import (
+        ROTATION_CALL_COUNT_LIMIT,
+        should_rotate_conversation,
+    )
+
+    ledger = IncrementalFileLedger("agy", {}, initial_model="claude-opus-4-6")
+    apply_agy_record(
+        ledger,
+        {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "created_at": "2026-12-20T00:00:01Z",
+            "model": "claude-opus-4-6",
+            "input_tokens": 120_000,
+            "cache_read_tokens": 40_000,
+            "cache_write_tokens": 0,
+            "output_tokens": 1_000,
+        },
+    )
+    apply_agy_record(
+        ledger,
+        {
+            "type": "CHECKPOINT",
+            "step_index": 2,
+            "created_at": "2026-12-20T00:00:02Z",
+            "input_tokens": 5_000,
+            "cache_read_tokens": 480_000,
+            "cache_write_tokens": 0,
+            "output_tokens": 2_000,
+        },
+    )
+    snap_after_first_ckpt = ledger.snapshot()
+    assert snap_after_first_ckpt.prompt_trace.compaction_events == 1
+    assert snap_after_first_ckpt.prompt_trace.call_count == 1
+    usage = snap_after_first_ckpt.by_model["claude-opus-4-6"]
+    assert usage.cache_read_tokens == 520_000
+    assert usage.output_tokens == 3_000
+
+    # Subsequent post-compaction low-watermark call must not double-count the explicit CHECKPOINT.
+    apply_agy_record(
+        ledger,
+        {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 3,
+            "created_at": "2026-12-20T00:00:03Z",
+            "model": "claude-opus-4-6",
+            "input_tokens": 18_000,
+            "cache_read_tokens": 10_000,
+            "cache_write_tokens": 0,
+            "output_tokens": 500,
+        },
+    )
+    snap_post_ckpt = ledger.snapshot()
+    assert snap_post_ckpt.prompt_trace.compaction_events == 1
+    assert snap_post_ckpt.prompt_trace.call_count == 2
+
+    # Second CHECKPOINT immediately reaches `compaction_events == 2` and triggers rotation.
+    apply_agy_record(
+        ledger,
+        {
+            "type": "CHECKPOINT",
+            "step_index": 4,
+            "created_at": "2026-12-20T00:00:04Z",
+            "input_tokens": 4_000,
+            "cache_read_tokens": 450_000,
+            "output_tokens": 1_500,
+        },
+    )
+    snap_second_ckpt = ledger.snapshot()
+    assert snap_second_ckpt.prompt_trace.compaction_events == 2
+    assert (
+        should_rotate_conversation(
+            compaction_events=snap_second_ckpt.prompt_trace.compaction_events,
+            latest_prompt_tokens=snap_second_ckpt.prompt_trace.latest_prompt_tokens,
+            auto_compact_tokens=160_000,
+            call_count=snap_second_ckpt.prompt_trace.call_count,
+        )
+        == "compactions=2"
+    )
+    assert (
+        should_rotate_conversation(
+            compaction_events=0,
+            latest_prompt_tokens=50_000,
+            auto_compact_tokens=160_000,
+            call_count=ROTATION_CALL_COUNT_LIMIT,
+        )
+        == f"calls={ROTATION_CALL_COUNT_LIMIT}"
+    )

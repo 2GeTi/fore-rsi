@@ -17,7 +17,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - `src/forersi/` 根目录只放程序入口、共享配置、日志初始化、按需延迟加载的公开 SDK（`__init__.py`）与 PEP 561 类型声明标记（`py.typed`），具体子系统全部放进各自子包（目录表见[贡献指南](../CONTRIBUTING_zh.md)）。
 - `workflow_runtimes/` 保持与具体工作流解耦，`agent_runtimes/` 只做原生 CLI 薄适配，`ui/tui/` 与 `ui/web/` 视图只读读取会话存储；不在 `terminal/vendor/` 上游源码里写 ForeRSI 业务逻辑。
-- `src/forersi/workflows/` 下的每个内置工作流包各自声明 `workflow_name` 并在同目录维护 `README.md`，将角色代码、子流程、提示词模板与内置知识库分目录存放。
+- `src/forersi/workflows/` 下的每个内置工作流包各自声明 `workflow_name`，并在同目录维护 `README.md`、`workflow.py`、声明式状态机与驱动模块、`tools.py`、`prompts/` 与 `knowledge_base/`。
 - MCP 工具只用于工作流状态流转、跨工作组唤醒和共享存储写入；角色自带原生工具能完成的命令执行与文件读写不再重复包装。
 
 重构或删除旧代码前，先查 `git log -S/-L`、相关 GitHub Issue / PR 与内置 `knowledge_base/` 记录，确认不会碰坏跨平台、多后端、额度切换或存储兼容边界。衡量一段代码该不该留，看它在真实执行路径上有没有提升结果质量、速度或成本，而不只看“有没有人调、有没有测试”。替换旧实现时，配合全仓搜索和 `ty check` 在同一轮改动中把旧路径删干净。
@@ -35,7 +35,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - 把 `__init__` 与主公开入口（如 `run`、`run_workflow`）放在最上方，阶段辅助方法、事件回调与格式化函数放在下方。
 - 使用完整清晰的英文领域命名，不加前导单下划线，也不用含糊缩写（写 `rollback_failed_launch`，不写 `_rollback_failed_launch`）。公开边界通过 `__all__`、子包结构与自顶向下顺序表达；前导下划线只留给 Python 特殊方法或第三方框架钩子。
-- 需要一起读、一起改的逻辑留在同一个单一归属模块里，只把正交职责拆开（例如工作池排班与领域子流程分离、SQLite 存储与只读界面分离）。
+- 需要一起读、一起改的逻辑留在同一个单一归属模块里，只把正交职责拆开（例如工作池排班与声明式状态驱动循环分离、SQLite 存储与只读界面分离）。
 - 当一方源码文件超过 300 有效代码行，或单个函数超过 150 有效代码行（不含空行、注释与 docstring）时，通读完整文件收拢累积的分支膨胀，不要继续往文件末尾硬接代码。
 - 不要按行数把顺次逻辑硬切成单调用方碎文件，不要在宿主类上留单行转发空壳、跨文件传多组平行可变字典、让子模块反向回调宿主，也不要在外部模块直接改写他人负责的持久化文件。
 
@@ -52,7 +52,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ### 多阶段 ASCII 流程图
 
-工作流主循环、子流程、角色回合提交循环、跨进程握手以及会话启停删除函数，在 docstring 中附上简明 ASCII 流程图（`-->`、`+--`、`+->`），一眼看清阶段顺序与异常回滚分支：
+工作流主循环、状态驱动循环、角色回合提交循环、跨进程握手以及会话启停删除函数，在 docstring 中附上简明 ASCII 流程图（`-->`、`+--`、`+->`），一眼看清阶段顺序与异常回滚分支：
 
 ```python
 async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:

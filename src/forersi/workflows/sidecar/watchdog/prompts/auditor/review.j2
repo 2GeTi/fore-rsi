@@ -1,31 +1,14 @@
-{#
-SPDX-License-Identifier: Apache-2.0
-SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
-#}
+{{ telemetry_header }}
 
-Watchdog Review #{{ review_number }} (Single-Step Primary Evidence & Live Repair) for revision {{ revision }} (`{{ task_file }}`).
-- Target session root (read-only during review): `{{ target_session_dir | default("(none)") }}` (`attached_subworkflow={{ (is_attached | default(true)) | tojson }}`)
-- Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`{% if urgent_incident_mode is defined and urgent_incident_mode %} [URGENT INCIDENT: prioritize crashes, stalls, or resource blocks immediately]{% endif %}
-{% if staging_root is defined and staging_root %}- Isolated staging root (write file edits ONLY here): `{{ staging_root }}` (`shared/`: `{{ staged_shared_dir | default("") }}`, `knowledge_base/`: `{{ staged_knowledge_base_dir | default("") }}`)
-{% endif %}{% if draft_report_path is defined and draft_report_path %}- Draft report path: `{{ draft_report_path }}`{% if state_card_path is defined and state_card_path %} | State card: `{{ state_card_path }}`{% endif %}
-{% endif %}{% if principle_paths is defined and principle_paths %}- Principle files: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
-{% endif %}{% if target_snapshot is defined and target_snapshot %}- Target snapshot: `{{ target_snapshot | tojson }}`
-{% endif %}{% if live_queues is defined and live_queues %}- Live queues: `{{ live_queues | tojson }}`
-{% endif %}{% if coverage_cursor is defined and coverage_cursor %}- Coverage cursor: `{{ coverage_cursor | tojson }}`
-{% endif %}{% if watchdog_telemetry is defined and watchdog_telemetry %}- Role spend, settlement & external-repo telemetry: `{{ watchdog_telemetry | tojson }}`
-{% endif %}{% set resolved_snapshot_path = target_context_snapshot_path if (target_context_snapshot_path is defined and target_context_snapshot_path) else (target_context.snapshot_path if (target_context is defined and target_context and target_context.snapshot_path is defined) else none) %}{% if resolved_snapshot_path %}- Full target context snapshot on disk: `{{ resolved_snapshot_path }}`
-{% endif %}{% if target_context is defined and target_context %}{% if target_context.nodes_summary is defined and (target_context.nodes_summary | length) > 12 %}- Compact target summary (`O(1)`): `total_nodes={{ target_context.nodes_summary | length }}`, `database_path={{ target_context.database_path | default("") }}`, `disk_free_gib={{ target_context.disk_free_gib | default(none) }}`, `budget_status={{ (target_context.budget_status | default(none)) | tojson }}`, `usage={{ (target_context.usage | default({})) | tojson }}`, `recent_nodes={{ target_context.nodes_summary[-12:] | tojson }}`, `recent_watchdog_reports={{ (target_context.watchdog_report_paths | default([]))[-5:] | tojson }}`
-{% else %}- Compact target summary (`O(1)`): `{{ target_context | tojson }}`
-{% endif %}{% endif %}{% if feedback is defined and feedback %}
-`Checker` or operator feedback:
-{{ feedback }}
-{% endif %}
+## Watchdog Anomaly-Triggered Priority-0 Triage #{{ review_number }}
+- Target session root (read-only): `{{ target_session_directory }}`
+- Operator task charter: `{{ operator_intent_path }}`
+- Anomaly wakeup signals: `{{ wake_reasons }}`
+- Principle references on disk: {{ principle_paths }}
 
-{% include "principles/core_principles.j2" %}
-
-Single-step review & action rules:
-1. Read primary files directly (`{{ task_file }}`, `operator_intent_path`, `all_transcript_paths` including `subworkflows/`, `lineage.sqlite3`, raw `artifacts/`, `shared/` scripts, checkouts/patches) and list real read files in `inspected_paths`.
-2. Check parity, imbalances & learning rigor: (a) 100% `#0` workload/deliverable parity and clean `mature` promotions (`invalidate_measurements`, `demote_mature_nodes`); (b) `Explorer` burning turns while `Experimenter` sits at zero-turn starvation or leaves build/solver setups unverified (send targeted `nudges` and rebalance quotas/runbooks when warranted); (c) skipped primary-source study or minimal probes, uncalibrated `shared/target_profile.md`, or unpromoted streaks with zero external open-source repos pulled; (d) `expected vs measured` prediction errors not yet curated into `<target_session>/knowledge_base/` (pruning refuted claims) or unmerged orthogonal `mature` wins.
-3. Expose root causes and missing evidence only: never pre-assign fixed lanes to individual Explorers, lock multi-wave schedules in `target_profile.md`, or prescribe rigid implementation recipes in `nudges` / `requested_directions`.
-4. Stage any `shared/` or `<target_session>/knowledge_base/` edits strictly inside `{{ staging_root | default("<staging_root>") }}/` (keeping KB articles bold-free with negative claims scoped strictly to tested assumptions), write a plain-language 3-bullet review to `{{ draft_report_path | default("<draft_report_path>") }}`, and submit `{{ tool | default("submit_watchdog_audit") }}(action='observe' | 'intervene', ...)`.
+Inspect the flagged workspace diff, transcript/artifact evidence, and task charter directly on disk from the user's `Effectiveness × Efficiency ÷ Cost` ROI perspective (asking whether the tokens and minutes spent are buying genuine primary-source understanding and high-ceiling breakthroughs vs performative busywork, slow unprobed drift, or defensive wrapper glue), then submit one decisive action via `submit_watchdog_audit`:
+- `observe`: work logic and probe discipline are genuinely healthy (cite the exact primary files and probe outputs you verified in `inspected_paths`).
+- `preempt_steer`: reasoning direction is healthy and clean, and only an urgent objective fact needs in-place delivery to `steers`.
+- `kick_respawn`: Priority-0 work logic failed (skipped primary study/probe, wrapper bloat, repeated error loop, or broken parity). Supply `kick_target_member`, `kick_requires_restudy`, and a thorough four-section `kick_briefing` (principles, verified code/env facts, dead-end physical autopsy, invariants; zero triple-backtick code recipes).
+- `repair_pool`: invalidate a corrupted measurement, demote a flawed `mature` node, or rebalance starved `role_quotas`.
 {% block extra_review_guidance %}{% endblock %}

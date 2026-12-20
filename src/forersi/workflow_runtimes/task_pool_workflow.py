@@ -513,6 +513,22 @@ class TaskPoolWorkflow(BaseWorkflow):
         """Return extra template variables exposed to every `render_role_prompt` call."""
         return {}
 
+    def global_situation_snapshot(self) -> str:
+        """Build a zero-LLM read-only Stigmergy snapshot for `Coordinator` operator interactions."""
+        from forersi.workflow_runtimes.telemetry_header import build_global_situation_snapshot
+
+        return build_global_situation_snapshot(self)
+
+    def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
+        """Deliver a non-blocking upstream charter ambiguity notice to `Coordinator` without pausing workers."""
+        cleaned = note.strip()
+        if not cleaned or self.coordinator is None or self.shutting_down:
+            return
+        self.coordinator.add_to_inbox(
+            f"[Upstream task charter ambiguity reported by {source}]\n{cleaned}",
+            sender=source,
+        )
+
     def render_role_prompt(
         self,
         template: str,
@@ -534,6 +550,8 @@ class TaskPoolWorkflow(BaseWorkflow):
             "reference_sessions": self.reference_sessions,
             **self.extra_prompt_context(),
         }
+        if template.startswith("coordinator/"):
+            merged.setdefault("global_situation_snapshot", self.global_situation_snapshot())
         if context:
             merged.update(context)
         return render_prompt_from_dirs(template, self.prompts_dirs, merged)
@@ -1142,86 +1160,6 @@ class TaskPoolWorkflow(BaseWorkflow):
     ) -> float:
         """Return effective Watchdog audit cadence in seconds (`<= time_budget / 3` when bounded)."""
         return self.base_watchdog_interval_seconds(interval_seconds, time_budget=time_budget)
-
-    async def deliver_watchdog_nudges(
-        self,
-        *,
-        reviewed_revision: TaskRevision | None,
-        review_number: int,
-        report_path: Path,
-        nudges: Mapping[str, str] | None,
-        sender_label: str = "sidecar-watchdog/auditor-1",
-    ) -> None:
-        """Deliver Watchdog review nudges to active, dormant, and saved internal teammates."""
-        if not nudges or not self.same_task_requirements(reviewed_revision, self.task.current_task):
-            return
-        live_members = (
-            *tuple(self.agent_scheduler.active_agents),
-            *tuple(self.agent_scheduler.dormant_agents),
-        )
-        by_full_name = {agent.get_full_name(): agent for agent in live_members}
-        by_short_name: dict[str, list[BaseAgent]] = {}
-        for agent in live_members:
-            by_short_name.setdefault(agent.agent_name, []).append(agent)
-
-        header = f"[Watchdog #{review_number} (`{report_path}`)]"
-        stashed_saved = False
-        for raw_target, raw_text in nudges.items():
-            target = raw_target.strip().strip("'\"`").strip()
-            text = raw_text.strip()
-            if not target or not text:
-                continue
-            notice = f"{header}\n{text}"
-            member = by_full_name.get(target)
-            if member is None and "/" not in target:
-                candidates = by_short_name.get(target, ())
-                if len(candidates) == 1:
-                    member = candidates[0]
-            if member is not None:
-                if (
-                    member is self.coordinator
-                    or member.role_name in ("Coordinator", "Checker", "Watchdog")
-                    or member.agent_runtime.is_entry_pane
-                ):
-                    continue
-                if member in self.agent_scheduler.active_agents:
-                    await self.deliver_agent_notice(member, notice, sender=sender_label, steer=True)
-                elif member.state != AgentState.FAILED:
-                    member.add_to_inbox(notice, sender=sender_label)
-                    stashed_saved = True
-                continue
-
-            saved_workgroup = None
-            saved_agent = ""
-            if "/" in target:
-                workgroup_part, agent_part = target.split("/", 1)
-                candidate_workgroup = self.workgroups.workgroups_by_name.get(workgroup_part.strip())
-                if (
-                    candidate_workgroup is not None
-                    and agent_part.strip() in candidate_workgroup.saved_member_names
-                ):
-                    saved_workgroup, saved_agent = candidate_workgroup, agent_part.strip()
-            else:
-                matches = [
-                    (candidate_workgroup, target)
-                    for candidate_workgroup in self.workgroups.values()
-                    if target in candidate_workgroup.saved_member_names
-                ]
-                if len(matches) == 1:
-                    saved_workgroup, saved_agent = matches[0]
-            if (
-                saved_workgroup is not None
-                and saved_workgroup.workgroup_name
-                not in (self.config.GLOBAL_WORKGROUP_NAME, "checkers", "watchdogs")
-                and not saved_agent.startswith(("coordinator", "checker-", "watchdog-"))
-            ):
-                saved_workgroup.stash_saved_inbox(
-                    saved_agent,
-                    [{"sender": sender_label, "message": notice}],
-                )
-                stashed_saved = True
-        if stashed_saved:
-            self.save_checkpoint()
 
 
 class BaseCoordinatorAgent(BaseAgent):

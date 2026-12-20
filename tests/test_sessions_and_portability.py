@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Literal
 import pytest
 
 from forersi import BaseWorkflow, WorkflowConfig, WorkflowState
+from forersi.config import user_state_dir
 from forersi.sessions.manager import (
     bind_session_storage,
     read_session_bindings,
@@ -26,6 +28,7 @@ from forersi.sessions.remote_mirror import (
 )
 from forersi.sessions.remote_responder import EXCLUDED_FILE_NAMES
 from forersi.utils.paths import write_private_text
+from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 from forersi.workflow_runtimes.session_location import (
@@ -36,7 +39,7 @@ from forersi.workflow_runtimes.session_location import (
 from forersi.workflow_runtimes.session_portability import rebase_relocated_session_directory
 from forersi.workflow_runtimes.task import Task
 
-from .conftest import ForersiSandbox
+from .conftest import SANDBOX_ID_ENV, ForersiSandbox, wait_until_async
 from .test_stores_and_git_lineage import build_sample_submission, init_git_repo
 
 __all__ = [
@@ -45,6 +48,7 @@ __all__ = [
     "test_orphaned_workflow_runner_exits_without_resurrecting_storage",
     "test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding",
     "test_ssh_mirror_preserves_viewer_transient_files",
+    "test_unlinked_terminal_server_socket_exits_cleanly",
 ]
 
 
@@ -321,3 +325,38 @@ async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
     assert sent_commands[1]["mode"] == "finish"
     assert not WorkflowRunner.stop_request_path(mirror.mirror_directory).exists()
     assert not WorkflowRunner.resume_request_path(mirror.mirror_directory).exists()
+
+
+async def is_terminal_stopped(session_name: str) -> bool:
+    """Return `True` once `forersi-terminal` reports no live server socket for `session_name`."""
+    return await terminal_attached_clients(session_name) is None
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_unlinked_terminal_server_socket_exits_cleanly(
+    isolated_forersi_sandbox: ForersiSandbox,
+) -> None:
+    """Self-exit detached `forersi-terminal` without recreating `session.json` when its socket is unlinked."""
+    _ = isolated_forersi_sandbox
+    sandbox_id = os.environ.get(SANDBOX_ID_ENV, "")
+    assert sandbox_id
+    orphan_name = "orphan-sock-e2e"
+    await run_terminal(["server", "start"], orphan_name, capture_output=True)
+    state_dir = user_state_dir() / "sessions" / orphan_name
+    sock_path = state_dir / "herdr.sock"
+    assert sock_path.exists()
+
+    if os.name == "nt":
+        sock_path.unlink()
+    else:
+        shutil.rmtree(state_dir)
+
+    await wait_until_async(
+        lambda: is_terminal_stopped(orphan_name),
+        timeout=8.0,
+        interval=0.1,
+        description="orphaned terminal self-exit",
+    )
+    assert not (state_dir / "session.json").exists()
+    shutil.rmtree(state_dir, ignore_errors=True)

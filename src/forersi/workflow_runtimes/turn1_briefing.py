@@ -42,7 +42,8 @@ if TYPE_CHECKING:
 
 MAX_TURN1_BRIEFING_BYTES = 24_576
 BRIEFINGS_DIR_NAME = "briefings"
-ROTATION_PROMPT_BUDGET_RATIO = 0.90
+ROTATION_CALL_COUNT_LIMIT = 200
+ROTATION_PROMPT_BUDGET_RATIO = 0.85
 UNCOMPACTED_ROTATION_RATIO = 1.15
 SAFE_BRIEFING_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 FENCED_CODE_BLOCK_RE = re.compile(r"```")
@@ -59,6 +60,7 @@ type AttributionCategory = Literal[
 __all__ = [
     "BRIEFINGS_DIR_NAME",
     "MAX_TURN1_BRIEFING_BYTES",
+    "ROTATION_CALL_COUNT_LIMIT",
     "AttributionCategory",
     "BriefingKind",
     "DeadEndAutopsy",
@@ -222,11 +224,17 @@ class KickDirective(BaseModel):
 
 
 def should_rotate_conversation(
-    *, compaction_events: int, latest_prompt_tokens: int, auto_compact_tokens: int
+    *,
+    compaction_events: int,
+    latest_prompt_tokens: int,
+    auto_compact_tokens: int,
+    call_count: int = 0,
 ) -> str | None:
-    """Return a concise trigger label when physical context degradation warrants rotation."""
+    """Return a concise trigger label when physical context degradation or long-horizon step rot warrants rotation."""
     if compaction_events >= 2:
         return f"compactions={compaction_events}"
+    if call_count >= ROTATION_CALL_COUNT_LIMIT:
+        return f"calls={call_count}"
     if auto_compact_tokens > 0:
         ceiling = max(1, int(auto_compact_tokens * ROTATION_PROMPT_BUDGET_RATIO))
         if compaction_events >= 1 and latest_prompt_tokens >= ceiling:
@@ -402,10 +410,15 @@ def observe_agent_prompt_tokens(
     current_prompt_tokens: int,
     *,
     compaction_events: int | None = None,
+    call_count: int | None = None,
     conversation_key: str | None = None,
 ) -> bool:
-    """Update `agent` prompt-token watermarks and detect root-conversation compactions."""
-    if current_prompt_tokens <= 0 and not (compaction_events and compaction_events > 0):
+    """Update `agent` prompt-token/call watermarks and detect root-conversation compactions."""
+    if (
+        current_prompt_tokens <= 0
+        and not (compaction_events and compaction_events > 0)
+        and not (call_count and call_count > 0)
+    ):
         return False
     clamped_tokens = max(0, current_prompt_tokens)
     name = agent.get_full_name()
@@ -413,12 +426,15 @@ def observe_agent_prompt_tokens(
         agent.observed_conversation_key = conversation_key
         agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
         agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
+        agent.observed_call_count = max(0, call_count or 0)
         if new_events > 0:
             agent.compaction_detected_since_last_step = True
             logger.info(f"Detected intra-step compaction on {name} (events={new_events}).")
             return True
         return False
 
+    if call_count is not None:
+        agent.observed_call_count = max(agent.observed_call_count, max(0, call_count))
     prior = max(agent.peak_prompt_tokens, agent.last_observed_prompt_tokens)
     by_event = (
         compaction_events is not None and compaction_events > agent.observed_compaction_events
@@ -451,6 +467,7 @@ async def rotate_agent_conversation(agent: BaseAgent) -> bool:
     if (
         agent.last_observed_prompt_tokens == 0
         and agent.observed_compaction_events == 0
+        and agent.observed_call_count == 0
         and rt.has_saved_conversation()
     ):
         agent.base_workflow.hydrate_member_prompt_trace(agent)
@@ -458,6 +475,7 @@ async def rotate_agent_conversation(agent: BaseAgent) -> bool:
         compaction_events=agent.observed_compaction_events,
         latest_prompt_tokens=agent.last_observed_prompt_tokens,
         auto_compact_tokens=rt.effective_auto_compact_tokens(),
+        call_count=agent.observed_call_count,
     )
     if reason is None:
         return False

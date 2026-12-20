@@ -5,19 +5,19 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Visual Craft, UI Ergonomics, and Natural Human Copy
 
-This reference governs user-facing interfaces, reports, documentation, and site deliverables across ForeRSI and software/UI tasks.
+This guide governs user-facing interfaces, reports, documentation, interactive explanations, and visual deliverables across ForeRSI and product/UI tasks.
 
-## Plain, Natural Copy Readable in 10 Seconds
+## 1. Plain Human Copy Readable in 10 Seconds (Structural Anti-Slop)
 
-- Use direct, everyday sentences that a newcomer grasps on first reading without explaining internal implementation mechanics.
-- Never dump inline-code capsule lists into prose: cap natural-language sentences at `1-2` primary symbol or path tokens explaining when and why to use them, and move multi-hook, multi-import, or multi-field details into a compact `6-10` line commented code block (bad: ``customizing `agent_roles`, `effective_team_roles`, `extra_role_tools`, `prompts_dirs`, or `validate_direction_submission` ``; good: state the extension purpose in one plain sentence followed by a short subclass snippet).
-- Eliminate defensive micro-print, redundant parenthetical hints, duplicate titles or banners, internal IDs or hashes on user screens, and Q&A diary narration in standalone docs.
-- Avoid formatting crutches in prose: no `**` bold emphasis walls in repository Markdown docs, no chained middle dots (`·` at most between two compact peer stats), no decorative arrows, no em-dash or `--` prose breaks, and no insider buzzwords (`实验` instead of `实测`).
-- Keep AI node titles short (`6-16` Chinese characters or `3-8` English words with Arabic digits) and causal summaries to `1-2` plain sentences.
-- Keep paired English `*.md` and Simplified Chinese `*_zh.md` pages synchronized with natural idiomatic phrasing in each language.
+- Cure AI-slop prose structurally rather than memorizing keyword ban lists: AI writing sounds fake when it flattens concrete mechanisms into vague abstractions and compensates with theatrical contrast or forced closing morals.
+  - Bad (rhetorical strawman & capsule list): "This refactor is not merely a cleanup, but a paradigm shift—customizing `agent_roles`, `effective_team_roles`, `extra_role_tools`, `prompts_dirs`, or `validate_direction_submission` unlocks seamless extensibility."
+  - Good (direct human prose + compact snippet): "Subclass `TaskDefaultWorkflow` when your domain needs custom validation hooks or extra tools, and keep unchanged steps on the built-in defaults:" followed by a 6-10 line commented Python block.
+- Cap any natural-language sentence at 1-2 inline code tokens (`symbol` or `path`) explaining when and why to use them; place multi-field, multi-hook, or CLI option inventories in compact tables or code blocks.
+- Remove forced slogan slots, opening praise filler, defensive micro-print, Q&A diary logs, `**` bold emphasis walls in repository Markdown docs, chained middle dots, decorative arrows or em-dashes in prose, and insider buzzwords (use plain everyday words such as `实验` instead of `实测`).
+- Keep node titles concise (`6-16` Chinese characters or `3-8` English words with Arabic digits) and causal summaries to `1-2` plain sentences; keep paired `*.md` and `*_zh.md` docs idiomatic in each language.
 
-## Visual Hierarchy and Real-Screenshot Verification
+## 2. Visual Craft, Native Domain Representations, and Real-Viewport Inspection
 
-- Encode visual state once per scope, lock conditional action column widths against layout shift, and keep `:hover`/`:focus` states theme-matched without contrast flashes.
-- Surface global quota, auth, or pause alerts with co-located one-click recovery without duplicating banners across nested panes.
-- For web UI, landing pages, or visual products, benchmark against real flagship screenshots captured in a live browser and inspect rendered desktop, split, and mobile screenshots directly via file inspection; never rely on HTTP 200 or text summaries as visual proof.
+- Match visual representation to the subject's native ontology instead of forcing every page into a SaaS dashboard mold ("top canvas + three bottom metric cards + form sliders"): render continuous fields and feathered anti-aliased geometry directly on borderless stages with direct manipulation on objects/light paths for physics and math, and use native imagery, rhythm, or spatial-temporal narrative for humanities and design.
+- Encode each UI state once per scope, lock conditional column widths against layout shift, maintain theme-matched `:hover`/`:focus` contrast without flashes, and co-locate recovery actions on global quota/auth alerts without duplicating banners across nested panes.
+- Verify every web UI, chart, or visual asset by capturing live rendered screenshots at both `1440px` desktop and `375px` mobile viewports (including active interaction keyframes) and inspecting the actual image files directly against flagship references for composition balance, legibility, formula accuracy, and zero clipping or overlap—never accept HTTP `200` or DOM text checks as visual proof.

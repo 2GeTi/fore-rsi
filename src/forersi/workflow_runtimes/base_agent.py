@@ -340,6 +340,7 @@ class BaseAgent:
         self.last_observed_prompt_tokens: int = 0
         self.peak_prompt_tokens: int = 0
         self.observed_compaction_events: int = 0
+        self.observed_call_count: int = 0
         self.observed_conversation_key: str = ""
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
@@ -1302,6 +1303,7 @@ class BaseAgent:
         current_prompt_tokens: int,
         *,
         compaction_events: int | None = None,
+        call_count: int | None = None,
         conversation_key: str | None = None,
     ) -> bool:
         """Detect harness-agnostic context compaction across single calls and multi-tool steps."""
@@ -1309,6 +1311,7 @@ class BaseAgent:
             self,
             current_prompt_tokens,
             compaction_events=compaction_events,
+            call_count=call_count,
             conversation_key=conversation_key,
         )
 
@@ -1318,15 +1321,21 @@ class BaseAgent:
         latest_prompt_tokens: int,
         peak_prompt_tokens: int,
         compaction_events: int,
+        call_count: int = 0,
         conversation_key: str,
     ) -> None:
         """Hydrate active-conversation prompt metrics from disk after `forersi resume`."""
-        if self.last_observed_prompt_tokens > 0 or self.observed_compaction_events > 0:
+        if (
+            self.last_observed_prompt_tokens > 0
+            or self.observed_compaction_events > 0
+            or self.observed_call_count > 0
+        ):
             return
         self.observed_conversation_key = conversation_key
         self.last_observed_prompt_tokens = max(0, latest_prompt_tokens)
         self.peak_prompt_tokens = max(self.last_observed_prompt_tokens, peak_prompt_tokens)
         self.observed_compaction_events = max(0, compaction_events)
+        self.observed_call_count = max(0, call_count)
 
     def consume_compaction_notice(self) -> bool:
         """Return whether compaction or reconnect occurred since the previous step and clear the flag."""
@@ -1632,6 +1641,7 @@ class BaseAgent:
             self.last_observed_prompt_tokens = 0
             self.peak_prompt_tokens = 0
             self.observed_compaction_events = 0
+            self.observed_call_count = 0
             self.observed_conversation_key = ""
             self.compaction_detected_since_last_step = False
             self.last_dispatched_compaction_reanchor = False
@@ -1707,6 +1717,7 @@ class BaseAgent:
             self.last_observed_prompt_tokens = 0
             self.peak_prompt_tokens = 0
             self.observed_compaction_events = 0
+            self.observed_call_count = 0
             self.observed_conversation_key = ""
             self.compaction_detected_since_last_step = False
             self.last_dispatched_compaction_reanchor = False

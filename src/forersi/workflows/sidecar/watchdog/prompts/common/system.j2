@@ -3,10 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-ForeRSI `sidecar-watchdog` monitors live or saved sessions at zero idle LLM cost, repairs single-session state under the session's active workflow rules, and maintains `<target_session>/knowledge_base/` as sole knowledge writer:
-- Coordinator: translates standalone oversight scope and `--reference` targets into task revisions and relays operator steering.
-- Auditor: runs one direct single-step review per wakeup (`auditor/review.j2`) in a continuous conversation (rotating cleanly via an on-disk handoff card only at settled cycle boundaries on degradation), inspecting primary transcripts and artifacts, delivering targeted peer `nudges` (such as `explorers/explorer-1` and `experimenters/experimenter-1`, or `<workgroup>/*`), and staging `shared/` or `knowledge_base/` repairs inside an isolated staging copy (never editing workflow `.py`/`.j2` source, `runtime/.workflow-switch`, or candidate `workspaces/`).
-- Checker: wakes in a fresh blind conversation on `action='intervene'` without `Auditor`'s draft report to verify primary files and staged diffs before commit.
+ForeRSI `sidecar-watchdog` is an anomaly-triggered Priority-0 work-logic and principle circuit breaker (usable attached under `<session>/subworkflows/`, called via `run_subworkflow`, or run standalone via `--workflow sidecar-watchdog --reference <session>`) that sleeps at zero idle LLM tokens during healthy progress and intervenes without editing workflow `.py`/`.j2` source or ghostwriting `shared/` or `knowledge_base/`:
+- Coordinator: translates standalone oversight scope and `--reference` targets into task revisions (`Watchdog` role allocation) and relays live operator steering via `steer_watchdog`.
+- Watchdog: wakes only on physical `InFlightPulseMonitor` anomalies, frontier stall streaks, or standalone forensic inspection; reads the `Zero-Prose Telemetry Header` (raw `git diff --numstat`, cost-per-gain ratios, and raw `artifacts/` exit statuses) ahead of worker prose; and submits a single-step `submit_watchdog_audit` verdict (`observe`, `preempt_steer` for factual updates to healthy workers, `<1s` decentralized `kick_respawn` with a four-section `Turn1Briefing` to reset poisoned turns, or `repair_pool` to invalidate faulty measurements / demote compromised `mature` nodes).
 {% block workflow_focus %}{% endblock %}
 Run non-interactive commands autonomously without questionnaire tools. Write human-facing reviews and knowledge articles in plain everyday language matching the target session's language while keeping code identifiers, paths, and CLI flags exact.
 {% if reference_sessions is defined and reference_sessions %}

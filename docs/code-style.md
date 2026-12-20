@@ -17,7 +17,7 @@ Keep the `src/forersi/` tree clear enough that a contributor can tell which subp
 
 - Keep only entry points, shared config, logging setup, lazy SDK exports (`__init__.py`), and PEP 561 typing metadata (`py.typed`) at `src/forersi/`. Put subsystem implementations inside their owning subpackages (see the layout table in [CONTRIBUTING.md](../CONTRIBUTING.md)).
 - Keep `workflow_runtimes/` neutral across workflows, `agent_runtimes/` focused on thin native CLI adapters, and `ui/tui/` and `ui/web/` viewers read-only over session stores. Never put ForeRSI business logic inside `terminal/vendor/`.
-- Give each built-in workflow under `src/forersi/workflows/` its own `workflow_name` and `README.md`, keeping role agents, subflows, prompts, and knowledge articles in separate subdirectories.
+- Give each built-in workflow under `src/forersi/workflows/` its own `workflow_name` and `README.md` alongside `workflow.py`, declarative state/driver modules, `tools.py`, `prompts/`, and `knowledge_base/`.
 - Register MCP tools strictly for workflow state transitions, cross-workgroup wakeups, and shared store writes. Leave shell commands and file edits to each agent's native CLI tools.
 
 Before refactoring or deleting existing code, check `git log -S/-L`, GitHub Issues and PRs, and packaged `knowledge_base/` notes so cross-platform, harness, quota-failover, and storage invariants stay intact. Judge every module, hook, and field by whether it improves output quality, speed, or cost along the real execution path, since having callers and tests only proves code is wired in. When replacing a path, trace all callers with `ty check` and repo-wide search and delete the old path in the same change.
@@ -35,7 +35,7 @@ Follow the same discipline inside classes and across file splits:
 
 - Put `__init__` and primary public methods (`run`, `run_workflow`) above stage helpers, callbacks, and formatters.
 - Write complete, unabbreviated domain names without leading single underscores (`rollback_failed_launch`, not `_rollback_failed_launch`). Express public boundaries through `__all__`, subpackage layout, and top-down ordering, reserving leading underscores for Python dunder methods or third-party framework hooks.
-- Keep code that changes together in one single-owner module, splitting only orthogonal concerns such as worker scheduling versus domain subflows, or SQLite persistence versus read-only UI views.
+- Keep code that changes together in one single-owner module, splitting only orthogonal concerns such as worker scheduling versus declarative state/driver loops, or SQLite persistence versus read-only UI views.
 - When a first-party file grows past 300 effective code lines or a function grows past 150 effective code lines (excluding blank lines, comments, and docstrings), read the whole module and simplify accumulated drift instead of appending more branches at the bottom.
 - Never slice sequential steps by line count into single-caller fragments, leave one-line forwarding wrappers on host classes, pass parallel mutable dicts across modules, add reverse host callbacks, or mutate another module's storage files directly.
 
@@ -52,7 +52,7 @@ Write an English docstring on every public function and every stage helper that 
 
 ### ASCII lifecycle diagrams
 
-Include a compact ASCII flow diagram (`-->`, `+--`, `+->`) in the docstring of multi-stage workflows, subflows, turn-submission loops, cross-process handshakes, and session startup/stop/delete routines:
+Include a compact ASCII flow diagram (`-->`, `+--`, `+->`) in the docstring of multi-stage workflows, state-driver loops, turn-submission loops, cross-process handshakes, and session startup/stop/delete routines:
 
 ```python
 async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:

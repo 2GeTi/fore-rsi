@@ -742,11 +742,14 @@ class BaseWorkflow(ABC):
             if callable(observe_prompt):
                 trace = matched.active_prompt_trace
                 if trace is not None and (
-                    trace.latest_prompt_tokens > 0 or trace.compaction_events > 0
+                    trace.latest_prompt_tokens > 0
+                    or trace.compaction_events > 0
+                    or trace.call_count > 0
                 ):
                     observe_prompt(
                         trace.latest_prompt_tokens,
                         compaction_events=trace.compaction_events,
+                        call_count=trace.call_count,
                         conversation_key=trace.conversation_key,
                     )
                 elif trace is None:
@@ -851,12 +854,15 @@ class BaseWorkflow(ABC):
             trace = matched.active_prompt_trace if matched is not None else None
             self.seed_runtime_model_from_usage(agent, trace)
             if trace is not None and (
-                trace.latest_prompt_tokens > 0 or trace.compaction_events > 0
+                trace.latest_prompt_tokens > 0
+                or trace.compaction_events > 0
+                or trace.call_count > 0
             ):
                 agent.seed_active_prompt_trace(
                     latest_prompt_tokens=trace.latest_prompt_tokens,
                     peak_prompt_tokens=trace.peak_prompt_tokens,
                     compaction_events=trace.compaction_events,
+                    call_count=trace.call_count,
                     conversation_key=trace.conversation_key,
                 )
 

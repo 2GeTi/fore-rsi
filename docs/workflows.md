@@ -22,7 +22,7 @@ Each built-in workflow documents its own roles, directory conventions, and exten
 | Workflow | `rsi-default` | Diagnoses real task runs and evolves a workflow directory live | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
 | Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
-| Sidecar | `sidecar-watchdog` | Nudges stalled teammates and stages safe fixes to shared session files | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
+| Sidecar | `sidecar-watchdog` | Wakes on physical anomalies to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
 | Sidecar | `sidecar-knowledge` | Turns papers, repos, and past runs into `knowledge_base/` articles | [sidecar/knowledge/README.md](../src/forersi/workflows/sidecar/knowledge/README.md) |
 
 ## How a workflow runs

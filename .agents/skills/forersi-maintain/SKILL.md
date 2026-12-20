@@ -10,7 +10,7 @@ Work fast, accurately, and steadily as ForeRSI's owner. Batch independent reads,
 ## Three Layers and Reusable Sidecars
 
 - Three layers: Task layer (`task-default`, `task-inference`, `--workflow <dir>`) solves concrete tasks; Workflow layer (`rsi-default`) evolves reusable workflow `.py`/`.j2` packages on real runs and owns `.workflow-switch`; Infrastructure layer (this skill + `forersi-maintain`) evolves ForeRSI's runtimes, terminal, built-in workflows, and docs.
-- Reusable `sidecar-*` (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`): usable via `subworkflows/`, `run_subworkflow`, or `--workflow sidecar-*` (with `--reference`, or offline for `sidecar-knowledge`). Watchdog repairs one session's live state (`nudges`, pool fixes, staged `shared/` and `<session>/knowledge_base/`) without editing workflow source; Workflow layer edits workflow code.
+- Reusable `sidecar-*` (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`): usable via `subworkflows/`, `run_subworkflow`, or `--workflow sidecar-*` (with `--reference`, or offline for `sidecar-knowledge`). Watchdog acts as an anomaly-triggered principle and Level-0 work-logic circuit breaker on a single session (`kick_and_respawn`, `preempt_and_steer`, pool measurement repairs) without editing workflow source or ghostwriting `shared/` / `knowledge_base/`; Workflow layer edits workflow code.
 
 ## References (Read When Relevant)
 

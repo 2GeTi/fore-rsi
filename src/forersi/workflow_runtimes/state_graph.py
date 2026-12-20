@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Declarative multi-branch small-step state graph primitives shared across ForeRSI workflows.
+
+Every stateful execution loop (`Explorer`, `Experimenter`, `Supervisor`, `Auditor`) declares its
+entire control flow in one immutable `StateGraph` table mapping each `StepState` to:
+  1. One dedicated Jinja2 prompt template (`None` for zero-token host wait states);
+  2. The exact set of strong-typed MCP exit tools allowed to complete that small step;
+  3. The exact set of allowed outgoing states (`allowed_next`) that the agent or causal outcome may
+     choose next.
+
+Keeping each step small, single-purpose, and explicitly branched prevents goal-shortcutting in
+free-form mega-turns while giving agents full autonomy to route into primary literature study,
+stepping-stone decoupling, fast screening probes, or full evaluation as empirical evidence demands.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+
+from forersi.workflow_runtimes.base_agent import ExpectedToolCalls
+
+__all__ = [
+    "StateGraph",
+    "StateTransitionError",
+    "StepSpec",
+    "TransitionRecord",
+]
+
+
+class StateTransitionError(ValueError):
+    """Raised when a workflow driver or tool attempts an undeclared state transition."""
+
+
+@dataclass(frozen=True, slots=True)
+class StepSpec[StateT: StrEnum]:
+    """Complete declarative contract for one focused small-step cognitive state."""
+
+    state: StateT
+    purpose: str
+    template: str | None
+    exit_tools: frozenset[str]
+    allowed_next: frozenset[StateT]
+    require_all_exit_tools: bool = False
+
+    def expected_tool_calls(self, *, step_name: str | None = None) -> ExpectedToolCalls:
+        """Build the `ExpectedToolCalls` gate enforcing this step's single-purpose exit contract."""
+        if not self.exit_tools:
+            raise ValueError(f"Wait/host state {self.state!r} does not issue LLM tool calls.")
+        return ExpectedToolCalls(
+            step=step_name or str(self.state),
+            tools=self.exit_tools,
+            require_all=self.require_all_exit_tools,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TransitionRecord[StateT: StrEnum]:
+    """Immutable audit entry recording one validated state transition."""
+
+    previous_state: StateT
+    next_state: StateT
+    trigger: str
+
+
+class StateGraph[StateT: StrEnum]:
+    """Immutable, self-verifying multi-branch small-step state transition table."""
+
+    def __init__(
+        self,
+        name: str,
+        specs: Mapping[StateT, StepSpec[StateT]] | tuple[StepSpec[StateT], ...],
+        *,
+        reset_origins: frozenset[StateT],
+    ) -> None:
+        """Validate graph completeness, referential integrity, and clean reset origins."""
+        table: dict[StateT, StepSpec[StateT]] = (
+            dict(specs) if isinstance(specs, Mapping) else {spec.state: spec for spec in specs}
+        )
+        if not table:
+            raise ValueError(f"StateGraph {name!r} cannot be empty.")
+        for state_key, spec in table.items():
+            if state_key != spec.state:
+                raise ValueError(
+                    f"StateGraph {name!r} key {state_key!r} mismatches spec.state {spec.state!r}."
+                )
+            unknown_targets = spec.allowed_next - table.keys()
+            if unknown_targets:
+                raise ValueError(
+                    f"StateGraph {name!r} state {state_key!r} references undefined targets: "
+                    f"{sorted(str(t) for t in unknown_targets)}"
+                )
+            if spec.template is not None and not spec.exit_tools:
+                raise ValueError(
+                    f"StateGraph {name!r} LLM state {state_key!r} must declare at least one exit tool."
+                )
+        unknown_origins = reset_origins - table.keys()
+        if not reset_origins or unknown_origins:
+            raise ValueError(
+                f"StateGraph {name!r} reset_origins must be non-empty and defined in table: "
+                f"{sorted(str(o) for o in unknown_origins)}"
+            )
+        self.name = name
+        self.specs: dict[StateT, StepSpec[StateT]] = table
+        self.reset_origins: frozenset[StateT] = reset_origins
+
+    def get(self, state: StateT) -> StepSpec[StateT]:
+        """Return the `StepSpec` for `state`."""
+        try:
+            return self.specs[state]
+        except KeyError as error:
+            raise StateTransitionError(
+                f"Unknown state {state!r} in StateGraph {self.name!r}."
+            ) from error
+
+    def validate_transition(
+        self,
+        current: StateT,
+        target: StateT,
+        *,
+        trigger: str = "step_exit",
+        is_kick_reset: bool = False,
+    ) -> TransitionRecord[StateT]:
+        """Verify `current -> target` is declared (or targets a valid `reset_origins` on kick reset)."""
+        current_spec = self.get(current)
+        self.get(target)
+        if is_kick_reset:
+            if target not in self.reset_origins:
+                allowed = ", ".join(sorted(str(s) for s in self.reset_origins))
+                raise StateTransitionError(
+                    f"Kick reset in {self.name!r} must target a clean origin ({allowed}), got {target!r}."
+                )
+            return TransitionRecord(previous_state=current, next_state=target, trigger=trigger)
+        if target not in current_spec.allowed_next:
+            allowed = ", ".join(sorted(str(s) for s in current_spec.allowed_next))
+            raise StateTransitionError(
+                f"Illegal transition {current!r} -> {target!r} via {trigger!r} in {self.name!r} "
+                f"(allowed outgoing branches: {allowed})."
+            )
+        return TransitionRecord(previous_state=current, next_state=target, trigger=trigger)

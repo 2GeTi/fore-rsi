@@ -484,6 +484,34 @@ def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -
             prompt_tokens=input_tokens + cache_read + cache_write,
         )
         return
+    if rec_type == "CHECKPOINT":
+        checkpoint_key = (
+            "checkpoint",
+            parsed.get("step_index", ledger.line_index),
+            parsed.get("created_at", ledger.line_index),
+        )
+        model_str = (
+            str(parsed["model"])
+            if isinstance(parsed.get("model"), str)
+            else ledger.current_model
+        )
+        input_tokens = int_field(parsed, "input_tokens")
+        cache_read = int_field(parsed, "cache_read_tokens")
+        cache_write = int_field(parsed, "cache_write_tokens")
+        output_tokens = int_field(parsed, "output_tokens")
+        if input_tokens + cache_read + cache_write + output_tokens > 0:
+            ledger.upsert_call(
+                checkpoint_key,
+                model_str,
+                input_tokens=input_tokens,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                output_tokens=output_tokens,
+                prompt_tokens=0,
+                track_root_model=False,
+            )
+        ledger.prompt_tracker.record_compaction(checkpoint_key)
+        return
     if (
         rec_type == "GENERIC"
         and isinstance(content := parsed.get("content"), str)

@@ -15,15 +15,22 @@ Modeled on `pytest/testing/conftest.py` and `pydantic/tests/conftest.py`:
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import io
+import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import psutil
@@ -37,6 +44,8 @@ __all__ = [
     "ForersiSandbox",
     "reap_sandbox_processes",
     "wait_until_async",
+    "write_cli_launcher",
+    "write_windows_cli_exe",
 ]
 
 SANDBOX_ID_ENV = "FORERSI_TEST_SANDBOX_ID"
@@ -93,6 +102,125 @@ async def wait_until_async(
         if time.monotonic() >= deadline:
             raise TimeoutError(f"Timed out after {timeout:.1f}s waiting for {description}.")
         await asyncio.sleep(interval)
+
+
+def write_cli_launcher(
+    target: Path,
+    script_path: Path,
+    subcommand: str | None = None,
+) -> Path:
+    """Create a direct `#!` script (POSIX) or native `.exe` wrapper (Windows) for subprocess tests."""
+    argv_prefix = (
+        f"[{json.dumps(str(script_path))}, {json.dumps(subcommand)}, *sys.argv[1:]]"
+        if subcommand is not None
+        else f"[{json.dumps(str(script_path))}, *sys.argv[1:]]"
+    )
+    entry_source = (
+        "import runpy, sys\n"
+        f"sys.path.insert(0, {json.dumps(str(script_path.parents[1]))})\n"
+        f"sys.argv = {argv_prefix}\n"
+        f"runpy.run_path({json.dumps(str(script_path))}, run_name='__main__')\n"
+    )
+    if sys.platform == "win32":
+        exe_target = target.with_suffix(".exe")
+        if write_windows_cli_exe(exe_target, entry_source):
+            return exe_target
+        cmd_target = target.with_suffix(".cmd")
+        sub_arg = f"{subcommand} " if subcommand is not None else ""
+        cmd_target.write_text(
+            f'@echo off\r\n"{sys.executable}" -u "{script_path}" {sub_arg}%*\r\n',
+            encoding="utf-8",
+        )
+        return cmd_target
+    target.write_text(f"#!{sys.executable}\n{entry_source}", encoding="utf-8")
+    target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return target
+
+
+def write_windows_cli_exe(exe_target: Path, entry_source: str) -> bool:
+    """Materialize a native Win32 console `.exe` launcher avoiding `cmd.exe` `%*` newline splitting."""
+    if sys.platform != "win32":
+        return False
+    scripts_dir = Path(sys.executable).parent
+    stub_exe = next(
+        (
+            candidate
+            for name in ("forersi.exe", "pytest.exe", "fore-rsi.exe")
+            if (candidate := scripts_dir / name).is_file()
+        ),
+        None,
+    )
+    if stub_exe is None:
+        return False
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("__main__.py", entry_source.encode("utf-8"))
+    zip_payload = zip_buffer.getvalue()
+    python_path_bytes = str(Path(sys.executable).resolve()).encode("utf-8")
+
+    from ctypes import wintypes
+
+    kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LoadLibraryExW.argtypes = (wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD)
+    kernel32.LoadLibraryExW.restype = wintypes.HMODULE
+    kernel32.FindResourceW.argtypes = (wintypes.HMODULE, wintypes.LPCWSTR, ctypes.c_void_p)
+    kernel32.FindResourceW.restype = wintypes.HRSRC
+    kernel32.FreeLibrary.argtypes = (wintypes.HMODULE,)
+    kernel32.FreeLibrary.restype = wintypes.BOOL
+    kernel32.BeginUpdateResourceW.argtypes = (wintypes.LPCWSTR, wintypes.BOOL)
+    kernel32.BeginUpdateResourceW.restype = wintypes.HANDLE
+    kernel32.UpdateResourceW.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+        wintypes.WORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    )
+    kernel32.UpdateResourceW.restype = wintypes.BOOL
+    kernel32.EndUpdateResourceW.argtypes = (wintypes.HANDLE, wintypes.BOOL)
+    kernel32.EndUpdateResourceW.restype = wintypes.BOOL
+
+    rt_rcdata = ctypes.c_void_p(10)
+    shutil.copyfile(stub_exe, exe_target)
+    module = kernel32.LoadLibraryExW(str(exe_target), None, 0x00000002)
+    is_uv_trampoline = False
+    if module:
+        try:
+            is_uv_trampoline = bool(kernel32.FindResourceW(module, "UV_TRAMPOLINE_KIND", rt_rcdata))
+        finally:
+            kernel32.FreeLibrary(module)
+
+    if is_uv_trampoline:
+        update = kernel32.BeginUpdateResourceW(str(exe_target), False)
+        if not update:
+            exe_target.unlink(missing_ok=True)
+            return False
+        kind_buf = ctypes.create_string_buffer(b"\x01", 1)
+        py_buf = ctypes.create_string_buffer(python_path_bytes, len(python_path_bytes))
+        empty_buf = ctypes.create_string_buffer(b"\x00", 1)
+        ok = bool(
+            kernel32.UpdateResourceW(update, rt_rcdata, "UV_TRAMPOLINE_KIND", 0, kind_buf, 1)
+            and kernel32.UpdateResourceW(
+                update, rt_rcdata, "UV_PYTHON_PATH", 0, py_buf, len(python_path_bytes)
+            )
+            and kernel32.UpdateResourceW(update, rt_rcdata, "UV_SCRIPT_DATA", 0, empty_buf, 1)
+        )
+        if not kernel32.EndUpdateResourceW(update, not ok) or not ok:
+            exe_target.unlink(missing_ok=True)
+            return False
+        with exe_target.open("ab") as handle:
+            handle.write(zip_payload)
+        return True
+
+    raw = stub_exe.read_bytes()
+    pk_idx = raw.find(b"PK\x03\x04")
+    shebang_idx = raw.rfind(b"#!", 0, pk_idx) if pk_idx != -1 else -1
+    pe_stub = raw[:shebang_idx].rstrip(b"\r\n") if shebang_idx != -1 else raw
+    shebang = f'\r\n#!"{Path(sys.executable).resolve()}"\r\n'.encode()
+    exe_target.write_bytes(pe_stub + shebang + zip_payload)
+    return True
 
 
 def reap_sandbox_processes(sandbox_id: str) -> None:

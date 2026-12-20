@@ -1284,24 +1284,22 @@ def build_agent_team_snapshot(
                 if not isinstance(entry, Mapping):
                     continue
                 ex = str(entry.get("explorer_name") or "")
+                if not ex or entry.get("dormant") is True:
+                    continue
                 awaiting_id = (
                     str(entry["awaiting_experiment_id"])
                     if entry.get("awaiting_experiment_id") is not None
                     else None
                 )
-                stage = (
-                    "await_experiment"
-                    if awaiting_id is not None
-                    else (str(entry.get("stage") or "") or None)
-                )
+                raw_stage = str(entry.get("step_state") or entry.get("stage") or "") or None
+                stage = "await_experiment" if awaiting_id is not None else raw_stage
                 item_id = (
                     awaiting_id
                     if awaiting_id is not None
                     else (str(entry["item_id"]) if entry.get("item_id") is not None else None)
                 )
-                if ex:
-                    slot_meta[ex] = (stage, item_id)
-                    saved_members["explorers", ex] = ("Explorer", "paused")
+                slot_meta[ex] = (stage, item_id)
+                saved_members["explorers", ex] = ("Explorer", "paused")
         if isinstance(ready_list := raw_checkpoint.get("pending_conclusion_items"), list):
             for raw_id in ready_list:
                 if raw_id is not None and str(raw_id) and str(raw_id) not in pending_conclusion_ids:

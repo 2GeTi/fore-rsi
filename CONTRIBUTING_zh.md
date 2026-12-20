@@ -39,7 +39,7 @@ uv tool install --python 3.13 --reinstall -e .
 | `src/forersi/ui/tui/`、`src/forersi/ui/web/` | 终端工作区管理、只读的 Textual `Work progress` 进展查看界面及同级只读 Web 前端包。 |
 | `src/forersi/utils/` | 分层 Jinja2 提示词渲染（`prompt_renderer.py`）、原子文件写入与跨平台进程工具。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游 crate，不放业务逻辑）。 |
-| `tests/` | 契约测试与零外部费用的工作流风洞端到端模拟套件（`pytest`）。 |
+| `tests/` | 隔离沙盒契约与子进程生命周期测试套件（`pytest`）。 |
 | `docs/`、`tasks/` | 成对维护的中英文用户手册、开发规范与可运行示例任务。 |
 
 ## 代码与文档约定

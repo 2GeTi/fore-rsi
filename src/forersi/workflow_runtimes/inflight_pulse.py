@@ -101,6 +101,7 @@ class MemberInFlightPulse:
     active_cost_usd: float = 0.0
     latest_prompt_tokens: int = 0
     compaction_events: int = 0
+    call_count: int = 0
     tool_calls_total: int = 0
     read_calls: int = 0
     write_calls: int = 0
@@ -160,6 +161,7 @@ class MemberWakeWatermark:
 
     transcript_path: str = ""
     compaction_events: int = 0
+    degraded_compaction_alerted: bool = False
     error_streak_watermark: int = 0
     unprobed_writes_watermark: int = 0
     unprobed_lines_watermark: int = 0
@@ -265,6 +267,7 @@ class InFlightPulseMonitor:
                     compaction_events=(
                         prompt_trace.compaction_events if prompt_trace is not None else 0
                     ),
+                    call_count=prompt_trace.call_count if prompt_trace is not None else 0,
                     tool_calls_total=cursor.tool_calls_total if cursor is not None else 0,
                     read_calls=cursor.read_calls if cursor is not None else 0,
                     write_calls=cursor.write_calls if cursor is not None else 0,
@@ -331,6 +334,22 @@ class InFlightPulseMonitor:
                     wm.compaction_events = pulse.compaction_events
                     signals.append(
                         f"inflight_compaction_detected({pulse.member},compactions={pulse.compaction_events})"
+                    )
+                if (
+                    not wm.degraded_compaction_alerted
+                    and pulse.compaction_events >= 2
+                    and (
+                        pulse.active_tokens >= 80_000
+                        or pulse.call_count >= 120
+                        or pulse.writes_since_last_exec >= 3
+                        or pulse.tool_error_count >= 2
+                    )
+                ):
+                    wm.degraded_compaction_alerted = True
+                    signals.append(
+                        f"inflight_multi_compaction_degradation({pulse.member},"
+                        f"compactions={pulse.compaction_events},calls={pulse.call_count},"
+                        f"tokens={pulse.active_tokens})"
                     )
 
                 streak = max(

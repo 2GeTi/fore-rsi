@@ -50,11 +50,18 @@ async def submit_task(
 
 async def steer_curator(
     note: RequiredText,
+    interpreted_intent: str | None = None,
+    expanded_checks: list[str] | None = None,
     *,
     workflow: SidecarKnowledgeWorkflow,
 ) -> dict[str, str]:
     """Deliver an immediate operator steering instruction or topic priority update to Curator."""
-    return await steer_lead_member_tool(note, workflow=workflow)
+    return await steer_lead_member_tool(
+        note,
+        interpreted_intent=interpreted_intent,
+        expanded_checks=expanded_checks,
+        workflow=workflow,
+    )
 
 
 async def resume_workflow(*, workflow: SidecarKnowledgeWorkflow) -> dict[str, object]:

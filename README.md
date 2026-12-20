@@ -198,7 +198,7 @@ Five built-in roles divide that work:
 | Explorer | Exploration pool | Researches prior runs, implements one hypothesis per branch, and concludes branches from measured results |
 | Checker | Blind verification | Independently checks baselines, code edits, evaluation parity, and completion criteria in a fresh context |
 | Experimenter | Experiment pool | Manages shared hardware slots, screens queued branches, runs evaluations, and confirms cleanup |
-| Watchdog | Session oversight | Audits raw trajectories and consistency, nudges teammates, stages fixes to shared scripts, and curates session knowledge |
+| Watchdog | Session oversight | Wakes on physical progress anomalies to audit raw diffs and exit codes, preempt-steers healthy slots, resets poisoned turns with clean Turn-1 briefings, and repairs invalid pool records |
 
 ### Built-in workflows and sidecars
 
