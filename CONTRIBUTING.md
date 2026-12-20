@@ -39,6 +39,7 @@ For prebuilt wheels or virtual-environment `pip install -e .` instructions, see 
 | `src/forersi/ui/tui/`, `src/forersi/ui/web/` | Terminal workspace management, the read-only Textual `Work progress` viewer, and the sibling read-only Web frontend package. |
 | `src/forersi/utils/` | Layered Jinja2 prompt rendering (`prompt_renderer.py`), atomic file writes, and cross-platform process utilities. |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` holds upstream crates without ForeRSI business logic). |
+| `tests/` | Contract tests and zero-cost wind-tunnel lifecycle simulations (`pytest`). |
 | `docs/`, `tasks/` | Paired English and Chinese user guides, contributor references, and runnable task templates. |
 
 ## Code and documentation conventions
@@ -68,7 +69,7 @@ Before opening or updating a pull request, run the full local verification scrip
 uv run --no-sync python scripts/verify_local.py
 ```
 
-`verify_local.py` runs `pre-commit --all-files` (Ruff, three-OS type checks, repository hygiene, and three-OS Rust clippy when `terminal/` or packaging files change; pass `--full-terminal` to force). It then builds a wheel, validates package metadata with `twine check --strict`, runs `scripts/verify_e2e.py` in an isolated temporary sandbox (or offloads parallel runs via `--remote`), and removes temporary build directories. See [docs/ci-cd.md](docs/ci-cd.md) for pipeline details.
+`verify_local.py` runs `pre-commit --all-files` (Ruff, three-OS type checks, repository hygiene, and three-OS Rust clippy when `terminal/` or packaging files change; pass `--full-terminal` to force). It then builds a wheel, validates package metadata with `twine check --strict`, runs `pytest tests/` in an isolated temporary sandbox (or offloads parallel runs via `--remote`), and removes temporary build directories. See [docs/ci-cd.md](docs/ci-cd.md) for pipeline details.
 
 ## Building distributions
 

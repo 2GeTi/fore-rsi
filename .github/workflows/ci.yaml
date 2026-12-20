@@ -105,7 +105,7 @@ jobs:
             SKIP=forersi-terminal-format,forersi-terminal-clippy uvx pre-commit run --all-files --show-diff-on-failure
           fi
 
-      - name: Build wheel and run clean-room E2E
+      - name: Build wheel and run clean-room pytest suite
         if: steps.changes.outputs.e2e == 'true'
         run: |
           set -euo pipefail
@@ -113,5 +113,5 @@ jobs:
           uvx twine check --strict dist/*
           WHEEL=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
           cd "$RUNNER_TEMP"
-          uv run --isolated --no-project --python 3.13 --with "$WHEEL" \
-            python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py"
+          uv run --isolated --no-project --python 3.13 --with "$WHEEL" --with pytest --with pytest-asyncio \
+            pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -o cache_dir="$RUNNER_TEMP/pytest_cache" "$GITHUB_WORKSPACE/tests"

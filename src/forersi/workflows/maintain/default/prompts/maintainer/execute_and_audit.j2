@@ -16,7 +16,7 @@ Pre-edit cross-family Socratic challenge (resolve before editing):
 
 Actions:
 - Allocate or reuse an isolated Git worktree via `{{ create_tool }}` and implement the clean blank-slate change (or inspect the PR in `review_pr` mode), deleting every superseded path in one cut.
-- Read every modified and owning module end to end, run repo-wide `rg` to subtract dead helpers, stale `__all__` exports, and retired prose, and verify symmetric surfaces (`run`/`attach`/`standby`/`resume`, 4 harnesses, 3 OSes, packaging, EN/ZH docs) while keeping `scripts/verify_e2e.py` compact.
+- Read every modified and owning module end to end, run repo-wide `rg` to subtract dead helpers, stale `__all__` exports, and retired prose, and verify symmetric surfaces (`run`/`attach`/`standby`/`resume`, 4 harnesses, 3 OSes, packaging, EN/ZH docs) while keeping `tests/` compact.
 - If primary evidence proves a zero-code closure in `evolve` mode (zero Git diff needed), attach either an executed non-trivial `zero_code_repro_command` (present in `commands_executed`) or an existing primary `<file>:<line_or_timestamp>` in `zero_code_disproof_log_evidence`.
 - Run `uv run --no-sync python scripts/verify_local.py`, record executed checks in `commands_executed`, and never run `git push` or `gh pr` when `allow_remote_pr_actions` is `false`.
 

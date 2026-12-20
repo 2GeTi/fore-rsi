@@ -200,7 +200,7 @@ def run_full_local_verification(
           +-- explicit --remote unreachable     --> fail immediately (exit code 1)
           +-> local or offline fallback         --> ensure_worktree_dependencies_installed
                                                     --> acquire_global_verify_lock (/tmp/forersi-verify-local.lock)
-                                                    --> pre-commit + clean-room wheel + twine + verify_e2e.py
+                                                    --> pre-commit + clean-room wheel + twine + pytest tests/
                                                     --> cleanup_temporary_build_dirs + clean-tree check
     """
     resolved_root = repository_root.expanduser().resolve()
@@ -286,7 +286,9 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
 
     violations: list[str] = []
     python_and_template_targets = [
-        target for rel in ("src/forersi", "scripts") if (target := (resolved_root / rel)).exists()
+        target
+        for rel in ("src/forersi", "scripts", "tests")
+        if (target := (resolved_root / rel)).exists()
     ]
     hygiene_report = check_workflow_hygiene(
         resolved_root,
@@ -318,6 +320,7 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
     scan_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("src/forersi", (".py",)),
         ("scripts", (".py",)),
+        ("tests", (".py",)),
         ("docs", (".md",)),
         ("src/forersi/workflows/principles", (".md",)),
         ("terminal/src/client/shell/sidebar_fore_rsi", (".rs",)),
@@ -592,7 +595,7 @@ def resolve_and_prepare_remote_root(
     remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
     quoted_root = shlex.quote(normalized_root)
     prepare_script = (
-        "set -euo pipefail; "
+        "set -eu; "
         f"mkdir -p {shlex.quote(remote_workspace)} "
         f"{shlex.quote(normalized_root + '/dev-workspaces/forersi-verify')} "
         f"{shlex.quote(normalized_root + '/.cache_home/forersi/worktree-build/' + slug + '/cargo-target')} "
@@ -766,6 +769,17 @@ for root, dirs, files in os.walk(".", topdown=True):
         rel = f"{{rel_root}}/{{name}}" if rel_root else name
         if rel not in keep:
             Path(rel).unlink(missing_ok=True)
+for root, dirs, _ in os.walk(".", topdown=False):
+    if root in ("./.git", "./.venv") or root.startswith(("./.git/", "./.venv/")):
+        continue
+    for d in dirs:
+        if root == "." and d in (".git", ".venv"):
+            continue
+        dp = Path(root) / d
+        try:
+            dp.rmdir()
+        except OSError:
+            pass
 '
 fi
 if [ ! -d .git ]; then
@@ -1188,8 +1202,9 @@ def run_wheel_and_e2e_steps(
             env=verify_env,
         ):
             return False
+        pytest_cache = dist_dir / "pytest-cache"
         return run_step(
-            "verify-e2e",
+            "pytest-suite",
             (
                 "uv",
                 "run",
@@ -1201,9 +1216,16 @@ def run_wheel_and_e2e_steps(
                 "3.13",
                 "--with",
                 str(wheels[0].resolve()),
-                "python",
-                "-P",
-                str((resolved_root / "scripts" / "verify_e2e.py").resolve()),
+                "--with",
+                "pytest",
+                "--with",
+                "pytest-asyncio",
+                "pytest",
+                "-c",
+                str((resolved_root / "pyproject.toml").resolve()),
+                "-o",
+                f"cache_dir={pytest_cache}",
+                str((resolved_root / "tests").resolve()),
             ),
             cwd=Path(tempfile.gettempdir()),
             env=verify_env,

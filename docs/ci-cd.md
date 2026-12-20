@@ -15,20 +15,19 @@ ForeRSI tests what users actually install. Every CI and release run builds a rea
 - Real processes, zero mocks, zero API spend: automated tests run against real SQLite files, local sockets, and terminal daemons, and never call external paid LLM endpoints.
 - Test the built wheel outside the repo: editable installs (`-e .`) read straight from the Git checkout and can hide missing `package-data` files, so CI installs the built `.whl` into an isolated directory before running tests.
 
-## End-to-end verification (`verify_e2e.py`)
+## Pytest suite and wind-tunnel simulation (`tests/`)
 
-Run the end-to-end suite locally with:
+Run the full test suite locally with:
 
 ```bash
-uv run --no-sync python scripts/verify_e2e.py
+uv run pytest tests/
 ```
 
-On startup, `verify_e2e.py` re-executes inside a disposable OS sandbox with isolated home directories and a minimal `PATH` so local sessions, SQLite bindings, and global developer CLIs cannot leak in. It then runs four stages in sequence:
+Each test runs inside a short-path disposable OS sandbox (`tests/conftest.py`) with isolated home and XDG state directories so local sessions, SQLite bindings, and developer configs remain untouched. Fast in-process contract tests run first, followed by `@pytest.mark.e2e` wind-tunnel simulations that place local `pi` and `claude` CLI executables at the outer OS subprocess boundary to drive unmodified production workflows:
 
-1. CLI and discovery: checks `forersi --version` and CLI aliases, piped UTF-8 help output, and invalid-flag exit code `2`. It also verifies AST discovery of every built-in workflow under `src/forersi/workflows/` and all agent runtime adapters.
-2. Terminal startup: starts a detached `forersi-terminal` server, records `sessions.sqlite3`, and mounts the Work progress pane.
-3. Workflow runtime, MCP, and reporting: runs a deterministic `BaseWorkflow`, calls loopback MCP tools over `tool_stdio.py`, and verifies transactional rollback on invalid submissions. It then writes metrics and Watchdog reports, generates `report.md` and PNG charts, and renders `WorkProgressApp` off-screen.
-4. Teardown and cache preservation: runs `forersi stop` and `forersi delete` after listing sessions, verifying that the terminal daemon, session directory, stale Git worktrees, and SQLite bindings are removed while `--cache-dir` assets remain intact.
+1. CLI, stores, and runtime contracts: checks `forersi --version` and CLI aliases, invalid-flag exit code `2`, built-in workflow discovery, loopback MCP tool calls, `ExplorationPool` SQLite and Git snapshot lineage, relocation rebasing, `--ssh` delta batching, and headless `WorkProgressApp` rendering.
+2. Multi-role `task-default` wind-tunnel lifecycle: launches detached `forersi-terminal` workspaces and runs `TaskDefaultWorkflow`, `SidecarCheckerWorkflow`, and `SidecarWatchdogWorkflow` across concurrent Explorers and Experimenters, covering hardware unit leases, directory-isolated multi-account quota failover, clean turn-boundary context rotation, cross-family blind `Checker` rejection and promotion, Watchdog `knowledge_base/` updates, and `report.md` plus progress charts.
+3. Pause, resume, `--reference`, and `rsi-default` hot switch: exercises `forersi stop`, `forersi resume`, `--reference` frontier adoption, `RsiDefaultWorkflow` live `.workflow-switch` promotion, sub-millisecond faulted-overlay rollback, and `forersi delete` teardown.
 
 ## Continuous integration (`ci.yaml`)
 
@@ -42,7 +41,7 @@ pull_request / push (main)
   --> [skipped when only Markdown docs, non-packaged tasks/*.md, or site/ changed]
         uv build --wheel --> twine check --strict
           --> clean-room `uv run --isolated --no-project --with dist/*.whl`
-              running `python -P scripts/verify_e2e.py`
+              running `pytest tests/`
 ```
 
 Pushing a new commit to the same branch cancels older in-flight runs (`cancel-in-progress: true`), and Zig plus Cargo caches stay warm on the single Linux runner.
@@ -57,11 +56,11 @@ Pushing a new commit to the same branch cancels older in-flight runs (`cancel-in
 git tag `vX.Y.Z` on `main` (or `workflow_dispatch` dry-run)
   |
   +-- sdist          --> verify tag == `pyproject.toml` --> `uv build --sdist`
-                         --> clean-room rebuild & `verify_e2e.py`
+                         --> clean-room rebuild & `pytest tests/`
   +-- linux-wheels   --> `manylinux_2_28` (`x86_64`, `aarch64`) + `auditwheel`
-                         --> clean-room `verify_e2e.py`
+                         --> clean-room `pytest tests/`
   +-- native-wheels  --> `macos-15` (arm64/x86_64), `windows-latest` (x86_64)
-                         --> clean-room `verify_e2e.py`
+                         --> clean-room `pytest tests/`
   |
   --> publish (`refs/tags/v*` push only, `cancel-in-progress: false`)
         verify 5 wheels + 1 sdist --> `SHA256SUMS` --> PyPI OIDC + GitHub Release

@@ -59,7 +59,7 @@ class WorkspaceChangeLedger:
     modified_files: int = 0
     ast_branch_delta: int = 0
     j2_bytes_delta: int = 0
-    verify_e2e_lines_delta: int = 0
+    tests_lines_delta: int = 0
 
     @property
     def has_code_or_doc_changes(self) -> bool:
@@ -76,7 +76,7 @@ class WorkspaceChangeLedger:
             f"Objective change ledger: net_lines={self.net_lines:+d} (+{self.added_lines}/-{self.deleted_lines}), "
             f"new_files={self.new_files}, deleted_files={self.deleted_files}, "
             f"ast_branch_delta={self.ast_branch_delta:+d}, j2_bytes_delta={j2_note}, "
-            f"verify_e2e_lines_delta={self.verify_e2e_lines_delta:+d}"
+            f"tests_lines_delta={self.tests_lines_delta:+d}"
         )
 
 
@@ -87,7 +87,7 @@ def compute_workspace_change_ledger(
     git_base: str | None = None,
     effective_j2_delta_bytes: int | None = None,
 ) -> WorkspaceChangeLedger:
-    """Compute whole-workspace line, new-file, AST-branch, `.j2`-byte, and E2E-line deltas."""
+    """Compute whole-workspace line, new-file, AST-branch, `.j2`-byte, and test-line deltas."""
     if candidate_directory is None or not candidate_directory.is_dir():
         return WorkspaceChangeLedger()
     candidate_root = candidate_directory.expanduser().resolve()
@@ -106,7 +106,7 @@ def compute_workspace_change_ledger(
         if dirty_base and base_root is not None
         else collect_changed_git_snapshots(candidate_root, git_base)
     )
-    return diff_file_maps(*snapshots, effective_j2_delta_bytes, track_verify_e2e=True)
+    return diff_file_maps(*snapshots, effective_j2_delta_bytes, track_tests=True)
 
 
 def resolve_effective_jinja_template(
@@ -308,10 +308,10 @@ def diff_file_maps(
     candidate_files: dict[str, bytes],
     effective_j2_delta_bytes: int | None,
     *,
-    track_verify_e2e: bool = False,
+    track_tests: bool = False,
 ) -> WorkspaceChangeLedger:
     """Compute binary-safe `WorkspaceChangeLedger` directly between two byte snapshots."""
-    added = deleted = new_files = deleted_files = modified = ast_delta = j2_delta = e2e_delta = 0
+    added = deleted = new_files = deleted_files = modified = ast_delta = j2_delta = tests_delta = 0
     for relative_path in sorted(set(candidate_files) | set(base_files)):
         old_raw, new_raw = base_files.get(relative_path), candidate_files.get(relative_path)
         if old_raw == new_raw:
@@ -333,15 +333,15 @@ def diff_file_maps(
                 added_count += (j2 - j1) if tag in ("replace", "insert") else 0
         added += added_count
         deleted += deleted_count
-        if track_verify_e2e and relative_path.replace("\\", "/") == "scripts/verify_e2e.py":
-            e2e_delta += added_count - deleted_count
+        if track_tests and relative_path.replace("\\", "/").startswith("tests/"):
+            tests_delta += added_count - deleted_count
         if relative_path.endswith(".py"):
             ast_delta += count_python_ast_branches(new_text) - count_python_ast_branches(old_text)
         elif relative_path.endswith(".j2"):
             j2_delta += len(new_raw or b"") - len(old_raw or b"")
     resolved_j2 = effective_j2_delta_bytes if effective_j2_delta_bytes is not None else j2_delta
     counts = (added, deleted, added - deleted, new_files, deleted_files, modified)
-    return WorkspaceChangeLedger(*counts, ast_delta, resolved_j2, e2e_delta)
+    return WorkspaceChangeLedger(*counts, ast_delta, resolved_j2, tests_delta)
 
 
 def count_python_ast_branches(source_text: str) -> int:

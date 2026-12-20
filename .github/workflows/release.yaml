@@ -85,8 +85,9 @@ jobs:
           uvx twine check --strict dist/*.tar.gz
           SDIST=$(ls "$GITHUB_WORKSPACE"/dist/*.tar.gz)
           cd "$RUNNER_TEMP"
-          uv run --isolated --no-project --python 3.13 --with "$SDIST" \
-            python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py" --expect-version "$VERSION"
+          FORERSI_EXPECT_VERSION="$VERSION" uv run --isolated --no-project --python 3.13 \
+            --with "$SDIST" --with pytest --with pytest-asyncio \
+            pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -o cache_dir="$RUNNER_TEMP/pytest_cache" "$GITHUB_WORKSPACE/tests"
 
       - uses: actions/upload-artifact@v6
         with:
@@ -150,8 +151,9 @@ jobs:
           auditwheel repair --plat "manylinux_2_28_${TARGET_ARCH}" raw-dist/*.whl -w dist
           WHEEL=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
           cd /tmp
-          uv run --isolated --no-project --python /opt/python/cp313-cp313/bin/python --with "$WHEEL" \
-            python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py" --expect-version "$VERSION"
+          FORERSI_EXPECT_VERSION="$VERSION" uv run --isolated --no-project \
+            --python /opt/python/cp313-cp313/bin/python --with "$WHEEL" --with pytest --with pytest-asyncio \
+            pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -o cache_dir=/tmp/pytest_cache "$GITHUB_WORKSPACE/tests"
 
       - uses: actions/upload-artifact@v6
         with:
@@ -231,8 +233,9 @@ jobs:
             exit 1
           fi
           cd "$RUNNER_TEMP"
-          uv run --isolated --no-project --python 3.13 --with "$WHEEL" \
-            python -P "$GITHUB_WORKSPACE/scripts/verify_e2e.py" --expect-version "$VERSION"
+          FORERSI_EXPECT_VERSION="$VERSION" uv run --isolated --no-project --python 3.13 \
+            --with "$WHEEL" --with pytest --with pytest-asyncio \
+            pytest -c "$GITHUB_WORKSPACE/pyproject.toml" -o cache_dir="$RUNNER_TEMP/pytest_cache" "$GITHUB_WORKSPACE/tests"
 
       - uses: actions/upload-artifact@v6
         with:

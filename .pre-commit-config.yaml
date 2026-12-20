@@ -33,7 +33,7 @@ repos:
     hooks:
       - id: forersi-python-syntax
         name: ForeRSI Python syntax
-        entry: uv run --no-sync python -I -m compileall -q src scripts terminal/scripts
+        entry: uv run --no-sync python -I -m compileall -q src scripts tests terminal/scripts
         language: system
         files: \.(py|pyi)$
         pass_filenames: false
@@ -42,18 +42,18 @@ repos:
         name: ForeRSI Ruff lint
         entry: uvx ruff check
         language: system
-        files: ^(src|scripts)/.*\.(py|pyi)$
+        files: ^(src|scripts|tests)/.*\.(py|pyi)$
 
       - id: forersi-ty
         name: ForeRSI ty static type check (macOS, Linux, Windows)
         entry: >-
           uv run --no-sync python -c 'import subprocess, sys;
-          subprocess.call([sys.executable, "-c", "import loguru, textual"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0
+          subprocess.call([sys.executable, "-c", "import loguru, textual, pytest"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0
           and subprocess.check_call(["uv", "sync", "--frozen", "--no-install-project", "--quiet"]);
           [(_ for _ in ()).throw(SystemExit(rc)) for plat in ("darwin", "linux", "win32")
           if (rc := subprocess.call(["uvx", "ty", "check", "--platform", plat, "--python", ".venv"]))]'
         language: system
-        files: ^(src/forersi/.*\.(py|pyi)|pyproject\.toml|\.pre-commit-config\.yaml)$
+        files: ^((src/forersi|tests)/.*\.(py|pyi)|pyproject\.toml|\.pre-commit-config\.yaml)$
         pass_filenames: false
 
       - id: forersi-repo-hygiene
@@ -64,7 +64,7 @@ repos:
           and subprocess.check_call(["uv", "sync", "--frozen", "--no-install-project", "--quiet"]);
           raise SystemExit(subprocess.call([sys.executable, "scripts/verify_local.py", "--hygiene-only"]))'
         language: system
-        files: ^(src/forersi/|scripts/|docs/|tasks/|terminal/src/client/shell/sidebar_fore_rsi/|terminal/src/app/workflow_panes\.rs$|AGENTS\.md$|\.pre-commit-config\.yaml$)
+        files: ^(src/forersi/|scripts/|tests/|docs/|tasks/|terminal/src/client/shell/sidebar_fore_rsi/|terminal/src/app/workflow_panes\.rs$|AGENTS\.md$|\.pre-commit-config\.yaml$)
         pass_filenames: false
 
       - id: forersi-terminal-format

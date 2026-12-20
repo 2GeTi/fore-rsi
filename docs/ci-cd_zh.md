@@ -15,20 +15,19 @@ ForeRSI 直接针对用户实际安装的发行包做自动化测试：每次 CI
 - 真实进程，零 Mock，零接口费用：测试直接跑在真实的 SQLite 数据库、本地套接字与终端服务进程上，不打假桩，也不在测试或 CI 中请求外部付费大模型接口。
 - 在仓库外验证构建产物：可编辑安装（`-e .`）直接读取源码目录，容易漏掉未写进 `package-data` 的资源文件；CI 统一先构建 `.whl`，再装进仓库外独立目录运行测试。
 
-## 端到端验证（`verify_e2e.py`）
+## Pytest 测试套件与风洞模拟（`tests/`）
 
-在本地运行端到端验证脚本：
+在本地运行完整测试套件：
 
 ```bash
-uv run --no-sync python scripts/verify_e2e.py
+uv run pytest tests/
 ```
 
-脚本启动后先切入短路径临时沙盒，隔离用户主目录与 `PATH`，避免碰乱本机在跑会话或受全局环境变量影响，随后按顺序检查四个阶段：
+每项测试都在短路径临时系统沙盒（`tests/conftest.py`）中执行，独立隔离用户主目录与 XDG 状态目录，不会影响本机在跑会话或个人配置。套件先跑内存级契约测试，再通过最外层本地 CLI 可执行程序（`pi` 与 `claude`）驱动未经修改的内置生产工作流完成 `@pytest.mark.e2e` 端到端风洞模拟：
 
-1. CLI 与组件发现：核对 `forersi --version` 与命令别名、管道模式 UTF-8 帮助输出及非法参数退出码 `2`。同时检查 `src/forersi/workflows/` 下全部内置工作流的自动发现与所有 Agent 后端适配器。
-2. 终端工作区启动：启动后台 `forersi-terminal` 服务，写入 `sessions.sqlite3` 并挂载 Work progress 窗格。
-3. 工作流运行时、MCP 与报告：运行确定性 `BaseWorkflow`，经 `tool_stdio.py` 发起真实本地 MCP 调用，并检查非法提交时的事务回退。随后写入指标与巡检记录，生成 `report.md` 与 PNG 趋势图，离屏渲染 `WorkProgressApp`。
-4. 停止清理与缓存保留：查询会话列表后依次执行 `forersi stop` 与 `forersi delete`，确认终端服务进程、会话目录、失效 Git 工作树及 SQLite 绑定均已清理，同时完整保留 `--cache-dir` 下的共享缓存。
+1. CLI、存储与运行时契约：检查 `forersi --version` 与命令别名、非法参数退出码 `2`、内置工作流发现、本地回环 MCP 调用、`ExplorationPool` SQLite 与 Git 快照谱系、目录迁移自动重定位、`--ssh` 增量同步，以及 `WorkProgressApp` 离屏渲染。
+2. `task-default` 多角色并发风洞流程：启动后台 `forersi-terminal` 服务并运行完整 `TaskDefaultWorkflow`、`SidecarCheckerWorkflow` 与 `SidecarWatchdogWorkflow`，覆盖多路 `Explorer` 与 `Experimenter` 并发、硬件单元租约、目录隔离多账号额度耗尽自动切换、回合边界干净上下文轮换、跨家族 `Checker` 盲审退回与晋升、`Watchdog` 更新 `knowledge_base/`，以及 `report.md` 与进展图表生成。
+3. 暂停恢复、`--reference` 继承与 `rsi-default` 在线切流：验证 `forersi stop`、`forersi resume`、`--reference` 前沿节点继承、`RsiDefaultWorkflow` 实时 `.workflow-switch` 演进、亚毫秒级故障自动回滚与 `forersi delete` 会话清理。
 
 ## 持续集成（`ci.yaml`）
 
@@ -42,7 +41,7 @@ pull_request / push (main)
   --> [仅修改 Markdown 文档、非随包 tasks/*.md 或 site/ 时自动跳过构建]
         uv build --wheel --> twine check --strict
           --> 隔离环境 `uv run --isolated --no-project --with dist/*.whl`
-              运行 `python -P scripts/verify_e2e.py`
+              运行 `pytest tests/`
 ```
 
 同一分支推入新提交时会自动取消旧运行（`cancel-in-progress: true`），Zig 与 Cargo 编译缓存在同一台 Linux 执行机上跨轮复用。
@@ -57,11 +56,11 @@ pull_request / push (main)
 在 `main` 上推送 `vX.Y.Z` 标签（或手动运行 `workflow_dispatch` 演练）
   |
   +-- sdist          --> 核对标签与 `pyproject.toml` 一致 --> `uv build --sdist`
-                         --> 隔离环境源码编译并运行 `verify_e2e.py`
+                         --> 隔离环境源码编译并运行 `pytest tests/`
   +-- linux-wheels   --> 构建 `manylinux_2_28`（`x86_64`、`aarch64`）与 `auditwheel`
-                         --> 隔离环境运行 `verify_e2e.py`
+                         --> 隔离环境运行 `pytest tests/`
   +-- native-wheels  --> 构建 `macos-15`（arm64/x86_64）、`windows-latest`（x86_64）
-                         --> 隔离环境运行 `verify_e2e.py`
+                         --> 隔离环境运行 `pytest tests/`
   |
   --> publish（仅推送 `refs/tags/v*` 时执行，`cancel-in-progress: false`）
         核对 5 个 wheel 与 1 个 sdist --> `SHA256SUMS` --> PyPI OIDC + GitHub Release

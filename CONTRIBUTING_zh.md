@@ -39,6 +39,7 @@ uv tool install --python 3.13 --reinstall -e .
 | `src/forersi/ui/tui/`、`src/forersi/ui/web/` | 终端工作区管理、只读的 Textual `Work progress` 进展查看界面及同级只读 Web 前端包。 |
 | `src/forersi/utils/` | 分层 Jinja2 提示词渲染（`prompt_renderer.py`）、原子文件写入与跨平台进程工具。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游 crate，不放业务逻辑）。 |
+| `tests/` | 契约测试与零外部费用的工作流风洞端到端模拟套件（`pytest`）。 |
 | `docs/`、`tasks/` | 成对维护的中英文用户手册、开发规范与可运行示例任务。 |
 
 ## 代码与文档约定
@@ -68,7 +69,7 @@ pre-commit install
 uv run --no-sync python scripts/verify_local.py
 ```
 
-`verify_local.py` 先运行 `pre-commit --all-files`（涵盖 Ruff、三平台类型检查、仓库卫生，以及在 `terminal/` 或打包配置有改动时执行三平台 Rust clippy，传 `--full-terminal` 可强制运行）。随后构建 wheel 包并执行 `twine check --strict`，在仓库外隔离目录跑通 `scripts/verify_e2e.py`（也可通过 `--remote` 分流到远端服务器并行验证），最后清理临时构建目录。详细流水线说明见 [docs/ci-cd_zh.md](docs/ci-cd_zh.md)。
+`verify_local.py` 先运行 `pre-commit --all-files`（涵盖 Ruff、三平台类型检查、仓库卫生，以及在 `terminal/` 或打包配置有改动时执行三平台 Rust clippy，传 `--full-terminal` 可强制运行）。随后构建 wheel 包并执行 `twine check --strict`，在仓库外隔离目录跑通 `pytest tests/`（也可通过 `--remote` 分流到远端服务器并行验证），最后清理临时构建目录。详细流水线说明见 [docs/ci-cd_zh.md](docs/ci-cd_zh.md)。
 
 ## 构建发行包
 
