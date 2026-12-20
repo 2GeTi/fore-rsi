@@ -2,24 +2,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Single-command local verification and repo-hygiene script for ForeRSI (shared by SKILL.md and `--workflow forersi-maintain`).
+"""Single-command local/remote verification and repo-hygiene script for ForeRSI.
+
+Shared by `.agents/skills/forersi-maintain/SKILL.md` and `--workflow forersi-maintain`.
 
 Usage:
-    uv run --no-sync python scripts/verify_local.py                  # full pre-commit + wheel + twine + isolated E2E
-    uv run --no-sync python scripts/verify_local.py --skip-wheel-e2e # pre-commit only (fast check)
-    uv run --no-sync python scripts/verify_local.py --hygiene-only   # pre-commit repo hygiene hook
+    uv run --no-sync python scripts/verify_local.py                      # auto-offload to configured remote server or serialized local verify
+    uv run --no-sync python scripts/verify_local.py --remote <ssh-host>  # sync worktree to remote server and run parallel verification
+    uv run --no-sync python scripts/verify_local.py --local              # force serialized local verification with RAM/disk guards
+    uv run --no-sync python scripts/verify_local.py --full-terminal      # force 3-OS terminal clippy even when terminal/ is unchanged
+    uv run --no-sync python scripts/verify_local.py --skip-wheel-e2e     # pre-commit only (fast check)
+    uv run --no-sync python scripts/verify_local.py --hygiene-only       # pre-commit repo hygiene hook
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import importlib.util
+import json
 import os
+import posixpath
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+import time
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -28,52 +41,250 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 BOOTSTRAPPED_ENV_VAR = "FORERSI_VERIFY_LOCAL_BOOTSTRAPPED"
-
-
-def ensure_worktree_dependencies_installed() -> int | None:
-    """Populate a fresh worktree `.venv` once via `uv sync` when `--no-sync` created an empty venv."""
-    if os.environ.get(BOOTSTRAPPED_ENV_VAR) == "1":
-        return None
-    required_modules = ("jinja2", "pydantic", "psutil", "loguru")
-    if all(importlib.util.find_spec(module_name) is not None for module_name in required_modules):
-        return None
-    if not (REPO_ROOT / "pyproject.toml").is_file() or not (REPO_ROOT / "uv.lock").is_file():
-        return None
-    if shutil.which("uv") is None:
-        return None
-    sync_rc = subprocess.call(
-        ["uv", "sync", "--frozen", "--no-install-project", "--quiet"],
-        cwd=str(REPO_ROOT),
-    )
-    if sync_rc != 0:
-        return sync_rc
-    venv_python = REPO_ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    target_python = str(venv_python) if venv_python.is_file() else sys.executable
-    env = {**os.environ, BOOTSTRAPPED_ENV_VAR: "1"}
-    return subprocess.call([target_python, *sys.argv], env=env)
-
-
-if __name__ == "__main__":
-    bootstrap_rc = ensure_worktree_dependencies_installed()
-    if bootstrap_rc is not None:
-        raise SystemExit(bootstrap_rc)
-
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS  # noqa: E402
-from forersi.workflow_runtimes.hygiene import (  # noqa: E402
-    check_workflow_hygiene,
-    find_stray_build_artifacts,
-    has_excluded_directory,
-)
-
+VERIFY_LOCK_HELD_ENV_VAR = "FORERSI_VERIFY_LOCAL_LOCK_HELD"
+VERIFY_REMOTE_ACTIVE_ENV_VAR = "FORERSI_VERIFY_REMOTE_ACTIVE"
+VERIFY_LOCK_TIMEOUT_SECONDS = 3600.0
+DEFAULT_LOCAL_CARGO_JOBS = "2"
+DEFAULT_REMOTE_CARGO_JOBS = "24"
+REMOTE_WORKSPACE_RETENTION_DAYS = 7
 MAX_AGENTS_MD_BYTES = 23_500
 SPDX_MARKER = "SPDX-License-Identifier: Apache-2.0"
+
+TERMINAL_PRECOMMIT_HOOKS = ("forersi-terminal-format", "forersi-terminal-clippy")
+TERMINAL_TRIGGER_PREFIXES: tuple[str, ...] = (
+    "terminal/",
+    "docs/assets/",
+    "setup.py",
+    "pyproject.toml",
+    "MANIFEST.in",
+    "uv.lock",
+    ".pre-commit-config.yaml",
+    ".github/workflows/ci.yaml",
+    ".github/workflows/release.yaml",
+)
+RSYNC_EXCLUDES: tuple[str, ...] = (
+    "/.git",
+    "/.venv",
+    "/dist",
+    "/build",
+    "/_site",
+    "*.egg-info",
+    "/outputs",
+    "/cache",
+    "/tasks/local",
+    "*.local.md",
+    "/terminal/target",
+    "/terminal/vendor/libghostty-vt/.zig-cache",
+    "__pycache__",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".DS_Store",
+    ".idea",
+    "node_modules",
+    ".astro",
+    "*.tgz",
+)
+FORBIDDEN_REMOTE_ROOT_PREFIXES: tuple[str, ...] = (
+    "/home",
+    "/root",
+    "/tmp",
+    "/var/tmp",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/etc",
+    "/usr",
+    "/var/log",
+)
+
+
+@dataclass(frozen=True)
+class RemoteVerifyTarget:
+    """SSH host and shared large-partition root used for parallel remote verification."""
+
+    host: str
+    remote_root: str
+    explicit: bool
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse CLI arguments and run repo hygiene or full local/remote verification."""
+    raw_arguments = list(argv) if argv is not None else sys.argv[1:]
+    parser = argparse.ArgumentParser(
+        prog="verify_local",
+        description="Run ForeRSI repo hygiene or full local/remote verification (pre-commit + wheel + E2E).",
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=REPO_ROOT,
+        help="Repository root directory (default: enclosing ForeRSI repo).",
+    )
+    parser.add_argument(
+        "--hygiene-only",
+        action="store_true",
+        help="Run only exact repo hygiene checks (used by pre-commit).",
+    )
+    parser.add_argument(
+        "--skip-wheel-e2e",
+        action="store_true",
+        help="Run pre-commit checks without rebuilding the wheel or running isolated E2E.",
+    )
+    parser.add_argument(
+        "--full-terminal",
+        action="store_true",
+        help="Force 3-OS terminal rustfmt and clippy checks even when terminal/ is unchanged.",
+    )
+    parser.add_argument(
+        "--remote",
+        type=str,
+        default=None,
+        help="SSH host for parallel remote verification (or configure ~/.config/forersi/verify_remote.json).",
+    )
+    parser.add_argument(
+        "--remote-root",
+        type=str,
+        default=None,
+        help="Shared large-partition root on --remote (e.g. /export/<host>/<user>).",
+    )
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="Force serialized local execution even when a remote verification host is configured.",
+    )
+    parsed = parser.parse_args(raw_arguments)
+    resolved_root = parsed.root.expanduser().resolve()
+
+    if parsed.hygiene_only:
+        bootstrap_code = ensure_worktree_dependencies_installed(
+            resolved_root,
+            raw_arguments=raw_arguments,
+        )
+        if bootstrap_code is not None:
+            return bootstrap_code
+        violations = check_repo_hygiene(resolved_root)
+        if violations:
+            sys.stderr.write(f"Repo hygiene failed ({len(violations)} violation(s)):\n")
+            for violation in violations[:40]:
+                sys.stderr.write(f"  - {violation}\n")
+            return 1
+        sys.stdout.write("Repo hygiene checks passed.\n")
+        return 0
+
+    return run_full_local_verification(
+        resolved_root,
+        raw_arguments=raw_arguments,
+        skip_wheel_e2e=parsed.skip_wheel_e2e,
+        force_full_terminal=parsed.full_terminal,
+        remote_host=parsed.remote,
+        remote_root=parsed.remote_root,
+        force_local=parsed.local,
+    )
+
+
+def run_full_local_verification(
+    repository_root: Path,
+    *,
+    raw_arguments: Sequence[str] = (),
+    skip_wheel_e2e: bool = False,
+    force_full_terminal: bool = False,
+    remote_host: str | None = None,
+    remote_root: str | None = None,
+    force_local: bool = False,
+) -> int:
+    """Offload verification to a configured remote server in parallel, or run serialized locally.
+
+    Verification lifecycle:
+        resolve_remote_target + has_terminal_or_packaging_changes
+          +-- remote configured & SSH reachable --> run_remote_verification (parallel /dev/shm + shared cache)
+          +-- explicit --remote unreachable     --> fail immediately (exit code 1)
+          +-> local or offline fallback         --> ensure_worktree_dependencies_installed
+                                                    --> acquire_global_verify_lock (/tmp/forersi-verify-local.lock)
+                                                    --> pre-commit + clean-room wheel + twine + verify_e2e.py
+                                                    --> cleanup_temporary_build_dirs + clean-tree check
+    """
+    resolved_root = repository_root.expanduser().resolve()
+    include_terminal_hooks = has_terminal_or_packaging_changes(
+        resolved_root,
+        force_full_terminal=force_full_terminal,
+    )
+    remote_target = resolve_remote_target(
+        explicit_host=remote_host,
+        explicit_root=remote_root,
+        force_local=force_local,
+    )
+    if remote_target is not None:
+        if probe_ssh_reachable(remote_target.host):
+            return run_remote_verification(
+                resolved_root,
+                remote_target,
+                skip_wheel_e2e=skip_wheel_e2e,
+                include_terminal_hooks=include_terminal_hooks,
+            )
+        if remote_target.explicit:
+            sys.stderr.write(
+                f"FAILED [verify-remote] SSH target `{remote_target.host}` is unreachable.\n"
+            )
+            return 1
+        sys.stdout.write(
+            f"==> [verify-remote] `{remote_target.host}` offline; falling back to serialized local verification.\n"
+        )
+        sys.stdout.flush()
+
+    bootstrap_code = ensure_worktree_dependencies_installed(
+        resolved_root,
+        raw_arguments=raw_arguments,
+        force_local_reexec=True,
+    )
+    if bootstrap_code is not None:
+        return bootstrap_code
+
+    with acquire_global_verify_lock():
+        verify_env = build_verification_env(include_terminal_hooks=include_terminal_hooks)
+        if not include_terminal_hooks:
+            scope_label = (
+                "remote" if os.environ.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1" else "local"
+            )
+            sys.stdout.write(
+                f"==> [pre-commit] terminal/ and packaging manifests unchanged vs origin/main; "
+                f"skipping {scope_label} 3-OS cargo clippy (pass --full-terminal to force).\n"
+            )
+            sys.stdout.flush()
+        try:
+            if not run_step(
+                "pre-commit",
+                ("uvx", "pre-commit", "run", "--all-files", "--show-diff-on-failure"),
+                cwd=resolved_root,
+                env=verify_env,
+            ):
+                return 1
+
+            if not skip_wheel_e2e and not run_wheel_and_e2e_steps(
+                resolved_root,
+                verify_env=verify_env,
+            ):
+                return 1
+        finally:
+            cleanup_temporary_build_dirs(resolved_root)
+
+    stray = list_stray_build_artifacts(resolved_root)
+    if stray:
+        sys.stderr.write(f"FAILED [clean-tree] leftover build artifacts: {stray}\n")
+        return 1
+    sys.stdout.write("\nAll local verification checks passed.\n")
+    return 0
 
 
 def check_repo_hygiene(root_directory: Path) -> list[str]:
     """Run workflow-neutral hygiene plus ForeRSI-repo mechanical checks (SPDX, AGENTS.md size, EN/ZH pairs)."""
     resolved_root = root_directory.expanduser().resolve()
-    violations: list[str] = []
+    target_src_dir = resolved_root / "src"
+    if target_src_dir.is_dir() and str(target_src_dir) not in sys.path:
+        sys.path.insert(0, str(target_src_dir))
 
+    from forersi.workflow_runtimes.hygiene import check_workflow_hygiene
+
+    violations: list[str] = []
     python_and_template_targets = [
         target for rel in ("src/forersi", "scripts") if (target := (resolved_root / rel)).exists()
     ]
@@ -100,6 +311,8 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
 
 def check_spdx_headers(resolved_root: Path) -> list[str]:
     """Verify Apache-2.0 SPDX headers on ForeRSI-owned Python, Rust, and documentation files."""
+    from forersi.workflow_runtimes.hygiene import has_excluded_directory
+
     violations: list[str] = []
     scan_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("src/forersi", (".py",)),
@@ -109,16 +322,11 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
         ("terminal/src/client/shell/sidebar_fore_rsi", (".rs",)),
     )
     explicit_spdx_files: tuple[str, ...] = ("terminal/src/app/workflow_panes.rs",)
-    for rel_file in explicit_spdx_files:
-        file_path = resolved_root / rel_file
-        if not file_path.is_file():
-            continue
-        try:
-            head = "\n".join(file_path.read_text(encoding="utf-8").splitlines()[:8])
-        except (OSError, UnicodeDecodeError):
-            continue
-        if SPDX_MARKER not in head:
-            violations.append(f"`{rel_file}` is missing `{SPDX_MARKER}` header.")
+    candidates: list[tuple[Path, str]] = [
+        (file_path, rel_file)
+        for rel_file in explicit_spdx_files
+        if (file_path := (resolved_root / rel_file)).is_file()
+    ]
     for rel_dir, suffixes in scan_specs:
         base_dir = resolved_root / rel_dir
         if not base_dir.is_dir():
@@ -134,17 +342,38 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
             rel_path = file_path.relative_to(resolved_root).as_posix()
             if "/vendor/" in f"/{rel_path}" or rel_path.startswith("terminal/vendor/"):
                 continue
-            try:
-                head = "\n".join(file_path.read_text(encoding="utf-8").splitlines()[:8])
-            except (OSError, UnicodeDecodeError):
+            candidates.append((file_path, rel_path))
+
+    src_package_root = resolved_root / "src" / "forersi"
+    if src_package_root.is_dir():
+        for readme_path in sorted(src_package_root.rglob("README.md")):
+            if not readme_path.is_file() or has_excluded_directory(
+                readme_path, relative_to=resolved_root
+            ):
                 continue
-            if SPDX_MARKER not in head:
-                violations.append(f"`{rel_path}` is missing `{SPDX_MARKER}` header.")
+            rel_parts = readme_path.relative_to(resolved_root).parts
+            if "knowledge_base" in rel_parts or "templates" in rel_parts:
+                continue
+            candidates.append((readme_path, readme_path.relative_to(resolved_root).as_posix()))
+
+    seen_rel_paths: set[str] = set()
+    for file_path, rel_path in candidates:
+        if rel_path in seen_rel_paths:
+            continue
+        seen_rel_paths.add(rel_path)
+        try:
+            head = "\n".join(file_path.read_text(encoding="utf-8").splitlines()[:8])
+        except (OSError, UnicodeDecodeError):
+            continue
+        if SPDX_MARKER not in head:
+            violations.append(f"`{rel_path}` is missing `{SPDX_MARKER}` header.")
     return violations
 
 
 def check_bilingual_counterparts(resolved_root: Path) -> list[str]:
     """Verify every tracked `docs/*.md` or `tasks/**/*.md` file has its `_zh.md` / `.md` pair."""
+    from forersi.workflow_runtimes.hygiene import has_excluded_directory
+
     violations: list[str] = []
     for rel_dir in ("docs", "tasks"):
         base_dir = resolved_root / rel_dir
@@ -170,10 +399,822 @@ def check_bilingual_counterparts(resolved_root: Path) -> list[str]:
     return list(dict.fromkeys(violations))
 
 
+def ensure_worktree_dependencies_installed(
+    repository_root: Path,
+    *,
+    raw_arguments: Sequence[str],
+    force_local_reexec: bool = False,
+) -> int | None:
+    """Populate `repository_root/.venv` via `uv sync` and re-execute inside it when deps are absent."""
+    required_modules = ("jinja2", "pydantic", "psutil", "loguru")
+    if all(importlib.util.find_spec(module_name) is not None for module_name in required_modules):
+        return None
+    if os.environ.get(BOOTSTRAPPED_ENV_VAR) == "1":
+        return None
+    if (
+        not (repository_root / "pyproject.toml").is_file()
+        or not (repository_root / "uv.lock").is_file()
+    ):
+        return None
+    if shutil.which("uv") is None:
+        return None
+    sync_return_code = subprocess.call(
+        ["uv", "sync", "--frozen", "--no-install-project", "--quiet"],
+        cwd=str(repository_root),
+    )
+    if sync_return_code != 0:
+        return sync_return_code
+    venv_python = (
+        repository_root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    )
+    target_python = str(venv_python) if venv_python.is_file() else sys.executable
+    reexec_env = {**os.environ, BOOTSTRAPPED_ENV_VAR: "1"}
+    if force_local_reexec:
+        reexec_env["FORERSI_VERIFY_LOCAL_ONLY"] = "1"
+    script_path = Path(__file__).resolve()
+    return subprocess.call([target_python, str(script_path), *raw_arguments], env=reexec_env)
+
+
+def resolve_remote_verify_config_path() -> Path:
+    """Return the user-level JSON configuration file for optional remote verification offload."""
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg_config) if xdg_config else (Path.home() / ".config")
+    return base / "forersi" / "verify_remote.json"
+
+
+def resolve_remote_target(
+    *,
+    explicit_host: str | None,
+    explicit_root: str | None,
+    force_local: bool,
+) -> RemoteVerifyTarget | None:
+    """Resolve optional SSH verification server and its large-partition workspace root."""
+    if (
+        force_local
+        or is_ci_environment()
+        or os.environ.get("FORERSI_VERIFY_LOCAL_ONLY") == "1"
+        or os.environ.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1"
+    ):
+        return None
+
+    config_host = ""
+    config_root = ""
+    config_path = resolve_remote_verify_config_path()
+    if config_path.is_file():
+        try:
+            payload = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            sys.stderr.write(f"WARNING [verify-remote] Ignoring invalid `{config_path}`: {error}\n")
+            payload = None
+        if isinstance(payload, dict):
+            config_host = str(payload.get("host") or "").strip()
+            config_root = str(payload.get("remote_root") or "").strip()
+
+    cli_host = (explicit_host or "").strip()
+    cli_root = (explicit_root or "").strip()
+    env_host = os.environ.get("FORERSI_VERIFY_REMOTE", "").strip()
+    env_root = os.environ.get("FORERSI_VERIFY_REMOTE_ROOT", "").strip()
+
+    host = cli_host or env_host or config_host
+    if not host:
+        return None
+
+    explicit = bool(cli_host or env_host)
+    if cli_root:
+        candidate_root = cli_root
+    elif env_root and (not env_host or host == env_host):
+        candidate_root = env_root
+    elif config_root and host == config_host:
+        candidate_root = config_root
+    else:
+        candidate_root = ""
+    return RemoteVerifyTarget(host=host, remote_root=candidate_root, explicit=explicit)
+
+
+def validate_remote_root_syntax(remote_root: str) -> str | None:
+    """Normalize `remote_root` as an absolute POSIX path outside `/`, `/home`, and `/tmp`."""
+    raw = remote_root.strip()
+    if not raw or not raw.startswith("/") or raw.startswith("//") or "~" in raw:
+        return None
+    normalized = posixpath.normpath(raw)
+    if normalized in ("", "/", "."):
+        return None
+    for forbidden in FORBIDDEN_REMOTE_ROOT_PREFIXES:
+        if normalized == forbidden or normalized.startswith(f"{forbidden}/"):
+            return None
+    return normalized
+
+
+def probe_ssh_reachable(host: str) -> bool:
+    """Return `True` when `host` is reachable over non-interactive SSH within 4 seconds."""
+    if (
+        os.name == "nt"
+        or not host
+        or host.startswith("-")
+        or shutil.which("ssh") is None
+        or shutil.which("rsync") is None
+    ):
+        return False
+    completed = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "--", host, "true"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=subprocess_background_flags(),
+    )
+    return completed.returncode == 0
+
+
+def resolve_and_prepare_remote_root(
+    target: RemoteVerifyTarget,
+    *,
+    slug: str,
+) -> str | None:
+    """Resolve remote user default root if needed, verify partition/free-space guard, and create dirs."""
+    raw_root = target.remote_root
+    forbid_root_mount = "0" if raw_root else "1"
+    if not raw_root:
+        user_probe = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "--", target.host, "id -un"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=subprocess_background_flags(),
+        )
+        remote_user = user_probe.stdout.strip() if user_probe.returncode == 0 else ""
+        if not remote_user:
+            sys.stderr.write(
+                f"FAILED [verify-remote] Unable to determine remote username on `{target.host}`.\n"
+            )
+            return None
+        raw_root = f"/export/{target.host}/{remote_user}"
+
+    normalized_root = validate_remote_root_syntax(raw_root)
+    if normalized_root is None:
+        sys.stderr.write(
+            f"FAILED [verify-remote] remote_root `{raw_root}` must be an absolute path outside "
+            "`/`, `/home`, and `/tmp`.\n"
+        )
+        return None
+
+    remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
+    quoted_root = shlex.quote(normalized_root)
+    prepare_script = (
+        "set -euo pipefail; "
+        f"mkdir -p {shlex.quote(remote_workspace)} "
+        f"{shlex.quote(normalized_root + '/dev-workspaces/forersi-verify')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/forersi/worktree-build/' + slug + '/cargo-target')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/forersi/worktree-build/' + slug + '/zig-cache')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/pre-commit')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/uv')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/uv-tools')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/uv-python')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/matplotlib')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/xdg-data')} "
+        f"{shlex.quote(normalized_root + '/.cache_home/xdg-state')}; "
+        f"mount_target=$(df -Pk {quoted_root} | awk 'NR==2 {{print $NF}}'); "
+        f"avail_kb=$(df -Pk {quoted_root} | awk 'NR==2 {{print $4}}'); "
+        'if [ "$mount_target" = "/home" ] || [ "${mount_target#/home/}" != "$mount_target" ] || '
+        f'( [ "{forbid_root_mount}" = "1" ] && [ "$mount_target" = "/" ] ); then '
+        'echo "FORBIDDEN_MOUNT:$mount_target" >&2; exit 23; fi; '
+        'if [ "${avail_kb:-0}" -lt 10485760 ]; then '
+        'echo "LOW_DISK_KB:${avail_kb:-0}" >&2; exit 24; fi'
+    )
+    prepared = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "--", target.host, f"sh -c {shlex.quote(prepare_script)}"],
+        stdin=subprocess.DEVNULL,
+        check=False,
+        creationflags=subprocess_background_flags(),
+    )
+    if prepared.returncode != 0:
+        sys.stderr.write(
+            f"FAILED [verify-remote] `{target.host}:{normalized_root}` rejected (forbidden mount or <10 GiB free).\n"
+        )
+        return None
+    return normalized_root
+
+
+def build_remote_verification_script(
+    *,
+    normalized_root: str,
+    remote_workspace: str,
+    slug: str,
+    locally_added: Sequence[str],
+    skip_wheel_e2e: bool,
+    include_terminal_hooks: bool,
+    remote_cargo_jobs: str,
+) -> str:
+    """Build the remote shell payload with per-slug `flock`, `/dev/shm` reaping, and Git staging."""
+    remote_flags = ["--skip-wheel-e2e"] if skip_wheel_e2e else []
+    quoted_root = shlex.quote(normalized_root)
+    quoted_workspace = shlex.quote(remote_workspace)
+    quoted_slug = shlex.quote(slug)
+    quoted_flags = " ".join(shlex.quote(flag) for flag in remote_flags)
+    quoted_added = " ".join(shlex.quote(rel_path) for rel_path in locally_added)
+    caller_skip = os.environ.get("SKIP", "").strip()
+    skip_export = f"\nexport SKIP={shlex.quote(caller_skip)}" if caller_skip else ""
+    terminal_env_line = (
+        f"export FORERSI_VERIFY_TERMINAL={'1' if include_terminal_hooks else '0'}{skip_export}"
+    )
+    return f"""set -euo pipefail
+REMOTE_ROOT={quoted_root}
+REMOTE_WS={quoted_workspace}
+SLUG={quoted_slug}
+SHORT_HASH="${{SLUG##*-}}"
+SHM_BASE="/dev/shm"
+if [ ! -d "$SHM_BASE" ] || [ ! -w "$SHM_BASE" ]; then
+  mkdir -p "$REMOTE_ROOT/.cache_home/tmp"
+  SHM_BASE="$REMOTE_ROOT/.cache_home/tmp"
+fi
+
+for stale_shm in "$SHM_BASE"/frsi-v-*; do
+  [ -d "$stale_shm" ] || continue
+  [ -O "$stale_shm" ] || continue
+  stale_pid="${{stale_shm##*-}}"
+  case "$stale_pid" in
+    ''|*[!0-9]*) continue ;;
+  esac
+  if ! kill -0 "$stale_pid" 2>/dev/null; then
+    rm -rf "$stale_shm" 2>/dev/null || true
+  fi
+done
+
+RUN_TMP="$SHM_BASE/frsi-v-$SHORT_HASH-$$"
+mkdir -p -m 700 "$RUN_TMP"
+WATCHDOG_PID=""
+cleanup() {{
+  status=$?
+  if [ -n "$WATCHDOG_PID" ]; then
+    kill "$WATCHDOG_PID" 2>/dev/null || true
+  fi
+  rm -rf "$RUN_TMP" 2>/dev/null || true
+  exit "$status"
+}}
+trap cleanup EXIT
+trap 'trap - INT TERM HUP; kill -TERM -$$ 2>/dev/null || true; exit 143' INT TERM HUP
+(cat <&7 >/dev/null 2>&1 || true; kill -TERM -$$ 2>/dev/null || true) &
+WATCHDOG_PID=$!
+exec 7<&-
+
+BUILD_CACHE_DIR="$REMOTE_ROOT/.cache_home/forersi/worktree-build/$SLUG"
+mkdir -p "$REMOTE_WS" "$BUILD_CACHE_DIR/cargo-target" "$BUILD_CACHE_DIR/zig-cache"
+touch "$REMOTE_WS" "$BUILD_CACHE_DIR"
+
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$REMOTE_WS.lock"
+  if ! flock -n 9; then
+    echo "==> [verify-remote] Waiting for active verification lock on $REMOTE_WS.lock..."
+    flock 9
+  fi
+fi
+
+for old_ws in "$REMOTE_ROOT/dev-workspaces/forersi-verify"/*; do
+  [ -d "$old_ws" ] || continue
+  [ "$old_ws" = "$REMOTE_WS" ] && continue
+  if [ -n "$(find "$old_ws" -maxdepth 0 -mtime +{REMOTE_WORKSPACE_RETENTION_DAYS} 2>/dev/null)" ]; then
+    old_slug="$(basename "$old_ws")"
+    (
+      if command -v flock >/dev/null 2>&1; then
+        exec 8>"$old_ws.lock"
+        flock -n 8 || exit 0
+      fi
+      rm -rf "$old_ws" "$old_ws.lock" "$REMOTE_ROOT/.cache_home/forersi/worktree-build/$old_slug"
+    ) 2>/dev/null || true
+  fi
+done
+
+export TMPDIR="$RUN_TMP"
+export TMP="$RUN_TMP"
+export TEMP="$RUN_TMP"
+export XDG_CACHE_HOME="$REMOTE_ROOT/.cache_home"
+export XDG_DATA_HOME="$REMOTE_ROOT/.cache_home/xdg-data"
+export XDG_STATE_HOME="$REMOTE_ROOT/.cache_home/xdg-state"
+export MPLCONFIGDIR="$REMOTE_ROOT/.cache_home/matplotlib"
+export UV_CACHE_DIR="$REMOTE_ROOT/.cache_home/uv"
+export UV_TOOL_DIR="$REMOTE_ROOT/.cache_home/uv-tools"
+if compgen -G "$HOME/.local/share/uv/python/cpython-3.13*" >/dev/null 2>&1; then
+  export UV_PYTHON_INSTALL_DIR="$HOME/.local/share/uv/python"
+else
+  export UV_PYTHON_INSTALL_DIR="$REMOTE_ROOT/.cache_home/uv-python"
+fi
+export PRE_COMMIT_HOME="$REMOTE_ROOT/.cache_home/pre-commit"
+if [ -d "$REMOTE_ROOT/tools/rust/rustup" ]; then
+  export RUSTUP_HOME="$REMOTE_ROOT/tools/rust/rustup"
+else
+  export RUSTUP_HOME="$REMOTE_ROOT/.cache_home/rustup"
+fi
+if [ -d "$REMOTE_ROOT/tools/rust/cargo" ]; then
+  export CARGO_HOME="$REMOTE_ROOT/tools/rust/cargo"
+else
+  export CARGO_HOME="$REMOTE_ROOT/.cache_home/cargo"
+fi
+if [ -x "$REMOTE_ROOT/tools/zig/zig" ]; then
+  export ZIG="$REMOTE_ROOT/tools/zig/zig"
+fi
+export CARGO_TARGET_DIR="$BUILD_CACHE_DIR/cargo-target"
+export ZIG_LOCAL_CACHE_DIR="$BUILD_CACHE_DIR/zig-cache"
+export CARGO_BUILD_JOBS={shlex.quote(remote_cargo_jobs)}
+export PATH="$REMOTE_ROOT/tools/git/bin:$REMOTE_ROOT/tools/zig:$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
+export {VERIFY_REMOTE_ACTIVE_ENV_VAR}=1
+export {VERIFY_LOCK_HELD_ENV_VAR}=1
+{terminal_env_line}
+
+cd "$REMOTE_WS"
+if [ -f .forersi-sync-list.nul ]; then
+  python3 -c '
+import os
+from pathlib import Path
+keep = set(e.decode("utf-8", "surrogateescape") for e in Path(".forersi-sync-list.nul").read_bytes().split(b"\\0") if e)
+Path(".forersi-sync-list.nul").unlink(missing_ok=True)
+for root, dirs, files in os.walk(".", topdown=True):
+    if root == ".":
+        dirs[:] = [d for d in dirs if d not in (".git", ".venv")]
+    rel_root = "" if root == "." else root[2:]
+    for name in files:
+        rel = f"{{rel_root}}/{{name}}" if rel_root else name
+        if rel not in keep:
+            Path(rel).unlink(missing_ok=True)
+'
+fi
+if [ ! -d .git ]; then
+  git init -q -b main 2>/dev/null || git init -q
+  git config user.email "verify@forersi.local"
+  git config user.name "ForeRSI Verify"
+fi
+git add -A
+for added_rel in {quoted_added}; do
+  git rm -rf --cached -q --ignore-unmatch -- "$added_rel"
+done
+git commit -q --allow-empty -m "verify-base-sync"
+for added_rel in {quoted_added}; do
+  if [ -e "$added_rel" ] || [ -L "$added_rel" ]; then
+    git add -- "$added_rel"
+  fi
+done
+uv sync --frozen --no-install-project --quiet
+.venv/bin/python scripts/verify_local.py {quoted_flags}
+"""
+
+
+def run_remote_verification(
+    resolved_root: Path,
+    target: RemoteVerifyTarget,
+    *,
+    skip_wheel_e2e: bool,
+    include_terminal_hooks: bool,
+) -> int:
+    """Sync `resolved_root` to `target` and execute parallel verification in a monitored process group.
+
+    Remote execution lifecycle:
+        resolve_and_prepare_remote_root (reject `/` & `/home` via `df -P`)
+          --> rsync worktree to `<remote_root>/dev-workspaces/forersi-verify/<slug>`
+          --> launch `setsid bash` over open-stdin SSH pipe (stdin-EOF tears down remote PGID)
+          --> acquire per-slug `flock` + stage locally-added files as `A` + run `verify_local.py`
+          --> `finally:` clean local transient build dirs & check clean-tree invariant
+    """
+    slug = compute_worktree_slug(resolved_root)
+    normalized_root = resolve_and_prepare_remote_root(target, slug=slug)
+    if normalized_root is None:
+        return 1
+
+    locally_added = collect_locally_added_paths(resolved_root)
+    remote_workspace = f"{normalized_root}/dev-workspaces/forersi-verify/{slug}"
+    sys.stdout.write(
+        f"\n==> [verify-remote] Syncing `{resolved_root}` -> `{target.host}:{remote_workspace}`\n"
+    )
+    sys.stdout.flush()
+
+    try:
+        git_files = (
+            run_git_nul_paths(
+                resolved_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
+            )
+            if (resolved_root / ".git").exists() and shutil.which("git") is not None
+            else None
+        )
+        if git_files is not None:
+            live_files = [
+                rel
+                for rel in git_files
+                if (resolved_root / rel).exists() or (resolved_root / rel).is_symlink()
+            ]
+            with tempfile.TemporaryDirectory(prefix="forersi-rsync-") as sync_tmp:
+                list_path = Path(sync_tmp) / ".forersi-sync-list.nul"
+                list_path.write_bytes(
+                    b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in live_files)
+                    + b"\0"
+                )
+                synced = subprocess.run(
+                    [
+                        "rsync",
+                        "-az",
+                        "--from0",
+                        f"--files-from={list_path}",
+                        f"{resolved_root}/",
+                        f"{target.host}:{remote_workspace}/",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                    creationflags=subprocess_background_flags(),
+                )
+                if synced.returncode == 0:
+                    synced = subprocess.run(
+                        [
+                            "rsync",
+                            "-az",
+                            str(list_path),
+                            f"{target.host}:{remote_workspace}/.forersi-sync-list.nul",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        check=False,
+                        creationflags=subprocess_background_flags(),
+                    )
+        else:
+            rsync_command = [
+                "rsync",
+                "-az",
+                "--delete",
+                *(f"--exclude={pattern}" for pattern in RSYNC_EXCLUDES),
+                f"{resolved_root}/",
+                f"{target.host}:{remote_workspace}/",
+            ]
+            synced = subprocess.run(
+                rsync_command,
+                stdin=subprocess.DEVNULL,
+                check=False,
+                creationflags=subprocess_background_flags(),
+            )
+        if synced.returncode != 0:
+            sys.stderr.write(
+                f"FAILED [verify-remote] rsync failed (exit code {synced.returncode})\n"
+            )
+            return synced.returncode or 1
+
+        remote_cargo_jobs = os.environ.get("FORERSI_REMOTE_CARGO_JOBS", DEFAULT_REMOTE_CARGO_JOBS)
+        remote_script = build_remote_verification_script(
+            normalized_root=normalized_root,
+            remote_workspace=remote_workspace,
+            slug=slug,
+            locally_added=locally_added,
+            skip_wheel_e2e=skip_wheel_e2e,
+            include_terminal_hooks=include_terminal_hooks,
+            remote_cargo_jobs=remote_cargo_jobs,
+        )
+        encoded_payload = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
+        bash_payload = f'eval "$(printf %s {shlex.quote(encoded_payload)} | base64 -d)"'
+        remote_command = (
+            f"exec 7<&0; if command -v setsid >/dev/null 2>&1; then "
+            f"setsid bash -c {shlex.quote(bash_payload)} </dev/null; "
+            f"else bash -c {shlex.quote(bash_payload)} </dev/null; fi"
+        )
+        sys.stdout.write(
+            f"==> [verify-remote] Executing parallel verification on `{target.host}` "
+            f"(TMPDIR=/dev/shm, CARGO_BUILD_JOBS={remote_cargo_jobs})...\n"
+        )
+        sys.stdout.flush()
+        process = subprocess.Popen(
+            ["ssh", "-o", "BatchMode=yes", "--", target.host, f"sh -c {shlex.quote(remote_command)}"],
+            stdin=subprocess.PIPE,
+            creationflags=subprocess_background_flags(),
+        )
+        try:
+            return_code = process.wait()
+        except BaseException:
+            if process.stdin is not None:
+                with suppress(OSError):
+                    process.stdin.close()
+            process.terminate()
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=5.0)
+            if process.poll() is None:
+                process.kill()
+            raise
+        finally:
+            if process.stdin is not None:
+                with suppress(OSError):
+                    process.stdin.close()
+    finally:
+        cleanup_temporary_build_dirs(resolved_root)
+
+    if return_code != 0:
+        return return_code
+    stray = list_stray_build_artifacts(resolved_root)
+    if stray:
+        sys.stderr.write(f"FAILED [clean-tree] leftover local build artifacts: {stray}\n")
+        return 1
+    return 0
+
+
+def compute_worktree_slug(repository_root: Path) -> str:
+    """Build a deterministic per-worktree slug so parallel worktrees never collide remotely."""
+    resolved = repository_root.expanduser().resolve()
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:10]
+    safe_name = "".join(
+        ch if (ch.isalnum() or ch in ("-", "_")) else "-" for ch in resolved.name
+    ).strip("-")
+    prefix = (safe_name or "forersi")[:28]
+    return f"{prefix}-{digest}"
+
+
+def run_git_nul_paths(repository_root: Path, *git_args: str) -> list[str] | None:
+    """Run a NUL-delimited `git` path query without `core.quotepath` mangling."""
+    completed = subprocess.run(
+        ["git", *git_args],
+        cwd=str(repository_root),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        creationflags=subprocess_background_flags(),
+    )
+    if completed.returncode != 0:
+        return None
+    return [
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in completed.stdout.split(b"\0")
+        if entry
+    ]
+
+
+def resolve_git_merge_base(repository_root: Path) -> str | None:
+    """Return the `git merge-base` commit SHA against `origin/main` or `main` when available."""
+    for candidate in ("origin/main", "main"):
+        completed = subprocess.run(
+            ["git", "merge-base", "HEAD", candidate],
+            cwd=str(repository_root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=subprocess_background_flags(),
+        )
+        if completed.returncode == 0 and completed.stdout.strip():
+            return completed.stdout.strip().splitlines()[0]
+    return None
+
+
+def collect_locally_added_paths(repository_root: Path) -> list[str]:
+    """Return workspace-relative paths newly added relative to `origin/main`."""
+    if shutil.which("git") is None:
+        return []
+    base_ref = resolve_git_merge_base(repository_root)
+    untracked = run_git_nul_paths(
+        repository_root, "ls-files", "-z", "--others", "--exclude-standard"
+    )
+    added: set[str] = set(untracked or ())
+    if base_ref:
+        diff_added = run_git_nul_paths(
+            repository_root, "diff", "-z", "--name-only", "--diff-filter=A", base_ref
+        )
+        added.update(diff_added or ())
+    else:
+        cached_added = run_git_nul_paths(
+            repository_root, "diff", "-z", "--name-only", "--cached", "--diff-filter=A"
+        )
+        added.update(cached_added or ())
+    return sorted(added)
+
+
+def has_terminal_or_packaging_changes(
+    repository_root: Path,
+    *,
+    force_full_terminal: bool = False,
+) -> bool:
+    """Return `True` when `terminal/` or packaging manifests changed relative to `origin/main`."""
+    if force_full_terminal or is_ci_environment():
+        return True
+    terminal_env = os.environ.get("FORERSI_VERIFY_TERMINAL")
+    if terminal_env == "1":
+        return True
+    if terminal_env == "0":
+        return False
+    if shutil.which("git") is None:
+        return True
+
+    base_ref = resolve_git_merge_base(repository_root)
+    if base_ref is None:
+        return True
+
+    committed = run_git_nul_paths(
+        repository_root, "diff", "-z", "--name-only", f"{base_ref}...HEAD"
+    )
+    staged = run_git_nul_paths(repository_root, "diff", "-z", "--name-only", "--cached", "HEAD")
+    working = run_git_nul_paths(repository_root, "diff", "-z", "--name-only", "HEAD")
+    untracked = run_git_nul_paths(
+        repository_root, "ls-files", "-z", "--others", "--exclude-standard"
+    )
+    if committed is None or staged is None or working is None or untracked is None:
+        return True
+
+    changed_paths = {*committed, *staged, *working, *untracked}
+    return any(
+        path == prefix.rstrip("/") or path.startswith(prefix)
+        for path in changed_paths
+        for prefix in TERMINAL_TRIGGER_PREFIXES
+    )
+
+
+def build_verification_env(*, include_terminal_hooks: bool) -> dict[str, str]:
+    """Build verification subprocess env with shared Cargo/Zig cache, job cap, and hook filter."""
+    env = dict(os.environ)
+    env[VERIFY_LOCK_HELD_ENV_VAR] = "1"
+    cache_root = resolve_local_build_cache_root()
+    if cache_root is not None:
+        env.setdefault("CARGO_TARGET_DIR", str(cache_root / "cargo-target"))
+        env.setdefault("ZIG_LOCAL_CACHE_DIR", str(cache_root / "zig-cache"))
+        env.setdefault("CARGO_BUILD_JOBS", DEFAULT_LOCAL_CARGO_JOBS)
+    if not include_terminal_hooks:
+        existing_skip = [item.strip() for item in env.get("SKIP", "").split(",") if item.strip()]
+        merged_skip = list(dict.fromkeys([*existing_skip, *TERMINAL_PRECOMMIT_HOOKS]))
+        env["SKIP"] = ",".join(merged_skip)
+    return env
+
+
+def resolve_local_build_cache_root() -> Path | None:
+    """Return a single TCC-free user cache root for local Cargo/Zig artifacts, or `None` in CI."""
+    if is_ci_environment() or os.environ.get(VERIFY_REMOTE_ACTIVE_ENV_VAR) == "1":
+        return None
+    if os.name == "nt":
+        cache_base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return cache_base / "forersi" / "Cache" / "worktree-build"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "forersi" / "worktree-build"
+    cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return cache_base / "forersi" / "worktree-build"
+
+
+def resolve_local_verify_lock_path() -> Path:
+    """Return a `TMPDIR`-invariant local lockfile path shared across all shells and harnesses."""
+    if os.name == "nt":
+        cache_base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return cache_base / "forersi" / "Cache" / "forersi-verify-local.lock"
+    if Path("/tmp").is_dir():
+        return Path("/tmp/forersi-verify-local.lock")
+    return Path(tempfile.gettempdir()) / "forersi-verify-local.lock"
+
+
+@contextmanager
+def acquire_global_verify_lock() -> Generator[None]:
+    """Serialize heavy `verify_local.py` runs across local worktrees to prevent RAM/swap exhaustion."""
+    if is_ci_environment() or os.environ.get(VERIFY_LOCK_HELD_ENV_VAR) == "1":
+        yield
+        return
+
+    lock_path = resolve_local_verify_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import msvcrt
+
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
+        try:
+            deadline = time.monotonic() + VERIFY_LOCK_TIMEOUT_SECONDS
+            announced_wait = False
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting {VERIFY_LOCK_TIMEOUT_SECONDS:.0f}s for {lock_path}"
+                        ) from None
+                    if not announced_wait:
+                        sys.stdout.write(
+                            f"==> [verify-lock] Waiting for active verify_local.py lock ({lock_path})...\n"
+                        )
+                        sys.stdout.flush()
+                        announced_wait = True
+                    time.sleep(0.5)
+            yield
+        finally:
+            if locked:
+                with suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            os.close(fd)
+        return
+
+    import fcntl
+
+    try:
+        handle = lock_path.open("a+", encoding="utf-8")
+    except PermissionError:
+        lock_path = lock_path.with_name(f"forersi-verify-local-{os.getuid()}.lock")
+        handle = lock_path.open("a+", encoding="utf-8")
+
+    with handle:
+        deadline = time.monotonic() + VERIFY_LOCK_TIMEOUT_SECONDS
+        announced_wait = False
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting {VERIFY_LOCK_TIMEOUT_SECONDS:.0f}s for {lock_path}"
+                    ) from None
+                if not announced_wait:
+                    sys.stdout.write(
+                        f"==> [verify-lock] Waiting for active verify_local.py run in another worktree ({lock_path})...\n"
+                    )
+                    sys.stdout.flush()
+                    announced_wait = True
+                time.sleep(0.5)
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def run_wheel_and_e2e_steps(
+    resolved_root: Path,
+    *,
+    verify_env: Mapping[str, str],
+) -> bool:
+    """Build a clean-room wheel, validate metadata with `twine`, and run the isolated E2E suite."""
+    with tempfile.TemporaryDirectory(prefix="forersi-wheel-verify-") as wheel_out_dir:
+        dist_dir = Path(wheel_out_dir).resolve()
+        if not run_step(
+            "wheel-build",
+            ("uv", "build", "--wheel", "--out-dir", str(dist_dir)),
+            cwd=resolved_root,
+            env=verify_env,
+        ):
+            return False
+        wheels = sorted(dist_dir.glob("*.whl"))
+        if not wheels:
+            sys.stderr.write("FAILED [wheel-build] no .whl produced\n")
+            return False
+        if not run_step(
+            "twine-check",
+            ("uvx", "twine", "check", "--strict", *(str(wheel) for wheel in wheels)),
+            cwd=resolved_root,
+            env=verify_env,
+        ):
+            return False
+        return run_step(
+            "verify-e2e",
+            (
+                "uv",
+                "run",
+                "--isolated",
+                "--no-project",
+                "--reinstall-package",
+                "forersi",
+                "--python",
+                "3.13",
+                "--with",
+                str(wheels[0].resolve()),
+                "python",
+                "-P",
+                str((resolved_root / "scripts" / "verify_e2e.py").resolve()),
+            ),
+            cwd=Path(tempfile.gettempdir()),
+            env=verify_env,
+        )
+
+
+def run_step(
+    label: str,
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Run one verification command streaming output directly to stdout/stderr."""
+    sys.stdout.write(f"\n==> [{label}] {' '.join(command)}\n")
+    sys.stdout.flush()
+    completed = subprocess.run(
+        list(command),
+        cwd=str(cwd),
+        env=dict(env) if env is not None else None,
+        stdin=subprocess.DEVNULL,
+        check=False,
+        creationflags=subprocess_background_flags(),
+    )
+    if completed.returncode != 0:
+        sys.stderr.write(f"FAILED [{label}] (exit code {completed.returncode})\n")
+        return False
+    return True
+
+
 def cleanup_temporary_build_dirs(repository_root: Path) -> None:
-    """Remove transient `dist/`, `build/`, `_site/`, and `*.egg-info` directories."""
-    for folder_name in ("dist", "build", "_site"):
-        target = repository_root / folder_name
+    """Remove transient `dist/`, `build/`, `_site/`, `*.egg-info`, `.zig-cache/`, and local `terminal/target/`."""
+    transient_dirs: list[Path] = [
+        repository_root / "dist",
+        repository_root / "build",
+        repository_root / "_site",
+        repository_root / "terminal" / "vendor" / "libghostty-vt" / ".zig-cache",
+    ]
+    if not is_ci_environment():
+        transient_dirs.append(repository_root / "terminal" / "target")
+    for target in transient_dirs:
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
     for egg_dir in (
@@ -184,117 +1225,21 @@ def cleanup_temporary_build_dirs(repository_root: Path) -> None:
             shutil.rmtree(egg_dir, ignore_errors=True)
 
 
-def run_step(label: str, command: Sequence[str], *, cwd: Path) -> bool:
-    """Run one verification command streaming output directly to stdout/stderr."""
-    sys.stdout.write(f"\n==> [{label}] {' '.join(command)}\n")
-    sys.stdout.flush()
-    completed = subprocess.run(
-        list(command),
-        cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
-    if completed.returncode != 0:
-        sys.stderr.write(f"FAILED [{label}] (exit code {completed.returncode})\n")
-        return False
-    return True
+def list_stray_build_artifacts(worktree_root: Path) -> list[str]:
+    """Return relative names of leftover temporary build/packaging directories."""
+    from forersi.workflow_runtimes.hygiene import find_stray_build_artifacts
+
+    return find_stray_build_artifacts(worktree_root)
 
 
-def run_full_local_verification(repository_root: Path, *, skip_wheel_e2e: bool = False) -> int:
-    """Run `pre-commit --all-files`, clean-room wheel build + `twine check`, and isolated E2E."""
-    resolved_root = repository_root.expanduser().resolve()
-    if not run_step(
-        "pre-commit",
-        ("uvx", "pre-commit", "run", "--all-files", "--show-diff-on-failure"),
-        cwd=resolved_root,
-    ):
-        return 1
-
-    if not skip_wheel_e2e:
-        with tempfile.TemporaryDirectory(prefix="forersi-wheel-verify-") as wheel_out_dir:
-            dist_dir = Path(wheel_out_dir).resolve()
-            try:
-                if not run_step(
-                    "wheel-build",
-                    ("uv", "build", "--wheel", "--out-dir", str(dist_dir)),
-                    cwd=resolved_root,
-                ):
-                    return 1
-                wheels = sorted(dist_dir.glob("*.whl"))
-                if not wheels:
-                    sys.stderr.write("FAILED [wheel-build] no .whl produced\n")
-                    return 1
-                if not run_step(
-                    "twine-check",
-                    ("uvx", "twine", "check", "--strict", *(str(w) for w in wheels)),
-                    cwd=resolved_root,
-                ):
-                    return 1
-                if not run_step(
-                    "verify-e2e",
-                    (
-                        "uv",
-                        "run",
-                        "--isolated",
-                        "--no-project",
-                        "--reinstall-package",
-                        "forersi",
-                        "--python",
-                        "3.13",
-                        "--with",
-                        str(wheels[0].resolve()),
-                        "python",
-                        "-P",
-                        str((resolved_root / "scripts" / "verify_e2e.py").resolve()),
-                    ),
-                    cwd=Path(tempfile.gettempdir()),
-                ):
-                    return 1
-            finally:
-                cleanup_temporary_build_dirs(resolved_root)
-
-    stray = find_stray_build_artifacts(resolved_root)
-    if stray:
-        sys.stderr.write(f"FAILED [clean-tree] leftover build artifacts: {stray}\n")
-        return 1
-    sys.stdout.write("\nAll local verification checks passed.\n")
-    return 0
+def is_ci_environment() -> bool:
+    """Return `True` when running inside an automated CI runner (preserving CI cache paths)."""
+    return bool(os.environ.get("CI")) or os.environ.get("GITHUB_ACTIONS") == "true"
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Parse CLI arguments and run repo hygiene or full local verification."""
-    parser = argparse.ArgumentParser(
-        prog="verify_local",
-        description="Run ForeRSI repo hygiene or full local verification (pre-commit + wheel + E2E).",
-    )
-    parser.add_argument(
-        "--root",
-        type=Path,
-        default=REPO_ROOT,
-        help="Repository root directory (default: enclosing ForeRSI repo).",
-    )
-    parser.add_argument(
-        "--hygiene-only",
-        action="store_true",
-        help="Run only exact repo hygiene checks (used by pre-commit).",
-    )
-    parser.add_argument(
-        "--skip-wheel-e2e",
-        action="store_true",
-        help="Run pre-commit checks without rebuilding the wheel or running isolated verify_e2e.py.",
-    )
-    args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.hygiene_only:
-        violations = check_repo_hygiene(args.root)
-        if violations:
-            sys.stderr.write(f"Repo hygiene failed ({len(violations)} violation(s)):\n")
-            for violation in violations[:40]:
-                sys.stderr.write(f"  - {violation}\n")
-            return 1
-        sys.stdout.write("Repo hygiene checks passed.\n")
-        return 0
-    return run_full_local_verification(args.root, skip_wheel_e2e=args.skip_wheel_e2e)
+def subprocess_background_flags() -> int:
+    """Return Windows background creation flags without importing project dependencies pre-offload."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 if __name__ == "__main__":

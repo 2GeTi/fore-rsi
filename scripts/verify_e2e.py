@@ -37311,8 +37311,15 @@ def build_cleanroom_sandbox_path(sandbox: Path) -> str:
 
 def run_in_isolated_sandbox(raw_args: list[str]) -> int:
     """Create a short-path temporary OS state sandbox and re-execute this script inside it."""
-    short_root = Path("/tmp") if os.name != "nt" and Path("/tmp").is_dir() else None
+    default_tmp = Path(tempfile.gettempdir())
+    if os.name == "nt":
+        short_root = None
+    elif default_tmp.is_dir() and len(os.fsencode(str(default_tmp))) <= 36:
+        short_root = default_tmp
+    else:
+        short_root = Path("/tmp") if Path("/tmp").is_dir() else None
     real_home = Path.home()
+    prior_mpl_dir = Path(os.environ["MPLCONFIGDIR"]) if os.environ.get("MPLCONFIGDIR") else None
     with tempfile.TemporaryDirectory(prefix="frsi-", dir=short_root) as tmp:
         sandbox = Path(tmp).resolve()
         sandbox_id = f"{sandbox.name}-{os.getpid()}"
@@ -37321,7 +37328,10 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
         )
         for directory in (home, cfg, state, data, work, mpl):
             directory.mkdir(parents=True, exist_ok=True)
-        for font_cache_dir in (real_home / ".matplotlib", real_home / ".cache" / "matplotlib"):
+        font_cache_dirs = [real_home / ".matplotlib", real_home / ".cache" / "matplotlib"]
+        if prior_mpl_dir is not None and prior_mpl_dir.is_dir():
+            font_cache_dirs.append(prior_mpl_dir)
+        for font_cache_dir in font_cache_dirs:
             for cached_fontlist in font_cache_dir.glob("fontlist-*.json"):
                 shutil.copy2(cached_fontlist, mpl / cached_fontlist.name)
 

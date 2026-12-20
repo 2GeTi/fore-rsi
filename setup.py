@@ -79,7 +79,7 @@ def build_pypi_readme(readme_path: Path, version: str) -> str:
         text,
     )
     text = re.sub(
-        r'(!\[[^\]]*\]\()(?!https?://|/|#)([^)\s]+)(\))',
+        r"(!\[[^\]]*\]\()(?!https?://|/|#)([^)\s]+)(\))",
         rf"\1{RAW_REPO_URL}/{ref}/\2\3",
         text,
     )
@@ -88,6 +88,36 @@ def build_pypi_readme(readme_path: Path, version: str) -> str:
         rf"\1{REPO_URL}/blob/{ref}/\2\3",
         text,
     )
+
+
+def local_shared_build_env(project_root: Path) -> dict[str, str]:
+    """Share one TCC-free Cargo/Zig cache and cap Cargo jobs inside local Git checkouts."""
+    if (
+        os.environ.get("CI")
+        or os.environ.get("GITHUB_ACTIONS") == "true"
+        or not (project_root / ".git").exists()
+    ):
+        return {}
+    if os.name == "nt":
+        cache_base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        cache_root = cache_base / "forersi" / "Cache" / "worktree-build"
+    elif platform.system() == "Darwin":
+        cache_root = Path.home() / "Library" / "Caches" / "forersi" / "worktree-build"
+    else:
+        cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+        cache_root = cache_base / "forersi" / "worktree-build"
+    try:
+        cache_root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return {}
+    overrides: dict[str, str] = {}
+    if not os.environ.get("CARGO_TARGET_DIR"):
+        overrides["CARGO_TARGET_DIR"] = str(cache_root / "cargo-target")
+    if not os.environ.get("ZIG_LOCAL_CACHE_DIR"):
+        overrides["ZIG_LOCAL_CACHE_DIR"] = str(cache_root / "zig-cache")
+    if not os.environ.get("CARGO_BUILD_JOBS"):
+        overrides["CARGO_BUILD_JOBS"] = "2"
+    return overrides
 
 
 root = Path(__file__).parent
@@ -103,26 +133,35 @@ setup(
     long_description=build_pypi_readme(root / "README.md", project["version"]),
     long_description_content_type="text/markdown",
     data_files=[
-        ("libexec/forersi", [
-            "terminal/src/integration/assets/pi/herdr-agent-state.ts",
-            # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
-            "src/forersi/agent_runtimes/pi/tool_mcp.ts",
-            "src/forersi/agent_runtimes/pi/ipc.ts",
-            "src/forersi/agent_runtimes/pi/context_window.ts",
-            "src/forersi/agent_runtimes/pi/login.ts",
-            "src/forersi/agent_runtimes/tool_stdio.py",
-            "src/forersi/agent_runtimes/antigravity/agy_launch.py",
-            "src/forersi/agent_runtimes/antigravity/native_status.py",
-            "src/forersi/agent_runtimes/antigravity/turn_events.py",
-        ]),
-        ("share/forersi/tasks/kaggle", [
-            "tasks/kaggle/house-prices-cpu.md",
-            "tasks/kaggle/house-prices-cpu_zh.md",
-        ]),
-        ("share/forersi/tasks/kaggle/data", [
-            "tasks/kaggle/data/ames_housing.csv.gz",
-            "tasks/kaggle/data/LICENSE-MODELDATA-MIT.txt",
-        ]),
+        (
+            "libexec/forersi",
+            [
+                "terminal/src/integration/assets/pi/herdr-agent-state.ts",
+                # Companion runtime scripts mirrored by `stage_runtime_asset` with `libexec/` fallback.
+                "src/forersi/agent_runtimes/pi/tool_mcp.ts",
+                "src/forersi/agent_runtimes/pi/ipc.ts",
+                "src/forersi/agent_runtimes/pi/context_window.ts",
+                "src/forersi/agent_runtimes/pi/login.ts",
+                "src/forersi/agent_runtimes/tool_stdio.py",
+                "src/forersi/agent_runtimes/antigravity/agy_launch.py",
+                "src/forersi/agent_runtimes/antigravity/native_status.py",
+                "src/forersi/agent_runtimes/antigravity/turn_events.py",
+            ],
+        ),
+        (
+            "share/forersi/tasks/kaggle",
+            [
+                "tasks/kaggle/house-prices-cpu.md",
+                "tasks/kaggle/house-prices-cpu_zh.md",
+            ],
+        ),
+        (
+            "share/forersi/tasks/kaggle/data",
+            [
+                "tasks/kaggle/data/ames_housing.csv.gz",
+                "tasks/kaggle/data/LICENSE-MODELDATA-MIT.txt",
+            ],
+        ),
     ],
     rust_extensions=[
         RustExtension(
@@ -131,10 +170,12 @@ setup(
             binding=Binding.Exec,
             cargo_manifest_args=[
                 "--locked",
-                "--config", str(root / "terminal/.cargo/config.toml"),
+                "--config",
+                str(root / "terminal/.cargo/config.toml"),
             ],
             env={
                 **os.environ,
+                **local_shared_build_env(root),
                 "RUSTUP_TOOLCHAIN": os.environ.get("RUSTUP_TOOLCHAIN") or toolchain,
                 "FORERSI_VERSION": project["version"],
             },

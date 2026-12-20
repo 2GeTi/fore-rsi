@@ -252,6 +252,7 @@ def encode_animated_apng(
     while APNG viewers play the progressive sweep, photonic comet, and peak radar pulse loop.
     """
     poster_im = Image.fromarray(rgba_final, "RGBA")
+    base_im = Image.fromarray(rgba_base, "RGBA")
     height, width = rgba_final.shape[:2]
     rx0, ry0, rx1, ry1 = reveal_bounds_px
     rx0 = max(0, min(width - 1, rx0))
@@ -264,39 +265,44 @@ def encode_animated_apng(
     durations_ms: list[int] = [0]  # Duration slot 0 corresponds to `default_image=True` poster.
 
     # Phase 1: Eased left-to-right frontier sweep with feathered edge and leading photonic spark.
-    sweep_steps = 10
+    sweep_steps = 6
     feather_px = 28
-    ramp = np.linspace(1.0, 0.0, feather_px, dtype=np.float32).reshape((1, feather_px, 1))
-    base_f = rgba_base[ry0:ry1, :, :].astype(np.float32)
-    final_f = rgba_final[ry0:ry1, :, :].astype(np.float32)
+    ramp_u16 = (
+        np.round(np.linspace(256.0, 0.0, feather_px)).astype(np.uint16).reshape((1, feather_px, 1))
+    )
 
     for step_idx in range(1, sweep_steps + 1):
         t = step_idx / sweep_steps
         eased = 1.0 - (1.0 - t) ** 2.4
         x_cut = round(rx0 + eased * (rx1 - rx0))
-        work = rgba_base.copy()
+        frame_im = base_im.copy()
         solid_end = max(rx0, x_cut - feather_px)
         if solid_end > rx0:
-            work[ry0:ry1, rx0:solid_end] = rgba_final[ry0:ry1, rx0:solid_end]
+            frame_im.paste(poster_im.crop((rx0, ry0, solid_end, ry1)), (rx0, ry0))
         blend_start = solid_end
         blend_end = min(width, x_cut)
         span = blend_end - blend_start
         if span > 0:
-            alpha = ramp[:, :span, :]
-            blended = base_f[:, blend_start:blend_end] * (1.0 - alpha) + (
-                final_f[:, blend_start:blend_end] * alpha
+            alpha = ramp_u16[:, :span, :]
+            base_strip = np.ascontiguousarray(rgba_base[ry0:ry1, blend_start:blend_end]).astype(
+                np.uint16
             )
-            work[ry0:ry1, blend_start:blend_end] = blended.astype(np.uint8)
+            final_strip = np.ascontiguousarray(rgba_final[ry0:ry1, blend_start:blend_end]).astype(
+                np.uint16
+            )
+            blended = ((base_strip * (256 - alpha) + final_strip * alpha + 128) >> 8).astype(
+                np.uint8
+            )
+            frame_im.paste(Image.fromarray(blended, "RGBA"), (blend_start, ry0))
 
-        frame_im = Image.fromarray(work, "RGBA")
         comet_pt, trail_pts = sample_frontier_at_x(arc_pts, float(x_cut))
         if comet_pt is not None:
             draw_photonic_comet(frame_im, comet_pt, trail_pts=trail_pts, scale=1.0)
         frames.append(frame_im)
-        durations_ms.append(65)
+        durations_ms.append(105)
 
     # Phase 2: Complete readable chart with dual expanding radar pulses on Peak & gliding comet.
-    pulse_steps = 7
+    pulse_steps = 4
     for p_idx in range(pulse_steps):
         u = p_idx / max(1, pulse_steps - 1)
         frame_im = poster_im.copy()
@@ -321,7 +327,7 @@ def encode_animated_apng(
             if c_pt is not None:
                 draw_photonic_comet(frame_im, c_pt, trail_pts=c_trail, scale=0.88)
         frames.append(frame_im)
-        durations_ms.append(120)
+        durations_ms.append(210)
 
     # Phase 3: Crisp full-chart showcase hold before looping.
     frames.append(poster_im)
@@ -336,7 +342,7 @@ def encode_animated_apng(
         append_images=frames,
         duration=durations_ms,
         loop=0,
-        compress_level=4,
+        compress_level=1,
     )
     return out.getvalue()
 

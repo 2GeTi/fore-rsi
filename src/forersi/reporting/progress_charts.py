@@ -16,19 +16,22 @@ editorial axes with luminous sapphire-cyan vertical gradient fills and external 
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import math
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from forersi.utils.paths import write_private_bytes
+from forersi.utils.paths import write_private_bytes, write_private_text
 
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .chart_animation import encode_animated_apng, enrich_animated_svg
@@ -104,6 +107,7 @@ def render_progress_charts(
     write_svg: bool = True,
     animate: bool = True,
     dpi: int = 240,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.{png,svg}` and `<stem>-search.{png,svg}` into `directory`.
 
@@ -136,6 +140,7 @@ def render_progress_charts(
         write_svg=write_svg,
         animate=animate,
         dpi=dpi,
+        cache_directory=cache_directory,
     )
 
 
@@ -150,6 +155,7 @@ def render_alternate_axis_charts(
     *,
     meta: ChartSessionMeta | None = None,
     write_svg: bool = True,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str] | None:
     """Render `<stem>-time-milestones.{png,svg}` and `<stem>-step-search.{png,svg}` when session timing exists."""
     effective_meta = meta or infer_fallback_meta(title, observations)
@@ -169,6 +175,7 @@ def render_alternate_axis_charts(
         baseline=baseline,
         meta=effective_meta,
         write_svg=write_svg,
+        cache_directory=cache_directory,
     )
 
 
@@ -188,6 +195,7 @@ def render_chart_pair(
     write_svg: bool = True,
     animate: bool = True,
     dpi: int = 240,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render or serve from LRU cache one `(milestones, search)` PNG/APNG + optional SVG pair."""
     milestones_path = directory / milestones_name
@@ -236,90 +244,101 @@ def render_chart_pair(
 
     from matplotlib import rc_context
 
+    disk_cache_dir = cache_directory if cache_directory is not None else directory
+    milestones_digest = chart_cache_key_digest(milestones_key)
+    search_digest = chart_cache_key_digest(search_key)
+
+    m_encoder: Callable[[], tuple[bytes, bytes]] | None = None
+    s_encoder: Callable[[], tuple[bytes, bytes]] | None = None
     with CHART_RENDER_LOCK:
-        cached_milestones = lookup_cached_chart_bundle(milestones_key)
-        cached_search = lookup_cached_chart_bundle(search_key)
+        cached_milestones = lookup_cached_chart_bundle(milestones_key) or lookup_disk_chart_bundle(
+            disk_cache_dir, milestones_name, milestones_digest, write_svg=write_svg
+        )
+        cached_search = lookup_cached_chart_bundle(search_key) or lookup_disk_chart_bundle(
+            disk_cache_dir, search_name, search_digest, write_svg=write_svg
+        )
         if cached_milestones is not None and cached_search is not None:
-            write_chart_bundle(
-                milestones_path,
-                milestones_svg_path,
-                cached_milestones,
-                write_svg=write_svg,
-            )
-            write_chart_bundle(
-                search_path,
-                search_svg_path,
-                cached_search,
-                write_svg=write_svg,
-            )
-            return milestones_name, search_name
-
-        families = resolve_chart_fonts()
-        scale = build_chart_scale(direction, observations, baseline, render_meta)
-        with (
-            rc_context(
-                {
-                    "font.family": "sans-serif",
-                    "font.sans-serif": families,
-                    "axes.unicode_minus": False,
-                    "mathtext.fontset": "dejavusans",
-                    "mathtext.default": "regular",
-                    "svg.fonttype": "none",
-                }
-            ),
-            warnings.catch_warnings(),
-        ):
-            warnings.filterwarnings(
-                "ignore", message=r"Glyph .* missing from font", category=UserWarning
-            )
-            if cached_milestones is not None:
-                m_bundle = cached_milestones
-            else:
-                m_bundle = render_milestones_chart(
-                    milestones_path.stem,
-                    title,
-                    direction,
-                    observations,
-                    baseline_index,
-                    baseline,
-                    scale,
-                    render_meta,
-                    x_axis=milestones_axis,
-                    animate=animate,
-                    write_svg=write_svg,
-                    dpi=dpi,
+            store_cached_chart_bundle(milestones_key, cached_milestones)
+            store_cached_chart_bundle(search_key, cached_search)
+        else:
+            families = resolve_chart_fonts()
+            scale = build_chart_scale(direction, observations, baseline, render_meta)
+            with (
+                rc_context(
+                    {
+                        "font.family": "sans-serif",
+                        "font.sans-serif": families,
+                        "axes.unicode_minus": False,
+                        "mathtext.fontset": "dejavusans",
+                        "mathtext.default": "regular",
+                        "svg.fonttype": "none",
+                    }
+                ),
+                warnings.catch_warnings(),
+            ):
+                warnings.filterwarnings(
+                    "ignore", message=r"Glyph .* missing from font", category=UserWarning
                 )
-                store_cached_chart_bundle(milestones_key, m_bundle)
-            write_chart_bundle(
-                milestones_path,
-                milestones_svg_path,
-                m_bundle,
-                write_svg=write_svg,
-            )
+                if cached_milestones is None:
+                    m_encoder = render_milestones_chart(
+                        milestones_path.stem,
+                        title,
+                        direction,
+                        observations,
+                        baseline_index,
+                        baseline,
+                        scale,
+                        render_meta,
+                        x_axis=milestones_axis,
+                        animate=animate,
+                        write_svg=write_svg,
+                        dpi=dpi,
+                    )
+                if cached_search is None:
+                    s_encoder = render_search_chart(
+                        search_path.stem,
+                        title,
+                        direction,
+                        observations,
+                        baseline,
+                        scale,
+                        render_meta,
+                        x_axis=search_axis,
+                        animate=animate,
+                        write_svg=write_svg,
+                        dpi=dpi,
+                    )
 
-            if cached_search is not None:
-                s_bundle = cached_search
-            else:
-                s_bundle = render_search_chart(
-                    search_path.stem,
-                    title,
-                    direction,
-                    observations,
-                    baseline,
-                    scale,
-                    render_meta,
-                    x_axis=search_axis,
-                    animate=animate,
-                    write_svg=write_svg,
-                    dpi=dpi,
-                )
-                store_cached_chart_bundle(search_key, s_bundle)
-            write_chart_bundle(
-                search_path,
-                search_svg_path,
-                s_bundle,
-                write_svg=write_svg,
-            )
+    if cached_milestones is not None:
+        m_bundle = cached_milestones
+    else:
+        assert m_encoder is not None
+        m_bundle = m_encoder()
+        store_cached_chart_bundle(milestones_key, m_bundle)
+    write_chart_bundle(
+        milestones_path,
+        milestones_svg_path,
+        m_bundle,
+        write_svg=write_svg,
+    )
+
+    if cached_search is not None:
+        s_bundle = cached_search
+    else:
+        assert s_encoder is not None
+        s_bundle = s_encoder()
+        store_cached_chart_bundle(search_key, s_bundle)
+    write_chart_bundle(
+        search_path,
+        search_svg_path,
+        s_bundle,
+        write_svg=write_svg,
+    )
+    record_disk_chart_digests(
+        directory,
+        disk_cache_dir,
+        {milestones_name: milestones_digest, search_name: search_digest},
+    )
     return milestones_name, search_name
 
 
@@ -367,7 +386,7 @@ def render_milestones_chart(
     animate: bool = True,
     write_svg: bool = True,
     dpi: int = 240,
-) -> tuple[bytes, bytes]:
+) -> Callable[[], tuple[bytes, bytes]]:
     """Render an animated APNG (or single-frame static PNG) + optional SVG milestone curve."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -717,7 +736,7 @@ def render_search_chart(
     animate: bool = True,
     write_svg: bool = True,
     dpi: int = 240,
-) -> tuple[bytes, bytes]:
+) -> Callable[[], tuple[bytes, bytes]]:
     """Render an animated APNG (or single-frame static PNG) + optional SVG search trajectory figure."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -1137,14 +1156,15 @@ def tag_callout_artists(
 def export_static_fallback_bundle(
     figure: Figure,
     canvas: FigureCanvasAgg,
-) -> tuple[bytes, bytes]:
+) -> Callable[[], tuple[bytes, bytes]]:
     """Export clean static PNG + SVG bytes when a series has no numeric data yet."""
     png_buf = io.BytesIO()
     canvas.print_png(png_buf)
     svg_buf = io.StringIO()
     figure.savefig(svg_buf, format="svg")
     figure.clear()
-    return png_buf.getvalue(), svg_buf.getvalue().encode("utf-8")
+    bundle = (png_buf.getvalue(), svg_buf.getvalue().encode("utf-8"))
+    return lambda: bundle
 
 
 def finalize_kinetic_bundle(
@@ -1159,8 +1179,8 @@ def finalize_kinetic_bundle(
     callout_delays: dict[str, float],
     animate: bool = True,
     write_svg: bool = True,
-) -> tuple[bytes, bytes]:
-    """Render final poster buffer, enrich vector SVG animations, and encode APNG or single-frame PNG."""
+) -> Callable[[], tuple[bytes, bytes]]:
+    """Capture Matplotlib buffers under lock and return a GIL-releasing encoder closure."""
     if not animate:
         png_buf = io.BytesIO()
         canvas.print_png(png_buf)
@@ -1170,7 +1190,8 @@ def finalize_kinetic_bundle(
             figure.savefig(svg_buf, format="svg")
             svg_bytes = svg_buf.getvalue().encode("utf-8")
         figure.clear()
-        return png_buf.getvalue(), svg_bytes
+        static_bundle = (png_buf.getvalue(), svg_bytes)
+        return lambda: static_bundle
 
     canvas.draw()
     rgba_final = np.asarray(canvas.buffer_rgba()).copy()
@@ -1204,23 +1225,27 @@ def finalize_kinetic_bundle(
 
     svg_buf = io.StringIO()
     figure.savefig(svg_buf, format="svg")
+    svg_raw = svg_buf.getvalue()
     figure.clear()
 
-    animated_svg = enrich_animated_svg(
-        svg_buf.getvalue(),
-        scope_key=scope_key,
-        reveal_x0_pt=reveal_x0_pt,
-        peak_pt=peak_svg_pt,
-        callout_delays=callout_delays,
-    )
-    animated_apng = encode_animated_apng(
-        rgba_base,
-        rgba_final,
-        frontier_img_pts=frontier_img_pts,
-        peak_img_pt=peak_img_pt,
-        reveal_bounds_px=reveal_bounds_px,
-    )
-    return animated_apng, animated_svg
+    def encode_outside_lock() -> tuple[bytes, bytes]:
+        animated_svg = enrich_animated_svg(
+            svg_raw,
+            scope_key=scope_key,
+            reveal_x0_pt=reveal_x0_pt,
+            peak_pt=peak_svg_pt,
+            callout_delays=callout_delays,
+        )
+        animated_apng = encode_animated_apng(
+            rgba_base,
+            rgba_final,
+            frontier_img_pts=frontier_img_pts,
+            peak_img_pt=peak_img_pt,
+            reveal_bounds_px=reveal_bounds_px,
+        )
+        return animated_apng, animated_svg
+
+    return encode_outside_lock
 
 
 # ---------------------------------------------------------------------------
@@ -1421,13 +1446,13 @@ def draw_gradient_area(
     steps = 144
     t = np.linspace(0.0, 1.0, steps)
     ramp = t if direction == "higher" else (1.0 - t)
-    alphas = 0.016 + 0.235 * (ramp**1.12)
-    rgba = np.zeros((steps, 1, 4), dtype=float)
+    alphas = np.clip(0.016 + 0.235 * (ramp**1.12), 0.0, 0.26)
+    rgba = np.empty((steps, 1, 4), dtype=np.uint8)
     # Blend smoothly from deep sapphire (#1668dc) near the base to sky cyan (#0ea5e9) at the crest.
-    rgba[:, 0, 0] = (22.0 * (1.0 - 0.35 * ramp) + 14.0 * (0.35 * ramp)) / 255.0
-    rgba[:, 0, 1] = (104.0 * (1.0 - 0.55 * ramp) + 165.0 * (0.55 * ramp)) / 255.0
-    rgba[:, 0, 2] = (220.0 * (1.0 - 0.55 * ramp) + 233.0 * (0.55 * ramp)) / 255.0
-    rgba[:, 0, 3] = np.clip(alphas, 0.0, 0.26)
+    rgba[:, 0, 0] = np.round(22.0 * (1.0 - 0.35 * ramp) + 14.0 * (0.35 * ramp)).astype(np.uint8)
+    rgba[:, 0, 1] = np.round(104.0 * (1.0 - 0.55 * ramp) + 165.0 * (0.55 * ramp)).astype(np.uint8)
+    rgba[:, 0, 2] = np.round(220.0 * (1.0 - 0.55 * ramp) + 233.0 * (0.55 * ramp)).astype(np.uint8)
+    rgba[:, 0, 3] = np.round(alphas * 255.0).astype(np.uint8)
 
     xlim_saved = axis.get_xlim()
     ylim_saved = axis.get_ylim()
@@ -1436,7 +1461,7 @@ def draw_gradient_area(
         extent=(x0, x1, y0, y1),
         origin="lower",
         aspect="auto",
-        interpolation="bicubic",
+        interpolation="bilinear",
         zorder=1.8,
     )
     img.set_gid("forersi-gradient-area")
@@ -1505,15 +1530,17 @@ def resolve_chart_fonts() -> list[str]:
         "Source Han Sans SC",
         "WenQuanYi Micro Hei",
         "WenQuanYi Zen Hei",
-        "Droid Sans Fallback",
         "Microsoft YaHei",
         "Heiti SC",
         "STHeiti",
         "Arial Unicode MS",
         "Helvetica Neue",
         "Helvetica",
+        "DejaVu Sans",
+        "Droid Sans Fallback",
     )
-    return [*(name for name in preferred if name in available), "DejaVu Sans"]
+    resolved = [name for name in preferred if name in available]
+    return resolved if "DejaVu Sans" in resolved else [*resolved, "DejaVu Sans"]
 
 
 MAX_CACHED_CHART_BUNDLES = 512
@@ -1579,7 +1606,6 @@ def build_chart_series_key(
         meta.metric,
         meta.unit,
         meta.is_zh,
-        meta.is_evolving,
         meta.baseline_name,
         meta.reference_lines,
         obs_tuple,
@@ -1767,3 +1793,67 @@ def store_cached_chart_bundle(key: tuple[object, ...], bundle: tuple[bytes, byte
         CHART_BUNDLE_CACHE.move_to_end(key)
         while len(CHART_BUNDLE_CACHE) > MAX_CACHED_CHART_BUNDLES:
             CHART_BUNDLE_CACHE.popitem(last=False)
+
+
+CHART_MANIFEST_FILENAME = ".chart-manifest.json"
+
+
+def chart_cache_key_digest(key: tuple[object, ...]) -> str:
+    """Return a compact 128-bit digest identifying all visual inputs in `key`."""
+    return hashlib.blake2b(repr(key).encode("utf-8"), digest_size=16).hexdigest()
+
+
+def read_disk_chart_manifest(directory: Path) -> dict[str, str]:
+    """Read `<directory>/.chart-manifest.json`, returning `{png_filename: digest}`."""
+    manifest_path = directory / CHART_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return {}
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return {
+                str(k): str(v)
+                for k, v in parsed.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+    return {}
+
+
+def lookup_disk_chart_bundle(
+    cache_dir: Path,
+    png_name: str,
+    expected_digest: str,
+    *,
+    write_svg: bool,
+) -> tuple[bytes, bytes] | None:
+    """Load `(png_bytes, svg_bytes)` from `cache_dir` when `.chart-manifest.json` matches `expected_digest`."""
+    if read_disk_chart_manifest(cache_dir).get(png_name) != expected_digest:
+        return None
+    png_file = cache_dir / png_name
+    svg_file = png_file.with_suffix(".svg")
+    if not png_file.is_file() or (write_svg and not svg_file.is_file()):
+        return None
+    with suppress(OSError):
+        return png_file.read_bytes(), (svg_file.read_bytes() if write_svg else b"")
+    return None
+
+
+def record_disk_chart_digests(
+    staging_dir: Path,
+    fallback_dir: Path,
+    updates: dict[str, str],
+) -> None:
+    """Persist live `{png_filename: digest}` entries into `<staging_dir>/.chart-manifest.json`."""
+    with CHART_CACHE_LOCK:
+        merged = (
+            read_disk_chart_manifest(fallback_dir)
+            if staging_dir == fallback_dir
+            else read_disk_chart_manifest(staging_dir)
+        )
+        merged.update(updates)
+        live = {name: digest for name, digest in merged.items() if (staging_dir / name).is_file()}
+        with suppress(OSError):
+            write_private_text(
+                staging_dir / CHART_MANIFEST_FILENAME,
+                json.dumps(live, sort_keys=True) + "\n",
+            )

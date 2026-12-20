@@ -216,6 +216,7 @@ def write_task_report(
                 usage=usage,
                 baseline_name=baseline_name,
                 reference_landmarks=read_reference_landmarks(directory),
+                cache_directory=assets_directory,
             )
             if staging is not None and groups
             else []
@@ -320,6 +321,7 @@ def render_comparisons(
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
     reference_landmarks: Sequence[tuple[str, str, str, float]] = (),
+    cache_directory: Path | None = None,
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG charts and template context dicts into `staging`.
 
@@ -341,7 +343,12 @@ def render_comparisons(
     )
     if total_explorations > base_meta.total_explorations:
         base_meta = replace(base_meta, total_explorations=total_explorations)
-    for key, observations in sorted(groups.items()):
+    sorted_items = sorted(groups.items())
+
+    def render_group_section(
+        entry: tuple[ComparisonKey, list[Observation]],
+    ) -> dict[str, object]:
+        key, observations = entry
         condition, metric, unit, direction = key
         objective = (
             ("越高越好" if direction == "higher" else "越低越好")
@@ -374,6 +381,7 @@ def render_comparisons(
             baseline_index,
             baseline,
             meta=chart_meta,
+            cache_directory=cache_directory,
         )
         alt_charts = render_alternate_axis_charts(
             staging,
@@ -384,6 +392,7 @@ def render_comparisons(
             baseline_index,
             baseline,
             meta=chart_meta,
+            cache_directory=cache_directory,
         )
 
         results = {}
@@ -410,51 +419,59 @@ def render_comparisons(
             }
         milestones_svg = Path(milestones).with_suffix(".svg").name
         search_svg = Path(search).with_suffix(".svg").name
-        sections.append(
-            {
-                "condition": condition,
-                "metric_label": f"{metric} ({unit})" if unit else metric,
-                "title": title,
-                "objective": objective,
-                "direction": direction,
-                "baseline": baseline_value,
-                "baseline_formatted": (
-                    format_report_metric_value(baseline_value)
-                    if baseline_value is not None
-                    else None
-                ),
-                "baseline_source": baseline_source,
-                "results": results,
-                "milestones_url": (REPORT_ASSETS_DIRECTORY / milestones).as_posix(),
-                "milestones_svg_url": (REPORT_ASSETS_DIRECTORY / milestones_svg).as_posix(),
-                "search_url": (REPORT_ASSETS_DIRECTORY / search).as_posix(),
-                "search_svg_url": (REPORT_ASSETS_DIRECTORY / search_svg).as_posix(),
-                "milestones_time_url": (
-                    (REPORT_ASSETS_DIRECTORY / alt_charts[0]).as_posix()
-                    if alt_charts is not None
-                    else None
-                ),
-                "milestones_time_svg_url": (
-                    (
-                        REPORT_ASSETS_DIRECTORY / Path(alt_charts[0]).with_suffix(".svg").name
-                    ).as_posix()
-                    if alt_charts is not None
-                    else None
-                ),
-                "search_step_url": (
-                    (REPORT_ASSETS_DIRECTORY / alt_charts[1]).as_posix()
-                    if alt_charts is not None
-                    else None
-                ),
-                "search_step_svg_url": (
-                    (
-                        REPORT_ASSETS_DIRECTORY / Path(alt_charts[1]).with_suffix(".svg").name
-                    ).as_posix()
-                    if alt_charts is not None
-                    else None
-                ),
-            }
-        )
+        return {
+            "condition": condition,
+            "metric_label": f"{metric} ({unit})" if unit else metric,
+            "title": title,
+            "objective": objective,
+            "direction": direction,
+            "baseline": baseline_value,
+            "baseline_formatted": (
+                format_report_metric_value(baseline_value)
+                if baseline_value is not None
+                else None
+            ),
+            "baseline_source": baseline_source,
+            "results": results,
+            "milestones_url": (REPORT_ASSETS_DIRECTORY / milestones).as_posix(),
+            "milestones_svg_url": (REPORT_ASSETS_DIRECTORY / milestones_svg).as_posix(),
+            "search_url": (REPORT_ASSETS_DIRECTORY / search).as_posix(),
+            "search_svg_url": (REPORT_ASSETS_DIRECTORY / search_svg).as_posix(),
+            "milestones_time_url": (
+                (REPORT_ASSETS_DIRECTORY / alt_charts[0]).as_posix()
+                if alt_charts is not None
+                else None
+            ),
+            "milestones_time_svg_url": (
+                (
+                    REPORT_ASSETS_DIRECTORY / Path(alt_charts[0]).with_suffix(".svg").name
+                ).as_posix()
+                if alt_charts is not None
+                else None
+            ),
+            "search_step_url": (
+                (REPORT_ASSETS_DIRECTORY / alt_charts[1]).as_posix()
+                if alt_charts is not None
+                else None
+            ),
+            "search_step_svg_url": (
+                (
+                    REPORT_ASSETS_DIRECTORY / Path(alt_charts[1]).with_suffix(".svg").name
+                ).as_posix()
+                if alt_charts is not None
+                else None
+            ),
+        }
+
+    if len(sorted_items) <= 1:
+        sections.extend(render_group_section(entry) for entry in sorted_items)
+        return sections
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    max_workers = min(8, len(sorted_items), max(2, os.cpu_count() or 2))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool_exec:
+        sections.extend(pool_exec.map(render_group_section, sorted_items))
     return sections
 
 

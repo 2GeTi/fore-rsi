@@ -68,7 +68,7 @@ Before opening or updating a pull request, run the full local verification scrip
 uv run --no-sync python scripts/verify_local.py
 ```
 
-`verify_local.py` runs `pre-commit --all-files` (Ruff, three-OS type checks, repository hygiene, and three-OS Rust clippy). It then builds a wheel, validates package metadata with `twine check --strict`, runs `scripts/verify_e2e.py` in an isolated temporary sandbox, and removes temporary build directories. See [docs/ci-cd.md](docs/ci-cd.md) for pipeline details.
+`verify_local.py` runs `pre-commit --all-files` (Ruff, three-OS type checks, repository hygiene, and three-OS Rust clippy when `terminal/` or packaging files change; pass `--full-terminal` to force). It then builds a wheel, validates package metadata with `twine check --strict`, runs `scripts/verify_e2e.py` in an isolated temporary sandbox (or offloads parallel runs via `--remote`), and removes temporary build directories. See [docs/ci-cd.md](docs/ci-cd.md) for pipeline details.
 
 ## Building distributions
 

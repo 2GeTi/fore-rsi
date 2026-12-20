@@ -68,7 +68,7 @@ pre-commit install
 uv run --no-sync python scripts/verify_local.py
 ```
 
-`verify_local.py` 先运行 `pre-commit --all-files`（涵盖 Ruff、三平台类型检查、仓库卫生与三平台 Rust clippy）。随后构建 wheel 包并执行 `twine check --strict`，在仓库外隔离目录跑通 `scripts/verify_e2e.py`，最后清理临时构建目录。详细流水线说明见 [docs/ci-cd_zh.md](docs/ci-cd_zh.md)。
+`verify_local.py` 先运行 `pre-commit --all-files`（涵盖 Ruff、三平台类型检查、仓库卫生，以及在 `terminal/` 或打包配置有改动时执行三平台 Rust clippy，传 `--full-terminal` 可强制运行）。随后构建 wheel 包并执行 `twine check --strict`，在仓库外隔离目录跑通 `scripts/verify_e2e.py`（也可通过 `--remote` 分流到远端服务器并行验证），最后清理临时构建目录。详细流水线说明见 [docs/ci-cd_zh.md](docs/ci-cd_zh.md)。
 
 ## 构建发行包
 
