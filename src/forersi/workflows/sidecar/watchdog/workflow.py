@@ -16,8 +16,8 @@ from forersi.config import WorkflowConfig
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
+from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
-from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow

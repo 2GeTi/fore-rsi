@@ -39,6 +39,7 @@ from forersi.utils.prompt_renderer import (
     merge_prompts,
     render_prompt_from_dirs,
 )
+from forersi.workflow_runtimes import HandoffSection
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.base_agent import (
     AgentTurnError,
@@ -46,7 +47,6 @@ from forersi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
-from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,

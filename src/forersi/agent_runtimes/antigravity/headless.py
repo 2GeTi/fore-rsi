@@ -64,6 +64,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                     runtime.changed.notify_all()
                     return
                 prompt = runtime.begin_prompt("queue" if runtime.queue else "steer")
+                dispatched_mode = runtime.pending_delivery
                 runtime.active_turn = True
                 runtime.workflow_turn_active = True
                 runtime.awaiting_turn_start = False
@@ -120,9 +121,22 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             async with runtime.changed:
                 runtime.active_turn = False
                 was_cancelled = runtime.completed_step_cancelled or runtime.headless_steer_preempted
+                was_steer_preempted = runtime.headless_steer_preempted
                 stop_error = runtime.pop_headless_stop_error()
                 runtime.completed_step_cancelled = False
                 runtime.headless_steer_preempted = False
+                if was_steer_preempted and runtime.pending_delivery is not None:
+                    if dispatched_mode == "queue":
+                        steered_notes = "\n\n".join(
+                            entry["message"] for entry in runtime.steers if entry.get("message")
+                        )
+                        runtime.clear_steers()
+                        runtime.pending_delivery = None
+                        runtime.queue.appendleft(
+                            f"{prompt}\n\n{steered_notes}" if steered_notes else prompt
+                        )
+                    else:
+                        runtime.pending_delivery = None
                 if not was_cancelled and not runtime.closed:
                     if result_error:
                         runtime.failure = result_error

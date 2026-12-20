@@ -48,6 +48,7 @@ from forersi.agent_runtimes.claude_code.context_window import (
 )
 from forersi.agent_runtimes.claude_code.record_file import (
     bind_session_transcript,
+    heal_dangling_claude_tool_uses,
     is_bound_claude_transcript,
     prepare_claude_session,
     remove_project_link,
@@ -157,6 +158,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         self.headless_subagent_tool_ids: set[str] = set()
         self.interactive_subagent_turns: set[tuple[str, str]] = set()
         self.last_headless_result_error: str | None = None
+        self.headless_preempt_requested = False
 
     @property
     def connected(self) -> bool:
@@ -353,11 +355,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                         self.changed.notify_all()
                         return
                     prompt = self.begin_prompt("queue" if self.queue else "steer")
+                    dispatched_mode = self.pending_delivery
                     self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                     turn_id = f"headless-{uuid4().hex}"
                     self.active_turn = turn_id
                     self.workflow_turn = turn_id
                     self.complete_step_requested = False
+                    self.headless_preempt_requested = False
                     self.headless_in_flight_tool_ids.clear()
                     self.headless_subagent_tool_ids.clear()
                     self.changed.notify_all()
@@ -406,6 +410,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     if had_subs and self.on_model_selection_changed is not None:
                         self.on_model_selection_changed()
                     await asyncio.to_thread(self.sync_headless_transcript, profile)
+                    if self.headless_preempt_requested and self.conversation_id is not None:
+                        owned_path = (
+                            session_directory(self.get_agent_file_path(""))
+                            / f"{self.conversation_id}.jsonl"
+                        )
+                        with suppress(OSError):
+                            await asyncio.to_thread(heal_dangling_claude_tool_uses, owned_path)
 
                 rc = process.returncode or 0
                 result_error = self.last_headless_result_error
@@ -414,8 +425,22 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                     self.active_turn = None
                     self.workflow_turn = None
                     was_completed_step = self.complete_step_requested
+                    was_preempted = self.headless_preempt_requested
                     self.complete_step_requested = False
-                    if not was_completed_step and not self.closed:
+                    self.headless_preempt_requested = False
+                    if was_preempted and self.pending_delivery is not None:
+                        if dispatched_mode == "queue":
+                            steered_notes = "\n\n".join(
+                                entry["message"] for entry in self.steers if entry.get("message")
+                            )
+                            self.clear_steers()
+                            self.pending_delivery = None
+                            self.queue.appendleft(
+                                f"{prompt}\n\n{steered_notes}" if steered_notes else prompt
+                            )
+                        else:
+                            self.pending_delivery = None
+                    if not was_completed_step and not was_preempted and not self.closed:
                         if result_error:
                             self.failure = result_error
                         elif rc != 0:
@@ -635,19 +660,108 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         """Archive `.session` while keeping prior `<uuid>.jsonl` transcripts for monotonic usage."""
         async with self.lifecycle, self.message_lock:
             await self.prepare_for_conversation_reset()
-            session_file = self.get_agent_file_path(".session")
-            had_session = session_file.is_file()
-            if had_session:
-                with suppress(OSError, ValueError):
-                    parsed = json.loads(session_file.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict) and parsed.get("id"):
-                        self.record_session_history(parsed)
-            session_file.unlink(missing_ok=True)
-            self.conversation_id = None
+            had_session = self.archive_active_session_file()
             if self.workspace_id is not None and (had_session or not self.dormant):
                 self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
                 await self.suspend_to_dormant_pane()
             return had_session
+
+    def archive_active_session_file(self) -> bool:
+        """Record active `.session` into `.history-sessions`, unlink `.session`, and clear ID."""
+        session_file = self.get_agent_file_path(".session")
+        had_session = session_file.is_file()
+        if had_session:
+            with suppress(OSError, ValueError):
+                parsed = json.loads(session_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("id"):
+                    self.record_session_history(parsed)
+        session_file.unlink(missing_ok=True)
+        self.conversation_id = None
+        return had_session
+
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: str = "workflow",
+    ) -> bool:
+        """Abort Claude's active headless subprocess tree or TUI turn and inject `message`."""
+        if not message.strip():
+            raise ValueError("Claude Code preempt_and_steer requires a non-empty message.")
+        async with self.preempt_lock:
+            if not self.headless_active:
+                await self.send_message(message, mode="steer", sender=sender)
+                return True
+            process: asyncio.subprocess.Process | None = None
+            job = None
+            async with self.changed:
+                if (
+                    self.closed
+                    or self.dormant
+                    or self.step_completed
+                    or self.failure is not None
+                    or (
+                        self.workflow_turn is None
+                        and self.pending_delivery is None
+                        and not self.queue
+                    )
+                ):
+                    raise RuntimeError(
+                        "Claude Code member has no active headless workflow turn to preempt."
+                    )
+                self.enqueue_prompt(message, "steer", sender)
+                if self.headless_process is not None and self.headless_process.returncode is None:
+                    self.headless_preempt_requested = True
+                    process = self.headless_process
+                    job = self.headless_job
+                elif self.headless_runner_task is None or self.headless_runner_task.done():
+                    self.pending_delivery = "steer"
+                    self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                    self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
+                self.changed.notify_all()
+            if process is not None:
+                await terminate_ephemeral_tree(process, job)
+            return True
+
+    async def kick_and_archive_conversation(self) -> bool:
+        """Kill any active Claude process tree out-of-band and archive `.session` to history."""
+        async with self.preempt_lock:
+            had_in_flight_turn = (
+                self.turn_in_progress
+                or self.active_turn is not None
+                or self.workflow_turn is not None
+                or self.has_pending_prompt
+            )
+            profile_dir = resolve_profile_config_dir("claude")
+            try:
+                if self.headless_active or self.headless_process is not None:
+                    await self.stop_headless_turn()
+                    with suppress(OSError):
+                        await asyncio.to_thread(self.sync_headless_transcript, profile_dir)
+                elif not self.dormant:
+                    with suppress(OSError):
+                        await asyncio.to_thread(self.snapshot_active_transcript, profile_dir)
+                    await self.disconnect()
+                    with suppress(Exception):
+                        await super().stop_agent_runtime(fast=True)
+                else:
+                    with suppress(OSError):
+                        await asyncio.to_thread(self.snapshot_active_transcript, profile_dir)
+                had_session = self.archive_active_session_file()
+                async with self.changed:
+                    self.failure = (
+                        "Claude Code workflow turn terminated by kick_and_respawn."
+                        if had_in_flight_turn
+                        else None
+                    )
+                    self.active_turn = None
+                    self.workflow_turn = None
+                    self.pending_delivery = None
+                    self.awaiting_start_deadline = None
+                    self.changed.notify_all()
+                return had_session
+            finally:
+                await self.finalize_kicked_pane_and_permits()
 
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` and schedule a resume restart if subagent, tool, or profile changed."""
@@ -765,7 +879,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 if not self.connected and not self.headless_active:
                     raise RuntimeError("Claude Code's input channel closed.")
                 if (
-                    not (self.headless_active and self.has_ready_steers)
+                    not self.has_ready_steers
                     and not self.has_pending_prompt
                     and self.workflow_turn is None
                 ):

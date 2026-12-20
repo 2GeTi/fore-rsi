@@ -31,7 +31,6 @@ from forersi.agent_runtimes.saved_transcript import (
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories, write_private_text
-from forersi.workflow_runtimes.context_handoff import read_planned_rotation_counts
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -39,17 +38,29 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     database_commit_token,
 )
+from forersi.workflow_runtimes.inflight_pulse import (
+    InFlightPulseMonitor,
+    InFlightWakeCriteria,
+    MemberInFlightPulse,
+)
 from forersi.workflow_runtimes.metric_comparisons import (
     FRONTIER_BRIEF_FILENAME,
     MATURE_ARCHIVE_FILENAME,
 )
 from forersi.workflow_runtimes.session_location import is_foreign_os_path
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
+from forersi.workflow_runtimes.turn1_briefing import (
+    read_kick_respawn_counts,
+    read_planned_rotation_counts,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "InFlightPulseMonitor",
+    "InFlightWakeCriteria",
+    "MemberInFlightPulse",
     "SessionMonitor",
     "SessionSnapshot",
     "build_monitored_session_context",
@@ -67,6 +78,7 @@ MONITOR_POLL_SECONDS = 0.5
 MAX_CACHED_POOL_SNAPSHOTS = 128
 POOL_SNAPSHOT_CACHE_LOCK = threading.Lock()
 POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[tuple[object, ...], PoolCounters]] = OrderedDict()
+SHARED_INFLIGHT_PULSE_MONITOR = InFlightPulseMonitor()
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
@@ -125,6 +137,7 @@ class SessionSnapshot:
     failed_attempts: int = 0
     watchdog_reports_count: int = 0
     watchdog_interventions_count: int = 0
+    kick_respawns_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         """Convert this snapshot into a JSON-serializable dictionary."""
@@ -146,10 +159,32 @@ class SessionMonitor:
                 +-- monotonic() >= deadline                --> wake (`scheduled_check_window`)
     """
 
-    def __init__(self, output_dir: Path) -> None:
-        """Bind default `output_dir` holding sibling or child monitored session directories."""
+    def __init__(
+        self,
+        output_dir: Path,
+        *,
+        pulse_criteria: InFlightWakeCriteria | None = None,
+    ) -> None:
+        """Bind default `output_dir` and zero-LLM `InFlightPulseMonitor`."""
         self.output_dir = output_dir.resolve()
         self.seen_baseline_settled_sessions: set[str] = set()
+        self.pulse_monitor = InFlightPulseMonitor(pulse_criteria)
+
+    def sample_inflight_pulses(self, session_ref: str | None) -> tuple[MemberInFlightPulse, ...]:
+        """Sample incremental mid-turn JSONL and workspace diff pulses for `session_ref`."""
+        if not session_ref or not session_ref.strip():
+            return ()
+        _, _, session_dir = resolve_monitored_session_target(self.output_dir, session_ref.strip())
+        return self.pulse_monitor.sample_session(session_dir)
+
+    async def sample_inflight_pulses_async(
+        self,
+        session_ref: str | None,
+    ) -> tuple[MemberInFlightPulse, ...]:
+        """Sample incremental `MemberInFlightPulse` snapshots off the event loop."""
+        if not session_ref or not session_ref.strip():
+            return ()
+        return await asyncio.to_thread(self.sample_inflight_pulses, session_ref)
 
     def snapshot(self, session_ref: str | None) -> SessionSnapshot | None:
         """Capture the current `SessionSnapshot` for `session_ref`, or `None` when unset."""
@@ -173,10 +208,11 @@ class SessionMonitor:
         wake_after_events: int = 1,
         min_routine_interval_seconds: float = 0.0,
         wake_on_watchdog_reports: bool = True,
+        wake_on_inflight_pulses: bool = True,
         interrupt_event: asyncio.Event | None = None,
         on_poll: Callable[[], None] | None = None,
     ) -> tuple[SessionSnapshot | None, list[str]]:
-        """Block with zero LLM spend until an urgent fault, debounced progress delta, or `timeout_seconds`."""
+        """Block with zero LLM spend until an urgent fault, mid-turn pulse signal, or `timeout_seconds`."""
         bounded_timeout = max(0.2, float(timeout_seconds))
         event_target = max(1, int(wake_after_events))
         targets: list[str] = []
@@ -191,6 +227,9 @@ class SessionMonitor:
                 baselines[ref] = snap
                 if snap.baseline_settled:
                     self.seen_baseline_settled_sessions.add(snap.session_directory)
+                if wake_on_inflight_pulses and snap.exists and snap.live_running_agents > 0:
+                    initial_pulses = await self.sample_inflight_pulses_async(ref)
+                    self.pulse_monitor.seed_baseline(snap.session_directory, initial_pulses)
 
         started_at = monotonic()
         routine_ready_at = started_at + max(
@@ -221,6 +260,19 @@ class SessionMonitor:
                     allow_routine=allow_routine or now >= deadline,
                     wake_on_watchdog_reports=wake_on_watchdog_reports,
                 )
+                if (
+                    wake_on_inflight_pulses
+                    and (allow_routine or now >= deadline)
+                    and current.exists
+                    and current.live_running_agents > 0
+                ):
+                    pulses = await self.sample_inflight_pulses_async(ref)
+                    reasons.extend(
+                        self.pulse_monitor.evaluate_wakeup_signals(
+                            current.session_directory,
+                            pulses,
+                        )
+                    )
                 if reasons:
                     if "baseline_settled" in reasons:
                         self.seen_baseline_settled_sessions.add(current.session_directory)
@@ -280,6 +332,10 @@ def evaluate_wakeup_reasons(
         and current.watchdog_interventions_count > baseline.watchdog_interventions_count
     ):
         reasons.append("inner_watchdog_intervention_published")
+
+    if current.kick_respawns_count > baseline.kick_respawns_count:
+        kick_delta = current.kick_respawns_count - baseline.kick_respawns_count
+        reasons.append(f"inner_kick_respawn_published(kicks=+{kick_delta})")
 
     settled_delta = max(0, current.settled_items - baseline.settled_items)
     failed_delta = max(0, current.failed_attempts - baseline.failed_attempts)
@@ -417,6 +473,10 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     watchdog_store = WatchdogReports(session_dir)
     watchdog_reports_count = len(watchdog_store.published_names())
     watchdog_interventions_count = len(watchdog_store.intervention_names())
+    kick_counts = read_kick_respawn_counts(
+        session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    )
+    kick_respawns_count = sum(kick_counts.values())
     return SessionSnapshot(
         session_name=session_name,
         session_directory=str(session_dir),
@@ -444,6 +504,7 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         failed_attempts=counters.failed_attempts,
         watchdog_reports_count=watchdog_reports_count,
         watchdog_interventions_count=watchdog_interventions_count,
+        kick_respawns_count=kick_respawns_count,
     )
 
 
@@ -556,11 +617,13 @@ def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, o
                 scan_targets.append((f"subworkflows/{child_dir.name}/", child_dir))
 
     for member_prefix, root_directory in scan_targets:
-        planned_counts = read_planned_rotation_counts(
+        wf_runtime_dir = (
             root_directory
             / WorkflowConfig.RUNTIME_DIR_NAME
             / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         )
+        planned_counts = read_planned_rotation_counts(wf_runtime_dir)
+        kick_counts = read_kick_respawn_counts(wf_runtime_dir)
         for workgroup_name, agent_name in sorted(discover_saved_members(root_directory)):
             transcripts = list_saved_member_transcript_files(
                 root_directory,
@@ -573,6 +636,10 @@ def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, o
             local_member = f"{workgroup_name}/{agent_name}"
             total_resets = max(0, len(ordered_paths) - 1)
             planned_rotations = min(total_resets, planned_counts.get(local_member, 0))
+            kick_respawns = min(
+                max(0, total_resets - planned_rotations),
+                kick_counts.get(local_member, 0),
+            )
             rows.append(
                 {
                     "member": f"{member_prefix}{local_member}",
@@ -580,7 +647,10 @@ def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, o
                     "conversation_count": len(ordered_paths),
                     "reset_count": total_resets,
                     "planned_rotation_count": planned_rotations,
-                    "unexpected_reset_count": max(0, total_resets - planned_rotations),
+                    "kick_respawn_count": kick_respawns,
+                    "unexpected_reset_count": max(
+                        0, total_resets - planned_rotations - kick_respawns
+                    ),
                     "latest_transcript_path": ordered_paths[-1],
                     "all_transcript_paths": ordered_paths,
                 }
@@ -713,6 +783,22 @@ def build_monitored_session_context(
             and str(row.get("workgroup") or "") not in {"checkers", "global"}
             and not str(row.get("member", "")).startswith(("checkers/", "global/"))
         }
+        kick_respawns = {
+            str(row["member"]): kick_count
+            for row in conversations
+            if isinstance(kick_count := row.get("kick_respawn_count"), int)
+            and kick_count > 0
+            and str(row.get("workgroup") or "") not in {"checkers", "global"}
+            and not str(row.get("member", "")).startswith(("checkers/", "global/"))
+        }
+        inflight_pulses = [
+            pulse.to_dict()
+            for pulse in SHARED_INFLIGHT_PULSE_MONITOR.sample_session(
+                session_dir,
+                live_agents=live_agents,
+                items=items,
+            )
+        ]
         watchdog_paths = [str(p.resolve()) for p in WatchdogReports(session_dir).list()]
         coord_transcripts = [
             p
@@ -786,7 +872,9 @@ def build_monitored_session_context(
                 },
             },
             "planned_context_rotations": planned_rotations,
+            "kick_respawns": kick_respawns,
             "stateful_role_resets": stateful_resets,
+            "inflight_pulses": inflight_pulses,
             "live_agents": live_agents,
             "agent_conversations": conversations,
         }
@@ -940,6 +1028,14 @@ def write_and_summarize_monitored_context(
     )
     raw_resets = full_context.get("stateful_role_resets")
     resets_map = raw_resets if isinstance(raw_resets, Mapping) else {}
+    raw_kicks = full_context.get("kick_respawns")
+    kicks_map = dict(raw_kicks) if isinstance(raw_kicks, Mapping) and raw_kicks else {}
+    raw_pulses = full_context.get("inflight_pulses")
+    pulse_rows = (
+        [row for row in raw_pulses if isinstance(row, Mapping)]
+        if isinstance(raw_pulses, list)
+        else []
+    )
     disk_free = full_context.get("disk_free_gib")
 
     anomalies: list[str] = []
@@ -1012,11 +1108,30 @@ def write_and_summarize_monitored_context(
             },
             "disk_free_gib": disk_free,
             "planned_context_rotations": full_context.get("planned_context_rotations") or {},
+            "kick_respawns": kicks_map,
             "stateful_role_resets": full_context.get("stateful_role_resets") or {},
             "active_anomalies": anomalies,
             "recent_watchdog_reports": watchdog_reports[-report_limit:] if report_limit > 0 else [],
             "all_transcript_paths": transcripts[-transcript_limit:] if transcript_limit > 0 else [],
         }
+        if pulse_rows and include_extra_paths:
+            summary["inflight_pulses"] = [
+                {
+                    key: row.get(key)
+                    for key in (
+                        "member",
+                        "step",
+                        "item_ids",
+                        "tool_calls_total",
+                        "consecutive_tool_error_streak",
+                        "writes_since_last_exec",
+                        "workspace_added_lines",
+                        "compaction_events",
+                    )
+                    if row.get(key) not in (None, 0, (), [])
+                }
+                for row in pulse_rows[:4]
+            ]
         if budget_status_map is not None:
             summary["budget_status"] = budget_status_map
         if include_extra_paths:

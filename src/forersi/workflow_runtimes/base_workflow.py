@@ -38,9 +38,9 @@ from forersi.utils.paths import (
     resolve_project_path,
     write_private_text,
 )
-from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
+from forersi.workflow_runtimes.turn1_briefing import HandoffSection
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,

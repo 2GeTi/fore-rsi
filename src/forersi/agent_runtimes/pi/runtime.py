@@ -114,6 +114,8 @@ class PiAgentRuntime(AgentRuntime):
         self.live_context_window_tokens: int | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
+        self.preempt_restart_event: asyncio.Event | None = None
+        self.kicked_in_flight = False
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.session_directory = self.get_agent_file_path("").resolve()
 
@@ -376,17 +378,86 @@ class PiAgentRuntime(AgentRuntime):
         """Archive the active Pi `session.jsonl` so the next turn opens a clean conversation."""
         async with self.lifecycle, self.message_lock:
             await self.prepare_for_conversation_reset()
-            archived = False
-            self.session_id = None
-            self.live_context_window_tokens = None
-            record = self.session_directory / "session.jsonl"
-            if record.is_file():
-                archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
-                await asyncio.to_thread(replace_path, record, archive_path)
-                archived = True
+            archived = await self.archive_active_record_file()
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
+
+    async def archive_active_record_file(self) -> bool:
+        """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
+        self.session_id = None
+        self.live_context_window_tokens = None
+        record = self.session_directory / "session.jsonl"
+        if not record.is_file():
+            return False
+        archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
+        await asyncio.to_thread(replace_path, record, archive_path)
+        return True
+
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: str = "workflow",
+    ) -> bool:
+        """Abort Pi's active mid-turn stream/tool in place (or restart RPC on same `.jsonl`) and steer."""
+        _ = sender
+        if not message.strip():
+            raise ValueError("Pi preempt_and_steer requires a non-empty message.")
+        async with self.preempt_lock:
+            if self.closed or self.dormant or self.pending_settled_seq is None:
+                raise RuntimeError("Pi member has no active workflow turn to preempt.")
+            if self.ipc_endpoint is not None:
+                try:
+                    async with asyncio.timeout(1.5), self.ipc_client() as client:
+                        response = await client.post("/preempt", json={"message": message})
+                        if response.status_code == 409:
+                            raise RuntimeError(response.json()["error"])
+                        response.raise_for_status()
+                        after = response.json().get("after")
+                        if isinstance(after, int) and self.pending_settled_seq is not None:
+                            self.pending_settled_seq = min(self.pending_settled_seq, after)
+                        return True
+                except (OSError, TimeoutError, httpx2.HTTPError):
+                    if not self.headless_active:
+                        raise
+
+            if not self.headless_active:
+                raise RuntimeError("Pi TUI IPC endpoint is unavailable for preemption.")
+            restart_gate = asyncio.Event()
+            self.preempt_restart_event = restart_gate
+            try:
+                await self.stop_headless_process()
+                self.cleanup_ipc_endpoint()
+                await self.open_headless_turn()
+                async with self.ipc_client() as client:
+                    response = await client.post(
+                        "/message",
+                        json={"message": message, "mode": "queue"},
+                    )
+                    response.raise_for_status()
+                    self.pending_settled_seq = int(response.json()["after"])
+            finally:
+                self.preempt_restart_event = None
+                restart_gate.set()
+            return True
+
+    async def kick_and_archive_conversation(self) -> bool:
+        """Kill any active Pi process tree out-of-band and archive `session.jsonl`."""
+        async with self.preempt_lock:
+            self.kicked_in_flight = self.turn_in_progress or self.pending_settled_seq is not None
+            self.pending_settled_seq = None
+            try:
+                if self.headless_active or self.headless_process is not None:
+                    await self.stop_headless_process()
+                    self.cleanup_ipc_endpoint()
+                elif not self.dormant:
+                    await self.stop_agent_runtime(fast=True)
+                else:
+                    self.cleanup_ipc_endpoint()
+                return await self.archive_active_record_file()
+            finally:
+                await self.finalize_kicked_pane_and_permits()
 
     def refresh_agent_config(self) -> None:
         """Rewrite `.instructions.md` and schedule reconnect when `max_subagents` or active profile changes."""
@@ -447,6 +518,7 @@ class PiAgentRuntime(AgentRuntime):
         if self.dormant and mode == "steer":
             raise RuntimeError("Pi member has no active workflow turn to steer.")
         if mode == "queue":
+            self.kicked_in_flight = False
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:
@@ -485,31 +557,53 @@ class PiAgentRuntime(AgentRuntime):
         body only when `agent_settled` fires, so long tool calls or benchmarks never time out.
         """
         if self.pending_settled_seq is None:
+            if self.kicked_in_flight:
+                self.kicked_in_flight = False
+                raise RuntimeError("Pi workflow turn terminated by kick_and_respawn.")
             raise RuntimeError("Submit a Pi message before waiting for settle.")
-        async with self.ipc_client() as client:
-            timeout = httpx2.Timeout(**(client.timeout.as_dict() | {"read": None}))
-            while (after := self.pending_settled_seq) is not None:
-                request = client.build_request(
-                    "GET", "/settled", params={"after": after}, timeout=timeout
-                )
-                async with asyncio.timeout(self.readiness_timeout_seconds):
-                    response = await client.send(request, stream=True)
-                try:
-                    response.raise_for_status()
-                    await response.aread()
-                    result = response.json()
-                finally:
-                    await response.aclose()
-                async with self.message_lock:
-                    if self.pending_settled_seq == after:
-                        self.pending_settled_seq = None
-                        if problem := result.get("input_required"):
-                            raise RuntimeError(problem)
-                        if error := result.get("error"):
-                            raise RuntimeError(error)
-                        if result["aborted"]:
-                            raise RuntimeError("Pi's workflow turn was aborted.")
-                        return
+        while (after := self.pending_settled_seq) is not None:
+            restart_gate = self.preempt_restart_event
+            if restart_gate is not None:
+                await restart_gate.wait()
+                continue
+            try:
+                async with self.ipc_client() as client:
+                    timeout = httpx2.Timeout(**(client.timeout.as_dict() | {"read": None}))
+                    request = client.build_request(
+                        "GET", "/settled", params={"after": after}, timeout=timeout
+                    )
+                    async with asyncio.timeout(self.readiness_timeout_seconds):
+                        response = await client.send(request, stream=True)
+                    try:
+                        response.raise_for_status()
+                        await response.aread()
+                        result = response.json()
+                    finally:
+                        await response.aclose()
+            except (OSError, httpx2.HTTPError) as error:
+                if self.preempt_restart_event is not None:
+                    await self.preempt_restart_event.wait()
+                    continue
+                if self.kicked_in_flight:
+                    self.kicked_in_flight = False
+                    raise RuntimeError(
+                        "Pi workflow turn terminated by kick_and_respawn."
+                    ) from error
+                raise
+            async with self.message_lock:
+                if self.kicked_in_flight:
+                    self.kicked_in_flight = False
+                    self.pending_settled_seq = None
+                    raise RuntimeError("Pi workflow turn terminated by kick_and_respawn.")
+                if self.pending_settled_seq == after:
+                    self.pending_settled_seq = None
+                    if problem := result.get("input_required"):
+                        raise RuntimeError(problem)
+                    if error := result.get("error"):
+                        raise RuntimeError(error)
+                    if result["aborted"]:
+                        raise RuntimeError("Pi's workflow turn was aborted.")
+                    return
 
     async def interrupt_completed_turn(self) -> None:
         """Settle an idle post-submission Pi turn in place via `POST /complete-step`."""

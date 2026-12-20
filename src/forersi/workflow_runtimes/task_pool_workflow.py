@@ -66,7 +66,6 @@ from forersi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
-from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
@@ -88,6 +87,7 @@ from forersi.workflow_runtimes.task import (
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
+from forersi.workflow_runtimes.turn1_briefing import HandoffSection
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces

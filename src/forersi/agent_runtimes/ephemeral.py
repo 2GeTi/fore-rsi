@@ -5,8 +5,6 @@
 
 import asyncio
 import os
-import signal
-import sys
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
@@ -15,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import psutil
 
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
 
 if TYPE_CHECKING:
     from .windows_job import WindowsProcessJob
@@ -177,27 +175,5 @@ async def terminate_ephemeral_tree(
     process: asyncio.subprocess.Process,
     job: "WindowsProcessJob | None",
 ) -> None:
-    """Release the headless invocation's Windows job or POSIX process group before draining output."""
-    if job is not None:
-        job.close()
-        if process.returncode is None:
-            # The process may still be suspended if job assignment failed during startup.
-            with suppress(ProcessLookupError, OSError):
-                process.kill()
-        return
-
-    children: list[psutil.Process] = []
-    with suppress(psutil.Error, OSError):
-        children = psutil.Process(process.pid).children(recursive=True)
-    if process.returncode is None:
-        with suppress(ProcessLookupError, OSError):
-            process.kill()
-    if sys.platform != "win32":
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(process.pid, signal.SIGKILL)
-    for child in children:
-        with suppress(psutil.Error, OSError):
-            child.kill()
-    if children:
-        with suppress(psutil.Error, OSError):
-            await asyncio.to_thread(psutil.wait_procs, children, timeout=0.5)
+    """Release the headless invocation's Windows job or POSIX process group immediately."""
+    await terminate_process_tree(process, timeout=0.0, job=job)

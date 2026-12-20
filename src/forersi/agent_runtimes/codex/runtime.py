@@ -438,6 +438,44 @@ class CodexAgentRuntime(AgentRuntime):
                 await self.suspend_to_dormant_pane()
             return archived
 
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: str = "workflow",
+    ) -> bool:
+        """Interrupt active Codex foreground tools/subagents over RPC and start a steered turn."""
+        _ = sender
+        if not message.strip():
+            raise ValueError("Codex preempt_and_steer requires a non-empty message.")
+        async with self.preempt_lock:
+            server = self.app_server
+            if self.closed or self.dormant or server is None or not self.turn_active:
+                raise RuntimeError("Codex member has no active workflow turn to preempt.")
+            await server.preempt_and_steer_turn(message)
+            return True
+
+    async def kick_and_archive_conversation(self) -> bool:
+        """Kill `codex app-server` and its child tool/subagent tree out-of-band and archive thread."""
+        async with self.preempt_lock:
+            try:
+                with suppress(OSError):
+                    await asyncio.to_thread(self.snapshot_active_thread)
+                if not self.headless_active and not self.dormant:
+                    with suppress(Exception):
+                        await super().stop_agent_runtime(fast=True)
+                await self.close_app_server()
+                archived = archive_member_thread(
+                    self.workflow_directory,
+                    self.get_agent_file_path(".id"),
+                )
+                self.thread = None
+                self.saved_thread_id = None
+                self.launched_auto_compact_tokens = None
+                return archived
+            finally:
+                await self.finalize_kicked_pane_and_permits()
+
     async def send_message(
         self,
         message: str,

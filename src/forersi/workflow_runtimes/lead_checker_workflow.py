@@ -41,7 +41,6 @@ from forersi.workflow_runtimes.base_agent import (
     BaseAgent,
     first_recoverable_fault,
 )
-from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -58,6 +57,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     commit_coordinator_task_submission,
     record_operator_intent,
 )
+from forersi.workflow_runtimes.turn1_briefing import HandoffSection
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint

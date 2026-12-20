@@ -206,6 +206,8 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_stop_error: str | None = None
         self.headless_awaiting_background = False
         self.headless_steer_preempted = False
+        self.tui_preempt_steer_pending = False
+        self.tui_preempt_cancelled = False
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -647,20 +649,119 @@ class AntigravityAgentRuntime(AgentRuntime):
         async with self.lifecycle, self.message_lock:
             current_id = self.native_session_id()
             await self.prepare_for_conversation_reset()
-            self.sync_owned_conversations(current_id)
-            archived = False
-            if current_id is not None:
-                self.record_history_id(current_id)
-                archived = True
-            self.id_file.unlink(missing_ok=True)
-            self.status_file.unlink(missing_ok=True)
-            self.conversation_id = None
-            self.transcript_published = False
-            self.expected_launch_id = None
-            self.reset_subagent_session_watermark()
+            archived = self.archive_active_id_file(current_id)
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
+
+    def archive_active_id_file(self, current_id: str | None = None) -> bool:
+        """Sync owned conversations, append `current_id` to `.history-ids`, and unlink `.id`."""
+        resolved_id = current_id if current_id is not None else self.native_session_id()
+        self.sync_owned_conversations(resolved_id)
+        with suppress(OSError):
+            self.snapshot_active_conversation()
+        archived = False
+        if resolved_id is not None:
+            self.record_history_id(resolved_id)
+            archived = True
+        self.id_file.unlink(missing_ok=True)
+        self.status_file.unlink(missing_ok=True)
+        self.conversation_id = None
+        self.transcript_published = False
+        self.expected_launch_id = None
+        self.reset_subagent_session_watermark()
+        return archived
+
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: str = "workflow",
+    ) -> bool:
+        """Preempt active `agy` foreground tools/subagents (headless or TUI) and inject `message`."""
+        if not message.strip():
+            raise ValueError("Antigravity preempt_and_steer requires a non-empty message.")
+        async with self.preempt_lock:
+            preempt_proc: asyncio.subprocess.Process | None = None
+            preempt_job: WindowsProcessJob | None = None
+            async with self.changed:
+                if self.closed or self.dormant or self.step_completed or self.failure is not None:
+                    raise RuntimeError("Antigravity member has no active workflow turn to preempt.")
+                if self.headless_active:
+                    if not self.workflow_turn_active and not self.awaiting_turn_start:
+                        raise RuntimeError(
+                            "Antigravity member has no active headless workflow turn to preempt."
+                        )
+                    self.enqueue_prompt(message, "steer", sender)
+                    if (
+                        self.headless_process is not None
+                        and self.headless_process.returncode is None
+                    ):
+                        self.headless_awaiting_background = False
+                        self.headless_steer_preempted = True
+                        preempt_proc = self.headless_process
+                        preempt_job = self.headless_job
+                    elif self.headless_runner_task is None or self.headless_runner_task.done():
+                        self.awaiting_turn_start = True
+                        self.awaiting_start_deadline = (
+                            time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                        )
+                        self.headless_runner_task = asyncio.create_task(
+                            run_agy_headless_turn_loop(self)
+                        )
+                else:
+                    if (
+                        self.terminal_id is None
+                        or not self.status_ready
+                        or not self.mcp_ready
+                        or not self.workflow_turn_active
+                    ):
+                        raise RuntimeError(
+                            "Antigravity member has no active TUI workflow turn to preempt."
+                        )
+                    self.tui_preempt_steer_pending = True
+                    self.enqueue_prompt(message, "steer", sender)
+                self.changed.notify_all()
+            if preempt_proc is not None:
+                await terminate_ephemeral_tree(preempt_proc, preempt_job)
+            return True
+
+    async def kick_and_archive_conversation(self) -> bool:
+        """Kill any active `agy` process tree out-of-band and archive `.id` into `.history-ids`."""
+        async with self.preempt_lock:
+            had_in_flight_turn = (
+                self.turn_in_progress
+                or self.active_turn
+                or self.workflow_turn_active
+                or self.awaiting_turn_start
+                or self.has_pending_prompt
+            )
+            current_id = self.native_session_id()
+            try:
+                if self.headless_active or self.headless_process is not None:
+                    await stop_agy_headless_turn(self)
+                elif not self.dormant:
+                    with suppress(Exception):
+                        await self.stop_agent_runtime(fast=True)
+                archived = self.archive_active_id_file(current_id)
+                async with self.changed:
+                    self.failure = (
+                        "Antigravity workflow turn terminated by kick_and_respawn."
+                        if had_in_flight_turn
+                        else None
+                    )
+                    self.active_turn = False
+                    self.workflow_turn_active = False
+                    self.awaiting_turn_start = False
+                    self.awaiting_start_deadline = None
+                    self.awaiting_background_tasks = False
+                    self.background_wait_deadline = None
+                    self.tui_preempt_steer_pending = False
+                    self.tui_preempt_cancelled = False
+                    self.changed.notify_all()
+                return archived
+            finally:
+                await self.finalize_kicked_pane_and_permits()
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any running manual operator turn to settle before arming workflow step tools."""
@@ -842,10 +943,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                                     f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
                                 )
                     if (
-                        not self.has_pending_prompt
+                        not self.has_ready_steers
+                        and not self.has_pending_prompt
                         and not self.awaiting_turn_start
                         and not self.workflow_turn_active
                         and not self.active_turn
+                        and not self.tui_preempt_cancelled
                         and self.agent_state in SETTLED_COMPOSER_STATES
                         and self.pending_input_count == 0
                     ):
@@ -1432,7 +1535,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                     return
                 target = self.terminal_id
                 steering = self.workflow_turn_active
+                preempt_esc = False
                 if steering:
+                    preempt_esc = self.tui_preempt_steer_pending
+                    self.tui_preempt_steer_pending = False
+                    if preempt_esc:
+                        self.tui_preempt_cancelled = True
                     raw_message = claim("steer")
 
             if not steering:
@@ -1443,6 +1551,20 @@ class AntigravityAgentRuntime(AgentRuntime):
                     if self.closed or self.awaiting_turn_start or not queue_ready():
                         continue
                     raw_message = claim("queue")
+
+            if steering and preempt_esc:
+                with suppress(OSError, subprocess.CalledProcessError):
+                    await run_terminal(
+                        ["agent", "send-keys", target, "esc"],
+                        self.terminal_session_name,
+                        capture_output=True,
+                    )
+                esc_deadline = time.monotonic() + 1.0
+                while time.monotonic() < esc_deadline and not self.closed:
+                    self.sync_status_from_disk()
+                    if not self.active_turn and self.agent_state in SETTLED_COMPOSER_STATES:
+                        break
+                    await asyncio.sleep(0.05)
 
             # The PTY can synchronously call back into a hook that needs self.changed.
             args = ["agent", "prompt", target, sanitize_composer_prompt(raw_message)]
@@ -1456,6 +1578,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     detail = f"{error.stdout or ''}\n{error.stderr or ''}".strip() or detail
                 busy = not steering and "agent_busy" in detail
                 async with self.changed:
+                    self.tui_preempt_cancelled = False
                     self.pending_delivery = None
                     self.awaiting_turn_start = False
                     self.awaiting_start_deadline = None
@@ -1470,6 +1593,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 continue
             if steering:
                 async with self.changed:
+                    self.tui_preempt_cancelled = False
                     self.accept_prompt()
                     # If Stop won the race, the submitted steer starts the next invocation.
                     self.awaiting_turn_start = self.workflow_turn_active and not self.active_turn
@@ -1764,7 +1888,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                     "NO_TOOL_CALL",
                     "INJECTED_RESPONSE",
                     "MAX_INVOCATIONS",
-                } or (self.completed_step_cancelled and reason == "USER_CANCELED")
+                } or (
+                    (self.completed_step_cancelled or self.tui_preempt_cancelled)
+                    and reason == "USER_CANCELED"
+                )
                 self.pending_step_spawns = 0
                 self.record_stream_activity(assistant_output=True)
                 if self.headless_active:
@@ -1821,6 +1948,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     elif (
                         self.awaiting_turn_start
                         or self.has_ready_steers
+                        or self.tui_preempt_cancelled
+                        or self.pending_delivery == "steer"
                         or self.pending_input_count > 0
                     ):
                         self.awaiting_background_tasks = False

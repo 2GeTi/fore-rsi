@@ -53,6 +53,7 @@ __all__ = [
     "SCENARIO_ENV",
     "main",
     "provision_wind_tunnel_harnesses",
+    "write_cli_launcher",
 ]
 
 PI_AMBIENT_KEYS = (
@@ -143,28 +144,40 @@ def provision_wind_tunnel_harnesses(
     }
 
 
-def write_cli_launcher(target: Path, script_path: Path, subcommand: str) -> None:
+def write_cli_launcher(
+    target: Path,
+    script_path: Path,
+    subcommand: str | None = None,
+) -> Path:
     """Create a direct `#!` script (POSIX) or native `.exe` wrapper (Windows) named `pi` or `claude`."""
+    argv_prefix = (
+        f"[{json.dumps(str(script_path))}, {json.dumps(subcommand)}, *sys.argv[1:]]"
+        if subcommand is not None
+        else f"[{json.dumps(str(script_path))}, *sys.argv[1:]]"
+    )
     entry_source = (
         "import runpy, sys\n"
         f"sys.path.insert(0, {json.dumps(str(script_path.parents[1]))})\n"
-        f"sys.argv = [{json.dumps(str(script_path))}, {json.dumps(subcommand)}, *sys.argv[1:]]\n"
+        f"sys.argv = {argv_prefix}\n"
         f"runpy.run_path({json.dumps(str(script_path))}, run_name='__main__')\n"
     )
     if sys.platform == "win32":
-        if write_windows_cli_exe(target.with_suffix(".exe"), entry_source):
-            return
+        exe_target = target.with_suffix(".exe")
+        if write_windows_cli_exe(exe_target, entry_source):
+            return exe_target
         cmd_target = target.with_suffix(".cmd")
+        sub_arg = f"{subcommand} " if subcommand is not None else ""
         cmd_target.write_text(
-            f'@echo off\r\n"{sys.executable}" -u "{script_path}" {subcommand} %*\r\n',
+            f'@echo off\r\n"{sys.executable}" -u "{script_path}" {sub_arg}%*\r\n',
             encoding="utf-8",
         )
-        return
+        return cmd_target
     # A direct `#!<python>` shebang gives `/proc/<pid>/cmdline` = `[python, "<dir>/pi", ...]`
     # without intermediate `sh`/`python -c` hops, so `forersi-terminal`'s `script_arg_agent_name`
     # identifies `Agent::Pi` / `Agent::Claude` on Linux, macOS, and BSD immediately.
     target.write_text(f"#!{sys.executable}\n{entry_source}", encoding="utf-8")
     target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return target
 
 
 def write_windows_cli_exe(exe_target: Path, entry_source: str) -> bool:
@@ -492,13 +505,17 @@ async def serve_pi_ipc_daemon(args: list[str], profile_dir: Path) -> int:
     settled_seq = 0
     running_turn = False
     last_error: str | None = None
+    active_turn_task: asyncio.Task[None] | None = None
+    preempted_tasks: set[asyncio.Task[None]] = set()
     condition = asyncio.Condition()
     stop_event = asyncio.Event()
     background_tasks: set[asyncio.Task[None]] = set()
 
     async def run_turn(prompt_text: str) -> None:
-        nonlocal settled_seq, running_turn, last_error
+        nonlocal settled_seq, running_turn, last_error, active_turn_task
+        current_task = asyncio.current_task()
         err: str | None = None
+        was_preempted = False
         report_herdr_pi_state("working", session_path=record_file)
         try:
             turn_outcome = await execute_wind_tunnel_turn(
@@ -511,15 +528,24 @@ async def serve_pi_ipc_daemon(args: list[str], profile_dir: Path) -> int:
             )
             append_pi_usage_row(record_file, model=model, prompt_tokens=turn_outcome.prompt_tokens)
             err = turn_outcome.error
+        except asyncio.CancelledError:
+            was_preempted = current_task in preempted_tasks
+            if current_task is not None:
+                preempted_tasks.discard(current_task)
+            if not was_preempted:
+                err = "Wind-tunnel Pi turn cancelled."
         except Exception as exc:
             err = f"Wind-tunnel Pi turn error: {exc}\n{traceback.format_exc()}"
         finally:
-            report_herdr_pi_state("idle", session_path=record_file)
-            async with condition:
-                running_turn = False
-                last_error = err
-                settled_seq += 1
-                condition.notify_all()
+            if not was_preempted:
+                report_herdr_pi_state("idle", session_path=record_file)
+                async with condition:
+                    if active_turn_task is current_task:
+                        active_turn_task = None
+                    running_turn = False
+                    last_error = err
+                    settled_seq += 1
+                    condition.notify_all()
 
     async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal running_turn, last_error
@@ -553,6 +579,27 @@ async def serve_pi_ipc_daemon(args: list[str], profile_dir: Path) -> int:
             if method == "POST" and target == "/complete-step":
                 await send_http_json(writer, 200, {"aborted_in_place": False, "active_tools": 0})
                 return
+            if method == "POST" and target == "/preempt":
+                nonlocal active_turn_task
+                payload = json.loads(body.decode("utf-8"))
+                async with condition:
+                    after = settled_seq
+                    prior_task = active_turn_task
+                    was_running = prior_task is not None and not prior_task.done()
+                    if was_running and prior_task is not None:
+                        preempted_tasks.add(prior_task)
+                        prior_task.cancel()
+                    running_turn = True
+                    last_error = None
+                if was_running and prior_task is not None:
+                    with suppress(BaseException):
+                        await prior_task
+                turn_task = asyncio.create_task(run_turn(str(payload.get("message") or "")))
+                active_turn_task = turn_task
+                background_tasks.add(turn_task)
+                turn_task.add_done_callback(background_tasks.discard)
+                await send_http_json(writer, 202, {"after": after, "preempted": was_running})
+                return
             if method == "POST" and target == "/message":
                 payload = json.loads(body.decode("utf-8"))
                 async with condition:
@@ -560,6 +607,7 @@ async def serve_pi_ipc_daemon(args: list[str], profile_dir: Path) -> int:
                     running_turn = True
                     last_error = None
                 turn_task = asyncio.create_task(run_turn(str(payload.get("message") or "")))
+                active_turn_task = turn_task
                 background_tasks.add(turn_task)
                 turn_task.add_done_callback(background_tasks.discard)
                 await send_http_json(writer, 202, {"after": after})
@@ -674,9 +722,7 @@ def run_claude_cli(args: list[str]) -> int:
     if "--version" in args:
         print("claude 1.0.0-windtunnel")
         return 0
-    config_dir = Path(
-        os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")
-    ).expanduser()
+    config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")).expanduser()
     is_default = config_dir.resolve() == (Path.home() / ".claude").resolve()
     acct_file = (
         config_dir / ".claude.json"
@@ -689,7 +735,9 @@ def run_claude_cli(args: list[str]) -> int:
             raw = json.loads(acct_file.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(oauth := raw.get("oauthAccount"), dict):
                 email = str(oauth.get("emailAddress") or oauth.get("accountUuid") or "").strip()
-    logged_in = bool(email) or (is_default and bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()))
+    logged_in = bool(email) or (
+        is_default and bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
+    )
 
     if len(args) >= 2 and args[0] == "auth" and args[1] == "status":
         print(json.dumps({"loggedIn": logged_in, "authMethod": "claude.ai", "email": email}))

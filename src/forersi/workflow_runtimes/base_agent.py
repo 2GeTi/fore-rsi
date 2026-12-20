@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import json
 import re
+import subprocess
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
@@ -37,16 +38,19 @@ from forersi.agent_runtimes.base_runtime import (
 )
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
-from forersi.workflow_runtimes.context_handoff import (
-    build_agent_compaction_note,
-    clear_pending_handoff,
-    consume_pending_handoff_card,
-    observe_agent_prompt_tokens,
-    rotate_agent_conversation,
-    write_pending_handoff,
-)
+from forersi.utils.paths import write_private_text
+from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
 from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
+from forersi.workflow_runtimes.turn1_briefing import (
+    KickDirective,
+    build_agent_compaction_note,
+    clear_pending_turn1_briefing,
+    consume_pending_turn1_briefing,
+    observe_agent_prompt_tokens,
+    rotate_agent_conversation,
+    write_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.turn_active_work import TurnActiveWorkTracker
 
 if TYPE_CHECKING:
@@ -58,6 +62,7 @@ __all__ = [
     "SESSION_AUTH_EXPIRED_RE",
     "TURN_RUNTIME_EXCEPTIONS",
     "AgentContextOverflowError",
+    "AgentKickedTurnError",
     "AgentNonRetryableTurnError",
     "AgentQuotaExhaustedError",
     "AgentState",
@@ -68,6 +73,7 @@ __all__ = [
     "InboxMessage",
     "StepToolCalls",
     "TurnActiveWorkTracker",
+    "archive_and_reset_git_workspace",
     "build_step_retry_prompt",
     "classify_turn_error",
     "coalesce_inbox_messages",
@@ -248,6 +254,22 @@ class AgentQuotaExhaustedError(AgentTurnError):
         self.agent = agent
 
 
+class AgentKickedTurnError(AgentTurnError):
+    """Raised out-of-band when a supervisor aborts a poisoned turn via `kick_and_respawn`."""
+
+    def __init__(
+        self,
+        directive: KickDirective,
+        *,
+        agent: "BaseAgent | None" = None,
+    ) -> None:
+        """Record `directive` and `agent` so the owning subflow immediately respawns Turn 1."""
+        label = agent.get_full_name() if agent is not None else "agent"
+        super().__init__(f"{label} turn kicked and respawned: {directive.reason}")
+        self.directive = directive
+        self.agent = agent
+
+
 @dataclass
 class StepToolCalls:
     """Track accepted tool calls and `ToolError` rejections during one attempt of a workflow step."""
@@ -287,6 +309,7 @@ class BaseAgent:
     role_name: ClassVar[str]
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
+    INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
     TRANSIENT_TURN_RETRY_LIMIT: ClassVar[int] = 4
     CONTEXT_OVERFLOW_RECOVERY_LIMIT: ClassVar[int] = 2
     MAX_TRANSIENT_BACKOFF_SECONDS: ClassVar[float] = 45.0
@@ -329,6 +352,9 @@ class BaseAgent:
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
         self.foreground_turn_lock = asyncio.Lock()
+        self.preempt_lock = asyncio.Lock()
+        self.turn_attempt_generation: int = 0
+        self.pending_kick: tuple[int, KickDirective] | None = None
         self.registered_step_models: dict[type[BaseModel], str] = {}
         self.active_step_validators: dict[type[BaseModel], StepModelValidator[Any]] = {}
         self.active_step_result: BaseModel | None = None
@@ -618,6 +644,8 @@ class BaseAgent:
         dispatched_inbox_for_overflow: list[InboxMessage] = []
         status: ToolSubmissionStatus = "not_submitted"
         self.active_step_name = expected.step
+        self.turn_attempt_generation += 1
+        active_generation = self.turn_attempt_generation
         self.base_workflow.publish_agent_states()
         try:
             with self.track_step_active_work():
@@ -642,6 +670,10 @@ class BaseAgent:
                                 if stamp != prior_stamp:
                                     turn_started_epoch = time.time()
                             await self.wait_for_settle()
+                        if (kicked := self.consume_pending_kick(active_generation)) is not None:
+                            if self.state == AgentState.RUNNING:
+                                await self.set_state(self.idle_state)
+                            raise AgentKickedTurnError(kicked, agent=self)
                         dispatched_inbox_for_overflow.clear()
                         self.model_verified = True
                         self.agent_scheduler.record_turn_quota_healthy(
@@ -653,7 +685,15 @@ class BaseAgent:
                             self.agent_runtime.harness_name, False
                         )
                         prompt_accepted = True
+                    except AgentKickedTurnError:
+                        if self.state == AgentState.RUNNING:
+                            await self.set_state(self.idle_state)
+                        raise
                     except TURN_RUNTIME_EXCEPTIONS as error:
+                        if (kicked := self.consume_pending_kick(active_generation)) is not None:
+                            if self.state == AgentState.RUNNING:
+                                await self.set_state(self.idle_state)
+                            raise AgentKickedTurnError(kicked, agent=self) from error
                         (
                             already_completed,
                             transient_failures,
@@ -701,6 +741,7 @@ class BaseAgent:
                         active_prompt = next_prompt
                 return status == "submitted"
         finally:
+            self.consume_pending_kick(active_generation)
             # Cancellation or exhausted recovery must disarm tools before releasing the assignment.
             if (calls := self.active_step_calls) is not None and calls.expected is expected:
                 self.step_tool_calls = None
@@ -738,7 +779,7 @@ class BaseAgent:
             calls.outcome = "submitted"
             self.model_verified = True
             if self.last_dispatched_handoff:
-                clear_pending_handoff(
+                clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
                     self.get_full_name(),
                 )
@@ -850,6 +891,8 @@ class BaseAgent:
         overflow_recoveries = 0
         dispatched_inbox_for_overflow: list[InboxMessage] = []
         self.active_step_name = step
+        self.turn_attempt_generation += 1
+        active_generation = self.turn_attempt_generation
         self.base_workflow.publish_agent_states()
         try:
             with self.track_step_active_work():
@@ -869,6 +912,10 @@ class BaseAgent:
                                 if stamp != prior_stamp:
                                     turn_started_epoch = time.time()
                             await self.wait_for_settle()
+                        if (kicked := self.consume_pending_kick(active_generation)) is not None:
+                            if self.state == AgentState.RUNNING:
+                                await self.set_state(self.idle_state)
+                            raise AgentKickedTurnError(kicked, agent=self)
                         dispatched_inbox_for_overflow.clear()
                         self.model_verified = True
                         self.agent_scheduler.record_turn_quota_healthy(
@@ -880,7 +927,15 @@ class BaseAgent:
                             self.agent_runtime.harness_name, False
                         )
                         return
+                    except AgentKickedTurnError:
+                        if self.state == AgentState.RUNNING:
+                            await self.set_state(self.idle_state)
+                        raise
                     except TURN_RUNTIME_EXCEPTIONS as error:
+                        if (kicked := self.consume_pending_kick(active_generation)) is not None:
+                            if self.state == AgentState.RUNNING:
+                                await self.set_state(self.idle_state)
+                            raise AgentKickedTurnError(kicked, agent=self) from error
                         try:
                             transient_failures, resume = await self.recover_after_turn_error(
                                 error,
@@ -926,6 +981,7 @@ class BaseAgent:
                                 "then continue from your existing context and finish the current step."
                             )
         finally:
+            self.consume_pending_kick(active_generation)
             self.base_workflow.record_member_turn_usage(
                 self, node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids
             )
@@ -952,7 +1008,7 @@ class BaseAgent:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 reset_ok = await self.reset_conversation()
             if reset_ok:
-                write_pending_handoff(
+                write_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
                     self.get_full_name(),
                     kind="overflow",
@@ -1379,7 +1435,7 @@ class BaseAgent:
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
             if not self.agent_runtime.is_entry_pane:
-                pending_handoff = consume_pending_handoff_card(self)
+                pending_handoff = consume_pending_turn1_briefing(self)
                 reanchor_triggered = self.consume_compaction_notice()
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
@@ -1453,18 +1509,146 @@ class BaseAgent:
 
         watcher = asyncio.create_task(log_pending_turn())
         linger_settler = asyncio.create_task(self.agent_runtime.settle_lingering_completed_turn())
+        usage_refresher = asyncio.create_task(self.stream_inflight_turn_usage())
         settled_cleanly = False
         try:
             await self.agent_runtime.wait_for_settle()
-            settled_cleanly = True
+            settled_cleanly = self.pending_kick is None
         finally:
-            for helper in (watcher, linger_settler):
+            for helper in (watcher, linger_settler, usage_refresher):
                 helper.cancel()
                 with suppress(asyncio.CancelledError):
                     await helper
             self.collect_undelivered_messages(turn_settled=settled_cleanly)
         if self.state == AgentState.RUNNING:
             await self.set_state(self.idle_state)
+
+    async def stream_inflight_turn_usage(self) -> None:
+        """Refresh incremental token/USD billing mid-turn whenever live transcript bytes advance."""
+        last_activity = 0.0
+        last_mtime = 0.0
+        while not self.base_workflow.shutting_down:
+            await asyncio.sleep(self.INFLIGHT_USAGE_REFRESH_SECONDS)
+            current_activity = self.agent_runtime.last_stream_activity_at
+            current_mtime = 0.0
+            with suppress(OSError):
+                for path in self.agent_runtime.conversation_files():
+                    current_mtime = max(current_mtime, path.stat().st_mtime)
+            if current_activity <= last_activity and current_mtime <= last_mtime:
+                continue
+            last_activity = current_activity
+            last_mtime = current_mtime
+            with suppress(Exception):
+                self.base_workflow.record_member_turn_usage(
+                    self,
+                    node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                )
+
+    def consume_pending_kick(self, generation: int) -> KickDirective | None:
+        """Pop and return the `KickDirective` targeting `generation`, or `None`."""
+        if self.pending_kick is not None and self.pending_kick[0] == generation:
+            directive = self.pending_kick[1]
+            self.pending_kick = None
+            return directive
+        return None
+
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: "BaseAgent | str | None" = None,
+    ) -> bool:
+        """Interrupt an active healthy turn out-of-band to inject an urgent factual update.
+
+        Never acquires `self.foreground_turn_lock`. Preserves the active session/thread ID so the
+        suspended `wait_for_settle()` continues seamlessly until the steered turn completes. If the
+        agent is currently idle or already finished its step, buffers `message` in `self.inbox`.
+        """
+        cleaned = message.strip()
+        if not cleaned:
+            raise ValueError("preempt_and_steer requires a non-empty factual message.")
+        async with self.preempt_lock:
+            if (
+                self.base_workflow.shutting_down
+                or self.agent_runtime.closed
+                or self.state in (AgentState.RETIRED, AgentState.FAILED)
+            ):
+                return False
+            sender_label = self.sender_label(sender)
+            if (
+                self.state != AgentState.RUNNING
+                or self.agent_runtime.step_completed
+                or not self.agent_runtime.turn_active
+            ):
+                self.add_to_inbox(cleaned, sender=sender_label)
+                return False
+            notice = f"[Urgent factual update from {sender_label}]\n{cleaned}"
+            steered = await self.agent_runtime.preempt_and_steer(notice, sender=sender_label)
+            self.base_workflow.record_member_turn_usage(
+                self,
+                node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+            )
+            return steered
+
+    async def kick_and_respawn(self, directive: KickDirective) -> bool:
+        """Kill a poisoned turn out-of-band, archive its transcript, reset dirty files, and arm Turn 1.
+
+        Never waits on `self.foreground_turn_lock`. Flushes monotonic token/USD billing immediately
+        after archiving the killed conversation, exports any uncommitted workspace diff to
+        `directive.archive_patch_path` before hard-resetting `directive.reset_workspace_path`,
+        clears poisoned inbox notices, persists the four-section `Turn1Briefing`, and unblocks any
+        suspended `request_submission` / `run_unstructured_turn` with `AgentKickedTurnError`.
+        """
+        async with self.preempt_lock:
+            if (
+                self.base_workflow.shutting_down
+                or self.agent_runtime.is_entry_pane
+                or self.agent_runtime.closed
+                or self.state in (AgentState.RETIRED, AgentState.FAILED)
+            ):
+                return False
+            self.pending_tool_refresh = False
+            if self.foreground_turn_lock.locked() or self.agent_runtime.turn_active:
+                self.pending_kick = (self.turn_attempt_generation, directive)
+            try:
+                await self.agent_runtime.kick_and_archive_conversation()
+            finally:
+                self.base_workflow.record_member_turn_usage(
+                    self,
+                    node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                )
+
+            if directive.reset_workspace_path:
+                archive_target = (
+                    Path(directive.archive_patch_path) if directive.archive_patch_path else None
+                )
+                await asyncio.to_thread(
+                    archive_and_reset_git_workspace,
+                    Path(directive.reset_workspace_path),
+                    archive_target,
+                )
+
+            self.clear_pending_inbox()
+            self.last_observed_prompt_tokens = 0
+            self.peak_prompt_tokens = 0
+            self.observed_compaction_events = 0
+            self.observed_conversation_key = ""
+            self.compaction_detected_since_last_step = False
+            self.last_dispatched_compaction_reanchor = False
+            self.last_dispatched_handoff = False
+            write_pending_turn1_briefing(
+                self.base_workflow.workflow_runtime_directory,
+                self.get_full_name(),
+                kind="kick",
+                reason=directive.reason,
+                role=self.role_name,
+                planned=True,
+                briefing=directive.briefing,
+            )
+            if not self.foreground_turn_lock.locked() and self.state == AgentState.RUNNING:
+                await self.set_state(self.idle_state)
+            self.base_workflow.publish_agent_states()
+            return True
 
     def require_tool_submission(self, tool_name: str, *, allow_multiple: bool = False) -> None:
         """Guard a role MCP tool so it succeeds only during the step that requested it."""
@@ -1516,7 +1700,7 @@ class BaseAgent:
         reset = await self.agent_runtime.reset_conversation()
         self.collect_undelivered_messages()
         if reset:
-            clear_pending_handoff(
+            clear_pending_turn1_briefing(
                 self.base_workflow.workflow_runtime_directory,
                 self.get_full_name(),
             )
@@ -1699,7 +1883,7 @@ class BaseAgent:
             self.compaction_detected_since_last_step = True
         if turn_settled:
             if accepted and self.last_dispatched_handoff:
-                clear_pending_handoff(
+                clear_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
                     self.get_full_name(),
                 )
@@ -1974,6 +2158,8 @@ def classify_turn_error(
          `RESOURCE_EXHAUSTED`.
       5. `AgentTransientTurnError` (`2.0s` base): local socket, IPC, or stream transport glitches.
     """
+    if isinstance(error, AgentKickedTurnError):
+        return error, 0.0
     if isinstance(error, AgentQuotaExhaustedError):
         return error, 0.0
     if isinstance(error, AgentContextOverflowError):
@@ -2190,3 +2376,56 @@ def build_step_submission_tool(agent: BaseAgent, model_cls: type[BaseModel]) -> 
     tool_fn.__annotations__ = annotations
     tool_fn.__signature__ = inspect.Signature(parameters, return_annotation=dict[str, object])
     return submit_step_model
+
+
+def archive_and_reset_git_workspace(
+    workspace_path: Path,
+    archive_patch_path: Path | None = None,
+) -> bool:
+    """Export any dirty diff from `workspace_path` to `archive_patch_path`, then reset to `HEAD`.
+
+    Called off the event loop by `BaseAgent.kick_and_respawn`. Stages intent-to-add (`git add -N .`)
+    before `git diff --binary HEAD` so newly created untracked files are preserved inside the
+    pathological `.patch` specimen before `git reset --hard HEAD` and `git clean -fdx` restore a
+    clean checkout.
+    """
+    resolved = workspace_path.expanduser().resolve()
+    if not resolved.is_dir() or not (resolved / ".git").exists():
+        return False
+    if archive_patch_path is not None:
+        subprocess.run(
+            ["git", "-C", str(resolved), "add", "-N", "."],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        diff_res = subprocess.run(
+            ["git", "-C", str(resolved), "diff", "--binary", "HEAD"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            creationflags=BACKGROUND_PROCESS_FLAGS,
+        )
+        if diff_res.returncode == 0 and diff_res.stdout:
+            archive_target = archive_patch_path.expanduser().resolve()
+            archive_target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_private_text(
+                archive_target,
+                diff_res.stdout.decode("utf-8", errors="replace"),
+            )
+    reset_res = subprocess.run(
+        ["git", "-C", str(resolved), "reset", "--hard", "HEAD"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+    clean_res = subprocess.run(
+        ["git", "-C", str(resolved), "clean", "-fdx"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+    return reset_res.returncode == 0 and clean_res.returncode == 0

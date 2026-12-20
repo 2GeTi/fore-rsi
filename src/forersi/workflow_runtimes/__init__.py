@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         Quota,
     )
     from forersi.workflow_runtimes.base_agent import (
+        AgentKickedTurnError,
         AgentState,
         BaseAgent,
         ExpectedToolCalls,
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
         ReferenceSession,
         SharedCache,
     )
-    from forersi.workflow_runtimes.context_handoff import HandoffSection
     from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
     from forersi.workflow_runtimes.experiment_report import (
         ExperimentMetricResult,
@@ -71,6 +71,8 @@ if TYPE_CHECKING:
     )
     from forersi.workflow_runtimes.run_state import WorkflowState
     from forersi.workflow_runtimes.session_monitor import (
+        InFlightPulseMonitor,
+        MemberInFlightPulse,
         SessionMonitor,
         SessionSnapshot,
         build_monitored_session_context,
@@ -103,6 +105,16 @@ if TYPE_CHECKING:
         BaseCoordinatorAgent,
         TaskPoolWorkflow,
     )
+    from forersi.workflow_runtimes.turn1_briefing import (
+        MAX_TURN1_BRIEFING_BYTES,
+        AttributionCategory,
+        BriefingKind,
+        DeadEndAutopsy,
+        HandoffSection,
+        KickDirective,
+        Turn1Briefing,
+        VerifiedFact,
+    )
     from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
@@ -115,11 +127,15 @@ if TYPE_CHECKING:
 LAZY_EXPORTS = {
     "ACTIVE_EXPLORATION_STATUSES": "forersi.workflow_runtimes.exploration_pool:ACTIVE_EXPLORATION_STATUSES",
     "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
+    "AgentKickedTurnError": "forersi.workflow_runtimes.base_agent:AgentKickedTurnError",
     "AgentScheduler": "forersi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
+    "AttributionCategory": "forersi.workflow_runtimes.turn1_briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
     "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
+    "BriefingKind": "forersi.workflow_runtimes.turn1_briefing:BriefingKind",
+    "DeadEndAutopsy": "forersi.workflow_runtimes.turn1_briefing:DeadEndAutopsy",
     "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
     "ExperimentMetricResult": "forersi.workflow_runtimes.experiment_report:ExperimentMetricResult",
     "ExperimentReport": "forersi.workflow_runtimes.experiment_report:ExperimentReport",
@@ -127,8 +143,12 @@ LAZY_EXPORTS = {
     "ExplorationItem": "forersi.workflow_runtimes.exploration_pool:ExplorationItem",
     "ExplorationPool": "forersi.workflow_runtimes.exploration_pool:ExplorationPool",
     "ExplorationSubmission": "forersi.workflow_runtimes.exploration_pool:ExplorationSubmission",
-    "HandoffSection": "forersi.workflow_runtimes.context_handoff:HandoffSection",
+    "HandoffSection": "forersi.workflow_runtimes.turn1_briefing:HandoffSection",
+    "InFlightPulseMonitor": "forersi.workflow_runtimes.session_monitor:InFlightPulseMonitor",
     "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
+    "KickDirective": "forersi.workflow_runtimes.turn1_briefing:KickDirective",
+    "MAX_TURN1_BRIEFING_BYTES": "forersi.workflow_runtimes.turn1_briefing:MAX_TURN1_BRIEFING_BYTES",
+    "MemberInFlightPulse": "forersi.workflow_runtimes.session_monitor:MemberInFlightPulse",
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
@@ -160,6 +180,8 @@ LAZY_EXPORTS = {
     "TaskStop": "forersi.workflow_runtimes.task:TaskStop",
     "TaskSubmission": "forersi.workflow_runtimes.task:TaskSubmission",
     "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
+    "Turn1Briefing": "forersi.workflow_runtimes.turn1_briefing:Turn1Briefing",
+    "VerifiedFact": "forersi.workflow_runtimes.turn1_briefing:VerifiedFact",
     "WORKGROUPS_SHARED_DIR_NAME": "forersi.workflow_runtimes.shared_docs:WORKGROUPS_SHARED_DIR_NAME",
     "WatchdogReports": "forersi.workflow_runtimes.watchdog_reports:WatchdogReports",
     "WorkflowHygieneReport": "forersi.workflow_runtimes.hygiene:WorkflowHygieneReport",
@@ -190,15 +212,20 @@ LAZY_EXPORTS = {
 
 __all__ = [
     "ACTIVE_EXPLORATION_STATUSES",
+    "MAX_TURN1_BRIEFING_BYTES",
     "MESSAGES_DIR_NAME",
     "SHARED_DIR_NAME",
     "WORKGROUPS_SHARED_DIR_NAME",
     "AgentAllocation",
+    "AgentKickedTurnError",
     "AgentScheduler",
     "AgentState",
+    "AttributionCategory",
     "BaseAgent",
     "BaseCoordinatorAgent",
     "BaseWorkflow",
+    "BriefingKind",
+    "DeadEndAutopsy",
     "ExpectedToolCalls",
     "ExperimentMetricResult",
     "ExperimentReport",
@@ -207,13 +234,16 @@ __all__ = [
     "ExplorationPool",
     "ExplorationSubmission",
     "HandoffSection",
+    "InFlightPulseMonitor",
     "InboxMessage",
+    "KickDirective",
     "KnowledgeBase",
     "KnowledgeEntry",
     "KnowledgeKind",
     "KnowledgeTreeDiff",
     "LeadCheckerCheckpoint",
     "LeadCheckerPoolWorkflow",
+    "MemberInFlightPulse",
     "MemberUsage",
     "MetricTarget",
     "ModelPricing",
@@ -237,6 +267,8 @@ __all__ = [
     "TaskStop",
     "TaskSubmission",
     "TokenUsage",
+    "Turn1Briefing",
+    "VerifiedFact",
     "WatchdogReports",
     "WorkflowHygieneReport",
     "WorkflowRunner",

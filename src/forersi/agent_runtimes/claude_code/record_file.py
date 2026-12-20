@@ -13,6 +13,7 @@ from forersi.utils.paths import write_private_text
 
 __all__ = [
     "bind_session_transcript",
+    "heal_dangling_claude_tool_uses",
     "is_bound_claude_transcript",
     "prepare_claude_session",
     "remove_project_link",
@@ -162,3 +163,97 @@ def is_bound_claude_transcript(link_path: Path, owned_path: Path) -> bool:
 def session_directory(member: Path) -> Path:
     """Return the workflow-owned project directory storing `<uuid>.jsonl` for `member`."""
     return member.parent / "projects" / "agents" / member.stem
+
+
+def heal_dangling_claude_tool_uses(transcript_path: Path) -> int:
+    """Trim any partial trailing line and close unmatched root `tool_use` blocks for `--resume`.
+
+    Called after forced headless `claude -p` preemption before spawning `claude -p --resume <uuid>`
+    so Anthropic's message validator never rejects dangling `tool_use` blocks left by `SIGTERM`.
+    Returns the number of synthesized `tool_result` blocks appended.
+    """
+    if not transcript_path.is_file():
+        return 0
+    raw_bytes = transcript_path.read_bytes()
+    if not raw_bytes:
+        return 0
+
+    valid_lines: list[bytes] = []
+    open_tool_ids: list[str] = []
+    closed_tool_ids: set[str] = set()
+    last_uuid: str | None = None
+    session_id: str | None = None
+    had_truncated_tail = False
+
+    for raw_line in raw_bytes.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            had_truncated_tail = True
+            continue
+        valid_lines.append(stripped)
+        if not isinstance(row, dict):
+            continue
+        if row.get("isSidechain") or row.get("parent_tool_use_id") or row.get("parentToolUseID"):
+            continue
+        if isinstance(row_uuid := row.get("uuid"), str) and row_uuid.strip():
+            last_uuid = row_uuid.strip()
+        if isinstance(row_sid := row.get("sessionId"), str) and row_sid.strip():
+            session_id = row_sid.strip()
+        msg = row.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if row.get("type") == "assistant" and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in (
+                    "tool_use",
+                    "server_tool_use",
+                ):
+                    tid = str(block.get("id") or "").strip()
+                    if tid and tid not in open_tool_ids:
+                        open_tool_ids.append(tid)
+        elif row.get("type") == "user" and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in (
+                    "tool_result",
+                    "mcp_tool_result",
+                ):
+                    tid = str(block.get("tool_use_id") or "").strip()
+                    if tid:
+                        closed_tool_ids.add(tid)
+
+    dangling = [tid for tid in open_tool_ids if tid not in closed_tool_ids]
+    if not dangling and not had_truncated_tail:
+        return 0
+
+    if dangling:
+        healed_row: dict[str, object] = {
+            "type": "user",
+            "isSidechain": False,
+            "uuid": str(uuid4()),
+            "sessionId": session_id or transcript_path.stem,
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tid,
+                        "is_error": True,
+                        "content": (
+                            "[Preempted mid-turn by workflow supervisor to deliver urgent "
+                            "factual update]"
+                        ),
+                    }
+                    for tid in dangling
+                ],
+            },
+        }
+        if last_uuid is not None:
+            healed_row["parentUuid"] = last_uuid
+        valid_lines.append(json.dumps(healed_row, ensure_ascii=False).encode("utf-8"))
+
+    rewritten = (b"\n".join(valid_lines) + b"\n") if valid_lines else b""
+    write_private_text(transcript_path, rewritten.decode("utf-8"))
+    return len(dangling)

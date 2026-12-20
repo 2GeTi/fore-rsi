@@ -142,6 +142,7 @@ class AgentRuntime(ABC):
         self.headless_active = False
         self.turn_in_progress = False
         self.awaiting_background_tasks = False
+        self.preempt_lock = asyncio.Lock()
         self.current_pane_state = "ready"
         self.step_completed = False
         self.step_completed_at: float | None = None
@@ -556,6 +557,54 @@ class AgentRuntime(ABC):
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context."""
         return False
+
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: str = "workflow",
+    ) -> bool:
+        """Preempt any active mid-turn stream or tool execution and inject `message` in place.
+
+        Preserves the active native session/thread/conversation ID so the running `wait_for_settle()`
+        absorbs the mid-turn interruption and continues waiting for the steered continuation turn.
+        """
+        await self.send_message(message, mode="steer", sender=sender)
+        return True
+
+    async def kick_and_archive_conversation(self) -> bool:
+        """Kill any in-flight CLI process tree out-of-band and archive its native conversation.
+
+        Operates under `self.preempt_lock` without waiting for `wait_for_settle()` or
+        `foreground_turn_lock`. Moves the active session record into `.history-*` / `archive-*.jsonl`
+        so token/USD billing and foldable dormant views remain 100% lossless while the next Turn 1
+        opens a brand-new conversation UUID.
+        """
+        return await self.reset_conversation()
+
+    async def finalize_kicked_pane_and_permits(self) -> None:
+        """Release turn permits, clear buffered prompts/steers, and refresh the dormant pane view."""
+        manager = get_pane_activation_manager(self.terminal_session_name)
+        try:
+            self.queue.clear()
+            self.clear_steers()
+            self.pending_delivery = None
+            self.turn_in_progress = False
+            self.live_model_selection = None
+            self.reset_step_completion()
+            if self.workspace_id and not self.is_entry_pane and not self.closed:
+                with suppress(Exception):
+                    pane = await self.mount_dormant_pane(
+                        self.workspace_id,
+                        initial_state=self.current_pane_state,
+                    )
+                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                    manager.register(self)
+        finally:
+            if not self.is_entry_pane:
+                self.dormant = True
+                self.headless_active = False
+            manager.release_turn_permit(self)
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any human-submitted turn to settle before arming the next workflow step.

@@ -10,7 +10,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from forersi.workflow_runtimes.context_handoff import HandoffSection
+from forersi.workflow_runtimes.turn1_briefing import HandoffSection
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import BaseAgent

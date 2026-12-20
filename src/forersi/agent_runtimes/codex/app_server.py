@@ -15,7 +15,6 @@ from secrets import token_urlsafe
 from typing import Any, Literal
 from uuid import uuid4
 
-import psutil
 from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
@@ -27,7 +26,11 @@ from forersi.agent_runtimes.account_profiles import (
 from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.config import AgentConfig
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    read_stream_line,
+    terminate_process_tree,
+)
 
 __all__ = [
     "CodexAppServer",
@@ -106,6 +109,7 @@ class CodexAppServer:
         # Maps each registered `clientUserMessageId` to the native `turnId` consuming it (`None` until started).
         self.pending_inputs: dict[str, str | None] = {}
         self.completed_step_turns: set[str] = set()
+        self.preempted_turns: set[str] = set()
         self.in_flight_items: dict[str, str] = {}
         self.reconciled_turns: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
@@ -171,6 +175,7 @@ class CodexAppServer:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             limit=self.STDERR_STREAM_LIMIT_BYTES,
+            start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         # Port 0 lets the OS assign a free port atomically; read the bound port from stderr, then
@@ -381,6 +386,62 @@ class CodexAppServer:
                 self.pending_inputs[client_id] = response["turn"]["id"]
                 if mode == "start" and self.on_prompt_accepted is not None:
                     self.on_prompt_accepted()
+
+    async def preempt_and_steer_turn(self, message: str) -> str:
+        """Interrupt active foreground Codex turns/subagents immediately and start a steered turn.
+
+        Reserves the replacement `clientUserMessageId` in `self.pending_inputs` before sending
+        `turn/interrupt` so `wait_for_settle()` stays continuously blocked across the mid-turn
+        interruption and only resolves once the steered continuation turn completes.
+        """
+        thread_id = self.thread_id
+        if thread_id is None or self.connection is None or not self.pending_inputs:
+            raise RuntimeError("Codex member has no active workflow turn to preempt.")
+        active_turn_ids = [tid for tid in set(self.pending_inputs.values()) if tid is not None]
+        active_subagents = list(self.active_subagent_turns)
+        steer_client_id = str(uuid4())
+        self.pending_inputs[steer_client_id] = None
+        self.preempted_turns.update(active_turn_ids)
+        try:
+            for sub_tid, sub_turn in active_subagents:
+                with suppress(CodexAppServerError):
+                    await self.request(
+                        "turn/interrupt",
+                        {"threadId": sub_tid, "turnId": sub_turn},
+                    )
+            for turn_id in active_turn_ids:
+                with suppress(CodexAppServerError):
+                    await self.request(
+                        "turn/interrupt",
+                        {"threadId": thread_id, "turnId": turn_id},
+                    )
+            if active_turn_ids:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(2.0), self.settled:
+                        await self.settled.wait_for(
+                            lambda: (
+                                self.connection is None
+                                or not any(
+                                    tid in self.pending_inputs.values() for tid in active_turn_ids
+                                )
+                            )
+                        )
+            response = await self.request(
+                "turn/start",
+                {
+                    "threadId": thread_id,
+                    "clientUserMessageId": steer_client_id,
+                    "input": [{"type": "text", "text": message}],
+                },
+            )
+            if steer_client_id in self.pending_inputs:
+                self.pending_inputs[steer_client_id] = response["turn"]["id"]
+            return steer_client_id
+        except BaseException:
+            async with self.settled:
+                self.pending_inputs.pop(steer_client_id, None)
+                self.settled.notify_all()
+            raise
 
     async def interrupt_completed_turns(self) -> None:
         """Interrupt idle submitted turns and reconcile a missing completion on the next wake.
@@ -650,10 +711,15 @@ class CodexAppServer:
                 self.reconciled_turns.remove(turn_id)
                 return
             self.bind_turn_inputs(turn)
-            was_completed_step = turn_id in self.completed_step_turns
+            was_intentional_interrupt = (
+                turn_id in self.completed_step_turns or turn_id in self.preempted_turns
+            )
             self.completed_step_turns.discard(turn_id)
+            self.preempted_turns.discard(turn_id)
             accepted_statuses = (
-                {"completed", "interrupted", "cancelled"} if was_completed_step else {"completed"}
+                {"completed", "interrupted", "cancelled"}
+                if was_intentional_interrupt
+                else {"completed"}
             )
             error = (
                 None
@@ -663,6 +729,7 @@ class CodexAppServer:
         elif method == "error" and not parameters["willRetry"]:
             turn_id = parameters["turnId"]
             self.completed_step_turns.discard(turn_id)
+            self.preempted_turns.discard(turn_id)
             error = parameters["error"]["message"]
         else:
             return
@@ -796,42 +863,6 @@ class CodexAppServer:
         """Forward `codex app-server` stderr lines to `logger.debug` until EOF."""
         while line := await read_stream_line(stream):
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
-
-
-async def terminate_process_tree(
-    process: asyncio.subprocess.Process,
-    *,
-    timeout: float,
-) -> None:
-    """Terminate `process` gracefully, escalating to `SIGKILL` on its tree after `timeout`.
-
-    Called by `CodexAppServer.close()`. Gives `codex app-server` `timeout` seconds to exit cleanly
-    after `terminate()`. Captures descendants before their parent exits so tool/plugin children
-    are reaped even after normal server termination; escalates on timeout or cancellation.
-    """
-    if process.returncode is not None:
-        await process.wait()
-        return
-    children: list[psutil.Process] = []
-    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-        children = psutil.Process(process.pid).children(recursive=True)
-    with suppress(ProcessLookupError):
-        process.terminate()
-    try:
-        with suppress(TimeoutError):
-            async with asyncio.timeout(timeout):
-                await process.wait()
-    finally:
-        # Reap the captured tree even if the parent exits before its plugin/tool children.
-        for child in children:
-            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-                child.kill()
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-        await process.wait()
-        if children:
-            await asyncio.to_thread(psutil.wait_procs, children, timeout=1.0)
 
 
 def resolve_codex_context_window(

@@ -27,15 +27,16 @@ from forersi.sessions.manager import read_session_bindings
 from forersi.ui.tui.work_progress.app import WorkProgressApp
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner
-from forersi.workflow_runtimes.context_handoff import (
-    MAX_HANDOFF_CARD_BYTES,
-    read_planned_rotation_counts,
-)
 from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     ExplorationPool,
     ExplorationSubmission,
+)
+from forersi.workflow_runtimes.turn1_briefing import (
+    BRIEFINGS_DIR_NAME,
+    MAX_TURN1_BRIEFING_BYTES,
+    read_planned_rotation_counts,
 )
 from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
 
@@ -215,7 +216,7 @@ async def test_wind_tunnel_task_default_full_lifecycle_resilience_and_tui(
         assert any((session_dir / "report_assets").glob("*.svg"))
 
         # 3. Verify #226 quota failover (`default` -> `acct-backup01` + ambient-key stripping)
-        #    and #234 clean turn-boundary context rotation (`rotations.jsonl` + `<= 3.5 KB` card).
+        #    and #234 clean turn-boundary context rotation (`rotations.jsonl` + `<= 24 KB` Turn-1 briefing).
         telemetry = read_wind_tunnel_state(scenario_path)
         assert telemetry.get("quota_exhaustion_triggered") is True
         assert telemetry.get("backup_profile_verified") is True
@@ -228,11 +229,11 @@ async def test_wind_tunnel_task_default_full_lifecycle_resilience_and_tui(
         workflow_rt_dir = session_dir / "runtime" / "workflow"
         rotation_counts = read_planned_rotation_counts(workflow_rt_dir)
         assert sum(rotation_counts.values()) >= 1, f"Expected planned rotation: {rotation_counts}"
-        handoff_dir = workflow_rt_dir / "handoffs"
-        handoff_cards = list(handoff_dir.glob("*.md")) if handoff_dir.is_dir() else []
-        assert handoff_cards, "Expected snapshot `<stem>.md` handoff card on disk"
-        for card in handoff_cards:
-            assert len(card.read_bytes()) <= MAX_HANDOFF_CARD_BYTES
+        briefings_dir = workflow_rt_dir / BRIEFINGS_DIR_NAME
+        briefing_cards = list(briefings_dir.glob("*.md")) if briefings_dir.is_dir() else []
+        assert briefing_cards, "Expected snapshot `<stem>.md` Turn-1 briefing on disk"
+        for card in briefing_cards:
+            assert len(card.read_bytes()) <= MAX_TURN1_BRIEFING_BYTES
         assert telemetry.get("handoff_card_observed_in_prompt") is True
 
         # 4. Verify headless read-only `WorkProgressApp` TUI renders the completed wind-tunnel session.
@@ -410,8 +411,10 @@ async def test_wind_tunnel_stop_resume_and_reference_adoption(
         assert ref_launch.returncode == 0, f"--reference run failed: {ref_launch.stderr}"
 
         await wait_until_async(
-            lambda: (ref_dir / "explorations" / "lineage.sqlite3").is_file()
-            and len(ExplorationPool(ref_dir, read_only=True).list()) >= 1,
+            lambda: (
+                (ref_dir / "explorations" / "lineage.sqlite3").is_file()
+                and len(ExplorationPool(ref_dir, read_only=True).list()) >= 1
+            ),
             timeout=45.0,
             interval=0.1,
             description="--reference #0 adoption commit",

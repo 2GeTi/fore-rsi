@@ -1,20 +1,131 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Cross-platform background process flags, drift-free PID timestamps, and unbounded line reads."""
+"""Cross-platform background process flags, tree termination, PID timestamps, and line reads."""
 
 from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import subprocess
 import sys
+from contextlib import suppress
+from typing import Protocol
 
 import psutil
 
-__all__ = ["BACKGROUND_PROCESS_FLAGS", "process_create_time", "read_stream_line"]
+__all__ = [
+    "BACKGROUND_PROCESS_FLAGS",
+    "CloseableProcessJob",
+    "process_create_time",
+    "read_stream_line",
+    "terminate_process_tree",
+]
 
 BACKGROUND_PROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+class CloseableProcessJob(Protocol):
+    """Protocol for Win32 kill-on-close process job handles (`WindowsProcessJob`)."""
+
+    def close(self) -> None:
+        """Close the job handle and terminate all contained processes."""
+
+
+async def terminate_process_tree(
+    process: asyncio.subprocess.Process,
+    *,
+    timeout: float = 0.8,
+    job: CloseableProcessJob | None = None,
+) -> None:
+    """Terminate `process` and all descendant tool/subagent processes across macOS, Linux, and Windows.
+
+    Called by `CodexAppServer.close`, `terminate_ephemeral_tree`, and `AgentRuntime` mid-turn
+    preemption / kick handlers. Captures recursive descendants before signalling `process` so child
+    tools re-parented on leader exit are still reaped.
+
+    Termination flow:
+        snapshot `psutil` descendants --> `timeout > 0`? graceful `SIGTERM` (process group if leader)
+            --> await `process.wait()` up to `timeout`
+            --> `finally`: close Win32 `job` / `taskkill /T /F` on Windows or `SIGKILL` pgrp on POSIX
+            --> kill all captured & newly spawned `psutil` descendants --> reap leader & children
+    """
+    if job is not None and timeout <= 0:
+        with suppress(OSError):
+            job.close()
+        if process.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
+        with suppress(BaseException):
+            await process.wait()
+        return
+
+    pid = process.pid
+    seen_children: dict[int, psutil.Process] = {}
+
+    def snapshot_descendants() -> None:
+        with suppress(psutil.Error, OSError):
+            for child in psutil.Process(pid).children(recursive=True):
+                seen_children.setdefault(child.pid, child)
+
+    snapshot_descendants()
+    is_pgrp_leader = False
+    if sys.platform != "win32":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            is_pgrp_leader = os.getpgid(pid) == pid
+
+    try:
+        if process.returncode is None and timeout > 0:
+            if sys.platform != "win32" and is_pgrp_leader:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(pid, signal.SIGTERM)
+            with suppress(ProcessLookupError, OSError):
+                process.terminate()
+            with suppress(TimeoutError, ProcessLookupError, OSError):
+                async with asyncio.timeout(timeout):
+                    await process.wait()
+    finally:
+        snapshot_descendants()
+        if job is not None:
+            with suppress(OSError):
+                job.close()
+        if sys.platform == "win32":
+            if process.returncode is None or seen_children:
+                with suppress(OSError):
+                    killer = await asyncio.create_subprocess_exec(
+                        "taskkill",
+                        "/T",
+                        "/F",
+                        "/PID",
+                        str(pid),
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        creationflags=BACKGROUND_PROCESS_FLAGS,
+                    )
+                    with suppress(TimeoutError, OSError):
+                        async with asyncio.timeout(2.0):
+                            await killer.wait()
+        elif is_pgrp_leader:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+        for child in seen_children.values():
+            with suppress(psutil.Error, OSError):
+                child.kill()
+        if process.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                process.kill()
+        with suppress(BaseException):
+            await process.wait()
+        if seen_children:
+            with suppress(psutil.Error, OSError):
+                await asyncio.to_thread(
+                    psutil.wait_procs,
+                    list(seen_children.values()),
+                    timeout=1.0,
+                )
 
 
 def process_create_time(process: psutil.Process) -> float:

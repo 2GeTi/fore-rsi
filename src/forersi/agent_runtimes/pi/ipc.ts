@@ -22,6 +22,10 @@ type MessageRequest = {
   mode: MessageDeliveryMode;
 };
 
+type PreemptRequest = {
+  message: string;
+};
+
 /** Serve state and message control for one Pi session. */
 export default function serveIpc(pi: ExtensionAPI): void {
   const socketFlag = "forersi-ipc-socket";
@@ -48,6 +52,8 @@ export default function serveIpc(pi: ExtensionAPI): void {
   let settling = false;
   let aborted = false;
   let completedStepAbort = false;
+  let preemptSteerAbort = false;
+  const pendingPreemptMessages: string[] = [];
   let lastRunError: string | undefined;
   let settledError: string | undefined;
   let inputRequired: string | undefined;
@@ -115,19 +121,28 @@ export default function serveIpc(pi: ExtensionAPI): void {
   });
   pi.on("agent_settled", async (event, context) => {
     const wasCompletedStep = completedStepAbort;
+    const wasPreemptSteer = preemptSteerAbort;
     completedStepAbort = false;
+    preemptSteerAbort = false;
     inFlightTools.clear();
+    if (wasPreemptSteer && pendingPreemptMessages.length > 0) {
+      const nextPrompt = pendingPreemptMessages.splice(0).join("\n\n");
+      aborted = false;
+      lastRunError = undefined;
+      pi.sendUserMessage(nextPrompt, { deliverAs: "followUp" });
+      return;
+    }
     settling = true;
     try {
       const percent = pi.getFlag(compactPercentFlag);
       // Wait before publishing settlement so workflow prompts do not race Pi's compaction.
-      if ((!event.aborted || wasCompletedStep) && !lastRunError && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
+      if ((!event.aborted || wasCompletedStep || wasPreemptSteer) && !lastRunError && typeof percent === "string" && lastCompactionAttempt !== context.sessionManager.getLeafId()) {
         await compactAtTarget(pi, context, Number(percent));
       }
     } finally {
       settledSequence++;
       settling = false;
-      aborted = event.aborted && !wasCompletedStep;
+      aborted = event.aborted && !wasCompletedStep && !wasPreemptSteer;
       settledError = lastRunError;
       notifyWaiters();
     }
@@ -205,6 +220,30 @@ export default function serveIpc(pi: ExtensionAPI): void {
         }
         return;
       }
+      if (request.method === "POST" && request.url === "/preempt") {
+        try {
+          const { message } = await readPreemptRequest(request);
+          if (inputRequired !== undefined) {
+            sendJson(response, 409, { error: inputRequired });
+            return;
+          }
+          if (!context.isIdle() || settling) {
+            pendingPreemptMessages.push(message);
+            preemptSteerAbort = true;
+            if (!context.isIdle() && !settling) {
+              context.abort();
+            }
+            sendJson(response, 202, { after: settledSequence, preempted: true });
+          } else {
+            const after = settledSequence;
+            pi.sendUserMessage(message, { deliverAs: "followUp" });
+            sendJson(response, 202, { after, preempted: false });
+          }
+        } catch (error) {
+          sendJson(response, 400, { error: String(error) });
+        }
+        return;
+      }
       if (request.method === "POST" && request.url === "/message") {
         try {
           const { message, mode } = await readMessageRequest(request);
@@ -266,6 +305,18 @@ async function readMessageRequest(request: IncomingMessage): Promise<MessageRequ
     throw new Error("message requests require non-empty message and queue or steer mode");
   }
   return { message: value.message, mode: value.mode };
+}
+
+async function readPreemptRequest(request: IncomingMessage): Promise<PreemptRequest> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const value = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Partial<PreemptRequest>;
+  if (typeof value.message !== "string" || value.message.trim().length === 0) {
+    throw new Error("preempt requests require a non-empty message");
+  }
+  return { message: value.message };
 }
 
 function readIpcToken(tokenFile: string): string | undefined {
