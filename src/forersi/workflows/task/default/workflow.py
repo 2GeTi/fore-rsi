@@ -575,6 +575,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return stop.is_budget_limit
         return self.shutting_down or self.stop_requested.is_set()
 
+    def has_team_experimenter(self, revision: TaskRevision | None = None) -> bool:
+        """Return True when `Experimenter` is configured on the team (including `quota=0` pauses)."""
+        target_revision = revision if revision is not None else self.task.current_task
+        if target_revision is None:
+            return True
+        roles = self.effective_team_roles(target_revision.task_submission.agent_team.roles)
+        return bool(roles.get(ExperimenterAgent.role_name))
+
+    def refresh_unbound_explorer_prompts(self) -> None:
+        """Refresh system prompts on unbound Explorers after `has_team_experimenter` changes."""
+        group = self.workgroups.workgroups_by_name.get("explorers")
+        group_agents = group.agents.values() if group is not None else ()
+        scheduler = self.agent_scheduler
+        for member in dict.fromkeys(
+            (*scheduler.active_agents, *scheduler.dormant_agents, *group_agents)
+        ):
+            if isinstance(member, ExplorerAgent):
+                member.refresh_system_prompt()
+
     def active_required_roles(self) -> tuple[type[BaseAgent], ...]:
         """Return required team roles (`Explorer`, `Checker`, plus `Experimenter` when configured)."""
         revision = self.task.current_task
@@ -745,62 +764,45 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         for group in self.workgroups.values():
             for name, paths in group.retired_records.items():
                 if paths:
-                    existing_paths = retired_records.get(name, [])
                     retired_records[name] = list(
-                        dict.fromkeys((*existing_paths, *(str(path) for path in paths)))
+                        dict.fromkeys((*retired_records.get(name, ()), *(str(p) for p in paths)))
                     )
-
         pending_inboxes = self.workgroups.snapshot_pending_inboxes()
-        if not self.subflows_restored:
-            self.checkpoint = self.checkpoint.model_copy(
-                update={
-                    "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
-                    "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
-                        CoordinatorAgent.role_name, self.checkpoint.coordinator_name
-                    ),
-                    "reference_profile_needs_refresh": self.reference_profile_needs_refresh,
-                    "reference_runbook_needs_refresh": self.reference_runbook_needs_refresh,
-                    "watchdog_next_interval_seconds": self.watchdog_next_interval_seconds,
-                    "watchdog_wake_settled_target": self.watchdog_wake_settled_target,
-                    "watchdog_last_review_elapsed_seconds": (
-                        self.watchdog_last_review_elapsed_seconds
-                    ),
-                    "watchdog_foundation_audited": self.watchdog_foundation_audited,
-                    "pending_agent_inboxes": pending_inboxes,
-                    "retired_records": retired_records,
-                }
-            )
-            save_checkpoint(self.session_directory, self.checkpoint)
-            return
-
-        self.checkpoint = TaskDefaultWorkflowCheckpoint(
-            agent_name_counters=dict(self.agent_scheduler.agent_name_counters),
-            coordinator_name=self.workgroups.global_workgroup.saved_agent_names.get(
+        shared_fields: dict[str, Any] = {
+            "agent_name_counters": dict(self.agent_scheduler.agent_name_counters),
+            "coordinator_name": self.workgroups.global_workgroup.saved_agent_names.get(
                 CoordinatorAgent.role_name, self.checkpoint.coordinator_name
             ),
-            baseline_settled=self.exploration.baseline_settled,
-            baseline_attempts=self.exploration.baseline_attempts,
-            reference_profile_needs_refresh=self.reference_profile_needs_refresh,
-            reference_runbook_needs_refresh=self.reference_runbook_needs_refresh,
-            watchdog_next_interval_seconds=self.watchdog_next_interval_seconds,
-            watchdog_wake_settled_target=self.watchdog_wake_settled_target,
-            watchdog_last_review_elapsed_seconds=self.watchdog_last_review_elapsed_seconds,
-            watchdog_foundation_audited=self.watchdog_foundation_audited,
-            settled_since_watchdog=self.exploration.settled_since_watchdog,
-            experimenter_pool_agents=self.experiments.snapshot_agent_names(),
-            explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
-            pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
-            pending_baseline_publications=self.exploration.snapshot_pending_baseline_publications(),
-            pending_implementation_items=self.exploration.snapshot_pending_implementations(),
-            pending_implementation_feedback=self.exploration.snapshot_pending_implementation_feedback(),
-            pending_continuation_parents=list(self.exploration.pending_continuation_parents),
-            requested_directions=list(self.exploration.requested_directions),
-            experiment_queue_hints=self.experiments.snapshot_queue_hints(),
-            experiment_calibration_history=self.experiments.snapshot_calibration_history(),
-            interrupted_runs=self.experiments.snapshot_interrupted_runs(),
-            pending_agent_inboxes=pending_inboxes,
-            retired_records=retired_records,
-        )
+            "reference_profile_needs_refresh": self.reference_profile_needs_refresh,
+            "reference_runbook_needs_refresh": self.reference_runbook_needs_refresh,
+            "watchdog_next_interval_seconds": self.watchdog_next_interval_seconds,
+            "watchdog_wake_settled_target": self.watchdog_wake_settled_target,
+            "watchdog_last_review_elapsed_seconds": self.watchdog_last_review_elapsed_seconds,
+            "watchdog_foundation_audited": self.watchdog_foundation_audited,
+            "pending_agent_inboxes": pending_inboxes,
+            "retired_records": retired_records,
+        }
+        if not self.subflows_restored:
+            self.checkpoint = self.checkpoint.model_copy(update=shared_fields)
+        else:
+            self.checkpoint = TaskDefaultWorkflowCheckpoint(
+                **shared_fields,
+                baseline_settled=self.exploration.baseline_settled,
+                baseline_attempts=self.exploration.baseline_attempts,
+                settled_since_watchdog=self.exploration.settled_since_watchdog,
+                experimenter_pool_agents=self.experiments.snapshot_agent_names(),
+                explorer_pool_slots=self.exploration.snapshot_slot_checkpoints(),
+                pending_conclusion_items=self.exploration.snapshot_pending_conclusions(),
+                pending_baseline_publications=self.exploration.snapshot_pending_baseline_publications(),
+                pending_implementation_items=self.exploration.snapshot_pending_implementations(),
+                pending_implementation_feedback=self.exploration.snapshot_pending_implementation_feedback(),
+                pending_continuation_parents=list(self.exploration.pending_continuation_parents),
+                requested_directions=list(self.exploration.requested_directions),
+                experiment_queue_hints=self.experiments.snapshot_queue_hints(),
+                experiment_calibration_history=self.experiments.snapshot_calibration_history(),
+                interrupted_runs=self.experiments.snapshot_interrupted_runs(),
+            )
+        self.experiments.wake_if_lazy_work_pending()
         save_checkpoint(self.session_directory, self.checkpoint)
 
     async def close_workflow(self) -> None:
@@ -1592,23 +1594,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if hasattr(self, "exploration"):
                 self.exploration.publish_explorer_slots()
                 self.exploration.wake_dispatcher()
+        experimenters: list[ExperimenterAgent] = []
         for member in (*self.agent_scheduler.active_agents, *self.agent_scheduler.dormant_agents):
             member.sync_extra_role_tools(self.extra_role_tools(member))
-        common_prompt = self.render_role_prompt("common/system.j2")
-        db_path = self.exploration_pool.database_path.resolve()
-        for member in (*self.agent_scheduler.active_agents, *self.agent_scheduler.dormant_agents):
-            if isinstance(member, ExplorerAgent) and member.current_exploration_item_id is not None:
-                continue
-            role_prompt: str | None = None
-            if isinstance(member, ExplorerAgent):
-                role_prompt = self.render_role_prompt(
-                    "explorer/system.j2",
-                    {"exploration_database": db_path, "shared_cache": self.shared_cache},
-                )
-            elif isinstance(member, ExperimenterAgent):
-                role_prompt = self.render_role_prompt("experimenter/system.j2")
-            if role_prompt is not None:
-                member.update_system_prompt(merge_prompts([common_prompt, role_prompt]))
+            if isinstance(member, ExperimenterAgent):
+                experimenters.append(member)
+        self.refresh_unbound_explorer_prompts()
+        if experimenters:
+            common = self.render_role_prompt("common/system.j2")
+            prompt = merge_prompts([common, self.render_role_prompt("experimenter/system.j2")])
+            for member in experimenters:
+                member.update_system_prompt(prompt)
 
     async def sync_live_overlay_team(self) -> None:
         """Apply updated `effective_team_roles` and wake pool schedulers after a live workflow switch."""
@@ -2033,6 +2029,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "knowledge_base": self.knowledge_base,
             "reference_sessions": self.reference_sessions,
             "pace_telemetry": self.pace_telemetry(),
+            "has_experimenter": self.has_team_experimenter(),
         }
 
     def extra_prompt_context(self) -> dict[str, object]:
@@ -2349,6 +2346,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         while (current := await self.task.wait_for_revision(after=previous)) is not None:
             if current.task_submission.goal != previous.task_submission.goal:
                 self.request_report_refresh()
+            if self.has_team_experimenter(previous) != self.has_team_experimenter(current):
+                self.refresh_unbound_explorer_prompts()
             if self.checker_sidecar is not None:
                 await self.checker_sidecar.sync_with_parent(current)
             self.exploration.wake_dispatcher()

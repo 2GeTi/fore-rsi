@@ -190,17 +190,18 @@ def plan_reference_adoption(
     if not ref_by_name:
         raise ValueError("No `--reference` sessions are attached to this workflow.")
 
-    knowledge_refs: list[ReferenceSession] = []
-    seen_kb: set[str] = set()
-    for session_name in submission.knowledge_sessions:
-        if session_name not in ref_by_name:
+    def require_reference_session(session_name: str, field_name: str) -> ReferenceSession:
+        if (matched := ref_by_name.get(session_name)) is None:
             available = ", ".join(sorted(ref_by_name))
             raise ValueError(
-                f"Unknown reference session {session_name!r} in knowledge_sessions (available: {available})."
+                f"Unknown reference session {session_name!r} in {field_name} (available: {available})."
             )
-        if session_name not in seen_kb:
-            seen_kb.add(session_name)
-            knowledge_refs.append(ref_by_name[session_name])
+        return matched
+
+    knowledge_refs = [
+        require_reference_session(name, "knowledge_sessions")
+        for name in dict.fromkeys(submission.knowledge_sessions)
+    ]
 
     if not submission.nodes and not knowledge_refs:
         raise ValueError(
@@ -218,13 +219,9 @@ def plan_reference_adoption(
 
     # Stage 1: Require all adopted pool nodes to come from one reference session with a common root
     # so all imported measurements share a single, self-consistent comparison basis.
-    node_sessions = {entry.session for entry in submission.nodes}
-    for session_name in node_sessions:
-        if session_name not in ref_by_name:
-            available = ", ".join(sorted(ref_by_name))
-            raise ValueError(
-                f"Unknown reference session {session_name!r} in nodes (available: {available})."
-            )
+    node_sessions = {
+        require_reference_session(entry.session, "nodes").name for entry in submission.nodes
+    }
     if len(node_sessions) > 1:
         raise ValueError(
             "All adopted pool nodes must come from a single `--reference` session so baseline #0 "
@@ -232,13 +229,11 @@ def plan_reference_adoption(
         )
 
     ref = ref_by_name[next(iter(node_sessions))]
-    requested_ids: list[str] = []
     seen_ids: set[str] = set()
     for entry in submission.nodes:
         if entry.exploration_id in seen_ids:
             raise ValueError(f"Duplicate exploration_id {entry.exploration_id!r} in nodes.")
         seen_ids.add(entry.exploration_id)
-        requested_ids.append(entry.exploration_id)
 
     # Stage 2: Load the reference pool read-only and verify every selected node is non-rejected,
     # free of pending cleanup, rooted on a verified settled node (or reference `#0`), and backed
@@ -562,18 +557,23 @@ def commit_reference_adoption(
                     --> copy bounded `artifacts/` & write `experiment_report.json`
                 --> `rollback.pop_all()` on full success (or unwind created workspaces on error)
     """
+
+    def copy_extra_knowledge_shared_docs(exclude_dir: Path | None = None) -> None:
+        for ref in plan.knowledge_sessions:
+            if ref.directory != exclude_dir:
+                copy_reference_shared_docs(
+                    ref.directory,
+                    workflow.shared_directory,
+                    dest_session_dir=workflow.session_directory,
+                    reference_name=ref.name,
+                    include_study_docs=False,
+                )
+
     for ref in plan.knowledge_sessions:
         import_reference_knowledge(ref.directory, workflow.knowledge_base)
 
     if not plan.nodes:
-        for ref in plan.knowledge_sessions:
-            copy_reference_shared_docs(
-                ref.directory,
-                workflow.shared_directory,
-                dest_session_dir=workflow.session_directory,
-                reference_name=ref.name,
-                include_study_docs=False,
-            )
+        copy_extra_knowledge_shared_docs()
         return []
 
     revision = workflow.task.current_task
@@ -799,15 +799,7 @@ def commit_reference_adoption(
         dest_session_dir=workflow.session_directory,
         reference_name=plan.nodes[0].reference.name,
     )
-    for ref in plan.knowledge_sessions:
-        if ref.directory != plan.nodes[0].reference.directory:
-            copy_reference_shared_docs(
-                ref.directory,
-                workflow.shared_directory,
-                dest_session_dir=workflow.session_directory,
-                reference_name=ref.name,
-                include_study_docs=False,
-            )
+    copy_extra_knowledge_shared_docs(exclude_dir=plan.nodes[0].reference.directory)
     workflow.reference_profile_needs_refresh = workflow.has_target_profile()
     workflow.reference_runbook_needs_refresh = workflow.has_experiment_runbook()
 
@@ -1005,24 +997,8 @@ def copy_reference_shared_docs(
                                 f"/{ref_label}/{mutable_sub}",
                                 f"/{dest_name}/{mutable_sub}",
                             )
-                    if rel == Path("experiment_runbook.md"):
-                        stripped = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
-                        note = (
-                            f"> Inherited from reference session `{ref_label}`: before launching "
-                            f"Wave 1, isolate all remote run/lock paths and `#0` baseline mirror "
-                            f"references under session `{dest_session_resolved.name}` (never writing "
-                            f"into read-only `{ref_label}` directories).\n\n"
-                        )
-                        updated_text = note + stripped
-                    elif rel == Path("target_profile.md"):
-                        stripped = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
-                        note = (
-                            f"> Inherited from reference session `{ref_label}`: verify and refresh "
-                            f"the active hot-path files and measured bottleneck breakdown against "
-                            f"session `{dest_session_resolved.name}`'s adopted `#0` checkout so "
-                            "stale assumptions from earlier generations do not mislead branches.\n\n"
-                        )
-                        updated_text = note + stripped
+                    if rel in (Path("experiment_runbook.md"), Path("target_profile.md")):
+                        updated_text = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
                     write_private_text(target, updated_text)
                     with suppress(OSError):
                         shutil.copymode(resolved, target)
@@ -1081,34 +1057,22 @@ def resolve_reference_explorer_model(
 
 
 def lookup_saved_member_model(
-    session_dir: Path,
-    workgroup_name: str | None,
-    agent_name: str,
+    session_dir: Path, workgroup_name: str | None, agent_name: str
 ) -> str | None:
     """Read `(workgroup_name, agent_name)`'s primary model from saved `agent_states.json` or `usage.json`."""
-    states_path = session_dir / "runtime" / "agent_states.json"
-    with suppress(OSError, ValueError):
-        states = json.loads(states_path.read_text(encoding="utf-8"))
-        for entry in states.get("members", ()):
-            if not isinstance(entry, dict):
-                continue
-            if (
-                entry.get("agent") == agent_name
-                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
-                and (model := str(entry.get("model") or "").strip())
-            ):
-                return model
-    usage_path = session_dir / "runtime" / "usage.json"
-    with suppress(OSError, ValueError):
-        usage = json.loads(usage_path.read_text(encoding="utf-8"))
-        for entry in usage.get("members", ()):
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("agent") == agent_name and (
-                not workgroup_name or entry.get("workgroup") == workgroup_name
-            ):
-                by_model = entry.get("by_model")
-                if isinstance(by_model, dict) and by_model:
+    for filename, is_usage in (("agent_states.json", False), ("usage.json", True)):
+        with suppress(OSError, ValueError):
+            payload = json.loads((session_dir / "runtime" / filename).read_text(encoding="utf-8"))
+            for entry in payload.get("members", ()):
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("agent") != agent_name
+                    or (workgroup_name and entry.get("workgroup") != workgroup_name)
+                ):
+                    continue
+                if not is_usage and (model := str(entry.get("model") or "").strip()):
+                    return model
+                if is_usage and isinstance(by_model := entry.get("by_model"), dict) and by_model:
                     best = max(
                         by_model.items(),
                         key=lambda kv: (
@@ -1117,7 +1081,11 @@ def lookup_saved_member_model(
                     )[0]
                     if best:
                         return str(best)
-                models = entry.get("models")
-                if isinstance(models, list) and models and models[0]:
+                if (
+                    is_usage
+                    and isinstance(models := entry.get("models"), list)
+                    and models
+                    and models[0]
+                ):
                     return str(models[0])
     return None

@@ -111,23 +111,36 @@ class ExplorerAgent(BaseAgent):
         )
         self.refresh_system_prompt()
 
-    def refresh_system_prompt(self) -> None:
-        """Synchronize `system_prompt` with the active workflow or overlay when unbound to a node."""
-        if self.current_exploration_item_id is not None:
+    def refresh_system_prompt(self, *, exploration_id: str | None = None) -> None:
+        """Synchronize `system_prompt` with the active or node-pinned workflow when idle or binding."""
+        if exploration_id is None and self.current_exploration_item_id is not None:
             return
         rendered = merge_prompts(
             [
-                self.workflow.render_role_prompt("common/system.j2"),
+                self.workflow.render_role_prompt("common/system.j2", exploration_id=exploration_id),
                 self.workflow.render_role_prompt(
                     "explorer/system.j2",
                     {
                         "exploration_database": self.workflow.exploration_pool.database_path.resolve(),
                         "shared_cache": self.workflow.shared_cache,
                     },
+                    exploration_id=exploration_id,
                 ),
             ]
         )
-        self.update_system_prompt(rendered)
+        if rendered != self.system_prompt:
+            self.update_system_prompt(rendered)
+
+    def compaction_reanchor_paths(self) -> tuple[Path, ...]:
+        """Append any in-progress step draft onto workflow-level reference files after compaction."""
+        paths = super().compaction_reanchor_paths()
+        if (
+            self.record_draft_path is not None
+            and self.record_draft_path.is_file()
+            and self.record_draft_path not in paths
+        ):
+            return (*paths, self.record_draft_path)
+        return paths
 
     # ------------------------------------------------------------------
     # Target-profile bootstrap and per-round exploration steps
@@ -147,8 +160,6 @@ class ExplorerAgent(BaseAgent):
         Called once via `target_profile_lifecycle.run_target_profile_study_once` when
         `target_profile.md` is absent or freshly inherited from an earlier `--reference` session.
         """
-        from ..experimenter import ExperimenterAgent
-
         previous_item_id = self.current_exploration_item_id
         self.current_exploration_item_id = None
         self.refresh_system_prompt()
@@ -160,28 +171,15 @@ class ExplorerAgent(BaseAgent):
                 baseline_item = self.workflow.exploration_pool.get(BASELINE_ID)
                 baseline_registered = True
                 baseline_workspace = baseline_item.code_workspace_path
-            has_experimenter = ExperimenterAgent in self.workflow.active_required_roles()
-            prompt = merge_prompts(
-                [
-                    self.workflow.render_role_prompt(
-                        "common/user.j2",
-                        {
-                            "viewer_workgroup": self.workgroup.workgroup_name,
-                            "viewer_member": self.get_full_name(),
-                        },
-                    ),
-                    self.workflow.render_role_prompt(
-                        "explorer/study_framework.j2",
-                        {
-                            "task_file": task_file,
-                            "shared_cache": self.workflow.shared_cache,
-                            "refresh_existing": refresh_existing,
-                            "baseline_registered": baseline_registered,
-                            "baseline_workspace_path": baseline_workspace,
-                            "has_experimenter": has_experimenter,
-                        },
-                    ),
-                ]
+            prompt = self.render_user_prompt(
+                "explorer/study_framework.j2",
+                {
+                    "task_file": task_file,
+                    "shared_cache": self.workflow.shared_cache,
+                    "refresh_existing": refresh_existing,
+                    "baseline_registered": baseline_registered,
+                    "baseline_workspace_path": baseline_workspace,
+                },
             )
             await self.run_unstructured_turn(prompt, step="study_framework")
             if (
@@ -190,11 +188,10 @@ class ExplorerAgent(BaseAgent):
                 and not self.workflow.stop_requested.is_set()
             ):
                 await self.run_unstructured_turn(
-                    f"Write the distilled codebase and target profile directly to `{self.workflow.target_profile_path}` "
-                    "now so all Explorers, Checkers, Experimenters, and Watchdogs can consult it on demand.",
+                    f"Write the target profile directly to `{self.workflow.target_profile_path}` now.",
                     step="study_framework",
                 )
-            if not self.workflow.task.should_stop and not self.workflow.stop_requested.is_set():
+            if not (self.workflow.task.should_stop or self.workflow.stop_requested.is_set()):
                 self.workflow.request_report_refresh()
         finally:
             self.current_exploration_item_id = previous_item_id
@@ -216,17 +213,21 @@ class ExplorerAgent(BaseAgent):
         can_adopt = allow_reference_adoption and bool(self.workflow.reference_sessions)
         alternatives = (submit_reference_adoption,) if can_adopt else ()
         prefix = f"{self.workgroup.workgroup_name}-{self.agent_name}"
-        if not await self.request_step(
-            "prepare_baseline",
-            submit_exploration_item,
-            *alternatives,
-            record_draft_path=self.drafts_directory / f"{prefix}-record.md",
-            spec_draft_path=self.drafts_directory / f"{prefix}-spec.md",
-            can_adopt_references=can_adopt,
-            adoption_tool=submit_reference_adoption.__name__,
-            feedback=feedback,
-        ):
-            raise RuntimeError(f"{self.agent_name} did not register the baseline.")
+        try:
+            if not await self.request_step(
+                "prepare_baseline",
+                submit_exploration_item,
+                *alternatives,
+                record_draft_path=self.drafts_directory / f"{prefix}-record.md",
+                spec_draft_path=self.drafts_directory / f"{prefix}-spec.md",
+                can_adopt_references=can_adopt,
+                adoption_tool=submit_reference_adoption.__name__,
+                feedback=feedback,
+            ):
+                raise RuntimeError(f"{self.agent_name} did not register the baseline.")
+        finally:
+            self.current_exploration_item_id = None
+            self.refresh_system_prompt()
 
     async def propose_direction(
         self,
@@ -274,6 +275,7 @@ class ExplorerAgent(BaseAgent):
     async def explore_item(self, exploration_item_id: str, feedback: str | None) -> bool:
         """Implement or revise `exploration_item_id` and submit its `.md` notes + optional spec."""
         self.current_exploration_item_id = exploration_item_id
+        self.refresh_system_prompt(exploration_id=exploration_item_id)
         self.submitted_evaluation_mode = None
         self.turn_submitted_update_id = None
         self.turn_continue_exploring = False
@@ -290,6 +292,8 @@ class ExplorerAgent(BaseAgent):
             # A tool request may still be provisioning a checkout after its native turn exits.
             # Disarm it before the subflow can retire, reclaim, or reassign this item.
             await self.drain_primary_parent_switch()
+            self.current_exploration_item_id = None
+            self.refresh_system_prompt()
 
     async def conclude_exploration(
         self, exploration_item_id: str, feedback: str | None
@@ -300,16 +304,22 @@ class ExplorerAgent(BaseAgent):
         explicitly because a group resuming after a quota pause may have recreated its Explorer.
         """
         self.current_exploration_item_id = exploration_item_id
+        self.refresh_system_prompt(exploration_id=exploration_item_id)
         self.next_action = None
-        if await self.request_step(
-            "conclude_exploration",
-            submit_next_action,
-            record_draft_path=self.drafts_directory / f"item-{exploration_item_id}-conclusion.md",
-            exploration_item_id=exploration_item_id,
-            feedback=feedback,
-        ):
-            return self.next_action
-        return None
+        try:
+            if await self.request_step(
+                "conclude_exploration",
+                submit_next_action,
+                record_draft_path=self.drafts_directory
+                / f"item-{exploration_item_id}-conclusion.md",
+                exploration_item_id=exploration_item_id,
+                feedback=feedback,
+            ):
+                return self.next_action
+            return None
+        finally:
+            self.current_exploration_item_id = None
+            self.refresh_system_prompt()
 
     async def send_message(
         self,
@@ -451,47 +461,13 @@ class ExplorerAgent(BaseAgent):
                 node_spend=self.workflow.node_spend_telemetry(exploration_item_id),
             )
         pinned_node_id = exploration_item_id if step != "select_direction" else None
-        step_prompt = self.workflow.render_role_prompt(
-            f"explorer/{step}.j2",
-            context,
-            exploration_id=pinned_node_id,
-        )
         prompt = (
-            merge_prompts(
-                [
-                    self.workflow.render_role_prompt(
-                        "common/user.j2",
-                        {
-                            "viewer_workgroup": self.workgroup.workgroup_name,
-                            "viewer_member": self.get_full_name(),
-                        },
-                        exploration_id=pinned_node_id,
-                    ),
-                    step_prompt,
-                ]
-            )
+            self.render_user_prompt(f"explorer/{step}.j2", context, exploration_id=pinned_node_id)
             if step in ("prepare_baseline", "select_direction", "exploration")
-            else step_prompt
+            else self.workflow.render_role_prompt(
+                f"explorer/{step}.j2", context, exploration_id=pinned_node_id
+            )
         )
-        if self.consume_compaction_notice():
-            reanchor_paths = [
-                f"`{path}`"
-                for path in (
-                    self.workflow.frontier_brief_path,
-                    self.workflow.target_profile_path,
-                    self.workflow.runbook_path,
-                    record_draft_path if record_draft_path.is_file() else None,
-                )
-                if path is not None and path.is_file()
-            ]
-            if reanchor_paths:
-                prompt = merge_prompts(
-                    [
-                        "Context compaction detected in your active conversation. Re-read primary "
-                        "state directly before acting: " + ", ".join(reanchor_paths) + ".",
-                        prompt,
-                    ]
-                )
         choices = [name, *(alternative.__name__ for alternative in alternatives)]
         expected = ExpectedToolCalls(step=step, tools=frozenset(choices), require_all=False)
         self.record_draft_path = record_draft_path
@@ -527,3 +503,24 @@ class ExplorerAgent(BaseAgent):
             record_draft_path.unlink(missing_ok=True)
             if spec_draft_path is not None:
                 spec_draft_path.unlink(missing_ok=True)
+
+    def render_user_prompt(
+        self,
+        template_name: str,
+        context: dict[str, object],
+        *,
+        exploration_id: str | None = None,
+    ) -> str:
+        """Render `common/user.j2` followed by `template_name` for this Explorer member."""
+        user_header = self.workflow.render_role_prompt(
+            "common/user.j2",
+            {
+                "viewer_workgroup": self.workgroup.workgroup_name,
+                "viewer_member": self.get_full_name(),
+            },
+            exploration_id=exploration_id,
+        )
+        step_body = self.workflow.render_role_prompt(
+            template_name, context, exploration_id=exploration_id
+        )
+        return merge_prompts([user_header, step_body])

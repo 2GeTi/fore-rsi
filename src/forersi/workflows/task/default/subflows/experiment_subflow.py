@@ -43,10 +43,7 @@ from forersi.workflow_runtimes.experiment_report import (
     ExperimentReport,
     ExperimentReportSubmission,
 )
-from forersi.workflow_runtimes.exploration_pool import (
-    format_seconds,
-    read_submission,
-)
+from forersi.workflow_runtimes.exploration_pool import format_seconds, read_submission
 from forersi.workflow_runtimes.task_pool_workflow import append_decision_ledger_entry
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
@@ -83,6 +80,7 @@ from .experiment_recovery import (
     record_fast_shutdown_interruption,
     recover_transient_experimenter,
     settle_failed_member_runs,
+    sync_experimenter_workgroup,
 )
 from .experiment_tracking import (
     AUTO_EARLY_CHECK_MIN_ESTIMATE_SECONDS,
@@ -133,7 +131,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.parent_background_work_ids: set[str] = set()
         self.restored_pins: dict[str, InterruptedRunCheckpoint] = {}
         self.restored_hints: dict[str, ExperimentQueueHint] = {}
-
         self.resource_units: dict[str, str] = {}
         self.unit_warm_states: dict[str, UnitWarmState] = {}
         self.members: list[ExperimenterAgent] = []
@@ -151,6 +148,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.runbook_study_attempted = False
         self.runbook_study_in_progress = False
         self.runbook_challenged = False
+        self.infra_turn_in_progress = False
         self.cleanup_in_progress = False
         self.last_cleanup_attempt_at = 0.0
         self.consecutive_team_failures = 0
@@ -183,6 +181,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         """
         preparation: asyncio.Task[None] | None = None
         self.running = True
+        sync_experimenter_workgroup(self)
         try:
             async with asyncio.TaskGroup() as tasks:
                 watcher = tasks.create_task(self.watch_running_experiments())
@@ -977,11 +976,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
 
         revision = self.workflow.task.current_task
         assert revision is not None
-        team_measures = bool(
-            self.workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
-                ExperimenterAgent.role_name
-            )
-        )
+        team_measures = self.workflow.has_team_experimenter(revision)
         owner_label = "Experimenter queue" if team_measures else "External operator"
         units_line = (
             f"Required resource units: {exploration_item.required_units}\n\n"

@@ -9931,11 +9931,6 @@ def build_experiment_workflow(
     from forersi.workflow_runtimes import ExplorationItem
     from forersi.workflow_runtimes.task import (
         AgentAllocation,
-        AgentTeam,
-        ExperimentResources,
-        Resource,
-        TaskConstraints,
-        TaskSubmission,
     )
     from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
     from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
@@ -9949,19 +9944,8 @@ def build_experiment_workflow(
         "Experimenter": [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=2)],
     }
     wf.task.publish_task(
-        TaskSubmission(
-            goal=goal,
-            constraints=TaskConstraints(
-                common_constraints={},
-                resources=Resource(
-                    deployment_resources={"gpu": "1xA100"},
-                    experiment_resources=ExperimentResources(units=units),
-                ),
-                stop_conditions=[],
-            ),
-            agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
-            environment_variables={},
-            task_comments=[],
+        build_minimal_sidecar_submission(
+            goal, roles, units=units, deployment_resources={"gpu": "1xA100"}
         )
     )
     wf.exploration = ExplorationSubflow(wf, "w1")
@@ -11108,6 +11092,31 @@ def verify_builtin_workflows_and_prompts() -> None:
                     raise AssertionError(
                         f"{wf.workflow_name} `{read_key}` did not point agent to knowledge_base `index.md`."
                     )
+            maint_ctx = {
+                "task_file": scratch / "task.md",
+                "runbook_path": wf.runbook_path,
+                "shared_cache": wf.shared_cache,
+                "maintenance_mode": "inbox_request",
+                "resource_units": {"u0": "host-a", "u1": "host-b"},
+            }
+            maint_rendered = wf.render_role_prompt("experimenter/study_framework.j2", maint_ctx)
+            ext_prompts = tuple(
+                wf.render_role_prompt(tmpl, {**ctx, "has_experimenter": False})
+                for tmpl, ctx in (
+                    ("explorer/system.j2", {}),
+                    ("explorer/study_framework.j2", {"task_file": scratch / "task.md"}),
+                    ("explorer/prepare_baseline.j2", base_explorer_ctx),
+                    ("explorer/exploration.j2", item_explorer_ctx),
+                )
+            )
+            if (
+                "Targeted infrastructure maintenance turn" not in maint_rendered
+                or "index.md" not in maint_rendered
+                or any('target="experimenters"' in p or "`experimenters`" in p for p in ext_prompts)
+            ):
+                raise AssertionError(
+                    f"{wf.workflow_name} `inbox_request` or external prompt mismatch."
+                )
             if (
                 "Pending Candidate Menu" not in renders["experimenter/run_experiment_menu"]
                 or "claim_experiment" not in renders["experimenter/run_experiment_menu"]
@@ -13730,19 +13739,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
             WorkflowConfig(workflow_name="sidecar-knowledge"), kb_session
         )
         kb_rev = kb_wf.task.publish_task(
-            TaskSubmission(
-                goal="Curate MTP community mechanisms and consolidate formal attention knowledge.",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(units={}),
-                    ),
-                    stop_conditions=["All target topics consolidated"],
-                ),
-                agent_team=AgentTeam(roles={}, team_comments=[]),
-                environment_variables={},
-                task_comments=[],
+            build_minimal_sidecar_submission(
+                "Curate MTP community mechanisms and consolidate formal attention knowledge.",
+                {},
+                stop_conditions=["All target topics consolidated"],
             )
         )
         kb_curator_wg = kb_wf.workgroups.ensure("curators")
@@ -14111,24 +14111,11 @@ async def verify_directory_workflow_and_live_switching() -> None:
             ],
         }
         live_wf.task.publish_task(
-            TaskSubmission(
-                goal="Test live hot-switching with active TaskRevision and super() hooks",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(units={"gpu0": "A100"}),
-                    ),
-                    stop_conditions=[],
-                    time_budget=None,
-                ),
-                agent_team=AgentTeam(
-                    roles=live_roles,
-                    watchdog_interval_seconds=1800,
-                    team_comments=[],
-                ),
-                environment_variables={},
-                task_comments=[],
+            build_minimal_sidecar_submission(
+                "Test live hot-switching with active TaskRevision and super() hooks",
+                live_roles,
+                units={"gpu0": "A100"},
+                watchdog_interval_seconds=1800,
             )
         )
         async with live_wf.agent_scheduler.role_quota_update(live_roles):
@@ -14581,24 +14568,11 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "Checker": [AgentAllocation(harness="pi", model="gpt-5.4", effort="xhigh", quota=1)],
         }
         ev_rev = outer_wf.task.publish_task(
-            TaskSubmission(
-                goal="演进 inference 工作流，消除首波漏跑快速边界探针的系统缺陷",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(units={}),
-                    ),
-                    stop_conditions=["All root-cause workflow gaps verified at 0 recurrence."],
-                    time_budget=None,
-                ),
-                agent_team=AgentTeam(
-                    roles=ev_roles,
-                    watchdog_interval_seconds=300,
-                    team_comments=[],
-                ),
-                environment_variables={},
-                task_comments=[],
+            build_minimal_sidecar_submission(
+                "演进 inference 工作流，消除首波漏跑快速边界探针的系统缺陷",
+                ev_roles,
+                stop_conditions=["All root-cause workflow gaps verified at 0 recurrence."],
+                watchdog_interval_seconds=300,
             )
         )
         sup_wg = outer_wf.workgroups.ensure("supervisors")
@@ -23175,10 +23149,6 @@ async def verify_checker_pool_and_subagents() -> None:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
     from forersi.workflow_runtimes.task import (
         AgentTeam,
-        ExperimentResources,
-        Resource,
-        TaskConstraints,
-        TaskSubmission,
     )
     from forersi.workflows.sidecar.checker.agents.checker import CheckerAgent as SidecarCheckerAgent
     from forersi.workflows.sidecar.checker.agents.checker import (
@@ -23396,22 +23366,10 @@ async def verify_checker_pool_and_subagents() -> None:
             ],
         }
         wf.task.publish_task(
-            TaskSubmission(
-                goal="Optimize QKV fused kernel throughput",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(
-                            units={"gpu0": "A100", "gpu1": "A100"}
-                        ),
-                    ),
-                    stop_conditions=[],
-                    time_budget=None,
-                ),
-                agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
-                environment_variables={},
-                task_comments=[],
+            build_minimal_sidecar_submission(
+                "Optimize QKV fused kernel throughput",
+                roles,
+                units={"gpu0": "A100", "gpu1": "A100"},
             )
         )
         async with wf.agent_scheduler.role_quota_update(roles):
@@ -25054,24 +25012,10 @@ async def verify_checker_pool_and_subagents() -> None:
             ],
         }
         sub_rev = sub_wf.task.publish_task(
-            TaskSubmission(
-                goal="Verify decoupled ExplorerSlot, AttachedCheckerSidecar, and ExperimentSubflow lifecycle",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(
-                            units={"gpu0": "A100", "gpu1": "A100"}
-                        ),
-                    ),
-                    stop_conditions=[],
-                    time_budget=None,
-                ),
-                agent_team=AgentTeam(
-                    roles=slot_roles, watchdog_interval_seconds=None, team_comments=[]
-                ),
-                environment_variables={},
-                task_comments=[],
+            build_minimal_sidecar_submission(
+                "Verify decoupled ExplorerSlot, AttachedCheckerSidecar, and ExperimentSubflow lifecycle",
+                slot_roles,
+                units={"gpu0": "A100", "gpu1": "A100"},
             )
         )
         async with sub_wf.agent_scheduler.role_quota_update(slot_roles):
@@ -25578,24 +25522,8 @@ async def verify_checker_pool_and_subagents() -> None:
                 AgentAllocation(model="gpt-5.4", effort="high", quota=1),
             ],
         }
-        fast_sub_decl = TaskSubmission(
-            goal="Fast turnaround lifecycle verification",
-            constraints=TaskConstraints(
-                common_constraints={},
-                resources=Resource(
-                    deployment_resources={},
-                    experiment_resources=ExperimentResources(units={"gpu0": "1x GPU 0"}),
-                ),
-                stop_conditions=[],
-                time_budget=None,
-            ),
-            agent_team=AgentTeam(
-                roles=fast_roles,
-                watchdog_interval_seconds=None,
-                team_comments=[],
-            ),
-            environment_variables={},
-            task_comments=[],
+        fast_sub_decl = build_minimal_sidecar_submission(
+            "Fast turnaround lifecycle verification", fast_roles, units={"gpu0": "1x GPU 0"}
         )
         fast_rev = fast_wf.task.publish_task(fast_sub_decl)
         fast_wf.exploration = ExplorationSubflow(fast_wf, "")
@@ -26403,24 +26331,9 @@ async def verify_checker_pool_and_subagents() -> None:
             ]
         }
         standalone_chk_wf.task.publish_task(
-            TaskSubmission(
-                goal="Verify standalone Checker selects primary family without self-exclusion",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(units={}),
-                    ),
-                    stop_conditions=[],
-                    time_budget=None,
-                ),
-                agent_team=AgentTeam(
-                    roles=standalone_chk_roles,
-                    watchdog_interval_seconds=None,
-                    team_comments=[],
-                ),
-                environment_variables={},
-                task_comments=[],
+            build_minimal_sidecar_submission(
+                "Verify standalone Checker selects primary family without self-exclusion",
+                standalone_chk_roles,
             )
         )
         async with standalone_chk_wf.agent_scheduler.role_quota_update(standalone_chk_roles):
@@ -29947,25 +29860,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 )
 
                 Task(quota_child, auto_start_clock=False).publish_task(
-                    TaskSubmission(
-                        goal="Verify managed child quota inheritance",
-                        constraints=TaskConstraints(
-                            common_constraints={},
-                            resources=Resource(
-                                deployment_resources={},
-                                experiment_resources=ExperimentResources(units={}),
-                            ),
-                            stop_conditions=[],
-                            time_budget=None,
-                        ),
-                        agent_team=AgentTeam(
-                            roles={},
-                            watchdog_interval_seconds=None,
-                            team_comments=[],
-                        ),
-                        environment_variables={},
-                        task_comments=[],
-                    )
+                    build_minimal_sidecar_submission("Verify managed child quota inheritance", {})
                 )
                 paused_ckpt = {
                     "active_inner_session": "inner-quota-paused",
@@ -30220,25 +30115,10 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 )
                 await commit_coordinator_task_submission(
                     prerev_commit_wf,
-                    TaskSubmission(
-                        goal="Verify pre-revision toggle survives commit_task_declaration",
-                        constraints=TaskConstraints(
-                            common_constraints={},
-                            resources=Resource(
-                                deployment_resources={},
-                                experiment_resources=ExperimentResources(units={}),
-                            ),
-                            stop_conditions=[],
-                            time_budget=None,
-                        ),
-                        agent_team=AgentTeam(
-                            roles={},
-                            elastic_slots=False,
-                            watchdog_interval_seconds=None,
-                            team_comments=[],
-                        ),
-                        environment_variables={},
-                        task_comments=[],
+                    build_minimal_sidecar_submission(
+                        "Verify pre-revision toggle survives commit_task_declaration",
+                        {},
+                        elastic_slots=False,
                     ),
                     {},
                 )
@@ -37471,12 +37351,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         is_derived_summary_report_path,
     )
     from forersi.workflow_runtimes.task import (
-        AgentTeam,
-        ExperimentResources,
-        Resource,
         Task,
-        TaskConstraints,
-        TaskSubmission,
     )
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.workgroup import Workgroup
@@ -38298,20 +38173,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         # 2c. Verify intra-step compaction detection via `record_member_turn_usage` + universal BaseAgent re-anchor.
         wf.task = Task(wf_session)  # type: ignore[attr-defined]
         wf.task.publish_task(  # type: ignore[attr-defined]
-            TaskSubmission(
-                goal="Keep latency low",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(units={}),
-                    ),
-                    stop_conditions=[],
-                ),
-                agent_team=AgentTeam(roles={}, team_comments=[]),
-                environment_variables={},
-                task_comments=[],
-            )
+            build_minimal_sidecar_submission("Keep latency low", {})
         )
         wf.record_member_turn_usage(agent)
         if not agent.compaction_detected_since_last_step:
@@ -38502,22 +38364,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         tp_wf = DummyTaskPoolWorkflow(
             WorkflowConfig(workflow_name="runtime-scaling-pool"), tp_session
         )
-        tp_wf.task.publish_task(
-            TaskSubmission(
-                goal="Maximize throughput",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(units={}),
-                    ),
-                    stop_conditions=[],
-                ),
-                agent_team=AgentTeam(roles={}, team_comments=[]),
-                environment_variables={},
-                task_comments=[],
-            )
-        )
+        tp_wf.task.publish_task(build_minimal_sidecar_submission("Maximize throughput", {}))
         tp_wf.exploration_pool.add(
             ExplorationItem(name="Baseline", description="Base", status="mature"),
             task_revision_number=1,
@@ -39178,13 +39025,6 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         MetricTarget,
     )
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-    from forersi.workflow_runtimes.task import (
-        AgentTeam,
-        ExperimentResources,
-        Resource,
-        TaskConstraints,
-        TaskSubmission,
-    )
     from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
     from forersi.workflows.sidecar.checker.agents.checker import (
         CheckerAgent as SidecarCheckerAgent,
@@ -39230,9 +39070,11 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         cache = root / "cache"
 
         # 1. `validate_socratic_challenge` blocks derived-report-only citations when raw primary files exist.
-        report_only_path = root / "report.md"
-        record_only_path = root / "record.md"
-        primary_source_path = root / "kernel.py"
+        report_only_path, record_only_path, primary_source_path = (
+            root / "report.md",
+            root / "record.md",
+            root / "kernel.py",
+        )
         write_private_text(report_only_path, "# Derived report\n")
         write_private_text(record_only_path, "# Candidate record\n")
         write_private_text(primary_source_path, "def fused_kernel(): return 1\n")
@@ -39250,9 +39092,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         except McpToolError:
             lazy_rejected = True
         if not lazy_rejected:
-            raise AssertionError(
-                "Expected `validate_socratic_challenge` to reject report.md/record.md-only citations."
-            )
+            raise AssertionError("Expected report.md/record.md-only Socratic citations rejected.")
         accepted_challenge = validate_socratic_challenge(
             SocraticChallengeDecision(
                 inspected_paths=[str(primary_source_path), str(record_only_path)],
@@ -39262,9 +39102,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             provided_paths=[primary_source_path, record_only_path],
         )
         if str(primary_source_path.resolve()) not in accepted_challenge.inspected_paths:
-            raise AssertionError(
-                f"Expected primary path preserved by `validate_socratic_challenge`: {accepted_challenge}"
-            )
+            raise AssertionError(f"Primary path missing: {accepted_challenge}")
 
         # 2. Build a TaskDefaultWorkflow with dual-family Explorer + Checker + Experimenter + Watchdog.
         wf = TaskDefaultWorkflow(WorkflowConfig(), sess, cache_directory=cache)
@@ -39274,66 +39112,65 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
             ],
             "Experimenter": [
-                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+                AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
             ],
             "Checker": [
                 AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
                 AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
             ],
             "Watchdog": [
-                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1),
+                AgentAllocation(harness="claude", model="claude-opus-4-6", effort="high", quota=1)
             ],
         }
         wf.task.publish_task(
-            TaskSubmission(
-                goal="Optimize fused transformer block throughput",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(units={"gpu0": "A100"}),
-                    ),
-                    stop_conditions=[],
-                    time_budget=None,
-                ),
-                agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=600, team_comments=[]),
-                environment_variables={},
-                task_comments=[],
+            build_minimal_sidecar_submission(
+                "Optimize fused transformer block throughput",
+                roles,
+                units={"gpu0": "A100"},
+                watchdog_interval_seconds=600,
             )
         )
         async with wf.agent_scheduler.role_quota_update(roles):
             pass
-        wf.exploration = ExplorationSubflow(wf, "w1")
-        wf.experiments = ExperimentSubflow(wf, "w1")
+        wf.exploration, wf.experiments = ExplorationSubflow(wf, "w1"), ExperimentSubflow(wf, "w1")
         wf.experiments.resource_units = {"gpu0": "A100"}
-        wf.exploration.baseline_initialized = True
-        wf.exploration.baseline_settled = True
+        wf.exploration.baseline_initialized = wf.exploration.baseline_settled = True
         write_private_text(wf.target_profile_path, "# Target Profile\n\nSynthetic roofline.\n")
 
-        base_ws = wf.workspaces_directory / "0-base"
+        def make_metric(
+            val: float | None,
+            evidence: Path,
+            *,
+            metric: str = "throughput",
+            unit: str = "tok/s",
+            status: str = "valid",
+        ) -> ExperimentMetricResult:
+            return ExperimentMetricResult(
+                condition="canonical",
+                metric=metric,
+                unit=unit,
+                direction="higher",
+                status=status,
+                value=val,
+                evidence=str(evidence),
+            )
+
+        base_ws, frontier_ws = (
+            wf.workspaces_directory / "0-base",
+            wf.workspaces_directory / "1-frontier",
+        )
         write_private_text(base_ws / "engine.py", "VERSION = 0\n")
+        write_private_text(frontier_ws / "engine.py", "VERSION = 1\n")
         wf.exploration_pool.add(
             ExplorationItem(
                 name="Baseline",
                 description="Base measurement",
                 code_workspace_path=str(base_ws),
                 status="mature",
-                measurements=[
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                        status="valid",
-                        value=100.0,
-                        evidence=str(base_ws / "engine.py"),
-                    )
-                ],
+                measurements=[make_metric(100.0, base_ws / "engine.py")],
             ),
             task_revision_number=1,
         )
-        frontier_ws = wf.workspaces_directory / "1-frontier"
-        write_private_text(frontier_ws / "engine.py", "VERSION = 1\n")
         frontier_id = wf.exploration_pool.add(
             ExplorationItem(
                 name="Frontier V1",
@@ -39342,17 +39179,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 code_workspace_path=str(frontier_ws),
                 status="mature",
                 adopted_conditions=["canonical"],
-                measurements=[
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                        status="valid",
-                        value=200.0,
-                        evidence=str(frontier_ws / "engine.py"),
-                    )
-                ],
+                measurements=[make_metric(200.0, frontier_ws / "engine.py")],
             ),
             task_revision_number=1,
         )
@@ -39413,40 +39240,39 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         orig_challenge_member = wf.checker_sidecar.challenge_member
         wf.checker_sidecar.challenge_member = stub_challenge_member  # type: ignore[method-assign]
 
+        def add_pool_cand(slug: str, name: str, **extra: Any) -> tuple[str, Path]:
+            ws = wf.workspaces_directory / slug
+            write_private_text(ws / "opt.py", f"SLUG = {slug!r}\n")
+            cid_out = wf.exploration_pool.add(
+                ExplorationItem(
+                    name=name,
+                    description=extra.pop("description", name),
+                    parent_exploration_ids=[frontier_id],
+                    code_workspace_path=str(ws),
+                    status="exploring",
+                    **extra,
+                ),
+                task_revision_number=1,
+            )
+            assert cid_out is not None
+            return cid_out, ws
+
         wf.task.base_elapsed_seconds = 1600.0
         for label, failed_meas in (
             ("ZeroMeas-HighSpend", []),
             (
                 "FailedMeas-HighSpend",
-                [
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                        status="failed",
-                        value=None,
-                        evidence=str(frontier_ws / "engine.py"),
-                    )
-                ],
+                [make_metric(None, frontier_ws / "engine.py", status="failed")],
             ),
         ):
-            cand_ws = wf.workspaces_directory / f"ws-{label}"
-            write_private_text(cand_ws / "opt.py", "OPT = True\n")
-            cid = wf.exploration_pool.add(
-                ExplorationItem(
-                    name=label,
-                    description="High-spend probe",
-                    parent_exploration_ids=[frontier_id],
-                    code_workspace_path=str(cand_ws),
-                    explorer_name=ex_claude.agent_name,
-                    started_at_seconds=100.0,
-                    status="exploring",
-                    measurements=failed_meas,
-                ),
-                task_revision_number=1,
+            cid, cand_ws = add_pool_cand(
+                f"ws-{label}",
+                label,
+                description="High-spend probe",
+                explorer_name=ex_claude.agent_name,
+                started_at_seconds=100.0,
+                measurements=failed_meas,
             )
-            assert cid is not None
             cand_art = wf.exploration_pool.item_directory(cid, label) / "artifacts"
             write_private_text(cand_art / "stdout.log", "stderr: kernel mismatch\n")
             slot = wf.exploration.slot(ex_claude.agent_name)
@@ -39516,20 +39342,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 f"Expected stagnant Explorer Socratic challenge: note={stagnant_note!r}, calls={challenge_calls}"
             )
 
-        retry_ws = wf.workspaces_directory / "retry-cand"
-        write_private_text(retry_ws / "opt.py", "RETRY = 1\n")
-        retry_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Retry Candidate",
-                description="Testing repeated in-node retries",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(retry_ws),
-                explorer_name=ex_claude.agent_name,
-                status="exploring",
-            ),
-            task_revision_number=1,
+        retry_id, _ = add_pool_cand(
+            "retry-cand", "Retry Candidate", explorer_name=ex_claude.agent_name
         )
-        assert retry_id is not None
         retry_item_dir = wf.exploration_pool.item_directory(retry_id, "Retry Candidate")
         write_private_text(retry_item_dir / "experiment_report.attempt-1.json", "{}\n")
         write_private_text(retry_item_dir / "experiment_report.attempt-2.json", "{}\n")
@@ -39547,20 +39362,11 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
 
         # 5. Checker rejection escalation: under `max_attempts=3`, rejection #2 escalates to Watchdog + Socratic
         #    review AND rejection #3 does NOT silently abort a valid candidate (succeeds on attempt #4).
-        reject_ws = wf.workspaces_directory / "reject-cand"
-        write_private_text(reject_ws / "opt.py", "OPT = 2\n")
-        reject_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Eventually Valid Candidate",
-                description="Needs 3 Checker rework rounds before passing",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(reject_ws),
-                explorer_name=ex_claude.agent_name,
-                status="exploring",
-            ),
-            task_revision_number=1,
+        reject_id, _ = add_pool_cand(
+            "reject-cand",
+            "Eventually Valid Candidate",
+            explorer_name=ex_claude.agent_name,
         )
-        assert reject_id is not None
         wf.consume_watchdog_wake_reasons()
         challenge_calls.clear()
         review_calls = 0
@@ -39576,35 +39382,21 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             nonlocal review_calls
             del explorer_arg, item_id_arg, conclusion_arg, publish, is_finish
             review_calls += 1
-            if review_calls <= 3:
-                return (
-                    {
-                        "approved": False,
-                        "made_progress": False,
-                        "reason": f"Missing parity check round {review_calls}.",
-                    },
-                    False,
-                )
-            return (
-                {
-                    "approved": True,
-                    "made_progress": True,
-                    "reason": "Verified clean parity on round 4.",
-                },
-                False,
+            ok = review_calls > 3
+            reason = (
+                "Verified clean parity on round 4."
+                if ok
+                else f"Missing parity round {review_calls}."
             )
+            return ({"approved": ok, "made_progress": ok, "reason": reason}, False)
 
         orig_review_pub = wf.checker_sidecar.review_publication
         wf.checker_sidecar.review_publication = stub_review_pub  # type: ignore[method-assign]
-        conclude_attempt_feedbacks: list[str | None] = []
 
         async def publish_conclude(eid: str, fb: str | None) -> ConclusionDecision:
-            del eid
-            conclude_attempt_feedbacks.append(fb)
+            del eid, fb
             return ConclusionDecision(
-                action="start_new_round",
-                summary="Publishing verified candidate.",
-                publish=True,
+                action="start_new_round", summary="Publishing verified candidate.", publish=True
             )
 
         ex_claude.conclude_exploration = publish_conclude  # type: ignore[method-assign]
@@ -39669,22 +39461,476 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 f"blocked={wave1_blocked_during_challenge}, calls={challenge_calls}, followups={runbook_followups}"
             )
 
+        # 6a-ii. Pre-published `ExperimentSubflow.run()` sync, `publish_task` `quota=0` vs external mode,
+        #        peer broadcast preservation, mid-step narrow retry hold, dormant failover, and wave+inbox dispatch.
+        from forersi.workflows.task.default.subflows.experiment_recovery import (
+            failover_exhausted_experimenter,
+        )
+
+        saved_units, saved_rev = dict(exp_team.resource_units), wf.task.current_task
+        assert saved_rev is not None
+        ext_only_roles = {key: val for key, val in roles.items() if key != "Experimenter"}
+        for child_slug, child_roles, expect_wg in (
+            ("prepub-team", roles, True),
+            ("prepub-ext", ext_only_roles, False),
+        ):
+            child_wf = TaskDefaultWorkflow(
+                WorkflowConfig(), root / child_slug, cache_directory=cache
+            )
+            child_team = saved_rev.task_submission.agent_team.model_copy(
+                update={"roles": child_roles}
+            )
+            child_wf.task.publish_task(
+                saved_rev.task_submission.model_copy(update={"agent_team": child_team})
+            )
+            child_wf.experiments = ExperimentSubflow(child_wf, "w1")
+            if not expect_wg:
+                child_wf.workgroups.ensure("experimenters", saved_member_names=["experimenter-1"])
+            child_wf.stop_requested.set()
+            await asyncio.wait_for(child_wf.experiments.run(), timeout=3.0)
+            if ("experimenters" in child_wf.workgroups.workgroups_by_name) != expect_wg:
+                raise AssertionError(
+                    f"ExperimentSubflow.run() startup sync failed for {child_slug}"
+                )
+
+        sent_prompts: list[str] = []
+        fail_mid_settle = fail_create = False
+        settle_hook: Any = None
+        orig_create_agent = wf.agent_scheduler.create_agent
+        orig_select_menu = exp_team.select_and_measure_menu
+        orig_send, orig_settle = (
+            exp_member.agent_runtime.send_message,
+            exp_member.agent_runtime.wait_for_settle,
+        )
+
+        async def noop_close(*args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+
+        def bind_stub_runtime(agent: ExperimenterAgent) -> ExperimenterAgent:
+            async def stub_send(msg: str, mode: Any = "queue", *, sender: Any = None) -> None:
+                del mode, sender
+                sent_prompts.append(msg)
+
+            async def stub_settle() -> None:
+                agent.agent_runtime.last_prompt_accepted = True
+                if settle_hook is not None:
+                    await settle_hook()
+                if fail_mid_settle:
+                    raise AgentQuotaExhaustedError("mid-turn quota exhausted")
+
+            agent.agent_runtime.send_message = stub_send  # type: ignore[method-assign]
+            agent.agent_runtime.wait_for_settle = stub_settle  # type: ignore[method-assign]
+            agent.agent_runtime.close = noop_close  # type: ignore[method-assign]
+            return agent
+
+        peer_exp = bind_stub_runtime(
+            ExperimenterAgent(
+                "experimenter-2",
+                exp_team_wg,
+                AgentConfig(harness="codex", model="gpt-5.4"),
+                workflow=wf,
+            )
+        )
+        third_exp = bind_stub_runtime(
+            ExperimenterAgent(
+                "experimenter-3",
+                exp_team_wg,
+                AgentConfig(harness="codex", model="gpt-5.4"),
+                workflow=wf,
+            )
+        )
+
+        async def publish_team_roles(new_roles: dict[str, list[AgentAllocation]]) -> Any:
+            previous = wf.task.current_task
+            updated_team = saved_rev.task_submission.agent_team.model_copy(
+                update={"roles": new_roles}
+            )
+            updated_sub = saved_rev.task_submission.model_copy(update={"agent_team": updated_team})
+            async with wf.agent_scheduler.role_quota_update(new_roles):
+                revision = wf.task.publish_task(updated_sub)
+            exp_team.request_team_update(previous, revision)
+            return revision
+
+        try:
+            bind_stub_runtime(exp_member)
+            del exp_member.__dict__["run_unstructured_turn"]
+
+            async def stub_create(**kwargs: Any) -> Any:
+                if fail_create:
+                    raise AgentQuotaExhaustedError("lazy create_agent quota")
+                name = str(
+                    kwargs.get("saved_agent_name")
+                    or kwargs["workgroup"].pop_saved_member_name("experimenter")
+                    or "experimenter-1"
+                )
+                created = bind_stub_runtime(
+                    ExperimenterAgent(
+                        name, kwargs["workgroup"], peer_exp.agent_runtime.agent_config, workflow=wf
+                    )
+                )
+                kwargs["workgroup"].agents[created.agent_name] = created
+                return created
+
+            wf.agent_scheduler.create_agent = stub_create  # type: ignore[method-assign]
+
+            exp_team.members = []
+            exp_team_wg.agents.clear()
+            wf.workgroups.workgroups_by_name.pop("experimenters", None)
+            two_cp = TaskDefaultWorkflowCheckpoint(
+                baseline_settled=True, experimenter_pool_agents=["experimenter-1", "experimenter-2"]
+            )
+            exp_team.restore_from_checkpoint(two_cp)
+            restored_wg = wf.workgroups.workgroups_by_name["experimenters"]
+            exp_team.dispatch_requested.clear()
+            lazy_delivery = await wf.send_team_message(
+                sender=ex_claude, scope="workgroup", target="experimenters", message="Provision env"
+            )
+            exp_team.runbook_study_attempted = True
+            spawned_e1 = await asyncio.wait_for(exp_team.start_experimenter(), timeout=5.0)
+            delivered_lazy: Any = lazy_delivery["delivered_to"]
+            if (
+                "experimenters/experimenter-1" not in delivered_lazy
+                or not exp_team.dispatch_requested.is_set()
+                or spawned_e1 is None
+                or not spawned_e1.has_actionable_inbox_request()
+            ):
+                raise AssertionError(f"Lazy multi-slot wakeup/spawn failed: {lazy_delivery}")
+
+            restored_wg.agents.clear()
+            wf.workgroups.workgroups_by_name.pop("experimenters", None)
+            inboxes_raw = {
+                "experimenters/experimenter-1": [{"sender": "x", "message": "[Global] Hi"}],
+                "experimenters/experimenter-2": [{"sender": "w", "message": "[Watchdog #0] Fix."}],
+            }
+            orphan_cp = TaskDefaultWorkflowCheckpoint.model_validate(
+                {
+                    "baseline_settled": True,
+                    "experimenter_pool_agents": ["experimenter-1"],
+                    "pending_agent_inboxes": inboxes_raw,
+                }
+            )
+            wf.workgroups.restore_pending_inboxes(orphan_cp.pending_agent_inboxes)
+            exp_team.restore_from_checkpoint(orphan_cp)
+            restored_wg = wf.workgroups.workgroups_by_name["experimenters"]
+            orphan_merged = (
+                "experimenter-2" not in restored_wg.saved_inboxes
+                and exp_team.has_runnable_team_work()
+            )
+            restored_wg.saved_inboxes.clear()
+            exp_team.restore_from_checkpoint(two_cp)
+            restored_wg.saved_inboxes = {
+                "experimenter-2": [{"sender": "watchdog", "message": "[Watchdog #1] Check lock."}]
+            }
+            surplus_runnable = exp_team.has_runnable_team_work()
+            wf.agent_scheduler.exhausted_models.add(("codex", "gpt-5.4"))
+            restored_wg.saved_inboxes["experimenter-1"] = [
+                {"sender": "watchdog", "message": "[Watchdog #2] Parity."}
+            ]
+            exhausted_runnable = exp_team.has_runnable_team_work()
+            wf.agent_scheduler.exhausted_models.discard(("codex", "gpt-5.4"))
+
+            ex_claude.current_exploration_item_id = None
+            paused_roles = {
+                **roles,
+                "Experimenter": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=0)
+                ],
+            }
+            await publish_team_roles(paused_roles)
+            paused_delivery = await wf.send_team_message(
+                sender=ex_claude, scope="workgroup", target="experimenters", message="Paused req"
+            )
+            paused_ok = (
+                wf.has_team_experimenter()
+                and "experimenters" in wf.workgroups.workgroups_by_name
+                and 'target="experimenters"' in (ex_claude.system_prompt or "")
+                and bool(paused_delivery["delivered_to"])
+            )
+            parked_ext = bind_stub_runtime(
+                ExperimenterAgent(
+                    "experimenter-2", restored_wg, peer_exp.agent_runtime.agent_config, workflow=wf
+                )
+            )
+            exp_team.dormant_members, restored_wg.agents["experimenter-2"] = (
+                [parked_ext],
+                parked_ext,
+            )
+            ext_rev = await publish_team_roles(ext_only_roles)
+            await exp_team.resize_team(ext_rev, 0)
+            ext_ok = (
+                not wf.has_team_experimenter()
+                and "experimenters" not in wf.workgroups.workgroups_by_name
+                and 'target="experimenters"' not in (ex_claude.system_prompt or "")
+            )
+            await publish_team_roles(roles)
+            if (
+                not orphan_merged
+                or surplus_runnable
+                or exhausted_runnable
+                or not paused_ok
+                or not ext_ok
+                or 'target="experimenters"' not in (ex_claude.system_prompt or "")
+            ):
+                raise AssertionError(
+                    "Expected orphan-merge/surplus/exhausted/quota=0/external prompt sync guards."
+                )
+
+            dual_exp_roles = {
+                **roles,
+                "Experimenter": [
+                    AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1),
+                    AgentAllocation(
+                        harness="claude", model="claude-opus-4-6", effort="high", quota=0
+                    ),
+                ],
+            }
+            await publish_team_roles(dual_exp_roles)
+            failover_wg = exp_team.ensure_experimenter_workgroup()
+            active_e1 = bind_stub_runtime(
+                ExperimenterAgent(
+                    "experimenter-1",
+                    failover_wg,
+                    AgentConfig(harness="codex", model="gpt-5.4", effort="high"),
+                    workflow=wf,
+                )
+            )
+            dormant_e2 = bind_stub_runtime(
+                ExperimenterAgent(
+                    "experimenter-2",
+                    failover_wg,
+                    AgentConfig(harness="claude", model="claude-opus-4-6", effort="high"),
+                    workflow=wf,
+                )
+            )
+            dormant_e2.state = AgentState.RETIRED
+            wf.agent_scheduler.active_agents[active_e1] = (
+                ExperimenterAgent,
+                ("codex", "gpt-5.4", "high"),
+            )
+            wf.agent_scheduler.dormant_agents[dormant_e2] = (
+                ExperimenterAgent,
+                ("claude", "claude-opus-4-6", "high"),
+            )
+            failover_wg.agents = {"experimenter-1": active_e1, "experimenter-2": dormant_e2}
+            exp_team.members, exp_team.dormant_members = [active_e1], [dormant_e2]
+            active_e1.add_to_inbox("[Watchdog #9] Dormant handoff.", sender="watchdog")
+            await failover_exhausted_experimenter(
+                exp_team, active_e1, AgentQuotaExhaustedError("codex cap")
+            )
+            dormant_routed = (
+                "experimenter-1" not in failover_wg.saved_inboxes
+                and dormant_e2.has_actionable_inbox_request()
+                and exp_team.has_runnable_team_work()
+            )
+            wf.agent_scheduler.dormant_agents.pop(dormant_e2, None)
+            wf.agent_scheduler.exhausted_models.discard(("codex", "gpt-5.4"))
+            wf.agent_scheduler.exhausted_reasons.pop(("codex", "gpt-5.4"), None)
+            exp_team.dormant_members.clear()
+            failover_wg.agents.clear()
+            await publish_team_roles(roles)
+            exp_team.pending_team_revision = None
+            if not dormant_routed:
+                raise AssertionError(
+                    "Expected failover_exhausted_experimenter to route inbox to dormant peer."
+                )
+
+            exp_team.restore_from_checkpoint(
+                TaskDefaultWorkflowCheckpoint(
+                    baseline_settled=True, experimenter_pool_agents=["experimenter-1"]
+                )
+            )
+            restored_wg = wf.workgroups.workgroups_by_name["experimenters"]
+            restored_wg.saved_inboxes = {
+                "experimenter-1": [{"sender": "watchdog", "message": "[Watchdog #3] Check host."}]
+            }
+            fail_create = True
+            with suppress(AgentQuotaExhaustedError):
+                await asyncio.wait_for(exp_team.start_experimenter(), timeout=5.0)
+            fail_create = False
+            wf.save_checkpoint()
+            saved_pending = dict(wf.checkpoint.pending_agent_inboxes)
+            restored_wg.saved_inboxes.clear()
+            wf.workgroups.restore_pending_inboxes(saved_pending)
+            post_purge = await wf.send_team_message(
+                sender=ex_claude,
+                scope="workgroup",
+                target="experimenters",
+                message="Post-purge req",
+            )
+            if (
+                "experimenter-1" in restored_wg.saved_member_names
+                or "experimenters/" in saved_pending
+                or len(restored_wg.saved_inboxes.get(restored_wg.saved_member_names[0], ())) != 2
+                or not post_purge["delivered_to"]
+            ):
+                raise AssertionError(f"Quota purge round-trip failed: {saved_pending}")
+            restored_wg.saved_inboxes.clear()
+
+            exp_team_wg.agents = {
+                "experimenter-1": exp_member,
+                "experimenter-2": peer_exp,
+                "experimenter-3": third_exp,
+            }
+            wf.workgroups.workgroups_by_name["experimenters"] = exp_team_wg
+            exp_team.members = [exp_member, peer_exp, third_exp]
+            await wf.send_team_message(
+                sender=exp_member, scope="workgroup", message="Peer harness broadcast"
+            )
+            sent_prompts.clear()
+            await peer_exp.run_unstructured_turn("Peer sync check", step="study_framework")
+            if "Peer harness broadcast" not in sent_prompts[-1] or not any(
+                "Peer harness broadcast" in str(item.get("message", "")) for item in third_exp.inbox
+            ):
+                raise AssertionError(
+                    "Peer workgroup broadcast was deferred or pruned from sibling inbox."
+                )
+            third_exp.take_inbox()
+
+            exp_team_wg.agents = {"experimenter-1": exp_member, "experimenter-2": peer_exp}
+            exp_team.members, exp_team.resource_units = [exp_member, peer_exp], {}
+            exp_member.state = AgentState.RUNNING
+            await wf.send_team_message(
+                sender=ex_claude,
+                scope="workgroup",
+                target="experimenters",
+                message="Req initial",
+                urgent=True,
+            )
+            exp_member.state = AgentState.READY
+            peer_exp.add_to_inbox("[Watchdog #8] Narrow hold + crash check.", sender="watchdog")
+            await exp_member.run_unstructured_turn("Socratic follow-up", step="study_framework")
+            await peer_exp.run_unstructured_turn("Narrow follow-up", step="study_framework")
+            held_after_narrow = (
+                exp_member.has_actionable_inbox_request()
+                and peer_exp.has_actionable_inbox_request()
+                and any("[Watchdog #8]" in str(i.get("message", "")) for i in peer_exp.inbox)
+            )
+            fail_mid_settle = True
+            with suppress(AgentQuotaExhaustedError):
+                await peer_exp.study_framework(
+                    wf.task.current_revision_file, maintenance_mode="inbox_request"
+                )
+            fail_mid_settle = False
+            peer_exp.state = AgentState.READY
+            preserved_after_crash = (
+                peer_exp.has_actionable_inbox_request()
+                and exp_member.has_actionable_inbox_request()
+                and any("[Watchdog #8]" in str(i.get("message", "")) for i in peer_exp.inbox)
+            )
+            peer_exp.inbox = [
+                i for i in peer_exp.inbox if "[Watchdog #8]" not in str(i.get("message", ""))
+            ]
+
+            wf.runbook_path.unlink(missing_ok=True)
+            exp_team.busy_members.add(peer_exp)
+            study_step_turns = 0
+
+            async def mid_step_arrival() -> None:
+                nonlocal study_step_turns
+                study_step_turns += 1
+                if study_step_turns == 1:
+                    await wf.send_team_message(
+                        sender=ex_claude,
+                        scope="workgroup",
+                        target="experimenters",
+                        message="Req mid-step",
+                    )
+                else:
+                    write_private_text(wf.runbook_path, "# Runbook\n- Run bench.sh\n")
+
+            settle_hook = mid_step_arrival
+            sent_prompts.clear()
+            await exp_member.study_framework(wf.task.current_revision_file)
+            settle_hook = None
+            exp_team.busy_members.discard(peer_exp)
+            if (
+                not held_after_narrow
+                or not preserved_after_crash
+                or len(sent_prompts) != 2
+                or "Req initial" not in sent_prompts[0]
+                or "Req mid-step" in sent_prompts[1]
+                or not exp_member.has_actionable_inbox_request()
+                or not peer_exp.has_actionable_inbox_request()
+                or any("Req initial" in str(item.get("message", "")) for item in peer_exp.inbox)
+            ):
+                raise AssertionError(
+                    f"Mid-step narrow retry or settle pruning failed: {sent_prompts}"
+                )
+
+            exp_team.resource_units = saved_units
+            wave_cand_id, _ = add_pool_cand(
+                "wave-conc", "Wave Concurrent", experiment_spec="bash bench.sh"
+            )
+            exp_team.queue_exploration_item_for_experiment(wave_cand_id)
+
+            async def stub_wave_menu(
+                member: ExperimenterAgent, menu_ids: tuple[str, ...], **kwargs: Any
+            ) -> None:
+                del kwargs
+                try:
+                    with member.claim_workgroup_notices(
+                        enabled=member.should_piggyback_workgroup_notices()
+                    ):
+                        await member.send_message(f"Menu wave {menu_ids}", mode="queue")
+                        await member.wait_for_settle()
+                finally:
+                    exp_team.entries.pop(wave_cand_id, None)
+                    exp_team.active_menu_members.discard(member)
+                    exp_team.busy_members.discard(member)
+
+            exp_team.select_and_measure_menu = stub_wave_menu  # type: ignore[method-assign]
+            peer_exp.add_to_inbox("[Watchdog #11] Checkpoint clear check.", sender="watchdog")
+            wf.save_checkpoint()
+            sent_prompts.clear()
+            async with asyncio.timeout(5.0), asyncio.TaskGroup() as tg:
+                exp_team.dispatch_to_idle_experimenters(tg, refresh_pids=False)
+            exp_team.members = [peer_exp]
+            peer_exp.add_to_inbox("[Watchdog #12] Solo ckpt clear.", sender="watchdog")
+            wf.save_checkpoint()
+            await exp_team.run_member_infrastructure_turn(peer_exp)
+            if (
+                len(sent_prompts) != 3
+                or not any(
+                    "Targeted infrastructure maintenance turn" in p for p in sent_prompts[:2]
+                )
+                or any("Menu wave" in p and "Req mid-step" in p for p in sent_prompts)
+                or exp_member.has_actionable_inbox_request()
+                or peer_exp.has_actionable_inbox_request()
+                or any(
+                    k.startswith("experimenters/")
+                    for k in load_checkpoint(wf.session_directory).pending_agent_inboxes
+                )
+            ):
+                raise AssertionError(f"Wave_size=1 + inbox_request/ckpt failed: {sent_prompts}")
+        finally:
+            settle_hook = None
+            wf.agent_scheduler.create_agent = orig_create_agent  # type: ignore[method-assign]
+            exp_team.select_and_measure_menu = orig_select_menu  # type: ignore[method-assign]
+            await publish_team_roles(roles)
+            exp_team.pending_team_revision = None
+            exp_member.agent_runtime.send_message = orig_send  # type: ignore[method-assign]
+            exp_member.agent_runtime.wait_for_settle = orig_settle  # type: ignore[method-assign]
+            exp_member.run_unstructured_turn = stub_unstructured_turn  # type: ignore[method-assign]
+            exp_member.state = AgentState.READY
+            exp_member.take_inbox()
+            write_private_text(wf.runbook_path, "# Runbook\n- Run bench.sh\n")
+            exp_team.entries.clear()
+            exp_team.dormant_members.clear()
+            exp_team.busy_members.clear()
+            exp_team.active_menu_members.clear()
+            exp_team.resource_units = saved_units
+            exp_team.saved_experimenter_names.clear()
+            exp_team_wg.saved_member_names.clear()
+            exp_team_wg.saved_inboxes.clear()
+            exp_team_wg.agents = {"experimenter-1": exp_member}
+            wf.workgroups.workgroups_by_name["experimenters"] = exp_team_wg
+            exp_team.members = [exp_member]
+
         # 6b. Experimenter unilateral `return_queued_experiment(disposition='retire')` triggers Socratic
         #     challenge on first call (preventing premature kill) and succeeds on second call.
-        retire_cand_ws = wf.workspaces_directory / "exp-retire-cand"
-        write_private_text(retire_cand_ws / "opt.py", "X = 1\n")
-        retire_cand_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Experimenter Retire Target",
-                description="Candidate queued for triage",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(retire_cand_ws),
-                experiment_spec="bash bench.sh",
-                status="exploring",
-            ),
-            task_revision_number=1,
+        retire_cand_id, _ = add_pool_cand(
+            "exp-retire-cand", "Experimenter Retire Target", experiment_spec="bash bench.sh"
         )
-        assert retire_cand_id is not None
         exp_team.queue_exploration_item_for_experiment(retire_cand_id)
         challenge_calls.clear()
         challenged_once = False
@@ -39719,20 +39965,15 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         if exp_team.background_io_tasks:
             await asyncio.gather(*tuple(exp_team.background_io_tasks), return_exceptions=True)
 
-        # 6c. Experimenter transient startup error backs off exponentially (`15s -> 30s -> 60s -> 120s`)
-        #     instead of dying in 0ms, and resets count on recovery.
-        exp_team.consecutive_team_failures = 0
-        exp_team.team_recovery_not_before = 0.0
-        observed_backoffs: list[float] = []
+        # 6c. Experimenter transient startup error backs off exponentially (`15s -> 30s -> 60s -> 120s`).
+        exp_team.consecutive_team_failures, exp_team.team_recovery_not_before = 0, 0.0
+        observed_backoffs = []
         for idx in range(1, 5):
             exp_team.consecutive_team_failures = idx
             observed_backoffs.append(exp_team.next_team_recovery_backoff())
         if observed_backoffs != [15.0, 30.0, 60.0, 120.0]:
-            raise AssertionError(
-                f"Expected exponential backoff schedule [15, 30, 60, 120], got {observed_backoffs}"
-            )
-        exp_team.consecutive_team_failures = 0
-        exp_team.team_recovery_not_before = 0.0
+            raise AssertionError(f"Expected [15, 30, 60, 120], got {observed_backoffs}")
+        exp_team.consecutive_team_failures, exp_team.team_recovery_not_before = 0, 0.0
         rev_now = wf.task.current_task
         assert rev_now is not None
         exp_team.pending_team_revision = rev_now
@@ -39757,20 +39998,23 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 f"Expected transient startup failure to back off (~15s) instead of 0ms retry loop: "
                 f"failures={exp_team.consecutive_team_failures}, not_before={exp_team.team_recovery_not_before}"
             )
-        # Also verify `recover_transient_experimenter` sets exponential backoff on FAILED member.
-        failing_exp = ExperimenterAgent(
-            "experimenter-9",
-            exp_team_wg,
-            AgentConfig(harness="codex", model="gpt-5.4"),
-            workflow=wf,
-        )
-        failing_exp.state = AgentState.FAILED
 
-        async def noop_close_exp(*args: Any, **kwargs: Any) -> None:
+        # Also verify `recover_transient_experimenter` sets exponential backoff on FAILED member,
+        # `prepare_experiment_team` preserves `consecutive_team_failures` until an LLM turn succeeds,
+        # and repeated crash-after-restart hits `max_attempts`.
+        async def noop_async_exp(*args: Any, **kwargs: Any) -> None:
             del args, kwargs
 
-        failing_exp.agent_runtime.close = noop_close_exp  # type: ignore[method-assign]
-        exp_team.members.append(failing_exp)
+        def make_failed_exp(name: str) -> ExperimenterAgent:
+            failed = ExperimenterAgent(
+                name, exp_team_wg, AgentConfig(harness="codex", model="gpt-5.4"), workflow=wf
+            )
+            failed.state = AgentState.FAILED
+            failed.agent_runtime.close = noop_async_exp  # type: ignore[method-assign]
+            exp_team.members.append(failed)
+            return failed
+
+        failing_exp = make_failed_exp("experimenter-9")
         await recover_transient_experimenter(
             exp_team, failing_exp, AgentTransientTurnError("transient CLI crash")
         )
@@ -39781,16 +40025,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             raise AssertionError(
                 f"Expected 2nd transient failure to back off 30s, got failures={exp_team.consecutive_team_failures}"
             )
-        # Verify clean subprocess startup (`prepare_experiment_team`) does NOT reset
-        # `consecutive_team_failures` before a real LLM turn succeeds, so crash-after-start
-        # loops continue escalating backoff and terminate at `max_attempts`.
         exp_team.team_recovery_not_before = 0.0
         exp_team.pending_team_revision = rev_now
-
-        async def noop_resize(*args: Any, **kwargs: Any) -> None:
-            del args, kwargs
-
-        exp_team.resize_team = noop_resize  # type: ignore[method-assign]
+        exp_team.resize_team = noop_async_exp  # type: ignore[method-assign]
         try:
             await exp_team.prepare_experiment_team(rev_now)
         finally:
@@ -39800,15 +40037,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 f"Expected `prepare_experiment_team` to keep consecutive_team_failures=2 until an LLM turn succeeds: "
                 f"failures={exp_team.consecutive_team_failures}, not_before={exp_team.team_recovery_not_before}"
             )
-        failing_exp_3 = ExperimenterAgent(
-            "experimenter-10",
-            exp_team_wg,
-            AgentConfig(harness="codex", model="gpt-5.4"),
-            workflow=wf,
-        )
-        failing_exp_3.state = AgentState.FAILED
-        failing_exp_3.agent_runtime.close = noop_close_exp  # type: ignore[method-assign]
-        exp_team.members.append(failing_exp_3)
+        failing_exp_3 = make_failed_exp("experimenter-10")
         saved_max_attempts = wf.config.max_attempts
         wf.config.max_attempts = 2
         hit_max_attempts = False
@@ -39845,20 +40074,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
 
         # Verify `recover_transient_experimenter` on a healthy session with `phase="running"` &
         # `pid_exited=True` backs off `due_running_ids` instead of spinning in a 0ms retry loop!
-        exited_ws = wf.workspaces_directory / "exited-backoff-cand"
-        write_private_text(exited_ws / "run.py", "print(1)\n")
-        exited_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Exited PID Backoff Candidate",
-                description="Verify exited-PID transient check backs off",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(exited_ws),
-                experiment_spec="bash bench.sh",
-                status="exploring",
-            ),
-            task_revision_number=1,
+        exited_id, _ = add_pool_cand(
+            "exited-backoff-cand", "Exited PID Backoff Candidate", experiment_spec="bash bench.sh"
         )
-        assert exited_id is not None
         exp_team.queue_exploration_item_for_experiment(exited_id)
         exp_team.entries[exited_id].assign_launch(exp_member, ("gpu0",), time.monotonic())
         exp_team.track_member_experiment(
@@ -39890,20 +40108,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
 
         # Verify a healthy Experimenter hitting `AgentTransientTurnError` in `select_and_measure_menu`
         # after `assess_queued_experiment` backs off via `member_retry_not_before` (zero 0ms re-dispatch!).
-        menu_ws = wf.workspaces_directory / "menu-backoff-cand"
-        write_private_text(menu_ws / "run.py", "print(2)\n")
-        menu_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Menu Backoff Candidate",
-                description="Verify healthy-member menu transient turn backs off",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(menu_ws),
-                experiment_spec="bash bench.sh",
-                status="exploring",
-            ),
-            task_revision_number=1,
+        menu_id, _ = add_pool_cand(
+            "menu-backoff-cand", "Menu Backoff Candidate", experiment_spec="bash bench.sh"
         )
-        assert menu_id is not None
         exp_team.pending_team_revision = None
         exp_team.queue_exploration_item_for_experiment(menu_id)
         exp_team.member_retry_not_before.clear()
@@ -39950,71 +40157,63 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             )
 
         # 6d. Experimenter calibration computes `actual_vs_frontier_pct` against snapshotted
-        #     `assessed_frontier_value` (`200.0`, NOT `#0` baseline `100.0`!).
-        cal_ws = wf.workspaces_directory / "cal-cand"
-        write_private_text(cal_ws / "opt.py", "CAL = 1\n")
-        cal_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Calibrated Candidate",
-                description="Expected +10% over 200 tok/s frontier",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(cal_ws),
+        #     `assessed_frontier_value` (`200.0`, NOT `#0` baseline `100.0`!), normalizes legacy
+        #     checkpoint keys, and snapshots multi-metric guardrails alongside primary targets.
+        def run_calibrated_candidate(
+            slug: str,
+            targets: list[tuple[str, str, float]],
+            predicted_pct: float,
+        ) -> tuple[ExperimentQueueHint, dict[str, object]]:
+            cid, cand_ws = add_pool_cand(
+                slug,
+                f"Calibrated {slug}",
+                description=f"Calibration check {slug}",
                 experiment_spec="bash bench.sh",
                 target_metrics=[
-                    MetricTarget(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                    )
+                    MetricTarget(condition="canonical", metric=m, unit=u, direction="higher")
+                    for m, u, _ in targets
                 ],
-                status="exploring",
-            ),
-            task_revision_number=1,
+            )
+            exp_team.queue_exploration_item_for_experiment(cid)
+            exp_team.assess_member_queued_experiment(exp_member, cid, predicted_pct, slug)
+            hint_snap = exp_team.entries[cid].hint.model_copy(deep=True)
+            exp_team.finish_measurement(
+                cid,
+                ExperimentReport(
+                    text=slug,
+                    summary=slug,
+                    resources_released=True,
+                    experiment_commands=["bash bench.sh"],
+                    measurements=[
+                        ExperimentMetricResult(
+                            condition="canonical",
+                            metric=m,
+                            unit=u,
+                            direction="higher",
+                            status="valid",
+                            value=val,
+                            evidence=str(cand_ws / "opt.py"),
+                        )
+                        for m, u, val in targets
+                    ],
+                ),
+            )
+            return hint_snap, exp_team.calibration_history[-1]
+
+        exp_team.calibration_history.clear()
+        cal_hint, cal_row = run_calibrated_candidate(
+            "cal-cand", [("throughput", "tok/s", 220.0)], 10.0
         )
-        assert cal_id is not None
-        exp_team.queue_exploration_item_for_experiment(cal_id)
-        exp_team.assess_member_queued_experiment(
-            exp_member,
-            cal_id,
-            10.0,
-            "Removes 10% decode overhead over #1",
-        )
-        cal_hint = exp_team.entries[cal_id].hint
         if (
             cal_hint.assessed_frontier_value != 200.0
             or cal_hint.assessed_condition != "canonical"
             or cal_hint.assessed_metric != "throughput"
+            or ExperimentQueueHint.model_validate(
+                {"priority": "high", "assessed_gain_pct": 5.0}
+            ).assessed_frontier_value
+            is not None
         ):
             raise AssertionError(f"Expected snapshotted frontier value 200.0, got {cal_hint!r}")
-        # Old checkpoint compatibility (missing new optional fields).
-        legacy_hint = ExperimentQueueHint.model_validate(
-            {"priority": "high", "assessed_gain_pct": 5.0}
-        )
-        if legacy_hint.assessed_frontier_value is not None:
-            raise AssertionError(f"Expected legacy hint compat, got {legacy_hint!r}")
-        exp_team.calibration_history.clear()
-        exp_team.finish_measurement(
-            cal_id,
-            ExperimentReport(
-                text="Measured 220 tok/s",
-                summary="220 tok/s",
-                resources_released=True,
-                experiment_commands=["bash bench.sh"],
-                measurements=[
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                        status="valid",
-                        value=220.0,
-                        evidence=str(cal_ws / "opt.py"),
-                    )
-                ],
-            ),
-        )
-        cal_row = exp_team.calibration_history[-1]
         ledger_rows = build_experimenter_calibration_ledger(wf)
         if (
             cal_row.get("actual_vs_frontier_pct") != 10.0
@@ -40023,151 +40222,75 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             or "actual_vs_baseline_pct" in ledger_rows[-1]
         ):
             raise AssertionError(
-                f"Expected calibration vs frontier 200.0 (+10.0%, error 0.0%) without legacy alias shim, got row={cal_row!r}, ledger={ledger_rows!r}"
+                f"Expected calibration vs frontier 200.0 (+10.0%, error 0.0%), got row={cal_row!r}"
             )
-        # Verify legacy checkpoint calibration rows normalize once in `restore_from_checkpoint`
-        # and `run_experiment.j2` labels calibration against the snapshotted frontier.
         from forersi.workflows.task.default.subflows.experiment_recovery import (
             restore_from_checkpoint as restore_exp_checkpoint,
         )
 
-        legacy_ckpt = TaskDefaultWorkflowCheckpoint(
-            experiment_calibration_history=[
-                {
-                    "exploration_id": "99",
-                    "predicted_pct": 8.0,
-                    "actual_vs_baseline_pct": 6.0,
-                    "error_pct": 2.0,
-                    "assessor": "experimenter-1",
-                }
-            ]
-        )
         saved_cal_history = list(exp_team.calibration_history)
         try:
-            restore_exp_checkpoint(exp_team, legacy_ckpt)
+            restore_exp_checkpoint(
+                exp_team,
+                TaskDefaultWorkflowCheckpoint(
+                    experiment_calibration_history=[
+                        {
+                            "exploration_id": "99",
+                            "predicted_pct": 8.0,
+                            "actual_vs_baseline_pct": 6.0,
+                            "error_pct": 2.0,
+                            "assessor": "experimenter-1",
+                        }
+                    ]
+                ),
+            )
             restored_cal = build_experimenter_calibration_ledger(wf)
             if (
                 not restored_cal
                 or restored_cal[-1].get("actual_vs_frontier_pct") != 6.0
                 or "actual_vs_baseline_pct" in restored_cal[-1]
             ):
-                raise AssertionError(
-                    f"Expected legacy `actual_vs_baseline_pct` normalized to `actual_vs_frontier_pct` on restore: {restored_cal!r}"
-                )
+                raise AssertionError(f"Expected legacy calibration normalized: {restored_cal!r}")
         finally:
             exp_team.calibration_history = saved_cal_history
 
-        # Verify multi-metric guardrail + target calibration snapshots ALL matching metrics so
-        # holding a guardrail (`accuracy` at 0.0%) while improving `throughput` by +25% records
-        # `actual_vs_frontier_pct == 25.0` (not `0.0%`).
         wf.exploration_pool.update(
             frontier_id,
             measurements=[
                 *wf.exploration_pool.get(frontier_id).measurements,
-                ExperimentMetricResult(
-                    condition="canonical",
-                    metric="accuracy",
-                    unit="ratio",
-                    direction="higher",
-                    status="valid",
-                    value=0.90,
-                    evidence=str(frontier_ws / "engine.py"),
-                ),
+                make_metric(0.90, frontier_ws / "engine.py", metric="accuracy", unit="ratio"),
             ],
         )
-        guard_ws = wf.workspaces_directory / "cal-guard-cand"
-        write_private_text(guard_ws / "opt.py", "GUARD = 1\n")
-        guard_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Multi-Metric Guardrail Candidate",
-                description="Hold accuracy at 0.90 while lifting throughput +25%",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(guard_ws),
-                experiment_spec="bash bench.sh",
-                target_metrics=[
-                    MetricTarget(
-                        condition="canonical",
-                        metric="accuracy",
-                        unit="ratio",
-                        direction="higher",
-                    ),
-                    MetricTarget(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                    ),
-                ],
-                status="exploring",
-            ),
-            task_revision_number=1,
+        guard_hint, guard_cal = run_calibrated_candidate(
+            "cal-guard-cand", [("accuracy", "ratio", 0.90), ("throughput", "tok/s", 275.0)], 25.0
         )
-        assert guard_id is not None
-        exp_team.queue_exploration_item_for_experiment(guard_id)
-        exp_team.assess_member_queued_experiment(
-            exp_member,
-            guard_id,
-            25.0,
-            "Preserves accuracy while lifting throughput +25% over frontier",
-        )
-        guard_hint = exp_team.entries[guard_id].hint
         if len(guard_hint.assessed_frontier_values) != 2:
             raise AssertionError(
-                f"Expected multi-metric frontier map with 2 entries, got {guard_hint.assessed_frontier_values!r}"
+                f"Expected 2 frontier entries: {guard_hint.assessed_frontier_values!r}"
             )
-        exp_team.finish_measurement(
-            guard_id,
-            ExperimentReport(
-                text="Accuracy 0.90, throughput 275 tok/s",
-                summary="0.90 acc, 275 tok/s",
-                resources_released=True,
-                experiment_commands=["bash bench.sh"],
-                measurements=[
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="accuracy",
-                        unit="ratio",
-                        direction="higher",
-                        status="valid",
-                        value=0.90,
-                        evidence=str(guard_ws / "opt.py"),
-                    ),
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                        status="valid",
-                        value=275.0,
-                        evidence=str(guard_ws / "opt.py"),
-                    ),
-                ],
-            ),
-        )
-        guard_cal = exp_team.calibration_history[-1]
+        exp_prompt_ctx: dict[str, object] = {
+            "task_file": wf.task.current_revision_file,
+            "runbook_path": wf.runbook_path,
+            "shared_cache": wf.shared_cache,
+            "menu_mode": True,
+            "triage_only": False,
+            "menu_entries": [],
+            "calibration_ledger": build_experimenter_calibration_ledger(wf),
+            "inventory": {"gpu0": "A100"},
+            "free_units": ["gpu0"],
+            "allocations": {},
+            "active_experiments": [],
+            "peer_active_experiments": [],
+            "queued_experiments": [],
+            "comparison_catalog": (),
+            "tool": "submit_experiment_report",
+            "track_tool": "track_experiment",
+            "claim_tool": "claim_experiment",
+            "return_tool": "return_queued_experiment",
+            "assess_tool": "assess_queued_experiment",
+        }
         rendered_exp_prompt = wf.render_role_prompt(
-            "experimenter/run_experiment.j2",
-            {
-                "task_file": wf.task.current_revision_file,
-                "runbook_path": wf.runbook_path,
-                "shared_cache": wf.shared_cache,
-                "menu_mode": True,
-                "triage_only": False,
-                "menu_entries": [],
-                "calibration_ledger": build_experimenter_calibration_ledger(wf),
-                "inventory": {"gpu0": "A100"},
-                "free_units": ["gpu0"],
-                "allocations": {},
-                "active_experiments": [],
-                "peer_active_experiments": [],
-                "queued_experiments": [],
-                "comparison_catalog": (),
-                "tool": "submit_experiment_report",
-                "track_tool": "track_experiment",
-                "claim_tool": "claim_experiment",
-                "return_tool": "return_queued_experiment",
-                "assess_tool": "assess_queued_experiment",
-            },
+            "experimenter/run_experiment.j2", exp_prompt_ctx
         )
         if (
             guard_cal.get("actual_vs_frontier_pct") != 25.0
@@ -40221,22 +40344,10 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 self.agent_runtime.close = count_close  # type: ignore[method-assign]
                 self.agent_runtime.reset_conversation = noop_reset  # type: ignore[method-assign]
 
-            async def review_publication_batch(
-                self,
-                *,
-                target_session_dir: Path,
-                target_pool: Any,
-                revision: Any,
-                specs: Any,
-                verification_workspaces: Any = None,
-                conversation_records: Any = None,
-                validate_conclusion_fn: Any = None,
-            ) -> Any:
+            async def review_publication_batch(self, **kwargs: Any) -> Any:
                 if not self.started_runtime:
-                    raise AssertionError(
-                        f"Half-started Checker {self.agent_name} invoked review before start() finished!"
-                    )
-                del target_session_dir, verification_workspaces, conversation_records
+                    raise AssertionError(f"Half-started Checker {self.agent_name} leased early!")
+                specs = kwargs["specs"]
                 in_flight_checkers.add(f"{self.agent_name}:{self.agent_runtime.agent_config.model}")
                 if len(in_flight_checkers) == 1:
                     barrier_entered.set()
@@ -40254,15 +40365,15 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                     for spec in specs
                 ]
                 validated = validate_publication_check(
-                    target_pool=target_pool,
-                    target_revision=revision,
+                    target_pool=kwargs["target_pool"],
+                    target_revision=kwargs["revision"],
                     active_specs=specs,
                     submission=PublicationCheck(verdicts=verdicts),
-                    validate_conclusion_fn=validate_conclusion_fn,
+                    validate_conclusion_fn=kwargs.get("validate_conclusion_fn"),
                 )
                 model_name, _ = self.agent_runtime.model_selection()
                 return commit_publication_check(
-                    target_pool=target_pool,
+                    target_pool=kwargs["target_pool"],
                     active_specs=specs,
                     checker_name=self.agent_name,
                     checker_model=model_name,
@@ -40289,35 +40400,18 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             return await orig_sc_create(**kwargs)
 
         sidecar_wf.agent_scheduler.create_agent = create_concurrent_checker  # type: ignore[method-assign]
-        ws_par_a = wf.workspaces_directory / "par-a"
-        ws_par_b = wf.workspaces_directory / "par-b"
-        write_private_text(ws_par_a / "a.py", "A = 1\n")
-        write_private_text(ws_par_b / "b.py", "B = 1\n")
-        par_a = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Parallel Claude Branch",
-                description="Authored by Claude",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(ws_par_a),
-                explorer_name=ex_claude.agent_name,
-                explorer_model="claude-opus-4-6",
-                status="exploring",
-            ),
-            task_revision_number=1,
+        par_a, _ = add_pool_cand(
+            "par-a",
+            "Parallel Claude Branch",
+            explorer_name=ex_claude.agent_name,
+            explorer_model="claude-opus-4-6",
         )
-        par_b = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Parallel Codex Branch",
-                description="Authored by Codex",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(ws_par_b),
-                explorer_name=ex_codex.agent_name,
-                explorer_model="gpt-5.4",
-                status="exploring",
-            ),
-            task_revision_number=1,
+        par_b, _ = add_pool_cand(
+            "par-b",
+            "Parallel Codex Branch",
+            explorer_name=ex_codex.agent_name,
+            explorer_model="gpt-5.4",
         )
-        assert par_a is not None and par_b is not None
 
         # Verify `llm_step_gate` is RELEASED during `review_publication_or_finish` AND both
         # cross-family solo `publish=True` reviews execute concurrently with zero pane kills!
@@ -40369,21 +40463,12 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         wf.consume_watchdog_wake_reasons()
         in_flight_checkers.clear()
         both_in_flight.set()
-        ws_par_c = wf.workspaces_directory / "par-c"
-        write_private_text(ws_par_c / "c.py", "C = 1\n")
-        par_c = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Third Fast Promotion",
-                description="Triggers fast-approval telemetry",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(ws_par_c),
-                explorer_name=ex_claude.agent_name,
-                explorer_model="claude-opus-4-6",
-                status="exploring",
-            ),
-            task_revision_number=1,
+        par_c, _ = add_pool_cand(
+            "par-c",
+            "Third Fast Promotion",
+            explorer_name=ex_claude.agent_name,
+            explorer_model="claude-opus-4-6",
         )
-        assert par_c is not None
         await wf.checker_sidecar.review_publication(ex_claude, par_c, "Fast pass", publish=True)
         fast_wd_reasons = wf.consume_watchdog_wake_reasons()
         durations_file = sidecar_wf.session_directory / "runtime" / "review_durations.jsonl"
@@ -40440,7 +40525,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             wf.exploration_pool.add(
                 ExplorationItem(
                     name=f"Retired Noise Node {idx}",
-                    description="Historical retired experiment",
+                    description="Retired",
                     parent_exploration_ids=["0"],
                     explorer_name=f"explorer-{idx + 10}",
                     status="retired",
@@ -40456,9 +40541,18 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         }
         fake_conv_records["explorers/explorer-1"] = ("sleeping", (primary_source_path,))
         filtered_convs = filter_relevant_conversation_records(
-            fake_conv_records,
-            (wf.exploration_pool.get(par_c),),
+            fake_conv_records, (wf.exploration_pool.get(par_c),)
         )
+        cand_entry = {
+            "spec": spec_c,
+            "item": wf.exploration_pool.get(par_c),
+            "record_path": wf.exploration_pool.exploration_record_path(par_c),
+            "artifacts_dir": None,
+            "verification_workspace": None,
+            "parent_workspaces": [],
+            "workspace_verification": None,
+            "comparison_catalog": [],
+        }
         rendered_pub = sidecar_wf.render_role_prompt(
             "checker/check_publication.j2",
             {
@@ -40467,18 +40561,7 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
                 "target_session_dir": wf.session_directory,
                 "exploration_database": wf.exploration_pool.database_path,
                 "frontier_brief_path": wf.session_directory / "explorations" / "frontier_brief.md",
-                "candidates": [
-                    {
-                        "spec": spec_c,
-                        "item": wf.exploration_pool.get(par_c),
-                        "record_path": wf.exploration_pool.exploration_record_path(par_c),
-                        "artifacts_dir": None,
-                        "verification_workspace": None,
-                        "parent_workspaces": [],
-                        "workspace_verification": None,
-                        "comparison_catalog": [],
-                    }
-                ],
+                "candidates": [cand_entry],
                 "stop_conditions": (),
                 "has_finish_claim": False,
                 "target_profile_path": None,
@@ -40839,7 +40922,8 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         finally:
             ex_claude.request_submission = orig_req_sub  # type: ignore[method-assign]
         if (
-            len(captured_draft_paths) != 2
+            ex_claude.current_exploration_item_id is not None
+            or len(captured_draft_paths) != 2
             or any(path.exists() for path in captured_draft_paths)
             or not captured_explore_prompts
             or f'Parents: ["{frontier_id}"]' not in captured_explore_prompts[0]
@@ -40851,20 +40935,9 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
             )
 
         # Verify `check_experiments` omits `comparison_catalog` on routine status polls.
-        check_ws = wf.workspaces_directory / "check-poll-cand"
-        write_private_text(check_ws / "run.py", "print(1)\n")
-        check_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Check Poll Candidate",
-                description="Active run for status poll check",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(check_ws),
-                experiment_spec="bash bench.sh",
-                status="exploring",
-            ),
-            task_revision_number=1,
+        check_id, _ = add_pool_cand(
+            "check-poll-cand", "Check Poll Candidate", experiment_spec="bash bench.sh"
         )
-        assert check_id is not None
         exp_team.queue_exploration_item_for_experiment(check_id)
         exp_team.entries[check_id].assign_launch(exp_member, ("gpu0",), time.monotonic())
         exp_team.track_member_experiment(
@@ -40884,15 +40957,8 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         async def noop_wait_op() -> None:
             return None
 
-        async def capture_check_submission(
-            prompt: str,
-            expected: Any,
-            *,
-            max_attempts: int = 1,
-            retry_prompt: str | None = None,
-            is_step_complete: Any = None,
-        ) -> bool:
-            del expected, max_attempts, retry_prompt, is_step_complete
+        async def capture_check_submission(prompt: str, *args: Any, **kwargs: Any) -> bool:
+            del args, kwargs
             captured_check_prompts.append(prompt)
             exp_member.turn_settled_ids.add(check_id)
             return True
@@ -40902,37 +40968,26 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
         await exp_member.check_experiments((check_id,))
         if not captured_check_prompts or "Metric progress" in captured_check_prompts[0]:
             raise AssertionError(
-                f"Expected routine `check_experiments` poll to omit full comparison_catalog: {captured_check_prompts!r}"
+                f"Expected `check_experiments` poll to omit catalog: {captured_check_prompts!r}"
             )
 
         # 12. Verify `drive_item` / `conclude_item` keeps `replace_reconfigured_slot_member` and
-        #     `ensure_slot_explorer` inside `llm_step_gate(slot)` so:
-        #     (a) `Explorer` `quota == 0` pause preserves `slot.explorer`'s warm session intact, and
-        #     (b) mid-review Explorer reconfiguration refreshes `slot.explorer` before retry.
-        pause_ws = wf.workspaces_directory / "pause-preserve-cand"
-        write_private_text(pause_ws / "run.py", "print(2)\n")
-        pause_id = wf.exploration_pool.add(
-            ExplorationItem(
-                name="Pause Preserve Candidate",
-                description="Verify quota=0 pause preserves warm explorer across conclude transition",
-                parent_exploration_ids=[frontier_id],
-                code_workspace_path=str(pause_ws),
-                status="exploring",
-                measurements=[
-                    ExperimentMetricResult(
-                        condition="canonical",
-                        metric="throughput",
-                        unit="tok/s",
-                        direction="higher",
-                        status="valid",
-                        value=250.0,
-                        evidence=str(pause_ws / "run.py"),
-                    )
-                ],
-            ),
-            task_revision_number=2,
+        #     `ensure_slot_explorer` inside `llm_step_gate(slot)`.
+        pause_id, _ = add_pool_cand(
+            "pause-preserve-cand",
+            "Pause Preserve Candidate",
+            measurements=[
+                ExperimentMetricResult(
+                    condition="canonical",
+                    metric="throughput",
+                    unit="tok/s",
+                    direction="higher",
+                    status="valid",
+                    value=250.0,
+                    evidence="run.py",
+                )
+            ],
         )
-        assert pause_id is not None
         slot_a.explorer = ex_claude
         slot_a.stage = "conclude"
         slot_a.item_id = pause_id
@@ -41063,25 +41118,8 @@ async def verify_layer1_scheduling_oversight_and_checker_pool() -> None:
 
         captured_explore_ctx: dict[str, object] = {}
 
-        async def capture_request_step(
-            step: str,
-            tool: Any,
-            *alternatives: Any,
-            record_draft_path: Path,
-            spec_draft_path: Path | None = None,
-            exploration_item_id: str | None = None,
-            is_step_complete: Any = None,
-            **ctx: object,
-        ) -> bool:
-            del (
-                step,
-                tool,
-                alternatives,
-                record_draft_path,
-                spec_draft_path,
-                exploration_item_id,
-                is_step_complete,
-            )
+        async def capture_request_step(*args: Any, **ctx: object) -> bool:
+            del args
             captured_explore_ctx.update(ctx)
             return True
 
@@ -41225,13 +41263,6 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
         SessionSnapshot,
         write_and_summarize_monitored_context,
     )
-    from forersi.workflow_runtimes.task import (
-        AgentTeam,
-        ExperimentResources,
-        Resource,
-        TaskConstraints,
-        TaskSubmission,
-    )
     from forersi.workflows.rsi.default.agents.supervisor.tools import (
         WorkflowChangeExecution,
         create_workflow_candidate,
@@ -41263,24 +41294,7 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
     from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
     from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
-    def build_probe_submission(
-        goal: str, roles: dict[str, list[AgentAllocation]]
-    ) -> TaskSubmission:
-        return TaskSubmission(
-            goal=goal,
-            constraints=TaskConstraints(
-                common_constraints={},
-                resources=Resource(
-                    deployment_resources={},
-                    experiment_resources=ExperimentResources(units={}),
-                ),
-                stop_conditions=[],
-                time_budget=None,
-            ),
-            agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
-            environment_variables={},
-            task_comments=[],
-        )
+    build_probe_submission = build_minimal_sidecar_submission
 
     # 1. Verify `SKILL.md` <= 3.5 KB (3584 bytes) & `verify_local.py` repo-hygiene checks.
     repo_root = Path(__file__).resolve().parent.parent
@@ -42250,13 +42264,6 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
         current_host_name,
     )
     from forersi.workflow_runtimes.session_snapshots import snapshot_portable_session_assets
-    from forersi.workflow_runtimes.task import (
-        AgentTeam,
-        ExperimentResources,
-        Resource,
-        TaskConstraints,
-        TaskSubmission,
-    )
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.workspace_patches import (
         apply_archived_workspace_patch,
@@ -42346,20 +42353,12 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
         ):
             subprocess.run(["git", "-C", str(base_repo), *git_args], check=True)
 
-        lineage_task_submission = TaskSubmission(
-            goal="Optimize throughput and latency.",
-            constraints=TaskConstraints(
-                common_constraints={},
-                resources=Resource(
-                    deployment_resources={"cpu": "1"},
-                    experiment_resources=ExperimentResources(units={"cpu0": "local"}),
-                ),
-                stop_conditions=["Throughput >= 300"],
-                time_budget=None,
-            ),
-            agent_team=AgentTeam(roles={}, watchdog_interval_seconds=None, team_comments=[]),
-            environment_variables={},
-            task_comments=[],
+        lineage_task_submission = build_minimal_sidecar_submission(
+            "Optimize throughput and latency.",
+            {},
+            units={"cpu0": "local"},
+            deployment_resources={"cpu": "1"},
+            stop_conditions=["Throughput >= 300"],
         )
         lineage_wf = TaskDefaultWorkflow(
             WorkflowConfig(workflow_name="task-default"),
@@ -43957,8 +43956,14 @@ async def verify_git_native_lineage_and_workspace_lifecycle() -> None:
 def build_minimal_sidecar_submission(
     goal: str,
     roles: dict[str, list[Any]],
+    *,
+    units: dict[str, str] | None = None,
+    deployment_resources: dict[str, str] | None = None,
+    stop_conditions: list[str] | None = None,
+    watchdog_interval_seconds: int | None = None,
+    elastic_slots: bool = False,
 ) -> Any:
-    """Construct a minimal `TaskSubmission` for sidecar subworkflow E2E tests."""
+    """Construct a minimal `TaskSubmission` for workflow and sidecar E2E tests."""
     from forersi.workflow_runtimes.task import (
         AgentTeam,
         ExperimentResources,
@@ -43972,13 +43977,18 @@ def build_minimal_sidecar_submission(
         constraints=TaskConstraints(
             common_constraints={},
             resources=Resource(
-                deployment_resources={},
-                experiment_resources=ExperimentResources(units={}),
+                deployment_resources=dict(deployment_resources or {}),
+                experiment_resources=ExperimentResources(units=dict(units or {})),
             ),
-            stop_conditions=[],
+            stop_conditions=list(stop_conditions or ()),
             time_budget=None,
         ),
-        agent_team=AgentTeam(roles=roles, watchdog_interval_seconds=None, team_comments=[]),
+        agent_team=AgentTeam(
+            roles=roles,
+            elastic_slots=elastic_slots,
+            watchdog_interval_seconds=watchdog_interval_seconds,
+            team_comments=[],
+        ),
         environment_variables={},
         task_comments=[],
     )
@@ -45066,13 +45076,6 @@ async def verify_lineage_unshackling_and_stage_pacing() -> None:
     )
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
     from forersi.workflow_runtimes.session_monitor import SessionMonitor, SessionSnapshot
-    from forersi.workflow_runtimes.task import (
-        AgentTeam,
-        ExperimentResources,
-        Resource,
-        TaskConstraints,
-        TaskSubmission,
-    )
     from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
     from forersi.workflow_runtimes.workspace_provisioning import (
         compute_workspace_fingerprint,
@@ -45181,21 +45184,10 @@ async def verify_lineage_unshackling_and_stage_pacing() -> None:
             chk_alloc = AgentAllocation(
                 harness="claude", model="claude-sonnet-4-6", effort="high", quota=1
             )
-            task_sub = TaskSubmission(
-                goal="Optimize circuit synthesis score under exact domain parity.",
-                constraints=TaskConstraints(
-                    common_constraints={},
-                    resources=Resource(
-                        deployment_resources={},
-                        experiment_resources=ExperimentResources(units={"cpu-0": "CPU"}),
-                    ),
-                    stop_conditions=[],
-                ),
-                agent_team=AgentTeam(
-                    roles={"Explorer": [alloc], "Checker": [chk_alloc]}, team_comments=[]
-                ),
-                environment_variables={},
-                task_comments=[],
+            task_sub = build_minimal_sidecar_submission(
+                "Optimize circuit synthesis score under exact domain parity.",
+                {"Explorer": [alloc], "Checker": [chk_alloc]},
+                units={"cpu-0": "CPU"},
             )
 
             def adopt_reference_fixture(

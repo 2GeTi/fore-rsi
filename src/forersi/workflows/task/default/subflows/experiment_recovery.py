@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from time import monotonic, time
 from typing import TYPE_CHECKING
 
@@ -22,8 +22,12 @@ from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_FILENAME,
     ExperimentReport,
 )
+from forersi.workflow_runtimes.workgroup import Workgroup
 
-from ..agents.experimenter import ExperimenterAgent
+from ..agents.experimenter.agent import (
+    ExperimenterAgent,
+    is_actionable_experimenter_notice,
+)
 from ..checkpoint import (
     EXPERIMENTERS_WORKGROUP_NAME,
     ExperimentQueueHint,
@@ -55,15 +59,20 @@ __all__ = [
     "adopt_interrupted_runs_async",
     "discard_experimenter_member",
     "failover_exhausted_experimenter",
+    "has_spawnable_saved_inbox",
+    "purge_exhausted_saved_experimenter",
+    "reactivatable_dormant_experimenters",
     "reconcile_experiment_ownership",
     "reconcile_experiment_ownership_async",
     "record_fast_shutdown_interruption",
     "recover_transient_experimenter",
     "requeue_saved_experiment",
     "restore_from_checkpoint",
+    "retire_removed_experimenter_role",
     "settle_abandoned_member_affinities",
     "settle_failed_member_runs",
     "snapshot_interrupted_runs",
+    "sync_experimenter_workgroup",
 ]
 
 
@@ -108,6 +117,79 @@ def restore_from_checkpoint(
         ),
     )
     subflow.saved_experimenter_names = deque(ordered_names)
+    if existing := subflow.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME):
+        kept = [slot_name for slot_name in ordered_names if slot_name not in existing.agents]
+        if kept:
+            orphan_candidates = dict.fromkeys(
+                (
+                    *existing.saved_member_names,
+                    *(
+                        slot_name
+                        for slot_name in existing.saved_inboxes
+                        if is_experimenter_slot_name(slot_name)
+                    ),
+                )
+            )
+            for old_slot in [
+                slot_name
+                for slot_name in orphan_candidates
+                if slot_name not in kept and slot_name not in existing.agents
+            ]:
+                if old_entries := existing.saved_inboxes.pop(old_slot, ()):
+                    existing.stash_saved_inbox(kept[0], old_entries)
+        existing.saved_member_names = kept
+    group = sync_experimenter_workgroup(subflow)
+    if group is not None and len(group.saved_member_names) == 1 and not ordered_names:
+        primary_slot = group.saved_member_names[0]
+        for orphan_slot in [
+            slot_name
+            for slot_name in tuple(group.saved_inboxes)
+            if slot_name != primary_slot
+            and slot_name not in group.agents
+            and is_experimenter_slot_name(slot_name)
+        ]:
+            if orphan_entries := group.saved_inboxes.pop(orphan_slot, ()):
+                group.stash_saved_inbox(primary_slot, orphan_entries)
+
+
+def can_reconcile_team_ownership(subflow: ExperimentSubflow) -> bool:
+    """Return True when active team Experimenter ownership reconciliation may run."""
+    workflow = subflow.workflow
+    revision = workflow.task.current_task
+    return not (
+        workflow.shutting_down
+        or workflow.task.should_stop
+        or workflow.stop_requested.is_set()
+        or revision is None
+        or not workflow.has_team_experimenter(revision)
+    )
+
+
+def is_entry_owner_lost(subflow: ExperimentSubflow, owner: ExperimenterAgent | None) -> bool:
+    """Return True when `owner` is absent, no longer in `subflow.members`, or retired/failed."""
+    return (
+        owner is None
+        or owner not in subflow.members
+        or owner.state in (AgentState.RETIRED, AgentState.FAILED)
+    )
+
+
+def finish_with_optional_fingerprint(
+    subflow: ExperimentSubflow,
+    item_id: str,
+    report: ExperimentReport,
+    precomputed: dict[str, str | None] | None,
+) -> None:
+    """Settle `item_id` using its precomputed workspace fingerprint when available."""
+    if precomputed is not None and item_id in precomputed:
+        subflow.finish_measurement(
+            item_id,
+            report,
+            measured_workspace_fingerprint=precomputed[item_id],
+            fingerprint_checked=True,
+        )
+    else:
+        subflow.finish_measurement(item_id, report)
 
 
 def reconcile_experiment_ownership(
@@ -123,18 +205,9 @@ def reconcile_experiment_ownership(
         +-- validated report and no live PID --> normal settlement
         +-- otherwise --> hold leases for independent cleanup verification
     """
+    if not can_reconcile_team_ownership(subflow):
+        return
     workflow = subflow.workflow
-    revision = workflow.task.current_task
-    if (
-        workflow.shutting_down
-        or workflow.task.should_stop
-        or workflow.stop_requested.is_set()
-        or revision is None
-    ):
-        return
-    roles = workflow.effective_team_roles(revision.task_submission.agent_team.roles)
-    if not roles.get(ExperimenterAgent.role_name):
-        return
 
     for item in subflow.exploration_pool.list(statuses=("queued_for_experiment", "experimenting")):
         item_id = item.exploration_id
@@ -198,32 +271,14 @@ def reconcile_experiment_ownership(
                 resources_released=False,
             )
         logger.warning("Recovering experiment #{}: {}", item_id, reason)
-        if precomputed_fingerprints is not None and item_id in precomputed_fingerprints:
-            subflow.finish_measurement(
-                item_id,
-                report,
-                measured_workspace_fingerprint=precomputed_fingerprints[item_id],
-                fingerprint_checked=True,
-            )
-        else:
-            subflow.finish_measurement(item_id, report)
+        finish_with_optional_fingerprint(subflow, item_id, report, precomputed_fingerprints)
         subflow.dispatch_requested.set()
         workflow.save_checkpoint()
 
 
 async def reconcile_experiment_ownership_async(subflow: ExperimentSubflow, now: float) -> None:
     """Async variant of `reconcile_experiment_ownership` that offloads PID probes and workspace fingerprints."""
-    workflow = subflow.workflow
-    revision = workflow.task.current_task
-    if (
-        workflow.shutting_down
-        or workflow.task.should_stop
-        or workflow.stop_requested.is_set()
-        or revision is None
-    ):
-        return
-    roles = workflow.effective_team_roles(revision.task_submission.agent_team.roles)
-    if not roles.get(ExperimenterAgent.role_name):
+    if not can_reconcile_team_ownership(subflow):
         return
     await subflow.refresh_active_run_pids_async(now)
     precomputed: dict[str, str | None] = {}
@@ -243,11 +298,6 @@ async def reconcile_experiment_ownership_async(subflow: ExperimentSubflow, now: 
             if not (item.cleanup_pending and item.experiment_result is not None):
                 precomputed[item_id] = await subflow.compute_item_workspace_fingerprint(item_id)
             continue
-        owner_lost = (
-            entry.owner is None
-            or entry.owner not in subflow.members
-            or entry.owner.state in (AgentState.RETIRED, AgentState.FAILED)
-        )
         run = entry.running
         overdue = entry.owner not in subflow.busy_members and (
             (
@@ -261,7 +311,7 @@ async def reconcile_experiment_ownership_async(subflow: ExperimentSubflow, now: 
                 and now >= run.next_check_at + PROCESS_TREE_STALL_SECONDS
             )
         )
-        if owner_lost or overdue:
+        if is_entry_owner_lost(subflow, entry.owner) or overdue:
             precomputed[item_id] = await subflow.compute_item_workspace_fingerprint(item_id)
     reconcile_experiment_ownership(
         subflow,
@@ -280,12 +330,9 @@ def check_experiment_progress(
 ) -> str | None:
     """Request an independent check for a stall. Return a reason only for interrupted runs."""
     owner = entry.owner
-    if (
-        owner is None
-        or owner not in subflow.members
-        or owner.state in (AgentState.RETIRED, AgentState.FAILED)
-    ):
+    if is_entry_owner_lost(subflow, owner):
         return "Experiment assignment lost its owner."
+    assert owner is not None
 
     # A status check can span a PID exit, the next launch and report submission.
     if owner in subflow.busy_members:
@@ -377,11 +424,7 @@ def requeue_saved_experiment(
     assert revision is not None
     if not subflow.resource_units:
         subflow.resource_units = derive_resource_units(revision.task_submission)
-    team_measures = bool(
-        subflow.workflow.effective_team_roles(revision.task_submission.agent_team.roles).get(
-            ExperimenterAgent.role_name
-        )
-    )
+    team_measures = subflow.workflow.has_team_experimenter(revision)
     completion: asyncio.Future[str] = asyncio.get_running_loop().create_future()
     saved_pin = subflow.restored_pins.pop(exploration_item_id, None)
     saved_hint = subflow.restored_hints.pop(exploration_item_id, None) or ExperimentQueueHint()
@@ -577,15 +620,10 @@ def adopt_interrupted_runs(
                 claimed_units.update(valid_units)
             pid_info = f" (PID {saved.pid})" if saved.pid is not None else ""
             note_info = f": {saved.note}" if saved.note else ""
-            owner_label = saved.owner or "Prior Experimenter"
             subflow.finish_measurement(
                 item_id,
-                ExperimentReport(
-                    f"No experiment report was received.\n\n"
-                    f"{owner_label}{pid_info} could not be resumed{note_info}.\n"
-                    "Resource cleanup is unconfirmed.",
-                    "Interrupted (cleanup unconfirmed)",
-                    resources_released=False,
+                unconfirmed_interruption_report(
+                    f"{saved.owner or 'Prior Experimenter'}{pid_info} could not be resumed{note_info}."
                 ),
             )
             continue
@@ -610,12 +648,8 @@ def adopt_interrupted_runs(
                 note_info = f": {saved.note}" if saved.note else ""
                 subflow.finish_measurement(
                     item_id,
-                    ExperimentReport(
-                        f"No experiment report was received.\n\n"
-                        f"Running PID {saved.pid} has no available resource unit after pool update{note_info}.\n"
-                        "Resource cleanup is unconfirmed.",
-                        "Interrupted (cleanup unconfirmed)",
-                        resources_released=False,
+                    unconfirmed_interruption_report(
+                        f"Running PID {saved.pid} has no available resource unit after pool update{note_info}."
                     ),
                 )
                 continue
@@ -679,15 +713,9 @@ def adopt_interrupted_runs(
                         claimed_units.update(valid_units)
                 entry.owner = owner
                 entry.resume_pin = None
-                if precomputed_fingerprints is not None and item_id in precomputed_fingerprints:
-                    subflow.finish_measurement(
-                        item_id,
-                        disk_report,
-                        measured_workspace_fingerprint=precomputed_fingerprints[item_id],
-                        fingerprint_checked=True,
-                    )
-                else:
-                    subflow.finish_measurement(item_id, disk_report)
+                finish_with_optional_fingerprint(
+                    subflow, item_id, disk_report, precomputed_fingerprints
+                )
                 continue
 
         saved.owner = owner.get_full_name()
@@ -778,6 +806,175 @@ def snapshot_interrupted_runs(
     return dict(sorted(snapshots.items()))
 
 
+def is_experimenter_slot_name(name: str) -> bool:
+    """Return True when `name` matches `"experimenter"` or `"experimenter-<N>"`."""
+    return name == "experimenter" or (
+        name.startswith("experimenter-") and name.removeprefix("experimenter-").isdecimal()
+    )
+
+
+def sync_experimenter_workgroup(
+    subflow: ExperimentSubflow,
+    workgroup_name: str = EXPERIMENTERS_WORKGROUP_NAME,
+) -> Workgroup | None:
+    """Sync `experimenters` saved slots when configured, or clear saved slots in external mode."""
+    if (
+        workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
+        and not subflow.workflow.has_team_experimenter()
+    ):
+        if existing := subflow.workflow.workgroups.workgroups_by_name.get(workgroup_name):
+            existing.saved_member_names.clear()
+            subflow.prune_empty_workgroup(existing)
+        return subflow.workflow.workgroups.workgroups_by_name.get(workgroup_name)
+    active_names = {member.agent_name for member in (*subflow.members, *subflow.dormant_members)}
+    saved_names = [
+        slot_name for slot_name in subflow.saved_experimenter_names if slot_name not in active_names
+    ]
+    group = subflow.workflow.workgroups.ensure(workgroup_name, saved_member_names=saved_names)
+    if (
+        workgroup_name == EXPERIMENTERS_WORKGROUP_NAME
+        and not saved_names
+        and not group.agents
+        and not active_names
+        and not group.saved_member_names
+    ):
+        reusable_slot = next(
+            (
+                slot_name
+                for slot_name in group.saved_inboxes
+                if is_experimenter_slot_name(slot_name)
+            ),
+            None,
+        )
+        next_index = subflow.workflow.agent_scheduler.agent_name_counters["experimenter"] + 1
+        group.saved_member_names.append(reusable_slot or f"experimenter-{next_index}")
+    return group
+
+
+def reactivatable_dormant_experimenters(subflow: ExperimentSubflow) -> list[ExperimenterAgent]:
+    """Return parked `dormant_members` currently eligible for in-place `reactivate_agent`."""
+    scheduler = subflow.workflow.agent_scheduler
+    occupied = Counter(scheduler.active_agents.values())
+    eligible: list[ExperimenterAgent] = []
+    for dormant in subflow.dormant_members:
+        if dormant.agent_runtime.closed or subflow.is_member_unusable(dormant):
+            continue
+        if (slot := scheduler.dormant_agents.get(dormant)) is None:
+            continue
+        limit = scheduler.quotas.get(slot[0], {}).get(slot[1], 0)
+        if limit == "unlimited" or occupied[slot] < int(limit):
+            occupied[slot] += 1
+            eligible.append(dormant)
+    return eligible
+
+
+def has_spawnable_saved_inbox(subflow: ExperimentSubflow, remaining_slots: int) -> bool:
+    """Return True when `remaining_slots` launches can consume an actionable saved `experimenters` notice."""
+    group = subflow.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+    if remaining_slots <= 0 or group is None or not group.saved_inboxes:
+        return False
+    active_names = {member.agent_name for member in (*subflow.members, *subflow.dormant_members)}
+    role_saved = group.saved_agent_names.get(ExperimenterAgent.role_name, "")
+    candidates = (*subflow.saved_experimenter_names, *group.saved_member_names, role_saved)
+    ordered = list(
+        dict.fromkeys(
+            slot_name for slot_name in candidates if slot_name and slot_name not in active_names
+        )
+    )
+    reserved = {*active_names, *ordered}
+    orphaned = [
+        slot_name
+        for slot_name in group.saved_inboxes
+        if slot_name not in reserved and is_experimenter_slot_name(slot_name)
+    ]
+    direct_targets = ordered[:remaining_slots]
+    orphan_slots = remaining_slots - sum(
+        1 for slot_name in direct_targets if group.saved_inboxes.get(slot_name)
+    )
+    return any(
+        any(
+            is_actionable_experimenter_notice(inbox_entry)
+            for inbox_entry in group.saved_inboxes.get(slot_name, ())
+        )
+        for slot_name in (*direct_targets, *orphaned[: max(0, orphan_slots)])
+    )
+
+
+def purge_exhausted_saved_experimenter(
+    subflow: ExperimentSubflow,
+    group: Workgroup,
+    dead_name: str | None,
+) -> None:
+    """Purge quota-exhausted `dead_name` and route unread notices to a healthy peer or failover slot."""
+    if not dead_name:
+        return
+    counters = subflow.workflow.agent_scheduler.agent_name_counters
+    if dead_name == "experimenter":
+        counters["experimenter"] = max(counters["experimenter"], 1)
+    elif (
+        dead_name.startswith("experimenter-")
+        and (suffix := dead_name.removeprefix("experimenter-")).isdecimal()
+    ):
+        counters["experimenter"] = max(counters["experimenter"], int(suffix))
+    while dead_name in subflow.saved_experimenter_names:
+        subflow.saved_experimenter_names.remove(dead_name)
+    if dead_name in group.saved_member_names:
+        group.saved_member_names.remove(dead_name)
+    if group.saved_agent_names.get(ExperimenterAgent.role_name) == dead_name:
+        group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
+    dead_entries = group.saved_inboxes.pop(dead_name, ())
+    sync_experimenter_workgroup(subflow, group.workgroup_name)
+    if not dead_entries:
+        return
+    active_candidates = (
+        *subflow.members,
+        *(agent for agent in group.agents.values() if isinstance(agent, ExperimenterAgent)),
+    )
+    active_peer = next(
+        (
+            candidate
+            for candidate in dict.fromkeys(active_candidates)
+            if candidate.workgroup is group
+            and candidate.state not in (AgentState.RETIRED, AgentState.FAILED)
+            and not subflow.is_member_unusable(candidate)
+        ),
+        None,
+    )
+    dormant_peer = next(
+        (
+            candidate
+            for candidate in reactivatable_dormant_experimenters(subflow)
+            if candidate.workgroup is group
+        ),
+        None,
+    )
+    recipient_peer = active_peer or dormant_peer
+    if recipient_peer is not None:
+        for entry in dead_entries:
+            raw_key = entry.get("coalesce_key")
+            recipient_peer.add_to_inbox(
+                str(entry["message"]),
+                sender=str(entry.get("sender", "workflow")),
+                coalesce_key=raw_key if isinstance(raw_key, str) else None,
+            )
+        return
+    failover_slot = next(
+        (
+            slot_name
+            for slot_name in (*group.saved_member_names, *subflow.saved_experimenter_names)
+            if slot_name and slot_name != dead_name
+        ),
+        f"experimenter-{counters['experimenter'] + 1}",
+    )
+    if (
+        subflow.workflow.has_team_experimenter()
+        and failover_slot not in group.saved_member_names
+        and failover_slot not in group.agents
+    ):
+        group.saved_member_names.append(failover_slot)
+    group.stash_saved_inbox(failover_slot, dead_entries)
+
+
 async def discard_experimenter_member(
     subflow: ExperimentSubflow,
     member: ExperimenterAgent,
@@ -793,15 +990,25 @@ async def discard_experimenter_member(
     if member in subflow.members:
         subflow.members.remove(member)
     group = member.workgroup
-    if (
-        clear_saved_name
-        and group.saved_agent_names.get(ExperimenterAgent.role_name) == member.agent_name
-    ):
-        group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
     await group.discard_member(member)
-    if not group.agents and group.workgroup_name != subflow.workflow.config.GLOBAL_WORKGROUP_NAME:
-        subflow.retain_retired_group_records(group)
-        subflow.workflow.workgroups.workgroups_by_name.pop(group.workgroup_name, None)
+    if clear_saved_name:
+        purge_exhausted_saved_experimenter(subflow, group, member.agent_name)
+    subflow.prune_empty_workgroup(group)
+
+
+async def retire_removed_experimenter_role(subflow: ExperimentSubflow) -> None:
+    """Discard parked Experimenters and unregister `experimenters` after switching to external mode."""
+    for dormant in tuple(subflow.dormant_members):
+        subflow.dormant_members.remove(dormant)
+        await discard_experimenter_member(
+            subflow, dormant, clear_saved_name=subflow.is_member_unusable(dormant)
+        )
+    subflow.saved_experimenter_names.clear()
+    if group := subflow.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME):
+        group.saved_member_names.clear()
+        group.saved_agent_names.pop(ExperimenterAgent.role_name, None)
+        group.saved_inboxes.clear()
+        subflow.prune_empty_workgroup(group)
 
 
 async def failover_exhausted_experimenter(
@@ -847,53 +1054,42 @@ async def recover_transient_experimenter(
     backoff_seconds = subflow.next_team_recovery_backoff()
     backoff_until = monotonic() + backoff_seconds
 
+    for item_id, entry in tuple(subflow.entries.items()):
+        if not entry.is_active_assignment or entry.owner is not member:
+            continue
+        if (
+            member.state != AgentState.FAILED
+            and entry.phase == "running"
+            and entry.running is not None
+        ):
+            entry.running.next_check_at = max(entry.running.next_check_at, backoff_until)
+        else:
+            record_fast_shutdown_interruption(subflow, item_id, fallback_owner=member)
+        entry.retry_not_before = max(entry.retry_not_before, backoff_until)
+
     if member.state != AgentState.FAILED:
         subflow.member_retry_not_before[member] = max(
-            subflow.member_retry_not_before.get(member, 0.0),
-            backoff_until,
+            subflow.member_retry_not_before.get(member, 0.0), backoff_until
         )
-        for item_id, entry in tuple(subflow.entries.items()):
-            if not entry.is_active_assignment or entry.owner is not member:
-                continue
-            if entry.phase == "running" and entry.running is not None:
-                entry.running.next_check_at = max(entry.running.next_check_at, backoff_until)
-                entry.retry_not_before = max(entry.retry_not_before, backoff_until)
-            else:
-                record_fast_shutdown_interruption(subflow, item_id, fallback_owner=member)
-                entry.retry_not_before = max(entry.retry_not_before, backoff_until)
         subflow.tracking_changed.set()
-        subflow.workflow.save_checkpoint()
-        subflow.dispatch_requested.set()
-        logger.warning(
-            "Transient runtime failure on {} (recovery {}/{}; backing off {:.0f}s); "
-            "keeping warm session and active runs in place: {}",
-            member.get_full_name(),
-            subflow.consecutive_team_failures,
-            subflow.workflow.config.max_attempts,
-            backoff_seconds,
-            error,
-        )
-        return
-
-    for item_id, entry in tuple(subflow.entries.items()):
-        if entry.is_active_assignment and entry.owner is member:
-            record_fast_shutdown_interruption(subflow, item_id, fallback_owner=member)
-            entry.retry_not_before = max(entry.retry_not_before, backoff_until)
-
-    saved_name = member.agent_name
-    await discard_experimenter_member(subflow, member)
-    if saved_name not in subflow.saved_experimenter_names:
-        subflow.saved_experimenter_names.appendleft(saved_name)
-    subflow.schedule_team_recovery(backoff_seconds=backoff_seconds)
+        action = "keeping warm session and active runs in place"
+    else:
+        saved_name = member.agent_name
+        await discard_experimenter_member(subflow, member)
+        if saved_name not in subflow.saved_experimenter_names:
+            subflow.saved_experimenter_names.appendleft(saved_name)
+        sync_experimenter_workgroup(subflow)
+        subflow.schedule_team_recovery(backoff_seconds=backoff_seconds)
+        action = "preserving active runs and reopening saved session"
     subflow.workflow.save_checkpoint()
     subflow.dispatch_requested.set()
     logger.warning(
-        "Transient runtime failure on {} (recovery {}/{}; backing off {:.0f}s); "
-        "preserving active runs and reopening saved session: {}",
+        "Transient runtime failure on {} (recovery {}/{}; backing off {:.0f}s); {}: {}",
         member.get_full_name(),
         subflow.consecutive_team_failures,
         subflow.workflow.config.max_attempts,
         backoff_seconds,
+        action,
         error,
     )
 
@@ -917,6 +1113,15 @@ def settle_failed_member_runs(subflow: ExperimentSubflow, member: ExperimenterAg
         subflow, member, "Experimenter failed before resuming interrupted measurement."
     )
     subflow.schedule_team_recovery()
+
+
+def unconfirmed_interruption_report(detail: str) -> ExperimentReport:
+    """Build an `Interrupted (cleanup unconfirmed)` report preserving hardware cleanup holds."""
+    return ExperimentReport(
+        f"No experiment report was received.\n\n{detail}\nResource cleanup is unconfirmed.",
+        "Interrupted (cleanup unconfirmed)",
+        resources_released=False,
+    )
 
 
 def settle_abandoned_member_affinities(
