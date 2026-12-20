@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
+from forersi.agent_runtimes.account_profiles import QUOTA_RESET_ETA_RE, compact_reset_eta
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
     TokenUsage,
@@ -41,9 +42,7 @@ from forersi.workflow_runtimes.knowledge_base import (
 )
 from forersi.workflow_runtimes.quota_recovery import (
     AUTH_STOP_KEYWORDS,
-    QUOTA_RESET_ETA_RE,
     ROLLING_QUOTA_KEYWORDS,
-    compact_reset_eta,
     parse_quota_stop_actor_and_model,
 )
 from forersi.workflow_runtimes.task import TaskBudgets, read_task_budgets

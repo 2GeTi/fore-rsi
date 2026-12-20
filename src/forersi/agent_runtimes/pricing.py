@@ -13,13 +13,13 @@ Resolves API-equivalent USD rates across four priority tiers:
 from __future__ import annotations
 
 import json
-import os
 import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from forersi.agent_runtimes.account_profiles import resolve_profile_config_dir
 from forersi.agent_runtimes.context_window import normalize_model_slug
 from forersi.config import user_pricing_path
 
@@ -195,11 +195,7 @@ def load_pricing_overrides() -> dict[str, ModelPricing]:
 
 def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
     """Read model pricing from local Pi `models.json` and `models-store.json` if present (mtime-cached)."""
-    pi_dir = (
-        Path(override).expanduser()
-        if (override := os.environ.get("PI_CODING_AGENT_DIR"))
-        else Path.home() / ".pi" / "agent"
-    )
+    pi_dir = resolve_profile_config_dir("pi")
     merged: dict[str, ModelPricing] = {}
     # Load `models-store.json` first so explicit user overrides in `models.json` take precedence.
     for filename in ("models-store.json", "models.json"):

@@ -15648,7 +15648,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Verify 1800s (30m) default Watchdog cadence and detached rolling-quota auto-resume guards.
         from forersi.workflow_runtimes.quota_recovery import (
-            DEFAULT_QUOTA_FALLBACK_RESET_SECONDS,
             QUOTA_AUTO_RESUME_GRACE_SECONDS,
             quota_auto_resume_due_signature,
         )
@@ -15723,15 +15722,12 @@ async def verify_directory_workflow_and_live_switching() -> None:
         if (
             quota_auto_resume_due_signature(
                 quota_probe_dir,
-                now_epoch=q_no_eta_at
-                + DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
-                + QUOTA_AUTO_RESUME_GRACE_SECONDS
-                + 1.0,
+                now_epoch=q_no_eta_at + 7200.0,
             )
-            is None
+            is not None
         ):
             raise AssertionError(
-                "Expected fallback 30m quota auto-resume when no explicit ETA was parsed."
+                "Expected no invented 30m auto-resume timer when no deterministic reset was reported."
             )
         write_private_text(
             quota_rec_path,
@@ -18865,6 +18861,10 @@ async def verify_budget_account_quota() -> None:
                 "MOONSHOT_API_KEY",
                 "DEEPSEEK_BASE_URL",
                 "MOONSHOT_BASE_URL",
+                "CLAUDE_CONFIG_DIR",
+                "FORERSI_CLAUDE_EXECUTABLE",
+                "ANTHROPIC_API_KEY",
+                "HOME",
             )
         }
         os.environ["CODEX_HOME"] = os.environ["XDG_STATE_HOME"] = str(home)
@@ -18971,6 +18971,8 @@ async def verify_budget_account_quota() -> None:
                 or "moonshotai" in keys
             ):
                 raise AssertionError("Pi chose the wrong credential or Moonshot region.")
+
+            await verify_isolated_account_profiles(home, profile, record, session)
         finally:
             for name, value in previous.items():
                 if value is None:
@@ -19017,6 +19019,287 @@ async def verify_budget_account_quota() -> None:
         ("moonshotai", 1.25, "USD"),
     ]:
         raise AssertionError("Public API balances lost a zero limit or changed currency.")
+
+
+async def verify_isolated_account_profiles(
+    home: Path, profile: Path, record: Path, session: dict[str, object]
+) -> None:
+    """Verify directory-isolated profiles, deterministic quota resets, standby resume, and `--ssh` guards."""
+    from unittest.mock import patch
+
+    import forersi
+    from forersi.agent_runtimes import account_profiles as ap
+    from forersi.agent_runtimes import pricing
+    from forersi.agent_runtimes import quota_monitor as qm
+    from forersi.agent_runtimes.claude_code import record_file
+    from forersi.agent_runtimes.claude_code import runtime as cl_rt
+    from forersi.agent_runtimes.claude_code import usage as cl_usage
+    from forersi.agent_runtimes.codex import runtime as cx_rt
+    from forersi.agent_runtimes.codex import threads as cx_threads
+    from forersi.agent_runtimes.pi.quota import pi_balance_keys
+    from forersi.ui.tui.work_progress import agent_team_graph as graph
+    from forersi.ui.tui.work_progress import budget_accounts as ba
+    from forersi.ui.tui.work_progress import i18n
+    from forersi.utils.paths import write_private_text as write_file
+    from forersi.workflow_runtimes import agent_scheduler as sched
+    from forersi.workflow_runtimes import quota_recovery as qr
+    from forersi.workflow_runtimes import workgroup
+
+    def stage(harness_name: str, filename: str, raw_json: str):
+        staged = ap.prepare_staged_login_directory(harness_name)
+        write_file(staged / filename, raw_json)
+        promoted = ap.finalize_staged_account_profile(harness_name, staged)
+        assert promoted is not None and promoted.config_directory == staged.resolve()
+        return promoted
+
+    os.environ["HOME"] = str(home)
+    assert qm.quota_pool_matches_model("gemini-weekly", "gemini-4-carbon")
+    assert not qm.quota_pool_matches_model("gemini-flash", "gemini-4-carbon")
+    assert qm.quota_pool_matches_model("gemini-flash", "gemini-2.5-flash")
+    pi_cat = '{"providers":{"c":{"models":[{"id":"m1","cost":{"input":1,"output":2}}]}}}'
+    write_file(profile / "models.json", pi_cat)
+    stage("pi", "auth.json", '{"openrouter":{"type":"api_key","key":"sk-2"}}')
+    assert "m1" in pricing.load_pi_catalog_pricing() and pi_balance_keys() == {"openrouter": "sk-2"}
+    assert ap.harness_launch_environment_overrides("pi")["DEEPSEEK_API_KEY"] is None
+
+    fake_cli = home / ("claude.cmd" if os.name == "nt" else "claude")
+    write_file(fake_cli, "#!/bin/sh\nexit 0\n")
+    if os.name != "nt":
+        fake_cli.chmod(0o755)
+    os.environ["FORERSI_CLAUDE_EXECUTABLE"] = str(fake_cli)
+    os.environ["ANTHROPIC_API_KEY"] = "sk-ambient"
+    raw_cfg = '{"apiKeyHelper":"/bin/echo s","env":{"ANTHROPIC_API_KEY":"sk-x","SAFE":"1"}}'
+    write_file(home / ".claude/settings.json", raw_cfg)
+    write_file(home / ".claude.json", '{"oauthAccount":{"accountUuid":"u1"}}')
+    assert ap.inspect_local_harness_account("claude").cli_installed
+    claude_two = stage("claude", ".claude.json", '{"oauthAccount":{"accountUuid":"u2"}}')
+    claude_dir = claude_two.config_directory
+    with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}):
+        default_env = ap.harness_launch_environment_overrides("claude", profile_id="default")
+        assert default_env == {"CLAUDE_CONFIG_DIR": None}
+    assert ap.harness_launch_environment_overrides("claude")["ANTHROPIC_API_KEY"] is None
+    sanitized = json.loads((claude_dir / "settings.json").read_text("utf-8"))
+    assert "apiKeyHelper" not in sanitized and "ANTHROPIC_API_KEY" not in sanitized.get("env", {})
+
+    claude_run = home / "claude-session"
+    cl_cls = cl_rt.ClaudeCodeAgentRuntime
+    mem_path = cl_cls.member_file_path(claude_run, "explorers", "explorer-1")
+    ap.activate_account_profile("claude", "default")
+    args_one, conv_id = record_file.prepare_claude_session(
+        mem_path, ap.resolve_profile_config_dir("claude")
+    )
+    native_one = home / f".claude/projects/proj-a/{conv_id}.jsonl"
+    write_file(native_one, '{"type":"user"}\n')
+    msg_body = (
+        '{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":5}}'
+    )
+    sub_log = native_one.parent / conv_id / "subagents/sub-1.jsonl"
+    write_file(sub_log, f'{{"type":"assistant","message":{msg_body}}}\n')
+    ap.activate_account_profile("claude", claude_two.profile_id)
+    args_two, _ = record_file.prepare_claude_session(
+        mem_path, ap.resolve_profile_config_dir("claude")
+    )
+    native_two = claude_dir / f"projects/proj-a/{conv_id}.jsonl"
+    assert args_one[0] == "--session-id" and args_two == ["--resume", conv_id]
+    assert native_two.exists()
+    write_file(claude_run / "runtime/workflow.json", '{"state":"stopped"}')
+    roles_map = {"explorer": "Explorer"}
+    entry = cl_usage.collect_single_claude_member(
+        mem_path.parent, mem_path.stem, "explorers", "explorer-1", roles_map, {}
+    )
+    assert entry is not None and entry.usage.total_tokens == 15
+    await cl_cls.remove_workflow_storage(claude_run)
+    assert not native_one.exists() and not native_two.exists()
+
+    os.environ.pop("FORERSI_CLAUDE_EXECUTABLE", None)
+    os.environ.pop("ANTHROPIC_API_KEY", None)
+    write_file(record, json.dumps(session))
+    reset_at, second_id = int(time.time() + 7200), claude_two.profile_id
+    acct_key = ap.account_key("claude", profile_id=second_id)
+    row_one = qm.QuotaReading(
+        pool="Sonnet-Claude-Code", minutes=300, remaining=1.0, resets_at=reset_at
+    )
+    row_zero = row_one.model_copy(update={"remaining": 0.0})
+    stale_q = qm.AccountQuota(account=acct_key, checked=time.time() - 3.0, readings=[row_one])
+    fresh_q = qm.AccountQuota(account=acct_key, checked=time.time() + 1.0, readings=[row_zero])
+    requests: list[float] = []
+
+    async def fake_refresh(*args: object, requested: float = 0.0, **kwargs: object):
+        _ = (args, kwargs)
+        requests.append(requested)
+        return stale_q if len(requests) == 1 else fresh_q
+
+    query_fn = qm.query_depleted_profile_reset_at
+    with patch.object(qm, "refresh_account", side_effect=fake_refresh):
+        assert await query_fn(home, "claude", second_id, model="claude-sonnet-4-6") == float(
+            reset_at
+        )
+        assert await query_fn(home, "claude", second_id, model="claude-opus-4-6") is None
+    assert len(requests) >= 2 and requests[1] > requests[0]
+
+    roles_json = '{"task_submission":{"agent_team":{"roles":{"Explorer":[{"harness":"claude","model":"claude-sonnet-4-6","quota":2},{"harness":"claude","model":"claude-haiku-4-5","quota":1}],"Checker":[{"harness":"codex","model":"gpt-5.4","quota":1}]}}}}'
+    write_file(home / "runtime/task/revision_1.json", roles_json)
+    infer_models = qr.infer_paused_session_candidate_models
+    for suffix in ("(claude-haiku-4-5).", ": limit exceeded."):
+        stop_txt = f"Model quota or billing limit reached on explorers/explorer-1 {suffix}"
+        assert infer_models(home, "claude", stop_reason=stop_txt) == (
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+        )
+    chk_stop = "Model quota or billing limit reached on checker/checker (gpt-5.4)."
+    assert qr.infer_paused_session_harnesses(
+        home, stop_reason=chk_stop, default_harness="claude"
+    ) == ("codex",)
+    assert infer_models(home, "claude", stop_reason=chk_stop, default_harness="claude") == ()
+
+    codex_default = home / ".codex"
+    os.environ["CODEX_HOME"] = str(codex_default)
+    old_oauth = '{"auth_mode":"chatgpt","tokens":{"account_id":"acct-same","access_token":"old"}}\n'
+    write_file(codex_default / "auth.json", old_oauth)
+    write_file(codex_default / "config.toml", 'cli_auth_credentials_store = "auto"\n')
+    assert ap.sign_out_active_profile("codex") and not cx_rt.check_local_codex_auth()
+
+    async def fake_login(executable: Path, *, environment: dict[str, str], model: object = None):
+        _ = (executable, model)
+        write_file(Path(environment["CODEX_HOME"]) / "auth.json", '{"OPENAI_API_KEY":"sk-p"}\n')
+        return True
+
+    cx_cls = cx_rt.CodexAgentRuntime
+    with patch.object(cx_cls, "interactive_sign_in", side_effect=fake_login):
+        await cx_cls.ensure_authenticated(fake_cli)
+    promoted_id = ap.active_account_profile_id("codex")
+    new_oauth = '{"auth_mode":"chatgpt","tokens":{"account_id":"acct-same","access_token":"new"}}\n'
+    relogin = stage("codex", "auth.json", new_oauth)
+    relogin_id = relogin.profile_id
+    assert "new" in (ap.resolve_profile_config_dir("codex") / "auth.json").read_text("utf-8")
+    assert "old" in (codex_default / "auth.json").read_text("utf-8")
+    assert {p.profile_id for p in ap.list_account_profiles("codex")} == {promoted_id, relogin_id}
+    assert 'cli_auth_credentials_store = "file"' in (
+        relogin.config_directory / "config.toml"
+    ).read_text("utf-8")
+
+    stamp_before = ap.active_account_profile_stamp("codex")
+    with (
+        patch.object(ba, "run_isolated_or_default_sign_in", side_effect=KeyboardInterrupt),
+        patch.object(cx_cls, "ensure_installed", return_value=fake_cli),
+    ):
+        rc = await ba.run_login_flow(
+            "codex", mode="add", is_zh=False, term_session=None, pane_key=None
+        )
+    assert rc == 130 and ap.active_account_profile_stamp("codex") == stamp_before
+
+    backup = stage("codex", "auth.json", '{"OPENAI_API_KEY":"sk-backup"}\n')
+    bdir = backup.config_directory
+    keep_id = "11111111-2222-3333-4444-555555555555"
+    gone_id = "22222222-2222-3333-4444-555555555555"
+    rollout = codex_default / f"sessions/rollout-2026-12-20T07-00-00-{keep_id}.jsonl"
+    write_file(rollout, "{}\n")
+    run_dir, gone_dir = home / "outputs/multi-acct", home / "outputs/gone"
+    keep_file = run_dir / "runtime/harnesses/codex/explorers-explorer-1.id"
+    gone_file = gone_dir / "runtime/harnesses/codex/explorers-explorer-1.id"
+    b_rollout = bdir / "sessions" / rollout.name
+    cx_threads.CodexThread(keep_id, b_rollout, bdir, codex_default, None).register(
+        run_dir, keep_file
+    )
+    cx_threads.CodexThread(gone_id, b_rollout, bdir, bdir, None).register(gone_dir, gone_file)
+    assert ap.delete_account_profile("codex", backup.profile_id)
+    assert cx_threads.member_record_files(run_dir, keep_file) == (rollout.resolve(),)
+    with patch.object(cx_cls, "find_executable", return_value=fake_cli):
+        await cx_cls.remove_workflow_storage(gone_dir)
+    with cx_threads.open_thread_index() as db:
+        sql = "SELECT COUNT(*) FROM codex_threads WHERE thread_id = ?"
+        assert db.execute(sql, (gone_id,)).fetchone()[0] == 0
+
+    base_rec = {
+        "session_name": "multi-acct",
+        "workflow_name": "task-default",
+        "harness": "codex",
+        "auto_resume_on_quota_reset": True,
+        "auto_resume_configured": True,
+    }
+    rec_path = run_dir / "runtime/workflow.json"
+    write_file(rec_path, json.dumps({**base_rec, "state": "running"}))
+    wf_cfg = forersi.WorkflowConfig(workflow_name="task-default")
+    wf = forersi.TaskDefaultWorkflow(wf_cfg, run_dir, cache_directory=home / "cache")
+    slot = sched.AgentAllocation(harness="codex", model="gpt-5.4", effort="high", quota=1)
+    async with wf.agent_scheduler.role_quota_update({"Explorer": [slot]}):
+        pass
+    ag_cfg = forersi.AgentConfig(harness="codex", model="gpt-5.4")
+    agent = wf.agent_roles["Explorer"](
+        "explorer-1", workgroup.Workgroup("explorers"), ag_cfg, workflow=wf
+    )
+    now = time.time()
+    for m_name, ts in (("gpt-5.4", now - 20), ("gpt-4.1", now + 30)):
+        ap.record_profile_quota_exhausted(
+            "codex", relogin_id, model=m_name, reason="cap", resets_at=now + 900, now=ts
+        )
+    wf.agent_scheduler.record_turn_quota_healthy(agent, turn_started_at=now, profile_id=relogin_id)
+    ex_map = dict(ap.profile_exhausted_models("codex", relogin_id))
+    assert "gpt-5.4" not in ex_map and "gpt-4.1" in ex_map
+    ap.clear_profile_quota_exhaustion("codex", relogin_id, model="gpt-4.1")
+
+    assert ap.activate_account_profile("codex", relogin_id)
+    agent.agent_runtime.acknowledge_profile_reload()
+    rotated = await wf.agent_scheduler.report_quota_exhausted(agent, reason="Limit. Resets in 5d")
+    agent.agent_runtime.acknowledge_profile_reload()
+    blocked = await wf.agent_scheduler.report_quota_exhausted(agent, reason="Cap.")
+    wf.agent_scheduler.record_turn_quota_healthy(
+        agent, turn_started_at=now - 60, profile_id=promoted_id
+    )
+    weekly_reset = dict(ap.profile_exhausted_models("codex", relogin_id))["gpt-5.4"]
+    assert rotated and not blocked and weekly_reset is not None
+    assert ap.profile_exhausted_models("codex", promoted_id) == (("gpt-5.4", None),)
+    ap.record_profile_quota_exhausted(
+        "codex", "ghost-out", model="gpt-5.4", reason="cap", resets_at=now + 60, now=now - 5
+    )
+
+    stop_msg = "Model quota or billing limit reached on explorers/explorer-1 (gpt-5.4)."
+    paused_at = time.time()
+    paused_rec = {
+        **base_rec,
+        "state": "stopped",
+        "standby_live": False,
+        "paused_at": paused_at,
+        "stop_reason": stop_msg,
+    }
+    write_file(rec_path, json.dumps(paused_rec))
+    healthy = stage("codex", "auth.json", '{"OPENAI_API_KEY":"sk-healthy"}\n')
+    ssh_dir = home / "outputs/ssh-mirror"
+    write_file(
+        ssh_dir / "runtime/workflow.json",
+        json.dumps({**paused_rec, "remote_ssh_target": "gpu-box"}),
+    )
+    assert qr.inspect_paused_session_quota_state(
+        ssh_dir, stop_reason=stop_msg, paused_at=paused_at
+    ) == (("codex",), None, False)
+    assert not qr.activate_due_quota_profile(ssh_dir, now_epoch=float(weekly_reset) + 5.0)
+    assert qr.quota_reset_remaining_seconds(ssh_dir, now_epoch=paused_at) is None
+
+    diag = i18n.summarize_pause_reason(
+        state_value="stopped",
+        stop_reason=stop_msg,
+        task_stop_cause=None,
+        task_stop_reason=None,
+        language="en",
+        paused_at_epoch=paused_at,
+        session_directory=run_dir,
+    )
+    assert diag is not None and diag.sidebar_token == "paused_quota_ready"
+    assert not ba.resolve_paused_quota_harnesses(
+        pause_diag=diag, session_directory=run_dir, paused_at=paused_at
+    )
+    notice = graph.QuotaNoticeSnapshot(harness="codex", whole_harness=True)
+    status = ba.probe_harness_account_status(
+        "codex", is_zh=False, quota_notice=notice, paused_on_quota=False
+    )
+    assert status.status_color == i18n.COLOR_GREEN and ap.delete_account_profile(
+        "codex", healthy.profile_id
+    )
+    assert qr.quota_auto_resume_due_signature(run_dir, now_epoch=paused_at + 3600.0) is None
+    wf.standby, wf.stop_reason = True, stop_msg
+    with patch("time.time", return_value=float(weekly_reset) + 2.0):
+        await wf.activate_from_coordinator()
+    assert ap.active_account_profile_id("codex") == relogin_id
 
 
 async def verify_scalable_pool_usage_and_reporting() -> None:
@@ -28902,13 +29185,11 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             raise AssertionError("Expected `BudgetHarnessModal` to render Buttons and Inputs.")
         modal_inputs[-1].focus()
         await pilot.pause()
-        from forersi.ui.tui.work_progress.budget_modal import SavedProfileButton, mask_email_short
+        from forersi.ui.tui.work_progress.budget_accounts import (
+            SavedProfileButton,
+            SavedProfileDeleteButton,
+        )
 
-        if (
-            mask_email_short("samminicholl3@gmail.com") != "samminicholl3@gmail.com"
-            or mask_email_short("shiweijie0311@gmail.com") != "shiweijie0311@gmail.com"
-        ):
-            raise AssertionError("Expected account emails <=34 chars to render in full.")
         visible_modal_buttons = [btn for btn in modal_buttons if btn.display]
         if not visible_modal_buttons:
             raise AssertionError("Expected visible buttons in `BudgetHarnessModal`.")
@@ -28949,9 +29230,11 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
 
         from forersi.agent_runtimes.account_profiles import (
             activate_account_profile,
+            finalize_staged_account_profile,
             list_account_profiles,
+            prepare_staged_login_directory,
             read_agy_account_email,
-            save_current_account_profile,
+            resolve_profile_config_dir,
         )
         from forersi.agent_runtimes.antigravity.auth_gate import is_agy_models_table_output
         from forersi.agent_runtimes.saved_transcript import format_prose_block
@@ -29019,36 +29302,41 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
             os.environ["XDG_STATE_HOME"] = str(port_root / "state")
             os.environ["CODEX_HOME"] = str(codex_auth.parent)
             try:
-                codex_auth.write_text('{"OPENAI_API_KEY": "sk-acct-one"}\n', encoding="utf-8")
-                p1 = save_current_account_profile(
-                    "codex", custom_label="a-long-profile-address@example.org", home=big_home
+                codex_auth.write_text('{"OPENAI_API_KEY": "sk-host-default"}\n', encoding="utf-8")
+                s_one = prepare_staged_login_directory("codex", home=big_home)
+                write_private_text(s_one / "auth.json", '{"OPENAI_API_KEY": "sk-acct-one"}\n')
+                p_one = finalize_staged_account_profile(
+                    "codex", s_one, custom_label="a-long-profile@example.org", home=big_home
                 )
-                codex_auth.write_text('{"OPENAI_API_KEY": "sk-acct-two"}\n', encoding="utf-8")
-                p2 = save_current_account_profile(
-                    "codex", custom_label="a.long.profile.address@example.org", home=big_home
+                s_two = prepare_staged_login_directory("codex", home=big_home)
+                write_private_text(s_two / "auth.json", '{"OPENAI_API_KEY": "sk-acct-two"}\n')
+                p_two = finalize_staged_account_profile(
+                    "codex", s_two, custom_label="a.long.profile@example.org", home=big_home
                 )
-                listed = list_account_profiles("codex", home=big_home)
-                if p1 is None or p2 is None or len(listed) != 2:
-                    raise AssertionError(
-                        f"Expected 2 saved Codex subscription profiles, got {listed}"
-                    )
-                if not activate_account_profile("codex", p1.profile_id, home=big_home):
-                    raise AssertionError("Expected `activate_account_profile` to succeed.")
-                if "sk-acct-one" not in codex_auth.read_text(encoding="utf-8"):
-                    raise AssertionError("Expected `activate_account_profile` to swap credentials.")
+                assert p_one and p_two and len(list_account_profiles("codex", home=big_home)) == 3
+                assert activate_account_profile("codex", p_one.profile_id, home=big_home)
                 await pilot.press("b")
                 await pilot.pause()
-                switch_button = app.screen.query_one(SavedProfileButton)
-                if p2.label not in str(switch_button.label):
-                    raise AssertionError("Expected the saved email to appear literally.")
-                await pilot.click(switch_button)
+                assert not app.screen.query("#profiles-antigravity")
+                assert not app.screen.query("#btn-logout-antigravity")
+                assert list(app.screen.query(SavedProfileDeleteButton))
+                rows = app.screen.query(SavedProfileButton)
+                btn = next(item for item in rows if item.profile.profile_id == p_two.profile_id)
+                assert p_two.label in str(btn.label)
+                await pilot.click(btn)
                 await pilot.pause()
-                if "sk-acct-two" not in codex_auth.read_text(encoding="utf-8"):
-                    raise AssertionError("The saved email button activated the wrong account.")
-                if app.screen.query_one(SavedProfileButton).profile.profile_id != p1.profile_id:
-                    raise AssertionError(
-                        "Expected the previous account to be selectable immediately."
-                    )
+                switched = resolve_profile_config_dir("codex", home=big_home) / "auth.json"
+                assert "sk-acct-two" in switched.read_text("utf-8")
+                assert "sk-host-default" in codex_auth.read_text("utf-8")
+                await pilot.press("escape")
+                await pilot.pause()
+                ssh_view = port_root / "outputs/ssh-view"
+                ssh_json = '{"session_name":"ssh-view","workflow_name":"task-default","harness":"codex","state":"running","remote_ssh_target":"gpu-box"}'
+                write_private_text(ssh_view / "runtime/workflow.json", ssh_json)
+                app.action_open_budget_settings(ssh_view)
+                await pilot.pause()
+                assert app.screen.query("#remote-ssh-account-note")
+                assert not app.screen.query("#btn-login-codex")
                 await pilot.press("escape")
                 await pilot.pause()
             finally:
@@ -29373,11 +29661,13 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 # Verify cross-machine `workspace.patch` reconstruction after direct folder relocation,
                 # uncapped multi-day & multi-week rolling/monthly quota ETA parsing, and `SIGKILL`/OOM
                 # host crash-recovery circuit-breaker protection.
-                from forersi.workflow_runtimes.quota_recovery import (
-                    HOST_GUARDIAN_LOCK_NAME,
+                from forersi.agent_runtimes.account_profiles import (
                     QUOTA_RESET_ETA_RE,
                     compact_reset_eta,
                     parse_reset_eta_seconds,
+                )
+                from forersi.workflow_runtimes.quota_recovery import (
+                    HOST_GUARDIAN_LOCK_NAME,
                     set_quota_auto_resume_enabled,
                     should_recover_unexpected_host_death,
                 )

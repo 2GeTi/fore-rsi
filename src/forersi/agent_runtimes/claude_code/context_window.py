@@ -8,6 +8,10 @@ import os
 from pathlib import Path
 from typing import Any
 
+from forersi.agent_runtimes.account_profiles import (
+    CLAUDE_SECRET_ENV_KEYS,
+    default_harness_config_dir,
+)
 from forersi.agent_runtimes.context_window import (
     infer_model_context_capacity,
     normalize_model_slug,
@@ -143,10 +147,16 @@ def load_claude_context_settings(
                 if isinstance(key, str) and value is not None:
                     effective_env[key] = str(value)
         merged_settings.update(data)
-    effective_env.update(os.environ)
+    is_default = profile.expanduser().resolve() == default_harness_config_dir("claude").resolve()
+    for key, value in os.environ.items():
+        if is_default or key not in CLAUDE_SECRET_ENV_KEYS:
+            effective_env[key] = value
 
     oauth_account: dict[str, Any] = {}
-    for state_file in (profile / ".claude.json", Path.home() / ".claude.json"):
+    state_candidates: tuple[Path, ...] = (profile / ".claude.json",)
+    if is_default:
+        state_candidates = (profile / ".claude.json", Path.home() / ".claude.json")
+    for state_file in state_candidates:
         if not state_file.is_file():
             continue
         try:

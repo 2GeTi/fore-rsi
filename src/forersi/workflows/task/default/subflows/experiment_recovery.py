@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from forersi.agent_runtimes import canonical_harness_name
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
@@ -1016,21 +1017,40 @@ async def failover_exhausted_experimenter(
     member: ExperimenterAgent,
     error: AgentQuotaExhaustedError,
 ) -> None:
-    """Fail over an exhausted Experimenter to remaining healthy model slots while preserving active runs."""
-    if not await subflow.workflow.agent_scheduler.report_quota_exhausted(member, reason=str(error)):
+    """Rotate Experimenter onto a backup account (preserving conversation) or healthy model slots."""
+    scheduler = subflow.workflow.agent_scheduler
+    if not await scheduler.report_quota_exhausted(member, reason=str(error)):
         subflow.workflow.shutting_down = True
         raise error
 
+    agent_config = member.agent_runtime.agent_config
+    same_pair_retained = not scheduler.is_pair_exhausted(
+        canonical_harness_name(agent_config.harness),
+        agent_config.model,
+    )
     identities = {member.get_full_name(), member.agent_name}
     for item_id, entry in tuple(subflow.entries.items()):
         if entry.is_active_assignment and entry.owner is member:
             record_fast_shutdown_interruption(
-                subflow, item_id, fallback_owner=member, clear_owner=True
+                subflow,
+                item_id,
+                fallback_owner=member,
+                clear_owner=not same_pair_retained,
             )
-        elif entry.resume_pin is not None and entry.resume_pin.owner in identities:
+        elif (
+            not same_pair_retained
+            and entry.resume_pin is not None
+            and entry.resume_pin.owner in identities
+        ):
             entry.resume_pin.owner = None
 
-    await discard_experimenter_member(subflow, member, clear_saved_name=True)
+    await discard_experimenter_member(
+        subflow,
+        member,
+        clear_saved_name=not same_pair_retained,
+    )
+    if same_pair_retained and member.agent_name not in subflow.saved_experimenter_names:
+        subflow.saved_experimenter_names.appendleft(member.agent_name)
     subflow.schedule_team_recovery(clear_backoff=True)
     subflow.workflow.save_checkpoint()
     subflow.dispatch_requested.set()

@@ -10,7 +10,7 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
@@ -1250,6 +1250,56 @@ class WorkflowRunner:
             )
             / WorkflowConfig.SESSION_RECORD_NAME
         )
+
+    @staticmethod
+    def update_session_record_fields(
+        session_directory: Path,
+        updates: Mapping[str, object],
+        *,
+        output_dir: Path | None = None,
+        preserve_mtime_when_not_running: bool = True,
+    ) -> None:
+        """Atomically update fields in `runtime/workflow.json` while preserving paused countdown `mtime`."""
+        if not updates:
+            return
+        candidates = [
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        ]
+        if output_dir is not None:
+            with suppress(ValueError):
+                candidates.append(
+                    WorkflowRunner.session_record_path(output_dir, session_directory.name)
+                )
+        seen_paths: set[Path] = set()
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            resolved_path = candidate.resolve()
+            if resolved_path in seen_paths:
+                continue
+            seen_paths.add(resolved_path)
+            try:
+                original_stat = resolved_path.stat()
+                payload = json.loads(resolved_path.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    continue
+                if all(payload.get(key) == value for key, value in updates.items()):
+                    continue
+                preserve_mtime = preserve_mtime_when_not_running and (
+                    str(payload.get("state") or "") != WorkflowState.RUNNING.value
+                )
+                payload.update(updates)
+                write_private_text(
+                    resolved_path,
+                    json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                )
+                if preserve_mtime:
+                    os.utime(
+                        resolved_path,
+                        ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+                    )
+            except (OSError, ValueError):
+                continue
 
     @staticmethod
     def host_log_path(session_directory: Path) -> Path:

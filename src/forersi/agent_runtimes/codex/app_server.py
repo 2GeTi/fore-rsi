@@ -20,6 +20,10 @@ from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
+from forersi.agent_runtimes.account_profiles import (
+    default_harness_config_dir,
+    resolve_profile_config_dir,
+)
 from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.config import AgentConfig
@@ -145,6 +149,13 @@ class CodexAppServer:
                 --> read bound port from stderr --> connect Bearer WebSocket --> start `read_messages`
                 --> RPC `initialize` --> notify `initialized` (or `close()` on any startup failure)
         """
+        effective_dir = (
+            Path(codex_home).expanduser() if codex_home else resolve_profile_config_dir("codex")
+        )
+        child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
+        with suppress(OSError):
+            if effective_dir.resolve() != default_harness_config_dir("codex").resolve():
+                child_env.pop("OPENAI_API_KEY", None)
         self.process = await asyncio.create_subprocess_exec(
             str(executable),
             "app-server",
@@ -155,7 +166,7 @@ class CodexAppServer:
             "capability-token",
             "--ws-token-sha256",
             sha256(self.token.encode()).hexdigest(),
-            env=None if codex_home is None else {**os.environ, "CODEX_HOME": codex_home},
+            env=child_env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,

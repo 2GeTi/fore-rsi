@@ -491,6 +491,7 @@ def resolve_child_pause_diagnostic(
             language=language,
             paused_at_epoch=paused_at,
             auto_resume_enabled=child_auto_resume,
+            session_directory=child_directory,
         )
         if diagnostic is not None and diagnostic.kind in ACTIONABLE_PAUSE_KINDS:
             return (child_directory, diagnostic, child_auto_resume)

@@ -434,11 +434,28 @@ class ExperimenterPoolBase:
             if err := cancelled_error or fatal_error:
                 raise err
             if quota_exhausted:
-                recovered = [
-                    await scheduler.report_quota_exhausted(item.agent, reason=str(item))
-                    for item in quota_exhausted
-                    if item.agent is not None
-                ]
+                recovered: list[bool] = []
+                group_for_purge = self.workflow.workgroups.workgroups_by_name.get(
+                    EXPERIMENTERS_WORKGROUP_NAME
+                )
+                for item in quota_exhausted:
+                    if item.agent is None:
+                        continue
+                    slot_recovered = await scheduler.report_quota_exhausted(
+                        item.agent, reason=str(item)
+                    )
+                    recovered.append(slot_recovered)
+                    agent_config = item.agent.agent_runtime.agent_config
+                    pair_retained = slot_recovered and not scheduler.is_pair_exhausted(
+                        canonical_harness_name(agent_config.harness), agent_config.model
+                    )
+                    if pair_retained:
+                        if item.agent.agent_name not in self.saved_experimenter_names:
+                            self.saved_experimenter_names.appendleft(item.agent.agent_name)
+                    elif group_for_purge is not None:
+                        purge_exhausted_saved_experimenter(
+                            cast("Any", self), group_for_purge, item.agent.agent_name
+                        )
                 if recovered and all(recovered):
                     updated_quota = scheduler.max_concurrent_workgroups((ExperimenterAgent,))
                     team_size = (
@@ -1354,20 +1371,20 @@ class ExperimenterPoolBase:
                     if saved_member_name is not None and saved_member_name not in live_names
                     else persisted_member_name
                 )
-                if failed_by_quota and created_group is not None:
-                    exhausted_agents = (
-                        err.agent.agent_name for err in quota_errs if err.agent is not None
-                    )
-                    for dead_name in {
-                        saved_member_name,
-                        spawned_member_name,
-                        restore_name,
-                        *exhausted_agents,
-                    }:
+                if (
+                    failed_by_quota
+                    and created_group is not None
+                    and not any(err.agent is not None for err in quota_errs)
+                ):
+                    for dead_name in {saved_member_name, spawned_member_name, restore_name}:
                         purge_exhausted_saved_experimenter(
                             cast("Any", self), created_group, dead_name
                         )
-                elif restore_name is not None and restore_name not in live_names:
+                elif (
+                    not failed_by_quota
+                    and restore_name is not None
+                    and restore_name not in live_names
+                ):
                     self.saved_experimenter_names.appendleft(restore_name)
                 if created_group is not None:
                     sync_experimenter_workgroup(cast("Any", self), created_group.workgroup_name)

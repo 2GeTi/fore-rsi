@@ -21,11 +21,18 @@ from tempfile import TemporaryDirectory
 from mcp.server.mcpserver.exceptions import ToolError
 from websockets.exceptions import WebSocketException
 
+from forersi.agent_runtimes.account_profiles import (
+    apply_harness_profile_environment,
+    default_harness_config_dir,
+    harness_launch_environment_overrides,
+    resolve_profile_config_dir,
+)
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
     prompt_login_choice,
     prompt_secret,
     run_interactive_login,
+    run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
@@ -45,6 +52,7 @@ from forersi.agent_runtimes.codex.threads import (
     member_thread_id,
     open_thread_index,
     register_subagent_thread,
+    resolve_recorded_codex_home,
 )
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -216,32 +224,55 @@ class CodexAgentRuntime(AgentRuntime):
 
     @classmethod
     async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
-        """Probe Codex account/provider readiness and run `codex login` if unauthenticated.
-
-        Called by `sessions.host` on the foreground terminal before starting a session.
-        """
+        """Probe Codex account/provider readiness and run `codex login` if unauthenticated."""
         if await cls.is_authenticated(executable):
             return
+        if not await run_isolated_or_default_sign_in(
+            "codex",
+            lambda env: cls.interactive_sign_in(executable, environment=env, model=model),
+        ):
+            raise SystemExit(CANCELLED_SIGN_IN)
+
+    @classmethod
+    async def interactive_sign_in(
+        cls,
+        executable: Path,
+        *,
+        environment: dict[str, str],
+        model: str | None = None,
+    ) -> bool:
+        """Run interactive `codex login` (browser, device code, or API key) inside `environment`."""
+        _ = model
+        headless = bool(
+            environment.get("SSH_CONNECTION")
+            or environment.get("SSH_TTY")
+            or (
+                platform.system() == "Linux"
+                and not environment.get("DISPLAY")
+                and not environment.get("WAYLAND_DISPLAY")
+            )
+        )
         choice = await prompt_login_choice(
-            "Codex is not signed in. Choose how to authenticate:",
+            "Choose how to authenticate Codex:",
             (
                 "Sign in with ChatGPT (browser)",
                 "Sign in with ChatGPT (device code)",
                 "Sign in with OpenAI API key",
             ),
+            default_index=1 if headless else 0,
         )
-        if choice == 0:
-            returncode = await run_interactive_login([str(executable), "login"])
-        elif choice == 1:
-            returncode = await run_interactive_login([str(executable), "login", "--device-auth"])
-        else:
+        if choice == 2:
             api_key = await prompt_secret("OpenAI API key: ")
-            returncode = await run_interactive_login(
+            return_code = await run_interactive_login(
                 [str(executable), "login", "--with-api-key"],
-                stdin_text=api_key + "\n",
+                environment=environment,
+                stdin_text=f"{api_key}\n",
             )
-        if returncode != 0 or not await cls.is_authenticated(executable):
-            raise SystemExit(CANCELLED_SIGN_IN)
+        else:
+            command = [str(executable), "login", *(["--device-auth"] if choice == 1 else [])]
+            return_code = await run_interactive_login(command, environment=environment)
+        target_home = Path(environment["CODEX_HOME"]) if "CODEX_HOME" in environment else None
+        return return_code == 0 and await cls.is_authenticated(executable, codex_home=target_home)
 
     # -------------------------------------------------------------------------
     # Core member lifecycle (thread open, dispatch, app-server teardown)
@@ -283,12 +314,20 @@ class CodexAgentRuntime(AgentRuntime):
             on_subagent_thread=self.record_subagent_thread,
             writable_roots=writable_roots,
         )
+        profile_home = resolve_profile_config_dir("codex")
+        default_home = default_harness_config_dir("codex")
         settings = [
             *self.NON_INTERACTIVE_SETTINGS,
             *self.permission_settings(),
             *self.subagent_settings(),
             *self.tool_mcp_args(),
         ]
+        if (
+            "CODEX_SQLITE_HOME" not in os.environ
+            and profile_home.resolve() != default_home.resolve()
+        ):
+            default_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+            settings.extend(["-c", f"sqlite_home={json.dumps(str(default_home))}"])
         if (effective_prompt := self.effective_system_prompt()) is not None:
             settings.extend(["-c", f"developer_instructions={json.dumps(effective_prompt)}"])
         self.launched_max_subagents = self.agent_config.max_subagents
@@ -298,8 +337,8 @@ class CodexAgentRuntime(AgentRuntime):
         )
         self.launched_system_prompt = effective_prompt
         self.launched_directories = self.accessible_directories()
-        self.config_restart_pending = False
-        await server.start(await self.ensure_installed(), settings)
+        self.acknowledge_profile_reload()
+        await server.start(await self.ensure_installed(), settings, codex_home=str(profile_home))
         return server
 
     def permission_settings(self) -> list[str]:
@@ -351,7 +390,8 @@ class CodexAgentRuntime(AgentRuntime):
         ]
 
     def refresh_agent_config(self) -> None:
-        """Schedule an `app_server` restart on the next idle boundary when subagent, context, directory, or prompt config changes."""
+        """Schedule an `app_server` restart on the next idle boundary when subagent, context, directory, prompt, or account profile changes."""
+        self.sync_profile_reload_if_needed()
         current_context = (
             self.agent_config.context_window_tokens,
             self.agent_config.auto_compact_percent,
@@ -366,12 +406,13 @@ class CodexAgentRuntime(AgentRuntime):
         ):
             self.config_restart_pending = True
 
-    def launch_environment(self) -> dict[str, str]:
-        """Pass `CODEX_HOME` and the private WebSocket capability token to the attached TUI pane."""
+    def launch_environment(self) -> dict[str, str | None]:
+        """Pass `CODEX_HOME`, unset ambient keys on isolated profiles, and expose the WebSocket token."""
         if self.app_server is None:
             raise RuntimeError("Start the Codex app-server before attaching the TUI.")
         return {
-            "CODEX_HOME": os.environ.get("CODEX_HOME") or str(self.app_server.codex_home),
+            **harness_launch_environment_overrides("codex"),
+            "CODEX_HOME": str(self.app_server.codex_home),
             CodexAppServer.TOKEN_ENV: self.app_server.token,
         }
 
@@ -462,6 +503,14 @@ class CodexAgentRuntime(AgentRuntime):
     def has_pending_prompt(self) -> bool:
         """Keep notices attached while a registered input has no native turn ID."""
         return self.app_server is not None and None in self.app_server.pending_inputs.values()
+
+    @property
+    def turn_active(self) -> bool:
+        """Return whether `CodexAppServer` currently has queued or running workflow/operator items."""
+        return self.turn_in_progress or (
+            self.app_server is not None
+            and (bool(self.app_server.pending_inputs) or bool(self.app_server.in_flight_items))
+        )
 
     def mark_prompt_accepted(self) -> None:
         """Record that `CodexAppServer` committed the queued user message into its native thread."""
@@ -555,12 +604,8 @@ class CodexAgentRuntime(AgentRuntime):
         """Return whether `CodexAppServer`'s WebSocket and pane (or dormant state) are healthy."""
         if self.dormant:
             return await super().is_healthy()
-        if (
-            self.config_restart_pending
-            and self.app_server is not None
-            and not self.app_server.pending_inputs
-            and not self.app_server.in_flight_items
-        ):
+        self.sync_profile_reload_if_needed()
+        if self.config_restart_pending and not self.turn_active:
             return False
         if self.headless_active:
             return self.app_server is not None and self.app_server.connection is not None
@@ -730,32 +775,33 @@ class CodexAgentRuntime(AgentRuntime):
         for (home, sqlite_home, log_dir), threads in groupby(
             external_records, key=itemgetter(0, 1, 2)
         ):
-            server = CodexAppServer()
-            settings = ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
-            if log_dir is not None:
-                settings.extend(["-c", f"log_dir={json.dumps(log_dir)}"])
-            try:
-                await server.start(executable, settings, codex_home=home)
-                seen_thread_ids: set[str] = set()
-                for *_, thread_id in threads:
-                    if thread_id in seen_thread_ids:
-                        continue
-                    seen_thread_ids.add(thread_id)
-                    try:
-                        await server.request("thread/delete", {"threadId": thread_id})
-                    except CodexAppServerError as error:
-                        if str(error) != f"thread not found: {thread_id}":
-                            raise
-                    with open_thread_index() as index:
-                        index.execute("DELETE FROM codex_threads WHERE thread_id = ?", (thread_id,))
-                        index.execute(
-                            "DELETE FROM codex_thread_history WHERE thread_id = ?", (thread_id,)
-                        )
-                        index.execute(
-                            "DELETE FROM codex_subagent_threads WHERE thread_id = ?", (thread_id,)
-                        )
-            finally:
-                await server.close()
+            unique_thread_ids = list(dict.fromkeys(thread_id for *_, thread_id in threads))
+            resolved_target = resolve_recorded_codex_home(home, sqlite_home)
+            if resolved_target.is_dir():
+                target_home = str(resolved_target)
+                server = CodexAppServer()
+                settings = ["-c", f"sqlite_home={json.dumps(sqlite_home)}"]
+                if log_dir is not None:
+                    settings.extend(["-c", f"log_dir={json.dumps(log_dir)}"])
+                try:
+                    await server.start(executable, settings, codex_home=target_home)
+                    for thread_id in unique_thread_ids:
+                        try:
+                            await server.request("thread/delete", {"threadId": thread_id})
+                        except CodexAppServerError as error:
+                            if str(error) != f"thread not found: {thread_id}":
+                                raise
+                finally:
+                    await server.close()
+            for thread_id in unique_thread_ids:
+                with open_thread_index() as index:
+                    index.execute("DELETE FROM codex_threads WHERE thread_id = ?", (thread_id,))
+                    index.execute(
+                        "DELETE FROM codex_thread_history WHERE thread_id = ?", (thread_id,)
+                    )
+                    index.execute(
+                        "DELETE FROM codex_subagent_threads WHERE thread_id = ?", (thread_id,)
+                    )
 
     # -------------------------------------------------------------------------
     # Thread binding, MCP configuration, and credential probe helpers
@@ -789,7 +835,11 @@ class CodexAgentRuntime(AgentRuntime):
                 await server.request("thread/delete", {"threadId": thread.id})
                 raise
         else:
-            write_private_text(self.get_agent_file_path(".id"), f"{thread.id}\n")
+            thread.register(
+                self.workflow_directory,
+                self.get_agent_file_path(".id"),
+                replace_existing=True,
+            )
         self.thread = thread
         if self.pending_subagent_thread_ids:
             queued_ids = tuple(self.pending_subagent_thread_ids)
@@ -816,7 +866,7 @@ class CodexAgentRuntime(AgentRuntime):
         if not owns_native_harness_storage(resolved_workflow):
             return
         codex_directory = self.harness_dir(resolved_workflow)
-        codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+        codex_home = resolve_profile_config_dir("codex")
         id_file = self.get_agent_file_path(".id")
         stem = id_file.name.split(".", 1)[0]
 
@@ -907,7 +957,12 @@ class CodexAgentRuntime(AgentRuntime):
         if not owns_native_harness_storage(resolved_workflow):
             return
         codex_directory = cls.harness_dir(resolved_workflow)
-        codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+        active_home = resolve_profile_config_dir("codex")
+        codex_home = (
+            active_home
+            if (active_home / "sessions").is_dir()
+            else default_harness_config_dir("codex")
+        )
 
         member_threads: dict[str, list[tuple[str, Path]]] = {}
         subagent_threads: dict[str, list[tuple[str, Path]]] = {}
@@ -926,8 +981,8 @@ class CodexAgentRuntime(AgentRuntime):
                 if not matched_workflows:
                     continue
                 placeholders = ", ".join("?" for _ in matched_workflows)
-                for member_name, thread_id, home_raw in index.execute(
-                    f"SELECT member, thread_id, codex_home FROM {table_name} "
+                for member_name, thread_id, home_raw, sqlite_raw in index.execute(
+                    f"SELECT member, thread_id, codex_home, sqlite_home FROM {table_name} "
                     f"WHERE workflow IN ({placeholders}) ORDER BY rowid ASC",
                     matched_workflows,
                 ):
@@ -935,7 +990,13 @@ class CodexAgentRuntime(AgentRuntime):
                         continue
                     clean_thread_id = str(thread_id)
                     stem = str(member_name).split(".", 1)[0]
-                    home_path = Path(str(home_raw)) if home_raw else codex_home
+                    home_path = (
+                        resolve_recorded_codex_home(
+                            str(home_raw), str(sqlite_raw) if sqlite_raw else None
+                        )
+                        if home_raw
+                        else codex_home
+                    )
                     owned_indexed_ids.add(clean_thread_id)
                     if table_name == "codex_subagent_threads":
                         subagent_threads.setdefault(stem, []).append((clean_thread_id, home_path))
@@ -1023,7 +1084,7 @@ class CodexAgentRuntime(AgentRuntime):
         if not codex_directory.is_dir():
             return
         resolved_workflow = workflow_directory.resolve()
-        codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+        codex_home = resolve_profile_config_dir("codex")
         owned_sessions = codex_directory / "sessions"
         seen_records: set[str] = set()
 
@@ -1217,16 +1278,16 @@ class CodexAgentRuntime(AgentRuntime):
                     )
 
     @classmethod
-    async def is_authenticated(cls, executable: Path) -> bool:
+    async def is_authenticated(cls, executable: Path, *, codex_home: Path | None = None) -> bool:
         """Check local Codex credentials/config first, falling back to a short-lived `CodexAppServer`."""
-        if codex_home := os.environ.get("CODEX_HOME"):
-            Path(codex_home).expanduser().mkdir(mode=0o700, parents=True, exist_ok=True)
-        local_status = check_local_codex_auth()
+        profile_home = codex_home if codex_home is not None else resolve_profile_config_dir("codex")
+        profile_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        local_status = check_local_codex_auth(profile_home)
         if local_status is not None:
             return local_status
         server = CodexAppServer()
         try:
-            await server.start(executable, [])
+            await server.start(executable, [], codex_home=str(profile_home))
             config = (await server.request("config/read", {"cwd": str(Path.cwd())}))["config"]
             provider_name = config.get("model_provider")
             if isinstance(provider_name, str):
@@ -1286,7 +1347,11 @@ class CodexAgentRuntime(AgentRuntime):
                 cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
             cmd.append("-")
             stdout, stderr, code, timed_out = await run_headless_cli(
-                cmd, cwd=cwd, stdin_text=prompt, timeout_seconds=timeout_seconds
+                cmd,
+                cwd=cwd,
+                stdin_text=prompt,
+                env=apply_harness_profile_environment("codex"),
+                timeout_seconds=timeout_seconds,
             )
             last_msg = (
                 last_msg_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -1430,13 +1495,13 @@ def parse_codex_ephemeral_jsonl(
     )
 
 
-def check_local_codex_auth() -> bool | None:
+def check_local_codex_auth(codex_home: Path | None = None) -> bool | None:
     """Inspect `$CODEX_HOME/{config.toml,auth.json}` directly when unambiguous; return `None` to fall back."""
-    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    resolved_home = codex_home if codex_home is not None else resolve_profile_config_dir("codex")
     if (Path.cwd() / ".codex" / "config.toml").is_file():
         return None
     config: dict[str, object] = {}
-    config_file = codex_home / "config.toml"
+    config_file = resolved_home / "config.toml"
     if config_file.is_file():
         try:
             config = tomllib.loads(config_file.read_text(encoding="utf-8"))
@@ -1460,11 +1525,16 @@ def check_local_codex_auth() -> bool | None:
         if provider_cfg.get("requires_openai_auth") is False:
             return True
 
-    if os.environ.get("OPENAI_API_KEY", "").strip():
+    is_default_home = True
+    with suppress(OSError):
+        is_default_home = resolved_home.resolve() == default_harness_config_dir("codex").resolve()
+    if is_default_home and os.environ.get("OPENAI_API_KEY", "").strip():
         return True
+    if not is_default_home and not (resolved_home / "auth.json").is_file():
+        return False
     if config.get("cli_auth_credentials_store") == "keyring":
         return None
-    auth_file = codex_home / "auth.json"
+    auth_file = resolved_home / "auth.json"
     if not auth_file.is_file():
         return None
     try:

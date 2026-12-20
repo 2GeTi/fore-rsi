@@ -19,12 +19,22 @@ from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 
+from forersi.agent_runtimes.account_profiles import (
+    SIGNED_OUT_PROFILE_ID,
+    apply_harness_profile_environment,
+    default_harness_config_dir,
+    find_claude_cli,
+    harness_launch_environment_overrides,
+    is_known_local_claude_profile,
+    resolve_profile_config_dir,
+)
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
     cached_account_auth_probe,
     prompt_login_choice,
     run_auth_probe,
     run_interactive_login,
+    run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
@@ -52,7 +62,6 @@ from forersi.agent_runtimes.ephemeral import (
     wait_for_leader_exit,
 )
 from forersi.agent_runtimes.installation import (
-    find_installed_cli,
     get_or_install_cli,
     resolve_cli_executable,
 )
@@ -180,49 +189,46 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     @classmethod
     async def ensure_authenticated(cls, executable: Path, *, model: str | None = None) -> None:
-        """Check `claude auth status --json` and guide interactive login when signed out.
-
-        Called by `sessions.host` on the foreground terminal before starting a session.
-        """
-        environment = (
-            {"CLAUDE_CONFIG_DIR": os.environ["CLAUDE_CONFIG_DIR"]}
-            if "CLAUDE_CONFIG_DIR" in os.environ
-            else {}
-        )
-        if await cls.is_authenticated(executable, environment):
+        """Check `claude auth status --json` and guide interactive login when signed out."""
+        if await cls.is_authenticated(executable, apply_harness_profile_environment("claude")):
             return
+        if not await run_isolated_or_default_sign_in(
+            "claude",
+            lambda env: cls.interactive_sign_in(executable, environment=env, model=model),
+        ):
+            raise SystemExit(CANCELLED_SIGN_IN)
+
+    @classmethod
+    async def interactive_sign_in(
+        cls,
+        executable: Path,
+        *,
+        environment: dict[str, str],
+        model: str | None = None,
+    ) -> bool:
+        """Run interactive `claude auth login` scoped to `environment`."""
+        _ = model
         choice = await prompt_login_choice(
-            "Claude Code is not signed in. Choose how to authenticate:",
+            "Choose how to authenticate Claude Code:",
             (
                 "Sign in with Claude subscription",
                 "Sign in with Anthropic Console (API billing)",
             ),
         )
         flag = "--claudeai" if choice == 0 else "--console"
-        returncode = await run_interactive_login(
+        return_code = await run_interactive_login(
             [str(executable), "auth", "login", flag],
             environment=environment,
         )
-        if returncode != 0 or not await cls.is_authenticated(executable, environment):
-            raise SystemExit(CANCELLED_SIGN_IN)
+        return return_code == 0 and await cls.is_authenticated(executable, environment)
 
     @classmethod
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
         """Return non-interactively whether `claude` is installed and signed in."""
-        if launcher := os.environ.get("FORERSI_CLAUDE_EXECUTABLE"):
-            executable = resolve_cli_executable(os.path.expanduser(launcher))
-        else:
-            executable = find_installed_cli(
-                cls.harness_name,
-                Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"),
-            )
-        if executable is None:
+        _ = model
+        if (executable := find_claude_cli()) is None:
             return False
-        environment = (
-            {"CLAUDE_CONFIG_DIR": os.environ["CLAUDE_CONFIG_DIR"]}
-            if "CLAUDE_CONFIG_DIR" in os.environ
-            else {}
-        )
+        environment = apply_harness_profile_environment("claude")
         try:
             return await cls.is_authenticated(executable, environment)
         except (OSError, SystemExit):
@@ -232,39 +238,24 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     # Core member lifecycle (launch command, prompt dispatch, settlement)
     # -------------------------------------------------------------------------
 
-    def build_launch_command(
-        self,
-        executable: Path,
-        *,
-        system_prompt: str | None = None,
-    ) -> list[str]:
-        """Prepare the member's session binding and return the replayable `claude` CLI command.
-
-        Called by `AgentRuntime.start()`. Uses `--permission-mode dontAsk` while disallowing
-        `EnterPlanMode`, `ExitPlanMode`, and `AskUserQuestion` (which exit `dontAsk` and block
-        unattended turns), attaches the `turn_events` plugin, and passes role instructions via
-        `FORERSI_ROLE_FILE`.
-        """
-        profile = (
-            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-            .expanduser()
-            .resolve()
-        )
+    def prepare_claude_command_options(
+        self, *, system_prompt: str | None
+    ) -> tuple[list[str], Path, Path]:
+        """Bind the member's Claude session/context state and return `(common_options, profile, instructions)`."""
+        profile = resolve_profile_config_dir("claude").resolve()
         self.profile_environment = {}
         session_arguments, self.conversation_id = prepare_claude_session(
             self.get_agent_file_path(""), profile
         )
-        resuming_in_place = "--resume" in session_arguments
         selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
             profile,
             Path.cwd(),
             requested_model=self.agent_config.model,
-            resuming_in_place=resuming_in_place,
+            resuming_in_place="--resume" in session_arguments,
             context_window_tokens=self.agent_config.context_window_tokens,
             auto_compact_percent=self.agent_config.auto_compact_percent,
         )
         self.profile_environment.update(context_env)
-
         disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
         if self.agent_config.max_subagents == 0:
             disallowed_tools.extend(["Task", "Agent"])
@@ -275,22 +266,15 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         )
         self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
         self.launched_directories = self.accessible_directories()
-        self.config_restart_pending = False
+        self.acknowledge_profile_reload()
         options = [
             *session_arguments,
             "--permission-mode",
             "dontAsk",
             *self.claude_add_dir_args(),
-            # Plan mode and interactive question forms exit `dontAsk` and stall unattended turns.
             f"--disallowedTools={','.join(disallowed_tools)}",
             "--name",
             self.session_display_name,
-            "--plugin-dir",
-            str(
-                stage_runtime_asset(
-                    Path(__file__).resolve().with_name("turn_events"), "claude_code"
-                )
-            ),
         ]
         if selected_model is not None:
             options.extend(["--model", selected_model])
@@ -301,17 +285,27 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         instructions = self.get_agent_file_path(".instructions.md")
         if system_prompt is not None:
             write_private_text(instructions, system_prompt)
+        return options, profile, instructions
+
+    def build_launch_command(
+        self,
+        executable: Path,
+        *,
+        system_prompt: str | None = None,
+    ) -> list[str]:
+        """Prepare the member's session binding and return the replayable `claude` CLI command."""
+        options, _, instructions = self.prepare_claude_command_options(system_prompt=system_prompt)
+        plugin_dir = stage_runtime_asset(
+            Path(__file__).resolve().with_name("turn_events"), "claude_code"
+        )
+        options.extend(["--plugin-dir", str(plugin_dir)])
         if instructions.is_file():
             self.profile_environment["FORERSI_ROLE_FILE"] = str(instructions)
         return [str(executable), *self.tool_mcp_args(), *options]
 
     def prepare_dormant_identity(self, *, system_prompt: str | None) -> None:
         """Allocate `.session` UUID and `.instructions.md` so `native_session_id` resolves while dormant."""
-        profile = (
-            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-            .expanduser()
-            .resolve()
-        )
+        profile = resolve_profile_config_dir("claude").resolve()
         self.profile_environment = {}
         _, self.conversation_id = prepare_claude_session(self.get_agent_file_path(""), profile)
         if system_prompt is not None:
@@ -330,64 +324,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
 
     def build_headless_command(self, executable: Path) -> tuple[list[str], Path]:
         """Build a replayable `claude -p --output-format stream-json` command and return `(argv, profile)`."""
-        profile = (
-            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-            .expanduser()
-            .resolve()
+        common_options, profile, instructions = self.prepare_claude_command_options(
+            system_prompt=self.effective_system_prompt()
         )
-        self.profile_environment = {}
-        session_arguments, self.conversation_id = prepare_claude_session(
-            self.get_agent_file_path(""), profile
-        )
-        resuming_in_place = "--resume" in session_arguments
-        selected_model, auto_compact_window, context_env = resolve_claude_launch_context(
-            profile,
-            Path.cwd(),
-            requested_model=self.agent_config.model,
-            resuming_in_place=resuming_in_place,
-            context_window_tokens=self.agent_config.context_window_tokens,
-            auto_compact_percent=self.agent_config.auto_compact_percent,
-        )
-        self.profile_environment.update(context_env)
-
-        disallowed_tools = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"]
-        if self.agent_config.max_subagents == 0:
-            disallowed_tools.extend(["Task", "Agent"])
-        self.launched_max_subagents = self.agent_config.max_subagents
-        self.launched_context_settings = (
-            self.agent_config.context_window_tokens,
-            self.agent_config.auto_compact_percent,
-        )
-        self.launched_tool_names = tuple(tool.__name__ for tool in self.tools)
-        self.launched_directories = self.accessible_directories()
-        self.config_restart_pending = False
-
-        options = [
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            *session_arguments,
-            "--permission-mode",
-            "dontAsk",
-            *self.claude_add_dir_args(),
-            f"--disallowedTools={','.join(disallowed_tools)}",
-            "--name",
-            self.session_display_name,
-        ]
-        if selected_model is not None:
-            options.extend(["--model", selected_model])
-        if auto_compact_window is not None:
-            options.extend(["--autocompact", str(auto_compact_window)])
-        if self.agent_config.effort is not None:
-            options.extend(["--effort", self.agent_config.effort])
-        instructions = self.get_agent_file_path(".instructions.md")
-        if (prompt_text := self.effective_system_prompt()) is not None:
-            write_private_text(instructions, prompt_text)
-        if instructions.is_file():
-            role_body = instructions.read_text(encoding="utf-8").strip()
-            if role_body:
-                options.extend(["--append-system-prompt", role_body])
+        options = ["-p", "--output-format", "stream-json", "--verbose", *common_options]
+        if instructions.is_file() and (
+            role_body := instructions.read_text(encoding="utf-8").strip()
+        ):
+            options.extend(["--append-system-prompt", role_body])
         return [str(executable), *self.tool_mcp_args(), *options], profile
 
     async def run_headless_turn_loop(self) -> None:
@@ -421,7 +365,9 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 executable = self.headless_executable or await self.ensure_installed()
                 self.headless_executable = executable
                 command, profile = self.build_headless_command(executable)
-                environment = {**os.environ, **self.launch_environment()}
+                environment = apply_harness_profile_environment(
+                    "claude", extra_overrides=self.launch_environment()
+                )
                 process, job = await spawn_headless_tree(
                     command,
                     cwd=Path.cwd(),
@@ -704,7 +650,8 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             return had_session
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` and schedule a resume restart if subagent or tool flags changed."""
+        """Rewrite `.instructions.md` and schedule a resume restart if subagent, tool, or profile changed."""
+        self.sync_profile_reload_if_needed()
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
@@ -728,14 +675,13 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             args.extend(["--add-dir", str(directory)])
         return args
 
-    def launch_environment(self) -> dict[str, str]:
-        """Return pane environment variables configuring MCP routing and model-aware compaction."""
-        environment = {
+    def launch_environment(self) -> dict[str, str | None]:
+        """Return pane environment variables configuring MCP routing, profile dir, and key isolation."""
+        environment: dict[str, str | None] = {
+            **harness_launch_environment_overrides("claude"),
             "FORERSI_MCP_ADDRESS_FILE": str(self.get_agent_file_path(".mcp-url")),
             "FORERSI_PYTHON": sys.executable,
         }
-        if "CLAUDE_CONFIG_DIR" in os.environ:
-            environment["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
         return environment | self.profile_environment
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
@@ -790,6 +736,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 self.awaiting_start_deadline = time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
                 self.headless_runner_task = asyncio.create_task(self.run_headless_turn_loop())
             self.changed.notify_all()
+
+    @property
+    def turn_active(self) -> bool:
+        """Return whether an interactive or headless Claude turn is active or queued."""
+        return self.turn_in_progress or self.active_turn is not None or self.has_pending_prompt
 
     @property
     def start_ack_remaining(self) -> float | None:
@@ -891,10 +842,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         return bool(self.conversation_files())
 
     async def is_healthy(self) -> bool:
-        """Return whether the pane or headless channel is live and no CLI flag restart is pending."""
+        """Return whether the pane or headless channel is live and no CLI flag or profile restart is pending."""
         if self.dormant:
             return await super().is_healthy()
-        if self.config_restart_pending and self.active_turn is None and not self.pending_delivery:
+        self.sync_profile_reload_if_needed()
+        if self.config_restart_pending and not self.turn_active:
             return False
         return (
             self.start_ack_remaining != 0
@@ -983,9 +935,16 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         for record, binding in records_and_bindings:
             conversation = str(binding["id"])
             project_directory = session_directory(record)
-            if "transcript_link" in binding:
-                link_path = Path(str(binding["transcript_link"]))
-                expected_target = project_directory / f"{conversation}.jsonl"
+            candidate_links: list[str] = []
+            if isinstance(primary_link := binding.get("transcript_link"), str) and primary_link:
+                candidate_links.append(primary_link)
+            if isinstance(prev_links := binding.get("previous_transcript_links"), list):
+                candidate_links.extend(
+                    item for item in prev_links if isinstance(item, str) and item
+                )
+            expected_target = project_directory / f"{conversation}.jsonl"
+            for raw_link in dict.fromkeys(candidate_links):
+                link_path = Path(raw_link)
                 owned_link = is_bound_claude_transcript(link_path, expected_target)
                 remove_project_link(link_path, expected_target)
                 try:
@@ -1019,9 +978,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 return
             binding = {"id": self.conversation_id}
         default_profile = (
-            profile.expanduser()
-            if profile is not None
-            else Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")).expanduser()
+            profile.expanduser() if profile is not None else resolve_profile_config_dir("claude")
         )
         mirror_claude_binding(
             claude_directory,
@@ -1041,9 +998,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         claude_directory = cls.harness_dir(resolved_workflow)
         if not claude_directory.is_dir():
             return
-        default_profile = Path(
-            os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")
-        ).expanduser()
+        default_profile = resolve_profile_config_dir("claude")
         bindings_by_stem: list[tuple[str, dict[str, object], bool]] = []
         for record_file in sorted(claude_directory.glob("member-*.session")):
             member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
@@ -1079,11 +1034,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         claude_directory = cls.harness_dir(workflow_directory)
         if not claude_directory.is_dir():
             return
-        local_profile = str(
-            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-            .expanduser()
-            .resolve()
-        )
+        local_profile = str(resolve_profile_config_dir("claude").resolve())
         resolved_workflow = workflow_directory.resolve()
         for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
             member_stem = history_file.name.removesuffix(".history-sessions")
@@ -1157,7 +1108,11 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
                 / f"{conversation_id}.jsonl"
             )
             link_valid = False
-            if raw_link and saved_profile == local_profile and expected_owned.is_file():
+            if (
+                raw_link
+                and (saved_profile == local_profile or is_known_local_claude_profile(saved_profile))
+                and expected_owned.is_file()
+            ):
                 link_candidate = Path(raw_link)
                 if link_candidate.is_absolute():
                     link_valid = is_bound_claude_transcript(link_candidate, expected_owned)
@@ -1357,11 +1312,31 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
     @classmethod
     async def is_authenticated(cls, executable: Path, environment: dict[str, str]) -> bool:
         """Return whether `claude auth status --json` reports `loggedIn: true`."""
+        config_dir = (
+            Path(environment["CLAUDE_CONFIG_DIR"]).expanduser()
+            if environment.get("CLAUDE_CONFIG_DIR")
+            else resolve_profile_config_dir("claude")
+        )
+        is_default = config_dir.resolve() == default_harness_config_dir("claude").resolve()
+        effective_environment = (
+            environment
+            if "PATH" in environment
+            else apply_harness_profile_environment(
+                "claude",
+                os.environ,
+                profile_id="default" if is_default else SIGNED_OUT_PROFILE_ID,
+            )
+        )
+        if "CLAUDE_CONFIG_DIR" in environment:
+            effective_environment = {
+                **effective_environment,
+                "CLAUDE_CONFIG_DIR": environment["CLAUDE_CONFIG_DIR"],
+            }
 
         async def probe() -> bool:
             returncode, stdout, _ = await run_auth_probe(
                 [str(executable), "auth", "status", "--json"],
-                environment=environment,
+                environment=effective_environment,
             )
             if returncode != 0:
                 return False
@@ -1374,17 +1349,14 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             except json.JSONDecodeError:
                 return False
 
-        if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        if effective_environment.get("ANTHROPIC_API_KEY") or effective_environment.get(
+            "CLAUDE_CODE_OAUTH_TOKEN"
+        ):
             return await probe()
-        config_dir = Path(
-            environment.get("CLAUDE_CONFIG_DIR")
-            or os.environ.get("CLAUDE_CONFIG_DIR")
-            or (Path.home() / ".claude")
-        ).expanduser()
         watched = (
             config_dir / "settings.json",
             config_dir / ".claude.json",
-            Path.home() / ".claude.json",
+            *([Path.home() / ".claude.json"] if is_default else []),
         )
         return await cached_account_auth_probe("claude", executable, watched, probe)
 
@@ -1427,7 +1399,7 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             cmd,
             cwd=cwd,
             stdin_text=prompt,
-            env=dict(os.environ),
+            env=apply_harness_profile_environment("claude"),
             timeout_seconds=timeout_seconds,
         )
         if timed_out:
@@ -1475,13 +1447,26 @@ def mirror_claude_binding(
     profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
     native_candidates: list[Path] = []
     bound_link_present = False
-    if raw_link:
-        link_candidate = Path(raw_link)
-        native_candidates.append(link_candidate)
-        with suppress(OSError):
-            bound_link_present = (
-                link_candidate.is_file() or (link_candidate.parent / conversation_id).is_dir()
-            )
+    raw_previous = binding.get("previous_transcript_links")
+    all_links = [
+        raw_link,
+        *(
+            str(item).strip()
+            for item in (raw_previous if isinstance(raw_previous, list) else ())
+            if isinstance(item, str) and str(item).strip()
+        ),
+    ]
+    for link_str in all_links:
+        if not link_str:
+            continue
+        link_candidate = Path(link_str)
+        if link_candidate not in native_candidates:
+            native_candidates.append(link_candidate)
+        if link_str == raw_link:
+            with suppress(OSError):
+                bound_link_present = (
+                    link_candidate.is_file() or (link_candidate.parent / conversation_id).is_dir()
+                )
     if not bound_link_present:
         projects_root = profile_dir / "projects"
         if projects_root.is_dir():

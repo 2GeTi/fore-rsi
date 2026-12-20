@@ -621,11 +621,15 @@ class BaseAgent:
         self.base_workflow.publish_agent_states()
         try:
             with self.track_step_active_work():
+                turn_started_epoch = time.time()
+                turn_profile: str | None = None
                 while status == "not_submitted":
                     attempt_started = time.monotonic()
                     try:
                         with self.track_turn_active_work():
                             if not sent_this_attempt:
+                                turn_started_epoch = time.time()
+                                prior_stamp = self.agent_runtime.launched_profile_stamp
                                 await self.send_message(
                                     active_prompt,
                                     expected_tool_calls=expected,
@@ -633,9 +637,18 @@ class BaseAgent:
                                 )
                                 dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
                                 sent_this_attempt = True
+                                stamp = self.agent_runtime.launched_profile_stamp
+                                turn_profile = stamp[0] if stamp is not None else None
+                                if stamp != prior_stamp:
+                                    turn_started_epoch = time.time()
                             await self.wait_for_settle()
                         dispatched_inbox_for_overflow.clear()
                         self.model_verified = True
+                        self.agent_scheduler.record_turn_quota_healthy(
+                            self,
+                            turn_started_at=turn_started_epoch,
+                            profile_id=turn_profile,
+                        )
                         self.base_workflow.set_harness_auth_required(
                             self.agent_runtime.harness_name, False
                         )
@@ -840,16 +853,29 @@ class BaseAgent:
         self.base_workflow.publish_agent_states()
         try:
             with self.track_step_active_work():
+                turn_started_epoch = time.time()
+                turn_profile: str | None = None
                 while True:
                     try:
                         with self.track_turn_active_work():
                             if not sent_this_attempt:
+                                turn_started_epoch = time.time()
+                                prior_stamp = self.agent_runtime.launched_profile_stamp
                                 await self.send_message(active_prompt)
                                 dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
                                 sent_this_attempt = True
+                                stamp = self.agent_runtime.launched_profile_stamp
+                                turn_profile = stamp[0] if stamp is not None else None
+                                if stamp != prior_stamp:
+                                    turn_started_epoch = time.time()
                             await self.wait_for_settle()
                         dispatched_inbox_for_overflow.clear()
                         self.model_verified = True
+                        self.agent_scheduler.record_turn_quota_healthy(
+                            self,
+                            turn_started_at=turn_started_epoch,
+                            profile_id=turn_profile,
+                        )
                         self.base_workflow.set_harness_auth_required(
                             self.agent_runtime.harness_name, False
                         )
@@ -1506,20 +1532,32 @@ class BaseAgent:
         return reset
 
     async def refresh_tools_if_needed(self) -> bool:
-        """Reconnect the live CLI in place when MCP tools or runtime config changed, preserving conversation history."""
+        """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""
+        self.agent_runtime.sync_profile_reload_if_needed()
+        profile_reload_pending = self.agent_runtime.profile_reload_pending
         config_restart_pending = self.agent_runtime.config_restart_pending
-        if not self.pending_tool_refresh and not config_restart_pending:
+        if (
+            not self.pending_tool_refresh
+            and not config_restart_pending
+            and not profile_reload_pending
+        ):
             return False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
-            or self.agent_runtime.is_entry_pane
             or self.agent_runtime.closed
             or self.agent_runtime.dormant
         ):
             self.pending_tool_refresh = False
             if self.agent_runtime.dormant or self.agent_runtime.closed:
-                self.agent_runtime.config_restart_pending = False
+                self.agent_runtime.acknowledge_profile_reload()
             return False
+        if self.agent_runtime.is_entry_pane:
+            if not profile_reload_pending:
+                self.pending_tool_refresh = False
+                self.agent_runtime.config_restart_pending = False
+                return False
+            if self.agent_runtime.turn_active:
+                return False
         if (
             config_restart_pending
             and not self.pending_tool_refresh
@@ -1528,12 +1566,19 @@ class BaseAgent:
             # Respect each runtime's own idle-boundary guard (`is_healthy()` checks no in-flight turn).
             return False
         self.pending_tool_refresh = False
-        if not self.agent_runtime.has_saved_conversation():
+        allow_fresh_idle = profile_reload_pending and not self.agent_runtime.turn_active
+        if (
+            not allow_fresh_idle
+            and not self.agent_runtime.has_saved_conversation()
+            and self.agent_runtime.last_prompt_accepted
+        ):
+            if profile_reload_pending:
+                self.agent_runtime.acknowledge_profile_reload()
             return False
         with suppress(*TURN_RUNTIME_EXCEPTIONS):
             reconnected = await self.agent_runtime.reconnect(initial_state=self.state.value)
             if reconnected:
-                self.agent_runtime.config_restart_pending = False
+                self.agent_runtime.acknowledge_profile_reload()
                 logger.info(
                     "{} reconnected in place to apply updated tools or runtime config while preserving conversation",
                     self.get_full_name(),

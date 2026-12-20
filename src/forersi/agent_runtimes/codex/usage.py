@@ -355,6 +355,7 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
         CodexThread,
         find_mirrored_codex_rollouts,
         open_thread_index,
+        resolve_recorded_codex_home,
     )
 
     try:
@@ -373,7 +374,7 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
         ).fetchone()
         if row is not None and row[0] == saved_thread_id:
             thread_id, codex_home, sqlite_home, log_dir = row
-            home = Path(codex_home)
+            home = resolve_recorded_codex_home(codex_home, sqlite_home)
             native_rollouts = [
                 rollout
                 for rollout in CodexThread(

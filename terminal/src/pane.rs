@@ -138,6 +138,7 @@ fn apply_pane_terminal_env(cmd: &mut CommandBuilder) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PaneLaunchEnv {
     extra: Vec<(String, String)>,
+    unset: Vec<String>,
     identity: PaneLaunchIdentity,
 }
 
@@ -157,8 +158,14 @@ impl PaneLaunchEnv {
     pub(crate) fn from_extra(extra: Vec<(String, String)>) -> Self {
         Self {
             extra,
+            unset: Vec::new(),
             identity: PaneLaunchIdentity::Inherit,
         }
+    }
+
+    pub(crate) fn with_unset(mut self, unset: Vec<String>) -> Self {
+        self.unset = unset;
+        self
     }
 
     pub(crate) fn with_identity(
@@ -194,6 +201,9 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_MESSAGING_TOKEN",
     ] {
+        cmd.env_remove(key);
+    }
+    for key in &launch_env.unset {
         cmd.env_remove(key);
     }
     for (key, value) in &launch_env.extra {
@@ -4502,6 +4512,19 @@ mod tests {
         for (key, value) in extra {
             assert_eq!(cmd.get_env(key), Some(OsStr::new(&value)));
         }
+    }
+
+    #[test]
+    fn pane_launch_env_unsets_requested_ambient_keys() {
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env("ANTHROPIC_API_KEY", "sk-ambient");
+        cmd.env("CLAUDE_CONFIG_DIR", "/stale/profile");
+        let launch_env = PaneLaunchEnv::from_extra(vec![("SAFE_VAR".into(), "1".into())])
+            .with_unset(vec!["ANTHROPIC_API_KEY".into(), "CLAUDE_CONFIG_DIR".into()]);
+        apply_pane_launch_env(&mut cmd, &launch_env);
+        assert_eq!(cmd.get_env("ANTHROPIC_API_KEY"), None);
+        assert_eq!(cmd.get_env("CLAUDE_CONFIG_DIR"), None);
+        assert_eq!(cmd.get_env("SAFE_VAR"), Some(OsStr::new("1")));
     }
 
     #[tokio::test]

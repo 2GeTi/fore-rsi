@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from forersi.agent_runtimes.account_profiles import active_account_profile_stamp
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -78,6 +79,10 @@ class AgentRuntime(ABC):
     harness_name: ClassVar[str]
     supports_ephemeral_subagent: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
+    launched_profile_stamp: tuple[str, int, int] | None = None
+    profile_reload_pending: bool = False
+    turn_in_progress: bool = False
+    pending_delivery: MessageDeliveryMode | None = None
 
     def __init__(
         self,
@@ -146,7 +151,11 @@ class AgentRuntime(ABC):
         self.last_headless_preview_at = 0.0
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
+        self.launched_profile_stamp: tuple[str, int, int] | None = active_account_profile_stamp(
+            self.harness_name
+        )
         self.config_restart_pending = False
+        self.profile_reload_pending = False
 
     def bind_terminal_scope(
         self,
@@ -263,7 +272,7 @@ class AgentRuntime(ABC):
                 self.dormant = True
                 self.headless_active = False
                 self.failed_pane_id = None
-                self.config_restart_pending = False
+                self.acknowledge_profile_reload()
                 return
             except BaseException:
                 await self.rollback_failed_start()
@@ -320,6 +329,7 @@ class AgentRuntime(ABC):
             self.dormant = False
             self.headless_active = False
             self.failed_pane_id = None
+            self.acknowledge_profile_reload()
             get_pane_activation_manager(self.terminal_session_name).register(self)
         except BaseException:
             await self.rollback_failed_start()
@@ -445,13 +455,20 @@ class AgentRuntime(ABC):
                 )
             raise
         self.failed_pane_id = None
+        self.acknowledge_profile_reload()
         if promoted_entry and self.on_entry_pane_activated is not None:
             self.on_entry_pane_activated()
         get_pane_activation_manager(self.terminal_session_name).register(self)
 
     async def activate_for_viewer(self) -> None:
         """Wake the entry Coordinator CLI on focus, or refresh a background member's transcript pane."""
-        if self.closed or self.workspace_id is None or self.has_live_pane_process():
+        if self.closed or self.workspace_id is None:
+            return
+        if self.has_live_pane_process():
+            if self.is_entry_pane:
+                self.sync_profile_reload_if_needed()
+                if self.profile_reload_pending and not self.turn_active:
+                    await self.reconnect(initial_state=self.current_pane_state)
             return
         async with self.lifecycle:
             if self.closed or self.workspace_id is None or self.has_live_pane_process():
@@ -575,6 +592,11 @@ class AgentRuntime(ABC):
     def has_pending_prompt(self) -> bool:
         """Keep notices with their dispatch until the runtime accepts or releases it."""
         return bool(self.queue) or self.pending_delivery is not None
+
+    @property
+    def turn_active(self) -> bool:
+        """Return whether a workflow or interactive operator turn is currently in flight."""
+        return self.turn_in_progress or self.has_pending_prompt
 
     @property
     def has_unsettled_steers(self) -> bool:
@@ -806,12 +828,33 @@ class AgentRuntime(ABC):
         """Return whether this member currently has an active persisted conversation to resume in place."""
         return self.has_saved_member(self.workflow_directory, self.workgroup_name, self.agent_name)
 
+    def sync_profile_reload_if_needed(self) -> bool:
+        """Flag `profile_reload_pending` in `<0.05ms` if the harness active account profile changed."""
+        current_stamp = active_account_profile_stamp(self.harness_name)
+        if self.launched_profile_stamp is None:
+            self.launched_profile_stamp = current_stamp
+            return self.profile_reload_pending
+        if current_stamp != self.launched_profile_stamp:
+            self.config_restart_pending = True
+            self.profile_reload_pending = True
+            return True
+        return self.profile_reload_pending
+
+    def acknowledge_profile_reload(self) -> None:
+        """Clear pending config/profile reload flags after starting or reconnecting onto active profile."""
+        self.launched_profile_stamp = active_account_profile_stamp(self.harness_name)
+        self.config_restart_pending = False
+        self.profile_reload_pending = False
+
     async def is_healthy(self) -> bool:
         """Return whether this member's terminal pane and control transport are still live."""
         if self.closed:
             return False
         if self.dormant or self.headless_active:
             return self.pane_id is not None or self.workspace_id == ""
+        self.sync_profile_reload_if_needed()
+        if self.profile_reload_pending and not self.turn_active:
+            return False
         try:
             return await self.get_agent() is not None
         except (OSError, subprocess.CalledProcessError, ValueError):
@@ -833,11 +876,29 @@ class AgentRuntime(ABC):
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot reconnect.")
+            allow_fresh_profile_reload = self.profile_reload_pending and not self.turn_active
             if self.workspace_id is None or (
-                self.last_prompt_accepted and not self.has_saved_conversation()
+                not allow_fresh_profile_reload
+                and self.last_prompt_accepted
+                and not self.has_saved_conversation()
             ):
                 return False
             was_dormant = self.dormant
+            target_dormant = (not self.is_entry_pane) or was_dormant
+            if self.pane_id is not None:
+                self.current_pane_state = initial_state
+                await self.tool_mcp_host.publish(
+                    self.tool_mcp,
+                    address_file=self.get_agent_file_path(".mcp-url"),
+                )
+                async with self.message_lock:
+                    await self.suspend_to_dormant_pane()
+                if target_dormant:
+                    self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                    self.acknowledge_profile_reload()
+                else:
+                    await self.attach_live_pane_runtime()
+                return True
             async with self.message_lock:
                 await self.release_runtime(fast=True)
             await self.open_runtime(
@@ -846,7 +907,7 @@ class AgentRuntime(ABC):
                 is_entry=self.is_entry_pane,
                 focus_pane=False,
                 system_prompt=self.system_prompt_text,
-                dormant=(not self.is_entry_pane) or was_dormant,
+                dormant=target_dormant,
             )
             return True
 
@@ -977,6 +1038,18 @@ class AgentRuntime(ABC):
         """
         ...
 
+    @classmethod
+    async def interactive_sign_in(
+        cls,
+        executable: Path,
+        *,
+        environment: dict[str, str],
+        model: str | None = None,
+    ) -> bool:
+        """Run interactive CLI sign-in scoped to `environment` and return whether auth succeeded."""
+        _ = (executable, environment, model)
+        return False
+
     async def open_conversation(self) -> None:
         """Prepare a fresh or resumed native conversation before launching the member's pane.
 
@@ -1047,8 +1120,8 @@ class AgentRuntime(ABC):
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
 
-    def launch_environment(self) -> Mapping[str, str]:
-        """Return extra environment variables persisted on this member's terminal pane.
+    def launch_environment(self) -> Mapping[str, str | None]:
+        """Return extra environment variables (`None` to unset) persisted on this member's terminal pane.
 
         Called by `get_pane()` when creating or ensuring the terminal pane.
         """
@@ -1429,7 +1502,7 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
             self.dormant = False
             self.headless_active = False
-            self.config_restart_pending = False
+            self.acknowledge_profile_reload()
         finally:
             await self.tool_mcp_host.unpublish(self.tool_mcp)
 

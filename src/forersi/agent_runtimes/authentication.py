@@ -15,27 +15,37 @@ from pathlib import Path
 
 from forersi.agent_runtimes.account_profiles import (
     AUTH_PROBE_CACHE_FILENAME,
+    HARNESS_DIR_ENV_VAR,
+    ISOLATED_PROFILE_HARNESSES,
+    PROFILE_METADATA_FILENAME,
+    SIGNED_OUT_PROFILE_ID,
+    active_account_profile_id,
+    apply_harness_profile_environment,
+    clear_profile_quota_exhaustion,
+    default_harness_config_dir,
+    finalize_staged_account_profile,
     inspect_local_harness_account,
+    prepare_staged_login_directory,
     read_json_dict,
+    run_claude_isolated_logout,
 )
+from forersi.agent_runtimes.account_profiles.provisioning import write_active_profile_marker
 from forersi.config import CanonicalHarness, user_state_dir
-from forersi.utils.paths import write_private_text
+from forersi.utils.paths import remove_directory_tree, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
-    "AUTH_PROBE_CACHE_TTL_SECONDS",
     "CANCELLED_SIGN_IN",
     "STANDBY_HARNESS_MODELS",
     "cached_account_auth_probe",
     "has_fast_local_harness_credentials",
     "prompt_login_choice",
     "prompt_secret",
-    "read_auth_probe_cache",
     "run_auth_probe",
     "run_interactive_login",
-    "stat_mtime_ns",
-    "write_auth_probe_cache",
+    "run_isolated_or_default_sign_in",
 ]
 
 CANCELLED_SIGN_IN = "forersi: Sign-in was not completed; session was not started."
@@ -68,7 +78,7 @@ async def cached_account_auth_probe(
     watched_mtimes = {str(path): stat_mtime_ns(path) for path in resolved_watched}
     cache_key = f"{harness}:{resolved_exec}"
     cache_file = user_state_dir() / AUTH_PROBE_CACHE_FILENAME
-    entries = read_auth_probe_cache(cache_file)
+    entries = read_json_dict(cache_file)
     now = time.time()
     cached = entries.get(cache_key)
     if (
@@ -106,7 +116,11 @@ async def run_auth_probe(
     session. Detaches `stdin` (`DEVNULL`) so an unauthenticated CLI cannot hang waiting for input,
     and terminates and reaps the child process if `timeout_seconds` expires or the task is cancelled.
     """
-    merged_environment = None if environment is None else {**os.environ, **environment}
+    merged_environment = (
+        None
+        if environment is None
+        else (dict(environment) if "PATH" in environment else {**os.environ, **environment})
+    )
     process = await asyncio.create_subprocess_exec(
         *command,
         env=merged_environment,
@@ -144,7 +158,11 @@ async def run_interactive_login(
     missing credentials. Inherits the foreground TTY unless `stdin_text` supplies a one-shot secret
     over a pipe (e.g., `codex login --with-api-key`), and terminates the subprocess on cancellation.
     """
-    merged_environment = None if environment is None else {**os.environ, **environment}
+    merged_environment = (
+        None
+        if environment is None
+        else (dict(environment) if "PATH" in environment else {**os.environ, **environment})
+    )
     process = await asyncio.create_subprocess_exec(
         *command,
         env=merged_environment,
@@ -168,29 +186,30 @@ async def run_interactive_login(
             (user_state_dir() / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
 
 
-async def prompt_login_choice(heading: str, options: Sequence[str]) -> int:
-    """Display a numbered authentication menu on `stderr` and return the zero-based selection.
-
-    Called by `ensure_authenticated` in Codex, Claude Code, and Antigravity runtimes. Pressing
-    Enter selects option `1` (`0`); `EOF` or `Ctrl+C` aborts session startup cleanly via
-    `SystemExit(CANCELLED_SIGN_IN)`.
-    """
+async def prompt_login_choice(
+    heading: str,
+    options: Sequence[str],
+    *,
+    default_index: int = 0,
+) -> int:
+    """Display a numbered authentication menu on `stderr` and return the zero-based selection."""
     if not options:
         raise ValueError("At least one login option is required.")
+    default_choice = max(0, min(default_index, len(options) - 1))
     print(heading, file=sys.stderr)
     for index, label in enumerate(options, start=1):
         print(f"  {index}. {label}", file=sys.stderr)
 
     def read_selection() -> int:
         while True:
-            sys.stderr.write(f"Select 1-{len(options)} [1]: ")
+            sys.stderr.write(f"Select 1-{len(options)} [{default_choice + 1}]: ")
             sys.stderr.flush()
             answer = sys.stdin.readline()
             if not answer:
                 raise EOFError
             stripped = answer.strip()
             if not stripped:
-                return 0
+                return default_choice
             if stripped.isdigit() and 1 <= (choice := int(stripped)) <= len(options):
                 return choice - 1
             print(f"Enter a number from 1 to {len(options)}.", file=sys.stderr)
@@ -226,11 +245,6 @@ def stat_mtime_ns(path: Path) -> int:
         return -1
 
 
-def read_auth_probe_cache(cache_file: Path) -> dict[str, object]:
-    """Read `auth_probe_cache.json`, returning an empty dict when absent or malformed."""
-    return read_json_dict(cache_file)
-
-
 def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
     """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
     with suppress(OSError):
@@ -241,3 +255,52 @@ def has_fast_local_harness_credentials(harness_key: str) -> tuple[bool, bool]:
     """Return `(cli_installed, has_local_credentials)` in `<3ms` without spawning subprocesses."""
     snapshot = inspect_local_harness_account(harness_key)
     return (snapshot.cli_installed, snapshot.signed_in)
+
+
+async def run_isolated_or_default_sign_in(
+    harness_key: str,
+    sign_in_fn: Callable[[dict[str, str]], Awaitable[bool]],
+    *,
+    force_staged: bool = False,
+) -> bool:
+    """Run `sign_in_fn(child_env)` inside a staged isolated dir or `default`, promoting on success."""
+    harness_name = normalize_budget_harness_key(harness_key)
+    use_staged = harness_name in ISOLATED_PROFILE_HARNESSES and (
+        force_staged
+        or active_account_profile_id(harness_name) == SIGNED_OUT_PROFILE_ID
+        or inspect_local_harness_account(harness_name, profile_id="default").signed_in
+    )
+    staging_dir: Path | None = None
+    try:
+        if use_staged:
+            staging_dir = prepare_staged_login_directory(harness_name)
+            child_env = apply_harness_profile_environment(
+                harness_name, profile_id=SIGNED_OUT_PROFILE_ID
+            )
+            child_env[HARNESS_DIR_ENV_VAR[harness_name]] = str(staging_dir)
+        else:
+            child_env = apply_harness_profile_environment(harness_name, profile_id="default")
+            if harness_name in HARNESS_DIR_ENV_VAR and harness_name != "claude":
+                default_harness_config_dir(harness_name).mkdir(
+                    mode=0o700, parents=True, exist_ok=True
+                )
+        if not await sign_in_fn(child_env):
+            return False
+        if staging_dir is not None:
+            return finalize_staged_account_profile(harness_name, staging_dir) is not None
+        clear_profile_quota_exhaustion(harness_name, "default")
+        write_active_profile_marker(harness_name, "default")
+        return True
+    finally:
+        state_dir = user_state_dir()
+        for name in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
+            with suppress(OSError):
+                (state_dir / name).unlink(missing_ok=True)
+        if (
+            staging_dir is not None
+            and staging_dir.exists()
+            and not (staging_dir / PROFILE_METADATA_FILENAME).is_file()
+        ):
+            if harness_name == "claude":
+                run_claude_isolated_logout(staging_dir)
+            remove_directory_tree(staging_dir, ignore_errors=True)

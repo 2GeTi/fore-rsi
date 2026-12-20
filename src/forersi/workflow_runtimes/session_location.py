@@ -763,13 +763,18 @@ def is_remote_ssh_mirror_directory(
     record: Mapping[str, object] | None = None,
 ) -> bool:
     """Return whether `session_directory` is a local `--ssh` mirror record (`remote_ssh_target` set)."""
+    resolved = session_directory.expanduser().resolve()
     effective_record = (
-        record
-        if record is not None
-        else (read_session_workflow_record(session_directory.expanduser().resolve()) or {})
+        record if record is not None else (read_session_workflow_record(resolved) or {})
     )
     raw_target = effective_record.get("remote_ssh_target")
-    return isinstance(raw_target, str) and bool(raw_target.strip())
+    if isinstance(raw_target, str) and bool(raw_target.strip()):
+        return True
+    if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        parent_record = read_session_workflow_record(resolved.parent.parent) or {}
+        parent_target = parent_record.get("remote_ssh_target")
+        return isinstance(parent_target, str) and bool(parent_target.strip())
+    return False
 
 
 def detect_unmarked_subworkflows_relocation(runtime_dir: Path, session_root: Path) -> bool:

@@ -269,13 +269,16 @@ impl Workspace {
         render_dirty: Arc<RenderSignal>,
         argv: Option<&[String]>,
         extra_env: Vec<(String, String)>,
+        unset_env: Vec<String>,
     ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
         let id = generate_workspace_id();
-        let launch_env = PaneLaunchEnv::from_extra(extra_env).with_identity(
-            id.clone(),
-            public_tab_id_for_number(&id, 1),
-            public_pane_id_for_number(&id, 1),
-        );
+        let launch_env = PaneLaunchEnv::from_extra(extra_env)
+            .with_unset(unset_env)
+            .with_identity(
+                id.clone(),
+                public_tab_id_for_number(&id, 1),
+                public_pane_id_for_number(&id, 1),
+            );
         let (tab, terminal, runtime) = if let Some(argv) = argv {
             Tab::new_argv_command(
                 1,
@@ -434,6 +437,7 @@ impl Workspace {
             shell_config,
             None,
             extra_env,
+            Vec::new(),
         )
     }
 
@@ -458,9 +462,11 @@ impl Workspace {
             crate::pane::PaneShellConfig::new("", crate::config::ShellModeConfig::NonLogin),
             Some(argv),
             extra_env,
+            Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_tab_with_runtime(
         &mut self,
         rows: u16,
@@ -472,11 +478,14 @@ impl Workspace {
         shell_config: crate::pane::PaneShellConfig<'_>,
         argv: Option<&[String]>,
         extra_env: Vec<(String, String)>,
+        unset_env: Vec<String>,
     ) -> std::io::Result<(usize, TerminalState, TerminalRuntime)> {
         let number = self.next_public_tab_number;
         self.next_public_tab_number += 1;
         let pane_number = self.next_public_pane_number;
-        let launch_env = self.launch_env_for_new_pane(number, pane_number, extra_env);
+        let launch_env = self
+            .launch_env_for_new_pane(number, pane_number, extra_env)
+            .with_unset(unset_env);
         let events = self
             .active_tab()
             .map(|tab| tab.events.clone())

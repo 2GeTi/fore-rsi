@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from forersi.agent_runtimes.account_profiles import extract_quota_reset_hint
 from forersi.agent_runtimes.saved_transcript import normalize_model_and_effort
 from forersi.agent_runtimes.usage_store import infer_role_name
 from forersi.config import UiLanguage
@@ -33,14 +34,11 @@ from forersi.workflow_runtimes.exploration_pool import (
 )
 from forersi.workflow_runtimes.quota_recovery import (
     AUTH_STOP_KEYWORDS,
-    DEFAULT_QUOTA_FALLBACK_RESET_SECONDS,
     QUOTA_AUTO_RESUME_GRACE_SECONDS,
-    QUOTA_RESET_ETA_RE,
     ROLLING_QUOTA_KEYWORDS,
-    compact_reset_eta,
     format_compact_eta_seconds,
+    inspect_paused_session_quota_state,
     parse_quota_stop_actor_and_model,
-    parse_reset_eta_seconds,
 )
 
 __all__ = [
@@ -888,6 +886,7 @@ def summarize_pause_reason(
     paused_at_epoch: float | None = None,
     now_epoch: float | None = None,
     auto_resume_enabled: bool = False,
+    session_directory: Path | None = None,
 ) -> PauseDiagnostic | None:
     """Classify and localize why a session is currently paused, stopped, or failed."""
     if state_value in (None, "running", "unknown"):
@@ -934,39 +933,58 @@ def summarize_pause_reason(
 
     if "per-harness budget reached" in lower or any(kw in lower for kw in ROLLING_QUOTA_KEYWORDS):
         member, model = parse_quota_stop_actor_and_model(raw)
-        eta_m = QUOTA_RESET_ETA_RE.search(raw)
-        raw_eta_str = eta_m.group(1) if eta_m else ""
-        init_eta_secs = parse_reset_eta_seconds(raw_eta_str) if raw_eta_str else None
         reset_due = False
         auto_resume_ready = False
         is_user_harness_cap = "per-harness budget reached" in lower
-        effective_eta_secs = (
-            init_eta_secs
-            if init_eta_secs is not None
-            else (
-                DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
-                if (
-                    paused_at_epoch is not None
-                    and paused_at_epoch > 0.0
-                    and not is_user_harness_cap
-                )
-                else None
+        current_epoch = time.time() if now_epoch is None else now_epoch
+        deterministic_reset: float | None = None
+        switched_ready = False
+        if not is_user_harness_cap and paused_at_epoch is not None and paused_at_epoch > 0.0:
+            _, deterministic_reset, switched_ready = inspect_paused_session_quota_state(
+                session_directory,
+                stop_reason=raw,
+                paused_at=paused_at_epoch,
+                now_epoch=current_epoch,
             )
-        )
-        if effective_eta_secs is not None and paused_at_epoch is not None and paused_at_epoch > 0.0:
-            now_ts = time.time() if now_epoch is None else now_epoch
-            elapsed = max(0.0, now_ts - paused_at_epoch)
-            rem_secs = effective_eta_secs - elapsed
-            if rem_secs <= 0.0:
+
+        if switched_ready:
+            if is_zh:
+                title = "备用账号已就绪"
+                short = "备用账号已就绪，可恢复运行"
+                detail = "当前后端已切换到可用账号，可直接恢复运行。"
+                toast = "已切换到可用账号，可从断点恢复运行。"
+            else:
+                title = "Healthy account active"
+                short = "Healthy account active; ready to resume"
+                detail = "Switched to a healthy account; ready to resume."
+                toast = "Healthy account active; ready to resume."
+            return PauseDiagnostic(
+                "quota",
+                "paused_quota_ready",
+                short,
+                title,
+                detail,
+                toast,
+                exhausted_model=model or None,
+                reset_eta=None,
+                quota_reset_due=True,
+                auto_resume_ready=auto_resume_enabled,
+            )
+
+        if deterministic_reset is not None:
+            remaining_seconds = deterministic_reset - current_epoch
+            if remaining_seconds <= 0.0:
                 reset_due = True
                 auto_resume_ready = (
-                    (-rem_secs) >= QUOTA_AUTO_RESUME_GRACE_SECONDS if auto_resume_enabled else False
+                    (-remaining_seconds) >= QUOTA_AUTO_RESUME_GRACE_SECONDS
+                    if auto_resume_enabled
+                    else False
                 )
                 eta = None
             else:
-                eta = format_compact_eta_seconds(rem_secs) if init_eta_secs is not None else None
+                eta = format_compact_eta_seconds(remaining_seconds)
         else:
-            eta = compact_reset_eta(raw_eta_str) if raw_eta_str else None
+            eta = None if is_user_harness_cap else extract_quota_reset_hint(raw, now=current_epoch)
 
         if reset_due:
             if is_zh:

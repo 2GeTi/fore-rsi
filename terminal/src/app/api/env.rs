@@ -32,6 +32,34 @@ pub(super) fn normalize_launch_env(
     Ok(normalized)
 }
 
+pub(super) fn normalize_unset_env(keys: Vec<String>) -> Result<Vec<String>, (String, String)> {
+    let mut normalized = Vec::with_capacity(keys.len());
+    for key in keys {
+        if key.is_empty() {
+            return Err((
+                "invalid_env".into(),
+                "unset_env key must not be empty".into(),
+            ));
+        }
+        if key.contains('=') {
+            return Err((
+                "invalid_env".into(),
+                format!("unset_env key {key} must not contain '='"),
+            ));
+        }
+        if key.contains('\0') {
+            return Err((
+                "invalid_env".into(),
+                "unset_env key must not contain NUL bytes".into(),
+            ));
+        }
+        normalized.push(key);
+    }
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

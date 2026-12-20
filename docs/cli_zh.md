@@ -166,6 +166,6 @@ forersi stop --ssh gpu-box --session sglang-opt
 | `<user_config_dir>/ui-language` | 记录 `Work progress` 界面语言偏好（`en` 或 `zh`） |
 | `<user_config_dir>/pricing.toml` | 自定义模型每百万 Token 美元计费覆盖配置 |
 | `<user_state_dir>/sessions.sqlite3` | 保存 `--session` 名称与本地目录的映射索引 |
-| `<user_state_dir>/account_profiles/` | 文件型凭据账号快照（`codex`、`pi`） |
-| `<user_state_dir>/subscription_quota/` | 5 分钟本地缓存的各后端额度快照（`<harness>.json`） |
+| `<user_state_dir>/account_profiles/` | 目录隔离多账号配置（`codex`、`claude`、`pi`）、`active.json` 标记与 `quota_state.json` 记录 |
+| `<user_state_dir>/subscription_quota/` | 5 分钟本地缓存的各后端额度快照（`<harness>.json` 与 `<harness>--<profile_id>.json`） |
 | `<user_state_dir>/remote_sessions/` | `--ssh` 前景连接同步的增量本地镜像 |

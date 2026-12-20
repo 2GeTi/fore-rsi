@@ -159,6 +159,19 @@ pub(crate) fn environment() -> Input<HashMap<String, String>> {
     .help("Set an environment variable for the launched process")
 }
 
+pub(crate) fn unset_environment() -> Input<Vec<String>> {
+    Input::<Vec<String>>::value("unset-env", "KEY", |slot, value| {
+        if value.is_empty() || value.contains('=') || value.contains('\0') {
+            return Err(
+                String::from("unset-env key must be nonempty and free of '=' or NUL").into(),
+            );
+        }
+        slot.push(value.to_owned());
+        Ok(())
+    })
+    .help("Remove an inherited environment variable from the launched process")
+}
+
 pub(crate) fn joined(name: &'static str, value: &'static str) -> Input<String> {
     Input::rest(name, value, 1, |slot, value| {
         *slot = value.to_owned();

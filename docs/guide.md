@@ -124,13 +124,6 @@ export FORERSI_CLAUDE_EXECUTABLE="$HOME/.local/bin/claude-work"
 forersi --session work --harness claude
 ```
 
-### Switch multiple accounts
-
-Focus `Work progress` and press `b`, or click `[⚙ Accounts & Budgets]` in the sidebar, to inspect signed-in accounts, usage windows, and budgets across all backends in use.
-
-- File-backed credentials (`codex`, `pi`): Click `[Save profile]` to snapshot a signed-in account under your local state directory, then switch between saved profiles in one click without repeating browser OAuth flows.
-- System-keyring credentials (`claude`, `agy`): Click `[Sign in]` or `[Switch]` to open the native login flow in place inside a temporary pane and return to `Work progress` automatically once authenticated.
-
 ### Context window and custom pricing
 
 Every team member defaults to a `500,000` token context window and compacts earlier conversation history at `80%` usage. You can change `context_window_tokens` and `auto_compact_percent` per task by instructing the Coordinator.
@@ -158,10 +151,12 @@ output = 2.19
 
 ForeRSI keeps session cost, model quota, and runtime state separate so you can pause, recover, extend limits, or move across machines without losing exploration history.
 
-### Check account quota
+### Manage multiple accounts and check quota
 
-In a running or resumable local session, focus `Work progress` and press `b`, or click `[⚙ Accounts & Budgets]` in the left sidebar, to view live quota alongside session spend (completed root sessions and `--ssh` mirrors skip local quota queries):
+In a running or resumable local session, focus `Work progress` and press `b`, or click `[⚙ Accounts & Budgets]` in the left sidebar, to manage accounts and view live quota alongside session spend (completed root sessions and `--ssh` mirrors skip local quota queries):
 
+- Directory-isolated profiles: On `codex` (`CODEX_HOME`), `claude` (`CLAUDE_CONFIG_DIR`), and `pi` (`PI_CODING_AGENT_DIR`), click `[+ Account]` to run native CLI sign-in inside an isolated directory without modifying global `~/.codex/auth.json`, `~/.claude`, or `~/.pi/agent/auth.json`. ForeRSI promotes and activates the profile only after sign-in succeeds, so pressing `Ctrl+C` leaves your active account unchanged, and `[Sign out]` detaches ForeRSI without deleting host default credentials. Running members and an idle Coordinator pick up account switches between turns while keeping conversation history.
+- Single-instance Antigravity (`agy`): Desktop login uses a single OS Keychain session; click `[Switch]` to run `agy acp --login` in place.
 - Subscription quota: Reads rolling remaining percentages and reset timestamps for `codex`, `claude`, and `agy` without touching session cost ledgers.
 - API balances: Displays live balances for `pi` when `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, or `MOONSHOT_API_KEY` is active in your standard configuration.
 - Refresh cadence: Quota readings cache locally for 5 minutes and never poll in the background when the modal is closed. Click `[↻ Refresh]` inside the modal for an immediate re-query.
@@ -173,7 +168,7 @@ While attached to the interactive workspace, the bottom of the left sidebar show
 When a session pauses on a time limit, token cap, USD cap, quota limit, or missing login, the top alert bar in `Work progress` offers one-click recovery:
 
 - Limit or login pause: Click `[+2h & Resume]`, `[+$200 & Resume]`, `[+500M & Resume]`, `[+$200/+500M & Resume]`, or `[Sign in / Switch]` to resolve the pause in one step, or press `b` to enter custom caps and per-harness failover budgets.
-- Rolling quota wait: Auto-resume stays off by default so ForeRSI does not wake and consume newly reset quota unexpectedly. Toggle `[○ Auto-resume]` in the alert bar, `Quota auto-resume` in `Accounts & Budgets`, or start with `--auto-resume-on-quota-reset` to wait until the reset window opens and resume from checkpoint automatically.
+- Account rotation and quota wait: When `codex`, `claude`, or `pi` hits a quota limit, ForeRSI records any deterministic reset timestamp reported by the error or provider quota query and rotates to the next healthy saved account on that backend before shifting slots to fallback models. Auto-resume stays off by default; toggle `[○ Auto-resume]` in the alert bar, `Quota auto-resume` in `Accounts & Budgets`, or start with `--auto-resume-on-quota-reset` to resume automatically once a provider-reported reset window opens, without inventing fallback timers when unreported.
 - Unexpected process exit: Enabled `--auto-resume-on-quota-reset` sessions also respawn active members from the latest checkpoint after unexpected host kills, excluding manual `[|| Pause]` and `forersi stop`.
 
 When you start an interactive local session from a desktop terminal without inline Kitty PNG graphics, ForeRSI automatically opens Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smoother mouse handling and inline charts. Set `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.

@@ -99,7 +99,7 @@ impl App {
         initial_cwd: PathBuf,
         focus: bool,
     ) -> std::io::Result<usize> {
-        self.create_workspace(initial_cwd, focus, None, Vec::new())
+        self.create_workspace(initial_cwd, focus, None, Vec::new(), Vec::new())
     }
 
     /// Open a workspace with the requested first process and register its root terminal on success.
@@ -109,6 +109,7 @@ impl App {
         focus: bool,
         root_argv: Option<&[String]>,
         extra_env: Vec<(String, String)>,
+        unset_env: Vec<String>,
     ) -> std::io::Result<usize> {
         let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
         let (ws, terminal, runtime) = Workspace::new(
@@ -124,6 +125,7 @@ impl App {
             self.render_dirty.clone(),
             root_argv,
             extra_env,
+            unset_env,
         )?;
         self.terminal_runtimes.insert(terminal.id.clone(), runtime);
         self.state.terminals.insert(terminal.id.clone(), terminal);

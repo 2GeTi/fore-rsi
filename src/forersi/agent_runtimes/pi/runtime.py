@@ -25,12 +25,17 @@ from starlette.responses import Response
 
 from forersi.agent_runtimes.account_profiles import (
     PI_AMBIENT_KEY_ENV_VARS,
+    apply_harness_profile_environment,
+    default_harness_config_dir,
+    harness_launch_environment_overrides,
     has_local_pi_credentials,
+    resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
     run_auth_probe,
     run_interactive_login,
+    run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
@@ -124,7 +129,7 @@ class PiAgentRuntime(AgentRuntime):
         """
         return await get_or_install_cli(
             cls.harness_name,
-            pi_agent_directory() / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
+            default_harness_config_dir("pi") / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
             "https://pi.dev/install.ps1" if os.name == "nt" else "https://pi.dev/install.sh",
         )
 
@@ -143,17 +148,30 @@ class PiAgentRuntime(AgentRuntime):
                                   +-- Yes --> run `pi auth login <provider> [--api-key]`
                                           --> re-verify `check_credentials` --> return or abort
         """
-        environment = (
-            {"PI_CODING_AGENT_DIR": str(pi_agent_directory())}
-            if os.environ.get("PI_CODING_AGENT_DIR")
-            else {}
-        )
+        environment = apply_harness_profile_environment("pi")
         ready, provider = await cls.check_credentials(
             executable, model=model, environment=environment
         )
         if ready:
             return
+        if not await run_isolated_or_default_sign_in(
+            "pi",
+            lambda env: cls.interactive_sign_in(
+                executable, environment=env, model=model, provider=provider
+            ),
+        ):
+            raise SystemExit(CANCELLED_SIGN_IN)
 
+    @classmethod
+    async def interactive_sign_in(
+        cls,
+        executable: Path,
+        *,
+        environment: dict[str, str],
+        model: str | None = None,
+        provider: str | None = None,
+    ) -> bool:
+        """Open Pi's `login.ts` provider picker and run `pi auth login` inside `environment`."""
         with TemporaryDirectory(prefix="forersi-pi-login-") as directory:
             choice_file = Path(directory) / "choice.json"
             selector_command = [
@@ -175,40 +193,34 @@ class PiAgentRuntime(AgentRuntime):
             if provider is not None:
                 selector_command.extend(["--forersi-login-provider", provider])
             if await run_interactive_login(selector_command, environment=environment) != 0:
-                raise SystemExit(CANCELLED_SIGN_IN)
+                return False
             if not choice_file.is_file():
                 if provider is not None:
-                    # Ambient-credential providers print setup instructions via `pi auth login`.
                     await run_interactive_login(
                         [str(executable), "auth", "login", provider],
                         environment=environment,
                     )
-                raise SystemExit(CANCELLED_SIGN_IN)
+                return False
             choice = json.loads(choice_file.read_bytes())
 
         login_command = [str(executable), "auth", "login", str(choice["provider"])]
         if choice.get("api_key"):
             login_command.append("--api-key")
         if await run_interactive_login(login_command, environment=environment) != 0:
-            raise SystemExit(CANCELLED_SIGN_IN)
+            return False
         ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
-        if not ready:
-            raise SystemExit(CANCELLED_SIGN_IN)
+        return ready
 
     @classmethod
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
         """Return non-interactively whether `pi` is installed and has configured credentials."""
         executable = find_installed_cli(
             cls.harness_name,
-            pi_agent_directory() / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
+            default_harness_config_dir("pi") / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
         )
         if executable is None:
             return False
-        environment = (
-            {"PI_CODING_AGENT_DIR": str(pi_agent_directory())}
-            if os.environ.get("PI_CODING_AGENT_DIR")
-            else {}
-        )
+        environment = apply_harness_profile_environment("pi")
         try:
             ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
             return ready
@@ -260,7 +272,9 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--mode", "rpc"])
         else:
             # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
-            hook = pi_agent_directory() / "extensions" / "herdr-agent-state.ts"
+            hook = (
+                resolve_profile_config_dir("pi").resolve() / "extensions" / "herdr-agent-state.ts"
+            )
             if not hook.is_file():
                 hook = terminal_executable().with_name(hook.name)
             launch_arguments.extend(["--extension", str(hook)])
@@ -279,6 +293,7 @@ class PiAgentRuntime(AgentRuntime):
             write_private_text(instructions, system_prompt)
         if instructions.is_file():
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
+        self.acknowledge_profile_reload()
         return [str(executable), *launch_arguments, *self.tool_mcp_args()]
 
     async def open_headless_turn(self) -> bool:
@@ -293,7 +308,9 @@ class PiAgentRuntime(AgentRuntime):
             system_prompt=self.effective_system_prompt(),
             headless=True,
         )
-        environment = {**os.environ, **self.launch_environment()}
+        environment = apply_harness_profile_environment(
+            "pi", extra_overrides=self.launch_environment()
+        )
         self.headless_process, self.headless_job = await spawn_headless_tree(
             command,
             cwd=Path.cwd(),
@@ -372,17 +389,18 @@ class PiAgentRuntime(AgentRuntime):
             return archived
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""
+        """Rewrite `.instructions.md` and schedule reconnect when `max_subagents` or active profile changes."""
+        self.sync_profile_reload_if_needed()
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
 
-    def launch_environment(self) -> dict[str, str]:
-        """Expose `PI_CODING_AGENT_DIR` and allow interactive trust prompts only on the entry pane."""
-        environment = {"FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0"}
-        if os.environ.get("PI_CODING_AGENT_DIR"):
-            environment["PI_CODING_AGENT_DIR"] = str(pi_agent_directory())
-        return environment
+    def launch_environment(self) -> dict[str, str | None]:
+        """Expose `PI_CODING_AGENT_DIR`, unset ambient keys on isolated profiles, and set entry flag."""
+        return {
+            **harness_launch_environment_overrides("pi"),
+            "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
+        }
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
         """Wait for Pi's `ipc.ts` socket and `herdr-agent-state.ts` session report to agree.
@@ -451,6 +469,13 @@ class PiAgentRuntime(AgentRuntime):
                 self.pending_settled_seq = response.json()["after"]
                 if mode == "queue":
                     self.last_prompt_accepted = True
+
+    @property
+    def turn_active(self) -> bool:
+        """Return whether a Pi turn is currently preparing, in flight, or queued."""
+        return (
+            self.turn_in_progress or self.pending_settled_seq is not None or self.has_pending_prompt
+        )
 
     async def wait_for_settle(self) -> None:
         """Wait until `ipc.ts` reports that all turns up to `pending_settled_seq` have settled.
@@ -570,6 +595,9 @@ class PiAgentRuntime(AgentRuntime):
         """Return whether the Pi pane (or headless RPC daemon) and its `ipc.ts` `/state` are live."""
         if self.dormant:
             return await super().is_healthy()
+        self.sync_profile_reload_if_needed()
+        if self.config_restart_pending and not self.turn_active:
+            return False
         if self.ipc_endpoint is None or not await super().is_healthy():
             return False
         if self.headless_active and (
@@ -802,7 +830,11 @@ class PiAgentRuntime(AgentRuntime):
             cmd.extend(["--thinking", effort])
         cmd.extend(["--", prompt])
         stdout, stderr, code, timed_out = await run_headless_cli(
-            cmd, cwd=cwd, stdin_text=None, timeout_seconds=timeout_seconds
+            cmd,
+            cwd=cwd,
+            stdin_text=None,
+            env=apply_harness_profile_environment("pi"),
+            timeout_seconds=timeout_seconds,
         )
         parsed = parse_pi_ephemeral_jsonl(stdout, fallback_model=model)
         if timed_out:
@@ -889,10 +921,3 @@ class IpcEndpoint(TypedDict):
     socket_dir: NotRequired[str]
     socket_path: NotRequired[str]
     port: NotRequired[int]
-
-
-def pi_agent_directory() -> Path:
-    """Return Pi's active profile directory (`$PI_CODING_AGENT_DIR` or `~/.pi/agent`)."""
-    if override := os.environ.get("PI_CODING_AGENT_DIR"):
-        return Path(override).expanduser().absolute()
-    return Path.home() / ".pi" / "agent"

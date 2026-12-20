@@ -664,14 +664,26 @@ class AttachedCheckerSidecar:
             )
             await self.sync_exhaustion_to_parent(sub_wf, quota_err)
             async with self.pool_condition:
+                group = sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
                 if active_checker is not None:
                     self.busy_checkers.discard(active_checker)
+                    cfg = active_checker.agent_runtime.agent_config
+                    same_pair_retained = recovered and not sub_wf.agent_scheduler.is_pair_exhausted(
+                        canonical_harness_name(cfg.harness),
+                        cfg.model,
+                    )
                     if (
                         active_checker.state == AgentState.FAILED
                         or active_checker.agent_runtime.closed
                     ):
                         await active_checker.workgroup.discard_member(active_checker)
-                group = sub_wf.workgroups.workgroups_by_name.get(sub_wf.checker_workgroup_name)
+                    if (
+                        same_pair_retained
+                        and group is not None
+                        and active_checker.agent_name not in group.agents
+                        and active_checker.agent_name not in group.saved_member_names
+                    ):
+                        group.saved_member_names.append(active_checker.agent_name)
                 if group is not None and group.agents:
                     await prune_stale_idle_checkers(
                         sub_wf,
@@ -1051,5 +1063,5 @@ def agent_model_family(agent: BaseAgent | None) -> str | None:
     """Return the inferred vendor/model family of `agent`, or `None`."""
     if agent is None:
         return None
-    cfg = agent.agent_runtime.agent_config
-    return infer_model_family(canonical_harness_name(cfg.harness), cfg.model)
+    agent_config = agent.agent_runtime.agent_config
+    return infer_model_family(canonical_harness_name(agent_config.harness), agent_config.model)

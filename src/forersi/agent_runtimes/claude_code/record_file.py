@@ -23,26 +23,68 @@ __all__ = [
 def prepare_claude_session(member: Path, profile: Path) -> tuple[list[str], str]:
     """Prepare storage links and CLI session flags for a fresh or resumed Claude member.
 
-    Called by `ClaudeCodeAgentRuntime.build_launch_command()`. Returns
-    `(cli_arguments, conversation_uuid)`.
+    Called by `ClaudeCodeAgentRuntime` before interactive or headless turns. Re-links
+    `<profile>/projects/<slug>/<uuid>.jsonl` across `CLAUDE_CONFIG_DIR` account switches while
+    recording prior symlink locations in `previous_transcript_links` so `claude --resume <uuid>`
+    preserves conversation history and `remove_workflow_storage` cleans every profile.
 
     Session mode selection:
         read or create `<member>.session`
+            +-- `native_profile != profile`         --> re-link `<new_profile>/projects/<slug>/<uuid>.jsonl`
             +-- `<conversation>.jsonl` already exists --> `--resume <uuid>`
             +-- brand-new member                      --> `--session-id <uuid>`
     """
     record = member.with_suffix(".session")
     directory = session_directory(member)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_profile = profile.expanduser().resolve()
+    binding: dict[str, object]
     try:
-        binding = json.loads(record.read_bytes())
+        loaded = json.loads(record.read_bytes())
+        binding = loaded if isinstance(loaded, dict) else {}
     except FileNotFoundError:
-        binding = {"id": str(uuid4()), "native_profile": str(profile)}
+        binding = {"id": str(uuid4()), "native_profile": str(resolved_profile)}
         write_private_text(record, json.dumps(binding))
 
-    conversation = str(UUID(binding["id"]))
+    conversation = str(UUID(str(binding["id"])))
+    old_profile = Path(str(binding["native_profile"])).expanduser().resolve()
+    if old_profile != resolved_profile:
+        if "transcript_link" not in binding:
+            old_projects = old_profile / "projects"
+            if old_projects.is_dir():
+                for candidate in sorted(old_projects.glob(f"*/{conversation}.jsonl")):
+                    if candidate.is_file() or candidate.is_symlink():
+                        bind_session_transcript(member, candidate)
+                        binding = json.loads(record.read_bytes())
+                        break
+        if "transcript_link" in binding:
+            old_link = Path(str(binding["transcript_link"]))
+            old_projects_root = (old_profile / "projects").resolve()
+            relative_transcript = (
+                old_link.parent.resolve().relative_to(old_projects_root) / old_link.name
+            )
+            new_native = resolved_profile / "projects" / relative_transcript
+            raw_previous = binding.get("previous_transcript_links")
+            previous_links = [
+                str(item)
+                for item in (raw_previous if isinstance(raw_previous, list) else [])
+                if isinstance(item, str) and item and Path(item) != new_native
+            ]
+            if str(old_link) not in previous_links and old_link != new_native:
+                previous_links.append(str(old_link))
+            if previous_links:
+                binding["previous_transcript_links"] = previous_links
+            else:
+                binding.pop("previous_transcript_links", None)
+            binding["native_profile"] = str(resolved_profile)
+            binding["transcript_link"] = str(new_native)
+            write_private_text(record, json.dumps(binding))
+        else:
+            binding["native_profile"] = str(resolved_profile)
+            write_private_text(record, json.dumps(binding))
+
     if "transcript_link" in binding:
-        bind_session_transcript(member, Path(binding["transcript_link"]))
+        bind_session_transcript(member, Path(str(binding["transcript_link"])))
 
     if (directory / f"{conversation}.jsonl").is_file():
         arguments = ["--resume", conversation]

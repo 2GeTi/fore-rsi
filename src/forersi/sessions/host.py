@@ -237,6 +237,11 @@ async def resume_existing_workflow(
             await terminal.prepare()
             return True
 
+        if not standby:
+            from forersi.workflow_runtimes.quota_recovery import activate_due_quota_profile
+
+            activate_due_quota_profile(session_dir)
+
         if session.get("standby_live") and standby:
             setup_logging(config.logging)
             await terminal.start_server()
@@ -569,6 +574,10 @@ async def run_interactive_host(
     )
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied_options)
     resume = mode in ("resume", "standby")
+    if mode == "resume":
+        from forersi.workflow_runtimes.quota_recovery import activate_due_quota_profile
+
+        activate_due_quota_profile(session_dir)
     if resume:
         if (saved_session := WorkflowRunner.read_workflow_session(session_dir)) is not None:
             saved_wd = saved_session.get("working_directory")

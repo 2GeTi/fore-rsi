@@ -44,6 +44,10 @@ impl App {
             Ok(env) => env,
             Err((code, message)) => return encode_error(id, &code, message),
         };
+        let unset_env = match super::env::normalize_unset_env(params.unset_env.clone()) {
+            Ok(keys) => keys,
+            Err((code, message)) => return encode_error(id, &code, message),
+        };
 
         // The key belongs to the terminal, so moving its pane does not change ownership.
         let mut found: Option<(usize, PaneId, crate::terminal::TerminalId)> = None;
@@ -122,6 +126,7 @@ impl App {
                     &terminal_id,
                     &params,
                     extra_env,
+                    unset_env,
                 ) {
                     return encode_error(id, "pane_ensure_failed", error.to_string());
                 }
@@ -164,7 +169,7 @@ impl App {
         } else {
             Some(self.workspace_creation_source().unwrap_or(0))
         };
-        match self.open_managed_pane(workspace, params, extra_env) {
+        match self.open_managed_pane(workspace, params, extra_env, unset_env) {
             Ok(mut pane) => {
                 pane.created = true;
                 encode_success(id, ResponseResult::PaneInfo { pane })
@@ -179,6 +184,7 @@ impl App {
         workspace: Option<usize>,
         params: PaneEnsureParams,
         extra_env: Vec<(String, String)>,
+        unset_env: Vec<String>,
     ) -> std::io::Result<PaneInfo> {
         let cwd: std::path::PathBuf = params.cwd.into();
         let (ws_idx, tab_idx) = if params.dormant {
@@ -216,6 +222,7 @@ impl App {
                         shell,
                         argv,
                         extra_env,
+                        unset_env,
                     )?;
                 self.terminal_runtimes.insert(terminal.id.clone(), runtime);
                 self.state.terminals.insert(terminal.id.clone(), terminal);
@@ -224,7 +231,10 @@ impl App {
                 self.schedule_session_save();
                 (ws_idx, tab_idx)
             } else {
-                (self.create_workspace(cwd, true, argv, extra_env)?, 0)
+                (
+                    self.create_workspace(cwd, true, argv, extra_env, unset_env)?,
+                    0,
+                )
             }
         };
 
@@ -258,11 +268,13 @@ impl App {
         terminal_id: &crate::terminal::TerminalId,
         params: &PaneEnsureParams,
         extra_env: Vec<(String, String)>,
+        unset_env: Vec<String>,
     ) -> std::io::Result<()> {
         let cwd: std::path::PathBuf = params.cwd.clone().into();
         let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
         let launch_env = self
             .pane_launch_env(ws_idx, pane_id, extra_env)
+            .map(|env| env.with_unset(unset_env))
             .ok_or_else(|| std::io::Error::other("dormant pane identity is unavailable"))?;
         let appearance = self.pane_host_terminal_appearance();
         let runtime = if !params.argv.is_empty() {

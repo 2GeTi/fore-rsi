@@ -306,6 +306,29 @@ class AntigravityAgentRuntime(AgentRuntime):
                     ):
                         raise SystemExit(CANCELLED_SIGN_IN)
 
+    @classmethod
+    async def interactive_sign_in(
+        cls,
+        executable: Path,
+        *,
+        environment: dict[str, str],
+        model: str | None = None,
+    ) -> bool:
+        """Run single-instance `agy acp --login` on the foreground TTY and warm `agy models`."""
+        _ = model
+        if (
+            await run_interactive_login(
+                [str(executable), "acp", "--login"], environment=environment
+            )
+            != 0
+        ):
+            return False
+        with suppress(Exception):
+            await run_auth_probe(
+                [str(executable), "models"], environment=environment, timeout_seconds=8.0
+            )
+        return True
+
     # -------------------------------------------------------------------------
     # Core member lifecycle (workspace preparation, dispatch, teardown)
     # -------------------------------------------------------------------------

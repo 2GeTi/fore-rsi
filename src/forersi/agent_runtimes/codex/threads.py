@@ -27,6 +27,7 @@ __all__ = [
     "member_thread_id",
     "open_thread_index",
     "register_subagent_thread",
+    "resolve_recorded_codex_home",
     "snapshot_codex_dir_tree_sig",
 ]
 
@@ -64,15 +65,22 @@ class CodexThread:
     sqlite_home: Path
     log_dir: str | None
 
-    def register(self, workflow: Path, record: Path) -> None:
+    def register(
+        self,
+        workflow: Path,
+        record: Path,
+        *,
+        replace_existing: bool = False,
+    ) -> None:
         """Record `(workflow, member) -> thread_id` in the user's SQLite index and `<member>.id`.
 
         Called by `CodexAgentRuntime.bind_conversation()` before attaching the TUI pane so
         `forersi delete` can locate and delete native threads even if startup fails afterward.
         """
+        statement = "INSERT OR REPLACE" if replace_existing else "INSERT"
         with open_thread_index() as index:
             index.execute(
-                "INSERT INTO codex_threads "
+                f"{statement} INTO codex_threads "
                 "(workflow, member, thread_id, codex_home, sqlite_home, log_dir) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -359,6 +367,12 @@ def register_subagent_thread(
         )
 
 
+def resolve_recorded_codex_home(codex_home: str, sqlite_home: str | None = None) -> Path:
+    """Return `Path(codex_home)`, falling back to `Path(sqlite_home)` when an isolated dir was deleted."""
+    home = Path(codex_home)
+    return home if home.is_dir() or not sqlite_home else Path(sqlite_home)
+
+
 def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
     """Return all historical, scoped, and active rollout files owned by `(workflow, record)`."""
     canonical_stem = record.name.split(".", 1)[0]
@@ -376,12 +390,13 @@ def member_record_files(workflow: Path, record: Path) -> tuple[Path, ...]:
             (str(workflow), exact_member, scoped_pattern),
         ).fetchall()
     ordered_pairs: list[tuple[str, Path]] = [
-        (thread_id, Path(codex_home)) for thread_id, codex_home, _, _ in history_rows
+        (thread_id, resolve_recorded_codex_home(codex_home, sqlite_home))
+        for thread_id, codex_home, sqlite_home, _ in history_rows
     ]
-    for member_col, thread_id, codex_home, _, _ in active_rows:
+    for member_col, thread_id, codex_home, sqlite_home, _ in active_rows:
         id_candidate = record.parent / str(member_col)
         if id_candidate.is_file() and id_candidate.read_text(encoding="utf-8").strip() == thread_id:
-            ordered_pairs.append((thread_id, Path(codex_home)))
+            ordered_pairs.append((thread_id, resolve_recorded_codex_home(codex_home, sqlite_home)))
     return resolve_ordered_home_rollouts(ordered_pairs)
 
 
@@ -396,7 +411,10 @@ def member_subagent_files(workflow: Path, record: Path) -> tuple[Path, ...]:
             "WHERE workflow = ? AND (member = ? OR member LIKE ?) ORDER BY rowid ASC",
             (str(workflow), exact_member, scoped_pattern),
         ).fetchall()
-    ordered_pairs = [(thread_id, Path(codex_home)) for thread_id, codex_home, _, _ in subagent_rows]
+    ordered_pairs = [
+        (thread_id, resolve_recorded_codex_home(codex_home, sqlite_home))
+        for thread_id, codex_home, sqlite_home, _ in subagent_rows
+    ]
     return resolve_ordered_home_rollouts(ordered_pairs)
 
 

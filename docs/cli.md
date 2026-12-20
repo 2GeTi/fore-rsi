@@ -166,6 +166,6 @@ Shared user-level files outside individual sessions live in standard OS location
 | `<user_config_dir>/ui-language` | Persisted `Work progress` interface language (`en` or `zh`) |
 | `<user_config_dir>/pricing.toml` | Custom per-1M-token USD overrides read before built-in pricing tables |
 | `<user_state_dir>/sessions.sqlite3` | Local index mapping `--session` names to canonical session directories |
-| `<user_state_dir>/account_profiles/` | Saved file-backed credential snapshots (`codex`, `pi`) |
-| `<user_state_dir>/subscription_quota/` | 5-minute cached quota window snapshots (`<harness>.json`) |
+| `<user_state_dir>/account_profiles/` | Directory-isolated account profiles (`codex`, `claude`, `pi`), `active.json` markers, and `quota_state.json` ledgers |
+| `<user_state_dir>/subscription_quota/` | 5-minute cached quota window snapshots (`<harness>.json` and `<harness>--<profile_id>.json`) |
 | `<user_state_dir>/remote_sessions/` | Local delta mirrors synced during `--ssh` sessions |

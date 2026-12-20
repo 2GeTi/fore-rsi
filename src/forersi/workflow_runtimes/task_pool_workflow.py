@@ -64,6 +64,7 @@ from forersi.workflow_runtimes.base_agent import (
     AgentState,
     BaseAgent,
     ExpectedToolCalls,
+    extract_quota_errors,
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -540,6 +541,10 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def activate_from_coordinator(self) -> None:
         """Promote a standby or awaiting-update workflow into live `RUNNING` execution."""
+        if self.standby or self.stop_reason:
+            from forersi.workflow_runtimes.quota_recovery import activate_due_quota_profile
+
+            activate_due_quota_profile(self.session_directory)
         self.operator_pause_reason = None
         self.stop_reason = None
         self.can_clear_task_stop = bool(self.subworkflow_reparse_task)
@@ -777,10 +782,15 @@ class TaskPoolWorkflow(BaseWorkflow):
             "user how they would like to proceed (do not call `resume_workflow` or `submit_task` "
             "until the user confirms their choice)."
         )
-        try:
-            await coordinator.run_unstructured_turn(prompt, step="resume_guidance")
-        except TURN_RUNTIME_EXCEPTIONS as error:
-            logger.warning("Coordinator resume greeting skipped after turn error: {}", error)
+        while not self.shutting_down:
+            try:
+                await coordinator.run_unstructured_turn(prompt, step="resume_guidance")
+                break
+            except TURN_RUNTIME_EXCEPTIONS as error:
+                if await coordinator.try_recover_coordinator_quota(error):
+                    continue
+                logger.warning("Coordinator resume greeting skipped after turn error: {}", error)
+                break
 
     def on_usage_updated(self, summary: SessionUsageSummary) -> None:
         """Enforce cumulative whole-task and per-harness `token_budget` / `cost_budget` caps."""
@@ -1291,26 +1301,53 @@ class BaseCoordinatorAgent(BaseAgent):
                 ),
             ]
         )
-        try:
-            submitted = await self.request_submission(
-                prompt,
-                self.parse_task_tools,
-                max_attempts=2,
-                retry_prompt=(
-                    f"Using the task declaration you already read at `{startup_task_file}`, call "
-                    "`submit_task` now without repeating prior reads."
-                ),
-            )
-        except BaseException as error:
-            if first_recoverable_fault(error) is not None:
-                self.workflow.shutting_down = True
-            raise
+        submitted = False
+        while not self.workflow.shutting_down:
+            try:
+                submitted = await self.request_submission(
+                    prompt,
+                    self.parse_task_tools,
+                    max_attempts=2,
+                    retry_prompt=(
+                        f"Using the task declaration you already read at `{startup_task_file}`, call "
+                        "`submit_task` now without repeating prior reads."
+                    ),
+                )
+                break
+            except BaseException as error:
+                if await self.try_recover_coordinator_quota(error):
+                    continue
+                if first_recoverable_fault(error) is not None:
+                    self.workflow.shutting_down = True
+                raise
         if not submitted:
             attempts = min(self.workflow_config.max_attempts, 2)
             raise RuntimeError(
                 f"{self.agent_name} did not submit {startup_task_file} after {attempts} attempts."
             )
         self.workflow.subworkflow_reparse_task = False
+
+    async def try_recover_coordinator_quota(self, error: BaseException) -> bool:
+        """Report Coordinator quota exhaustion and reconnect onto a rotated backup account when available."""
+        quota_errors = extract_quota_errors(error)
+        if not quota_errors or self.workflow.shutting_down:
+            return False
+        scheduler = self.workflow.agent_scheduler
+        agent_config = self.agent_runtime.agent_config
+        harness = canonical_harness_name(agent_config.harness)
+        await scheduler.report_quota_exhausted(self, reason=str(quota_errors[0]))
+        if scheduler.is_pair_exhausted(harness, agent_config.model):
+            return False
+        if self.state == AgentState.FAILED:
+            await self.set_state(self.idle_state)
+        reconnected = await self.refresh_tools_if_needed()
+        if (
+            not self.agent_runtime.dormant
+            and not self.agent_runtime.closed
+            and not self.agent_runtime.headless_active
+        ):
+            return reconnected and not self.agent_runtime.profile_reload_pending
+        return not self.agent_runtime.profile_reload_pending
 
 
 async def commit_coordinator_task_submission(
@@ -1613,44 +1650,12 @@ def sync_live_session_record_flags(
         stop_detached_recovery_helpers,
     )
 
-    record_path = (
-        WorkflowRunner.runtime_directory(workflow.session_directory)
-        / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    if record_path.is_file():
-        with suppress(OSError, ValueError):
-            original_stat = record_path.stat()
-            payload = json.loads(record_path.read_text(encoding="utf-8"))
-            if isinstance(payload, dict):
-                changed = False
-                if sync_auto_resume:
-                    if (
-                        payload.get("auto_resume_on_quota_reset")
-                        != workflow.config.auto_resume_on_quota_reset
-                    ):
-                        payload["auto_resume_on_quota_reset"] = (
-                            workflow.config.auto_resume_on_quota_reset
-                        )
-                        changed = True
-                    if (
-                        auto_resume_configured or workflow.config.auto_resume_on_quota_reset
-                    ) and not payload.get("auto_resume_configured"):
-                        payload["auto_resume_configured"] = True
-                        changed = True
-                if payload.get("elastic_slots") != workflow.config.elastic_slots:
-                    payload["elastic_slots"] = workflow.config.elastic_slots
-                    changed = True
-                if changed:
-                    preserve_mtime = str(payload.get("state") or "") != WorkflowState.RUNNING.value
-                    write_private_text(
-                        record_path,
-                        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-                    )
-                    if preserve_mtime:
-                        os.utime(
-                            record_path,
-                            ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
-                        )
+    updates: dict[str, object] = {"elastic_slots": workflow.config.elastic_slots}
+    if sync_auto_resume:
+        updates["auto_resume_on_quota_reset"] = workflow.config.auto_resume_on_quota_reset
+        if auto_resume_configured or workflow.config.auto_resume_on_quota_reset:
+            updates["auto_resume_configured"] = True
+    WorkflowRunner.update_session_record_fields(workflow.session_directory, updates)
     if sync_auto_resume:
         if workflow.config.auto_resume_on_quota_reset and not workflow.standby:
             spawn_detached_host_guardian(

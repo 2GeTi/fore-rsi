@@ -1917,7 +1917,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             target_usage = self.usage_summary
             target_state = self.workflow_state
             target_diag = self.current_pause_diagnostic()
-            target_notices = self.team_snapshot.quota_notices
+            target_notices = self.team_snapshot.quota_notices if self.show_live_progress else ()
         else:
             target_usage = collect_session_usage(active_target)
             workflow_record = WorkflowRunner.read_workflow_session(active_target) or {}
@@ -1934,6 +1934,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                 language=self.language,
                 paused_at_epoch=read_saved_paused_at_epoch(active_target),
                 auto_resume_enabled=self.effective_session_auto_resume(active_target),
+                session_directory=active_target,
             )
             target_notices = ()
         is_managed_target = any(
@@ -1958,11 +1959,13 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
     async def on_budget_modal_closed(self, outcome: BudgetModalOutcome | None) -> None:
         """Refresh budgets immediately after saving and optionally resume, switch session, or notify login."""
         if outcome is None:
+            self.show_session_status()
             return
         if outcome.switch_session_dir is not None:
             self.call_later(self.action_open_budget_settings, outcome.switch_session_dir)
             return
         if not outcome.saved:
+            self.show_session_status()
             if outcome.message:
                 self.notify(outcome.message, timeout=7.0)
             return
@@ -2079,6 +2082,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             language=self.language,
             paused_at_epoch=paused_at,
             auto_resume_enabled=self.effective_session_auto_resume(self.session_directory),
+            session_directory=self.session_directory,
         )
 
     def root_pause_diagnostic(self) -> PauseDiagnostic | None:
@@ -2098,6 +2102,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
             language=self.language,
             paused_at_epoch=paused_at,
             auto_resume_enabled=is_quota_auto_resume_enabled(self.root_session_directory),
+            session_directory=self.root_session_directory,
         )
 
     def resolve_pause_alerts(self) -> PauseAlertResolution:

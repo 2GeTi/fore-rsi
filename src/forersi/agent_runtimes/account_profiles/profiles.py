@@ -1,0 +1,426 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Account profile listing, failover selection, promotion, activation, deletion, and sign-out."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from pathlib import Path
+
+from forersi.config import user_state_dir
+from forersi.utils.paths import remove_directory_tree, write_private_text
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+
+from .inspection import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    LocalHarnessAccountSnapshot,
+    default_harness_config_dir,
+    inspect_antigravity_account,
+    inspect_profile_directory,
+    read_json_dict,
+    resolve_harness_cli_installed,
+)
+from .provisioning import (
+    PROFILE_METADATA_FILENAME,
+    active_account_profile_id,
+    is_promoted_profile_dir,
+    isolated_profiles_directory,
+    resolve_effective_profile_id,
+    resolve_profile_config_dir,
+    run_claude_isolated_logout,
+    sync_isolated_profile_links,
+    write_active_profile_marker,
+)
+from .quota_state import (
+    clear_profile_quota_exhaustion,
+    merge_exhausted_models,
+    models_match_quota_key,
+    profile_exhausted_models,
+)
+
+__all__ = [
+    "SavedAccountProfile",
+    "account_key",
+    "activate_account_profile",
+    "delete_account_profile",
+    "earliest_profile_quota_reset",
+    "finalize_staged_account_profile",
+    "inspect_local_harness_account",
+    "list_account_profiles",
+    "select_healthy_backup_profile",
+    "sign_out_active_profile",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class SavedAccountProfile:
+    """Metadata and quota state for one selectable account profile (`default` or isolated)."""
+
+    harness: str
+    profile_id: str
+    label: str
+    saved_at: float
+    is_active: bool = False
+    config_directory: Path | None = None
+    exhausted_models: tuple[tuple[str, float | None], ...] = ()
+
+
+def inspect_local_harness_account(
+    harness_key: str, *, profile_id: str | None = None, home: Path | None = None
+) -> LocalHarnessAccountSnapshot:
+    """Inspect CLI installation and credential state for `profile_id` (or active profile) in `<3ms`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized == "antigravity":
+        return inspect_antigravity_account(home=home, state_directory=user_state_dir())[0]
+    cli_installed = resolve_harness_cli_installed(normalized, home=home)
+    effective_id = resolve_effective_profile_id(normalized, profile_id, home)
+    if effective_id == SIGNED_OUT_PROFILE_ID:
+        return LocalHarnessAccountSnapshot(
+            normalized, cli_installed, False, False, False, "", SIGNED_OUT_PROFILE_ID
+        )
+    config_dir = resolve_profile_config_dir(normalized, effective_id, home=home)
+    info = inspect_profile_directory(
+        normalized, config_dir, is_default=(effective_id == "default"), home=home
+    )
+    signed_in = (cli_installed and info.signed_in) if normalized == "pi" else info.signed_in
+    metadata_label = str(
+        read_json_dict(config_dir / PROFILE_METADATA_FILENAME).get("label") or effective_id
+    ).strip()
+    label = info.identity or (metadata_label if effective_id != "default" and signed_in else "")
+    return LocalHarnessAccountSnapshot(
+        normalized,
+        cli_installed,
+        signed_in,
+        info.has_oauth,
+        info.has_api_key,
+        label if signed_in else "",
+        effective_id,
+    )
+
+
+def account_key(harness: str, *, profile_id: str | None = None, home: Path | None = None) -> str:
+    """Return a SHA-256 cache digest for the active or specified profile's OAuth credentials."""
+    normalized = normalize_budget_harness_key(harness)
+    if normalized == "antigravity":
+        seed = inspect_antigravity_account(home=home, state_directory=user_state_dir())[1]
+        return sha256(seed.encode()).hexdigest() if seed else ""
+    if normalized not in ("codex", "claude") or not resolve_harness_cli_installed(
+        normalized, home=home
+    ):
+        return ""
+    effective_id = resolve_effective_profile_id(normalized, profile_id, home)
+    if effective_id == SIGNED_OUT_PROFILE_ID:
+        return ""
+    config_dir = resolve_profile_config_dir(normalized, effective_id, home=home)
+    info = inspect_profile_directory(
+        normalized, config_dir, is_default=(effective_id == "default"), home=home
+    )
+    return sha256(info.quota_account_seed.encode()).hexdigest() if info.quota_account_seed else ""
+
+
+def list_account_profiles(
+    harness_key: str, *, home: Path | None = None, now: float | None = None
+) -> tuple[SavedAccountProfile, ...]:
+    """List deduplicated promoted profiles (`default` + promoted isolated profiles) for `harness_key`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ISOLATED_PROFILE_HARNESSES:
+        return ()
+    active_id = active_account_profile_id(normalized, home=home)
+    default_dir = default_harness_config_dir(normalized, home=home)
+    default_info = inspect_profile_directory(normalized, default_dir, is_default=True, home=home)
+
+    isolated: list[tuple[SavedAccountProfile, str]] = []
+    if (profiles_dir := isolated_profiles_directory(normalized)).is_dir():
+        for entry_dir in sorted(profiles_dir.iterdir()):
+            if (
+                not entry_dir.is_dir()
+                or entry_dir.name.startswith(".")
+                or not is_promoted_profile_dir(entry_dir)
+            ):
+                continue
+            resolved_entry = entry_dir.resolve()
+            info = inspect_profile_directory(
+                normalized, resolved_entry, is_default=False, home=home
+            )
+            if not info.signed_in:
+                continue
+            metadata = read_json_dict(resolved_entry / PROFILE_METADATA_FILENAME)
+            raw_saved = metadata.get("saved_at")
+            saved_at = (
+                float(raw_saved)
+                if isinstance(raw_saved, int | float) and not isinstance(raw_saved, bool)
+                else 0.0
+            )
+            label = str(metadata.get("label") or info.identity or entry_dir.name).strip()
+            exhausted = profile_exhausted_models(normalized, entry_dir.name, now=now)
+            profile = SavedAccountProfile(
+                normalized,
+                entry_dir.name,
+                label,
+                saved_at,
+                active_id == entry_dir.name,
+                resolved_entry,
+                exhausted,
+            )
+            isolated.append((profile, info.fingerprint))
+
+    results: list[SavedAccountProfile] = []
+    matching_profiles = [
+        profile
+        for profile, fingerprint in isolated
+        if default_info.fingerprint and fingerprint == default_info.fingerprint
+    ]
+    shared_exhaustion = merge_exhausted_models(
+        profile_exhausted_models(normalized, "default", now=now),
+        *(profile.exhausted_models for profile in matching_profiles),
+    )
+    duplicate_profile = matching_profiles[0] if matching_profiles else None
+    if default_info.signed_in and (duplicate_profile is None or active_id == "default"):
+        label = (
+            duplicate_profile.label
+            if duplicate_profile and duplicate_profile.label
+            else (default_info.identity or "default")
+        )
+        results.append(
+            SavedAccountProfile(
+                normalized,
+                "default",
+                label,
+                0.0,
+                active_id == "default",
+                default_dir,
+                shared_exhaustion,
+            )
+        )
+    for profile, fingerprint in isolated:
+        same_as_default = bool(default_info.fingerprint and fingerprint == default_info.fingerprint)
+        if not (active_id == "default" and default_info.signed_in and same_as_default):
+            results.append(
+                replace(profile, exhausted_models=shared_exhaustion) if same_as_default else profile
+            )
+    return tuple(results)
+
+
+def select_healthy_backup_profile(
+    harness_key: str,
+    *,
+    current_profile_id: str,
+    model: str | None = None,
+    candidate_models: Sequence[str | None] | None = None,
+    home: Path | None = None,
+    now: float | None = None,
+) -> SavedAccountProfile | None:
+    """Return the first signed-in backup profile on `harness_key` able to run at least one target model."""
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ISOLATED_PROFILE_HARNESSES:
+        return None
+    models_to_check = tuple(candidate_models) if candidate_models else (model,)
+    for candidate in list_account_profiles(normalized, home=home, now=now):
+        if candidate.profile_id != current_profile_id and any(
+            not any(models_match_quota_key(target, key) for key, _ in candidate.exhausted_models)
+            for target in models_to_check
+        ):
+            return candidate
+    return None
+
+
+def earliest_profile_quota_reset(
+    harness_key: str,
+    *,
+    model: str | None = None,
+    candidate_models: Sequence[str | None] | None = None,
+    max_exhausted_at: float | None = None,
+    home: Path | None = None,
+) -> tuple[str, float] | None:
+    """Return `(profile_id, earliest_resets_at)` across signed-in profiles unlocking a target model."""
+    normalized = normalize_budget_harness_key(harness_key)
+    cutoff = max_exhausted_at if max_exhausted_at is not None else 0.0
+    profile_entries = (
+        [
+            (profile.profile_id, profile.exhausted_models)
+            for profile in list_account_profiles(normalized, home=home, now=cutoff)
+        ]
+        if normalized in ISOLATED_PROFILE_HARNESSES
+        else [("default", profile_exhausted_models(normalized, "default", now=cutoff))]
+    )
+    models_to_check = tuple(candidate_models) if candidate_models else (model,)
+    best: tuple[str, float] | None = None
+    for profile_id, exhausted_models in profile_entries:
+        for target_model in models_to_check:
+            matching = [
+                reset
+                for recorded_key, reset in exhausted_models
+                if models_match_quota_key(target_model, recorded_key)
+            ]
+            if matching and all(reset is not None for reset in matching):
+                block_until = max(reset for reset in matching if reset is not None)
+                if best is None or block_until < best[1]:
+                    best = (profile_id, block_until)
+    return best
+
+
+def finalize_staged_account_profile(
+    harness_key: str,
+    staging_dir: Path,
+    *,
+    custom_label: str | None = None,
+    home: Path | None = None,
+) -> SavedAccountProfile | None:
+    """Promote `staging_dir` in place without renaming it, preserving OS Keychain path hashes."""
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ISOLATED_PROFILE_HARNESSES or not staging_dir.is_dir():
+        remove_directory_tree(staging_dir, ignore_errors=True)
+        return None
+    final_dir = staging_dir.resolve()
+    staged_info = inspect_profile_directory(normalized, final_dir, is_default=False, home=home)
+    if not staged_info.signed_in:
+        if normalized == "claude":
+            run_claude_isolated_logout(final_dir, home=home)
+        remove_directory_tree(final_dir, ignore_errors=True)
+        return None
+
+    default_dir = default_harness_config_dir(normalized, home=home)
+    default_info = inspect_profile_directory(normalized, default_dir, is_default=True, home=home)
+    same_as_default = bool(
+        default_info.signed_in
+        and staged_info.fingerprint
+        and staged_info.fingerprint == default_info.fingerprint
+    )
+    if same_as_default:
+        clear_profile_quota_exhaustion(normalized, "default")
+
+    profiles_dir = isolated_profiles_directory(normalized)
+    profiles_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    matched_dir = (
+        next(
+            (
+                entry_dir.resolve()
+                for entry_dir in sorted(profiles_dir.iterdir())
+                if entry_dir.is_dir()
+                and entry_dir.resolve() != final_dir
+                and is_promoted_profile_dir(entry_dir)
+                and inspect_profile_directory(
+                    normalized, entry_dir, is_default=False, home=home
+                ).fingerprint
+                == staged_info.fingerprint
+            ),
+            None,
+        )
+        if staged_info.fingerprint
+        else None
+    )
+
+    prior_label = (
+        str(read_json_dict(matched_dir / PROFILE_METADATA_FILENAME).get("label") or "").strip()
+        if matched_dir
+        else ""
+    )
+    if matched_dir is not None:
+        if normalized == "claude":
+            run_claude_isolated_logout(matched_dir, home=home)
+        clear_profile_quota_exhaustion(normalized, matched_dir.name)
+        remove_directory_tree(matched_dir, ignore_errors=True)
+
+    now = time.time()
+    count = sum(
+        1 for entry in profiles_dir.iterdir() if entry.is_dir() and is_promoted_profile_dir(entry)
+    )
+    label = (
+        (custom_label or "").strip() or staged_info.identity or prior_label or f"acct-{count + 1}"
+    )
+    label = f"acct-{count + 1}" if label in ("account", "chatgpt") else label
+    profile_id = final_dir.name
+
+    metadata = {"profile_id": profile_id, "label": label, "saved_at": now}
+    write_private_text(
+        final_dir / PROFILE_METADATA_FILENAME,
+        json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
+    )
+    sync_isolated_profile_links(normalized, final_dir, default_dir)
+    clear_profile_quota_exhaustion(normalized, profile_id)
+    write_active_profile_marker(normalized, profile_id)
+    return SavedAccountProfile(normalized, profile_id, label, now, True, final_dir, ())
+
+
+def activate_account_profile(
+    harness_key: str, profile_id: str, *, home: Path | None = None
+) -> bool:
+    """Switch `active.json` to `profile_id` without overwriting any host global `auth.json`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip()
+    if (
+        normalized not in ISOLATED_PROFILE_HARNESSES
+        or not clean_id
+        or clean_id == SIGNED_OUT_PROFILE_ID
+    ):
+        return False
+    default_dir = default_harness_config_dir(normalized, home=home)
+    if clean_id == "default":
+        if not inspect_profile_directory(
+            normalized, default_dir, is_default=True, home=home
+        ).signed_in:
+            return False
+    else:
+        target_dir = isolated_profiles_directory(normalized) / clean_id
+        if not is_promoted_profile_dir(target_dir):
+            return False
+        resolved_target = target_dir.resolve()
+        sync_isolated_profile_links(normalized, resolved_target, default_dir)
+        if not inspect_profile_directory(
+            normalized, resolved_target, is_default=False, home=home
+        ).signed_in:
+            return False
+    write_active_profile_marker(normalized, clean_id)
+    return True
+
+
+def delete_account_profile(harness_key: str, profile_id: str, *, home: Path | None = None) -> bool:
+    """Delete an isolated profile directory (`profile_id != 'default'`) without touching host files."""
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_id = profile_id.strip()
+    if normalized not in ISOLATED_PROFILE_HARNESSES or clean_id in (
+        "",
+        "default",
+        SIGNED_OUT_PROFILE_ID,
+    ):
+        return False
+    if not (target_dir := isolated_profiles_directory(normalized) / clean_id).is_dir():
+        return False
+    if normalized == "claude":
+        run_claude_isolated_logout(target_dir, home=home)
+    was_active = active_account_profile_id(normalized, home=home) == clean_id
+    remove_directory_tree(target_dir, ignore_errors=True)
+    clear_profile_quota_exhaustion(normalized, clean_id)
+    if was_active:
+        remaining = list_account_profiles(normalized, home=home)
+        write_active_profile_marker(
+            normalized, remaining[0].profile_id if remaining else SIGNED_OUT_PROFILE_ID
+        )
+    return True
+
+
+def sign_out_active_profile(harness_key: str, *, home: Path | None = None) -> bool:
+    """Detach ForeRSI from the active profile, deleting isolated dirs while leaving host `default` intact."""
+    normalized = normalize_budget_harness_key(harness_key)
+    if normalized not in ISOLATED_PROFILE_HARNESSES:
+        return False
+    if (active_id := active_account_profile_id(normalized, home=home)) == SIGNED_OUT_PROFILE_ID:
+        return False
+    if active_id != "default":
+        return delete_account_profile(normalized, active_id, home=home)
+    clear_profile_quota_exhaustion(normalized, "default")
+    remaining = [
+        profile
+        for profile in list_account_profiles(normalized, home=home)
+        if profile.profile_id != "default"
+    ]
+    write_active_profile_marker(
+        normalized, remaining[0].profile_id if remaining else SIGNED_OUT_PROFILE_ID
+    )
+    return True

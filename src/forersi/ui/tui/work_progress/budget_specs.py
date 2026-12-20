@@ -1,63 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Backend account probing, interactive sign-in launcher, and budget/role spec parsers."""
+"""Role allocation, duration/token/USD budget parsers, and quota table formatters."""
 
 from __future__ import annotations
 
 import re
-import sys
 from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
 
 from forersi.agent_runtimes import canonical_harness_name
-from forersi.agent_runtimes.account_profiles import (
-    FILE_PROFILE_HARNESSES,
-    auto_snapshot_current_profile,
-    inspect_local_harness_account,
-)
 from forersi.agent_runtimes.quota_monitor import AccountQuota
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
-from forersi.workflow_runtimes.task import TaskRevision
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
-from .agent_team_graph import QuotaNoticeSnapshot
 from .detail_widgets import display_cell_len
-from .i18n import COLOR_AMBER, COLOR_GREEN, PauseDiagnostic, display_harness_badge
-
-COLOR_SLATE = "#64748b"
+from .i18n import display_harness_badge
 
 __all__ = [
     "ALL_HARNESS_KEYS",
     "DEFAULT_HARNESS_MODELS",
     "LEAD_REVIEW_ROLES",
-    "HarnessAccountStatus",
-    "build_interactive_login_script",
     "count_active_role_slots",
     "format_account_quota",
     "format_allocation_spec",
     "format_duration_input",
     "format_token_input",
-    "mask_email_short",
     "parse_duration_input",
     "parse_role_allocations_spec",
     "parse_token_input",
     "parse_usd_input",
-    "probe_harness_account_status",
-    "resolve_paused_quota_harnesses",
 ]
 
 ALL_HARNESS_KEYS: tuple[str, ...] = ("antigravity", "codex", "claude", "pi")
-HARNESS_PROVIDER_LABELS: dict[str, tuple[str, str]] = {
-    "antigravity": ("Google Antigravity (agy)", "Google Antigravity (agy)"),
-    "codex": ("OpenAI Codex", "OpenAI Codex"),
-    "claude": ("Claude Code", "Claude Code"),
-    "pi": ("Pi Agent", "Pi Agent"),
-}
 DEFAULT_HARNESS_MODELS: dict[str, str] = {
     "antigravity": "gemini-4-neon",
     "codex": "gpt-5.4",
@@ -82,307 +59,6 @@ ALLOC_TOKEN_RE = re.compile(
 )
 
 
-@dataclass(frozen=True, slots=True)
-class HarnessAccountStatus:
-    """Fast local CLI installation and sign-in snapshot for one agent backend."""
-
-    harness: str
-    provider_title: str
-    status_badge: str
-    status_color: str
-    cli_installed: bool
-    signed_in: bool
-
-
-def probe_harness_account_status(
-    harness_key: str,
-    *,
-    is_zh: bool,
-    quota_notice: QuotaNoticeSnapshot | None = None,
-    pause_diag: PauseDiagnostic | None = None,
-    paused_on_quota: bool | None = None,
-) -> HarnessAccountStatus:
-    """Inspect local CLI binary and credential metadata in `<3ms` without spawning subprocesses.
-
-    Flow:
-        normalize `harness_key` --> `inspect_local_harness_account`
-          +-- neither CLI nor credentials --> `Not installed`
-          +-- signed in -------------------> snapshot profile + combine identity with quota badge
-          +--------------------------------> `Not signed in`
-    """
-    normalized_harness = normalize_budget_harness_key(harness_key)
-    en_title, zh_title = HARNESS_PROVIDER_LABELS.get(
-        normalized_harness,
-        (normalized_harness, normalized_harness),
-    )
-    provider_title = zh_title if is_zh else en_title
-    effective_paused_on_quota = (
-        paused_on_quota
-        if paused_on_quota is not None
-        else (normalized_harness in resolve_paused_quota_harnesses(pause_diag=pause_diag))
-    )
-    snapshot = inspect_local_harness_account(normalized_harness)
-
-    if not snapshot.cli_installed and not snapshot.signed_in:
-        return HarnessAccountStatus(
-            normalized_harness,
-            provider_title,
-            "○ 未安装" if is_zh else "○ Not installed",
-            COLOR_SLATE,
-            False,
-            False,
-        )
-
-    if snapshot.signed_in:
-        if normalized_harness in FILE_PROFILE_HARNESSES:
-            auto_snapshot_current_profile(normalized_harness)
-        uses_api_key_label = (
-            normalized_harness != "pi" and snapshot.has_api_key and not snapshot.has_oauth
-        )
-        base_label = (
-            ("✓ API Key" if uses_api_key_label else "✓ 已登录")
-            if is_zh
-            else ("✓ API key" if uses_api_key_label else "✓ Signed in")
-        )
-        status_badge, status_color = format_signed_in_badge(
-            is_zh=is_zh,
-            base_label=base_label,
-            email=snapshot.identity,
-            quota_notice=quota_notice,
-            paused_on_quota=effective_paused_on_quota,
-        )
-        return HarnessAccountStatus(
-            normalized_harness,
-            provider_title,
-            status_badge,
-            status_color,
-            snapshot.cli_installed,
-            True,
-        )
-
-    return HarnessAccountStatus(
-        normalized_harness,
-        provider_title,
-        "○ 未登录" if is_zh else "○ Not signed in",
-        COLOR_AMBER,
-        snapshot.cli_installed,
-        False,
-    )
-
-
-def resolve_paused_quota_harnesses(
-    *,
-    pause_diag: PauseDiagnostic | None,
-    latest_revision: TaskRevision | None = None,
-    default_harness: str = "agy",
-    stop_reason: str | None = None,
-) -> set[str]:
-    """Resolve which normalized harness key(s) currently have an active (`quota != 0`) quota block."""
-    if pause_diag is None or pause_diag.kind != "quota" or pause_diag.quota_reset_due:
-        return set()
-    matched: set[str] = set()
-    combined = " ".join(
-        part
-        for part in (
-            stop_reason or "",
-            pause_diag.title,
-            pause_diag.detail,
-            pause_diag.exhausted_model or "",
-        )
-        if part
-    ).lower()
-    exhausted_model = (pause_diag.exhausted_model or "").strip().lower()
-    fallback_harness = normalize_budget_harness_key(default_harness)
-
-    saw_zeroed_match = False
-    if latest_revision is not None:
-        for allocations in latest_revision.task_submission.agent_team.roles.values():
-            for allocation in allocations:
-                alloc_harness = normalize_budget_harness_key(allocation.harness or fallback_harness)
-                alloc_model = (allocation.model or "").strip().lower()
-                if (
-                    exhausted_model
-                    and alloc_model
-                    and (
-                        alloc_model == exhausted_model
-                        or alloc_model.endswith(f"/{exhausted_model}")
-                        or exhausted_model.endswith(f"/{alloc_model}")
-                    )
-                ):
-                    if allocation.quota != 0:
-                        matched.add(alloc_harness)
-                    else:
-                        saw_zeroed_match = True
-    if saw_zeroed_match and not matched:
-        return set()
-
-    if any(token in combined for token in ("antigravity", "agy/", " agy ")):
-        matched.add("antigravity")
-    if any(token in combined for token in ("codex", "chatgpt")):
-        matched.add("codex")
-    if any(token in combined for token in ("claude code", "claude_code", "anthropic")):
-        matched.add("claude")
-    if any(token in combined for token in ("pi agent", "pi/")):
-        matched.add("pi")
-
-    if not matched:
-        if any(token in combined for token in ("gemini", "claude-sonnet-5", "claude-opus-5")):
-            matched.add("antigravity")
-        elif any(token in combined for token in ("gpt-", "o3", "o4")):
-            matched.add(fallback_harness if fallback_harness in ("codex", "pi") else "codex")
-        elif "claude-" in combined:
-            matched.add(
-                fallback_harness
-                if fallback_harness in ("claude", "pi", "antigravity")
-                else "claude"
-            )
-        else:
-            matched.add(fallback_harness)
-    return matched
-
-
-def build_interactive_login_script(
-    harness_key: str,
-    *,
-    is_zh: bool,
-    term_session: str | None = None,
-    pane_key: str | None = None,
-) -> list[str]:
-    """Build a self-contained interactive login command that auto-returns to `Work progress`."""
-    normalized_harness = normalize_budget_harness_key(harness_key)
-    badge = display_harness_badge(normalized_harness)
-    banner_msg = (
-        f"── 账号登录 / 切换 ({badge}) ──\n按 Ctrl+C 可随时取消并自动返回工作进展。\n"
-        if is_zh
-        else f"── Account Sign-In / Switch ({badge}) ──\n"
-        "Press Ctrl+C anytime to cancel and return automatically to Work progress.\n"
-    )
-    done_msg = (
-        "\n✓ 已完成登录，按回车返回工作进展…"
-        if is_zh
-        else "\n✓ Sign-in finished. Press Enter to return to Work progress…"
-    )
-    code = f"""
-import asyncio, json, subprocess, sys
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from forersi.config import user_state_dir
-from forersi.agent_runtimes import get_agent_runtime_class
-from forersi.agent_runtimes.account_profiles import (
-    AUTH_PROBE_CACHE_FILENAME,
-    auto_snapshot_current_profile,
-)
-from forersi.utils.paths import stage_runtime_asset
-from forersi.utils.terminal import call_terminal_rpc, list_terminal_panes, run_terminal
-
-harness_name = {normalized_harness!r}
-term_session = {term_session!r}
-pane_key = {pane_key!r}
-
-async def return_to_progress() -> None:
-    if not term_session:
-        return
-    try:
-        panes = await list_terminal_panes(term_session) or []
-        work_progress_id = None
-        self_pane_id = None
-        for pane_entry in panes:
-            pane_id = str(pane_entry.get("pane_id") or "")
-            managed_key = str(pane_entry.get("managed_key") or pane_entry.get("key") or "")
-            if managed_key == "forersi.work-progress":
-                work_progress_id = pane_id
-            elif pane_key and managed_key == pane_key:
-                self_pane_id = pane_id
-        if work_progress_id:
-            if await call_terminal_rpc(term_session, "pane.focus", {{"pane_id": work_progress_id}}) is None:
-                await run_terminal(["pane", "focus", work_progress_id], term_session, capture_output=True)
-        if self_pane_id:
-            if await call_terminal_rpc(term_session, "pane.close", {{"pane_id": self_pane_id}}) is None:
-                await run_terminal(["pane", "close", self_pane_id], term_session, capture_output=True)
-    except Exception:
-        pass
-
-async def main() -> None:
-    print({banner_msg!r}, flush=True)
-    cancelled = False
-    try:
-        runtime_class = get_agent_runtime_class(harness_name)
-        executable = await runtime_class.ensure_installed()
-        if harness_name == "antigravity":
-            return_code = subprocess.call([str(executable), "acp", "--login"])
-            if return_code == 0:
-                try:
-                    subprocess.run(
-                        [str(executable), "models"],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=8,
-                        check=False,
-                    )
-                except Exception:
-                    pass
-        elif harness_name == "codex":
-            return_code = subprocess.call([str(executable), "login"])
-        elif harness_name == "claude":
-            return_code = subprocess.call([str(executable), "auth", "login"])
-        else:
-            from forersi.agent_runtimes.pi import runtime as pi_module
-            return_code = 0
-            with TemporaryDirectory(prefix="forersi-pi-login-") as temp_dir:
-                choice_file = Path(temp_dir) / "choice.json"
-                selector_command = [
-                    str(executable), "--offline", "--no-session", "--no-approve", "--no-tools",
-                    "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files",
-                    "--no-extensions", "--extension",
-                    str(stage_runtime_asset(Path(pi_module.__file__).resolve().with_name("login.ts"), "pi")),
-                    "--forersi-login-output", str(choice_file),
-                ]
-                if subprocess.call(selector_command) == 0 and choice_file.is_file():
-                    choice_payload = json.loads(choice_file.read_bytes())
-                    login_command = [str(executable), "auth", "login", str(choice_payload["provider"])]
-                    if choice_payload.get("api_key"):
-                        login_command.append("--api-key")
-                    return_code = subprocess.call(login_command)
-                else:
-                    cancelled = True
-        if return_code in (-2, 130):
-            cancelled = True
-        if return_code == 0:
-            auto_snapshot_current_profile(harness_name)
-        state_directory = user_state_dir()
-        for filename in (AUTH_PROBE_CACHE_FILENAME, "agy_headless_auth.json"):
-            try:
-                (state_directory / filename).unlink(missing_ok=True)
-            except OSError:
-                pass
-        if not cancelled and (not term_session or return_code != 0):
-            prompt_msg = (
-                (
-                    f"\\n! 登录未完成 (退出码 {{return_code}})，按回车返回工作进展…"
-                    if {is_zh!r}
-                    else f"\\n! Sign-in exited with code {{return_code}}. Press Enter to return to Work progress…"
-                )
-                if return_code != 0
-                else {done_msg!r}
-            )
-            try:
-                input(prompt_msg)
-            except (EOFError, KeyboardInterrupt):
-                pass
-    except KeyboardInterrupt:
-        pass
-    finally:
-        await return_to_progress()
-
-try:
-    asyncio.run(main())
-except KeyboardInterrupt:
-    pass
-"""
-    return [sys.executable, "-P", "-c", code.strip()]
-
-
 def parse_role_allocations_spec(
     raw: str,
     *,
@@ -403,10 +79,8 @@ def parse_role_allocations_spec(
                 f"Cannot parse allocation {chunk!r} (expected e.g. agy/gemini-4-neon@high x 3)"
             )
         raw_harness, raw_model, raw_effort, raw_quota = match.groups()
-        harness_badge = display_harness_badge(raw_harness or default_harness)
-        canonical_harness = canonical_harness_name(
-            "agy" if harness_badge == "agy" else harness_badge
-        )
+        badge = display_harness_badge(raw_harness or default_harness)
+        canonical_harness = canonical_harness_name("agy" if badge == "agy" else badge)
         harness_value: AgentHarness = (
             "agy" if canonical_harness == "antigravity" else canonical_harness
         )
@@ -415,13 +89,11 @@ def parse_role_allocations_spec(
             raise ValueError(
                 f"Unknown effort {effort_text!r} in {chunk!r} (valid: {', '.join(sorted(VALID_EFFORTS))})"
             )
-        quota_value: int | str
-        if raw_quota is None:
-            quota_value = 1
-        elif raw_quota.lower() in ("unlimited", "∞"):
-            quota_value = "unlimited"
-        else:
-            quota_value = int(raw_quota)
+        quota_value: int | str = (
+            1
+            if raw_quota is None
+            else ("unlimited" if raw_quota.lower() in ("unlimited", "∞") else int(raw_quota))
+        )
         subagent_cap = next(
             (prior.max_subagents for prior in prior_allocations if prior.model == raw_model),
             default_subagents,
@@ -438,18 +110,13 @@ def parse_role_allocations_spec(
     return parsed_allocations
 
 
-def format_allocation_spec(
-    allocations: list[AgentAllocation],
-    *,
-    default_harness: str,
-) -> str:
+def format_allocation_spec(allocations: list[AgentAllocation], *, default_harness: str) -> str:
     """Format role `AgentAllocation` list into concise human syntax (`agy/model@high x 3`)."""
-    parts: list[str] = []
-    for allocation in allocations:
-        harness_display = display_harness_badge(allocation.harness or default_harness)
-        quota_display = "∞" if allocation.quota == "unlimited" else str(allocation.quota)
-        parts.append(f"{harness_display}/{allocation.model}@{allocation.effort} x {quota_display}")
-    return ", ".join(parts)
+    return ", ".join(
+        f"{display_harness_badge(a.harness or default_harness)}/{a.model}@{a.effort} x "
+        f"{'∞' if a.quota == 'unlimited' else a.quota}"
+        for a in allocations
+    )
 
 
 def count_active_role_slots(allocations: Sequence[AgentAllocation]) -> str:
@@ -478,10 +145,10 @@ def parse_duration_input(raw: str) -> float | None:
         if cleaned[position : match.start()].strip():
             raise ValueError(f"Invalid duration format: {raw!r} (examples: 6h, 90m, 1h30m)")
         position = match.end()
-        amount = float(match.group(1))
         unit = (match.group(2) or "s").lower()
-        multiplier = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}[unit]
-        total_seconds += amount * multiplier
+        total_seconds += (
+            float(match.group(1)) * {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}[unit]
+        )
     if cleaned[position:].strip() or total_seconds <= 0:
         raise ValueError(f"Invalid duration format: {raw!r} (examples: 6h, 90m, 1h30m)")
     return round(total_seconds, 1)
@@ -509,10 +176,8 @@ def parse_token_input(raw: str) -> int | None:
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([kmb]?)", cleaned)
     if match is None:
         raise ValueError(f"Invalid token budget: {raw!r} (examples: 500M, 2B)")
-    amount = float(match.group(1))
-    suffix = match.group(2)
-    multiplier = {"": 1, "k": 1_000, "m": 1_000_000, "b": 1_000_000_000}[suffix]
-    total_tokens = round(amount * multiplier)
+    multiplier = {"": 1, "k": 1_000, "m": 1_000_000, "b": 1_000_000_000}[match.group(2)]
+    total_tokens = round(float(match.group(1)) * multiplier)
     if total_tokens <= 0:
         raise ValueError("Token budget must be greater than 0 or blank.")
     return total_tokens
@@ -522,39 +187,23 @@ def format_duration_input(seconds: float | None) -> str:
     """Format seconds into compact editable text (`6h`, `1h30m`, or empty string when unlimited)."""
     if seconds is None or seconds <= 0:
         return ""
-    rounded_seconds = round(seconds)
-    if rounded_seconds % 3600 == 0:
-        return f"{rounded_seconds // 3600}h"
-    if rounded_seconds % 60 == 0:
-        hours, remaining_minutes = divmod(rounded_seconds // 60, 60)
-        return f"{hours}h{remaining_minutes}m" if hours > 0 else f"{remaining_minutes}m"
-    return format_seconds(rounded_seconds)
+    rounded = round(seconds)
+    if rounded % 3600 == 0:
+        return f"{rounded // 3600}h"
+    if rounded % 60 == 0:
+        hours, mins = divmod(rounded // 60, 60)
+        return f"{hours}h{mins}m" if hours > 0 else f"{mins}m"
+    return format_seconds(rounded)
 
 
 def format_token_input(tokens: int | None) -> str:
     """Format token budget into compact editable text (`500M`, `2B`, or empty string)."""
     if tokens is None or tokens <= 0:
         return ""
-    if tokens % 1_000_000_000 == 0:
-        return f"{tokens // 1_000_000_000}B"
-    if tokens % 1_000_000 == 0:
-        return f"{tokens // 1_000_000}M"
-    if tokens % 1_000 == 0:
-        return f"{tokens // 1_000}K"
+    for unit, scale in (("B", 1_000_000_000), ("M", 1_000_000), ("K", 1_000)):
+        if tokens % scale == 0:
+            return f"{tokens // scale}{unit}"
     return str(tokens)
-
-
-def mask_email_short(email: str) -> str:
-    """Format account email without hiding distinguishing prefixes (`<= 34` chars shown in full)."""
-    cleaned = email.strip()
-    if len(cleaned) <= 34:
-        return cleaned
-    if "@" not in cleaned:
-        return cleaned[:31] + "…"
-    local_part, domain_part = cleaned.split("@", 1)
-    keep_length = max(8, 33 - len(domain_part) - 2)
-    prefix = local_part[:keep_length] + "…" if len(local_part) > keep_length else local_part
-    return f"{prefix}@{domain_part}"
 
 
 def format_account_quota(quota: AccountQuota, *, is_zh: bool) -> str:
@@ -578,8 +227,7 @@ def format_account_quota(quota: AccountQuota, *, is_zh: bool) -> str:
         if row.unit == "%":
             amount = f"{row.remaining:g}%"
         else:
-            balance_text = f"{row.remaining:,.8f}".rstrip("0").rstrip(".")
-            amount = f"{balance_text} {row.unit}"
+            amount = f"{f'{row.remaining:,.8f}'.rstrip('0').rstrip('.')} {row.unit}"
         balance = f"剩余 {amount}" if is_zh else f"{amount} left"
         reset = ""
         if row.resets_at:
@@ -597,29 +245,3 @@ def format_account_quota(quota: AccountQuota, *, is_zh: bool) -> str:
         )
         for row in rows
     )
-
-
-def format_signed_in_badge(
-    *,
-    is_zh: bool,
-    base_label: str,
-    email: str,
-    quota_notice: QuotaNoticeSnapshot | None,
-    paused_on_quota: bool,
-) -> tuple[str, str]:
-    """Build a clear status badge preserving both login identity and active quota state."""
-    email_suffix = f" ({mask_email_short(email)})" if email else ""
-    if quota_notice is None and not paused_on_quota:
-        return (f"{base_label}{email_suffix}", COLOR_GREEN)
-    has_healthy_fallback = (
-        quota_notice is not None
-        and not quota_notice.whole_harness
-        and bool(quota_notice.active_fallbacks)
-        and not paused_on_quota
-    )
-    if has_healthy_fallback:
-        tag = "部分限流，已接力" if is_zh else "partial quota, failover active"
-        detail = f" ({mask_email_short(email)} · {tag})" if email else f" ({tag})"
-        return (f"{base_label}{detail}", COLOR_GREEN)
-    tag = "额度用尽，需处理" if is_zh else "quota out, action needed"
-    return (f"{base_label}{email_suffix} ({tag})", COLOR_AMBER)

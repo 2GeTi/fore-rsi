@@ -136,8 +136,15 @@ def collect_single_claude_member(
             if conv_subdir.is_dir():
                 portable_subagent_dirs.append(conv_subdir / "subagents")
     for binding in bindings:
-        link = binding.get("transcript_link")
-        if isinstance(link, str) and link:
+        conversation_id = binding.get("id")
+        raw_previous = binding.get("previous_transcript_links")
+        candidate_links = [
+            binding.get("transcript_link"),
+            *(raw_previous if isinstance(raw_previous, list) else ()),
+        ]
+        for link in candidate_links:
+            if not (isinstance(link, str) and link):
+                continue
             link_path = Path(link)
             if not can_use_claude_transcript_link(link_path, claude_dir=claude_dir):
                 continue
@@ -150,7 +157,7 @@ def collect_single_claude_member(
                     with suppress(OSError):
                         if link_path.stat().st_size > existing_root.stat().st_size:
                             root_by_name[link_path.name] = link_path
-            if isinstance(conversation_id := binding.get("id"), str) and conversation_id:
+            if isinstance(conversation_id, str) and conversation_id:
                 live_subagent_dirs.append(link_path.parent / conversation_id / "subagents")
     root_transcripts = list(root_by_name.values())
     if not root_transcripts:
