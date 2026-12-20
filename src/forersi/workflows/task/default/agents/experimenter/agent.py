@@ -35,7 +35,6 @@ from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.workgroup import Workgroup
 
 from .tools import (
-    assess_queued_experiment,
     claim_experiment,
     confirm_experiment_cleanup,
     list_experiments,
@@ -47,7 +46,6 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
-    from ...checkpoint import ExperimentQueueHint
     from ...workflow import TaskDefaultWorkflow
 
 __all__ = ["ExperimenterAgent", "is_actionable_experimenter_notice"]
@@ -99,16 +97,6 @@ class ExperimenterAgent(BaseAgent):
         tools=settlement_tool_names,
         require_all=False,
     )
-    triage_tools = ExpectedToolCalls(
-        step="triage_queue",
-        tools=frozenset(
-            {
-                assess_queued_experiment.__name__,
-                return_queued_experiment.__name__,
-            }
-        ),
-        require_all=False,
-    )
     check_tools = ExpectedToolCalls(
         step="check_experiments",
         tools=settlement_tool_names,
@@ -137,8 +125,7 @@ class ExperimenterAgent(BaseAgent):
         self.workflow = workflow
         self.turn_settled_ids: set[str] = set()
         self.turn_claimed_ids: set[str] = set()
-        self.turn_assessed_ids: set[str] = set()
-        self.triage_only_turn: bool = False
+        self.turn_deferred_ids: set[str] = set()
         self.tracking_experiment_turn: bool = False
         self.workgroup_claim_armed: bool = False
         self.initial_prompt_sent: bool = False
@@ -151,7 +138,6 @@ class ExperimenterAgent(BaseAgent):
         tools = [
             register_agent_tool(tool, experimenter=self)
             for tool in (
-                assess_queued_experiment,
                 claim_experiment,
                 return_queued_experiment,
                 set_experiment_resources,
@@ -185,7 +171,7 @@ class ExperimenterAgent(BaseAgent):
             return
         self.turn_settled_ids.clear()
         self.turn_claimed_ids.clear()
-        self.turn_assessed_ids.clear()
+        self.turn_deferred_ids.clear()
         self.turn_initial_target_ids = ()
         self.current_usage_node_ids = ()
         from ...subflows.experiment_leases import free_units, resource_assignments
@@ -246,7 +232,7 @@ class ExperimenterAgent(BaseAgent):
 
         Submission flow (`measure_exploration_items` / `select_and_measure_menu`):
             `run_experiment.j2` --> `claim_experiment` + (`submit_experiment_report` | `track_experiment`)
-                                +-- `return_queued_experiment` | `assess_queued_experiment`
+                                +-- `return_queued_experiment`
                                 +-- [unsettled claim] retry settles claimed items ONLY (never reruns)
         """
         if not assignments and not menu_item_ids:
@@ -270,7 +256,7 @@ class ExperimenterAgent(BaseAgent):
         team = self.workflow.experiments
         self.turn_settled_ids = set()
         self.turn_claimed_ids = set()
-        self.turn_assessed_ids = set()
+        self.turn_deferred_ids = set()
         # Stage: Wait for any in-flight reactive background-task wakeup on this member before
         # snapshotting free leases, active runs, pending menu, and comparison catalog.
         await self.agent_runtime.wait_for_operator_turn()
@@ -278,7 +264,6 @@ class ExperimenterAgent(BaseAgent):
         track_tool = track_experiment.__name__
         claim_tool = claim_experiment.__name__
         return_tool = return_queued_experiment.__name__
-        assess_tool = assess_queued_experiment.__name__
         exploration_pool = self.workflow.exploration_pool
         assigned_id_set = {eid for eid, _ in assignments}
 
@@ -335,8 +320,7 @@ class ExperimenterAgent(BaseAgent):
             else {}
         )
         leader_ids = frontier_leader_exploration_ids(exploration_pool) if menu_item_ids else set()
-        calibration_ledger = build_experimenter_calibration_ledger(self.workflow)
-        ranked_menu: list[tuple[tuple[int, int, float, int], dict[str, object]]] = []
+        ranked_menu: list[tuple[tuple[int, int, int, int, int], dict[str, object]]] = []
         for arrival_idx, candidate_id in enumerate(menu_item_ids):
             if candidate_id in assigned_id_set:
                 continue
@@ -362,8 +346,14 @@ class ExperimenterAgent(BaseAgent):
                 if (lvl := unit_warm_level(team, cand_item, unit, free_set, now)) >= 1
             )
             is_requested = entry.hint.priority == "high"
-            assess_bucket, neg_assessed_gain = experimenter_assessment_sort_key(entry.hint)
-            sort_key = (0 if is_requested else 1, assess_bucket, neg_assessed_gain, arrival_idx)
+            best_neg_warm = warm_units[0][0] if warm_units else 0
+            sort_key = (
+                0 if is_requested else 1,
+                1 if entry.hint.deferred else 0,
+                0 if entry.hint.evaluation_mode == "screen" else 1,
+                best_neg_warm,
+                arrival_idx,
+            )
             ranked_menu.append(
                 (
                     sort_key,
@@ -374,9 +364,6 @@ class ExperimenterAgent(BaseAgent):
                         "requested_direction": is_requested,
                         "deferred": entry.hint.deferred,
                         "coalescing_capacity": bool(entry.deferred_by),
-                        "assessed_gain_pct": entry.hint.assessed_gain_pct,
-                        "assessed_rationale": entry.hint.assessed_rationale,
-                        "assessed_by": entry.hint.assessed_by,
                         "warm_free_units": [
                             {"unit": u, "warm_level": -neg_lvl, "last_exploration_id": last_id}
                             for neg_lvl, u, last_id in warm_units
@@ -388,20 +375,7 @@ class ExperimenterAgent(BaseAgent):
         menu_entries: list[dict[str, object]] = [item_dict for _, item_dict in ranked_menu]
 
         menu_mode = not bool(batch_entries)
-        triage_only = menu_mode and self.triage_only_turn
-        if menu_mode and (
-            not menu_entries or (not triage_only and not team.has_actionable_menu_capacity(self))
-        ):
-            return None
-        triage_target_ids = tuple(
-            str(item.exploration_id)
-            for m in menu_entries
-            if isinstance(item := m["exploration_item"], ExplorationItem)
-            and item.exploration_id is not None
-            and m.get("assessed_gain_pct") is None
-            and not m.get("deferred")
-        )
-        if triage_only and not triage_target_ids:
+        if menu_mode and (not menu_entries or not team.has_actionable_menu_capacity(self)):
             return None
 
         primary = batch_entries[0] if batch_entries else menu_entries[0]
@@ -417,9 +391,7 @@ class ExperimenterAgent(BaseAgent):
                 "runbook_path": self.workflow.runbook_path,
                 "shared_cache": self.workflow.shared_cache,
                 "menu_mode": menu_mode,
-                "triage_only": triage_only,
                 "menu_entries": menu_entries,
-                "calibration_ledger": calibration_ledger,
                 "wave_index": wave_index,
                 "wave_size": wave_size,
                 "wave_peers": list(wave_peers),
@@ -456,7 +428,6 @@ class ExperimenterAgent(BaseAgent):
                 "track_tool": track_tool,
                 "claim_tool": claim_tool,
                 "return_tool": return_tool,
-                "assess_tool": assess_tool,
             },
         )
 
@@ -473,42 +444,19 @@ class ExperimenterAgent(BaseAgent):
                 and eid not in self.turn_settled_ids
             ]
 
-        def pending_triage_ids() -> list[str]:
-            return [
-                cid
-                for cid in triage_target_ids
-                if (entry := team.entries.get(cid)) is not None
-                and entry.is_team_waiting
-                and entry.hint.assessed_gain_pct is None
-                and not entry.hint.deferred
-            ]
-
         def is_turn_complete() -> bool:
             if unsettled_ids():
                 return False
             if not menu_mode:
                 return True
-            if triage_only:
-                return not pending_triage_ids()
             return bool(self.turn_settled_ids) or not team.has_actionable_menu_capacity(self)
 
         def build_settle_prompt(remaining_ids: list[str]) -> str:
-            if not remaining_ids and triage_only:
-                unassessed = pending_triage_ids()
-                return (
-                    f"Finish pre-experiment queue triage for remaining unassessed candidate(s) {unassessed}: "
-                    f"inspect each candidate's workspace diff, `record.md` probe evidence, and bottleneck ceiling "
-                    f"(never trusting an Explorer's unverified self-claim blindly), then retire duplicates/low-ceiling ideas via "
-                    f"`{return_tool}(exploration_id=..., reason=..., retire=True)`, fast-bounce fixable pre-measurement "
-                    f"defects via `{return_tool}(exploration_id=..., reason=..., retire=False)`, or record your "
-                    f"independent expected frontier gain via `{assess_tool}(exploration_id=..., expected_gain_pct=..., rationale=...)`."
-                )
             if not remaining_ids and menu_mode:
                 return (
                     f"Act on the pending experiment menu now: call `{claim_tool}(exploration_id=..., resource_ids=[...], reason=...)` "
-                    f"on your chosen high-value candidate(s) and settle each claimed item via `{track_tool}` or `{report_tool}`, "
-                    f"return duplicate or already-falsified queued items via `{return_tool}(exploration_id=..., reason=..., retire=...)` "
-                    f"(recording pre-run expectations on unlaunched survivors via `{assess_tool}` when helpful), "
+                    f"on your chosen candidate(s) and settle each claimed item via `{track_tool}` or `{report_tool}`, "
+                    f"return duplicate, superseded, or pre-launch faulty queued items via `{return_tool}(exploration_id=..., reason=..., disposition=...)`, "
                     f"or defer on occupied/multi-unit capacity via `{track_tool}(exploration_id=..., state='waiting_for_capacity', required_units=..., note=...)`."
                 )
             return (
@@ -522,7 +470,7 @@ class ExperimenterAgent(BaseAgent):
                 f"`{report_tool}(exploration_id=...)`. Set resources_released only if reuse is confirmed safe."
             )
 
-        claim_workgroup_requests = not triage_only and self.should_piggyback_workgroup_notices()
+        claim_workgroup_requests = self.should_piggyback_workgroup_notices()
         with (
             self.track_turn_targets((eid for eid, _ in assignments), preserve_claims=True),
             self.claim_workgroup_notices(enabled=claim_workgroup_requests),
@@ -532,18 +480,13 @@ class ExperimenterAgent(BaseAgent):
                 unsettled_ids,
                 build_settle_prompt,
                 select_expected=lambda first_attempt, remaining: (
-                    self.triage_tools
-                    if (triage_only and not remaining)
-                    else (
-                        self.dispatch_tools
-                        if (first_attempt or (menu_mode and not remaining))
-                        else self.settle_tools
-                    )
+                    self.dispatch_tools
+                    if (first_attempt or (menu_mode and not remaining))
+                    else self.settle_tools
                 ),
                 is_complete=is_turn_complete,
-                extra_progress=lambda prior_settled, prior_assessed: (
-                    len(self.turn_settled_ids) > prior_settled
-                    or (triage_only and len(self.turn_assessed_ids) > prior_assessed)
+                extra_progress=lambda prior_settled: (
+                    len(self.turn_settled_ids) + len(self.turn_deferred_ids) > prior_settled
                 ),
             )
         return None if settled else "Report or tracking submission attempts exhausted."
@@ -564,6 +507,7 @@ class ExperimenterAgent(BaseAgent):
         team = self.workflow.experiments
         self.turn_settled_ids = set()
         self.turn_claimed_ids = set()
+        self.turn_deferred_ids = set()
         # Stage: Let any concurrent reactive wakeup finish first so runs reported or rescheduled
         # out of band are skipped without firing a duplicate `check_experiments` prompt.
         await self.agent_runtime.wait_for_operator_turn()
@@ -968,6 +912,7 @@ class ExperimenterAgent(BaseAgent):
         if not preserve_claims:
             self.turn_settled_ids = set()
             self.turn_claimed_ids = set()
+            self.turn_deferred_ids = set()
         initial_targets = tuple(dict.fromkeys(target_ids))
         self.turn_initial_target_ids = initial_targets
         self.current_usage_node_ids = initial_targets
@@ -987,7 +932,7 @@ class ExperimenterAgent(BaseAgent):
         *,
         select_expected: Callable[[bool, list[str]], ExpectedToolCalls],
         is_complete: Callable[[], bool] | None = None,
-        extra_progress: Callable[[int, int], bool] | None = None,
+        extra_progress: Callable[[int], bool] | None = None,
     ) -> bool:
         """Drive bounded retry submissions until `is_complete()` holds or attempts exhaust."""
         done = is_complete or (lambda: not remaining_ids())
@@ -997,7 +942,7 @@ class ExperimenterAgent(BaseAgent):
             if done():
                 return True
             remaining = remaining_ids()
-            prior_settled, prior_assessed = len(self.turn_settled_ids), len(self.turn_assessed_ids)
+            prior_settled = len(self.turn_settled_ids) + len(self.turn_deferred_ids)
             was_first_turn = first_turn
             expected = select_expected(first_turn, remaining)
             first_turn = False
@@ -1016,7 +961,7 @@ class ExperimenterAgent(BaseAgent):
                 return True
             after = remaining_ids()
             made_progress = (bool(remaining) and len(after) < len(remaining)) or (
-                extra_progress is not None and extra_progress(prior_settled, prior_assessed)
+                extra_progress is not None and extra_progress(prior_settled)
             )
             if made_progress:
                 attempts_used = 0
@@ -1034,35 +979,3 @@ class ExperimenterAgent(BaseAgent):
             "No report",
             resources_released=False,
         )
-
-
-def experimenter_assessment_sort_key(hint: "ExperimentQueueHint") -> tuple[int, float]:
-    """Order candidates strictly by Experimenter `assessed_gain_pct` (never Explorer self-claims).
-
-    Returns `(rank_bucket, neg_assessed_gain_pct)`:
-        - bucket `0`: Experimenter-verified positive expected gain (`assessed_gain_pct > 0`, descending)
-        - bucket `1`: unassessed new arrivals (`assessed_gain_pct is None`, arrival FIFO preserved)
-        - bucket `2`: Experimenter-assessed dominated items (`assessed_gain_pct <= 0`, descending)
-        - bucket `3`: explicitly deferred low-priority items (`deferred=True`)
-    """
-    if hint.deferred:
-        return 3, -(hint.assessed_gain_pct or 0.0)
-    gain = hint.assessed_gain_pct
-    if gain is None:
-        return 1, 0.0
-    if gain > 0.0:
-        return 0, -gain
-    return 2, -gain
-
-
-def build_experimenter_calibration_ledger(
-    workflow: "TaskDefaultWorkflow",
-    *,
-    limit: int = 8,
-) -> list[dict[str, object]]:
-    """Return recent `(predicted_pct vs actual_vs_frontier_pct)` calibration rows to curb estimate inflation."""
-    team = workflow.experiments
-    history = getattr(team, "calibration_history", ())
-    if not history:
-        return []
-    return [dict(entry) for entry in history[-limit:]]

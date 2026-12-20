@@ -17,11 +17,9 @@ from loguru import logger
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.base_agent import (
-    AgentNonRetryableTurnError,
     AgentQuotaExhaustedError,
     AgentState,
     AgentTransientTurnError,
-    AgentTurnError,
     extract_quota_errors,
     first_recoverable_fault,
 )
@@ -109,7 +107,6 @@ class ExperimenterPoolBase:
     running: bool
     runbook_study_attempted: bool
     runbook_study_in_progress: bool
-    runbook_challenged: bool
     infra_turn_in_progress: bool
     cleanup_in_progress: bool
     last_cleanup_attempt_at: float
@@ -117,7 +114,6 @@ class ExperimenterPoolBase:
     team_recovery_not_before: float
     member_retry_not_before: dict[ExperimenterAgent, float]
     pid_refresh_lock: asyncio.Lock
-    calibration_history: list[dict[str, object]]
     dispatch_requested: asyncio.Event
     tracking_changed: asyncio.Event
 
@@ -130,9 +126,8 @@ class ExperimenterPoolBase:
         wave_index: int = 1,
         wave_size: int = 1,
         wave_peers: tuple[str, ...] = (),
-        triage_only: bool = False,
     ) -> None:
-        """Let `member` self-select, assess, or evaluate items from `menu_item_ids`."""
+        """Let `member` self-select, claim, or return items from `menu_item_ids`."""
         raise NotImplementedError
 
     async def measure_exploration_items(
@@ -830,6 +825,7 @@ class ExperimenterPoolBase:
                     for wave_idx, member in enumerate(wave_members):
                         member.turn_settled_ids.clear()
                         member.turn_claimed_ids.clear()
+                        member.turn_deferred_ids.clear()
                         self.busy_members.add(member)
                         self.active_menu_members.add(member)
                         available_members.remove(member)
@@ -846,46 +842,6 @@ class ExperimenterPoolBase:
                             )
                         )
                     woke_menu = True
-
-        # Stage 3: When all hardware units are busy (`not woke_menu`), wake 1 idle Experimenter to
-        # prune noise, fast-bounce defects, and pre-rank `>= 2` unassessed candidates in background.
-        if (
-            not woke_menu
-            and not self.active_menu_members
-            and can_claim
-            and waiting_candidates
-            and not self.is_stopping()
-        ):
-            unassessed_waiting = [
-                cid
-                for cid in waiting_candidates
-                if self.entries[cid].hint.assessed_gain_pct is None
-                and not self.entries[cid].hint.deferred
-            ]
-            triage_candidates = [
-                m
-                for m in available_members
-                if m not in self.busy_members
-                and self.member_capacity.get(m) != "paused"
-                and type(m).run_experiments is ExperimenterAgent.run_experiments
-            ]
-            if len(unassessed_waiting) >= 2 and triage_candidates:
-                triage_member = min(
-                    triage_candidates,
-                    key=lambda m: (len(self.member_running_ids(m)), member_order[m]),
-                )
-                triage_member.turn_settled_ids.clear()
-                triage_member.turn_claimed_ids.clear()
-                triage_member.turn_assessed_ids.clear()
-                self.busy_members.add(triage_member)
-                self.active_menu_members.add(triage_member)
-                available_members.remove(triage_member)
-                tasks.create_task(
-                    self.select_and_measure_menu(
-                        triage_member, tuple(waiting_candidates), triage_only=True
-                    )
-                )
-                woke_menu = True
 
         if available_members:
             woke_menu = maybe_dispatch_inbox_request() or woke_menu
@@ -963,10 +919,16 @@ class ExperimenterPoolBase:
             and cap_mode == "multiplex_once"
             and bool(reusable_member_units(subflow, member))
         )
+        now = monotonic()
         actionable: list[str] = []
         for cid in candidate_ids:
             entry = self.entries.get(cid)
-            if entry is None or not entry.is_team_waiting or member in entry.deferred_by:
+            if (
+                entry is None
+                or not entry.is_team_waiting
+                or member in entry.deferred_by
+                or entry.retry_not_before > now
+            ):
                 continue
             raw_need = max(1, self.exploration_pool.get(cid).required_units)
             needed = 1 if raw_need > total_units else raw_need
@@ -1014,10 +976,6 @@ class ExperimenterPoolBase:
             if is_saved_hint and entry.hint.is_non_default:
                 snapshots[item_id] = entry.hint.model_copy(deep=True)
         return snapshots
-
-    def snapshot_calibration_history(self) -> list[dict[str, object]]:
-        """Serialize recent Experimenter prediction-calibration rows for `checkpoint.json`."""
-        return [dict(row) for row in self.calibration_history[-12:]]
 
     def has_runnable_team_work(self) -> bool:
         """Return True when any team entry or spawnable/live targeted inbox request is runnable."""
@@ -1295,22 +1253,17 @@ class ExperimenterPoolBase:
                 runbook_study_completed = False
                 try:
                     revision_file = self.workflow.task.current_revision_file
-                    for run_step, reset_on_stop in (
-                        (lambda: member.study_framework(revision_file), True),
-                        (lambda: self.maybe_challenge_wave0_runbook(member), False),
-                    ):
+                    if not self.is_stopping():
+                        await member.study_framework(revision_file)
                         if not self.is_stopping():
-                            await run_step()
-                            if reset_on_stop and not self.is_stopping():
-                                self.consecutive_team_failures = 0
-                                self.workflow.reference_runbook_needs_refresh = False
-                        if self.is_stopping():
-                            if member.agent_runtime.has_saved_conversation():
-                                persisted_member_name = member.agent_name
-                            if reset_on_stop or not self.workflow.has_experiment_runbook():
-                                self.runbook_study_attempted = False
-                            await group.discard_member(member)
-                            return None
+                            self.consecutive_team_failures = 0
+                            self.workflow.reference_runbook_needs_refresh = False
+                    if self.is_stopping():
+                        if member.agent_runtime.has_saved_conversation():
+                            persisted_member_name = member.agent_name
+                        self.runbook_study_attempted = False
+                        await group.discard_member(member)
+                        return None
                     if not self.unit_warm_states and self.resource_units:
                         record_unit_warm_state(
                             cast("Any", self),
@@ -1389,58 +1342,3 @@ class ExperimenterPoolBase:
                 if created_group is not None:
                     sync_experimenter_workgroup(cast("Any", self), created_group.workgroup_name)
                 self.prune_empty_workgroup(created_group)
-
-    async def maybe_challenge_wave0_runbook(self, member: ExperimenterAgent) -> None:
-        """Run one fault-isolated Mode-A Socratic check on Wave-0 `experiment_runbook.md` before Wave-1 releases."""
-        if (
-            self.runbook_challenged
-            or self.is_stopping()
-            or not self.workflow.has_experiment_runbook()
-            or self.workflow.checker_sidecar is None
-        ):
-            return
-        self.runbook_challenged = True
-        artifact_paths: list[Path | str] = [self.workflow.runbook_path]
-        if self.workflow.shared_directory.is_dir():
-            artifact_paths.extend(
-                path
-                for path in sorted(self.workflow.shared_directory.iterdir())
-                if path.is_file() and path != self.workflow.runbook_path
-            )
-        with suppress(FileNotFoundError, KeyError):
-            if base_ws := self.exploration_pool.get(BASELINE_ID).code_workspace_path:
-                artifact_paths.append(base_ws)
-        challenge_note: str | None = None
-        try:
-            challenge_note = await self.workflow.checker_sidecar.challenge_member(
-                member,
-                target_member=member.get_full_name(),
-                trigger_reason=(
-                    "Experimenter completed Wave-0 experiment_runbook.md; verify all-host "
-                    "environment parity, stale `--reference` path removal, default validation "
-                    "checks, resource locks, bounded timeouts, and process-group cleanup before "
-                    "releasing Wave-1."
-                ),
-                artifact_paths=artifact_paths,
-                topics=("eval", "oversight"),
-                node_ids=(BASELINE_ID,),
-            )
-        except (AgentTurnError, OSError) as err:
-            logger.warning("Skipping advisory Wave-0 runbook Socratic challenge: {}", err)
-            return
-        if challenge_note and not self.is_stopping():
-            try:
-                await member.run_unstructured_turn(
-                    f"{challenge_note}\n\n"
-                    f"Verify and resolve any lock-safety, cleanup, or parity gaps in "
-                    f"`{self.workflow.runbook_path}` and `{self.workflow.shared_directory}` "
-                    "before Wave-1 launches.",
-                    step="study_framework",
-                )
-                self.workflow.request_report_refresh()
-            except (AgentQuotaExhaustedError, AgentNonRetryableTurnError):
-                raise
-            except (AgentTransientTurnError, OSError) as err:
-                if member.state == AgentState.FAILED:
-                    raise
-                logger.warning("Wave-0 runbook challenge follow-up skipped after error: {}", err)

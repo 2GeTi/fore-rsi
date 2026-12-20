@@ -103,6 +103,7 @@ from .checkpoint import (
     EXPERIMENTERS_WORKGROUP_NAME,
     EXPLORERS_WORKGROUP_NAME,
     EvaluationMode,
+    TargetProfileStudyMode,
     TaskDefaultWorkflowCheckpoint,
     load_checkpoint,
     save_checkpoint,
@@ -173,6 +174,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.target_profile_path = (self.shared_directory / self.TARGET_PROFILE_FILENAME).resolve()
         self.runbook_path = (self.shared_directory / self.RUNBOOK_FILENAME).resolve()
         self.reference_profile_needs_refresh = False
+        self.baseline_profile_needs_calibration = False
+        self.target_profile_baseline_calibrated = False
+        self.impasse_profile_needs_restudy = False
+        self.last_impasse_restudy_settled = 0
         self.reference_runbook_needs_refresh = False
         self.initial_reference_resolved = asyncio.Event()
         if not self.reference_sessions or not self.exploration_pool.is_empty():
@@ -529,9 +534,149 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         except OSError:
             return False
 
+    def has_measured_baseline(self) -> bool:
+        """Return True once `#0` has recorded at least one non-failed numeric measurement."""
+        with suppress(FileNotFoundError, KeyError):
+            baseline = self.exploration_pool.get(BASELINE_ID)
+            return any(m.status != "failed" and m.value is not None for m in baseline.measurements)
+        return False
+
+    def target_profile_study_mode(self) -> TargetProfileStudyMode | None:
+        """Return the pending single-owner `target_profile.md` study mode, or `None` when current."""
+        if not self.has_target_profile() or self.reference_profile_needs_refresh:
+            return "cold_start"
+        if self.baseline_profile_needs_calibration:
+            return "calibrate_baseline"
+        if self.impasse_profile_needs_restudy:
+            return "restudy_impasse"
+        return None
+
     def needs_target_profile_study(self) -> bool:
-        """Return whether `shared/target_profile.md` is absent or newly copied from `--reference`."""
-        return not self.has_target_profile() or self.reference_profile_needs_refresh
+        """Return whether `shared/target_profile.md` awaits cold-start authoring, calibration, or impasse re-study."""
+        return self.target_profile_study_mode() is not None
+
+    def arm_impasse_profile_restudy(self, settled_candidates_total: int) -> None:
+        """Arm one non-blocking single-owner `study_framework('restudy_impasse')` pass after a plateau."""
+        if (
+            not self.has_target_profile()
+            or (
+                hasattr(self, "exploration")
+                and (
+                    not self.exploration.baseline_settled
+                    or any(s.studying_target_profile for s in self.exploration.slots.values())
+                )
+            )
+            or self.needs_target_profile_study()
+            or self.task.should_stop
+            or self.stop_requested.is_set()
+            or self.shutting_down
+        ):
+            return
+        self.impasse_profile_needs_restudy = True
+        self.last_impasse_restudy_settled = max(
+            self.last_impasse_restudy_settled, settled_candidates_total
+        )
+        if hasattr(self, "exploration"):
+            self.exploration.target_profile.attempted = False
+            self.exploration.wake_dispatcher()
+
+    def complete_target_profile_study(
+        self,
+        study_mode: TargetProfileStudyMode,
+        *,
+        had_measured_baseline: bool,
+        exclude_explorer: ExplorerAgent | None = None,
+    ) -> None:
+        """Clear the completed `study_mode` flag and notify peer Explorers on mid-session profile updates."""
+        if study_mode == "cold_start":
+            self.reference_profile_needs_refresh = False
+            if not self.has_target_profile():
+                self.baseline_profile_needs_calibration = False
+            elif had_measured_baseline:
+                self.baseline_profile_needs_calibration = False
+                self.target_profile_baseline_calibrated = True
+        elif study_mode == "calibrate_baseline":
+            self.baseline_profile_needs_calibration = False
+            self.target_profile_baseline_calibrated = True
+            if hasattr(self, "exploration"):
+                broadcast_baseline_notice(
+                    self.exploration,
+                    f"[Target profile calibrated against #{BASELINE_ID}] Re-read `{self.target_profile_path}` "
+                    "for empirically verified hotspot shares and falsified pre-run assumptions.",
+                    exclude_explorer=exclude_explorer,
+                )
+        elif study_mode == "restudy_impasse":
+            self.impasse_profile_needs_restudy = False
+            if hasattr(self, "exploration"):
+                broadcast_baseline_notice(
+                    self.exploration,
+                    f"[Target profile refreshed after plateau re-study] Re-read `{self.target_profile_path}` "
+                    "for cross-branch prediction-error diagnosis, tighter bounds, and fresh external primary-source representations.",
+                    exclude_explorer=exclude_explorer,
+                )
+
+    @staticmethod
+    def summarize_item_prediction_discrepancies(item: ExplorationItem) -> list[str]:
+        """Format compact `condition/metric: expected=... vs measured=...` rows for `item`."""
+        measured_by_pair: dict[tuple[str, str], str] = {}
+        for m in item.measurements:
+            val_label = f"{m.value:g}" if m.value is not None else "null"
+            measured_by_pair[(m.condition, m.metric)] = f"{val_label} ({m.status})"
+        rows: list[str] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for target in item.target_metrics:
+            pair = (target.condition, target.metric)
+            seen_pairs.add(pair)
+            exp_label = (
+                f"{target.expected_value:g}"
+                if target.expected_value is not None
+                else "unspecified"
+            )
+            meas_label = measured_by_pair.get(pair, "unmeasured")
+            rows.append(f"{target.condition}/{target.metric}: expected={exp_label} vs measured={meas_label}")
+        for (cond, metric), meas_label in measured_by_pair.items():
+            if (cond, metric) not in seen_pairs:
+                rows.append(f"{cond}/{metric}: measured={meas_label}")
+        return rows[:6]
+
+    def recent_prediction_discrepancies(self, *, limit: int = 6) -> list[dict[str, object]]:
+        """Return recent settled non-baseline candidates with pre-run predictions vs experimental outcomes."""
+        settled = [
+            it
+            for it in self.exploration_pool.list()
+            if it.exploration_id is not None
+            and it.exploration_id != BASELINE_ID
+            and it.reused_from is None
+            and it.status in ("mature", "retired")
+            and (it.measurements or it.experiment_result or it.analysis_summary)
+        ]
+        rows: list[dict[str, object]] = []
+        for it in settled[-limit:]:
+            assert it.exploration_id is not None
+            item_dir = self.exploration_pool.item_directory(it.exploration_id, it.name)
+            reason = (
+                it.analysis_summary
+                or it.branch_stop_reason
+                or it.experiment_summary
+                or it.status
+            )
+            rows.append(
+                {
+                    "exploration_id": it.exploration_id,
+                    "name": it.name,
+                    "status": it.status,
+                    "parents": list(it.parent_exploration_ids),
+                    "predictions_vs_measured": self.summarize_item_prediction_discrepancies(it),
+                    "summary": " ".join(str(reason).split())[:220],
+                    "record_path": str(
+                        self.exploration_pool.exploration_record_path(
+                            it.exploration_id, name=it.name
+                        )
+                    ),
+                    "artifacts_directory": str((item_dir / "artifacts").resolve()),
+                }
+            )
+        return rows
 
     def needs_runbook_study(self) -> bool:
         """Return whether `shared/experiment_runbook.md` is absent or newly copied from `--reference`."""
@@ -651,6 +796,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         updated_ckpt = checkpoint.model_copy(
             update={
                 "reference_profile_needs_refresh": False,
+                "baseline_profile_needs_calibration": False,
+                "impasse_profile_needs_restudy": False,
                 "reference_runbook_needs_refresh": False,
                 "watchdog_next_interval_seconds": None,
                 "watchdog_wake_settled_target": None,
@@ -679,6 +826,20 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         """Load `checkpoint.json` and restore sequence counters, Coordinator name, and transcripts."""
         self.checkpoint = load_checkpoint(self.session_directory)
         self.reference_profile_needs_refresh = self.checkpoint.reference_profile_needs_refresh
+        self.baseline_profile_needs_calibration = (
+            self.checkpoint.baseline_profile_needs_calibration
+        )
+        self.target_profile_baseline_calibrated = (
+            self.checkpoint.target_profile_baseline_calibrated
+            or (
+                self.checkpoint.baseline_settled
+                and self.has_target_profile()
+                and not self.reference_profile_needs_refresh
+                and not self.baseline_profile_needs_calibration
+            )
+        )
+        self.impasse_profile_needs_restudy = self.checkpoint.impasse_profile_needs_restudy
+        self.last_impasse_restudy_settled = self.checkpoint.last_impasse_restudy_settled
         self.reference_runbook_needs_refresh = self.checkpoint.reference_runbook_needs_refresh
         self.watchdog_next_interval_seconds = self.checkpoint.watchdog_next_interval_seconds
         self.watchdog_wake_settled_target = self.checkpoint.watchdog_wake_settled_target
@@ -779,6 +940,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 CoordinatorAgent.role_name, self.checkpoint.coordinator_name
             ),
             "reference_profile_needs_refresh": self.reference_profile_needs_refresh,
+            "baseline_profile_needs_calibration": self.baseline_profile_needs_calibration,
+            "target_profile_baseline_calibrated": self.target_profile_baseline_calibrated,
+            "impasse_profile_needs_restudy": self.impasse_profile_needs_restudy,
+            "last_impasse_restudy_settled": self.last_impasse_restudy_settled,
             "reference_runbook_needs_refresh": self.reference_runbook_needs_refresh,
             "watchdog_next_interval_seconds": self.watchdog_next_interval_seconds,
             "watchdog_wake_settled_target": self.watchdog_wake_settled_target,
@@ -804,7 +969,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 pending_continuation_parents=list(self.exploration.pending_continuation_parents),
                 requested_directions=list(self.exploration.requested_directions),
                 experiment_queue_hints=self.experiments.snapshot_queue_hints(),
-                experiment_calibration_history=self.experiments.snapshot_calibration_history(),
                 interrupted_runs=self.experiments.snapshot_interrupted_runs(),
             )
         self.experiments.wake_if_lazy_work_pending()
@@ -942,7 +1106,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             or self.shutting_down
         ):
             return
-        if self.needs_target_profile_study():
+        if not self.has_target_profile() or self.reference_profile_needs_refresh:
             return
         experimenter_enabled = (
             ExperimenterAgent in self.active_required_roles()

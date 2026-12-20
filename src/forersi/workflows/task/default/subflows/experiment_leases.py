@@ -394,7 +394,10 @@ def unblock_satisfied_deferrals(
         return
     total_units = max(1, len(subflow.resource_units))
     for item_id, entry in subflow.entries.items():
-        if item_id == exclude_item_id or not entry.deferred_by:
+        if item_id == exclude_item_id or not (
+            entry.deferred_by
+            or (entry.is_team_waiting and entry.hint.deferred and entry.retry_not_before > 0.0)
+        ):
             continue
         raw_need = max(1, subflow.exploration_pool.get(item_id).required_units)
         needed = 1 if raw_need > total_units else raw_need
@@ -627,12 +630,8 @@ def queued_experiment_summaries(
             row["requested_direction"] = True
         if entry.hint.evaluation_mode is not None:
             row["evaluation_mode"] = entry.hint.evaluation_mode
-        if entry.hint.assessed_gain_pct is not None:
-            row["assessed_gain_pct"] = entry.hint.assessed_gain_pct
-            if entry.hint.assessed_rationale:
-                row["assessed_rationale"] = entry.hint.assessed_rationale
-            if entry.hint.assessed_by:
-                row["assessed_by"] = entry.hint.assessed_by
+        if entry.hint.deferred:
+            row["deferred"] = True
         if item.estimated_seconds is not None:
             row["estimated_seconds"] = item.estimated_seconds
         if warm_match_rows:

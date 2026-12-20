@@ -16,9 +16,9 @@ This reference captures ForeRSI principles for running task optimization and exp
 ## Measurement Integrity and Calibration
 
 - Require 100% workload, dataset, and evaluation parity against `#0` for any `status="valid"` measurement; mark partial screens as `status="reference"` and truncated or broken runs as `status="failed"` with `value=None`.
-- Judge candidate priority independently from code diffs, physical analysis, and historical calibration rather than anchoring on an author's unverified projected gain.
-- Track predicted gain versus actual measured gain across recent runs, avoid scoring the exact same `(item, workspace, frontier)` twice, and use `defer` or `supersede` freely when stronger frontiers overtake queued items.
-- Never let an unverified `publish=False` retirement write an absolute "infeasible" rule into shared `knowledge_base/` without primary physical disproof.
+- Treat `shared/target_profile.md` as falsifiable: calibrate pre-`#0` predictions against `#0` raw `artifacts/` immediately after baseline measurement, and re-study primary external literature/code to refactor problem representations when consecutive branches stall.
+- Give epistemic diagnosis, minimal toy/discriminating probes, and clean external open-source baseline reproductions first-class execution priority alongside optimization candidates; bank verified reusable baselines or harnesses via `adopted_conditions=[]` stepping stones.
+- Reconcile `expected_value` and predicted intermediate observables against raw measured `artifacts/` at every settlement so refuted assumptions update `target_profile.md` and `<session>/knowledge_base/` without writing absolute "infeasible" claims lacking physical disproof.
 
 ## Fast Screening and Compute Economy
 

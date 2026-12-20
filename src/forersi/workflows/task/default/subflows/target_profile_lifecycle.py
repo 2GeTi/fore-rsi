@@ -157,6 +157,7 @@ async def prepare_target_profile_before_step(
             continue
         did_yield = True
         study_completed = False
+        claimed_mode = subflow.workflow.target_profile_study_mode() or "cold_start"
         barrier.claim(has_profile=subflow.workflow.has_target_profile())
         try:
             outcome = await run_target_profile_study_once(
@@ -168,9 +169,11 @@ async def prepare_target_profile_before_step(
             )
             study_completed = outcome == "completed"
         finally:
+            next_mode = subflow.workflow.target_profile_study_mode()
             barrier.release(
                 study_completed=study_completed,
-                needs_study=subflow.workflow.needs_target_profile_study(),
+                needs_study=next_mode is not None,
+                next_mode_ready=(next_mode is not None and next_mode != claimed_mode),
             )
             subflow.wake_dispatcher()
         if outcome == "stopped" or subflow.is_stopping():
@@ -259,9 +262,11 @@ async def run_cold_start_target_profile(
         slot.studying_target_profile = False
         if slot.driver_task is asyncio.current_task():
             slot.driver_task = None
+        next_mode = subflow.workflow.target_profile_study_mode()
         subflow.target_profile.release(
             study_completed=study_completed,
-            needs_study=subflow.workflow.needs_target_profile_study(),
+            needs_study=next_mode is not None,
+            next_mode_ready=(next_mode is not None and next_mode != "cold_start"),
         )
         subflow.wake_dispatcher()
 
@@ -304,10 +309,20 @@ async def run_target_profile_study_once(
             )
             if explorer is None or subflow.is_stopping():
                 return "stopped" if subflow.is_stopping() else "aborted"
-            await explorer.study_framework(subflow.workflow.task.current_revision_file)
+            study_mode = subflow.workflow.target_profile_study_mode() or "cold_start"
+            had_measured_baseline = subflow.workflow.has_measured_baseline()
+            explorer.active_study_mode = study_mode
+            try:
+                await explorer.study_framework(subflow.workflow.task.current_revision_file)
+            finally:
+                explorer.active_study_mode = None
             if subflow.is_stopping():
                 return "stopped"
-            subflow.workflow.reference_profile_needs_refresh = False
+            subflow.workflow.complete_target_profile_study(
+                study_mode,
+                had_measured_baseline=had_measured_baseline,
+                exclude_explorer=explorer,
+            )
             subflow.workflow.save_checkpoint()
             subflow.workflow.maybe_request_foundation_watchdog_review()
         return "completed"

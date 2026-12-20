@@ -257,8 +257,21 @@ async def activate_initial_slot(subflow: ExplorationSubflow, slot: ExplorerSlot)
 
 
 def settle_baseline(subflow: ExplorationSubflow, *, exclude: ExplorerAgent | None = None) -> None:
-    """Mark `#0` settled, notify active peers, and release parked conclusions."""
+    """Mark `#0` settled, arm single-owner post-`#0` calibration if still uncalibrated, and notify peers."""
     subflow.mark_baseline_settled()
+    in_flight_study = any(s.studying_target_profile for s in subflow.slots.values())
+    if (
+        subflow.workflow.has_measured_baseline()
+        and not subflow.workflow.target_profile_baseline_calibrated
+        and (
+            subflow.workflow.has_target_profile()
+            or in_flight_study
+            or not subflow.target_profile.attempted
+        )
+    ):
+        subflow.workflow.baseline_profile_needs_calibration = True
+        if not in_flight_study:
+            subflow.target_profile.attempted = False
     baseline_item = subflow.workflow.exploration_pool.get(BASELINE_ID)
     valid_metrics = [
         f"{m.condition} / {m.metric} = {m.value} {m.unit}"
@@ -271,10 +284,17 @@ def settle_baseline(subflow: ExplorationSubflow, *, exclude: ExplorerAgent | Non
         or baseline_item.analysis_summary
         or "completed"
     )
+    calibrated_note = (
+        f" Re-read `{subflow.workflow.target_profile_path}` for empirically calibrated "
+        f"#{BASELINE_ID} hotspot shares and falsified pre-run assumptions."
+        if subflow.workflow.target_profile_baseline_calibrated
+        and subflow.workflow.has_target_profile()
+        else ""
+    )
     broadcast_baseline_notice(
         subflow,
         f"[Baseline #{BASELINE_ID} settled] Baseline #{BASELINE_ID} is now mature ({summary}). "
-        "Use `comparison_catalog` / exploration #0's record for baseline comparisons.",
+        f"Use `comparison_catalog` / exploration #0's record for baseline comparisons.{calibrated_note}",
         exclude_explorer=exclude,
         include_experimenters=True,
     )

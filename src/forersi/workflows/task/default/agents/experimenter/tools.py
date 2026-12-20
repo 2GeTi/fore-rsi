@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""MCP tool handlers exposed to `ExperimenterAgent` for menu triage, claims, leases, tracking, cleanup, and reports.
+"""MCP tool handlers exposed to `ExperimenterAgent` for menu claims, returns, leases, tracking, cleanup, and reports.
 
-Docstrings on `assess_queued_experiment`, `claim_experiment`, `return_queued_experiment`,
-`set_experiment_resources`, `set_experiment_capacity`, `track_experiment`, `list_experiments`,
-`confirm_experiment_cleanup`, and `submit_experiment_report` are surfaced directly to the
-Experimenter LLM; shared-pool exclusivity, atomic claim arbitration, capacity coalescing, and
-PID/timer reminders live in `ExperimentSubflow`.
+Docstrings on `claim_experiment`, `return_queued_experiment`, `set_experiment_resources`,
+`set_experiment_capacity`, `track_experiment`, `list_experiments`, `confirm_experiment_cleanup`,
+and `submit_experiment_report` are surfaced directly to the Experimenter LLM; shared-pool
+exclusivity, atomic claim arbitration, capacity coalescing, and PID/timer reminders live in
+`ExperimentSubflow`.
 """
 
 from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import FiniteFloat, PositiveInt
+from pydantic import PositiveInt
 
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
 
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from .agent import ExperimenterAgent
 
 __all__ = [
-    "assess_queued_experiment",
     "claim_experiment",
     "confirm_experiment_cleanup",
     "list_experiments",
@@ -32,38 +31,6 @@ __all__ = [
     "submit_experiment_report",
     "track_experiment",
 ]
-
-
-async def assess_queued_experiment(
-    exploration_id: RequiredText,
-    expected_gain_pct: FiniteFloat,
-    rationale: SingleLineText,
-    *,
-    experimenter: "ExperimenterAgent",
-) -> dict[str, object]:
-    """Record or update your independent pre-experiment expected frontier gain (`%`) for a queued candidate.
-
-    Inspect the candidate's actual workspace code/diff, `record.md` offline probe outputs, and
-    `target_profile.md` bottleneck shares (never trusting an Explorer's unverified self-claim
-    blindly), then record your estimated percentage improvement (`> 0` when expected either to
-    advance the measured frontier directly OR to land a verified higher-ceiling architectural,
-    component, or turnaround stepping stone that unlocks larger compounding gains via in-node
-    refinement or sibling synthesis; `<= 0` when trapped in a low-ceiling tweak or dominated with
-    no compounding value) and a concise causal `rationale`. The pending candidate menu re-sorts
-    immediately by Experimenter `assessed_gain_pct` while leaving Explorer self-claims out of queue
-    ordering. Prefer `return_queued_experiment(..., retire=True)` to prune duplicates, hallucinated
-    claims, or dead-end micro-tweaks outright, and `retire=False` to fast-bounce fixable
-    pre-measurement build/startup bugs.
-    """
-    try:
-        return experimenter.workflow.experiments.assess_member_queued_experiment(
-            experimenter,
-            exploration_id,
-            float(expected_gain_pct),
-            rationale,
-        )
-    except ValueError as error:
-        raise ToolError(str(error)) from error
 
 
 async def claim_experiment(
@@ -119,32 +86,6 @@ async def return_queued_experiment(
     if in_step:
         experimenter.require_tool_submission(return_queued_experiment.__name__, allow_multiple=True)
     try:
-        challenge_note = (
-            await experimenter.workflow.experiments.maybe_challenge_unilateral_retirement(
-                experimenter,
-                exploration_id,
-                reason,
-                retire=retire,
-                resources_released=resources_released,
-                disposition=disposition,
-            )
-        )
-        if challenge_note:
-            clean_id = exploration_id.strip().lstrip("#")
-            if (
-                clean_id
-                and clean_id not in experimenter.turn_claimed_ids
-                and clean_id not in experimenter.turn_initial_target_ids
-            ):
-                experimenter.attribute_unbound_turn_work(clean_id)
-                experimenter.record_turn_node_id(clean_id)
-            effective_disposition = disposition or ("retire" if retire else "bounce")
-            raise ToolError(
-                f"{challenge_note}\n\n"
-                f"Verify these premise questions against primary code and artifacts before closing #{clean_id}. "
-                f"If the branch should still be {effective_disposition}d after verification, call "
-                f"`return_queued_experiment` again; otherwise claim or assess it."
-            )
         result = experimenter.workflow.experiments.return_member_queued_experiment(
             experimenter,
             exploration_id,

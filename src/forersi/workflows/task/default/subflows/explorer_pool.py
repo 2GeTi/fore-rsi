@@ -135,8 +135,6 @@ class ExplorerSlot:
     working_focus: str | None = None
     finish_review_attempts: int = 0
     rounds_without_progress: int = 0
-    last_stagnation_challenge_streak: int = 0
-    last_retry_challenge_key: tuple[str, int] | None = None
     consecutive_aborted_rounds: int = 0
     transient_recoveries: int = 0
     paused_error: AgentTransientTurnError | None = None
@@ -166,7 +164,6 @@ class ExplorerSlot:
         self.continuation_candidate_measurements_snapshot = None
         self.continuation_candidate_adopted_conditions = None
         self.working_focus = None
-        self.last_retry_challenge_key = None
 
     def enter_implement(
         self,
@@ -227,7 +224,6 @@ class ExplorerSlot:
         self.finish_review_attempts = 0
         self.consecutive_aborted_rounds = 0
         self.round_started_at = None
-        self.last_retry_challenge_key = None
 
     def clear_pause(self) -> None:
         """Clear transient pause error state on this slot."""
@@ -325,9 +321,15 @@ class TargetProfileBarrier:
         if not has_profile:
             self.done.clear()
 
-    def release(self, *, study_completed: bool, needs_study: bool) -> None:
-        """Release the barrier, reopening `attempted` only when study exited before satisfying `needs_study`."""
-        if not study_completed and needs_study:
+    def release(
+        self,
+        *,
+        study_completed: bool,
+        needs_study: bool,
+        next_mode_ready: bool = False,
+    ) -> None:
+        """Release the barrier, reopening `attempted` on incomplete abort or a new study phase."""
+        if (not study_completed and needs_study) or (study_completed and next_mode_ready):
             self.attempted = False
         self.done.set()
 
@@ -355,6 +357,7 @@ class ExplorerPoolBase:
     baseline_attempts: int
     target_profile: TargetProfileBarrier
     settled_candidates_total: int
+    unpromoted_settled_streak: int
     startup_audit_requested: bool
 
     # Methods implemented by `ExplorationSubflow` business flow:
@@ -1505,7 +1508,7 @@ class ExplorerPoolBase:
                 slot.begin_round(
                     self.claim_next_round_assignment(ignore_pending_implementations=True)
                 )
-            elif needs_profile_slot and slot.waiting_on_backpressure:
+            elif needs_profile_slot:
                 needs_profile_slot = False
                 slot.begin_round(NewExplorationRound())
             else:
@@ -1684,6 +1687,15 @@ class ExplorerPoolBase:
             for cid, it in items_by_id.items()
             if cid != BASELINE_ID and it.reused_from is None and it.status in ("mature", "retired")
         )
+        trailing_unpromoted = 0
+        for cid, it in reversed(tuple(items_by_id.items())):
+            if cid == BASELINE_ID or it.reused_from is not None or it.status not in ("mature", "retired"):
+                continue
+            if it.status == "mature":
+                break
+            if it.measurements or it.experiment_result:
+                trailing_unpromoted += 1
+        self.unpromoted_settled_streak = trailing_unpromoted
         self.startup_audit_requested = (
             self.settled_candidates_total >= self.EARLY_STARTUP_AUDIT_CANDIDATES
         )

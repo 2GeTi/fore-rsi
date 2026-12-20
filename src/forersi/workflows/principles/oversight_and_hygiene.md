@@ -18,7 +18,7 @@ This reference defines how ForeRSI separates working memory, blind verification,
 
 - Cover the core oversight dimensions without routine bloat:
   1. Task rules, `operator_intent.md`, baseline/workload parity, and `Checker` depth.
-  2. Active role health: `Explorer` stalls or costly zero-measurement self-retirements; `Experimenter` calibration drift or queue inflation; `Checker` fast rubber-stamp drift.
+  2. Active role health: `Explorer` stalls or costly zero-measurement self-retirements; `Experimenter` queue starvation or unverified host/runbook setup; `Checker` fast rubber-stamp drift.
   3. Portfolio balance, deep-work protection, multi-parent synthesis, and on-demand external SOTA/ceiling checks (Wave-1 launch or plateaus, skipped during urgent crash/stall incidents).
   4. Resource/disk hygiene, role quotas, and single-writer `<session>/knowledge_base/` curation.
 - Stage file edits strictly in isolation: Watchdog (`sidecar-watchdog`, usable attached inside a session, called via `run_subworkflow`, or run standalone via `--reference <session>`) writes edits to `shared/` and `<session>/knowledge_base/` inside `<sidecar>/runtime/workflow/staging/review-<N>/` and commits them atomically with conflict checks only after blind `Checker` approves; candidate `workspaces/` belong to the target session's working roles.

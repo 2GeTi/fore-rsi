@@ -35,6 +35,7 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflow_runtimes.workspace_provisioning import is_populated_checkout_directory
 
+from ...checkpoint import TargetProfileStudyMode
 from .lineage import find_unmerged_component_leaders
 from .tools import (
     ConclusionDecision,
@@ -92,6 +93,8 @@ class ExplorerAgent(BaseAgent):
         self.next_action: ConclusionDecision | None = None
         self.staged_reference_adoption: ReferenceAdoptionPlan | None = None
         self.unadopted_reflection: dict[str, object] | None = None
+        self.active_study_mode: TargetProfileStudyMode | None = None
+        self.calibrate_target_profile_in_conclude: bool = False
         tools: list[AgentTool] = [
             announce_exploration_focus,
             submit_exploration_item,
@@ -185,30 +188,47 @@ class ExplorerAgent(BaseAgent):
         return tuple(lines)
 
     async def study_framework(self, task_file: Path) -> None:
-        """Distill or refresh task invariants, codebase architecture, and hot paths into `shared/target_profile.md`.
-
-        Called once via `target_profile_lifecycle.run_target_profile_study_once` when
-        `target_profile.md` is absent or freshly inherited from an earlier `--reference` session.
-        """
+        """Author, calibrate, or re-study `shared/target_profile.md` across cold start, `#0`, and plateaus."""
         previous_item_id = self.current_exploration_item_id
         self.current_exploration_item_id = None
         self.refresh_system_prompt()
         try:
-            refresh_existing = self.workflow.has_target_profile()
+            study_mode = (
+                self.active_study_mode or self.workflow.target_profile_study_mode() or "cold_start"
+            )
+            refresh_existing = study_mode == "cold_start" and self.workflow.has_target_profile()
             baseline_registered = False
             baseline_workspace: str | None = None
+            baseline_measurements: list[dict[str, object]] = []
+            baseline_artifacts_dir: str | None = None
             with suppress(FileNotFoundError, KeyError):
                 baseline_item = self.workflow.exploration_pool.get(BASELINE_ID)
                 baseline_registered = True
                 baseline_workspace = baseline_item.code_workspace_path
+                baseline_measurements = baseline_item.model_dump(mode="json")["measurements"]
+                cand_artifacts = (
+                    self.workflow.exploration_pool.item_directory(BASELINE_ID, baseline_item.name)
+                    / "artifacts"
+                ).resolve()
+                if cand_artifacts.is_dir():
+                    baseline_artifacts_dir = str(cand_artifacts)
+            recent_discrepancies = (
+                self.workflow.recent_prediction_discrepancies(limit=6)
+                if study_mode == "restudy_impasse"
+                else []
+            )
             prompt = self.render_user_prompt(
                 "explorer/study_framework.j2",
                 {
                     "task_file": task_file,
                     "shared_cache": self.workflow.shared_cache,
+                    "study_mode": study_mode,
                     "refresh_existing": refresh_existing,
                     "baseline_registered": baseline_registered,
                     "baseline_workspace_path": baseline_workspace,
+                    "baseline_measurements": baseline_measurements,
+                    "baseline_artifacts_directory": baseline_artifacts_dir,
+                    "recent_settled_discrepancies": recent_discrepancies,
                 },
             )
             await self.run_unstructured_turn(prompt, step="study_framework")
@@ -344,6 +364,7 @@ class ExplorerAgent(BaseAgent):
                 / f"item-{exploration_item_id}-conclusion.md",
                 exploration_item_id=exploration_item_id,
                 feedback=feedback,
+                calibrate_target_profile=self.calibrate_target_profile_in_conclude,
             ):
                 return self.next_action
             return None

@@ -16,16 +16,12 @@ operator reports relayed via the Coordinator.
 """
 
 import asyncio
-import hashlib
-import json
-import math
 from collections import deque
-from collections.abc import Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 
@@ -34,7 +30,6 @@ from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentState,
     AgentTransientTurnError,
-    AgentTurnError,
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.experiment_report import (
@@ -147,7 +142,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.running = False
         self.runbook_study_attempted = False
         self.runbook_study_in_progress = False
-        self.runbook_challenged = False
         self.infra_turn_in_progress = False
         self.cleanup_in_progress = False
         self.last_cleanup_attempt_at = 0.0
@@ -158,9 +152,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
         self.reclaim_lock = asyncio.Lock()
         self.consecutive_experiment_failures = 0
         self.consecutive_fast_bounces = 0
-        self.consecutive_positive_assessments = 0
-        self.calibration_history: list[dict[str, object]] = []
-        self.challenged_retirement_ids: set[str] = set()
         self.background_io_tasks: set[asyncio.Task[object]] = set()
         self.draining_background_io = False
         self.last_low_utilization_alert_at = 0.0
@@ -410,123 +401,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
             **self.item_menu_paths(clean_id),
         }
 
-    def assess_member_queued_experiment(
-        self,
-        member: ExperimenterAgent,
-        exploration_id: str,
-        expected_gain_pct: float,
-        rationale: str,
-    ) -> dict[str, object]:
-        """Record `member`'s independent pre-experiment expected gain (`%`) on a waiting candidate."""
-        if (stop_reason := self.workflow.task.stop_reason) is not None:
-            raise ValueError(stop_reason)
-        if member not in self.members or member.state in (AgentState.RETIRED, AgentState.FAILED):
-            raise ValueError("Only active resident Experimenters may assess queued experiments.")
-        clean_id = exploration_id.strip().lstrip("#")
-        clean_rationale = rationale.strip()
-        if not clean_id or not clean_rationale:
-            raise ValueError("Both exploration_id and a concise technical rationale are required.")
-        if clean_id == BASELINE_ID:
-            raise ValueError(
-                "Baseline #0 is mandatory and does not take a pre-run gain assessment."
-            )
-        if not math.isfinite(expected_gain_pct):
-            raise ValueError("expected_gain_pct must be a finite percentage.")
-
-        entry = self.entries.get(clean_id)
-        if entry is None:
-            raise ValueError(f"Exploration item {clean_id!r} is no longer in the experiment queue.")
-        if not entry.is_team_waiting:
-            raise ValueError(
-                f"Item #{clean_id} is already in phase {entry.phase!r}; assess waiting queued items only."
-            )
-
-        rounded_gain = round(float(expected_gain_pct), 2)
-        actor = member.get_full_name()
-        item = self.exploration_pool.get(clean_id)
-        catalog = self.exploration_pool.comparison_catalog()
-        frontier_sig = tuple(
-            (
-                str(row.get("condition") or ""),
-                str(row.get("metric") or ""),
-                row.get("best_value"),
-            )
-            for row in catalog
-        )
-        frontier_digest = hashlib.sha256(
-            json.dumps(frontier_sig, default=str, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:16]
-        dedupe_key = (
-            f"{item.submitted_workspace_fingerprint or item.code_workspace_path or ''}|"
-            f"{frontier_digest}"
-        )
-        (
-            assessed_condition,
-            assessed_metric,
-            assessed_frontier_value,
-            assessed_frontier_values,
-        ) = snapshot_frontier_reference(catalog, item.target_metrics)
-        prior_gain = entry.hint.assessed_gain_pct
-        prior_rationale = entry.hint.assessed_rationale
-        is_duplicate_assessment = (
-            entry.hint.assessed_dedupe_key == dedupe_key
-            and prior_gain is not None
-            and abs(prior_gain - rounded_gain) < 0.05
-        )
-        entry.hint.assessed_gain_pct = rounded_gain
-        entry.hint.assessed_rationale = clean_rationale
-        entry.hint.assessed_by = member.agent_name
-        entry.hint.assessed_dedupe_key = dedupe_key
-        entry.hint.assessed_condition = assessed_condition
-        entry.hint.assessed_metric = assessed_metric
-        entry.hint.assessed_frontier_value = assessed_frontier_value
-        entry.hint.assessed_frontier_values = assessed_frontier_values
-        if rounded_gain > 0:
-            entry.hint.deferred = False
-            if not is_duplicate_assessment:
-                self.consecutive_positive_assessments += 1
-        else:
-            self.consecutive_positive_assessments = 0
-        member.turn_assessed_ids.add(clean_id)
-        member.record_turn_node_id(clean_id)
-        member.attribute_unbound_turn_work(clean_id)
-        if not is_duplicate_assessment and (
-            prior_gain != rounded_gain or prior_rationale != clean_rationale
-        ):
-            sign = "+" if rounded_gain > 0 else ""
-            self.exploration_pool.append_record(
-                clean_id,
-                f"\nPre-experiment assessment ({actor}): {sign}{rounded_gain:g}% expected vs frontier: {clean_rationale}\n",
-            )
-        if (
-            self.consecutive_positive_assessments >= 5
-            and self.consecutive_positive_assessments % 5 == 0
-        ):
-            self.workflow.request_watchdog_review(
-                f"Experimenter triage recorded {self.consecutive_positive_assessments} consecutive "
-                "positive assessments with zero retirements, deferrals, or supersessions; audit "
-                "queue estimate calibration and pruning discipline."
-            )
-        self.workflow.save_checkpoint()
-        self.workflow.request_report_refresh()
-        unassessed_ids = [
-            cid
-            for cid in self.unassigned_waiting_ids
-            if cid != BASELINE_ID
-            and (w_entry := self.entries.get(cid)) is not None
-            and w_entry.resume_pin is None
-            and w_entry.hint.assessed_gain_pct is None
-            and not w_entry.hint.deferred
-        ]
-        return {
-            "exploration_id": clean_id,
-            "assessed_gain_pct": rounded_gain,
-            "assessed_by": member.agent_name,
-            "rationale": clean_rationale,
-            "unassessed_queued_ids": unassessed_ids,
-            "free_resources": list(free_units(self)),
-        }
-
     def validate_return_queued_experiment(
         self,
         member: ExperimenterAgent,
@@ -537,7 +411,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
         resources_released: bool = True,
         disposition: Literal["retire", "bounce", "defer", "supersede"] | None = None,
     ) -> tuple[str, str, Literal["retire", "bounce", "defer", "supersede"], ExperimentEntry]:
-        """Validate `return_queued_experiment` invariants before Socratic challenge or state mutation."""
+        """Validate `return_queued_experiment` invariants before mutating queue state."""
         if (stop_reason := self.workflow.task.stop_reason) is not None:
             raise ValueError(stop_reason)
         if member not in self.members or member.state in (AgentState.RETIRED, AgentState.FAILED):
@@ -599,74 +473,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 )
         return clean_id, clean_reason, effective_disposition, entry
 
-    async def maybe_challenge_unilateral_retirement(
-        self,
-        member: ExperimenterAgent,
-        exploration_id: str,
-        reason: str,
-        *,
-        retire: bool = True,
-        resources_released: bool = True,
-        disposition: Literal["retire", "bounce", "defer", "supersede"] | None = None,
-    ) -> str | None:
-        """Run one fault-isolated Mode-A Socratic check before Experimenter retires or supersedes a branch."""
-        clean_id, clean_reason, effective_disposition, _ = self.validate_return_queued_experiment(
-            member,
-            exploration_id,
-            reason,
-            retire=retire,
-            resources_released=resources_released,
-            disposition=disposition,
-        )
-        if effective_disposition not in ("retire", "supersede"):
-            return None
-        if (
-            clean_id in self.challenged_retirement_ids
-            or self.workflow.checker_sidecar is None
-            or self.is_stopping()
-        ):
-            return None
-        self.challenged_retirement_ids.add(clean_id)
-        item = self.exploration_pool.get(clean_id)
-        item_dir = self.exploration_pool.item_directory(clean_id, item.name)
-        artifacts_dir = (item_dir / "artifacts").resolve()
-        rec_path = self.exploration_pool.exploration_record_path(clean_id, name=item.name)
-        primary_paths: list[Path | str] = []
-        if item.code_workspace_path:
-            primary_paths.append(item.code_workspace_path)
-        for parent_id in item.parent_exploration_ids:
-            with suppress(FileNotFoundError, KeyError):
-                parent_ws = self.exploration_pool.get(parent_id).code_workspace_path
-                if parent_ws:
-                    primary_paths.append(parent_ws)
-        if artifacts_dir.is_dir():
-            primary_paths.append(artifacts_dir)
-        primary_paths.append(rec_path)
-        if self.exploration_pool.database_path.is_file():
-            primary_paths.append(self.exploration_pool.database_path)
-        if self.workflow.runbook_path.is_file():
-            primary_paths.append(self.workflow.runbook_path)
-        try:
-            return await self.workflow.checker_sidecar.challenge_member(
-                member,
-                target_member=member.get_full_name(),
-                trigger_reason=(
-                    f"Experimenter {member.agent_name} is unilaterally closing Explorer branch "
-                    f"#{clean_id} ({item.name}, disposition={effective_disposition!r}) with reason: "
-                    f"{clean_reason}"
-                ),
-                artifact_paths=primary_paths,
-                topics=("eval", "oversight"),
-                node_ids=(clean_id,),
-            )
-        except (AgentTurnError, OSError) as err:
-            logger.warning(
-                "Skipping advisory Experimenter retirement Socratic challenge on #{}: {}",
-                clean_id,
-                err,
-            )
-            return None
-
     def return_member_queued_experiment(
         self,
         member: ExperimenterAgent,
@@ -692,16 +498,18 @@ class ExperimentSubflow(ExperimenterPoolBase):
         if effective_disposition == "defer":
             entry.hint.deferred = True
             entry.hint.priority = "low"
-            entry.hint.assessed_rationale = clean_reason
-            entry.hint.assessed_by = member.agent_name
-            self.consecutive_positive_assessments = 0
+            entry.deferred_by.clear()
+            entry.retry_not_before = monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS
+            self.tracking_changed.set()
             if (
                 clean_id not in member.turn_claimed_ids
                 and clean_id not in member.turn_initial_target_ids
             ):
                 member.attribute_unbound_turn_work(clean_id)
-            member.turn_assessed_ids.add(clean_id)
+            member.turn_deferred_ids.add(clean_id)
             member.record_turn_node_id(clean_id)
+            if not self.has_actionable_menu_capacity(member):
+                member.turn_settled_ids.add(clean_id)
             self.exploration_pool.append_record(
                 clean_id,
                 f"\nDeferred to back of experiment queue ({member.get_full_name()}): {clean_reason}\n",
@@ -725,7 +533,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
             member.attribute_unbound_turn_work(clean_id)
         actor = member.get_full_name()
         if effective_retire:
-            self.consecutive_positive_assessments = 0
             label = (
                 "Superseded by stronger frontier"
                 if effective_disposition == "supersede"
@@ -961,7 +768,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
         """
         if self.is_stopping():
             return None
-        self.challenged_retirement_ids.discard(exploration_item_id)
         exploration_item = self.exploration_pool.get(exploration_item_id)
         if exploration_item.experiment_result is not None:
             raise ValueError(
@@ -1020,21 +826,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
             hint=ExperimentQueueHint(
                 priority=resolved_priority,
                 evaluation_mode=resolved_eval_mode,
-                assessed_gain_pct=saved_hint.assessed_gain_pct if saved_hint is not None else None,
-                assessed_rationale=saved_hint.assessed_rationale
-                if saved_hint is not None
-                else None,
-                assessed_by=saved_hint.assessed_by if saved_hint is not None else None,
-                assessed_dedupe_key=saved_hint.assessed_dedupe_key
-                if saved_hint is not None
-                else None,
-                assessed_frontier_value=saved_hint.assessed_frontier_value
-                if saved_hint is not None
-                else None,
-                assessed_condition=saved_hint.assessed_condition
-                if saved_hint is not None
-                else None,
-                assessed_metric=saved_hint.assessed_metric if saved_hint is not None else None,
+                deferred=saved_hint.deferred if saved_hint is not None else False,
             ),
         )
         if team_measures and exploration_item_id == BASELINE_ID:
@@ -1053,15 +845,12 @@ class ExperimentSubflow(ExperimenterPoolBase):
         wave_index: int = 1,
         wave_size: int = 1,
         wave_peers: tuple[str, ...] = (),
-        triage_only: bool = False,
     ) -> None:
-        """Wake `member` to self-select, claim, launch, assess, or return items from `menu_item_ids`."""
+        """Wake `member` to self-select, claim, launch, or return items from `menu_item_ids`."""
         failure_reason: str | None = None
         transient_interrupted = False
         member.turn_settled_ids.clear()
         member.turn_claimed_ids.clear()
-        member.turn_assessed_ids.clear()
-        member.triage_only_turn = triage_only
         try:
             if not self.can_start_measurements:
                 return
@@ -1088,7 +877,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 self.workflow.shutting_down = True
             raise
         finally:
-            member.triage_only_turn = False
             self.active_menu_members.discard(member)
             self.busy_members.discard(member)
             if not transient_interrupted:
@@ -1108,26 +896,19 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 failure_reason is not None
                 and not transient_interrupted
                 and not self.workflow.shutting_down
+                and not member.turn_settled_ids
+                and not member.turn_claimed_ids
             ):
-                should_backoff_all = (
-                    not triage_only
-                    and not member.turn_settled_ids
-                    and not member.turn_claimed_ids
-                    and not member.turn_assessed_ids
-                )
-                if should_backoff_all or triage_only:
-                    backoff = monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS
-                    backed_off = False
-                    for cid in menu_item_ids:
-                        c_entry = self.entries.get(cid)
-                        if c_entry is None or not c_entry.is_team_waiting:
-                            continue
-                        if triage_only and c_entry.hint.assessed_gain_pct is not None:
-                            continue
-                        c_entry.retry_not_before = max(c_entry.retry_not_before, backoff)
-                        backed_off = True
-                    if backed_off:
-                        self.tracking_changed.set()
+                backoff = monotonic() + EXTERNAL_CAPACITY_BACKOFF_SECONDS
+                backed_off = False
+                for cid in menu_item_ids:
+                    c_entry = self.entries.get(cid)
+                    if c_entry is None or not c_entry.is_team_waiting:
+                        continue
+                    c_entry.retry_not_before = max(c_entry.retry_not_before, backoff)
+                    backed_off = True
+                if backed_off:
+                    self.tracking_changed.set()
             settle_failed_member_runs(self, member)
             self.workflow.save_checkpoint()
             if not self.workflow.shutting_down:
@@ -1878,11 +1659,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
             leased_count = max(item.required_units, len(held_units))
             duration_fields["experiment_duration_seconds"] = measured_seconds
             duration_fields["experiment_unit_seconds"] = measured_seconds * max(1, leased_count)
-        fallback_frontier_map = (
-            frontier_denominator_map(self.exploration_pool.comparison_catalog())
-            if entry.hint.assessed_gain_pct is not None and cleanup_evidence is None
-            else None
-        )
         self.exploration_pool.update(
             exploration_item_id,
             changes=duration_fields,
@@ -1895,18 +1671,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
             status=status,
             branch_stop_reason=stop_reason,
         )
-        if entry.hint.assessed_gain_pct is not None and cleanup_evidence is None:
-            self.record_calibration_outcome(
-                exploration_item_id,
-                predicted_pct=entry.hint.assessed_gain_pct,
-                assessor=entry.hint.assessed_by,
-                measurements=report.measurements,
-                assessed_frontier_value=entry.hint.assessed_frontier_value,
-                assessed_condition=entry.hint.assessed_condition,
-                assessed_metric=entry.hint.assessed_metric,
-                assessed_frontier_values=entry.hint.assessed_frontier_values,
-                fallback_frontier_map=fallback_frontier_map,
-            )
         if any(m.status != "failed" for m in report.measurements):
             self.consecutive_experiment_failures = 0
             self.consecutive_fast_bounces = 0
@@ -2083,112 +1847,6 @@ class ExperimentSubflow(ExperimenterPoolBase):
             f"No resources are awaiting cleanup for exploration item {exploration_item_id}."
         )
 
-    def record_calibration_outcome(
-        self,
-        exploration_id: str,
-        *,
-        predicted_pct: float,
-        assessor: str | None,
-        measurements: Sequence[Any],
-        assessed_frontier_value: float | None = None,
-        assessed_condition: str | None = None,
-        assessed_metric: str | None = None,
-        assessed_frontier_values: dict[str, float] | None = None,
-        fallback_frontier_map: dict[tuple[str, str], float] | None = None,
-    ) -> None:
-        """Record actual vs predicted gain (%) against snapshotted frontier values for triage calibration."""
-        snapshotted_map = decode_frontier_snapshot_map(
-            assessed_frontier_values,
-            fallback_condition=assessed_condition,
-            fallback_metric=assessed_metric,
-            fallback_value=assessed_frontier_value,
-        )
-        matched_cond: str | None = None
-        matched_metric: str | None = None
-        matched_ref: float | None = None
-        actual_pct: float | None = None
-
-        def score_against_map(
-            ref_map: dict[tuple[str, str], float],
-        ) -> tuple[float | None, str | None, str | None, float | None]:
-            best_pct: float | None = None
-            best_cond: str | None = None
-            best_metric: str | None = None
-            best_ref: float | None = None
-            for meas in measurements:
-                if meas.status not in ("valid", "reference") or meas.value is None:
-                    continue
-                ref_val = ref_map.get((meas.condition, meas.metric))
-                if ref_val is None or abs(ref_val) <= 1e-12:
-                    continue
-                delta = (
-                    (float(meas.value) - ref_val)
-                    if meas.direction == "higher"
-                    else (ref_val - float(meas.value))
-                )
-                pct = (delta / abs(ref_val)) * 100.0
-                # Select the metric with the largest directional move (breaking ties toward gain)
-                # so parity guardrails held at 0.0% neither mask real target gains nor real drops.
-                if best_pct is None or (abs(pct), pct) > (abs(best_pct), best_pct):
-                    best_pct = pct
-                    best_cond = str(meas.condition)
-                    best_metric = str(meas.metric)
-                    best_ref = ref_val
-            return best_pct, best_cond, best_metric, best_ref
-
-        if snapshotted_map:
-            actual_pct, matched_cond, matched_metric, matched_ref = score_against_map(
-                snapshotted_map
-            )
-        elif assessed_frontier_value is not None and abs(assessed_frontier_value) > 1e-12:
-            for meas in measurements:
-                if meas.status not in ("valid", "reference") or meas.value is None:
-                    continue
-                delta = (
-                    (float(meas.value) - assessed_frontier_value)
-                    if meas.direction == "higher"
-                    else (assessed_frontier_value - float(meas.value))
-                )
-                pct = (delta / abs(assessed_frontier_value)) * 100.0
-                if actual_pct is None or (abs(pct), pct) > (abs(actual_pct), actual_pct):
-                    actual_pct = pct
-                    matched_cond = str(meas.condition)
-                    matched_metric = str(meas.metric)
-                    matched_ref = assessed_frontier_value
-
-        if actual_pct is None:
-            reference_map: dict[tuple[str, str], float] = dict(fallback_frontier_map or {})
-            if not reference_map:
-                with suppress(FileNotFoundError):
-                    baseline_item = self.exploration_pool.get(BASELINE_ID)
-                    for bm in baseline_item.measurements:
-                        if bm.status == "valid" and bm.value is not None:
-                            reference_map[(bm.condition, bm.metric)] = float(bm.value)
-            actual_pct, matched_cond, matched_metric, matched_ref = score_against_map(reference_map)
-
-        actual_rounded = round(actual_pct, 2) if actual_pct is not None else None
-        row: dict[str, object] = {
-            "exploration_id": exploration_id,
-            "predicted_pct": round(predicted_pct, 2),
-            "actual_vs_frontier_pct": actual_rounded,
-            "error_pct": (
-                round(predicted_pct - actual_rounded, 2) if actual_rounded is not None else None
-            ),
-            "assessor": assessor or "experimenter",
-        }
-        resolved_cond = matched_cond or assessed_condition
-        resolved_metric = matched_metric or assessed_metric
-        resolved_ref = matched_ref if matched_ref is not None else assessed_frontier_value
-        if resolved_cond is not None:
-            row["assessed_condition"] = resolved_cond
-        if resolved_metric is not None:
-            row["assessed_metric"] = resolved_metric
-        if resolved_ref is not None:
-            row["assessed_frontier_value"] = resolved_ref
-        self.calibration_history.append(row)
-        if len(self.calibration_history) > 12:
-            self.calibration_history = self.calibration_history[-12:]
-
     def stop_pending_experiments(self, reason: str) -> None:
         """Cancel unstarted `queued_for_experiment` items and flag active background runs on task stop."""
         for item_id, entry in tuple(self.entries.items()):
@@ -2354,94 +2012,3 @@ class ExperimentSubflow(ExperimenterPoolBase):
         )
         self.workflow.validate_experiment_report(item, report)
         return report
-
-
-def frontier_denominator_map(
-    catalog: Sequence[dict[str, object]],
-) -> dict[tuple[str, str], float]:
-    """Build `{(condition, metric): best_or_baseline_value}` from `comparison_catalog()`."""
-    denominators: dict[tuple[str, str], float] = {}
-    for row in catalog:
-        cond = str(row.get("condition") or "")
-        metric = str(row.get("metric") or "")
-        if not cond or not metric:
-            continue
-        raw_val = row.get("best_value")
-        if raw_val is None:
-            raw_val = row.get("baseline_value")
-        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
-            val = float(raw_val)
-            if math.isfinite(val):
-                denominators[(cond, metric)] = val
-    return denominators
-
-
-def encode_frontier_metric_key(condition: str, metric: str) -> str:
-    """Encode `(condition, metric)` losslessly as a compact JSON string key for checkpoints."""
-    return json.dumps([condition, metric], ensure_ascii=False, separators=(",", ":"))
-
-
-def decode_frontier_snapshot_map(
-    raw_map: dict[str, float] | None,
-    *,
-    fallback_condition: str | None = None,
-    fallback_metric: str | None = None,
-    fallback_value: float | None = None,
-) -> dict[tuple[str, str], float]:
-    """Decode `ExperimentQueueHint.assessed_frontier_values` (plus legacy single-metric fields)."""
-    decoded: dict[tuple[str, str], float] = {}
-    if raw_map:
-        for key, value in raw_map.items():
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
-                continue
-            val = float(value)
-            if not math.isfinite(val):
-                continue
-            try:
-                parsed = json.loads(key)
-            except ValueError:
-                continue
-            if (
-                isinstance(parsed, list)
-                and len(parsed) == 2
-                and isinstance(parsed[0], str)
-                and isinstance(parsed[1], str)
-                and parsed[0]
-                and parsed[1]
-            ):
-                decoded[(parsed[0], parsed[1])] = val
-    if (
-        fallback_condition
-        and fallback_metric
-        and fallback_value is not None
-        and math.isfinite(fallback_value)
-        and (fallback_condition, fallback_metric) not in decoded
-    ):
-        decoded[(fallback_condition, fallback_metric)] = float(fallback_value)
-    return decoded
-
-
-def snapshot_frontier_reference(
-    catalog: Sequence[dict[str, object]],
-    target_metrics: Sequence[Any],
-) -> tuple[str | None, str | None, float | None, dict[str, float]]:
-    """Snapshot all matching `(condition, metric)` frontier values for `target_metrics` (or full catalog)."""
-    denominators = frontier_denominator_map(catalog)
-    matched: list[tuple[str, str, float]] = []
-    seen: set[tuple[str, str]] = set()
-    for target in target_metrics:
-        cond = str(getattr(target, "condition", "") or "")
-        metric = str(getattr(target, "metric", "") or "")
-        pair = (cond, metric)
-        if pair in denominators and pair not in seen:
-            seen.add(pair)
-            matched.append((cond, metric, denominators[pair]))
-    if not matched:
-        matched = [(cond, metric, value) for (cond, metric), value in denominators.items()]
-    if not matched:
-        return None, None, None, {}
-    encoded_map = {
-        encode_frontier_metric_key(cond, metric): value for cond, metric, value in matched
-    }
-    first_cond, first_metric, first_value = matched[0]
-    return first_cond, first_metric, first_value, encoded_map

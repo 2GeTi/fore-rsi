@@ -30,6 +30,7 @@ __all__ = [
     "InboxNoticeCheckpoint",
     "InterruptedRunCheckpoint",
     "QueuePriority",
+    "TargetProfileStudyMode",
     "TaskDefaultWorkflowCheckpoint",
     "checkpoint_file_path",
     "load_checkpoint",
@@ -48,7 +49,27 @@ type ExplorerSlotStage = Literal[
 ]
 type QueuePriority = Literal["high", "normal", "low"]
 type EvaluationMode = Literal["screen", "full"]
+type TargetProfileStudyMode = Literal["cold_start", "calibrate_baseline", "restudy_impasse"]
 type BaselineMeasurementEntry = tuple[str, str, str, float | None]
+
+RETIRED_QUEUE_HINT_FIELDS = frozenset(
+    {
+        "assessed_gain_pct",
+        "assessed_rationale",
+        "assessed_by",
+        "assessed_dedupe_key",
+        "assessed_frontier_value",
+        "assessed_condition",
+        "assessed_metric",
+        "assessed_frontier_values",
+    }
+)
+RETIRED_CHECKPOINT_FIELDS = frozenset(
+    {
+        "watchdog_audit_in_progress",
+        "experiment_calibration_history",
+    }
+)
 
 
 class DeferredPublicationCheckpoint(BaseModel):
@@ -67,31 +88,26 @@ class DeferredPublicationCheckpoint(BaseModel):
 
 
 class ExperimentQueueHint(BaseModel):
-    """Workflow-internal scheduling hints and Experimenter pre-run expectation assessment."""
+    """Workflow-internal scheduling hints for an unassigned queued experiment."""
 
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_retired_hint_fields(cls, data: object) -> object:
+        """Ignore retired Experimenter pre-run assessment fields on older checkpoints."""
+        if isinstance(data, dict) and (data.keys() & RETIRED_QUEUE_HINT_FIELDS):
+            return {k: v for k, v in data.items() if k not in RETIRED_QUEUE_HINT_FIELDS}
+        return data
+
     priority: QueuePriority = "normal"
     evaluation_mode: EvaluationMode | None = None
-    assessed_gain_pct: float | None = None
-    assessed_rationale: str | None = None
-    assessed_by: str | None = None
-    assessed_dedupe_key: str | None = None
-    assessed_frontier_value: float | None = None
-    assessed_condition: str | None = None
-    assessed_metric: str | None = None
-    assessed_frontier_values: dict[str, float] = Field(default_factory=dict)
     deferred: bool = False
 
     @property
     def is_non_default(self) -> bool:
-        """Return True when any scheduling hint or pre-run assessment differs from defaults."""
-        return (
-            self.priority != "normal"
-            or self.evaluation_mode is not None
-            or self.assessed_gain_pct is not None
-            or self.deferred
-        )
+        """Return True when any scheduling hint differs from defaults."""
+        return self.priority != "normal" or self.evaluation_mode is not None or self.deferred
 
 
 class ExplorerSlotCheckpoint(BaseModel):
@@ -145,10 +161,8 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     @classmethod
     def drop_retired_checkpoint_fields(cls, data: object) -> object:
         """Ignore retired fields written by earlier `task-default` releases."""
-        if isinstance(data, dict) and "watchdog_audit_in_progress" in data:
-            cleaned = dict(data)
-            cleaned.pop("watchdog_audit_in_progress", None)
-            return cleaned
+        if isinstance(data, dict) and (data.keys() & RETIRED_CHECKPOINT_FIELDS):
+            return {k: v for k, v in data.items() if k not in RETIRED_CHECKPOINT_FIELDS}
         return data
 
     agent_name_counters: dict[str, int] = Field(default_factory=dict)
@@ -156,6 +170,10 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     baseline_settled: bool = False
     baseline_attempts: int = 0
     reference_profile_needs_refresh: bool = False
+    baseline_profile_needs_calibration: bool = False
+    target_profile_baseline_calibrated: bool = False
+    impasse_profile_needs_restudy: bool = False
+    last_impasse_restudy_settled: int = 0
     reference_runbook_needs_refresh: bool = False
     watchdog_next_interval_seconds: float | None = None
     watchdog_wake_settled_target: int | None = None
@@ -171,7 +189,6 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     pending_continuation_parents: list[str] = Field(default_factory=list)
     requested_directions: list[str] = Field(default_factory=list)
     experiment_queue_hints: dict[str, ExperimentQueueHint] = Field(default_factory=dict)
-    experiment_calibration_history: list[dict[str, object]] = Field(default_factory=list)
     interrupted_runs: dict[str, InterruptedRunCheckpoint] = Field(default_factory=dict)
     pending_agent_inboxes: dict[str, list[InboxNoticeCheckpoint]] = Field(default_factory=dict)
     retired_records: dict[str, list[str]] = Field(default_factory=dict)
