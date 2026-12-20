@@ -2,26 +2,24 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-
-Blind Review Pass 1: First-principles premise, independent reconstruction, adversarial probe, and architecture (`mode={{ maintenance_mode | default("evolve") }}`, `is_finish={{ is_finish | default(false) }}`).
+{{ change_ledger_headline | default("Objective change ledger: unavailable") }}
+Blind Review Pass 1: Premise, diff ledger, reconstruction, adversarial probe, and architecture (`mode={{ maintenance_mode | default("evolve") }}`, `is_finish={{ is_finish | default(false) }}`).
 - Task file: `{{ task_file }}`
 {% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger: `{{ operator_intent_path }}`
-{% endif %}{% if graduation_paths is defined and graduation_paths %}- Upstream graduation & decision ledgers:
-{% for gp in graduation_paths %}  - `{{ gp }}`
-{% endfor %}{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcript(s): {% for p in coordinator_transcript_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% if graduation_paths is defined and graduation_paths %}- Upstream graduation & decision ledgers: {% for gp in graduation_paths %}`{{ gp }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcript(s): {% for p in coordinator_transcript_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}- Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
 {% if candidate is defined and candidate %}- Candidate `#{{ candidate.exploration_id }}`: worktree `{{ candidate.code_workspace_path }}`
+{% endif %}{% if is_zero_code_closure is defined and is_zero_code_closure %}- Zero-code closure disproof submitted (verify directly): `{{ (zero_code_disproof | default({})) | tojson }}`
 {% endif %}{% if report_path is defined and report_path %}- Deliverable report (`audit`/`review_pr` mode): `{{ report_path }}`
-{% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards (read directly):
-{% for p in principle_paths %}  - `{{ p }}`
-{% endfor %}{% endif %}
+{% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}
 
 Actions (zero author narrative provided in `evolve` mode):
-- Inspect `git diff` and read modified, owning, and caller modules completely on disk.
-- Run Pass 0 first: verify the real problem, single natural owner, Route A/B over Route C, and zero gratuitous CLI ceremonies or magic caps.
-- When the diff touches `workflows/`, `.j2`, `agent_runtimes/`, or `base_agent.py`, check the step template directly against `ExpectedToolCalls`, `is_step_complete`, `retry_prompt`, tool guards, and turn-start inbox delivery in `base_agent.py` (picking the naive worker's easiest action first), and log that probe in `adversarial_probe_attempted`.
-- Reconstruct independently what changed (`independent_reconstruction`), run a boundary/failure/symmetric-path probe (`adversarial_probe_attempted`), and check `git log -S/-L` invariants, repo-wide subtraction, 4-harness/3-OS/packaging symmetry, and task-agnosticism (`inference`, `design`, `Kaggle`).
-- Put real flaws in `blocking_defects` and non-blocking polish notes in `followup_notes`.
+- Scrutinize Line 1's objective change ledger against the real causal scope (flagging bloat, sharded new micro-files, `.j2` byte growth, excess AST branches, or `scripts/verify_e2e.py` inflation), inspect `git diff`, and read modified, owning, and caller modules completely on disk (`complete_modules_read`).
+- Run Pass 0 first: verify the real problem, single natural owner, Route A/B over Route C, and zero gratuitous CLI ceremonies or magic caps. For a zero-code closure, verify the claimed `repro_command` or `log_evidence` firsthand.
+- When the diff touches `workflows/`, `.j2`, `agent_runtimes/`, or `base_agent.py`, trace step templates directly against `ExpectedToolCalls`, `is_step_complete`, `retry_prompt`, tool guards, and turn-start inbox delivery in `base_agent.py`, logging that check in `adversarial_probe_attempted`.
+- Reconstruct independently what changed (`independent_reconstruction`), run a boundary/symmetric-path probe (`adversarial_probe_attempted`), and check `git log -S/-L` invariants, repo-wide subtraction, 4-harness/3-OS/packaging symmetry, and task-agnosticism (`inference`, `design`, `Kaggle`).
 
 {% include "principles/core_principles.j2" %}
 

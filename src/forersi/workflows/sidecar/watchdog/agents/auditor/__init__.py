@@ -3,7 +3,11 @@
 
 """Auditor role package for `SidecarWatchdogWorkflow`."""
 
-from .agent import AuditorAgent
+from .agent import (
+    AuditorAgent,
+    build_watchdog_coverage_cursor,
+    collect_watchdog_telemetry,
+)
 from .staging import (
     ApplyStagedResult,
     StagedDiffSummary,
@@ -17,10 +21,7 @@ from .tools import (
     MatureNodeDemotionSpec,
     MeasurementInvalidationSpec,
     QueuedExperimentCancellationSpec,
-    WatchdogAction,
     WatchdogAuditDecision,
-    WatchdogDeepIssueExcavation,
-    WatchdogInspectionAudit,
     is_urgent_watchdog_incident,
 )
 
@@ -31,14 +32,13 @@ __all__ = [
     "MeasurementInvalidationSpec",
     "QueuedExperimentCancellationSpec",
     "StagedDiffSummary",
-    "WatchdogAction",
     "WatchdogAuditDecision",
-    "WatchdogDeepIssueExcavation",
-    "WatchdogInspectionAudit",
     "WatchdogStagingArea",
     "apply_staged_changes",
+    "build_watchdog_coverage_cursor",
     "clear_watchdog_staging",
     "collect_staged_changes",
+    "collect_watchdog_telemetry",
     "is_urgent_watchdog_incident",
     "prepare_watchdog_staging",
 ]

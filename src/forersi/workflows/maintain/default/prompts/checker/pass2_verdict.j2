@@ -4,15 +4,16 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
 Blind Review Pass 2: Code quality, bilingual docs, real local verification, and final verdict (`mode={{ maintenance_mode | default("evolve") }}`).
-- Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
+{% if change_ledger_headline is defined and change_ledger_headline %}- {{ change_ledger_headline }}
+{% endif %}- Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
 {% if candidate is defined and candidate %}- Candidate `#{{ candidate.exploration_id }}`: worktree `{{ candidate.code_workspace_path }}`
+{% endif %}{% if is_zero_code_closure is defined and is_zero_code_closure %}- Zero-code closure disproof to verify in `checks_executed`: `{{ (zero_code_disproof | default({})) | tojson }}`
 {% endif %}{% if stop_conditions is defined and stop_conditions %}- Declared `stop_conditions`: `{{ stop_conditions | join("`, `") }}` (proposed: `{{ confirmed_stop_condition | default(none) }}`)
-{% endif %}{% set p1_blocking = pass1_blocking_defects | default([]) %}{% set p1_followups = pass1_followup_notes | default([]) %}- Pass-1 blocking defects: `{{ p1_blocking | length }}`{% if p1_blocking %} (`{{ p1_blocking | join("; ") }}`){% endif %}
-- Pass-1 non-blocking follow-up notes: `{{ p1_followups | length }}`
+{% endif %}{% set p1_blocking = pass1_blocking_defects | default([]) %}{% set p1_followups = pass1_followup_notes | default([]) %}- Pass-1 blocking defects: `{{ p1_blocking | length }}`{% if p1_blocking %} (`{{ p1_blocking | join("; ") }}`){% endif %} | follow-ups: `{{ p1_followups | length }}`
 
 Actions:
-- Inspect code against `docs/code-style.md` (naming with zero `_foo`, top-down layout, SPDX headers, ASCII flow docstrings) and docs/UI copy against the matching `docs/doc-style.md` / `docs/doc-style_zh.md` guide (plain human prose, zero `**` bold, `4`-space sublists, pure click-to-copy `bash` blocks without `$ `, zero AI/insider clichés, and idiomatic EN/ZH parity) directly on disk.
-- Run concrete local checks directly on the candidate worktree (`uv run --no-sync python scripts/verify_local.py` or `--hygiene-only` + targeted lint/typecheck/E2E commands, plus `scripts/build_site.py --out /tmp/forersi-site-check` when Markdown docs or `site/` changed), confirm zero leftover `dist/`/`build/`/`_site/`/`*.egg-info` or `/tmp/forersi-site-check` directories, and verify zero unauthorized remote `git push`/`gh pr` actions ran.
-- Set `approved=true` ONLY when Pass 1 and Pass 2 have zero `blocking_defects` and all real checks pass (non-empty `followup_notes` are allowed with `approved=true`).
+- Check code against `docs/code-style.md` (zero `_foo`, top-down layout, SPDX headers, ASCII flow docstrings) and docs/UI copy against `docs/doc-style.md` / `docs/doc-style_zh.md` (plain human prose, zero `**` bold, `4`-space sublists, pure click-to-copy `bash` blocks without `$ `, EN/ZH parity).
+- Run concrete local checks on the candidate worktree (`uv run --no-sync python scripts/verify_local.py` or `--hygiene-only` + targeted lint/typecheck/E2E commands, plus `scripts/build_site.py --out /tmp/forersi-site-check` when docs/`site/` changed, or the exact disproof reproduction/log check on a zero-code closure), confirm zero leftover `dist/`/`build/`/`_site/`/`*.egg-info`, and verify zero unauthorized remote `git push`/`gh pr` commands ran.
+- Set `approved=true` ONLY when Pass 1 and Pass 2 have zero `blocking_defects` and all real checks pass; when `approved=false`, set `rejection_kind='premise_or_bloat'` if the candidate took the wrong architectural direction, bloated code/prompts/tests, or shirked without valid disproof (triggering hard worktree reset and clean conversation rotation), or `rejection_kind='local_defect'` for narrow in-place fixes.
 
 Submit via `{{ tool }}`.

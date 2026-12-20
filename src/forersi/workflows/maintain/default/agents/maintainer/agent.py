@@ -49,22 +49,7 @@ type PreEditChallengeRunner = Callable[
 
 
 class MaintainerAgent(BaseAgent):
-    """Primary Infrastructure-layer maintainer consolidating discoveries into blank-slate code or reviewing PRs.
-
-    Adaptive 3-stage state machine per cycle:
-        Stage 1 `maintainer/scope_and_design.j2`
-            --> `ask(ScopeAndDesignPlan)` (archaeology, canary sweep, scope, 3-route design)
-            +-- `major_structural` edit (non-`review_pr`):
-                  --> brief fresh cross-family `Checker` Socratic challenge (file paths only)
-        [when `requires_new_worktree_execution=True`]
-            --> Stage 2 `maintainer/execute_and_audit.j2`
-                --> `create_maintenance_candidate` + blank-slate edit/delete + full-module
-                    subtraction + `scripts/verify_local.py`
-                --> `ask(WorktreeExecutionAndAudit)`
-        Stage 3 `maintainer/decide_turn.j2`
-            --> `ask(MaintenanceTurnDecision)` (`continue_iteration` / `retire_candidate` /
-                                                `promote_candidate` / `finish`)
-    """
+    """Primary Infrastructure-layer maintainer executing the 3-stage worktree evolution and PR review flow."""
 
     role_name = "Maintainer"
     step_models = (

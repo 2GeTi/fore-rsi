@@ -10,7 +10,6 @@ from .checker import (
 )
 from .coordinator import CoordinatorAgent
 from .supervisor import (
-    SupervisionAction,
     SupervisionTurnDecision,
     SupervisorAgent,
 )
@@ -18,7 +17,6 @@ from .supervisor import (
 __all__ = [
     "CheckerAgent",
     "CoordinatorAgent",
-    "SupervisionAction",
     "SupervisionTurnDecision",
     "SupervisorAgent",
     "WorkflowCheckDecision",

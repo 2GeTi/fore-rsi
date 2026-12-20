@@ -1,15 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `forersi-maintain` workflow for Infrastructure-layer ForeRSI repository maintenance and blind PR review.
-
-`ForersiMaintainWorkflow` (`--workflow forersi-maintain`, sharing `scripts/verify_local.py` and
-standalone topic standards with `.agents/skills/forersi-maintain/SKILL.md`) consolidates
-`--reference` discoveries or user requests inside isolated Git worktrees using an adaptive 3-stage
-`Maintainer` flow, a brief fresh-context pre-edit Socratic `Checker` challenge on structural edits,
-explicit authorization checks before any remote `git push` / GitHub PR action, and a 2-pass
-zero-poisoning blind `Checker` review.
-"""
+"""Built-in `forersi-maintain` workflow for Infrastructure-layer ForeRSI repository maintenance and blind PR review."""
 
 from __future__ import annotations
 
@@ -17,7 +9,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import ClassVar, cast
 
-from forersi.config import WorkflowConfig
 from forersi.utils.paths import prune_covered_directories
 from forersi.workflow_runtimes.base_agent import BaseAgent
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
@@ -48,20 +39,7 @@ __all__ = [
 
 
 class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]):
-    """Orchestrate adaptive 3-stage `Maintainer` work and 2-pass blind `Checker` verification.
-
-    End-to-end Infrastructure-layer `forersi-maintain` flow:
-        Coordinator (`global`)     --> `submit_task` (`Maintainer` + `Checker`, `allow_remote_pr_actions=False`)
-            --> [Adaptive 3-Stage Maintainer Loop (`Maintainer`)]
-                  Stage 1 (`ScopeAndDesignPlan`): `git log -S/-L`, `--reference` evidence, 3-route comparison, & protected invariants
-                  +-- `major_structural` edit --> pre-edit Socratic challenge (`Checker`, file paths only)
-                  Stage 2 (`WorktreeExecutionAndAudit`): isolated worktree edit, full-module cleanup, & `scripts/verify_local.py`
-                  Stage 3 (`MaintenanceTurnDecision`): `promote_candidate` / `retire_candidate` / `finish` -----+
-                                                                                                                v
-            <-- [Two-Pass Zero-Poisoning Blind Audit (`Checker`, fresh context)] <------------------------------+
-                  Pass 1 (`BlindTechnicalReview`): blind reconstruction, git-history invariants, adversarial probe
-                  Pass 2 (`MaintenanceCheckDecision`): hygiene, local verification, PR auth boundary & final verdict
-    """
+    """Orchestrate adaptive 3-stage `Maintainer` work and 2-pass blind `Checker` verification."""
 
     workflow_name = "forersi-maintain"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
@@ -79,16 +57,6 @@ class ForersiMaintainWorkflow(LeadCheckerPoolWorkflow[ForersiMaintainCheckpoint]
     checker_workgroup_name = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field = "maintainer_name"
     session_concluded_reason = "ForeRSI repository maintenance and review session concluded."
-
-    def __init__(
-        self,
-        config: WorkflowConfig,
-        session_directory: Path,
-        *,
-        cache_directory: Path | None = None,
-    ) -> None:
-        """Initialize shared stores for `forersi-maintain`."""
-        super().__init__(config, session_directory, cache_directory=cache_directory)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:

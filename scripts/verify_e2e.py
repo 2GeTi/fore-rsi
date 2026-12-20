@@ -4541,13 +4541,9 @@ async def verify_submit_and_failure_reporting() -> None:
             AgentConfig(harness="claude", model="claude-opus-4-6"),
             workflow=wd_wf,
         )
-        if tuple(model.tool_name for model in wd_auditor.step_models) != (
-            "submit_watchdog_inspection",
-            "submit_watchdog_deep_issue_excavation",
-            "submit_watchdog_audit",
-        ):
+        if tuple(model.tool_name for model in wd_auditor.step_models) != ("submit_watchdog_audit",):
             raise AssertionError(
-                f"Expected 3-step Watchdog `AuditorAgent.step_models`, got {wd_auditor.step_models!r}"
+                f"Expected 1-step Watchdog `AuditorAgent.step_models`, got {wd_auditor.step_models!r}"
             )
         tainted_foundation_id = wf.exploration_pool.add(
             ExplorationItem(
@@ -5394,7 +5390,7 @@ async def verify_submit_and_failure_reporting() -> None:
 
         from forersi.agent_runtimes.pricing import resolve_model_pricing
         from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-        from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+        from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
         from forersi.workflow_runtimes.task import (
             Task,
             TaskStop,
@@ -5902,7 +5898,7 @@ async def verify_submit_and_failure_reporting() -> None:
             )
         # Verify real `build_monitored_session_context()` -> `write_and_summarize_monitored_context()`
         # surfaces `budget_status` (including `harness_budgets`) inside the <=3 KB compact summary
-        # rendered into Watchdog's `auditor/inspect_and_diagnose.j2`.
+        # rendered into Watchdog's `auditor/review.j2`.
         from forersi.workflow_runtimes.session_monitor import (
             build_monitored_session_context,
             write_and_summarize_monitored_context,
@@ -5924,7 +5920,7 @@ async def verify_submit_and_failure_reporting() -> None:
             wd_render_wf.session_directory, monitored_hb_ctx
         )
         rendered_wd_step1 = wd_render_wf.render_role_prompt(
-            "auditor/inspect_and_diagnose.j2",
+            "auditor/review.j2",
             {
                 "review_number": 1,
                 "revision": 1,
@@ -5933,7 +5929,7 @@ async def verify_submit_and_failure_reporting() -> None:
                 "is_attached": True,
                 "target_context_snapshot_path": str(hb_snap_path) if hb_snap_path else None,
                 "target_context": compact_hb_ctx,
-                "step_tool": "submit_watchdog_inspection",
+                "tool": "submit_watchdog_audit",
             },
         )
         if (
@@ -5949,7 +5945,7 @@ async def verify_submit_and_failure_reporting() -> None:
         ):
             raise AssertionError(
                 f"Expected real `build_monitored_session_context()` + `write_and_summarize_monitored_context()` "
-                f"+ `inspect_and_diagnose.j2` to surface `budget_status`: "
+                f"+ `auditor/review.j2` to surface `budget_status`: "
                 f"budget={monitored_hb_budget!r}, compact={compact_hb_ctx!r}, prompt={rendered_wd_step1!r}"
             )
         # Verify whole-task unpriced/partial cost consistency across `Task.budget_status()`,
@@ -6435,7 +6431,7 @@ async def verify_submit_and_failure_reporting() -> None:
         )
 
         rendered_wd = wd_wf.render_role_prompt(
-            "auditor/inspect_and_diagnose.j2",
+            "auditor/review.j2",
             {
                 "review_number": 2,
                 "revision": 2,
@@ -6450,7 +6446,7 @@ async def verify_submit_and_failure_reporting() -> None:
                     "budget_status": watchdog_budget,
                 },
                 "feedback": None,
-                "step_tool": "submit_watchdog_inspection",
+                "tool": "submit_watchdog_audit",
             },
         )
         if (
@@ -11079,36 +11075,6 @@ def verify_builtin_workflows_and_prompts() -> None:
                         "tool": "submit_reference_check",
                     },
                 ),
-                "watchdog/inspect_and_diagnose": watchdog_sidecar.render_role_prompt(
-                    "auditor/inspect_and_diagnose.j2",
-                    {
-                        "revision": 1,
-                        "task_file": scratch / "task.md",
-                        "review_number": 2,
-                        "target_session_dir": scratch / "target-sess",
-                        "is_attached": True,
-                        "urgent_incident_mode": False,
-                        "wake_reasons": ("Early first-wave check",),
-                        "target_snapshot": {"state": "running"},
-                        "target_context": {},
-                        "live_queues": {},
-                        "step_tool": "submit_watchdog_inspection",
-                    },
-                ),
-                "watchdog/excavate_deeper_issues": watchdog_sidecar.render_role_prompt(
-                    "auditor/excavate_deeper_issues.j2",
-                    {
-                        "revision": 1,
-                        "task_file": scratch / "task.md",
-                        "review_number": 2,
-                        "is_attached": False,
-                        "inspection": {
-                            "evaluation_complete_and_accurate": False,
-                            "stagnating_in_shallow_tweaks": True,
-                        },
-                        "step_tool": "submit_watchdog_deep_issue_excavation",
-                    },
-                ),
                 "watchdog/review": watchdog_sidecar.render_role_prompt(
                     "auditor/review.j2",
                     {
@@ -11379,7 +11345,10 @@ async def verify_wave0_parallel_and_budget_pacing() -> None:
         ExpectedToolCalls,
         StepToolCalls,
     )
-    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, MetricTarget
+    from forersi.workflow_runtimes.exploration_pool import (
+        ExplorationItem,
+        MetricTarget,
+    )
     from forersi.workflow_runtimes.task import (
         AgentTeam,
         ExperimentResources,
@@ -15839,42 +15808,27 @@ async def verify_directory_workflow_and_live_switching() -> None:
             validate_workflow_check as validate_rsi_workflow_check,
         )
         from forersi.workflows.rsi.default.agents.supervisor.tools import (
-            DeepIssueExcavation,
             EvidenceAndDynamicsReview,
-            WorkflowDesignPlan,
-            validate_deep_issue_excavation,
+            UpstreamHostGap,
+            check_active_workflow_maturity_gate,
             validate_evidence_and_dynamics_review,
-            validate_workflow_design_plan,
+            validate_upstream_host_gap,
+            verify_workflow_directory,
         )
         from forersi.workflows.rsi.default.subflows.supervision_subflow import (
             evaluate_rsi_stage_machine,
             resolve_rsi_finish_candidate_id,
         )
-        from forersi.workflows.sidecar.watchdog.agents.auditor.staging import (
-            StagedDiffSummary as CqStagedDiffSummary,
-        )
-        from forersi.workflows.sidecar.watchdog.agents.auditor.staging import (
-            apply_staged_changes as apply_cq_staged_changes,
-        )
-        from forersi.workflows.sidecar.watchdog.agents.auditor.staging import (
-            clear_watchdog_staging as clear_cq_watchdog_staging,
-        )
-        from forersi.workflows.sidecar.watchdog.agents.auditor.staging import (
-            collect_staged_changes as collect_cq_staged_changes,
-        )
-        from forersi.workflows.sidecar.watchdog.agents.auditor.staging import (
-            prepare_watchdog_staging as prepare_cq_watchdog_staging,
+        from forersi.workflows.sidecar.watchdog.agents.auditor import staging as cq_staging
+        from forersi.workflows.sidecar.watchdog.agents.auditor.agent import (
+            collect_watchdog_telemetry,
         )
         from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
             MatureNodeDemotionSpec,
             MeasurementInvalidationSpec,
             WatchdogAuditDecision,
-            WatchdogDeepIssueExcavation,
-            WatchdogInspectionAudit,
             commit_watchdog_audit,
             is_urgent_watchdog_incident,
-            validate_watchdog_deep_issue_excavation,
-            validate_watchdog_inspection,
         )
         from forersi.workflows.sidecar.watchdog.agents.checker.tools import (
             InterventionCheckDecision as WatchdogInterventionCheckDecision,
@@ -15919,30 +15873,84 @@ async def verify_directory_workflow_and_live_switching() -> None:
         if not fold_osc.startswith("\x1b]777;fold;7;") or not fold_osc.endswith("\x07"):
             raise AssertionError(f"Malformed OSC-777 fold marker: {fold_osc!r}")
 
-        missing_bottleneck_review = EvidenceAndDynamicsReview(
-            inspected_files=[str(quota_rec_path)],
-            evaluation_complete_and_accurate=True,
-            inaccurate_node_ids=[],
-            primary_objective_making_substantive_gains=False,
-            prior_workflow_effect="6 consecutive settled nodes clustered in <0.1% tweaks.",
-            exploration_depth_assessment="Explorers stuck in single-step tweaks.",
-            synthesis_and_speed_assessment="Unmerged wins remain separate; fast screen takes 20s.",
-            resource_and_deliverable_assessment="Utilization is 92%.",
-            requires_workflow_change=True,
-            target_bottleneck_summary=None,
+        def expect_mcp_error(fn: Any, label: str) -> None:
+            try:
+                fn()
+            except McpToolError:
+                return
+            raise AssertionError(f"Expected McpToolError for {label}")
+
+        assert tuple(m.tool_name for m in supervisor.step_models) == (
+            "submit_evidence_and_dynamics_review",
+            "submit_supervision_turn",
         )
-        missing_bottleneck_blocked = False
-        try:
-            validate_evidence_and_dynamics_review(
+        expect_mcp_error(
+            lambda: validate_evidence_and_dynamics_review(
                 supervisor,
-                missing_bottleneck_review,
+                EvidenceAndDynamicsReview(
+                    inspected_files=[str(quota_rec_path)],
+                    evaluation_complete_and_accurate=True,
+                    prior_workflow_effect="6 settled nodes in <0.1% tweaks.",
+                    requires_workflow_change=True,
+                    target_bottleneck_summary=None,
+                ),
                 has_inner_records=True,
+            ),
+            "missing target_bottleneck_summary",
+        )
+
+        from forersi.workflow_runtimes.session_monitor import SessionSnapshot as MatSnap
+
+        zero_settled_snap = MatSnap(
+            session_name="inner-zero",
+            session_directory=str(ev_outputs),
+            exists=True,
+            state="running",
+            baseline_settled=True,
+            settled_items=0,
+            mature_items=1,
+        )
+        assert (
+            check_active_workflow_maturity_gate(supervisor.workflow, zero_settled_snap, None)
+            is not None
+        )
+        starved_ctx = {
+            "usage": {"by_role": {"Explorer": {"turns": 65}, "Experimenter": {"turns": 0}}},
+            "nodes_summary": [{"id": "0", "status": "mature", "parents": []}],
+        }
+        assert (
+            check_active_workflow_maturity_gate(supervisor.workflow, zero_settled_snap, starved_ctx)
+            is not None
+            and check_active_workflow_maturity_gate(
+                supervisor.workflow,
+                zero_settled_snap,
+                starved_ctx,
+                wake_reasons=("inner_watchdog_intervention_published",),
             )
-        except McpToolError:
-            missing_bottleneck_blocked = True
-        if not missing_bottleneck_blocked:
-            raise AssertionError(
-                "Expected Step-1 evidence/dynamics review to require `target_bottleneck_summary` when `requires_workflow_change=True`."
+            is None
+            and check_active_workflow_maturity_gate(
+                supervisor.workflow,
+                zero_settled_snap,
+                starved_ctx,
+                wake_reasons=("inner_experiment_team_blocked",),
+            )
+            is None
+        )
+
+        for bogus_host_line in (
+            "src/forersi/workflows/task/default/workflow.py:1",
+            "src/forersi/workflow_runtimes/session_monitor.py:999999",
+        ):
+            expect_mcp_error(
+                lambda loc=bogus_host_line: validate_upstream_host_gap(
+                    supervisor.workflow,
+                    UpstreamHostGap(
+                        host_file_line=loc,
+                        evidence_path=str(quota_rec_path),
+                        summary="Buck-passing probe.",
+                    ),
+                ),
+                bogus_host_line,
             )
 
         active_review = validate_evidence_and_dynamics_review(
@@ -15950,78 +15958,40 @@ async def verify_directory_workflow_and_live_switching() -> None:
             EvidenceAndDynamicsReview(
                 inspected_files=[str(quota_rec_path)],
                 evaluation_complete_and_accurate=True,
-                inaccurate_node_ids=[],
-                primary_objective_making_substantive_gains=False,
                 prior_workflow_effect="6 consecutive settled nodes clustered in <0.1% tweaks.",
-                exploration_depth_assessment="Explorers stuck in single-step tweaks.",
-                synthesis_and_speed_assessment="Unmerged wins remain separate; fast screen takes 20s.",
-                resource_and_deliverable_assessment="Utilization is 92%.",
                 discovered_issues=["Explorers stopped after single-step tweaks."],
+                upstream_host_gaps=[
+                    UpstreamHostGap(
+                        host_file_line="src/forersi/workflow_runtimes/session_monitor.py:1-5",
+                        evidence_path=str(quota_rec_path),
+                        summary="Host monitor read-only boundary verified.",
+                    )
+                ],
                 requires_workflow_change=True,
                 target_bottleneck_summary="Enable two-step mature stepping stones and multi-parent synthesis.",
-            ),
-            has_inner_records=True,
-        )
-        if not active_review.requires_workflow_change:
-            raise AssertionError("Expected `active_review.requires_workflow_change=True`.")
-        # Step-2 excavation MAY revoke `requires_workflow_change=True -> False` when deeper
-        # inspection disproves a workflow bug (e.g., an external environment glitch).
-        revoked_excavation = validate_deep_issue_excavation(
-            supervisor,
-            DeepIssueExcavation(
-                additional_inspected_files=[str(quota_rec_path)],
-                earlier_missed_issues=[],
-                deeper_root_cause="Deeper transcript audit showed transient remote GPU driver reset, not a workflow defect.",
-                unified_fix_surfaces=[],
-                requires_workflow_change=False,
-            ),
-            has_inner_records=True,
-        )
-        if revoked_excavation.requires_workflow_change:
-            raise AssertionError(
-                "Expected `validate_deep_issue_excavation` to allow revoking `requires_workflow_change` when disproved."
-            )
-        valid_excavation = validate_deep_issue_excavation(
-            supervisor,
-            DeepIssueExcavation(
-                additional_inspected_files=[str(quota_rec_path)],
-                earlier_missed_issues=["Watchdog and Checker prompts lacked synthesis alignment."],
-                deeper_root_cause="Initial sweep checked only Explorer without auditing sibling roles.",
-                unified_fix_surfaces=[
-                    "prompts/explorer/select_direction.j2",
-                    "prompts/watchdog/review.j2",
-                ],
-                requires_workflow_change=True,
-            ),
-            has_inner_records=True,
-        )
-        if not valid_excavation.unified_fix_surfaces:
-            raise AssertionError(
-                "Expected `validate_deep_issue_excavation` to preserve fix surfaces."
-            )
-        valid_design_plan = validate_workflow_design_plan(
-            supervisor,
-            WorkflowDesignPlan(
-                root_causes_addressed=[
-                    "Explorer and Watchdog lacked shared two-step mature milestone incentives."
-                ],
-                historical_designs_and_pitfalls_checked=(
-                    "Checked git log for TaskInferenceWorkflow {% block %} contracts and retired overlay pitfalls."
-                ),
-                three_way_ownership_plan="Fix queue capacity in workflow hooks and align role prompts.",
-                optimization_task_agnostic_check="Holds across inference, design, and Kaggle tasks.",
                 superseded_rules_or_shims_to_delete=["Legacy single-step prompt cap"],
-                forward_simulation_and_verification_plan="Verify Python load and Jinja2 rendering in Bash.",
-                is_structural_change=False,
+            ),
+            has_inner_records=True,
+            inner_snapshot=MatSnap(
+                session_name="inner-ready",
+                session_directory=str(ev_outputs),
+                exists=True,
+                state="running",
+                baseline_settled=True,
+                settled_items=1,
+                mature_items=1,
             ),
         )
-        if (
-            not valid_design_plan.root_causes_addressed
-            or valid_design_plan.is_structural_change is not False
-        ):
-            raise AssertionError(
-                "Expected `validate_workflow_design_plan` to validate root causes and preserve `is_structural_change`."
-            )
+        supervisor.workflow.record_upstream_host_gaps(
+            [g.model_dump(mode="json") for g in active_review.upstream_host_gaps]
+        )
+        grad_text = (
+            supervisor.workflow.session_directory / "shared" / "upstream_graduation.md"
+        ).read_text(encoding="utf-8")
+        assert (
+            active_review.requires_workflow_change
+            and "src/forersi/workflow_runtimes/session_monitor.py:1-5" in grad_text
+        )
         design_stage_info = evaluate_rsi_stage_machine(
             supervisor.workflow,
             None,
@@ -16128,34 +16098,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
             ev_outputs / "wd-observe-dirs",
         )
         wd_wf.attached_parent = cq_wf
-        wd_wf.task.publish_task(
-            ev_rev.task_submission.model_copy(
-                update={
-                    "agent_team": ev_rev.task_submission.agent_team.model_copy(
-                        update={
-                            "roles": {
-                                "Auditor": [
-                                    AgentAllocation(
-                                        harness="pi",
-                                        model="gpt-5.4",
-                                        effort="high",
-                                        quota=1,
-                                    )
-                                ],
-                                "Checker": [
-                                    AgentAllocation(
-                                        harness="pi",
-                                        model="gpt-5.4",
-                                        effort="high",
-                                        quota=1,
-                                    )
-                                ],
-                            }
-                        }
-                    )
-                }
-            )
-        )
+
+        def sub_with_roles(roles_map: dict[str, list[AgentAllocation]], **extra: Any) -> Any:
+            team = ev_rev.task_submission.agent_team.model_copy(update={"roles": roles_map})
+            return ev_rev.task_submission.model_copy(update={"agent_team": team, **extra})
+
+        pi_alloc = [AgentAllocation(harness="pi", model="gpt-5.4", effort="high", quota=1)]
+        wd_wf.task.publish_task(sub_with_roles({"Auditor": pi_alloc, "Checker": pi_alloc}))
         wd_auditor = wd_wf.agent_roles["Auditor"](
             "auditor-1",
             wd_wf.workgroups.ensure("auditors"),
@@ -16179,10 +16128,8 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Stage a clean repair of the malformed `<target>/knowledge_base/` inside Watchdog staging
         # and verify `commit_watchdog_audit` + `apply_cq_staged_changes` validate and commit cleanly.
-        cq_repair_staging = prepare_cq_watchdog_staging(
-            wd_wf.session_directory,
-            cq_wf.session_directory,
-            review_number=1,
+        cq_repair_staging = cq_staging.prepare_watchdog_staging(
+            wd_wf.session_directory, cq_wf.session_directory, review_number=1
         )
         wd_auditor.current_staging = cq_repair_staging
         staged_kb_root = cq_repair_staging.knowledge_base_dir
@@ -16218,9 +16165,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 summary="Repair malformed knowledge_base layout cleanly inside staging.",
             ),
         )
-        cq_repair_diff = collect_cq_staged_changes(cq_repair_staging)
-        cq_repair_apply = apply_cq_staged_changes(cq_repair_staging, cq_repair_diff)
-        clear_cq_watchdog_staging(wd_wf.session_directory, review_number=1)
+        cq_repair_diff = cq_staging.collect_staged_changes(cq_repair_staging)
+        cq_repair_apply = cq_staging.apply_staged_changes(cq_repair_staging, cq_repair_diff)
+        cq_staging.clear_watchdog_staging(wd_wf.session_directory, review_number=1)
         wd_auditor.current_staging = None
         if (
             not committed_repair.modified_paths
@@ -16460,10 +16407,10 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     ),
                     bounce_draft,
                     {"target_session": str(orphan_resume_target)},
-                    prepare_cq_watchdog_staging(
+                    cq_staging.prepare_watchdog_staging(
                         orphan_comp_dir, orphan_resume_target, review_number=9
                     ),
-                    CqStagedDiffSummary(),
+                    cq_staging.StagedDiffSummary(),
                 )
 
         class BounceChecker:
@@ -16522,7 +16469,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
         # Verify `ForersiMaintainWorkflow` isolated Git worktrees, multi-hop parent commit inheritance,
         # committed `workspace.patch` archiving + worktree pruning on `retire_candidate`, and PR auth block.
-        mini_repo = ev_outputs / "mini-git-repo"
+        mini_repo = ev_outputs / "repos-cache" / "mini-git-repo"
         mini_repo.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "-C", str(mini_repo), "init"], check=True, capture_output=True)
         subprocess.run(
@@ -16549,32 +16496,9 @@ async def verify_directory_workflow_and_live_switching() -> None:
             ev_outputs / "forersi-maintain-probe",
         )
         repo_rev = repo_wf.task.publish_task(
-            ev_rev.task_submission.model_copy(
-                update={
-                    "goal": "Consolidate framework improvements locally.",
-                    "agent_team": ev_rev.task_submission.agent_team.model_copy(
-                        update={
-                            "roles": {
-                                "Maintainer": [
-                                    AgentAllocation(
-                                        harness="pi",
-                                        model="gpt-5.4",
-                                        effort="high",
-                                        quota=1,
-                                    )
-                                ],
-                                "Checker": [
-                                    AgentAllocation(
-                                        harness="pi",
-                                        model="gpt-5.4",
-                                        effort="high",
-                                        quota=1,
-                                    )
-                                ],
-                            }
-                        }
-                    ),
-                }
+            sub_with_roles(
+                {"Maintainer": pi_alloc, "Checker": pi_alloc},
+                goal="Consolidate framework improvements locally.",
             )
         )
         repo_maint = repo_wf.agent_roles["Maintainer"](
@@ -17270,9 +17194,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "Expected `ExplorerPool.can_start_new_direction` to open immediately once runbook study finishes."
             )
 
-        # Verify 2-pass `rsi-default` Checker cross-pass defect check, `resolve_rsi_finish_candidate_id`,
-        # and 3-step `sidecar-watchdog` Auditor validation (including qualitative measurement-less nodes
-        # and `cleared_false_alarm_ids` in Step 2).
+        # Verify 2-pass `rsi-default` Checker cross-pass defect check and `resolve_rsi_finish_candidate_id`.
         rsi_pass1 = validate_workflow_code_and_craft_audit(
             supervisor.workflow,
             WorkflowCodeAndCraftAudit(
@@ -17336,7 +17258,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                     complete_modules_read=[str(report_only_file)],
                     historical_and_symmetry_verified=True,
                     blank_slate_and_agnostic_verified=True,
-                    blocking_defects=[],
                 ),
                 base_directory=wt1_path,
             ),
@@ -17344,9 +17265,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 supervisor.workflow,
                 RsiWorkflowCheckDecision(
                     inspected_inner_records=[str(report_only_file)],
-                    evaluation_workload_parity_verified=True,
-                    substantive_velocity_and_synthesis_verified=True,
-                    evidence_and_dynamics_defects=[],
                     approved=True,
                     reason="Skimmed report.md only.",
                 ),
@@ -17354,15 +17272,13 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 has_inner_records=True,
                 inner_session_directory=wt1_path,
             ),
-            lambda: validate_watchdog_inspection(
+            lambda: commit_watchdog_audit(
                 wd_auditor,
-                WatchdogInspectionAudit(
+                WatchdogAuditDecision(
+                    action="observe",
                     inspected_paths=[str(report_only_file)],
-                    evaluation_complete_and_accurate=True,
-                    frontier_depth_and_plateau_diagnosis="Skimmed report.md only.",
                     summary="Skimmed report.md only.",
                 ),
-                target_dir=wt1_path,
                 has_target_records=True,
             ),
             lambda: validate_intervention_check(
@@ -17376,15 +17292,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 require_primary_inspection=True,
             ),
         ):
-            report_only_blocked = False
-            try:
-                report_only_probe()
-            except McpToolError:
-                report_only_blocked = True
-            if not report_only_blocked:
-                raise AssertionError(
-                    "Expected validators to block report-only (`report.md`) inspections without primary files."
-                )
+            expect_mcp_error(report_only_probe, "report.md only")
         report_only_file.unlink(missing_ok=True)
 
         from forersi.agent_runtimes import get_agent_runtime_class
@@ -17405,46 +17313,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 f"Expected `summarize_session_agent_conversations` to include companion subworkflow transcripts: {discovered_convs!r}"
             )
 
-        watchdog_inspection = validate_watchdog_inspection(
-            wd_auditor,
-            WatchdogInspectionAudit(
-                inspected_paths=[str(wt1_path / "README.md")],
-                contract_and_intent_audit="Checked task_file and operator_intent.md split rules.",
-                evaluation_complete_and_accurate=False,
-                inaccurate_node_ids=["#1"],
-                tainted_mature_node_ids=[],
-                abandoned_fixable_failure_ids=[],
-                external_sota_and_ceiling_notes="Roofline HBM3e bandwidth bound: 4.8 TB/s.",
-                frontier_depth_and_plateau_diagnosis="Plateaued in shallow micro-tweaks.",
-                unmerged_component_synthesis_diagnosis="Unmerged mature leaves.",
-                screening_speed_and_resource_diagnosis="Needs fast shared probe.",
-                unstaffed_or_neglected_objectives=[
-                    "C=64 high-concurrency tail latency (0 active Explorers)"
-                ],
-                unmerged_leader_ids=["#1"],
-                stagnating_in_shallow_tweaks=True,
-                discovered_issues=["Node #1 truncated benchmark early."],
-                summary="Node #1 truncated early.",
-            ),
-            target_dir=cq_wf.session_directory,
-            has_target_records=True,
-        )
-        watchdog_excavation = validate_watchdog_deep_issue_excavation(
-            wd_auditor,
-            WatchdogDeepIssueExcavation(
-                additional_inspected_paths=[str(wt1_path / "README.md")],
-                earlier_missed_issues=["Experimenter runbook timeout too short."],
-                deeper_root_cause="Timeout truncated canonical valid run.",
-                planned_actions=["Invalidate #1 and enqueue synthesis."],
-            ),
-            target_dir=cq_wf.session_directory,
-            has_target_records=True,
-        )
-        wd_auditor.current_inspection = watchdog_inspection
-        wd_auditor.current_excavation = watchdog_excavation
-        # Verify `tainted_mature_node_ids` enforces `action='intervene'` + `demote_mature_nodes`
-        # on live `mature` target nodes even when scalar measurements are absent (`adopted_conditions=[]`),
-        # and verify Step-2 `cleared_false_alarm_ids` cleanly releases a disproved taint finding.
         tainted_cq_id = cq_wf.exploration_pool.add(
             ExplorationItem(
                 name="Tainted Shortcut Milestone",
@@ -17455,88 +17323,89 @@ async def verify_directory_workflow_and_live_switching() -> None:
             task_revision_number=1,
             record_entry="## Tainted Milestone\n",
         )
-        wd_auditor.current_inspection = watchdog_inspection.model_copy(
-            update={
-                "inaccurate_node_ids": [],
-                "tainted_mature_node_ids": [f"#{tainted_cq_id}"],
-            }
+        from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
+            deliver_nudges_to_target,
         )
-        tainted_missing_demotion_blocked = False
-        try:
-            commit_watchdog_audit(
-                wd_auditor,
-                WatchdogAuditDecision(
-                    action="observe",
-                    summary="Tried to nudge without demoting tainted mature node.",
-                    nudges={"explorers/explorer-1": "Fix shortcut."},
-                    requested_directions=["Rebuild clean milestone."],
-                ),
-            )
-        except McpToolError:
-            tainted_missing_demotion_blocked = True
-        if not tainted_missing_demotion_blocked:
-            wd_auditor.current_inspection = None
-            wd_auditor.current_excavation = None
-            raise AssertionError(
-                "Expected `commit_watchdog_audit` to require `demote_mature_nodes` when `tainted_mature_node_ids` hits a live `mature` node."
-            )
-        # Disproving the taint in Step 2 via `cleared_false_alarm_ids` must allow `action='observe'`.
-        wd_auditor.current_excavation = watchdog_excavation.model_copy(
-            update={"cleared_false_alarm_ids": [f"#{tainted_cq_id}"]}
+
+        cq_roles = {
+            "Explorer": [AgentAllocation(model="gpt-5.4", effort="high", quota=1)],
+            "Experimenter": [AgentAllocation(model="gpt-5.4", effort="high", quota=1)],
+            "Checker": [AgentAllocation(model="claude-sonnet-4-6", effort="high", quota=1)],
+        }
+        cq_team = ev_rev.task_submission.agent_team.model_copy(update={"roles": cq_roles})
+        cq_rev = cq_wf.task.publish_task(
+            ev_rev.task_submission.model_copy(update={"agent_team": cq_team})
         )
-        cleared_obs = commit_watchdog_audit(
-            wd_auditor,
-            WatchdogAuditDecision(
-                action="observe",
-                summary="Step-2 excavation proved milestone #tainted was clean.",
-            ),
+        watchdog_probe = collect_watchdog_telemetry(
+            {
+                "usage": {"by_role": {"explorers": {"turns": 65}}},
+                "metric_progress": [{"settled_since_best": 4}],
+                "nodes_summary": [{"id": "0", "workspace_or_patch_path": str(wt1_path)}],
+            },
+            live_queues={"unpromoted_settled_streak": 4},
+            shared_repos_dir=mini_repo.parent,
+            attached_parent=cq_wf,
         )
-        if cleared_obs.action != "observe":
-            raise AssertionError(
-                "Expected `cleared_false_alarm_ids` to clear Step-1 tainted flag cleanly."
-            )
-        wd_auditor.current_excavation = watchdog_excavation
+        assert (
+            watchdog_probe["turns_by_role"] == {"explorers": 65}
+            and "Experimenter" in watchdog_probe["configured_roles"]
+            and watchdog_probe["experimented_non_baseline_nodes"] == 0
+            and watchdog_probe["unpromoted_settled_streak"] == 4
+            and watchdog_probe["session_repos"] == []
+            and watchdog_probe["shared_cache_repos"] == []
+        )
         _ = commit_watchdog_audit(
             wd_auditor,
             WatchdogAuditDecision(
                 action="intervene",
-                summary="Demote tainted shortcut milestone and staff neglected C=64 objective.",
+                inspected_paths=[str(subwf_transcript)],
+                summary="Demote tainted shortcut milestone.",
                 demote_mature_nodes=[
                     MatureNodeDemotionSpec(
                         exploration_item_id=tainted_cq_id,
                         reason="Violated pure-source contract in operator_intent.md.",
                     )
                 ],
-                requested_directions=["Staff C=64 tail latency and synthesize clean trunk."],
+                requested_directions=["Missing multi-parent synthesis across verified modules."],
             ),
-        )
-        # On a measurement-less qualitative `design` node (where `#999` has no active scalar measurements
-        # in `target_pool`), `action='observe'` with concrete `nudges` / `requested_directions` must succeed
-        # without forcing a no-op `invalidate_measurements` intervention.
-        wd_auditor.current_inspection = watchdog_inspection.model_copy(
-            update={"inaccurate_node_ids": ["999"], "tainted_mature_node_ids": []}
+            has_target_records=True,
         )
         design_observe_decision = commit_watchdog_audit(
             wd_auditor,
             WatchdogAuditDecision(
                 action="observe",
-                summary="Steer qualitative UI fix via nudges and directions.",
-                nudges={"explorers/explorer-1": "Verify mobile viewport before promotion."},
+                inspected_paths=[str(subwf_transcript)],
+                summary="Deliver root-cause reminders to both Explorer and unspawned Experimenter.",
+                nudges={
+                    "explorers/*": "Zero external primary repos pulled during 4-node plateau.",
+                    "Experimenters/Experimenter-1": "Solver build environment not yet live-verified.",
+                    "experimenters/experimenter-9": "Unallocated retired slot ignored cleanly.",
+                },
                 requested_directions=["Complete full viewport verification on the UI branch."],
             ),
+            has_target_records=True,
         )
-        wd_auditor.current_inspection = None
-        wd_auditor.current_excavation = None
-        if not design_observe_decision.requested_directions:
-            raise AssertionError(
-                "Expected measurement-less `design` node findings to allow `observe` with `nudges`/`requested_directions`."
-            )
+        await deliver_nudges_to_target(
+            wd_auditor.workflow,
+            auditor=wd_auditor,
+            revision=cq_rev,
+            target_dir=cq_wf.session_directory,
+            published_report=cq_wf.session_directory / "watchdog" / "auditor-review-1.md",
+            published_sequence=1,
+            nudges=design_observe_decision.nudges,
+        )
+        exp_inboxes = cq_wf.workgroups.ensure("experimenters").saved_inboxes
+        assert (
+            "experimenters/experimenter-1" in design_observe_decision.nudges
+            and "explorers/explorer-1" in design_observe_decision.nudges
+            and exp_inboxes.get("experimenter-1")
+            and "experimenter-9" not in exp_inboxes
+        )
         # Verify `validate_intervention_check` rejects structurally malformed staged `knowledge_base/` trees.
         bad_kb_stage = ev_outputs / "bad-watchdog-kb"
         write_private_text(bad_kb_stage / "index.md", "malformed root index\n")
-        bad_kb_rejected = False
-        try:
-            validate_intervention_check(
+        expect_mcp_error(
+            lambda: validate_intervention_check(
                 staged_knowledge_base_dir=bad_kb_stage,
                 decision=WatchdogInterventionCheckDecision(
                     approved=True,
@@ -17545,43 +17414,121 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 ),
                 target_dir=wt1_path,
                 require_primary_inspection=True,
-            )
-        except McpToolError:
-            bad_kb_rejected = True
-        if not bad_kb_rejected:
-            raise AssertionError(
-                "Expected `validate_intervention_check` to block malformed staged `knowledge_base/` structure."
-            )
+            ),
+            "malformed staged KB tree",
+        )
         _ = MeasurementInvalidationSpec
-        for bad_report in (
-            WorktreeExecutionAndAudit(
-                candidate_id=worktree1_candidate_id,
-                touched_or_reviewed_files=[str(wt1_path / "README.md")],
-                complete_modules_read=[str(wt1_path / "README.md")],
-                commands_executed=["ruff check src"],
-                local_verification_passed=True,
-                remote_pr_action_taken="gh pr create --title test",
-                summary_of_evidence="Attempted unauthorized PR creation.",
-            ),
-            WorktreeExecutionAndAudit(
-                candidate_id=worktree1_candidate_id,
-                touched_or_reviewed_files=[str(wt1_path / "README.md")],
-                complete_modules_read=[str(wt1_path / "README.md")],
-                commands_executed=["ruff check src", "git push origin HEAD"],
-                local_verification_passed=True,
-                remote_pr_action_taken=None,
-                summary_of_evidence="Attempted unreported git push.",
-            ),
+        # Dirty host `repository_root` (`#0`) must neither mask zero-code `#1` nor leak into `#1` on reset.
+        write_private_text(mini_repo / "README.md", "# Dirty Host Root\n")
+        for bad_wt_kw in (
+            {
+                "commands_executed": ["ruff check src"],
+                "remote_pr_action_taken": "gh pr create --title test",
+            },
+            {"commands_executed": ["ruff check src", "git push origin HEAD"]},
+            {"commands_executed": ["pytest -q"]},
+            {"commands_executed": ["pytest -q"], "deleted_paths": ["nonexistent_ghost.py"]},
+            {"commands_executed": ["echo ok"], "zero_code_repro_command": "echo ok"},
         ):
-            unauth_pr_blocked = False
-            try:
-                validate_worktree_execution_and_audit(repo_maint, bad_report)
-            except McpToolError:
-                unauth_pr_blocked = True
-            if not unauth_pr_blocked:
-                raise AssertionError(
-                    f"Expected `forersi-maintain` to block unauthorized remote action: {bad_report!r}"
-                )
+            expect_mcp_error(
+                lambda kw=bad_wt_kw: validate_worktree_execution_and_audit(
+                    repo_maint,
+                    WorktreeExecutionAndAudit(
+                        candidate_id=worktree1_candidate_id,
+                        touched_or_reviewed_files=[str(wt1_path / "README.md")],
+                        complete_modules_read=[str(wt1_path / "README.md")],
+                        local_verification_passed=True,
+                        summary_of_evidence="Blocked Stage-2 probe.",
+                        **kw,
+                    ),
+                ),
+                f"blocked Stage 2 {bad_wt_kw}",
+            )
+        valid_zc = validate_worktree_execution_and_audit(
+            repo_maint,
+            WorktreeExecutionAndAudit(
+                candidate_id=worktree1_candidate_id,
+                touched_or_reviewed_files=[str(wt1_path / "README.md")],
+                complete_modules_read=[str(wt1_path / "README.md")],
+                commands_executed=["python3 -c 'assert 1 == 1'"],
+                local_verification_passed=True,
+                zero_code_repro_command="python3 -c 'assert 1 == 1'",
+                zero_code_disproof_log_evidence=f"{wt1_path / 'README.md'}:2026-12-20T01:47:41Z",
+                summary_of_evidence="Verified already fixed.",
+            ),
+        )
+        assert (
+            worktree1_candidate_id in repo_wf.checkpoint.zero_code_disproofs
+            and valid_zc.zero_code_repro_command
+        )
+        expect_mcp_error(
+            lambda: validate_maintenance_check(
+                repo_wf,
+                MaintenanceCheckDecision(
+                    approved=True, checks_executed=[], reason="Rubber-stamped."
+                ),
+                pass1=maintainer_pass1,
+                base_directory=wt1_path,
+                is_zero_code_closure=True,
+            ),
+            "zero-code empty checks_executed",
+        )
+
+        bloated_shard = wt1_path / "bloated_shard.py"
+        write_private_text(bloated_shard, "SHARD = 1\n")
+        maint_reset_calls = 0
+        orig_maint_reset = repo_maint.reset_conversation
+
+        async def track_maint_reset() -> bool:
+            nonlocal maint_reset_calls
+            maint_reset_calls += 1
+            return True
+
+        repo_maint.reset_conversation = track_maint_reset  # type: ignore[method-assign]
+        maint_checker = repo_wf.agent_roles["Checker"](
+            "checker-reset",
+            repo_wf.workgroups.ensure("checkers"),
+            AgentConfig(harness="claude", model="claude-opus-4-6"),
+            workflow=repo_wf,
+        )
+
+        async def fake_bloat_maint_review(
+            rev_arg: Any, *, decision: Any, candidate: Any
+        ) -> MaintenanceCheckDecision:
+            _ = (rev_arg, decision, candidate)
+            return MaintenanceCheckDecision(
+                approved=False, rejection_kind="premise_or_bloat", reason="Rejected sharded bloat."
+            )
+
+        maint_checker.review_maintenance_submission = fake_bloat_maint_review  # type: ignore[method-assign]
+        try:
+            _, maint_reasons = await execute_maintenance_decision(
+                repo_wf,
+                repo_rev,
+                MaintenanceTurnDecision(
+                    action="promote_candidate",
+                    candidate_id=worktree1_candidate_id,
+                    analysis_summary="Bloated attempt.",
+                ),
+                maintainer=repo_maint,
+                checker=maint_checker,
+            )
+        finally:
+            repo_maint.reset_conversation = orig_maint_reset  # type: ignore[method-assign]
+        wt1_item = repo_wf.exploration_pool.get(worktree1_candidate_id)
+        wt1_patch = (
+            repo_wf.exploration_pool.item_directory(worktree1_candidate_id, wt1_item.name)
+            / "workspace.patch"
+        )
+        assert (
+            maint_reasons == ("checker_premise_reset_requested",)
+            and not bloated_shard.exists()
+            and (wt1_path / "README.md").read_text(encoding="utf-8") == "# Mini Repo\n"
+            and worktree1_candidate_id not in repo_wf.checkpoint.zero_code_disproofs
+            and wt1_patch.is_file()
+            and maint_reset_calls == 1
+        )
+        write_private_text(mini_repo / "README.md", "# Mini Repo\n")
 
         # Commit inside `#1`, mark `#1` mature, branch `#2` from `["1"]`, verify `#1`'s commit
         # carried into `#2`, then retire `#2` and verify committed diff archived to `workspace.patch`!
@@ -17779,102 +17726,115 @@ async def verify_directory_workflow_and_live_switching() -> None:
             cache_directory=scratch / "cache",
         )
         await inner_switch_wf.activate_workflow_directory(cand_ws)
-        obs_rev_path = supervisor.reports.start_review("supervisor", 1)
-        supervisor.review_path = obs_rev_path
-        write_private_text(obs_rev_path, "# Supervision Review 1 (Deployed #1)\n")
-        # Verify Step-4 `validate_workflow_change_execution` requires and immediately persists
-        # `deployed_inner_session` on `clean_relaunch` (so a stop before Step 5 never orphans it),
-        # and Step-5 `commit_supervision_turn` enforces `inspected_candidate_modules` and still
-        # runs `verify_workflow_directory` even when `candidate_id == current_evolution.candidate_id`
-        # (catching broken syntax introduced during Step-5 in-place dead-code cleanup).
-        from forersi.workflows.rsi.default.agents.supervisor.tools import (
-            WorkflowChangeExecution,
-            validate_workflow_change_execution,
-        )
-
-        relaunch_missing_session_blocked = False
-        try:
-            validate_workflow_change_execution(
+        expect_mcp_error(
+            lambda: commit_supervision_turn(
                 supervisor,
-                WorkflowChangeExecution(
+                SupervisionTurnDecision(
+                    action="observe",
                     candidate_id=cid,
                     changed_files=["prompts/explorer/exploration.j2"],
                     verification_commands=["python -c 'print(1)'"],
                     deployment_mode="clean_relaunch",
-                    expected_behavior_shift="Fresh inner launch.",
+                    inspected_candidate_modules=["prompts/explorer/exploration.j2"],
                 ),
+            ),
+            "clean_relaunch without deployed_inner_session",
+        )
+        base_sys_j2 = (
+            Path(forersi.__file__).resolve().parent
+            / "workflows/task/inference/prompts/checker/system.j2"
+        )
+        dup_copy_path = cand_ws / "prompts" / "checker" / "system.j2"
+        write_private_text(dup_copy_path, base_sys_j2.read_text(encoding="utf-8"))
+        try:
+            verify_workflow_directory(
+                cand_ws,
+                baseline_directory=outer_wf.baseline_workspace_path(),
+                enforce_overlay_budget=True,
             )
-        except Exception as exc:
-            relaunch_missing_session_blocked = "deployed_inner_session" in str(exc)
-        if not relaunch_missing_session_blocked:
-            raise AssertionError(
-                "Expected `validate_workflow_change_execution` to require `deployed_inner_session` for `clean_relaunch`."
+            raise AssertionError("Expected unchanged overlay copy to fail verification")
+        except ValueError as exc:
+            assert "unchanged copies" in str(exc)
+        finally:
+            dup_copy_path.unlink(missing_ok=True)
+
+        bloated_j2 = cand_ws / "prompts" / "explorer" / "exploration.j2"
+        orig_j2_body = bloated_j2.read_text(encoding="utf-8")
+        write_private_text(bloated_j2, orig_j2_body + ("extra prompt bloat line\n" * 20))
+        try:
+            verify_workflow_directory(
+                cand_ws,
+                baseline_directory=outer_wf.baseline_workspace_path(),
+                enforce_overlay_budget=True,
             )
-        relaunch_exec = validate_workflow_change_execution(
+            raise AssertionError("Expected bloated .j2 overlay to fail budget check")
+        except ValueError as exc:
+            assert "compression budget" in str(exc)
+        write_private_text(
+            bloated_j2,
+            '{% extends "task-inference/explorer/exploration.j2" %}\n'
+            "{% block implementation_and_eval_guidance %}Concise fast probe first.\n{% endblock %}\n",
+        )
+        verify_workflow_directory(
+            cand_ws,
+            baseline_directory=outer_wf.baseline_workspace_path(),
+            enforce_overlay_budget=True,
+        )
+        write_private_text(bloated_j2, orig_j2_body)
+
+        relaunch_dec = commit_supervision_turn(
             supervisor,
-            WorkflowChangeExecution(
+            SupervisionTurnDecision(
+                action="observe",
                 candidate_id=cid,
                 changed_files=["prompts/explorer/exploration.j2"],
                 verification_commands=["python -c 'print(1)'"],
                 deployment_mode="clean_relaunch",
                 deployed_inner_session=inner_live_name,
-                expected_behavior_shift="Fresh inner launch tracked immediately.",
+                inspected_candidate_modules=["prompts/explorer/exploration.j2"],
             ),
         )
-        if (
-            relaunch_exec.deployed_inner_session != inner_live_name
-            or inner_live_name not in outer_wf.checkpoint.managed_inner_sessions
-            or inner_live_name not in outer_wf.checkpoint.candidate_inner_sessions.get(cid, [])
-        ):
-            raise AssertionError(
-                f"Expected Step-4 `deployed_inner_session` to register immediately in checkpoint: {outer_wf.checkpoint!r}"
-            )
-
-        supervisor.current_evolution = WorkflowChangeExecution(
-            candidate_id=cid,
-            changed_files=["prompts/explorer/exploration.j2"],
-            deployment_mode="hot_switch",
-            expected_behavior_shift="Tighter screening bounds.",
+        assert (
+            relaunch_dec.deployed_inner_session == inner_live_name
+            and inner_live_name in outer_wf.checkpoint.managed_inner_sessions
+            and inner_live_name in outer_wf.checkpoint.candidate_inner_sessions.get(cid, [])
         )
-        missing_inspected_blocked = False
-        try:
-            await ask_with_payload(
+        obs_rev_path = supervisor.reports.start_review("supervisor", 1)
+        supervisor.review_path = obs_rev_path
+        write_private_text(obs_rev_path, "# Supervision Review 1 (Deployed #1)\n")
+
+        expect_mcp_error(
+            lambda: commit_supervision_turn(
                 supervisor,
-                SupervisionTurnDecision,
-                validate_fn=lambda dec: commit_supervision_turn(supervisor, dec),
-                report_path=str(obs_rev_path),
-                action="observe",
-                active_inner_session=inner_live_name,
-                observing_candidate_id=cid,
-            )
-        except Exception as exc:
-            missing_inspected_blocked = "inspected_candidate_modules" in str(exc)
-        if not missing_inspected_blocked:
-            raise AssertionError(
-                "Expected `commit_supervision_turn` to require `inspected_candidate_modules` when `.py`/`.j2` candidate files were edited."
-            )
+                SupervisionTurnDecision(
+                    report_path=str(obs_rev_path),
+                    action="observe",
+                    candidate_id=cid,
+                    changed_files=["prompts/explorer/exploration.j2"],
+                    active_inner_session=inner_live_name,
+                    observing_candidate_id=cid,
+                ),
+            ),
+            "missing inspected_candidate_modules",
+        )
         broken_step5_file = cand_ws / "step5_broken.py"
         write_private_text(broken_step5_file, "def broken(:\n")
-        step5_syntax_blocked = False
         try:
-            await ask_with_payload(
-                supervisor,
-                SupervisionTurnDecision,
-                validate_fn=lambda dec: commit_supervision_turn(supervisor, dec),
-                report_path=str(obs_rev_path),
-                action="observe",
-                active_inner_session=inner_live_name,
-                observing_candidate_id=cid,
-                inspected_candidate_modules=["prompts/explorer/exploration.j2"],
+            expect_mcp_error(
+                lambda: commit_supervision_turn(
+                    supervisor,
+                    SupervisionTurnDecision(
+                        report_path=str(obs_rev_path),
+                        action="observe",
+                        active_inner_session=inner_live_name,
+                        observing_candidate_id=cid,
+                        inspected_candidate_modules=["prompts/explorer/exploration.j2"],
+                    ),
+                ),
+                "broken candidate syntax",
             )
-        except Exception as exc:
-            step5_syntax_blocked = "load verification" in str(exc) or "SyntaxError" in str(exc)
         finally:
             broken_step5_file.unlink(missing_ok=True)
-        if not step5_syntax_blocked:
-            raise AssertionError(
-                "Expected `commit_supervision_turn` to re-run `verify_workflow_directory` on the evolved candidate after Step-5 cleanup."
-            )
         await ask_with_payload(
             supervisor,
             SupervisionTurnDecision,
@@ -17885,7 +17845,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
             observing_candidate_id=cid,
             inspected_candidate_modules=["prompts/explorer/exploration.j2"],
         )
-        supervisor.current_evolution = None
         archive_hist_file = inner_live_dir / "runtime" / "workflow_archive" / "history.jsonl"
         if (
             outer_wf.exploration_pool.get(cid).status != "experimenting"
@@ -17908,23 +17867,81 @@ async def verify_directory_workflow_and_live_switching() -> None:
         )
         draft_switch_cid = str(draft_switch_sub["candidate_id"])
         supervisor.review_path = supervisor.reports.start_review("supervisor", 98)
-        zombie_switch_blocked = False
-        try:
-            await ask_with_payload(
+        expect_mcp_error(
+            lambda: commit_supervision_turn(
                 supervisor,
-                SupervisionTurnDecision,
-                validate_fn=lambda dec: commit_supervision_turn(supervisor, dec),
-                action="observe",
-                active_inner_session=inner_live_name,
-                observing_candidate_id=draft_switch_cid,
+                SupervisionTurnDecision(
+                    action="observe",
+                    active_inner_session=inner_live_name,
+                    observing_candidate_id=draft_switch_cid,
+                ),
+            ),
+            "unsettled zombie switch",
+        )
+        # Verify Layer-2 `premise_or_bloat` rejection archives `workspace.patch`, resets overlay
+        # directory to `#0`, rolls `<inner>/runtime/.workflow-switch` back to `#0`, rotates
+        # `Supervisor` conversation without killing its slot, and `retire_candidate` updates
+        # `shared/upstream_graduation.md` in real time.
+        draft_ws = Path(str(draft_switch_sub["workspace_path"]))
+        write_private_text(draft_ws / "extra_bloat.py", "BLOAT = 1\n")
+        outer_wf.checkpoint.observing_candidate_id = draft_switch_cid
+        sup_resets = 0
+        orig_sup_reset = supervisor.reset_conversation
+
+        async def track_sup_reset() -> bool:
+            nonlocal sup_resets
+            sup_resets += 1
+            return True
+
+        supervisor.reset_conversation = track_sup_reset  # type: ignore[method-assign]
+
+        async def fake_bloat_rsi_checker(
+            rev_arg: Any, *, decision: Any, candidate: Any, inner_snapshot: Any
+        ) -> WorkflowCheckDecision:
+            _ = (rev_arg, decision, candidate, inner_snapshot)
+            return WorkflowCheckDecision(
+                approved=False,
+                rejection_kind="premise_or_bloat",
+                reason="Bloated overlay sharded across extra module.",
             )
-        except Exception as exc:
-            zombie_switch_blocked = "zombie" in str(exc) or "experimenting" in str(exc)
-        if not zombie_switch_blocked:
+
+        rsi_checker.review_workflow_submission = fake_bloat_rsi_checker  # type: ignore[method-assign]
+        try:
+            _, bloat_reasons = await execute_supervision_decision(
+                outer_wf,
+                ev_rev,
+                SupervisionTurnDecision(
+                    action="promote_candidate",
+                    candidate_id=draft_switch_cid,
+                    analysis_summary="Attempted bloated promotion.",
+                ),
+                supervisor=supervisor,
+                checker=rsi_checker,
+            )
+        finally:
+            supervisor.reset_conversation = orig_sup_reset  # type: ignore[method-assign]
+        switch_file = inner_live_dir / "runtime" / ".workflow-switch"
+        baseline_ws = outer_wf.baseline_workspace_path()
+        assert baseline_ws is not None
+        assert (
+            bloat_reasons == ("checker_premise_reset_requested",)
+            and not (draft_ws / "extra_bloat.py").exists()
+            and sup_resets == 1
+            and switch_file.is_file()
+            and switch_file.read_text(encoding="utf-8").strip() == str(baseline_ws.resolve())
+        )
+        switch_file.unlink(missing_ok=True)
+        ret_dec = SupervisionTurnDecision(
+            action="retire_candidate", candidate_id=draft_switch_cid, analysis_summary="Retired."
+        )
+        await execute_supervision_decision(outer_wf, ev_rev, ret_dec, supervisor=supervisor)
+        if f"`#{draft_switch_cid}`" not in (
+            outer_wf.session_directory / "shared" / "upstream_graduation.md"
+        ).read_text(encoding="utf-8"):
             raise AssertionError(
-                "Expected `commit_supervision_turn` to block switching `observe` away from an unsettled `experimenting` candidate."
+                "Expected `retire_candidate` to update `upstream_graduation.md` in real time."
             )
-        outer_wf.exploration_pool.update(draft_switch_cid, status="retired")
+        outer_wf.checkpoint.observing_candidate_id = cid
         # Routine `observe` rollback back to `#0` (`mature`) clears active candidate observation cleanly.
         rollback_obs_path = supervisor.reports.start_review("supervisor", 99)
         supervisor.review_path = rollback_obs_path
@@ -18072,6 +18089,21 @@ async def verify_directory_workflow_and_live_switching() -> None:
             "{% block extra_context_paths %}{{ super() }}FALSIFIED_DRAFT_MARKER\n{% endblock %}\n",
             encoding="utf-8",
         )
+        retire_inner_dir = ev_outputs / "inner-retire-probe"
+        write_private_text(
+            retire_inner_dir / "runtime" / "workflow.json",
+            json.dumps(
+                {
+                    "state": "running",
+                    "active_workflow_dir": str(retired_ws),
+                    "active_workflow_status": "active",
+                }
+            ),
+        )
+        write_private_text(retire_inner_dir / "runtime" / ".workflow-switch", f"{retired_ws}\n")
+        outer_wf.record_candidate_inner_session(
+            retired_cid, "inner-retire-probe", register_managed=True
+        )
         retire_rev_path = supervisor.reports.start_review("supervisor", 20)
         supervisor.review_path = retire_rev_path
         write_private_text(retire_rev_path, "# Supervision Review (Retire #2)\n")
@@ -18092,9 +18124,23 @@ async def verify_directory_workflow_and_live_switching() -> None:
             supervisor=supervisor,
             checker=rsi_checker,
         )
-        if retire_done or retire_reasons != ("candidate_retired_continue",):
+        if (
+            retire_done
+            or retire_reasons != ("candidate_retired_continue",)
+            or (retire_inner_dir / "runtime" / ".workflow-switch")
+            .read_text(encoding="utf-8")
+            .strip()
+            != str(outer_wf.baseline_workspace_path())
+            or check_active_workflow_maturity_gate(
+                outer_wf,
+                outer_wf.inner_monitor.snapshot("inner-retire-probe"),
+                {},
+                wake_reasons=retire_reasons,
+            )
+            is not None
+        ):
             raise AssertionError(
-                f"Expected `continue_immediately=True` to return immediate wake reason, got {(retire_done, retire_reasons)}"
+                f"Expected `retire_candidate` to rollback `.workflow-switch` and bypass maturity deadlock: {(retire_done, retire_reasons)}"
             )
         retired_patch = (
             outer_wf.exploration_pool.item_directory(retired_cid, "FalsifiedDraft")
@@ -36606,11 +36652,11 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         app.action_set_chart_kind("milestones")
 
         write_private_text(kitty_marker, "1\n")
-        saved_comparable = app.comparable_groups
-        saved_baselines = app.baselines
+        saved_comparable, saved_baselines = app.comparable_groups, app.baselines
+        saved_supports_charts, saved_refresh = app.supports_progress_charts, app.refresh_items
         try:
-            app.comparable_groups = {}
-            app.baselines = {}
+            app.refresh_items = lambda: asyncio.sleep(0)  # type: ignore[method-assign]
+            app.comparable_groups, app.baselines = {}, {}
             app.redraw()
             await pilot.pause()
             if not app.charts_tab.display or app.charts_view.inline_charts_available():
@@ -36623,20 +36669,17 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 raise AssertionError(
                     "Expected Turn-0 `Progress charts` tab to present `#empty` state before numeric measurements arrive."
                 )
-            saved_supports_charts = app.supports_progress_charts
-            try:
-                app.supports_progress_charts = False
-                app.redraw()
-                await pilot.pause()
-                if app.charts_tab.display or app.active_graph_mode == "charts":
-                    raise AssertionError(
-                        "Expected `#charts-graph-tab` omitted and `active_graph_mode` exited for chart-less workflows (`supports_progress_charts=False`)."
-                    )
-            finally:
-                app.supports_progress_charts = saved_supports_charts
+            app.supports_progress_charts = False
+            app.redraw()
+            await pilot.pause()
+            if app.charts_tab.display or app.active_graph_mode == "charts":
+                raise AssertionError(
+                    "Expected `#charts-graph-tab` omitted and `active_graph_mode` exited for chart-less workflows (`supports_progress_charts=False`)."
+                )
         finally:
-            app.comparable_groups = saved_comparable
-            app.baselines = saved_baselines
+            app.refresh_items = saved_refresh  # type: ignore[method-assign]
+            app.supports_progress_charts = saved_supports_charts
+            app.comparable_groups, app.baselines = saved_comparable, saved_baselines
         await app.refresh_items()
         await pilot.pause()
         if not app.charts_tab.display:
@@ -38965,7 +39008,8 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         handoffs_dir = tp_wf.workflow_runtime_directory / "handoffs"
         if (
             "[Context rotated" in warm_rt.sent_messages[-1]
-            or "[Context rotated at clean boundary (compactions=2)]" not in exp2_rt.sent_messages[-1]
+            or "[Context rotated at clean boundary (compactions=2)]"
+            not in exp2_rt.sent_messages[-1]
             or (handoffs_dir / "experimenters--experimenter-1.pending.json").exists()
             or (handoffs_dir / "experimenters--experimenter-3.pending.json").exists()
         ):
@@ -41815,7 +41859,7 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
     from forersi.utils.paths import write_private_text
     from forersi.utils.process import process_create_time as current_process_create_time
     from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
-    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
     from forersi.workflow_runtimes.lead_checker_workflow import ResumableCycleSession
     from forersi.workflow_runtimes.loader import (
         archive_prior_session_workflow,
@@ -41826,10 +41870,12 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
         SessionSnapshot,
         write_and_summarize_monitored_context,
     )
+    from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
+    from forersi.workflows.rsi.change_ledger import compute_workspace_change_ledger
     from forersi.workflows.rsi.default.agents.supervisor.tools import (
-        WorkflowChangeExecution,
+        SupervisionTurnDecision,
+        commit_supervision_turn,
         create_workflow_candidate,
-        validate_workflow_change_execution,
     )
     from forersi.workflows.rsi.default.subflows.supervision_subflow import (
         advance_stagnant_observe_state,
@@ -41843,11 +41889,6 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
     from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
     from forersi.workflows.sidecar.watchdog.agents.auditor.agent import (
         build_watchdog_coverage_cursor,
-        determine_executed_watchdog_planes,
-    )
-    from forersi.workflows.sidecar.watchdog.agents.auditor.tools import (
-        WatchdogAuditDecision,
-        WatchdogInspectionAudit,
     )
     from forersi.workflows.sidecar.watchdog.subflows.watchdog_subflow import (
         apply_settled_watchdog_coverage_cursor,
@@ -41989,7 +42030,7 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
             "{{ nonexistent_checker_overlay_var }}\n",
         )
         write_private_text(
-            runtime_err_overlay_dir / "prompts" / "auditor" / "inspect_and_diagnose.j2",
+            runtime_err_overlay_dir / "prompts" / "auditor" / "review.j2",
             "{{ nonexistent_auditor_overlay_var }}\n",
         )
         task_wf.mount_workflow_overlay(runtime_err_overlay_dir)
@@ -42061,13 +42102,13 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
         # `render_role_prompt` uses the live `parent.overlay_for_node(None)` snapshot atomically.
         sc_watchdog_wf.parent_prompts_dirs = task_wf.base_prompts_dirs
         fallback_wd_prompt = sc_watchdog_wf.render_role_prompt(
-            "auditor/inspect_and_diagnose.j2",
+            "auditor/review.j2",
             {
                 "review_number": 1,
                 "revision": 1,
                 "task_file": task_rev.revision_file_path,
                 "target_session_dir": task_sess_dir,
-                "step_tool": "submit_watchdog_inspection",
+                "tool": "submit_watchdog_audit",
             },
         )
         if task_wf.active_overlay is not None or not fallback_wd_prompt.strip():
@@ -42319,34 +42360,38 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
                 "Expected `TaskDefaultWorkflow.build_workflow_overlay` itself to reject custom `__init__` overrides."
             )
 
-        hot_switch_rejected = False
-        try:
-            validate_workflow_change_execution(
-                rsi_sup,
-                WorkflowChangeExecution(
-                    candidate_id=cand1_id,
-                    changed_files=[str(cand1_dir / "workflow.py")],
-                    verification_commands=["python -c 'pass'"],
-                    deployment_mode="hot_switch",
-                    expected_behavior_shift="Should reject hot_switch on custom __init__.",
-                ),
-            )
-        except McpToolError:
-            hot_switch_rejected = True
-        if not hot_switch_rejected:
-            raise AssertionError(
-                "Expected `validate_workflow_change_execution` to reject `hot_switch` on custom `__init__`."
-            )
-        validate_workflow_change_execution(
-            rsi_sup,
-            WorkflowChangeExecution(
+        def mk_deploy_dec(mode: str) -> SupervisionTurnDecision:
+            return SupervisionTurnDecision(
+                action="observe",
                 candidate_id=cand1_id,
                 changed_files=[str(cand1_dir / "workflow.py")],
                 verification_commands=["python -c 'pass'"],
-                deployment_mode="resume_reload",
-                expected_behavior_shift="resume_reload permitted for custom __init__.",
-            ),
+                deployment_mode=mode,
+                inspected_candidate_modules=[str(cand1_dir / "workflow.py")],
+            )
+
+        for blocked_mode in ("hot_switch", "resume_reload"):
+            mode_blocked = False
+            try:
+                commit_supervision_turn(rsi_sup, mk_deploy_dec(blocked_mode))
+            except McpToolError:
+                mode_blocked = True
+            assert mode_blocked, f"Expected `{blocked_mode}` blocked before 1 inner sample settles"
+        inner_pool = ExplorationPool(inner_dir)
+        inner_pool.add(
+            ExplorationItem(name="Base", description="Base.", status="mature"),
+            task_revision_number=1,
         )
+        inner_pool.add(
+            ExplorationItem(
+                name="Sample1",
+                description="First settled node.",
+                parent_exploration_ids=["0"],
+                status="retired",
+            ),
+            task_revision_number=1,
+        )
+        commit_supervision_turn(rsi_sup, mk_deploy_dec("resume_reload"))
 
         write_private_text(
             cand1_dir / "prompts" / "explorer" / "hint.j2", "Focus on bottlenecks.\n"
@@ -42480,13 +42525,12 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
             or compact_ctx is None
             or len(json.dumps(compact_ctx, ensure_ascii=False).encode("utf-8")) > 3000
             or cursor_snap.get("last_audited_node_id") != "199"
-            or not coverage_cursor.get("stalest_planes")
         ):
             raise AssertionError(
                 f"Expected O(1) snapshot + <=3 KB compact context + cursor, got {(snap_file, compact_ctx, cursor_snap)!r}"
             )
         wd_step1_rendered = sc_watchdog_wf.render_role_prompt(
-            "auditor/inspect_and_diagnose.j2",
+            "auditor/review.j2",
             {
                 "review_number": 2,
                 "revision": 1,
@@ -42495,7 +42539,7 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
                 "target_context_snapshot_path": str(snap_file),
                 "target_context": compact_ctx,
                 "coverage_cursor": coverage_cursor,
-                "step_tool": "submit_watchdog_inspection",
+                "tool": "submit_watchdog_audit",
             },
         )
         wd_checker_rendered = sc_watchdog_wf.render_role_prompt(
@@ -42575,7 +42619,6 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
             "last_audited_total_turns": 10,
             "last_audited_cost_usd": 2.0,
             "review_number": 2,
-            "executed_planes": ("plane_1_contracts_and_gatekeeping",),
         }
         apply_settled_watchdog_coverage_cursor(sc_watchdog_wf, sc_wd_auditor)
         if check_companion_watchdog_spend_delta_wakeup(sc_watchdog_wf, task_wf) is not None:
@@ -42583,146 +42626,73 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
                 "Expected `apply_settled_watchdog_coverage_cursor` to sync live parent spend and clear immediate re-wakeup."
             )
 
-        # Verify stagnant-observe counter requires `baseline_settled=True`, advances cleanly only on
-        # flat pure-observe cycles, and resets on progress, evolution, or inner-session switches.
-        pre_base_snap = SessionSnapshot(
-            session_name="inner-a",
-            session_directory=str(inner_dir),
-            exists=True,
-            state="running",
-            baseline_settled=False,
-            settled_items=0,
-            mature_items=0,
-        )
-        st_count, st_sess, st_settled, st_mature = advance_stagnant_observe_state(
-            action="observe",
-            evolved_this_turn=False,
-            active_inner_session="inner-a",
-            post_snapshot=pre_base_snap,
-            consecutive_stagnant_observes=0,
-            last_observe_session=None,
-            last_observe_settled_items=None,
-            last_observe_mature_items=None,
-        )
-        if st_count != 0 or st_settled is not None:
-            raise AssertionError(
-                f"Expected no stagnation increment before baseline_settled: {st_count}"
-            )
-        base_snap = SessionSnapshot(
-            session_name="inner-a",
-            session_directory=str(inner_dir),
-            exists=True,
-            state="running",
-            baseline_settled=True,
-            settled_items=2,
-            mature_items=2,
-        )
-        st_count, st_sess, st_settled, st_mature = advance_stagnant_observe_state(
-            action="observe",
-            evolved_this_turn=False,
-            active_inner_session="inner-a",
-            post_snapshot=base_snap,
-            consecutive_stagnant_observes=st_count,
-            last_observe_session=st_sess,
-            last_observe_settled_items=st_settled,
-            last_observe_mature_items=st_mature,
-        )
-        # Advancing `settled_items` / `mature_items` must reset count to 0.
-        adv_snap = SessionSnapshot(
-            session_name="inner-a",
-            session_directory=str(inner_dir),
-            exists=True,
-            state="running",
-            baseline_settled=True,
-            settled_items=3,
-            mature_items=3,
-        )
-        st_count, st_sess, st_settled, st_mature = advance_stagnant_observe_state(
-            action="observe",
-            evolved_this_turn=False,
-            active_inner_session="inner-a",
-            post_snapshot=adv_snap,
-            consecutive_stagnant_observes=st_count,
-            last_observe_session=st_sess,
-            last_observe_settled_items=st_settled,
-            last_observe_mature_items=st_mature,
-        )
-        if st_count != 0:
-            raise AssertionError(f"Expected progress to reset stagnation count, got {st_count}")
-        for expected_count in (1, 2):
-            st_count, st_sess, st_settled, st_mature = advance_stagnant_observe_state(
-                action="observe",
-                evolved_this_turn=False,
-                active_inner_session="inner-a",
-                post_snapshot=adv_snap,
-                consecutive_stagnant_observes=st_count,
-                last_observe_session=st_sess,
-                last_observe_settled_items=st_settled,
-                last_observe_mature_items=st_mature,
-            )
-            if st_count != expected_count:
-                raise AssertionError(f"Expected stagnant count {expected_count}, got {st_count}")
-        # Evolution or inner-session switch must reset to 0 cleanly.
-        reset_evolved, _, _, _ = advance_stagnant_observe_state(
-            action="observe",
-            evolved_this_turn=True,
-            active_inner_session="inner-a",
-            post_snapshot=adv_snap,
-            consecutive_stagnant_observes=st_count,
-            last_observe_session=st_sess,
-            last_observe_settled_items=st_settled,
-            last_observe_mature_items=st_mature,
-        )
-        reset_switched, _, _, _ = advance_stagnant_observe_state(
-            action="observe",
-            evolved_this_turn=False,
-            active_inner_session="inner-b",
-            post_snapshot=adv_snap,
-            consecutive_stagnant_observes=st_count,
-            last_observe_session=st_sess,
-            last_observe_settled_items=st_settled,
-            last_observe_mature_items=st_mature,
-        )
-        if reset_evolved != 0 or reset_switched != 0:
-            raise AssertionError(
-                f"Expected evolution/session switch to reset stagnant observes: {(reset_evolved, reset_switched)}"
+        # Verify stagnant-observe state transitions & Line-1 `WorkspaceChangeLedger` injection
+        # across both Layer-2 (`rsi-default`) and Layer-3 (`forersi-maintain`) blind `Checker` Pass 1.
+        def mk_st(settled: int, base: bool = True) -> SessionSnapshot:
+            return SessionSnapshot(
+                session_name="inner-a",
+                session_directory=str(inner_dir),
+                exists=True,
+                state="running",
+                baseline_settled=base,
+                settled_items=settled,
+                mature_items=settled,
             )
 
-        # Verify Watchdog plane-staleness stamping excludes skipped `plane_2` and `plane_5` on pure routine observe.
-        routine_planes = determine_executed_watchdog_planes(
-            WatchdogInspectionAudit(
-                evaluation_complete_and_accurate=True,
-                external_sota_and_ceiling_notes="",
-                frontier_depth_and_plateau_diagnosis="Healthy progress.",
-                summary="Routine pulse.",
-            ),
-            None,
-            WatchdogAuditDecision(action="observe", summary="No intervention needed."),
-        )
-        active_planes = determine_executed_watchdog_planes(
-            WatchdogInspectionAudit(
-                evaluation_complete_and_accurate=True,
-                external_sota_and_ceiling_notes="Checked roofline bound against FlashMLA.",
-                frontier_depth_and_plateau_diagnosis="Plateau detected.",
-                summary="SOTA check + nudge.",
-            ),
-            None,
-            WatchdogAuditDecision(
-                action="observe",
-                summary="Delivered nudge.",
-                nudges={"explorers/explorer-1": "Pivot to tiled fusion."},
-            ),
-        )
-        if routine_planes != (
-            "plane_1_contracts_and_gatekeeping",
-            "plane_3_dynamics_and_portfolio",
-        ) or (
-            "plane_2_ceiling_and_sota" not in active_planes
-            or "plane_5_repairs_and_settlement" not in active_planes
+        st = (0, None, None, None)
+        for sess_id, evolved, snap_obj, expected_c in (
+            ("inner-a", False, mk_st(0, base=False), 0),
+            ("inner-a", False, mk_st(2), 0),
+            ("inner-a", False, mk_st(3), 0),
+            ("inner-a", False, mk_st(3), 1),
+            ("inner-a", False, mk_st(3), 2),
+            ("inner-a", True, mk_st(3), 0),
+            ("inner-b", False, mk_st(3), 0),
         ):
-            raise AssertionError(
-                f"Unexpected Watchdog executed plane stamping: routine={routine_planes!r}, active={active_planes!r}"
+            st = advance_stagnant_observe_state(
+                action="observe",
+                evolved_this_turn=evolved,
+                active_inner_session=sess_id,
+                post_snapshot=snap_obj,
+                consecutive_stagnant_observes=st[0],
+                last_observe_session=st[1],
+                last_observe_settled_items=st[2],
+                last_observe_mature_items=st[3],
             )
+            if st[0] != expected_c:
+                raise AssertionError(
+                    f"Unexpected stagnant count: got {st[0]}, expected {expected_c}"
+                )
+
+        for i in range(3):
+            write_private_text(
+                cand1_dir / f"shard_{i}.py",
+                f"def f{i}(x):\n    if x:\n        return 1\n    return 0\n",
+            )
+        overlay_ledger = compute_workspace_change_ledger(
+            cand1_dir, base_directory=rsi_wf.baseline_workspace_path()
+        )
+        assert (
+            overlay_ledger.new_files >= 4
+            and overlay_ledger.ast_branch_delta >= 3
+            and overlay_ledger.j2_bytes_delta > 0
+        )
+        maint_probe_wf = ForersiMaintainWorkflow(
+            forersi.WorkflowConfig(workflow_name="forersi-maintain"), root / "maint-ledger-probe"
+        )
+        for wf_obj, tpl_name, step_tool_name in (
+            (rsi_wf, "checker/pass1_code_and_craft.j2", "submit_workflow_code_and_craft_audit"),
+            (maint_probe_wf, "checker/pass1_technical.j2", "submit_blind_technical_review"),
+        ):
+            p1_ctx = {
+                "change_ledger_headline": overlay_ledger.format_headline(),
+                "revision": 1,
+                "task_file": rsi_rev.revision_file_path,
+                "repository_root": str(root),
+                "step_tool": step_tool_name,
+            }
+            rendered_p1 = wf_obj.render_role_prompt(tpl_name, p1_ctx).lstrip()
+            assert rendered_p1.splitlines()[0].startswith("Objective change ledger: net_lines=")
 
         # `sidecar-knowledge` true blind Checker omits `analysis_summary` & `record_path`, rejects `**bold**`!
         kb_wf = SidecarKnowledgeWorkflow(

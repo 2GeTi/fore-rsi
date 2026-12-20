@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
@@ -42,11 +42,13 @@ class ForersiMaintainCheckpoint(LeadCheckerCheckpoint):
     active_mode: Literal["evolve", "audit", "review_pr"] = "evolve"
     allow_remote_pr_actions: bool = False
     current_stage: str = "scope_and_design"
+    candidate_base_revisions: dict[str, str] = Field(default_factory=dict)
+    zero_code_disproofs: dict[str, dict[str, str | None]] = Field(default_factory=dict)
 
     @model_validator(mode="before")
     @classmethod
     def drop_retired_checkpoint_fields(cls, data: object) -> object:
-        """Ignore retired `verification_receipts` when resuming pre-simplification checkpoints."""
+        """Ignore retired `verification_receipts` when loading older maintenance checkpoints."""
         if isinstance(data, dict) and "verification_receipts" in data:
             cleaned = dict(data)
             cleaned.pop("verification_receipts", None)

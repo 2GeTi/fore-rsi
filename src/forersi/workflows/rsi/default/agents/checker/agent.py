@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Independent 2-pass `CheckerAgent` auditing `Supervisor` `mature` promotions and `finish` requests."""
+"""Independent 2-pass `CheckerAgent` reviewing `Supervisor` `mature` promotions and `finish` requests."""
 
 from __future__ import annotations
 
@@ -35,7 +35,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflows.principles import resolve_principle_paths
 
-from ..supervisor.tools import measure_workflow_prompt_volume
+from ....change_ledger import compute_workspace_change_ledger
+from ..supervisor.tools import (
+    measure_workflow_prompt_volume,
+    resolve_parent_workspace_path,
+)
 from .tools import (
     WorkflowCheckDecision,
     WorkflowCodeAndCraftAudit,
@@ -51,19 +55,7 @@ __all__ = ["CheckerAgent"]
 
 
 class CheckerAgent(BaseAgent):
-    """Independent 2-pass blind reviewer verifying candidate workflow quality and inner empirical evidence.
-
-    `Checker` wakes only on `promote_candidate` (`mature` settlement) and `finish`, resetting its
-    conversation before every audit and executing two focused sequential passes:
-
-        `reset_conversation` (fresh independent context)
-            --> Pass 1 `checker/pass1_code_and_craft.j2`
-                --> `ask(WorkflowCodeAndCraftAudit)` (full candidate `.py`/`.j2` reads, Bash load/lint,
-                                                      hygiene, single-owner craft, task-agnosticism)
-            --> Pass 2 `checker/pass2_evidence_and_verdict.j2`
-                --> `ask(WorkflowCheckDecision)` (raw inner transcripts/`artifacts/`/`lineage.sqlite3`,
-                                                  workload parity, research velocity & final verdict)
-    """
+    """Independent 2-pass blind reviewer injecting `WorkspaceChangeLedger` on line 1 of Pass 1."""
 
     role_name = "Checker"
     step_models = (
@@ -95,7 +87,7 @@ class CheckerAgent(BaseAgent):
         )
 
     def active_usage_node_ids(self) -> tuple[str, ...]:
-        """Attribute audit token spend to the candidate workflow currently under review."""
+        """Attribute review token spend to the candidate workflow currently under review."""
         return (self.active_candidate_id,) if self.active_candidate_id else ()
 
     async def challenge_design(
@@ -107,7 +99,7 @@ class CheckerAgent(BaseAgent):
         transcript_paths: Sequence[Path],
         artifact_paths: Sequence[Path],
     ) -> SocraticChallengeDecision:
-        """Run a fresh-context pre-edit Socratic challenge on Supervisor's structural design plan."""
+        """Run a fresh-context pre-edit Socratic challenge on Supervisor's structural change scope."""
         await self.reset_conversation()
         outer_intent = operator_intent_file_path(self.workflow.session_directory)
         decision_ledger = decision_ledger_file_path(self.workflow.session_directory)
@@ -148,7 +140,7 @@ class CheckerAgent(BaseAgent):
         candidate: ExplorationItem | None,
         inner_snapshot: SessionSnapshot | None,
     ) -> WorkflowCheckDecision:
-        """Run a fresh-context 2-pass blind audit on `candidate` (`promote_candidate`) or `finish`."""
+        """Run a fresh-context 2-pass blind review on `candidate` (`promote_candidate`) or `finish`."""
         await self.reset_conversation()
         self.active_candidate_id = candidate.exploration_id if candidate is not None else None
         try:
@@ -209,12 +201,33 @@ class CheckerAgent(BaseAgent):
                 for path in resolve_principle_paths(("oversight", "eval", "code_style", "ui_copy"))
             ]
             baseline_path = self.workflow.baseline_workspace_path()
+            comparison_base = (
+                resolve_parent_workspace_path(self.workflow, candidate)
+                if candidate is not None
+                else baseline_path
+            )
             prompt_volume = (
-                measure_workflow_prompt_volume(candidate_dir, baseline_directory=baseline_path)
+                measure_workflow_prompt_volume(
+                    candidate_dir,
+                    baseline_directory=baseline_path or comparison_base,
+                )
                 if candidate_dir is not None
                 else None
             )
+            raw_baseline_delta = (
+                prompt_volume.get("effective_delta_bytes")
+                if isinstance(prompt_volume, dict)
+                else None
+            )
+            baseline_j2_delta = raw_baseline_delta if isinstance(raw_baseline_delta, int) else None
+            change_ledger = compute_workspace_change_ledger(
+                candidate_dir,
+                base_directory=comparison_base,
+            )
             base_context = {
+                "change_ledger_headline": change_ledger.format_headline(
+                    baseline_j2_delta_bytes=baseline_j2_delta
+                ),
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
                 "operator_intent_path": outer_intent_path if outer_intent_path.is_file() else None,
@@ -248,15 +261,11 @@ class CheckerAgent(BaseAgent):
                     "include_shared_messages": False,
                 },
             )
-            pass1_prompt = merge_prompts(
-                [
-                    user_header,
-                    self.workflow.render_role_prompt(
-                        "checker/pass1_code_and_craft.j2",
-                        {**base_context, "step_tool": WorkflowCodeAndCraftAudit.tool_name},
-                    ),
-                ]
+            pass1_body = self.workflow.render_role_prompt(
+                "checker/pass1_code_and_craft.j2",
+                {**base_context, "step_tool": WorkflowCodeAndCraftAudit.tool_name},
             )
+            pass1_prompt = merge_prompts([pass1_body, user_header])
             pass1 = await self.ask(
                 pass1_prompt,
                 WorkflowCodeAndCraftAudit,

@@ -20,13 +20,7 @@ __all__ = ["CoordinatorAgent"]
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
-    """User-facing entry agent publishing RSI workflow task declarations and relaying steering.
-
-    Interaction flows:
-        [with `--task FILE`]  --> `receive_task()` prompts `parse_task.j2` --> `submit_task`
-        [interactive session] --> user chats in Coordinator pane          --> `submit_task`
-        [live steering]       --> `steer_supervisor` / `resume_workflow` / `stop_workflow`
-    """
+    """User-facing entry agent publishing RSI workflow task declarations and relaying steering."""
 
     def __init__(
         self,

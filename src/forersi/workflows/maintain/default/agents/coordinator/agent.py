@@ -26,14 +26,7 @@ __all__ = ["CoordinatorAgent"]
 
 
 class CoordinatorAgent(BaseCoordinatorAgent):
-    """User-facing entry agent publishing `forersi-maintain` declarations and remote PR authorization.
-
-    Interaction flows:
-        [with `--task FILE`]  --> `receive_task()` prompts `parse_task.j2` --> `submit_task`
-        [interactive session] --> user chats in Coordinator pane          --> `submit_task`
-        [PR authorization]    --> explicit user push/PR instruction       --> `authorize_remote_pr_actions`
-        [live steering]       --> `steer_maintainer` / `resume_workflow` / `stop_workflow`
-    """
+    """User-facing entry agent publishing `forersi-maintain` declarations and remote PR authorization."""
 
     def __init__(
         self,

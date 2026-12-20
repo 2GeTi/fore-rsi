@@ -1,14 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Isolated staging directory and conflict-safe atomic commit for Watchdog file edits.
-
-Instead of mutating `<target_session>` directly during an unverified audit and maintaining a
-post-hoc rollback engine, `AuditorAgent` edits files inside `<sidecar>/runtime/workflow/staging/review-<N>/`
-pre-seeded with `<target_session>/shared/` and `<target_session>/knowledge_base/`. Blind `Checker`
-inspects the staged diff against the untouched live target session; only after `Checker` approves
-does `apply_staged_changes` atomically commit non-conflicting files onto `<target_session>`.
-"""
+"""Isolated staging directory and conflict-safe atomic commit for Watchdog file edits."""
 
 from __future__ import annotations
 
@@ -125,30 +118,16 @@ def prepare_watchdog_staging(
         staging_base_directory(sidecar_session_dir) / f"review-{review_number}"
     ).resolve()
     remove_directory_tree(staging_root, ignore_errors=True)
-
     staged_shared = staging_root / "shared"
     staged_kb = staging_root / KNOWLEDGE_BASE_DIR_NAME
     staged_shared.mkdir(mode=0o700, parents=True, exist_ok=True)
     staged_kb.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    base_digests: dict[str, str] = {}
-    for subtree_name in ALLOWED_STAGED_SUBTREES:
-        source_root = resolved_target / subtree_name
-        if not source_root.is_dir():
-            continue
-        for source_file in sorted(source_root.rglob("*")):
-            if source_file.is_symlink() or not source_file.is_file():
-                continue
-            rel_posix = source_file.relative_to(resolved_target).as_posix()
-            if is_excluded_staged_relative_path(rel_posix):
-                continue
-            digest = compute_file_sha256(source_file)
-            if digest is None:
-                continue
-            dest_file = staging_root / rel_posix
-            dest_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            shutil.copy2(source_file, dest_file)
-            base_digests[rel_posix] = digest
+    base_digests = scan_allowed_subtree_digests(resolved_target)
+    for rel_posix in base_digests:
+        dest_file = staging_root / rel_posix
+        dest_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copy2(resolved_target / rel_posix, dest_file)
 
     return WatchdogStagingArea(
         staging_root=staging_root,
@@ -162,20 +141,7 @@ def prepare_watchdog_staging(
 
 def collect_staged_changes(staging: WatchdogStagingArea) -> StagedDiffSummary:
     """Diff `<staging_root>/{shared,knowledge_base}` against `staging.base_digests`."""
-    current_digests: dict[str, str] = {}
-    for subtree_name in ALLOWED_STAGED_SUBTREES:
-        staged_subtree = staging.staging_root / subtree_name
-        if not staged_subtree.is_dir():
-            continue
-        for staged_file in sorted(staged_subtree.rglob("*")):
-            if staged_file.is_symlink() or not staged_file.is_file():
-                continue
-            rel_posix = staged_file.relative_to(staging.staging_root).as_posix()
-            if is_excluded_staged_relative_path(rel_posix):
-                continue
-            digest = compute_file_sha256(staged_file)
-            if digest is not None:
-                current_digests[rel_posix] = digest
+    current_digests = scan_allowed_subtree_digests(staging.staging_root)
 
     added = tuple(sorted(rel for rel in current_digests if rel not in staging.base_digests))
     modified = tuple(
@@ -288,6 +254,24 @@ def resolve_watchdog_path(
         if resolved.exists():
             return resolved
     return root_candidates[0] if root_candidates else cwd_candidate
+
+
+def scan_allowed_subtree_digests(root_dir: Path) -> dict[str, str]:
+    """Return `{rel_posix: sha256}` across `ALLOWED_STAGED_SUBTREES` inside `root_dir`."""
+    digests: dict[str, str] = {}
+    for subtree_name in ALLOWED_STAGED_SUBTREES:
+        sub_root = root_dir / subtree_name
+        if not sub_root.is_dir():
+            continue
+        for file_path in sorted(sub_root.rglob("*")):
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            rel_posix = file_path.relative_to(root_dir).as_posix()
+            if not is_excluded_staged_relative_path(rel_posix) and (
+                digest := compute_file_sha256(file_path)
+            ):
+                digests[rel_posix] = digest
+    return digests
 
 
 def is_excluded_staged_relative_path(rel_posix: str) -> bool:

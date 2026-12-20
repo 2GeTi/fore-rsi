@@ -27,7 +27,9 @@ from forersi.workflow_runtimes.task_pool_workflow import (
 )
 from forersi.workflow_runtimes.workgroup import Workgroup
 from forersi.workflows.principles import resolve_principle_paths
+from forersi.workflows.rsi.change_ledger import compute_workspace_change_ledger
 
+from ..maintainer.tools import resolve_parent_worktree_path, resolve_worktree_base_revision
 from .tools import (
     BlindTechnicalReview,
     MaintenanceCheckDecision,
@@ -43,20 +45,7 @@ __all__ = ["CheckerAgent"]
 
 
 class CheckerAgent(BaseAgent):
-    """Independent cross-family reviewer running pre-edit Socratic challenges and 2-pass blind reviews.
-
-    Pre-edit challenge (`challenge_before_edit`, fresh context, file paths only):
-        `reset_conversation` --> `principles/socratic_challenge.j2` --> `ask(SocraticChallengeDecision)`
-                             --> `0..3` premise questions (`[]` = zero interruption)
-
-    Final blind review (`review_maintenance_submission`, fresh context, zero author narrative in `evolve` mode):
-        `reset_conversation`
-            --> Pass 1 `checker/pass1_technical.j2`
-                --> `ask(BlindTechnicalReview)` (Pass-0 premise, independent reconstruction,
-                                                 adversarial probe, complete module reads, symmetry, subtraction)
-            --> Pass 2 `checker/pass2_verdict.j2`
-                --> `ask(MaintenanceCheckDecision)` (craft/docs/verification/PR auth + blocking vs followup split)
-    """
+    """Independent cross-family reviewer running pre-edit Socratic challenges and 2-pass blind reviews."""
 
     role_name = "Checker"
     step_models = (
@@ -175,9 +164,35 @@ class CheckerAgent(BaseAgent):
                     repository_root=audit_base,
                 )
             ]
+            base_revision = resolve_worktree_base_revision(
+                self.workflow,
+                audit_base,
+                candidate,
+            )
+            parent_worktree = resolve_parent_worktree_path(
+                self.workflow,
+                audit_base,
+                candidate,
+            )
+            change_ledger = compute_workspace_change_ledger(
+                audit_base,
+                base_directory=parent_worktree,
+                git_base=base_revision,
+            )
+            is_zero_code_closure = bool(
+                active_mode == "evolve" and not change_ledger.has_code_or_doc_changes
+            )
+            zero_code_disproof = (
+                self.workflow.checkpoint.zero_code_disproofs.get(candidate.exploration_id)
+                if candidate is not None and candidate.exploration_id is not None
+                else None
+            )
             # In `evolve` mode omit `Maintainer`'s narrative (`analysis_summary`, `record_path`,
             # `report_path`) so Pass 1 judges the raw diff strictly against raw user intent.
             base_context: dict[str, object] = {
+                "change_ledger_headline": change_ledger.format_headline(),
+                "is_zero_code_closure": is_zero_code_closure,
+                "zero_code_disproof": zero_code_disproof,
                 "revision": revision.revision_number,
                 "task_file": revision.revision_file_path.resolve(),
                 "operator_intent_path": intent_path if intent_path.is_file() else None,
@@ -203,15 +218,11 @@ class CheckerAgent(BaseAgent):
                     "include_shared_messages": False,
                 },
             )
-            pass1_prompt = merge_prompts(
-                [
-                    user_header,
-                    self.workflow.render_role_prompt(
-                        "checker/pass1_technical.j2",
-                        {**base_context, "step_tool": BlindTechnicalReview.tool_name},
-                    ),
-                ]
+            pass1_body = self.workflow.render_role_prompt(
+                "checker/pass1_technical.j2",
+                {**base_context, "step_tool": BlindTechnicalReview.tool_name},
             )
+            pass1_prompt = merge_prompts([pass1_body, user_header])
             pass1 = await self.ask(
                 pass1_prompt,
                 BlindTechnicalReview,
@@ -230,6 +241,9 @@ class CheckerAgent(BaseAgent):
             pass2_prompt = self.workflow.render_role_prompt(
                 "checker/pass2_verdict.j2",
                 {
+                    "change_ledger_headline": change_ledger.format_headline(),
+                    "is_zero_code_closure": is_zero_code_closure,
+                    "zero_code_disproof": zero_code_disproof,
                     "maintenance_mode": active_mode,
                     "candidate": candidate,
                     "repository_root": str(resolved_repository_root),
@@ -251,6 +265,7 @@ class CheckerAgent(BaseAgent):
                     pass1=pass1,
                     base_directory=audit_base,
                     inspected_paths=pass1.complete_modules_read,
+                    is_zero_code_closure=is_zero_code_closure,
                 ),
                 retry_prompt=(
                     "Verify code quality, bilingual docs, real local checks, and PR authorization, "

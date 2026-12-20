@@ -3,20 +3,25 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Supervision Settlement Step (Post-Edit Subtraction Check & Turn Commit) for task revision {{ revision }} (`{{ task_file }}`).
+Supervision Step 2/2 (Delta Workflow Evolution, Subtraction Verification & Settlement) for task revision {{ revision }} (`{{ task_file }}`).
 - Active inner session: `{{ active_inner_session | default(none) or "none" }}` (observing candidate: `{{ ("#" ~ observing_candidate_id) if (observing_candidate_id is defined and observing_candidate_id) else "none" }}`)
-{% if evolution is defined and evolution and evolution.candidate_id is defined %}- Edited candidate: `#{{ evolution.candidate_id }}` (`deployment_mode={{ evolution.deployment_mode | default("unknown") }}`, `changed_files={{ (evolution.changed_files | default([])) | tojson }}`)
-{% endif %}- Review report path (optional, write concise summary here when notable diagnosis or workflow evolution landed): `{{ review_path }}`
+{% if review is defined and review %}- Step-1 scope: `parity_ok={{ (review.evaluation_complete_and_accurate | default(true)) | tojson }}`, `requires_workflow_change={{ (review.requires_workflow_change | default(false)) | tojson }}`, `structural={{ (review.is_structural_change | default(false)) | tojson }}`, `bottleneck={{ (review.target_bottleneck_summary | default(none)) | tojson }}`, `delete={{ (review.superseded_rules_or_shims_to_delete | default([])) | tojson }}`
+{% endif %}- Review report path (optional concise summary): `{{ review_path }}`
 - Whole-task `stop_conditions`: `{{ (stop_conditions | default([])) | list | tojson }}`
 - Combined budget status: `{{ budget_status | tojson }}`
-
-{% if evolution is defined and evolution and evolution.deployment_mode != "retire_falsified" %}
-Before committing, re-read every modified candidate `.py` / `.j2` file end to end (listing them in `inspected_candidate_modules`), delete any dead helpers, superseded prompt rules, or duplicate code in place, and confirm `<inner>/runtime/active_workflow.json` / `workflow.json` directly on disk.
-{% else %}
-Confirm live `<inner>/runtime/active_workflow.json` / `workflow.json` directly on disk rather than assuming prior state.
+{% if pre_edit_challenge is defined and pre_edit_challenge %}
+Pre-edit independent `Checker` premise challenge (resolve before editing candidate files):
+{{ pre_edit_challenge }}
 {% endif %}
-Finalize via `{{ tool }}`:
-- `'observe'`: monitor `active_inner_session` on `observing_candidate_id` until the next concrete inflection point (`next_check_after_seconds`, `wake_after_inner_events`);
-- `'retire_candidate'`: retire a falsified or superseded `candidate_id` (`continue_immediately=true` to branch a replacement right away);
-- `'promote_candidate'`: settle a verified workflow milestone `candidate_id` into `'mature'` via independent blind 2-pass `Checker` (`continue_immediately=true` to branch the next stage, or `finalize_session=true` to conclude the outer RSI session in the same audit without a second `finish` call);
-- `'finish'`: request blind `Checker` sign-off once at least one `'mature'` workflow has resolved the core goals (setting `confirmed_stop_condition` only when an exact string in `stop_conditions` holds).
+{% if review is defined and review and review.requires_workflow_change %}
+Delta workflow evolution & deployment rules:
+1. Branch from a `'mature'` parent via `{{ create_tool | default("create_workflow_candidate") }}` (or refine an active `'exploring'` draft in place) under `{{ workspaces_directory }}`. Keep only modified delta files in the overlay (zero unchanged copies of inherited `.py`, `.j2`, or `knowledge_base/` files) and satisfy the `.j2` equal-byte compression budget relative to `#0`.
+2. Delete every item in `superseded_rules_or_shims_to_delete`, verify standalone load, `.j2` rendering, and lints in Bash (`verification_commands`), re-read every modified `.py`/`.j2` end to end for subtraction (`inspected_candidate_modules`), deploy (`deployment_mode`: `'hot_switch'` via `<inner>/runtime/.workflow-switch`, `'resume_reload'`, `'clean_relaunch'` with `deployed_inner_session`, or `'ready_for_promotion'`), and confirm `<inner>/runtime/active_workflow.json` on disk.
+{% else %}
+Confirm `<inner>/runtime/active_workflow.json` and `workflow.json` on disk without modifying candidate workflow files.
+{% endif %}
+Settle the turn via `{{ tool }}`:
+- `'observe'`: sleep at 0 tokens on `SessionMonitor` (`next_check_after_seconds`, `wake_after_inner_events`);
+- `'retire_candidate'`: retire a falsified or superseded `candidate_id` (`continue_immediately=true` to branch next right away);
+- `'promote_candidate'`: audit `candidate_id` into `'mature'` via fresh 2-pass blind `Checker` (`continue_immediately=true` to branch next, or `finalize_session=true` to conclude in the same audit);
+- `'finish'`: request blind `Checker` completion sign-off once a `'mature'` workflow resolves the core goals.

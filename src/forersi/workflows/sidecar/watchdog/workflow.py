@@ -1,30 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-watchdog` workflow for continuous session oversight and staged repairs.
-
-`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) runs on `LeadCheckerPoolWorkflow` with a
-3-role oversight team (`Coordinator`, `Auditor`, `Checker`) and serves as both:
-1. Attached oversight subworkflow mounted by a parent workflow (such as `TaskDefaultWorkflow` /
-   `TaskInferenceWorkflow` or custom workflows) under `<session>/subworkflows/sidecar-watchdog/`
-   (`run_attached_watchdog_sidecar`):
-   - Sleeps at zero idle tokens between scheduled or event-driven wakeups.
-   - Observational pulses (`action='observe'`) publish `<session>/watchdog/<agent>-review-<n>.md`
-     and deliver peer `nudges` and `requested_directions` directly without waking `Checker`.
-   - High-impact interventions (`action='intervene'`: staged repairs under `shared/` or
-     `knowledge_base/`, measurement invalidations, tainted `mature`-node demotions, queued
-     experiment cancellations, or role/resource rebalancing) pass blind cross-family `Checker`
-     verification before atomic commit onto `<target_session>`.
-2. Standalone oversight session (`forersi --workflow sidecar-watchdog --reference <session>`):
-   monitors a detached session via `SessionMonitor(..., wake_on_watchdog_reports=False)` and
-   applies blind-checked staged `shared/`/`knowledge_base/` edits, `invalidate_measurements`, and
-   `demote_mature_nodes` while refreshing `<session>/report.md` and `explorations/frontier_brief.md`.
-
-Watchdog repairs a single target session's live state under its current workflow rules; it never
-edits workflow `.py`/`.j2` source, never writes `runtime/.workflow-switch` (owned exclusively by
-Workflow-layer `rsi-default`), and never directly mutates candidate `workspaces/` (owned by the
-target session's working roles).
-"""
+"""Built-in `sidecar-watchdog` workflow for zero-idle-token single-session oversight and staged `shared/` + `knowledge_base/` repairs."""
 
 from __future__ import annotations
 
@@ -94,18 +71,7 @@ __all__ = [
 
 
 class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]):
-    """Orchestrate zero-idle-token `Auditor` oversight and blind `Checker` staged commits.
-
-    End-to-end `sidecar-watchdog` flow:
-        Coordinator (`global`) / attached parent session
-            --> zero-idle-token wait (`wait_for_next_watchdog_trigger` / `SessionMonitor`)
-            --> [2–3 Step Oversight State Machine (`Auditor`)]
-                  Step 1: `WatchdogInspectionAudit` (primary transcripts, contracts, parity, role health, portfolio, on-demand SOTA)
-                  +-- any defect/anomaly AND not urgent incident --> Step 2 `WatchdogDeepIssueExcavation`
-                  Step 3: `WatchdogAuditDecision` (isolated staging for `shared/` & `knowledge_base/`):
-                    +-- `action='observe'`   --> publish review + deliver `requested_directions` & `nudges`
-                    +-- `action='intervene'` --> blind `Checker.review_intervention` --> conflict-safe commit / rework
-    """
+    """Orchestrate zero-idle-token single-step `Auditor` oversight and blind `Checker` staged commits."""
 
     workflow_name = "sidecar-watchdog"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)

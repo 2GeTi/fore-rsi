@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.base_agent import (
     AgentQuotaExhaustedError,
     AgentTransientTurnError,
@@ -28,7 +29,11 @@ from forersi.workflow_runtimes.workspace_patches import (
 from ..agents.checker import CheckerAgent
 from ..agents.checker.tools import WorkflowCheckDecision
 from ..agents.supervisor import SupervisionTurnDecision, SupervisorAgent
-from ..agents.supervisor.tools import WorkflowDesignPlan, resolve_parent_workspace_path
+from ..agents.supervisor.tools import (
+    EvidenceAndDynamicsReview,
+    reset_candidate_overlay_to_parent,
+    resolve_parent_workspace_path,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task import TaskRevision
@@ -39,7 +44,6 @@ __all__ = [
     "advance_stagnant_observe_state",
     "evaluate_rsi_stage_machine",
     "execute_supervision_decision",
-    "maybe_run_rsi_lifecycle_challenge",
     "resolve_rsi_finish_candidate_id",
     "resolve_supervision_wait_bounds",
     "run_resilient_checker_audit",
@@ -49,28 +53,11 @@ __all__ = [
 
 
 async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: str) -> bool:
-    """Drive reactive `Supervisor` turns, lazy independent `Checker` audits, and inner monitoring.
+    """Drive reactive 2-step `Supervisor` turns, lazy blind `Checker` reviews, and zero-token inner waits.
 
-    Returns `True` when the outer RSI session concluded naturally or stopped via task limits,
-    and `False` when pausing temporarily on a rolling provider/model quota window (so running
-    detached inner sessions remain alive on their own quotas).
-
-    Supervision loop:
-        `ensure_supervisor_member` + snapshot inner session + drain queued wake reasons
-            --> `supervisor.run_supervision_turn`:
-                  bootstrap `supervise.j2`, then streamlined state machine:
-                  `inspect_and_diagnose.j2` -> [any issue -> `excavate_deeper_issues.j2`]
-                  -> [change required -> `plan_workflow_design.j2` -> `evolve_workflow.j2`]
-                  -> `decide_turn.j2`
-            --> `execute_supervision_decision`:
-                  +-- `observe`           --> sleep at 0 tokens on `SessionMonitor`
-                  +-- `retire_candidate`  --> archive snapshot + mark `retired` + reclaim workspace
-                  +-- `promote_candidate` --> independent 2-pass `Checker`:
-                  |                             +-- `approved=True`  --> settle `mature` (+ optional `finalize_session`)
-                  |                             +-- `approved=False` --> immediate `Supervisor` rework
-                  +-- `finish`            --> independent 2-pass `Checker`:
-                                                +-- `approved=True`  --> `COMPLETED`
-                                                +-- `approved=False` --> immediate `Supervisor` rework
+    Flow: `supervisor.run_supervision_turn` (Step 1 inspect -> [pre-edit challenge] -> Step 2 decide)
+      --> `execute_supervision_decision` (`observe` | `retire` | 2-pass `Checker` `promote` / `finish`)
+      +-- `premise_or_bloat`: archive patch, reset branch/switch, and rotate `Supervisor` conversation.
     """
     wake_reasons: tuple[str, ...] = (
         ("session_resumed",) if workflow.resume else ("initial_bootstrap",)
@@ -116,13 +103,13 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         cycle_completed = False
 
         async def run_pre_edit_design_challenge(
-            design_plan: WorkflowDesignPlan,
+            review: EvidenceAndDynamicsReview,
             plan_artifact_path: Path,
             *,
             current_supervisor=supervisor,
             current_revision=revision,
         ) -> str | None:
-            _ = design_plan
+            _ = review
             transcripts = tuple(current_supervisor.agent_runtime.conversation_files())
 
             async def invoke_design_challenge(checker_agent: CheckerAgent):
@@ -183,10 +170,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             post_snapshot = workflow.inner_monitor.snapshot(
                 workflow.checkpoint.active_inner_session
             )
-            evolved_this_turn = bool(
-                getattr(supervisor, "last_turn_evolved", False)
-                or getattr(supervisor, "current_evolution", None) is not None
-            )
+            evolved_this_turn = bool(getattr(supervisor, "last_turn_evolved", False))
             prev_session = last_observe_session
             prev_settled = last_observe_settled_items
             prev_mature = last_observe_mature_items
@@ -404,15 +388,7 @@ async def execute_supervision_decision(
     supervisor: SupervisorAgent | None = None,
     checker: CheckerAgent | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Execute `Supervisor` retirements and independent `Checker`-gated promotions / completion.
-
-    Settlement flow:
-        `decision.action`:
-          +-- `observe` -------------> return `(False, ())` (sleep on `SessionMonitor`)
-          +-- `retire_candidate` ----> archive diff & reclaim directory -> mark `retired`
-          +-- `promote_candidate` ---> `pending_confirmation` -> 2-pass `Checker` -> `mature` (+ optional finalize) or rework
-          +-- `finish` --------------> 2-pass `Checker` on settled workflow -> record stop or rework
-    """
+    """Execute `Supervisor` retirements and independent `Checker`-gated promotions or session completion."""
     if decision.action == "observe":
         return False, ()
 
@@ -446,6 +422,8 @@ async def execute_supervision_decision(
             outcome="retired",
             rationale=decision.analysis_summary or "Retired falsified workflow candidate.",
         )
+        parent_base = resolve_parent_workspace_path(workflow, candidate)
+        rollback_candidate_inner_switches(workflow, decision.candidate_id, parent_base)
         if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
             workflow.checkpoint.observing_candidate_id = None
         if supervisor is not None and supervisor.active_candidate_id == decision.candidate_id:
@@ -455,6 +433,7 @@ async def execute_supervision_decision(
             workflow.workspaces_directory,
             shared_cache=workflow.shared_cache,
         )
+        workflow.write_upstream_graduation_handoff()
         if decision.continue_immediately:
             return False, ("candidate_retired_continue",)
         return False, ()
@@ -464,15 +443,18 @@ async def execute_supervision_decision(
         workflow.sync_candidate_inner_active_work(decision.candidate_id)
         candidate = workflow.exploration_pool.get(decision.candidate_id)
         prior_status = candidate.status
+        parent_base = resolve_parent_workspace_path(workflow, candidate)
+        archived_patch_path: Path | None = None
         if candidate.code_workspace_path and Path(candidate.code_workspace_path).is_dir():
             candidate_directory = workflow.exploration_pool.item_directory(
                 decision.candidate_id,
                 candidate.name,
             )
+            archived_patch_path = candidate_directory / "workspace.patch"
             archive_retired_workspace(
                 Path(candidate.code_workspace_path),
-                candidate_directory / "workspace.patch",
-                base_checkout=resolve_parent_workspace_path(workflow, candidate),
+                archived_patch_path,
+                base_checkout=parent_base,
             )
         workflow.exploration_pool.update(
             decision.candidate_id,
@@ -499,6 +481,48 @@ async def execute_supervision_decision(
         checker_name = active_checker.agent_name
         checker_model = active_checker.agent_runtime.agent_config.model
         if not verdict.approved:
+            if verdict.rejection_kind == "premise_or_bloat":
+                reset_candidate_overlay_to_parent(workflow, candidate)
+                rollback_candidate_inner_switches(workflow, decision.candidate_id, parent_base)
+                if workflow.checkpoint.observing_candidate_id == decision.candidate_id:
+                    workflow.checkpoint.observing_candidate_id = None
+                if (
+                    supervisor is not None
+                    and supervisor.active_candidate_id == decision.candidate_id
+                ):
+                    supervisor.active_candidate_id = None
+                workflow.checkpoint.pending_cycle_state.clear()
+                workflow.exploration_pool.update(
+                    decision.candidate_id,
+                    status="exploring",
+                    checker_name=checker_name,
+                    checker_model=checker_model,
+                    record_entry=(
+                        "\n## Independent Checker Audit (PREMISE/BLOAT RESET)\n\n"
+                        "Archived patch to `workspace.patch`, reset candidate overlay to parent baseline, "
+                        f"and rotated `Supervisor` conversation.\n\n{verdict.reason}\n"
+                    ),
+                )
+                workflow.write_upstream_graduation_handoff()
+                if supervisor is not None:
+                    await supervisor.reset_conversation()
+                reason_lines = [
+                    line.rstrip() for line in verdict.reason.strip().splitlines() if line.strip()
+                ][:16]
+                patch_hint = (
+                    f" (`{archived_patch_path}`)"
+                    if archived_patch_path is not None and archived_patch_path.is_file()
+                    else ""
+                )
+                notice = (
+                    f"[Checker premise/bloat reset for #{decision.candidate_id}] "
+                    f"Archived rejected diff{patch_hint}, reset candidate directory to parent baseline, "
+                    "and rotated to a clean conversation. Re-derive from blank-slate causal evidence:\n"
+                    + "\n".join(reason_lines)
+                )
+                workflow.checkpoint.pending_feedback = notice
+                return False, ("checker_premise_reset_requested",)
+
             restored_status = (
                 "experimenting"
                 if workflow.checkpoint.observing_candidate_id == decision.candidate_id
@@ -513,6 +537,7 @@ async def execute_supervision_decision(
                     f"\n## Independent Checker Audit (REWORK REQUESTED)\n\n{verdict.reason}\n"
                 ),
             )
+            workflow.write_upstream_graduation_handoff()
             notice = (
                 f"[Checker rejected mature promotion for #{decision.candidate_id}] {verdict.reason}"
             )
@@ -611,6 +636,68 @@ async def execute_supervision_decision(
             verdict.reason,
         )
     return True, ()
+
+
+def rollback_candidate_inner_switches(
+    workflow: RsiDefaultWorkflow,
+    candidate_id: str,
+    fallback_directory: Path | None,
+) -> None:
+    """Restore `<inner>/runtime/.workflow-switch` to `fallback_directory` (or `#0`) across sessions running `candidate_id`."""
+    target_directory = (
+        fallback_directory
+        if fallback_directory is not None and (fallback_directory / "workflow.py").is_file()
+        else workflow.baseline_workspace_path()
+    )
+    has_runnable_target = (
+        target_directory is not None and (target_directory / "workflow.py").is_file()
+    )
+    candidate_item = None
+    with suppress(FileNotFoundError):
+        candidate_item = workflow.exploration_pool.get(candidate_id)
+    candidate_workspace = (
+        Path(candidate_item.code_workspace_path).resolve()
+        if candidate_item is not None and candidate_item.code_workspace_path
+        else None
+    )
+    session_refs = tuple(
+        dict.fromkeys(
+            ref
+            for ref in (
+                workflow.checkpoint.active_inner_session or "",
+                *workflow.checkpoint.managed_inner_sessions,
+                *workflow.checkpoint.candidate_inner_sessions.get(candidate_id, ()),
+            )
+            if ref and ref.strip()
+        )
+    )
+    for session_ref in session_refs:
+        inner_snap = workflow.inner_monitor.snapshot(session_ref)
+        if inner_snap is None or not inner_snap.exists:
+            continue
+        inner_runtime_dir = (
+            Path(inner_snap.session_directory).resolve() / workflow.config.RUNTIME_DIR_NAME
+        )
+        switch_file = inner_runtime_dir / ".workflow-switch"
+        pending_switch_matches = False
+        if switch_file.is_file() and candidate_workspace is not None:
+            with suppress(OSError):
+                raw_switch = switch_file.read_text(encoding="utf-8", errors="replace").strip()
+                if raw_switch and Path(raw_switch).expanduser().resolve() == candidate_workspace:
+                    pending_switch_matches = True
+        was_deployed = (
+            pending_switch_matches
+            or (
+                workflow.checkpoint.observing_candidate_id == candidate_id
+                and session_ref == workflow.checkpoint.active_inner_session
+            )
+            or workflow.active_candidate_id_for_inner_snapshot(inner_snap) == candidate_id
+        )
+        if was_deployed and inner_runtime_dir.is_dir():
+            if has_runnable_target and target_directory is not None:
+                write_private_text(switch_file, f"{target_directory.resolve()}\n", newline="\n")
+            elif pending_switch_matches:
+                switch_file.unlink(missing_ok=True)
 
 
 def resolve_rsi_finish_candidate_id(
@@ -717,23 +804,7 @@ def evaluate_rsi_stage_machine(
     *,
     pre_deadline_woken: bool = False,
 ) -> dict[str, object]:
-    """Compute advisory factual inner-session health signals for `Supervisor`.
-
-    Stage transitions (works uniformly across scalar-metric tasks like inference/Kaggle and
-    qualitative/interactive deliverable tasks like UI/product design):
-        [any blocking fault: overlay rollback/reject, blocker, resets, low SSD, unexpected stop]
-            --> `anomaly_repair` (preempts normal cycle until resolved)
-        [outer pool empty or inner #0 unsettled]
-            --> `bootstrap_baseline`
-        [approaching outer deadline]
-            --> `settlement`
-        [early wave (`settled_items < 3`)]
-            --> `velocity_and_screening`
-        [>= 2 unmerged inner `mature` leaves, stagnation on active workflow, or zero non-#0 `mature` milestones]
-            --> `ambition_and_synthesis`
-        [inner breakthroughs landed; audit human-facing deliverables & settle `promote_candidate`]
-            --> `deliverable_and_ux_polish`
-    """
+    """Compute advisory factual inner-session health, maturity, and stagnation signals for `Supervisor`."""
     snapshot = inner_snapshot if isinstance(inner_snapshot, SessionSnapshot) else None
     context = inner_context or {}
     pool_items = workflow.exploration_pool.list()
@@ -793,33 +864,60 @@ def evaluate_rsi_stage_machine(
         if observing_candidate_id and observing_candidate_id != "0"
         else None
     )
+    baseline_dir = workflow.baseline_workspace_path()
+    retired_workspaces = {
+        Path(item.code_workspace_path).resolve()
+        for item in pool_items
+        if item.status == "retired" and item.code_workspace_path
+    }
     active_workflow_directory: Path | None = None
     if observed_item is not None and observed_item.code_workspace_path:
         with suppress(OSError):
             active_workflow_directory = Path(observed_item.code_workspace_path).resolve()
     elif snapshot is not None:
-        raw_snap_wf_dir = (
-            snapshot.active_workflow_dir
-            if snapshot.active_workflow_status == "active"
-            else snapshot.active_workflow_fallback_dir
-        )
-        if raw_snap_wf_dir:
-            with suppress(OSError):
-                active_workflow_directory = Path(raw_snap_wf_dir).resolve()
+        if snapshot.exists:
+            switch_file = (
+                Path(snapshot.session_directory).resolve()
+                / workflow.config.RUNTIME_DIR_NAME
+                / ".workflow-switch"
+            )
+            if switch_file.is_file():
+                with suppress(OSError):
+                    raw_switch = switch_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw_switch and Path(raw_switch).expanduser().is_dir():
+                        active_workflow_directory = Path(raw_switch).expanduser().resolve()
+        if active_workflow_directory is None:
+            raw_snap_wf_dir = (
+                snapshot.active_workflow_dir
+                if snapshot.active_workflow_status == "active"
+                else snapshot.active_workflow_fallback_dir
+            )
+            if raw_snap_wf_dir:
+                with suppress(OSError):
+                    active_workflow_directory = Path(raw_snap_wf_dir).resolve()
+        if active_workflow_directory in retired_workspaces:
+            active_workflow_directory = baseline_dir
+
+    workspaces_root = workflow.workspaces_directory.resolve()
+    is_observing_baseline = observed_item is None and (
+        active_workflow_directory is None or active_workflow_directory == baseline_dir
+    )
 
     def matches_active_workflow(node_row: dict[str, object]) -> bool:
+        raw_source = str(node_row.get("workflow_source") or "").strip()
         if active_workflow_directory is None:
             return True
-        raw_source = str(node_row.get("workflow_source") or "").strip()
-        if not raw_source:
-            return False
-        with suppress(OSError):
-            source_path = Path(raw_source).resolve()
-            return (
-                source_path == active_workflow_directory
-                or source_path.parent == active_workflow_directory
-            )
-        return False
+        if raw_source:
+            with suppress(OSError):
+                source_path = Path(raw_source).resolve()
+                if (
+                    source_path == active_workflow_directory
+                    or source_path.parent == active_workflow_directory
+                ):
+                    return True
+                if is_observing_baseline and source_path.is_relative_to(workspaces_root):
+                    return False
+        return is_observing_baseline
 
     active_workflow_rows = [
         node_row
@@ -847,7 +945,11 @@ def evaluate_rsi_stage_machine(
             else 0
         )
     )
-    settled_non_baseline = len(active_workflow_rows)
+    settled_non_baseline = (
+        len(active_workflow_rows)
+        if nodes
+        else (current_session_settled if is_observing_baseline else 0)
+    )
     mature_on_active_workflow = sum(
         1 for node_row in active_workflow_rows if node_row.get("status") == "mature"
     )
@@ -893,7 +995,11 @@ def evaluate_rsi_stage_machine(
         objective = "Initialize `#0`, verify full-workload inner `#0` evaluation accuracy and minute-0 live setup."
     elif snapshot is not None and snapshot.exists and current_session_settled < 3:
         stage = "velocity_and_screening"
-        objective = "Compress evaluation turnaround via reusable `shared/` fast-screening funnels and align role quotas with execution capacity."
+        objective = (
+            "Observe the active inner workflow until at least 1 non-baseline node settles before hot-switching."
+            if settled_non_baseline < 1
+            else "Compress evaluation turnaround via reusable `shared/` fast-screening funnels and align role quotas with execution capacity."
+        )
     elif (
         stagnating_on_current_workflow
         or len(unmerged_mature_leaves) >= 2
@@ -923,6 +1029,7 @@ def evaluate_rsi_stage_machine(
         "unmerged_mature_leaves": unmerged_mature_leaves,
         "unsettled_outer_candidates": unsettled_outer_ids,
         "ready_for_milestone_promotion": milestone_ready,
+        "active_workflow_maturity_met": bool(settled_non_baseline >= 1 or anomalies),
         "settled_on_active_workflow": settled_non_baseline,
         "mature_on_active_workflow": mature_on_active_workflow,
         "stagnating_on_current_workflow": stagnating_on_current_workflow,
@@ -940,14 +1047,7 @@ def resolve_supervision_wait_bounds(
     requested_seconds: int,
     pre_deadline_woken: bool = False,
 ) -> tuple[float, float]:
-    """Compute `(timeout_seconds, min_routine_interval_seconds)` honoring Supervisor's schedule.
-
-    Urgent lifecycle events (`overlay_rolled_back`, `overlay_rejected`, `inner_experiment_team_blocked`,
-    inner session stop, or operator steering) bypass `min_routine_interval_seconds` and wake in `0s`.
-    When an outer `time_budget` is active, caps sleep duration so `Supervisor` always wakes once upon
-    entering `settlement_reserve_seconds(time_budget)` (`approaching_outer_time_budget`) to promote
-    verified candidates through `Checker` before hard deadline expiry.
-    """
+    """Compute `(timeout_seconds, min_routine_interval_seconds)` honoring `Supervisor` schedule and reserve window."""
     timeout_seconds = max(10.0, float(requested_seconds))
     min_routine_seconds = 15.0
     if workflow.checkpoint.active_inner_session and timeout_seconds > 900.0:
@@ -995,41 +1095,22 @@ def advance_stagnant_observe_state(
         or not post_snapshot.baseline_settled
     ):
         if post_snapshot is not None and post_snapshot.baseline_settled:
-            return (
-                0,
-                active_inner_session,
-                post_snapshot.settled_items,
-                post_snapshot.mature_items,
-            )
+            return 0, active_inner_session, post_snapshot.settled_items, post_snapshot.mature_items
         return 0, active_inner_session, None, None
-
-    if (
-        active_inner_session != last_observe_session
-        or last_observe_settled_items is None
-        or last_observe_mature_items is None
-    ):
-        return (
-            0,
-            active_inner_session,
-            post_snapshot.settled_items,
-            post_snapshot.mature_items,
-        )
 
     stage_advanced = last_observe_stage_progress is not None and (
         post_snapshot.stage_evaluations_count > last_observe_stage_progress[0]
         or post_snapshot.completed_stages_count > last_observe_stage_progress[1]
     )
     if (
-        post_snapshot.settled_items > last_observe_settled_items
+        active_inner_session != last_observe_session
+        or last_observe_settled_items is None
+        or last_observe_mature_items is None
+        or post_snapshot.settled_items > last_observe_settled_items
         or post_snapshot.mature_items > last_observe_mature_items
         or stage_advanced
     ):
-        return (
-            0,
-            active_inner_session,
-            post_snapshot.settled_items,
-            post_snapshot.mature_items,
-        )
+        return 0, active_inner_session, post_snapshot.settled_items, post_snapshot.mature_items
 
     # Do not count intermediate non-timeout wakeups (such as Watchdog report notifications before
     # the scheduled observation window elapses) or healthy queued/running inner evaluations as

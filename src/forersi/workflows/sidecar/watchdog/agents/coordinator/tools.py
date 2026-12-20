@@ -34,13 +34,7 @@ async def submit_task(
     *,
     workflow: SidecarWatchdogWorkflow,
 ) -> dict[str, int]:
-    """Convert the user's watchdog oversight goal and target session into a task declaration.
-
-    `sidecar-watchdog` uses a 3-role team (`Coordinator`, `Auditor`, `Checker`). Allocate
-    `Auditor` (`quota: 1`) for continuous telemetry diagnosis and direct file/session repairs, and
-    `Checker` (`quota: 1`, preferentially a distinct model family) for independent blind review
-    of high-impact interventions. Omit `Coordinator` from `agent_team.roles`.
-    """
+    """Convert the user's watchdog oversight goal and target session into a task declaration (`Auditor` + `Checker`)."""
     return await submit_lead_checker_task(
         task_submission,
         workflow=workflow,

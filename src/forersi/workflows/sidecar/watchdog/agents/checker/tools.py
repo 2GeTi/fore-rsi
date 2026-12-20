@@ -14,8 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forersi.workflow_runtimes.session_monitor import filter_non_report_primary_paths
 from forersi.workflow_runtimes.types import RequiredText
 
-from ..auditor.staging import resolve_watchdog_path
-from ..auditor.tools import validate_staged_knowledge_tree
+from ..auditor.tools import resolve_existing_watchdog_paths, validate_staged_knowledge_tree
 
 __all__ = [
     "InterventionCheckDecision",
@@ -30,25 +29,14 @@ class InterventionCheckDecision(BaseModel):
     tool_name: ClassVar[str] = "submit_intervention_check"
 
     approved: bool = Field(
-        description=(
-            "True only when every staged file edit (`shared/`, `knowledge_base/`), measurement "
-            "invalidation, tainted mature-node demotion, queued experiment cancellation, and "
-            "quota/resource rebalance is backed by primary transcripts, raw artifacts, checkouts, "
-            "and execution/queue telemetry without broken scripts or false impossibility walls."
-        )
+        description="True only when every staged file edit and pool/quota mutation is backed by primary evidence."
     )
     inspected_primary_paths: list[str] = Field(
         default_factory=list,
-        description=(
-            "Primary target transcripts, `lineage.sqlite3`, raw `artifacts/`, `shared/` harnesses, "
-            "candidate checkouts, or staged `shared/`/`knowledge_base/` files inspected firsthand."
-        ),
+        description="Primary transcripts, `lineage.sqlite3`, `artifacts/`, `shared/` harnesses, or staged files read firsthand.",
     )
     summary: RequiredText = Field(
-        description=(
-            "Primary evidence verified, false-positive check, and concrete fixes required when "
-            "`approved=False`."
-        )
+        description="Primary evidence verified, false-positive check, and concrete fixes required when `approved=False`."
     )
 
 
@@ -64,18 +52,11 @@ def validate_intervention_check(
     preferred_roots = tuple(
         root for root in (staged_knowledge_base_dir, staging_root) if root is not None
     )
-    verified_paths: list[str] = []
-    for raw_path in decision.inspected_primary_paths:
-        cleaned = raw_path.strip()
-        if not cleaned:
-            continue
-        candidate_path = resolve_watchdog_path(
-            cleaned,
-            target_dir=target_dir,
-            preferred_roots=preferred_roots,
-        )
-        if candidate_path.exists():
-            verified_paths.append(str(candidate_path.resolve()))
+    verified_paths = resolve_existing_watchdog_paths(
+        decision.inspected_primary_paths,
+        target_dir=target_dir,
+        preferred_roots=preferred_roots,
+    )
 
     if require_primary_inspection:
         if not verified_paths:

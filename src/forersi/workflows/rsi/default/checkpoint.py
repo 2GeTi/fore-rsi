@@ -45,6 +45,7 @@ class RsiCheckpoint(LeadCheckerCheckpoint):
     current_stage: str = "bootstrap_baseline"
     next_check_after_seconds: int = 1800
     wake_after_inner_events: int = 4
+    upstream_host_gaps: list[dict[str, str]] = Field(default_factory=list)
 
 
 def rsi_checkpoint_path(session_directory: Path) -> Path:

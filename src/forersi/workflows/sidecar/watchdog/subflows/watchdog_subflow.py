@@ -38,6 +38,7 @@ from ..agents.auditor import (
     apply_staged_changes,
     clear_watchdog_staging,
 )
+from ..agents.auditor.tools import discover_workgroup_nudge_members
 from ..agents.checker import CheckerAgent, InterventionCheckDecision
 
 if TYPE_CHECKING:
@@ -65,24 +66,24 @@ async def run_watchdog_sidecar_subflow(
     workflow: SidecarWatchdogWorkflow,
     workspace_id: str,
 ) -> None:
-    """Drive zero-idle-token wakeups, 2–3 step `Auditor` reviews, and blind-checked staged commits.
+    """Drive zero-idle-token wakeups, single-step `Auditor` reviews, and blind-checked staged commits.
 
-    Oversight loop:
-        `wait_for_next_watchdog_trigger` (zero LLM tokens on zero-change ticks)
-            --> `auditor.run_audit_turn` (Step 1 inspect+diagnose -> [Step 2 excavation] -> Step 3 staged action)
-            --> `execute_watchdog_decision`:
-                  +-- `action='observe'`   --> publish `<target>/watchdog/` report + deliver `nudges` / `requested_directions`
-                  +-- `action='intervene'` --> blind `Checker.review_intervention`:
-                                                 +-- `approved=True`  --> `apply_verified_intervention`
-                                                 +-- `approved=False` --> discard staging + immediate `Auditor` rework
+    Flow: `wait_for_next_watchdog_trigger` --> `auditor.run_audit_turn` --> `execute_watchdog_decision`
+      +-- `observe`: publish `<target>/watchdog/` report + deliver `nudges` & `requested_directions`
+      +-- `intervene`: blind `Checker.review_intervention` --> conflict-safe commit or rework.
     """
     transient_failures = 0
     immediate_reasons: tuple[str, ...] = ()
     last_review_monotonic: float | None = None
     clear_watchdog_staging(workflow.session_directory)
-    last_audited_signature = initialize_parent_watchdog_state(workflow.attached_parent)
-
     attached_parent = workflow.attached_parent
+    last_audited_signature: tuple[tuple[object, ...], ...] | None = None
+    if attached_parent is not None:
+        if callable(
+            ensure_elapsed := getattr(attached_parent, "ensure_watchdog_last_review_elapsed", None)
+        ):
+            ensure_elapsed()
+        last_audited_signature = target_pool_audit_signature(attached_parent.exploration_pool)
     mark_running = (
         getattr(attached_parent, "mark_watchdog_sidecar_running", None)
         if attached_parent is not None
@@ -139,7 +140,10 @@ async def run_watchdog_sidecar_subflow(
             workflow.operator_interrupt.clear()
 
             target_snapshot = capture_session_snapshot(target_dir.parent, target_dir.name)
-            notify_parent_watchdog_started(parent)
+            if parent is not None and callable(
+                started_hook := getattr(parent, "record_watchdog_audit_started", None)
+            ):
+                started_hook()
             cycle_completed = False
             review_number_for_cleanup: int | None = None
             try:
@@ -193,7 +197,18 @@ async def run_watchdog_sidecar_subflow(
                     cycle_completed = True
                     last_review_monotonic = monotonic()
                     if parent is not None:
-                        last_audited_signature = notify_parent_watchdog_completed(parent, decision)
+                        last_audited_signature = target_pool_audit_signature(
+                            parent.exploration_pool
+                        )
+                        if callable(
+                            completed_hook := getattr(
+                                parent, "record_watchdog_audit_completed", None
+                            )
+                        ):
+                            completed_hook(
+                                next_review_after_seconds=decision.next_review_after_seconds,
+                                wake_after_settled_nodes=decision.wake_after_settled_nodes,
+                            )
                     await workflow.rotate_lead_if_needed(auditor, next_reasons=immediate_reasons)
             except AgentTransientTurnError as transient_error:
                 transient_failures += 1
@@ -319,7 +334,7 @@ async def execute_watchdog_decision(
             f"Checker rejected intervention review #{auditor.review_number} "
             "(live target session was left untouched):\n"
             f"{verdict.summary}\n"
-            "Verify against primary evidence and stage corrected edits in Step 3 or submit "
+            "Verify against primary evidence and stage corrected edits or submit "
             "`action='observe'`."
         )
         return ("checker_rework_intervention",)
@@ -667,42 +682,6 @@ async def wait_for_next_watchdog_trigger(
     return ()
 
 
-def initialize_parent_watchdog_state(
-    parent: TaskPoolWorkflow | None,
-) -> tuple[tuple[object, ...], ...] | None:
-    """Initialize parent Watchdog elapsed baseline and capture initial pool signature."""
-    if parent is None:
-        return None
-    ensure_elapsed_hook = getattr(parent, "ensure_watchdog_last_review_elapsed", None)
-    if callable(ensure_elapsed_hook):
-        ensure_elapsed_hook()
-    return target_pool_audit_signature(parent.exploration_pool)
-
-
-def notify_parent_watchdog_started(parent: TaskPoolWorkflow | None) -> None:
-    """Reset parent pending wakeup counters when an audit cycle begins."""
-    if parent is None:
-        return
-    started_hook = getattr(parent, "record_watchdog_audit_started", None)
-    if callable(started_hook):
-        started_hook()
-
-
-def notify_parent_watchdog_completed(
-    parent: TaskPoolWorkflow,
-    decision: WatchdogAuditDecision,
-) -> tuple[tuple[object, ...], ...]:
-    """Update parent Watchdog timestamps and wakeup overrides after a settled cycle."""
-    last_audited_signature = target_pool_audit_signature(parent.exploration_pool)
-    completed_hook = getattr(parent, "record_watchdog_audit_completed", None)
-    if callable(completed_hook):
-        completed_hook(
-            next_review_after_seconds=decision.next_review_after_seconds,
-            wake_after_settled_nodes=decision.wake_after_settled_nodes,
-        )
-    return last_audited_signature
-
-
 def compute_companion_watchdog_wait_seconds(
     workflow: SidecarWatchdogWorkflow,
     *,
@@ -767,7 +746,7 @@ def apply_settled_watchdog_coverage_cursor(
     workflow: SidecarWatchdogWorkflow,
     auditor: AuditorAgent,
 ) -> None:
-    """Persist updated Watchdog node/spend/plane cursors onto `workflow.checkpoint` after settlement."""
+    """Persist updated Watchdog node and spend coverage cursors onto `workflow.checkpoint` after settlement."""
     cursor_update = auditor.last_audited_cursor_update
     if isinstance(cursor_update, dict):
         last_node_id = cursor_update.get("last_audited_node_id")
@@ -785,13 +764,6 @@ def apply_settled_watchdog_coverage_cursor(
                 max(float(workflow.checkpoint.last_audited_cost_usd), float(raw_cost)),
                 4,
             )
-        raw_review = cursor_update.get("review_number")
-        review_num = int(raw_review) if isinstance(raw_review, int) else auditor.review_number
-        executed_planes = cursor_update.get("executed_planes")
-        if isinstance(executed_planes, tuple):
-            for plane in executed_planes:
-                if isinstance(plane, str) and plane:
-                    workflow.checkpoint.plane_last_audited_review[plane] = review_num
         auditor.last_audited_cursor_update = None
     # Fold the live attached parent usage counter checked by `check_companion_watchdog_spend_delta_wakeup`
     # so settling an audit advances the spend cursor even when in-memory/live turns exceed Step-1 disk reads.
@@ -932,6 +904,7 @@ async def deliver_nudges_to_target(
     """Deliver peer `nudges` natively when attached, or persist to `shared/messages/` standalone."""
     if not nudges:
         return
+    sender_label = f"sidecar-watchdog/{auditor.agent_name}"
     parent = workflow.attached_parent
     if parent is not None:
         deliver_hook = getattr(parent, "deliver_watchdog_nudges", None)
@@ -941,8 +914,49 @@ async def deliver_nudges_to_target(
                 review_number=published_sequence,
                 report_path=published_report,
                 nudges=nudges,
-                sender_label=f"sidecar-watchdog/{auditor.agent_name}",
+                sender_label=sender_label,
             )
+            stashed_unspawned = False
+            allocated_by_workgroup: dict[str, set[str]] = {}
+            for raw_member, raw_text in nudges.items():
+                target_member = raw_member.strip().strip("'\"`").strip()
+                text = raw_text.strip()
+                if "/" not in target_member or not text:
+                    continue
+                workgroup_name, agent_name = (part.strip() for part in target_member.split("/", 1))
+                if (
+                    not workgroup_name
+                    or not agent_name
+                    or workgroup_name
+                    in (parent.config.GLOBAL_WORKGROUP_NAME, "checkers", "watchdogs")
+                    or agent_name.startswith(("coordinator", "checker-", "watchdog-"))
+                ):
+                    continue
+                allocated = allocated_by_workgroup.get(workgroup_name)
+                if allocated is None:
+                    allocated = set(
+                        discover_workgroup_nudge_members(auditor, target_dir, workgroup_name)
+                    )
+                    allocated_by_workgroup[workgroup_name] = allocated
+                if f"{workgroup_name}/{agent_name}" not in allocated:
+                    continue
+                group = parent.workgroups.ensure(workgroup_name)
+                if agent_name not in group.agents and agent_name not in group.saved_member_names:
+                    notice = f"[Watchdog #{published_sequence} (`{published_report}`)]\n{text}"
+                    group.stash_saved_inbox(
+                        agent_name,
+                        [{"sender": sender_label, "message": notice}],
+                    )
+                    stashed_unspawned = True
+                    with suppress(OSError, ValueError):
+                        SharedDocs(target_dir).append_message(
+                            sender=sender_label,
+                            scope="member",
+                            audience=f"{workgroup_name}/{agent_name}",
+                            message=notice,
+                        )
+            if stashed_unspawned:
+                parent.save_checkpoint()
             return
 
     target_docs = SharedDocs(target_dir)

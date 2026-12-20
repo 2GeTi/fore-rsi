@@ -34,18 +34,7 @@ async def submit_task(
     *,
     workflow: RsiDefaultWorkflow,
 ) -> dict[str, int]:
-    """Convert the user's RSI workflow requirements into a structured task declaration.
-
-    Submit every field on initial intake and on updates. `rsi-default` uses a 3-role team
-    (`Coordinator`, `Supervisor`, `Checker`) without inner Task-layer `Explorer` or `Experimenter`
-    roles or sidecar `Watchdog` (`Supervisor` serves as unified workflow architect and inner-session
-    lead, and `Checker` independently audits `mature` promotions and final `finish` claims). Allocate
-    flagship reasoning models (`effort='high'` or `'xhigh'`) for `Supervisor` (quota 1) and `Checker`
-    (quota 1, preferentially a distinct model family when available). Omit `Coordinator` from
-    `agent_team.roles`. Set `watchdog_interval_seconds` to the fallback supervision ceiling (default
-    `1800`, since inner settlements and alerts wake `Supervisor` immediately via `SessionMonitor`) or
-    `null`.
-    """
+    """Convert the user's RSI workflow requirements into a structured task declaration (`Supervisor` + `Checker`)."""
     return await submit_lead_checker_task(
         task_submission,
         workflow=workflow,
@@ -64,13 +53,7 @@ async def steer_supervisor(
     *,
     workflow: RsiDefaultWorkflow,
 ) -> dict[str, str]:
-    """Deliver an immediate operator steering instruction with deep intent interpretation to Supervisor.
-
-    Users often give brief, casual feedback pointing at one visible symptom. Pass the user's exact
-    words in `note`, explain the deeper underlying motivation and quality bar in `interpreted_intent`,
-    and expand implied sibling surfaces, symmetric lifecycle paths, and acceptance checks in
-    `expanded_checks` so `shared/operator_intent.md` guides `Supervisor` and blind `Checker` cleanly.
-    """
+    """Deliver an immediate operator steering instruction and expanded checks to `Supervisor`."""
     return await steer_lead_member_tool(
         note,
         interpreted_intent=interpreted_intent,

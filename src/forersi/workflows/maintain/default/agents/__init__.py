@@ -11,7 +11,6 @@ from .checker import (
 from .coordinator import CoordinatorAgent
 from .maintainer import (
     MaintainerAgent,
-    MaintenanceAction,
     MaintenanceTurnDecision,
     ScopeAndDesignPlan,
     WorktreeExecutionAndAudit,
@@ -22,7 +21,6 @@ __all__ = [
     "CheckerAgent",
     "CoordinatorAgent",
     "MaintainerAgent",
-    "MaintenanceAction",
     "MaintenanceCheckDecision",
     "MaintenanceTurnDecision",
     "ScopeAndDesignPlan",

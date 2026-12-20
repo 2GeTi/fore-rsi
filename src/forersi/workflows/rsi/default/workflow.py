@@ -1,22 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `rsi-default` workflow for creating, supervising, and improving ForeRSI workflows.
-
-`RsiDefaultWorkflow` (`--workflow rsi-default`) runs on `LeadCheckerPoolWorkflow` (`Task`,
-`ExplorationPool`, `WatchdogReports`, `KnowledgeBase`, `SharedDocs`) with a cohesive 3-role team
-(`Coordinator`, `Supervisor`, `Checker`):
-- `Supervisor` maintains one persistent warm architect conversation to diagnose primary inner
-  agent conversation transcripts and raw artifacts, excavate deeper sibling issues whenever any
-  problem is discovered, design blank-slate workflow upgrades, edit candidate workflow directories
-  directly under `workspaces/<id>-<name>/`, and operate detached inner sessions directly via Bash
-  (`forersi` CLI and `runtime/.workflow-switch`) while sleeping at zero LLM cost on
-  `SessionMonitor`.
-- `Checker` (preferentially a distinct flagship model family, waking lazily in a fresh reset
-  conversation) independently audits complete candidate files, untouched callers/consumers,
-  symmetric paths, and raw inner `ExplorationPool` + `artifacts/` evidence before any `mature`
-  promotion (`promote_candidate`) or session completion (`finish`) lands.
-"""
+"""Built-in `rsi-default` workflow for supervising and evolving ForeRSI task workflows (`Coordinator`, `Supervisor`, `Checker`)."""
 
 from __future__ import annotations
 
@@ -93,30 +78,7 @@ __all__ = [
 
 
 class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
-    """Orchestrate unified workflow authoring/supervision (`Supervisor`) and independent verification (`Checker`).
-
-    End-to-end 3-role RSI workflow flow:
-        Coordinator (`global`)     --> `submit_task` (`Supervisor` + `Checker`)
-            --> [Unified Supervision & Workflow Authoring Loop (`Supervisor`)]
-                  turn 1 (bootstrap):
-                    - existing workflow: `create_workflow_candidate(source_workflow=...)` (`#0` `mature`)
-                      + attach/start inner session via Bash (`forersi run --detach ...`)
-                    - no initial workflow (cold start): `create_workflow_candidate(parent_exploration_ids=[])`
-                      + author `workspaces/0-<name>/` directly on disk
-                  reactive loop (0 idle tokens via `SessionMonitor`):
-                    - Step 1 `EvidenceAndDynamicsReview` (raw transcripts, evaluation parity, dynamics)
-                    - any issue spotted --> `DeepIssueExcavation` (sweep untouched sibling roles & earlier nodes)
-                    - workflow change required --> `WorkflowDesignPlan` (with pre-edit challenge on structural edits)
-                                               --> `WorkflowChangeExecution`
-                    - `SupervisionTurnDecision` (post-edit subtraction check + `observe` / `retire` / `promote` / `finish`)
-                    - `promote_candidate` / `finish` ----------------------------------+
-                                                                                       v
-            <-- [Two-Pass Blind Audit (`Checker`, fresh context, cross-family)] <------+
-                  - Pass 1 `WorkflowCodeAndCraftAudit` (full `.py`/`.j2` reads, Bash load/lint, hygiene)
-                  - Pass 2 `WorkflowCheckDecision` (raw inner transcripts/`artifacts/`, parity, velocity & verdict):
-                      +-- `approved=True`  --> settle `mature` / confirm stop (`COMPLETED`)
-                      +-- `approved=False` --> wake `Supervisor` immediately (`0s`) with rework findings
-    """
+    """Orchestrate 2-step reactive `Supervisor` workflow evolution and 2-pass blind `Checker` verification."""
 
     workflow_name = "rsi-default"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
@@ -192,6 +154,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             await self.stop_managed_inner_sessions()
         if not self.storage_abandoned:
             self.sync_candidate_inner_active_work(notify=False)
+            if not self.exploration_pool.is_empty():
+                self.write_upstream_graduation_handoff()
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
@@ -254,6 +218,29 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         if is_new:
             self.sync_candidate_inner_active_work(notify=False)
 
+    def record_upstream_host_gaps(self, gaps: Sequence[Mapping[str, str]]) -> None:
+        """Persist verified host read-only layer `file:line` gaps and refresh `upstream_graduation.md`."""
+        existing = {
+            str(e.get("host_file_line") or "").strip() for e in self.checkpoint.upstream_host_gaps
+        }
+        changed = False
+        for raw_gap in gaps:
+            host_loc = str(raw_gap.get("host_file_line") or "").strip()
+            summary = str(raw_gap.get("summary") or "").strip()
+            if host_loc and summary and host_loc not in existing:
+                self.checkpoint.upstream_host_gaps.append(
+                    {
+                        "host_file_line": host_loc,
+                        "evidence_path": str(raw_gap.get("evidence_path") or "").strip(),
+                        "summary": summary,
+                    }
+                )
+                existing.add(host_loc)
+                changed = True
+        if changed:
+            self.save_checkpoint()
+        self.write_upstream_graduation_handoff()
+
     def write_upstream_graduation_handoff(self) -> Path:
         """Publish structured `<session>/shared/upstream_graduation.md` for Infrastructure-layer `--reference` absorption."""
         handoff_path = (self.session_directory / "shared" / "upstream_graduation.md").resolve()
@@ -270,33 +257,29 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             for item in pool_items
             if item.exploration_id != BASELINE_ID and item.status == "retired"
         ]
-        ledger_path = decision_ledger_file_path(self.session_directory)
         baseline_dir = self.baseline_workspace_path()
         baseline_files = (
             collect_workflow_files(baseline_dir)
             if baseline_dir is not None and baseline_dir.is_dir()
             else {}
         )
-
         runtime_fixes: list[str] = []
-        workflow_prompt_upgrades: list[str] = []
+        prompt_upgrades: list[str] = []
         kb_promotions: list[str] = []
         for item in mature_candidates:
             if not item.code_workspace_path or not Path(item.code_workspace_path).is_dir():
                 continue
             cand_dir = Path(item.code_workspace_path).resolve()
-            cand_files = collect_workflow_files(cand_dir)
-            for rel_path, content in sorted(cand_files.items()):
+            for rel_path, content in sorted(collect_workflow_files(cand_dir).items()):
                 if baseline_files.get(rel_path) == content:
                     continue
-                entry_label = f"`#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
+                label = f"`#{item.exploration_id}` `{rel_path}` (`{cand_dir / rel_path}`)"
                 if rel_path.startswith(f"{KNOWLEDGE_BASE_DIR_NAME}/"):
-                    kb_promotions.append(entry_label)
+                    kb_promotions.append(label)
                 elif rel_path.endswith(".j2"):
-                    workflow_prompt_upgrades.append(entry_label)
+                    prompt_upgrades.append(label)
                 elif rel_path.endswith(".py"):
-                    runtime_fixes.append(entry_label)
-
+                    runtime_fixes.append(label)
         session_kb_dir = self.session_directory / KNOWLEDGE_BASE_DIR_NAME
         if session_kb_dir.is_dir():
             for md_file in sorted(session_kb_dir.rglob("*.md")):
@@ -310,14 +293,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             "# Upstream Graduation Handoff",
             "",
             f"- Outer RSI session: `{self.session_directory.resolve()}`",
-            f"- Decision rationale ledger: `{ledger_path}`",
+            f"- Decision rationale ledger: `{decision_ledger_file_path(self.session_directory)}`",
             f"- Active inner session: `{self.checkpoint.active_inner_session or 'none'}`",
         ]
         if baseline_dir is not None:
             lines.append(f"- Baseline workflow (`#0`): `{baseline_dir.resolve()}`")
         if self.checkpoint.managed_inner_sessions:
-            inner_list = ", ".join(f"`{ref}`" for ref in self.checkpoint.managed_inner_sessions)
-            lines.append(f"- Managed inner sessions: {inner_list}")
+            managed = ", ".join(f"`{ref}`" for ref in self.checkpoint.managed_inner_sessions)
+            lines.append(f"- Managed inner sessions: {managed}")
         lines.extend(
             [
                 "",
@@ -332,65 +315,62 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                 f"- Inner session `{inner_snap.session_name}` (`{inner_snap.state}`): "
                 f"settled={inner_snap.settled_items}, mature={inner_snap.mature_items}, failed={inner_snap.failed_attempts}"
             )
-
-        lines.extend(["", "## Runtime Fixes", ""])
-        lines.extend(
-            [f"- {entry}" for entry in runtime_fixes[:20]]
-            if runtime_fixes
-            else ["- None recorded in mature candidates yet."]
-        )
-
-        lines.extend(["", "## Workflow Prompt Upgrades", ""])
-        lines.extend(
-            [f"- {entry}" for entry in workflow_prompt_upgrades[:20]]
-            if workflow_prompt_upgrades
-            else ["- None recorded in mature candidates yet."]
-        )
-
-        lines.extend(["", "## Knowledge Base Promotions", ""])
-        lines.extend(
-            [f"- {entry}" for entry in kb_promotions[:20]]
-            if kb_promotions
-            else ["- None recorded yet."]
-        )
+        for title, items, empty_msg in (
+            ("## Runtime Fixes", runtime_fixes, "- None recorded in mature candidates yet."),
+            (
+                "## Workflow Prompt Upgrades",
+                prompt_upgrades,
+                "- None recorded in mature candidates yet.",
+            ),
+            ("## Knowledge Base Promotions", kb_promotions, "- None recorded yet."),
+        ):
+            lines.extend(
+                ["", title, "", *([f"- {e}" for e in items[:20]] if items else [empty_msg])]
+            )
 
         lines.extend(["", "## Verified Mature Workflow Candidates", ""])
         if not mature_candidates:
             lines.append("- None promoted yet.")
-        else:
-            for item in mature_candidates:
-                item_id = item.exploration_id or ""
-                item_dir = self.exploration_pool.item_directory(item_id, item.name)
-                patch_path = item_dir / "workspace.patch"
-                kb_dir = (
-                    Path(item.code_workspace_path) / KNOWLEDGE_BASE_DIR_NAME
-                    if item.code_workspace_path
-                    else None
+        for item in mature_candidates:
+            item_id = item.exploration_id or ""
+            patch_path = (
+                self.exploration_pool.item_directory(item_id, item.name) / "workspace.patch"
+            )
+            kb_dir = (
+                Path(item.code_workspace_path) / KNOWLEDGE_BASE_DIR_NAME
+                if item.code_workspace_path
+                else None
+            )
+            details = [f"dir=`{item.code_workspace_path}`"]
+            if patch_path.is_file():
+                details.append(f"patch=`{patch_path}`")
+            if kb_dir is not None and kb_dir.is_dir():
+                details.append(f"knowledge_base=`{kb_dir.resolve()}`")
+            lines.append(f"- `#{item_id}` {item.name}: {', '.join(details)}")
+            if item.measurements:
+                metrics = ", ".join(
+                    f"{m.condition}/{m.metric}={m.value}{m.unit or ''} ({m.status})"
+                    for m in item.measurements[:8]
                 )
-                details = [f"dir=`{item.code_workspace_path}`"]
-                if patch_path.is_file():
-                    details.append(f"patch=`{patch_path}`")
-                if kb_dir is not None and kb_dir.is_dir():
-                    details.append(f"knowledge_base=`{kb_dir.resolve()}`")
-                lines.append(f"- `#{item_id}` {item.name}: {', '.join(details)}")
-                if item.measurements:
-                    metrics = ", ".join(
-                        f"{m.condition}/{m.metric}={m.value}{m.unit or ''} ({m.status})"
-                        for m in item.measurements[:8]
-                    )
-                    lines.append(f"  - Measurements: {metrics}")
-                if item.analysis_summary:
-                    lines.append(f"  - Summary: {' '.join(item.analysis_summary.split())[:320]}")
+                lines.append(f"  - Measurements: {metrics}")
+            if item.analysis_summary:
+                lines.append(f"  - Summary: {' '.join(item.analysis_summary.split())[:320]}")
         if retired_candidates:
             lines.extend(["", "## Retired Candidates (Falsified or Superseded)", ""])
             for item in retired_candidates:
-                reason_text = " ".join(
-                    (item.analysis_summary or item.experiment_summary or "").split()
-                )[:240]
+                reason = " ".join((item.analysis_summary or item.experiment_summary or "").split())[
+                    :240
+                ]
                 lines.append(
-                    f"- `#{item.exploration_id}` {item.name}"
-                    + (f": {reason_text}" if reason_text else "")
+                    f"- `#{item.exploration_id}` {item.name}" + (f": {reason}" if reason else "")
                 )
+        lines.extend(["", "## Verified Host Read-Only Layer Gaps", ""])
+        if not self.checkpoint.upstream_host_gaps:
+            lines.append("- None recorded.")
+        for gap in self.checkpoint.upstream_host_gaps:
+            ev = f" (evidence: `{gap['evidence_path']}`)" if gap.get("evidence_path") else ""
+            summary = " ".join(str(gap.get("summary", "")).split())[:280]
+            lines.append(f"- `{gap.get('host_file_line', '')}`: {summary}{ev}")
         write_private_text(handoff_path, "\n".join(lines).rstrip() + "\n")
         return handoff_path
 
@@ -680,15 +660,10 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     ).add(harness_usage)
         return extra_total, extra_by_harness, usage_by_directory
 
-    def managed_inner_usage_totals(self) -> tuple[TokenUsage, dict[str, TokenUsage]]:
-        """Sum total and per-harness `TokenUsage` across detached inner sessions."""
-        extra_total, extra_by_harness, _ = self.collect_managed_inner_usages()
-        return extra_total, extra_by_harness
-
     def combined_spend_telemetry(self) -> dict[str, object]:
         """Return outer, managed-inner, and combined token/cost/turn telemetry for prompts."""
         outer_usage = self.cached_usage_summary or self.collect_usage()
-        inner_total, _ = self.managed_inner_usage_totals()
+        inner_total, _, _ = self.collect_managed_inner_usages()
         return {
             "outer_active_seconds": round(self.task.elapsed_seconds, 1),
             "outer_turns": outer_usage.total.turns,
@@ -711,7 +686,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             inner_total, inner_by_harness = (
                 precomputed_inner
                 if precomputed_inner is not None
-                else self.managed_inner_usage_totals()
+                else self.collect_managed_inner_usages()[:2]
             )
             merged_by_harness = normalize_harness_usage_map(summary.by_harness)
             for harness_key, harness_usage in inner_by_harness.items():

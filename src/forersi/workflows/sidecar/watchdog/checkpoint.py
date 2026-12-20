@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import ConfigDict, Field
+from pydantic import model_validator
 
 from forersi.workflow_runtimes.lead_checker_workflow import (
     CHECKERS_WORKGROUP_NAME,
@@ -34,18 +34,28 @@ AUDITORS_WORKGROUP_NAME = "auditors"
 class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     """Durable runtime checkpoint persisted at `<session>/runtime/workflow/checkpoint.json`."""
 
-    model_config = ConfigDict(extra="ignore")
-
     auditor_name: str | None = None
     review_number: int = 0
     target_session: str | None = None
     next_review_after_seconds: int = 1800
     wake_after_settled_nodes: int | None = 4
-    current_stage: str = "inspection"
+    current_stage: str = "review"
     last_audited_node_id: str | None = None
     last_audited_total_turns: int = 0
     last_audited_cost_usd: float = 0.0
-    plane_last_audited_review: dict[str, int] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_retired_checkpoint_fields(cls, data: object) -> object:
+        """Ignore retired `active_candidate_id` and `plane_last_audited_review` fields."""
+        if isinstance(data, dict) and (
+            "active_candidate_id" in data or "plane_last_audited_review" in data
+        ):
+            cleaned = dict(data)
+            cleaned.pop("active_candidate_id", None)
+            cleaned.pop("plane_last_audited_review", None)
+            return cleaned
+        return data
 
 
 def watchdog_checkpoint_path(session_directory: Path) -> Path:

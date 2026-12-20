@@ -36,15 +36,7 @@ async def submit_task(
     *,
     workflow: ForersiMaintainWorkflow,
 ) -> dict[str, object]:
-    """Publish a repository consolidation or PR review task declaration (`Maintainer` + `Checker`).
-
-    Allocate `Maintainer` (`quota: 1`, `effort: 'high'` or `'xhigh'`) and `Checker` (`quota: 1`,
-    `effort: 'high'` or `'xhigh'`, preferentially a distinct model family) in `agent_team.roles`,
-    omitting `Coordinator`. Keep `allow_remote_pr_actions=False` by default so `Maintainer` develops
-    and verifies inside an isolated local Git worktree without pushing or opening/commenting on
-    GitHub PRs; set `allow_remote_pr_actions=True` only when the user explicitly instructed pushing,
-    creating/updating a PR, or posting a GitHub PR review.
-    """
+    """Publish a repository consolidation or PR review task declaration (`Maintainer` + `Checker`)."""
     workflow.checkpoint.allow_remote_pr_actions = bool(allow_remote_pr_actions)
     workflow.save_checkpoint()
     result = await submit_lead_checker_task(

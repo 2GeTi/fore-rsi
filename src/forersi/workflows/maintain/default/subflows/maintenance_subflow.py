@@ -28,6 +28,9 @@ from ..agents.maintainer import (
     MaintainerAgent,
     MaintenanceTurnDecision,
     ScopeAndDesignPlan,
+    reset_maintenance_worktree_to_base,
+    resolve_parent_worktree_path,
+    resolve_worktree_base_revision,
 )
 
 if TYPE_CHECKING:
@@ -43,22 +46,10 @@ __all__ = [
 
 
 async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_id: str) -> None:
-    """Drive adaptive 3-stage `Maintainer` cycles, pre-edit Socratic challenge, and 2-pass blind `Checker`.
+    """Drive adaptive 3-stage `Maintainer` cycles, pre-edit challenge, and 2-pass blind `Checker`.
 
-    Maintenance loop:
-        `ensure_maintainer_member`
-            --> `maintainer.run_maintenance_cycle`:
-                  Stage 1 `ScopeAndDesignPlan`
-                  +-- `major_structural` edit (non-`review_pr`) --> fresh cross-family `Checker` challenge (paths only)
-                  --> Stage 2 `WorktreeExecutionAndAudit` (isolated worktree, subtraction, `scripts/verify_local.py`)
-                  --> Stage 3 `MaintenanceTurnDecision`
-            --> `execute_maintenance_decision`:
-                  +-- `continue_iteration` --> next cycle immediately
-                  +-- `retire_candidate`   --> archive `workspace.patch` + remove Git worktree
-                  +-- `promote_candidate`  --> 2-pass blind `Checker.review_maintenance_submission`:
-                  |                              +-- `approved=True`  --> settle `mature`
-                  |                              +-- `approved=False` --> immediate `Maintainer` rework
-                  +-- `finish`             --> 2-pass blind `Checker` on `mature` worktree -> `COMPLETED`
+    Flow: `maintainer.run_maintenance_cycle` (Stage 1 plan -> [challenge] -> Stage 2 worktree -> Stage 3)
+      --> `execute_maintenance_decision` (`continue` | `retire` | 2-pass blind `Checker` `promote`/`finish`).
     """
     wake_reasons: tuple[str, ...] = ("session_resumed",) if workflow.resume else ("initial_intake",)
     transient_failures = 0
@@ -217,8 +208,11 @@ async def execute_maintenance_decision(
                 decision.candidate_id,
                 candidate.name,
             )
-            parent_base = resolve_candidate_base_checkout(
-                workflow, candidate.parent_exploration_ids, base_repository_checkout
+            parent_base = (
+                resolve_parent_worktree_path(
+                    workflow, Path(candidate.code_workspace_path), candidate
+                )
+                or base_repository_checkout
             )
             archive_retired_workspace(
                 Path(candidate.code_workspace_path),
@@ -256,18 +250,23 @@ async def execute_maintenance_decision(
         assert decision.candidate_id is not None
         candidate = workflow.exploration_pool.get(decision.candidate_id)
         prior_status = candidate.status
+        candidate_worktree = (
+            Path(candidate.code_workspace_path)
+            if candidate.code_workspace_path
+            else (base_repository_checkout or workflow.session_directory)
+        )
+        parent_worktree = resolve_parent_worktree_path(workflow, candidate_worktree, candidate)
+        archived_patch_path: Path | None = None
         if candidate.code_workspace_path and Path(candidate.code_workspace_path).is_dir():
             candidate_directory = workflow.exploration_pool.item_directory(
                 decision.candidate_id,
                 candidate.name,
             )
-            parent_base = resolve_candidate_base_checkout(
-                workflow, candidate.parent_exploration_ids, base_repository_checkout
-            )
+            archived_patch_path = candidate_directory / "workspace.patch"
             archive_retired_workspace(
                 Path(candidate.code_workspace_path),
-                candidate_directory / "workspace.patch",
-                base_checkout=parent_base,
+                archived_patch_path,
+                base_checkout=parent_worktree or base_repository_checkout,
             )
         workflow.exploration_pool.update(decision.candidate_id, status="pending_confirmation")
         try:
@@ -287,6 +286,48 @@ async def execute_maintenance_decision(
         checker_name = active_checker.agent_name
         checker_model = active_checker.agent_runtime.agent_config.model
         if not verdict.approved:
+            workflow.checkpoint.zero_code_disproofs.pop(decision.candidate_id, None)
+            if verdict.rejection_kind == "premise_or_bloat":
+                if candidate.code_workspace_path and Path(candidate.code_workspace_path).is_dir():
+                    worktree_directory = Path(candidate.code_workspace_path).resolve()
+                    base_revision = resolve_worktree_base_revision(
+                        workflow, worktree_directory, candidate
+                    )
+                    reset_maintenance_worktree_to_base(
+                        worktree_directory,
+                        parent_base=parent_worktree,
+                        git_base=base_revision,
+                    )
+                workflow.checkpoint.pending_cycle_state.clear()
+                workflow.exploration_pool.update(
+                    decision.candidate_id,
+                    status="exploring",
+                    checker_name=checker_name,
+                    checker_model=checker_model,
+                    record_entry=(
+                        "\n## Blind Checker Review (PREMISE/BLOAT RESET)\n\n"
+                        "Archived rejected diff to `workspace.patch`, hard-reset candidate worktree "
+                        f"to base revision, and rotated `Maintainer` conversation.\n\n{verdict.reason}\n"
+                    ),
+                )
+                if maintainer is not None:
+                    await maintainer.reset_conversation()
+                reason_lines = [
+                    line.rstrip() for line in verdict.reason.strip().splitlines() if line.strip()
+                ][:16]
+                patch_hint = (
+                    f" (`{archived_patch_path}`)"
+                    if archived_patch_path is not None and archived_patch_path.is_file()
+                    else ""
+                )
+                workflow.checkpoint.pending_feedback = (
+                    f"[Checker premise/bloat reset on #{decision.candidate_id}] "
+                    f"Archived rejected diff{patch_hint}, hard-reset worktree to clean base, "
+                    "and rotated to a clean conversation. Re-derive from blank-slate primary evidence:\n"
+                    + "\n".join(reason_lines)
+                )
+                return False, ("checker_premise_reset_requested",)
+
             workflow.exploration_pool.update(
                 decision.candidate_id,
                 status="exploring",
@@ -411,17 +452,3 @@ def resolve_finish_target_candidate(
         if pool_item.exploration_id != BASELINE_ID and pool_item.status == "mature"
     ]
     return mature_derived[-1] if mature_derived else None
-
-
-def resolve_candidate_base_checkout(
-    workflow: ForersiMaintainWorkflow,
-    parent_ids: list[str],
-    fallback_repository: Path | None,
-) -> Path | None:
-    """Resolve the direct parent checkout directory used to compute `workspace.patch` diffs."""
-    for parent_id in parent_ids:
-        with suppress(FileNotFoundError):
-            parent_item = workflow.exploration_pool.get(parent_id)
-            if parent_item.code_workspace_path and Path(parent_item.code_workspace_path).is_dir():
-                return Path(parent_item.code_workspace_path).resolve()
-    return fallback_repository
