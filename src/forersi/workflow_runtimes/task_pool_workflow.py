@@ -67,12 +67,14 @@ from forersi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow
+from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.pool_handoff import build_task_pool_handoff_sections
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_snapshots import (
     snapshot_external_baseline_workspace,
@@ -335,10 +337,6 @@ class TaskPoolWorkflow(BaseWorkflow):
             return
         self.subflow_tasks.create_task(self.prompt_coordinator_for_resume_decision())
 
-    def paused_checkpoint_members(self) -> set[tuple[str, str]]:
-        """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
-        return set()
-
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
         """Return existing task-pool session reference files for non-blind roles after compaction."""
         if agent.role_name == "Checker":
@@ -347,22 +345,29 @@ class TaskPoolWorkflow(BaseWorkflow):
         intent_path = operator_intent_file_path(self.session_directory)
         if intent_path.is_file():
             paths.append(intent_path)
+        ledger_path = decision_ledger_file_path(self.session_directory)
+        if ledger_path.is_file() and ledger_path not in paths:
+            paths.append(ledger_path)
         shared_dir = intent_path.parent
         if shared_dir.is_dir():
             with suppress(OSError):
                 for doc in sorted(shared_dir.glob("*.md")):
-                    if (
-                        doc.is_file()
-                        and not doc.name.startswith(".")
-                        and doc.name != OPERATOR_INTENT_FILENAME
-                        and doc not in paths
-                    ):
+                    if doc.is_file() and not doc.name.startswith(".") and doc not in paths:
                         paths.append(doc)
-                        if len(paths) >= 4:
+                        if len(paths) >= 6:
                             break
         if self.frontier_brief_path.is_file() and self.frontier_brief_path not in paths:
             paths.append(self.frontier_brief_path)
         return tuple(paths)
+
+    def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
+        """Return task directives, decision ledger entries, and pool history for non-blind roles."""
+        return build_task_pool_handoff_sections(
+            self,
+            agent,
+            intent_path=operator_intent_file_path(self.session_directory),
+            ledger_path=decision_ledger_file_path(self.session_directory),
+        )
 
     def effective_team_roles(
         self,

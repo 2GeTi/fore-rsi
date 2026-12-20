@@ -98,8 +98,8 @@ type ConclusionOutcome = InNodeContinuation | RoundDecision
 class ExplorerSlot:
     """Single source of truth for one `ExplorerAgent` slot (`explorers/explorer-k`).
 
-    Each `ExplorerAgent` preserves one continuous auto-compacted conversation across its full
-    lifetime so codebase understanding, external research, and probe findings compound across nodes.
+    Each `ExplorerAgent` preserves a continuous conversation across each active node (rotating
+    cleanly via an on-disk handoff card only at settled round boundaries on accumulated degradation).
 
     Stage transitions:
         [Priority 1: `pending_baseline_publications` / `ready_to_conclude`] --> author-preferred warm slot

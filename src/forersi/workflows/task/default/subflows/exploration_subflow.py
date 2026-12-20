@@ -4,12 +4,13 @@
 """Decoupled `explorers` pool (`explorer-1..K`) with async experiments and batch `mature` review.
 
 `ExplorationSubflow` runs baseline `#0` setup (or `--reference` frontier adoption) on `explorer-1`,
-scales `explorer-1..K` inside the shared `explorers` pool, preserves one continuous auto-compacted
-conversation across each `Explorer`'s lifetime so codebase understanding and probe lessons compound
-across nodes, detaches queued experiments asynchronously so `Explorer`s never sit blocked waiting
-on GPU hardware, prioritizes settled measurements (`ready_to_conclude`) on their author's warm
-session ahead of opening new branches, self-retires `publish=False` branches directly, and routes
-`publish=True` (`mature` promotions) and `finish` claims to `AttachedCheckerSidecar` for verification.
+scales `explorer-1..K` inside the shared `explorers` pool, preserves a continuous conversation
+across active node work (rotating cleanly via an on-disk handoff card only at settled round
+boundaries on accumulated degradation), detaches queued experiments asynchronously so `Explorer`s
+never sit blocked waiting on GPU hardware, prioritizes settled measurements (`ready_to_conclude`)
+on their author's warm session ahead of opening new branches, self-retires `publish=False`
+branches directly, and routes `publish=True` (`mature` promotions) and `finish` claims to
+`AttachedCheckerSidecar` for verification.
 """
 
 from __future__ import annotations
@@ -442,6 +443,29 @@ class ExplorationSubflow(ExplorerPoolBase):
                     authors.add(owner)
         return authors
 
+    def can_rotate_explorer_at_round_start(
+        self,
+        slot: ExplorerSlot,
+        explorer: ExplorerAgent,
+    ) -> bool:
+        """Return whether `explorer` sits at a clean round start with zero unsettled authored items."""
+        if (
+            slot.direction_feedback is not None
+            or slot.item_id is not None
+            or slot.awaiting_experiment_id is not None
+            or (not self.baseline_settled and self.has_active_baseline())
+            or explorer.agent_name in self.waiting_author_names()
+        ):
+            return False
+        return not any(
+            item.explorer_name == explorer.agent_name
+            and (
+                item.status in ACTIVE_EXPLORATION_STATUSES
+                or item.exploration_id in self.pending_baseline_publications
+            )
+            for item in self.workflow.exploration_pool.list()
+        )
+
     def is_viable_continuation_parent(self, parent_id: str) -> bool:
         """Return True when `parent_id` is a valid, unclaimed `mature` or completed `retired` parent."""
         if any(
@@ -742,6 +766,11 @@ class ExplorationSubflow(ExplorerPoolBase):
                         slot.required_parent_exploration_id = claimed.required_parent_exploration_id
                         slot.suggested_direction = claimed.suggested_direction
                         self.workflow.save_checkpoint()
+                if self.can_rotate_explorer_at_round_start(slot, explorer):
+                    explorer.current_exploration_item_id = None
+                    explorer.required_parent_exploration_id = slot.required_parent_exploration_id
+                    explorer.refresh_system_prompt()
+                    await explorer.rotate_conversation_if_needed()
                 selected = await self.select_direction(slot, slot.current_round_spec())
             if isinstance(selected, (NewExplorationRound, NoViableDirectionFound)):
                 await self.reclaim_workspaces_if_needed()

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, TypeVar
 
 from loguru import logger
 
+from forersi.agent_runtimes.base_runtime import AgentRuntime
 from forersi.agent_runtimes.usage import (
     MemberUsage,
     SessionUsageSummary,
@@ -37,6 +38,7 @@ from forersi.utils.paths import (
     resolve_project_path,
     write_private_text,
 )
+from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
 from forersi.workflow_runtimes.workspace_provisioning import (
@@ -46,6 +48,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
 
 if TYPE_CHECKING:
     from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
+    from forersi.agent_runtimes.usage_store import PromptTokenTrace
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
@@ -273,6 +276,10 @@ class BaseWorkflow(ABC):
     def save_checkpoint(self) -> None:
         """Persist workflow-specific checkpoint state to disk (overridden by stateful subclasses)."""
 
+    def paused_checkpoint_members(self) -> set[tuple[str, str]]:
+        """Return `(workgroup_name, agent_name)` pairs active at pause when not `COMPLETED`."""
+        return set()
+
     def extra_role_tools(self, agent: BaseAgent) -> Sequence[AgentTool]:
         """Return additional workflow-bound MCP tools registered on `agent` alongside its core tools."""
         _ = agent
@@ -280,6 +287,11 @@ class BaseWorkflow(ABC):
 
     def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
         """Return optional workflow reference files to re-read after compaction or context rotation."""
+        _ = agent
+        return ()
+
+    def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
+        """Return optional `(heading, lines)` sections included in `agent`'s rotation handoff card."""
         _ = agent
         return ()
 
@@ -677,6 +689,27 @@ class BaseWorkflow(ABC):
                 return
 
             self.cached_member_usages[member_key] = matched
+            self.seed_runtime_model_from_usage(agent, matched.active_prompt_trace)
+            observe_prompt = getattr(agent, "observe_turn_prompt_tokens", None)
+            if callable(observe_prompt):
+                trace = matched.active_prompt_trace
+                if trace is not None and (
+                    trace.latest_prompt_tokens > 0 or trace.compaction_events > 0
+                ):
+                    observe_prompt(
+                        trace.latest_prompt_tokens,
+                        compaction_events=trace.compaction_events,
+                        conversation_key=trace.conversation_key,
+                    )
+                elif trace is None:
+                    latest_prompt = latest_member_prompt_tokens(
+                        self.session_directory,
+                        workgroup_name,
+                        agent_name,
+                        short_harness,
+                    )
+                    if latest_prompt > 0:
+                        observe_prompt(latest_prompt)
             wm_key = f"{matched.workgroup}/{matched.agent}/{matched.harness}"
             previous = self.member_usage_watermarks.get(wm_key, TokenUsage())
             delta = matched.usage.subtract(previous)
@@ -715,24 +748,6 @@ class BaseWorkflow(ABC):
                 return
 
             self.member_usage_watermarks[wm_key] = matched.usage
-            observe_prompt = getattr(agent, "observe_turn_prompt_tokens", None)
-            if callable(observe_prompt):
-                trace = matched.active_prompt_trace
-                if trace is not None and trace.latest_prompt_tokens > 0:
-                    observe_prompt(
-                        trace.latest_prompt_tokens,
-                        compaction_events=trace.compaction_events,
-                        conversation_key=trace.conversation_key,
-                    )
-                else:
-                    latest_prompt = latest_member_prompt_tokens(
-                        self.session_directory,
-                        workgroup_name,
-                        agent_name,
-                        short_harness,
-                    )
-                    if latest_prompt > 0:
-                        observe_prompt(latest_prompt)
             clean_ids = tuple(dict.fromkeys(nid for nid in node_ids if nid))
             if clean_ids:
                 for node_id, share in zip(clean_ids, delta.split(len(clean_ids)), strict=True):
@@ -759,6 +774,43 @@ class BaseWorkflow(ABC):
             if not updated.is_empty:
                 self.persist_usage_coalesced(updated)
             self.notify_usage_listeners(updated)
+
+    @staticmethod
+    def seed_runtime_model_from_usage(agent: BaseAgent, trace: PromptTokenTrace | None) -> None:
+        """Seed `live_model_selection` from the root transcript model while preserving `--effort`."""
+        runtime = agent.agent_runtime
+        if (
+            trace is None
+            or not trace.root_model
+            or not isinstance(runtime, AgentRuntime)
+            or runtime.live_model_selection is not None
+        ):
+            return
+        runtime.record_model_selection(trace.root_model, runtime.agent_config.effort)
+
+    def hydrate_member_prompt_trace(self, agent: BaseAgent) -> None:
+        """Seed `agent`'s active conversation prompt metrics from disk after `forersi resume`."""
+        if self.storage_abandoned:
+            return
+        with suppress(OSError, ValueError):
+            matched = collect_single_member_usage(
+                self.session_directory,
+                workgroup=agent.workgroup.workgroup_name,
+                agent=agent.agent_name,
+                harness=normalize_short_harness(agent.agent_runtime.harness_name),
+                role_names=self.agent_roles.keys(),
+            )
+            trace = matched.active_prompt_trace if matched is not None else None
+            self.seed_runtime_model_from_usage(agent, trace)
+            if trace is not None and (
+                trace.latest_prompt_tokens > 0 or trace.compaction_events > 0
+            ):
+                agent.seed_active_prompt_trace(
+                    latest_prompt_tokens=trace.latest_prompt_tokens,
+                    peak_prompt_tokens=trace.peak_prompt_tokens,
+                    compaction_events=trace.compaction_events,
+                    conversation_key=trace.conversation_key,
+                )
 
     def record_ephemeral_member_usage(
         self,

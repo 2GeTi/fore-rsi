@@ -68,8 +68,9 @@ AUDITOR_PLANE_NAMES: tuple[str, ...] = (
 class AuditorAgent(BaseAgent):
     """Stateful 2–3 step session overseer coordinating teammate nudges and staged repairs.
 
-    `Auditor` maintains one continuous auto-compacted conversation across the session's lifetime
-    and executes a lean checkpointed state machine on each wakeup:
+    `Auditor` keeps a continuous conversation across active review cycles (rotating cleanly via
+    an on-disk handoff card only at settled cycle boundaries on accumulated degradation) and
+    executes a lean checkpointed state machine on each wakeup:
 
         Step 1 `auditor/inspect_and_diagnose.j2`
             --> `ask(WatchdogInspectionAudit)` (primary transcripts, contracts/parity, role health,

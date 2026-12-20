@@ -194,6 +194,7 @@ async def run_watchdog_sidecar_subflow(
                     last_review_monotonic = monotonic()
                     if parent is not None:
                         last_audited_signature = notify_parent_watchdog_completed(parent, decision)
+                    await workflow.rotate_lead_if_needed(auditor, next_reasons=immediate_reasons)
             except AgentTransientTurnError as transient_error:
                 transient_failures += 1
                 if transient_failures >= workflow.config.max_attempts:

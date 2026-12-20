@@ -9,8 +9,8 @@ This reference defines how ForeRSI separates working memory, blind verification,
 
 ## Working Continuity vs Fresh Blind Verification
 
-- Keep continuous auto-compacted conversations for stateful working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`, `Maintainer`) so deep debugging context survives transient errors and multi-hour work; after context compaction or resume, re-read the compact state card before acting.
-- Reset conversations strictly for blind `Checker` verification and Socratic challenges, preferring a distinct flagship model family from the author whenever diverse quotas are configured.
+- Keep continuous conversations across active units of work for stateful working roles (`Explorer`, `Experimenter`, `Watchdog`, `Supervisor`, `Maintainer`, `Curator`) so multi-node context and prompt caches survive transient errors and initial auto-compaction. Rotate stateful conversations strictly at settled unit-of-work boundaries on accumulated degradation via `BaseAgent.rotate_conversation_if_needed()`, using a deterministic `<= 3.5 KB` on-disk handoff card recorded in `planned_context_rotations` so `stateful_role_resets` catches only unexpected bare resets.
+- Reset `Checker` conversations before every blind verification and Socratic challenge, preferring a distinct flagship model family from the author whenever diverse quotas are configured.
 - Enforce real information asymmetry on every final blind review: omit author persuasion summaries, `record.md` claims, and upstream praise summaries so `Checker` reconstructs the change independently from raw task rules, diffs, workspaces, and primary logs.
 - Separate `blocking_defects` (any item blocks approval) from `followup_notes` (non-blocking improvements permitted alongside approval) so reviewers never suppress minor observations out of fear of triggering a full rework loop.
 

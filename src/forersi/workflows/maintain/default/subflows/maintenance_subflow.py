@@ -171,6 +171,7 @@ async def run_maintenance_subflow(workflow: ForersiMaintainWorkflow, workspace_i
         workflow.request_report_refresh()
         if finished or workflow.shutting_down or workflow.task.should_stop:
             return
+        await workflow.rotate_lead_if_needed(maintainer, next_reasons=next_reasons)
         if next_reasons:
             wake_reasons = next_reasons
             continue

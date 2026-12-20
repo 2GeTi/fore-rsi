@@ -33,6 +33,7 @@ from forersi.config import WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME, MATURE_ARCHIVE_FILENAME
 from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.workflow_runtimes.context_handoff import read_planned_rotation_counts
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -552,6 +553,11 @@ def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, o
                 scan_targets.append((f"subworkflows/{child_dir.name}/", child_dir))
 
     for member_prefix, root_directory in scan_targets:
+        planned_counts = read_planned_rotation_counts(
+            root_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        )
         for workgroup_name, agent_name in sorted(discover_saved_members(root_directory)):
             transcripts = list_saved_member_transcript_files(
                 root_directory,
@@ -561,12 +567,17 @@ def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, o
             if not transcripts:
                 continue
             ordered_paths = [str(transcript_path) for transcript_path in transcripts]
+            local_member = f"{workgroup_name}/{agent_name}"
+            total_resets = max(0, len(ordered_paths) - 1)
+            planned_rotations = min(total_resets, planned_counts.get(local_member, 0))
             rows.append(
                 {
-                    "member": f"{member_prefix}{workgroup_name}/{agent_name}",
+                    "member": f"{member_prefix}{local_member}",
                     "workgroup": workgroup_name,
                     "conversation_count": len(ordered_paths),
-                    "reset_count": max(0, len(ordered_paths) - 1),
+                    "reset_count": total_resets,
+                    "planned_rotation_count": planned_rotations,
+                    "unexpected_reset_count": max(0, total_resets - planned_rotations),
                     "latest_transcript_path": ordered_paths[-1],
                     "all_transcript_paths": ordered_paths,
                 }
@@ -683,11 +694,19 @@ def build_monitored_session_context(
                 }
             )
         conversations = summarize_session_agent_conversations(session_dir)
-        stateful_resets = {
-            str(row["member"]): reset_count
+        planned_rotations = {
+            str(row["member"]): planned_count
             for row in conversations
-            if isinstance(reset_count := row.get("reset_count"), int)
-            and reset_count > 0
+            if isinstance(planned_count := row.get("planned_rotation_count"), int)
+            and planned_count > 0
+            and str(row.get("workgroup") or "") not in {"checkers", "global"}
+            and not str(row.get("member", "")).startswith(("checkers/", "global/"))
+        }
+        stateful_resets = {
+            str(row["member"]): unexpected_count
+            for row in conversations
+            if isinstance(unexpected_count := row.get("unexpected_reset_count"), int)
+            and unexpected_count > 0
             and str(row.get("workgroup") or "") not in {"checkers", "global"}
             and not str(row.get("member", "")).startswith(("checkers/", "global/"))
         }
@@ -763,6 +782,7 @@ def build_monitored_session_context(
                     for harness_key, stats in usage.by_harness.items()
                 },
             },
+            "planned_context_rotations": planned_rotations,
             "stateful_role_resets": stateful_resets,
             "live_agents": live_agents,
             "agent_conversations": conversations,
@@ -988,6 +1008,8 @@ def write_and_summarize_monitored_context(
                 if usage_map.get(key) is not None
             },
             "disk_free_gib": disk_free,
+            "planned_context_rotations": full_context.get("planned_context_rotations") or {},
+            "stateful_role_resets": full_context.get("stateful_role_resets") or {},
             "active_anomalies": anomalies,
             "recent_watchdog_reports": watchdog_reports[-report_limit:] if report_limit > 0 else [],
             "all_transcript_paths": transcripts[-transcript_limit:] if transcript_limit > 0 else [],

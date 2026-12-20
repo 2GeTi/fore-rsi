@@ -329,6 +329,13 @@ class AntigravityAgentRuntime(AgentRuntime):
         environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
         return environment
 
+    def effective_auto_compact_tokens(self) -> int:
+        """Return `AGY_CLI_AUTO_COMPACT_OVERRIDE` when set, else the model-clamped compact budget."""
+        raw_override = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "").strip()
+        if raw_override.isdigit() and int(raw_override) > 0:
+            return int(raw_override)
+        return super().effective_auto_compact_tokens()
+
     async def open_conversation(self) -> None:
         """Prepare member-scoped `.agents` customizations, reset turn state, and start dispatcher."""
         if not self.server_name:

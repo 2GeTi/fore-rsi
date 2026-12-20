@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
+from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import (
@@ -41,6 +42,7 @@ from forersi.workflow_runtimes.base_agent import (
     BaseAgent,
     first_recoverable_fault,
 )
+from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -665,6 +667,63 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             paused.add((self.checker_workgroup_name, self.checkpoint.checker_name))
         return paused
 
+    def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
+        """Prioritize `runtime/workflow/cycle_state_card.md` ahead of generic session files."""
+        if agent.role_name == "Checker":
+            return ()
+        state_card = self.workflow_runtime_directory / "cycle_state_card.md"
+        priority = [state_card] if state_card.is_file() else []
+        for extra in super().compaction_reanchor_paths(agent):
+            if extra not in priority:
+                priority.append(extra)
+        return tuple(priority)
+
+    def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
+        """Include `cycle_state_card.md` active state and carryover open items for lead handoffs."""
+        if agent.role_name == "Checker":
+            return ()
+        sections = list(super().handoff_sections(agent))
+        state_card = self.workflow_runtime_directory / "cycle_state_card.md"
+        if state_card.is_file():
+            with suppress(OSError):
+                card_lines = [
+                    line.rstrip()
+                    for line in state_card.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and line.strip() != "# Active Cycle State Card"
+                ]
+                if card_lines:
+                    sections.append(
+                        ("Previous Cycle State & Carryover Open Items", tuple(card_lines))
+                    )
+        return tuple(sections)
+
+    async def rotate_lead_if_needed(
+        self,
+        agent: BaseAgent | None,
+        *,
+        next_reasons: Sequence[str] = (),
+    ) -> bool:
+        """Rotate `agent` at a settled cycle boundary when no rework or mid-candidate state is open."""
+        if (
+            agent is None
+            or self.shutting_down
+            or self.checkpoint.pending_cycle_state
+            or bool(self.checkpoint.pending_feedback)
+            or any(reason.startswith(("checker_", "continue_")) for reason in next_reasons)
+            or any(nid != BASELINE_ID for nid in agent.active_usage_node_ids() if nid)
+        ):
+            return False
+        if self.has_owned_exploration_pool():
+            with suppress(OSError, ValueError):
+                if any(
+                    item.exploration_id
+                    and item.exploration_id != BASELINE_ID
+                    and item.status in ACTIVE_EXPLORATION_STATUSES
+                    for item in self.exploration_pool.list()
+                ):
+                    return False
+        return await agent.rotate_conversation_if_needed()
+
     async def activate_from_coordinator(self) -> None:
         """Transition out of `standby` (when needed), restore quotas, and wake `wait_until_active`."""
         if self.task.current_task is not None:
@@ -1073,16 +1132,6 @@ class ResumableCycleSession:
                         expected_steering_revision=self.started_steering_revision,
                     )
         rendered_step = self.workflow.render_role_prompt(template, dict(context))
-        if self.agent.consume_compaction_notice() and self.state_card_path.is_file():
-            with suppress(OSError):
-                card_text = self.state_card_path.read_text(encoding="utf-8").strip()
-                if card_text:
-                    rendered_step = merge_prompts(
-                        [
-                            f"[Context compacted or reconnected — active cycle state card (`{self.state_card_path}`)]\n{card_text}",
-                            rendered_step,
-                        ]
-                    )
         prompt = self.prefix_user_header_once(rendered_step)
         result = await self.agent.ask(
             prompt,

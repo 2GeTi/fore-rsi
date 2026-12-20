@@ -57,7 +57,8 @@ type PreEditDesignChallengeRunner = Callable[[WorkflowDesignPlan, Path], Awaitab
 class SupervisorAgent(BaseAgent):
     """Unified workflow architect and live inner-session lead in `RsiDefaultWorkflow`.
 
-    `Supervisor` keeps one continuous auto-compacted conversation across supervision cycles,
+    `Supervisor` keeps a continuous conversation across active supervision cycles (rotating
+    cleanly via an on-disk handoff card only at settled cycle boundaries on accumulated degradation),
     direct workflow editing under `workspaces/<id>-<slug>/`, and Bash-native inner-session
     operations while relying on an independent blind `Checker` for `mature` promotion and `finish`:
 

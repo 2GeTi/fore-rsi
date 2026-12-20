@@ -25,6 +25,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 - 面向多天无人值守，禁止拍脑袋上限（`#198`）：固定轮数、重试上限或日历天数截断（如 `8 天`）会误杀正常的深度推导。只能由显式预算、停止条件、人工操作或一手物理反证来终止。
 - Watchdog 隔离暂存提交与 Watchdog / 工作流层清晰分工：早期直接改写运行中目标目录再做事后回滚，引发了数千行归因与锁文件复杂度，且在队友并发写入时频繁出错。现在通用子工作流 Watchdog（既可内嵌挂载也可通过 `--reference` 独立运行）仅在 `<sidecar>/runtime/workflow/staging/review-<N>/{shared,knowledge_base}/` 隔离暂存区编辑，经盲审 `Checker` 确认后带 SHA-256 并发冲突检测原子提交；一旦驳回或中断，现场目录分毫未动。Watchdog 专注单场会话内的队友提醒、当场 `shared/` 与探索池状态纠偏以及唯一写入 `<session>/knowledge_base/`（不改工作流源码），工作流层 `rsi-default` 独占可跨任务复用的工作流代码与 `.workflow-switch`，两者互补共存且无锁冲突，`SessionMonitor` 仅在 Watchdog 产生已验收干预（`interventions.json`）时唤醒工作流层 `Supervisor` 而不被常规 `observe` 打扰。
 - 跨后端按需容灾与三系统兼容（`#169`、`#187`、`#189`）：未显式开启绝不私自探测其他后端；全链路保持 UTF-8、无引号钩子、`CREATE_NO_WINDOW`、Job Objects 以及 Windows `WinError 5/32` 原子替换重试。
+- 自然边界确定性新对话交接防上下文退化：多天长跑中单个会话经历多次有损自动压缩后，早期原则权重会被稀释；但在途重置或抢在首次原生自动压缩前重置又会打断跨节点工作记忆并清空提示缓存。`BaseAgent.rotate_conversation_if_needed()` 保留首次原生自动压缩，仅在已结清的工作单元边界满足物理退化条件（`compaction_events >= 2`、`compaction_events >= 1` 叠加回升至 `>= 0.90 * compact_budget`，或自动压缩关闭下未压缩达到 `>= 1.15 * compact_budget`）时切换新对话。轮换时仅写入 `<stem>.pending.json` 待发标记，待新对话首轮真正发送时再按最新落盘状态组装 `<= 3.5 KB` 交接卡，并在首轮正常结算后清理标记，同时计入 `planned_context_rotations`，使 `stateful_role_resets` 仅对异常裸重置报警。
 
 ## 基础设施层：工程规范与审查
 

@@ -36,11 +36,15 @@ from forersi.agent_runtimes.base_runtime import (
     PromptStartTimeout,
 )
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
-from forersi.agent_runtimes.usage_store import (
-    COMPACTION_DROP_RATIO,
-    COMPACTION_PEAK_FLOOR_TOKENS,
-)
 from forersi.config import AgentConfig
+from forersi.workflow_runtimes.context_handoff import (
+    build_agent_compaction_note,
+    clear_pending_handoff,
+    consume_pending_handoff_card,
+    observe_agent_prompt_tokens,
+    rotate_agent_conversation,
+    write_pending_handoff,
+)
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
 from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
 from forersi.workflow_runtimes.turn_active_work import TurnActiveWorkTracker
@@ -316,6 +320,7 @@ class BaseAgent:
         self.observed_conversation_key: str = ""
         self.compaction_detected_since_last_step: bool = False
         self.last_dispatched_compaction_reanchor: bool = False
+        self.last_dispatched_handoff: bool = False
         self.last_unexpected_tool_error: str | None = None
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
@@ -719,6 +724,12 @@ class BaseAgent:
         ):
             calls.outcome = "submitted"
             self.model_verified = True
+            if self.last_dispatched_handoff:
+                clear_pending_handoff(
+                    self.base_workflow.workflow_runtime_directory,
+                    self.get_full_name(),
+                )
+                self.last_dispatched_handoff = False
             target_idle = self.idle_state
             if not self.base_workflow.shutting_down and (
                 self.agent_runtime.has_pending_prompt or not await self.agent_runtime.is_healthy()
@@ -766,9 +777,15 @@ class BaseAgent:
                 recoveries=overflow_recoveries,
                 step=expected.step,
             ):
-                reanchor = self.build_compaction_reanchor_note(reason="context_overflow").strip()
-                recovered = f"{reanchor}\n\n{initial_prompt}" if reanchor else initial_prompt
-                return False, 0, overflow_recoveries + 1, False, False, recovered, recovered
+                return (
+                    False,
+                    0,
+                    overflow_recoveries + 1,
+                    False,
+                    False,
+                    initial_prompt,
+                    initial_prompt,
+                )
             raise
         if sent_this_attempt and resume:
             return (
@@ -867,10 +884,7 @@ class BaseAgent:
                                 overflow_recoveries += 1
                                 transient_failures = 0
                                 prompt_accepted = False
-                                reanchor = self.build_compaction_reanchor_note(
-                                    reason="context_overflow"
-                                ).strip()
-                                active_prompt = f"{reanchor}\n\n{prompt}" if reanchor else prompt
+                                active_prompt = prompt
                                 continue
                             raise
                         if sent_this_attempt and resume:
@@ -912,11 +926,19 @@ class BaseAgent:
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
                 reset_ok = await self.reset_conversation()
             if reset_ok:
+                write_pending_handoff(
+                    self.base_workflow.workflow_runtime_directory,
+                    self.get_full_name(),
+                    kind="overflow",
+                    reason="context_overflow",
+                    role=self.role_name,
+                    planned=False,
+                )
                 if self.state == AgentState.RUNNING:
                     await self.set_state(AgentState.READY)
                 logger.warning(
                     "{agent} hit context window overflow during {step} (rotation {attempt}/{limit}); "
-                    "reset conversation and retrying with on-disk re-anchor: {error}",
+                    "reset conversation and retrying with on-disk handoff: {error}",
                     agent=self.get_full_name(),
                     step=step,
                     attempt=recoveries + 1,
@@ -1200,60 +1222,29 @@ class BaseAgent:
         compaction_events: int | None = None,
         conversation_key: str | None = None,
     ) -> bool:
-        """Detect harness-agnostic context compaction across single calls and multi-tool steps.
-
-        Tracks per-conversation peak prompt tokens and cumulative single-call `compaction_events`
-        from the active root transcript so intra-step compactions are never masked by turn
-        averaging and subagent calls or intentional `reset_conversation()` rotations do not
-        false-trigger compaction notices.
-        """
-        if current_prompt_tokens <= 0:
-            return False
-        if conversation_key and conversation_key != self.observed_conversation_key:
-            self.observed_conversation_key = conversation_key
-            self.last_observed_prompt_tokens = current_prompt_tokens
-            self.peak_prompt_tokens = current_prompt_tokens
-            new_events = max(0, compaction_events or 0)
-            self.observed_compaction_events = new_events
-            if new_events > 0:
-                self.compaction_detected_since_last_step = True
-                logger.info(
-                    "Detected intra-step context compaction on {} (events={}, latest={} prompt tokens); "
-                    "re-anchoring on next step.",
-                    self.get_full_name(),
-                    new_events,
-                    current_prompt_tokens,
-                )
-                return True
-            return False
-
-        prior_peak = max(self.peak_prompt_tokens, self.last_observed_prompt_tokens)
-        event_compacted = (
-            compaction_events is not None and compaction_events > self.observed_compaction_events
+        """Detect harness-agnostic context compaction across single calls and multi-tool steps."""
+        return observe_agent_prompt_tokens(
+            self,
+            current_prompt_tokens,
+            compaction_events=compaction_events,
+            conversation_key=conversation_key,
         )
-        ratio_compacted = prior_peak >= COMPACTION_PEAK_FLOOR_TOKENS and (
-            current_prompt_tokens < int(prior_peak * COMPACTION_DROP_RATIO)
-        )
-        compacted = event_compacted or ratio_compacted
-        self.last_observed_prompt_tokens = current_prompt_tokens
-        if compaction_events is not None:
-            self.observed_compaction_events = max(
-                self.observed_compaction_events, compaction_events
-            )
-        if compacted:
-            self.peak_prompt_tokens = current_prompt_tokens
-            self.compaction_detected_since_last_step = True
-            logger.info(
-                "Detected likely context compaction on {} (peak {} -> {} prompt tokens, events={}); "
-                "re-anchoring on next step.",
-                self.get_full_name(),
-                prior_peak,
-                current_prompt_tokens,
-                self.observed_compaction_events,
-            )
-        else:
-            self.peak_prompt_tokens = max(prior_peak, current_prompt_tokens)
-        return compacted
+
+    def seed_active_prompt_trace(
+        self,
+        *,
+        latest_prompt_tokens: int,
+        peak_prompt_tokens: int,
+        compaction_events: int,
+        conversation_key: str,
+    ) -> None:
+        """Hydrate active-conversation prompt metrics from disk after `forersi resume`."""
+        if self.last_observed_prompt_tokens > 0 or self.observed_compaction_events > 0:
+            return
+        self.observed_conversation_key = conversation_key
+        self.last_observed_prompt_tokens = max(0, latest_prompt_tokens)
+        self.peak_prompt_tokens = max(self.last_observed_prompt_tokens, peak_prompt_tokens)
+        self.observed_compaction_events = max(0, compaction_events)
 
     def consume_compaction_notice(self) -> bool:
         """Return whether compaction or reconnect occurred since the previous step and clear the flag."""
@@ -1273,52 +1264,17 @@ class BaseAgent:
             path for path in self.base_workflow.compaction_reanchor_paths(self) if path.is_file()
         )
 
-    def build_compaction_reanchor_note(
-        self,
-        *,
-        reason: Literal["compaction", "context_overflow"] = "compaction",
-    ) -> str:
-        """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or context rotation."""
-        reanchor_paths = self.compaction_reanchor_paths()
-        headline = (
-            "[Context rotated after overflow] Previous conversation hit the context limit and was "
-            "reset cleanly; do not guess prior details from memory."
-            if reason == "context_overflow"
-            else "[Context compacted] Earlier conversation history was compacted or reconnected; "
-            "re-read raw on-disk files before acting."
-        )
-        lines = [headline]
-        context_bits: list[str] = []
-        task_store = getattr(self.base_workflow, "task", None)
-        current_rev = getattr(task_store, "current_task", None) if task_store is not None else None
-        rev_number = (
-            getattr(current_rev, "revision_number", None) if current_rev is not None else None
-        )
-        if rev_number is not None:
-            context_bits.append(f"task revision r{rev_number}")
-        if self.active_step_name:
-            context_bits.append(f"step `{self.active_step_name}`")
-        active_nodes = tuple(nid for nid in self.active_usage_node_ids() if nid)
-        if active_nodes:
-            context_bits.append(
-                "active node(s) " + ", ".join(f"#{nid}" for nid in active_nodes[:4])
-            )
-        if context_bits:
-            lines.append("Current focus: " + "; ".join(context_bits) + ".")
-        if reanchor_paths:
-            lines.append(
-                "Session reference files on disk: " + ", ".join(f"`{p}`" for p in reanchor_paths)
-            )
-        else:
-            lines.append("Re-read raw files directly from the paths given in your step prompt.")
-        note = "\n".join(lines)
-        encoded = note.encode("utf-8")
-        if len(encoded) <= self.MAX_REANCHOR_NOTE_BYTES:
-            return note
-        return (
-            encoded[: self.MAX_REANCHOR_NOTE_BYTES - 3].decode("utf-8", errors="ignore").rstrip()
-            + "..."
-        )
+    def build_compaction_reanchor_note(self) -> str:
+        """Build a compact (`<= 1 KB`) on-disk re-anchor reminder after compaction or reconnect."""
+        return build_agent_compaction_note(self, max_bytes=self.MAX_REANCHOR_NOTE_BYTES)
+
+    def handoff_state_lines(self) -> tuple[str, ...]:
+        """Return optional live role state bullets included in this agent's rotation handoff card."""
+        return ()
+
+    async def rotate_conversation_if_needed(self) -> bool:
+        """Rotate to a fresh conversation with an on-disk handoff card when thresholds are met."""
+        return await rotate_agent_conversation(self)
 
     async def send_message(
         self,
@@ -1392,16 +1348,23 @@ class BaseAgent:
         pending = self.take_inbox() if mode == "queue" else []
         previous_prompt_accepted = self.agent_runtime.last_prompt_accepted
         reanchor_triggered = False
+        pending_handoff: str | None = None
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
             if not self.agent_runtime.is_entry_pane:
+                pending_handoff = consume_pending_handoff_card(self)
                 reanchor_triggered = self.consume_compaction_notice()
-            self.last_dispatched_compaction_reanchor = reanchor_triggered
+            self.last_dispatched_compaction_reanchor = (
+                reanchor_triggered and pending_handoff is None
+            )
+            self.last_dispatched_handoff = pending_handoff is not None
         try:
             composed = message
-            if reanchor_triggered:
-                reanchor_note = self.build_compaction_reanchor_note(reason="compaction").strip()
+            if pending_handoff:
+                composed = f"{pending_handoff}\n\n{composed}"
+            elif reanchor_triggered:
+                reanchor_note = self.build_compaction_reanchor_note().strip()
                 if reanchor_note:
                     composed = f"{reanchor_note}\n\n{composed}"
             if pending:
@@ -1421,7 +1384,8 @@ class BaseAgent:
                 self.last_dispatched_inbox = []
                 self.agent_runtime.last_prompt_accepted = previous_prompt_accepted
                 self.last_dispatched_compaction_reanchor = False
-                if reanchor_triggered:
+                self.last_dispatched_handoff = False
+                if reanchor_triggered and pending_handoff is None:
                     self.compaction_detected_since_last_step = True
             self.inbox = coalesce_inbox_messages(
                 [*pending, *self.inbox],
@@ -1437,20 +1401,6 @@ class BaseAgent:
         ):
             await self.set_state(AgentState.RUNNING)
         return True
-
-    def restore_dispatched_inbox(self, *, restore_compaction_flag: bool = True) -> None:
-        """Re-prepend `last_dispatched_inbox` and optional compaction flag after dropped/rotated turns."""
-        pending, self.last_dispatched_inbox = self.last_dispatched_inbox, []
-        if pending:
-            self.inbox = coalesce_inbox_messages(
-                [*pending, *self.inbox],
-                max_messages=self.MAX_INBOX_MESSAGES,
-            )
-        if restore_compaction_flag and self.last_dispatched_compaction_reanchor:
-            self.compaction_detected_since_last_step = True
-            self.last_dispatched_compaction_reanchor = False
-        elif not restore_compaction_flag:
-            self.last_dispatched_compaction_reanchor = False
 
     async def wait_for_settle(self) -> None:
         """Wait for the active native turn to complete, settling orphaned post-submission waiters in place."""
@@ -1477,14 +1427,16 @@ class BaseAgent:
 
         watcher = asyncio.create_task(log_pending_turn())
         linger_settler = asyncio.create_task(self.agent_runtime.settle_lingering_completed_turn())
+        settled_cleanly = False
         try:
             await self.agent_runtime.wait_for_settle()
+            settled_cleanly = True
         finally:
             for helper in (watcher, linger_settler):
                 helper.cancel()
                 with suppress(asyncio.CancelledError):
                     await helper
-            self.collect_undelivered_messages()
+            self.collect_undelivered_messages(turn_settled=settled_cleanly)
         if self.state == AgentState.RUNNING:
             await self.set_state(self.idle_state)
 
@@ -1538,12 +1490,18 @@ class BaseAgent:
         reset = await self.agent_runtime.reset_conversation()
         self.collect_undelivered_messages()
         if reset:
+            clear_pending_handoff(
+                self.base_workflow.workflow_runtime_directory,
+                self.get_full_name(),
+            )
             self.last_observed_prompt_tokens = 0
             self.peak_prompt_tokens = 0
             self.observed_compaction_events = 0
             self.observed_conversation_key = ""
             self.compaction_detected_since_last_step = False
             self.last_dispatched_compaction_reanchor = False
+            self.last_dispatched_handoff = False
+            self.agent_runtime.live_model_selection = None
             self.base_workflow.publish_agent_states()
         return reset
 
@@ -1687,12 +1645,20 @@ class BaseAgent:
         self.agent_runtime.clear_steers()
         self.inbox.clear()
 
-    def collect_undelivered_messages(self) -> None:
-        """Move unresolved notices back to the inbox once native delivery has ended."""
+    def collect_undelivered_messages(self, *, turn_settled: bool = False) -> None:
+        """Move unresolved notices back to the inbox and clear pending handoff on clean settlement."""
         if self.agent_runtime.has_pending_prompt:
             return
-        if not self.agent_runtime.last_prompt_accepted and self.last_dispatched_compaction_reanchor:
+        accepted = self.agent_runtime.last_prompt_accepted
+        if not accepted and self.last_dispatched_compaction_reanchor:
             self.compaction_detected_since_last_step = True
+        if turn_settled:
+            if accepted and self.last_dispatched_handoff:
+                clear_pending_handoff(
+                    self.base_workflow.workflow_runtime_directory,
+                    self.get_full_name(),
+                )
+            self.last_dispatched_handoff = False
         self.last_dispatched_compaction_reanchor = False
         pending = self.pending_inbox()
         self.clear_pending_inbox()

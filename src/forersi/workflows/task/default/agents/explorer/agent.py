@@ -6,10 +6,10 @@
 When `shared/target_profile.md` is not yet on disk on cold start, `explorer-1` registers baseline
 `#0` while a peer Explorer (`explorer-2` when `Explorer` quota >= 2) distills `target_profile.md`
 in parallel (falling back to `explorer-1` after `#0` queues, or concludes if unmeasured, when
-quota == 1, or refreshing adopted `--reference` profiles after adoption); each `Explorer` maintains
-one continuous auto-compacted conversation across nodes so codebase knowledge, external research,
-and probe findings compound over the session, reading `frontier_brief.md`, `shared/`, and
-`knowledge_base/` via native file tools and submitting typed metadata via MCP tools.
+quota == 1, or refreshing adopted `--reference` profiles after adoption); each `Explorer` maintains a continuous conversation across each active node (rotating cleanly via
+an on-disk handoff card only at settled round boundaries when accumulated compactions or high turn
+watermarks warrant it), reading `frontier_brief.md`, `shared/`, and `knowledge_base/` via native
+file tools and submitting typed metadata via MCP tools.
 """
 
 import asyncio
@@ -153,6 +153,36 @@ class ExplorerAgent(BaseAgent):
             if self.current_exploration_item_id is not None
             else ()
         )
+
+    def handoff_state_lines(self) -> tuple[str, ...]:
+        """Summarize this Explorer's recent authored outcomes and active continuation assignment."""
+        lines: list[str] = []
+        if self.required_parent_exploration_id:
+            lines.append(
+                f"- Assigned primary parent for next round: #{self.required_parent_exploration_id}"
+            )
+        authored = [
+            item
+            for item in self.workflow.exploration_pool.list()
+            if item.exploration_id and item.explorer_name == self.agent_name
+        ]
+        for item in authored[-4:]:
+            detail = (
+                ", ".join(item.adopted_conditions)
+                if item.adopted_conditions
+                else " ".join(
+                    (
+                        item.branch_stop_reason
+                        or item.analysis_summary
+                        or item.experiment_summary
+                        or item.status
+                    ).split()
+                )[:120]
+            )
+            lines.append(
+                f"- Authored #{item.exploration_id} {' '.join(item.name.split())[:60]} [{item.status}]: {detail}"
+            )
+        return tuple(lines)
 
     async def study_framework(self, task_file: Path) -> None:
         """Distill or refresh task invariants, codebase architecture, and hot paths into `shared/target_profile.md`.

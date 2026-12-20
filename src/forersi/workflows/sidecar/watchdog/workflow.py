@@ -36,11 +36,18 @@ from jinja2 import TemplateError
 from loguru import logger
 
 from forersi.config import WorkflowConfig
+from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.context_handoff import HandoffSection
+from forersi.workflow_runtimes.exploration_pool import EXPLORATIONS_DIR_NAME
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
 from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
+from forersi.workflow_runtimes.pool_handoff import (
+    extract_recent_decision_ledger_lines,
+    extract_recent_operator_intent_lines,
+)
 from forersi.workflow_runtimes.session_monitor import (
     SessionMonitor,
     collect_target_accessible_directories,
@@ -53,6 +60,10 @@ from forersi.workflow_runtimes.subworkflows import (
     resolve_session_sibling_root,
 )
 from forersi.workflow_runtimes.task import Task, TaskRevision
+from forersi.workflow_runtimes.task_pool_workflow import (
+    decision_ledger_file_path,
+    operator_intent_file_path,
+)
 
 from . import PROMPTS_DIR
 from .agents import AuditorAgent, CheckerAgent, CoordinatorAgent
@@ -191,6 +202,43 @@ class SidecarWatchdogWorkflow(LeadCheckerPoolWorkflow[SidecarWatchdogCheckpoint]
             else None,
         )
         return prune_covered_directories((*super().workflow_accessible_directories(), *target_dirs))
+
+    def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
+        """Prioritize Watchdog's state card and monitored `<target_session>` truth files."""
+        if agent.role_name == "Checker":
+            return ()
+        base_paths = list(super().compaction_reanchor_paths(agent))
+        priority = base_paths[:1]
+        target_dir = self.resolve_target_session_dir()
+        if target_dir is not None and target_dir != self.session_directory.resolve():
+            for candidate in (
+                operator_intent_file_path(target_dir),
+                decision_ledger_file_path(target_dir),
+                (target_dir / EXPLORATIONS_DIR_NAME / FRONTIER_BRIEF_FILENAME).resolve(),
+            ):
+                if candidate.is_file() and candidate not in priority:
+                    priority.append(candidate)
+        for extra in base_paths[1:]:
+            if extra not in priority:
+                priority.append(extra)
+        return tuple(priority)
+
+    def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
+        """Include monitored `<target_session>` operator directives and decision ledger excerpts."""
+        if agent.role_name == "Checker":
+            return ()
+        sections = list(super().handoff_sections(agent))
+        target_dir = self.resolve_target_session_dir()
+        if target_dir is not None and target_dir != self.session_directory.resolve():
+            target_lines = [
+                *extract_recent_operator_intent_lines(operator_intent_file_path(target_dir)),
+                *extract_recent_decision_ledger_lines(decision_ledger_file_path(target_dir))[0],
+            ]
+            if target_lines:
+                sections.insert(
+                    0, ("Monitored Target Session Directives & Decisions", tuple(target_lines))
+                )
+        return tuple(sections)
 
     def target_shared_docs(self) -> SharedDocs:
         """Return `SharedDocs` bound to the monitored target session."""

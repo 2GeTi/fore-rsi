@@ -38,6 +38,7 @@ if TYPE_CHECKING:
         InboxMessage,
     )
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
+    from forersi.workflow_runtimes.context_handoff import HandoffSection
     from forersi.workflow_runtimes.knowledge_base import (
         KnowledgeBase,
         KnowledgeEntry,
@@ -85,6 +86,7 @@ LAZY_EXPORTS = {
     "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
     "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
+    "HandoffSection": "forersi.workflow_runtimes.context_handoff:HandoffSection",
     "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
@@ -136,6 +138,7 @@ __all__ = [
     "BaseWorkflow",
     "ExpectedToolCalls",
     "ForersiMaintainWorkflow",
+    "HandoffSection",
     "InboxMessage",
     "KnowledgeBase",
     "KnowledgeEntry",

@@ -106,6 +106,7 @@ class PiAgentRuntime(AgentRuntime):
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
         self.session_id: str | None = None
+        self.live_context_window_tokens: int | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
@@ -278,7 +279,7 @@ class PiAgentRuntime(AgentRuntime):
             write_private_text(instructions, system_prompt)
         if instructions.is_file():
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
-        return [str(executable), *self.tool_mcp_args(), *launch_arguments]
+        return [str(executable), *launch_arguments, *self.tool_mcp_args()]
 
     async def open_headless_turn(self) -> bool:
         """Start a PTY-less `pi --mode rpc` daemon bound to `ipc.ts` and `tool_mcp.ts`."""
@@ -360,6 +361,7 @@ class PiAgentRuntime(AgentRuntime):
             await self.prepare_for_conversation_reset()
             archived = False
             self.session_id = None
+            self.live_context_window_tokens = None
             record = self.session_directory / "session.jsonl"
             if record.is_file():
                 archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
@@ -526,6 +528,30 @@ class PiAgentRuntime(AgentRuntime):
         """Return whether this Pi member currently has an active `session.jsonl` to resume in place."""
         return self.record_file.is_file()
 
+    def record_model_selection(self, model: object, effort: object = None) -> None:
+        """Clear cached Pi `contextWindow` whenever the active model slug changes."""
+        prior_model = self.live_model_selection[0] if self.live_model_selection else None
+        super().record_model_selection(model, effort)
+        current_model = self.live_model_selection[0] if self.live_model_selection else None
+        if current_model != prior_model:
+            self.live_context_window_tokens = None
+
+    def effective_auto_compact_tokens(self) -> int:
+        """Return Pi's effective auto-compaction budget from live `contextWindow` or catalog limits."""
+        target = self.agent_config.context_window_tokens
+        pct = self.agent_config.auto_compact_percent
+        if self.live_context_window_tokens is not None:
+            return max(1, self.live_context_window_tokens * pct // 100)
+        selected = (self.model_selection()[0] or "").strip().lower()
+        if selected.startswith("openai-codex/") and (
+            "gpt-5.4" in selected or "gpt-5.5" in selected
+        ):
+            return max(1, min(target, 272_000) * pct // 100)
+        slug = selected.rsplit("/", 1)[-1]
+        if slug.startswith("claude-") and "[1m]" not in slug:
+            return max(1, min(target, 200_000) * pct // 100)
+        return super().effective_auto_compact_tokens()
+
     async def on_model_event(self, request: Request) -> Response:
         """Accept a model selection from this member's Pi extension over its private endpoint."""
         try:
@@ -535,6 +561,9 @@ class PiAgentRuntime(AgentRuntime):
         if not isinstance(selection, dict):
             return Response(status_code=400)
         self.record_model_selection(selection.get("model"), selection.get("effort"))
+        raw_window = selection.get("contextWindow")
+        if isinstance(raw_window, int) and not isinstance(raw_window, bool) and raw_window > 0:
+            self.live_context_window_tokens = raw_window
         return Response(status_code=204)
 
     async def is_healthy(self) -> bool:

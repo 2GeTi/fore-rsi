@@ -363,6 +363,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         workflow.request_report_refresh()
         if finished or workflow.shutting_down or workflow.task.should_stop:
             return True
+        await workflow.rotate_lead_if_needed(supervisor, next_reasons=immediate_reasons)
         if immediate_reasons:
             wake_reasons = immediate_reasons
             continue

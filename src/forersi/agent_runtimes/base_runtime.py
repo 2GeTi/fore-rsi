@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
@@ -533,6 +534,7 @@ class AgentRuntime(ABC):
             await self.suspend_to_dormant_pane()
 
         self.pending_delivery = None
+        self.live_model_selection = None
 
     async def reset_conversation(self) -> bool:
         """Archive the active native conversation so the next turn starts from clean zero context."""
@@ -909,12 +911,31 @@ class AgentRuntime(ABC):
         """Return the native pane's reported model and effort, falling back to launch settings."""
         return self.live_model_selection or (self.agent_config.model, self.agent_config.effort)
 
+    def effective_auto_compact_tokens(self) -> int:
+        """Return the active conversation's effective auto-compaction token budget."""
+        selected_model = (
+            self.live_model_selection[0]
+            if self.live_model_selection and self.live_model_selection[0]
+            else None
+        ) or self.agent_config.model
+        window = (
+            resolve_model_context_window(
+                selected_model,
+                target=self.agent_config.context_window_tokens,
+            )
+            or self.agent_config.context_window_tokens
+        )
+        return max(1, window * self.agent_config.auto_compact_percent // 100)
+
     def record_model_selection(self, model: object, effort: object = None) -> None:
         """Publish a changed native selection without modifying the scheduler's allocation."""
-        if not isinstance(model, str) or not model.strip():
+        if not isinstance(model, str):
+            return
+        cleaned = model.strip()
+        if not cleaned or (cleaned.startswith("<") and cleaned.endswith(">")):
             return
         reported_effort = effort.strip() if isinstance(effort, str) else ""
-        selection = (model.strip(), reported_effort or None)
+        selection = (cleaned, reported_effort or None)
         if selection != self.live_model_selection:
             self.live_model_selection = selection
             if self.on_model_selection_changed is not None:

@@ -274,6 +274,17 @@ def latest_claude_prompt_tokens(claude_dir: Path, stem: str) -> int:
 
 def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
     """Fold one Claude Code JSONL row into `ledger` in O(1), deduplicating streaming `message.id`."""
+    is_sidechain = bool(
+        parsed.get("isSidechain")
+        or parsed.get("parent_tool_use_id")
+        or parsed.get("parentToolUseID")
+    )
+    if parsed.get("subtype") == "compact_boundary" and not is_sidechain:
+        raw_uuid = parsed.get("uuid")
+        ledger.prompt_tracker.record_compaction(
+            f"compact:{raw_uuid}" if isinstance(raw_uuid, str) and raw_uuid else None
+        )
+        return
     msg = parsed.get("message")
     if not isinstance(msg, dict) or not isinstance(usage := msg.get("usage"), dict):
         return
@@ -292,5 +303,6 @@ def apply_claude_record(ledger: IncrementalFileLedger, parsed: dict[str, object]
         cache_write_tokens=cache_write,
         output_tokens=int_field(usage, "output_tokens"),
         provider_cost_usd=raw_cost,
-        prompt_tokens=input_tokens + cache_read + cache_write,
+        prompt_tokens=0 if is_sidechain else (input_tokens + cache_read + cache_write),
+        track_root_model=not is_sidechain,
     )

@@ -17,12 +17,12 @@ Blind RSI Checker Pass 2/2 (Inner Primary Evidence, Parity, Velocity & Final Ver
 Inner session snapshot: `{{ inner_snapshot | tojson }}`
 {% endif %}{% if inner_context is defined and inner_context %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if inner_context.snapshot_path is defined else none) %}{% if resolved_snapshot_path %}
 Full inner session context snapshot on disk: `{{ resolved_snapshot_path }}`
-{% endif %}{% if inner_context.nodes_summary is defined %}
+{% endif %}{% set compact_nodes = inner_context.active_or_recent_nodes if inner_context.active_or_recent_nodes is defined else (inner_context.nodes_summary if inner_context.nodes_summary is defined else none) %}{% if compact_nodes is not none %}{% set total_node_count = inner_context.counts.total_nodes if (inner_context.counts is defined and inner_context.counts.total_nodes is defined) else (compact_nodes | length) %}{% set wd_reports = inner_context.recent_watchdog_reports if inner_context.recent_watchdog_reports is defined else (inner_context.watchdog_report_paths | default([])) %}
 Inner session compact summary (`O(1)`, inspect full files/DB directly on disk):
 - Paths: `session_directory={{ inner_context.session_directory | default("") }}`, `database_path={{ inner_context.database_path | default("") }}`, `shared_directory={{ inner_context.shared_directory | default("") }}`, `operator_intent_path={{ inner_context.operator_intent_path | default(none) }}`, `disk_free_gib={{ inner_context.disk_free_gib | default(none) }}`
-- Counts & usage: `total_nodes={{ inner_context.nodes_summary | length }}`, `stateful_role_resets={{ (inner_context.stateful_role_resets | default({})) | tojson }}`, `usage={{ (inner_context.usage | default({})) | tojson }}`
-- Recent nodes (last 12): `{{ inner_context.nodes_summary[-12:] | tojson }}`
-- Recent transcripts (last 8) & Watchdog reports (last 5): `transcripts={{ (inner_context.all_transcript_paths | default([]))[-8:] | tojson }}`, `watchdog_reports={{ (inner_context.watchdog_report_paths | default([]))[-5:] | tojson }}`
+- Counts & usage: `total_nodes={{ total_node_count }}`, `planned_context_rotations={{ (inner_context.planned_context_rotations | default({})) | tojson }}`, `stateful_role_resets={{ (inner_context.stateful_role_resets | default({})) | tojson }}`, `usage={{ (inner_context.usage | default({})) | tojson }}`
+- Active or recent nodes: `{{ compact_nodes[-12:] | tojson }}`
+- Recent transcripts (last 8) & Watchdog reports (last 5): `transcripts={{ (inner_context.all_transcript_paths | default([]))[-8:] | tojson }}`, `watchdog_reports={{ wd_reports[-5:] | tojson }}`
 {% else %}
 Inner session compact summary (`O(1)`): `{{ inner_context | tojson }}`
 {% endif %}{% endif %}

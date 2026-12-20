@@ -709,6 +709,32 @@ class ExperimenterAgent(BaseAgent):
         if exploration_id and exploration_id not in self.current_usage_node_ids:
             self.current_usage_node_ids = (*self.current_usage_node_ids, exploration_id)
 
+    def handoff_state_lines(self) -> tuple[str, ...]:
+        """Summarize background tracked experiments, held resource leases, and warm unit state."""
+        # Break import cycle with experiment_leases -> experimenter.
+        from ...subflows.experiment_leases import (
+            describe_member_runs,
+            describe_member_warm_state,
+        )
+
+        team = self.workflow.experiments
+        lines: list[str] = []
+        for run in describe_member_runs(team, self):
+            note = " ".join(str(run.get("note") or "").split())[:140]
+            lines.append(
+                f"- Running experiment #{run['exploration_id']} "
+                f"(pid={run.get('pid')}, units={run.get('units')}, "
+                f"elapsed={run.get('elapsed_seconds')}s): {note}"
+            )
+        for snap in describe_member_warm_state(team, self) or ():
+            note = " ".join(str(snap.get("note") or "").split())[:100]
+            suffix = f" ({note})" if note else ""
+            lines.append(
+                f"- Warm unit {snap.get('unit')}: last=#{snap.get('last_exploration_id')}, "
+                f"age={snap.get('age_seconds')}s{suffix}"
+            )
+        return tuple(lines)
+
     def sibling_in_flight_workgroup_messages(self) -> set[str]:
         """Return external `workgroup:experimenters` message bodies currently claimed by an active peer."""
         return {

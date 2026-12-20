@@ -150,6 +150,12 @@ def apply_pi_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) ->
         if clean_session_id:
             ledger.conversation_key = f"pi:{clean_session_id}"
         return
+    if parsed.get("type") == "compaction":
+        raw_id = parsed.get("id")
+        ledger.prompt_tracker.record_compaction(
+            f"compact:{raw_id}" if isinstance(raw_id, str) and raw_id else None
+        )
+        return
     msg = parsed.get("message")
     if (
         not isinstance(msg, dict)

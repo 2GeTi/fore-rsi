@@ -31,7 +31,11 @@ from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
     MessageDeliveryMode,
 )
-from forersi.agent_runtimes.codex.app_server import CodexAppServer, CodexAppServerError
+from forersi.agent_runtimes.codex.app_server import (
+    CodexAppServer,
+    CodexAppServerError,
+    resolve_codex_auto_compact_tokens,
+)
 from forersi.agent_runtimes.codex.threads import (
     CodexThread,
     archive_member_thread,
@@ -130,6 +134,7 @@ class CodexAgentRuntime(AgentRuntime):
             agent_config.context_window_tokens,
             agent_config.auto_compact_percent,
         )
+        self.launched_auto_compact_tokens: int | None = None
         self.launched_system_prompt: str | None = None
         self.launched_directories: tuple[Path, ...] = self.accessible_directories()
         self.config_restart_pending = False
@@ -351,6 +356,8 @@ class CodexAgentRuntime(AgentRuntime):
             self.agent_config.context_window_tokens,
             self.agent_config.auto_compact_percent,
         )
+        if self.launched_context_settings != current_context:
+            self.launched_auto_compact_tokens = None
         if self.app_server is not None and (
             self.launched_max_subagents != self.agent_config.max_subagents
             or self.launched_context_settings != current_context
@@ -385,6 +392,7 @@ class CodexAgentRuntime(AgentRuntime):
             )
             self.thread = None
             self.saved_thread_id = None
+            self.launched_auto_compact_tokens = None
             if self.workspace_id is not None and (archived or not self.dormant):
                 await self.suspend_to_dormant_pane()
             return archived
@@ -613,6 +621,39 @@ class CodexAgentRuntime(AgentRuntime):
         except (OSError, sqlite3.Error, ValueError):
             return ()
 
+    def record_model_selection(self, model: object, effort: object = None) -> None:
+        """Invalidate cached `app-server` compact budget when the active Codex model changes live."""
+        prior_model = self.live_model_selection[0] if self.live_model_selection else None
+        super().record_model_selection(model, effort)
+        current_model = self.live_model_selection[0] if self.live_model_selection else None
+        if current_model != prior_model:
+            self.launched_auto_compact_tokens = None
+
+    def effective_auto_compact_tokens(self) -> int:
+        """Return Codex's effective auto-compaction token budget from `app-server` or `config.toml`."""
+        if self.launched_auto_compact_tokens is not None:
+            return self.launched_auto_compact_tokens
+        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        native: dict[str, object] = {}
+        config_file = codex_home / "config.toml"
+        if config_file.is_file():
+            with suppress(OSError, tomllib.TOMLDecodeError):
+                parsed = tomllib.loads(config_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    native = parsed
+        raw_default = native.get("model")
+        fallback_model = (
+            raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
+        )
+        active_model = self.model_selection()[0] or fallback_model
+        return resolve_codex_auto_compact_tokens(
+            native,
+            codex_home,
+            active_model,
+            context_window_tokens=self.agent_config.context_window_tokens,
+            auto_compact_percent=self.agent_config.auto_compact_percent,
+        )
+
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete native Codex threads owned by `workflow_directory` in reverse creation order."""
@@ -740,6 +781,7 @@ class CodexAgentRuntime(AgentRuntime):
             context_window_tokens=self.agent_config.context_window_tokens,
             auto_compact_percent=self.agent_config.auto_compact_percent,
         )
+        self.launched_auto_compact_tokens = server.last_auto_compact_tokens
         if existing is None:
             try:
                 thread.register(self.workflow_directory, self.get_agent_file_path(".id"))

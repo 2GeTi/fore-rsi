@@ -16,6 +16,7 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
     const selection = JSON.stringify({
       model: context.model.id,
       effort: pi.getThinkingLevel(),
+      contextWindow: context.model.contextWindow,
     });
     // Model and thinking-level events can overlap when the native picker applies both.
     pendingReport = pendingReport.then(async () => {

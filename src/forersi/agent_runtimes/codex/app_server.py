@@ -28,6 +28,7 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
 __all__ = [
     "CodexAppServer",
     "CodexAppServerError",
+    "resolve_codex_auto_compact_tokens",
 ]
 
 
@@ -103,6 +104,7 @@ class CodexAppServer:
         self.in_flight_items: dict[str, str] = {}
         self.reconciled_turns: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
+        self.last_auto_compact_tokens: int | None = None
         self.collab_running_threads: set[str] = set()
         self.known_subagent_threads: set[str] = set()
         self.settled = asyncio.Condition()
@@ -223,19 +225,26 @@ class CodexAppServer:
             native, thread_id=thread_id, requested_model=model
         )
         overrides: dict[str, Any] = {}
-        if native["model_context_window"] is None:
-            window = self.resolve_context_window(
-                native,
-                active_model,
-                target=context_window_tokens,
-            )
-            if window is not None:
-                overrides["model_context_window"] = window
+        resolved_window = resolve_codex_context_window(
+            native,
+            self.codex_home,
+            active_model,
+            target=context_window_tokens,
+        )
+        if native["model_context_window"] is None and resolved_window is not None:
+            overrides["model_context_window"] = resolved_window
         if (
             native["model_auto_compact_token_limit"] is None
             and native.get("model_post_turn_compact_threshold_percent") is None
         ):
             overrides["model_post_turn_compact_threshold_percent"] = auto_compact_percent
+        self.last_auto_compact_tokens = resolve_codex_auto_compact_tokens(
+            native,
+            self.codex_home,
+            active_model,
+            context_window_tokens=context_window_tokens,
+            auto_compact_percent=auto_compact_percent,
+        )
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
         if self.writable_roots:
@@ -745,44 +754,6 @@ class CodexAppServer:
         first = models[0] if models and isinstance(models[0], dict) else None
         return first["id"] if first and isinstance(first.get("id"), str) else None
 
-    def resolve_context_window(
-        self,
-        native: dict[str, Any],
-        active_model: str | None,
-        *,
-        target: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-    ) -> int | None:
-        """Resolve `min(target, max_capacity)` for `active_model` in Codex.
-
-        Priority order:
-            `model_catalog_json` set?
-                +-- Yes --> `min(target, entry.max_context_window or entry.context_window)` (or `None`)
-                +-- No  --> OpenAI catalog provider (`models_cache.json`)?
-                                +-- Hit  --> `min(target, entry.max_context_window or entry.context_window)`
-                                +-- Miss --> `resolve_model_context_window(active_model, target=target)`
-                                             (`None` when unrecognized so Codex keeps its native window)
-        """
-        if catalog_setting := native.get("model_catalog_json"):
-            catalog_path = Path(str(catalog_setting)).expanduser()
-            if not catalog_path.is_absolute():
-                catalog_path = self.codex_home / catalog_path
-            return catalog_context_window(catalog_path, active_model, target=target)
-
-        provider_name = native.get("model_provider")
-        provider_config = (native.get("model_providers") or {}).get(provider_name) or {}
-        uses_openai_catalog = (
-            provider_name in (None, "openai", "openai-http")
-            and not provider_config.get("base_url")
-            and not provider_config.get("model_catalog_url")
-        )
-        if uses_openai_catalog:
-            cached = catalog_context_window(
-                self.codex_home / "models_cache.json", active_model, target=target
-            )
-            if cached is not None:
-                return cached
-        return resolve_model_context_window(active_model, target=target)
-
     @staticmethod
     async def read_diagnostics(stream: asyncio.StreamReader) -> None:
         """Forward `codex app-server` stderr lines to `logger.debug` until EOF."""
@@ -824,6 +795,79 @@ async def terminate_process_tree(
         await process.wait()
         if children:
             await asyncio.to_thread(psutil.wait_procs, children, timeout=1.0)
+
+
+def resolve_codex_context_window(
+    native: dict[str, Any],
+    codex_home: Path,
+    active_model: str | None,
+    *,
+    target: int,
+) -> int | None:
+    """Resolve `min(target, max_capacity)` for `active_model` across Codex catalogs and defaults."""
+    if catalog_setting := native.get("model_catalog_json"):
+        catalog_path = Path(str(catalog_setting)).expanduser()
+        if not catalog_path.is_absolute():
+            catalog_path = codex_home / catalog_path
+        return catalog_context_window(catalog_path, active_model, target=target)
+
+    providers = native.get("model_providers")
+    provider_name = native.get("model_provider")
+    provider_config = (
+        providers.get(provider_name) if isinstance(providers, dict) and provider_name else None
+    ) or {}
+    uses_openai_catalog = (
+        provider_name in (None, "openai", "openai-http")
+        and isinstance(provider_config, dict)
+        and not provider_config.get("base_url")
+        and not provider_config.get("model_catalog_url")
+    )
+    if uses_openai_catalog:
+        cached = catalog_context_window(
+            codex_home / "models_cache.json", active_model, target=target
+        )
+        if cached is not None:
+            return cached
+    return resolve_model_context_window(active_model, target=target)
+
+
+def resolve_codex_auto_compact_tokens(
+    native: dict[str, Any],
+    codex_home: Path,
+    active_model: str | None,
+    *,
+    context_window_tokens: int,
+    auto_compact_percent: int,
+) -> int:
+    """Compute Codex's effective auto-compaction token budget from `native` config and catalogs."""
+    explicit_limit = native.get("model_auto_compact_token_limit")
+    if (
+        isinstance(explicit_limit, int)
+        and not isinstance(explicit_limit, bool)
+        and explicit_limit > 0
+    ):
+        return explicit_limit
+    explicit_window = native.get("model_context_window")
+    if (
+        isinstance(explicit_window, int)
+        and not isinstance(explicit_window, bool)
+        and explicit_window > 0
+    ):
+        window = explicit_window
+    else:
+        window = (
+            resolve_codex_context_window(
+                native, codex_home, active_model, target=context_window_tokens
+            )
+            or context_window_tokens
+        )
+    raw_pct = native.get("model_post_turn_compact_threshold_percent")
+    pct = (
+        raw_pct
+        if isinstance(raw_pct, int) and not isinstance(raw_pct, bool) and 1 <= raw_pct <= 100
+        else auto_compact_percent
+    )
+    return max(1, window * pct // 100)
 
 
 def catalog_context_window(

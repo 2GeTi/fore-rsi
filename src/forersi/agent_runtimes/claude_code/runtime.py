@@ -32,7 +32,9 @@ from forersi.agent_runtimes.base_runtime import (
     PromptStartTimeout,
 )
 from forersi.agent_runtimes.claude_code.context_window import (
+    resolve_claude_effective_compact_tokens,
     resolve_claude_launch_context,
+    same_claude_model_family,
 )
 from forersi.agent_runtimes.claude_code.record_file import (
     bind_session_transcript,
@@ -521,20 +523,29 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
         if not isinstance(event, dict):
             return
         kind = event.get("type")
+        is_root_event = not event.get("parent_tool_use_id") and not event.get("parentToolUseID")
         if kind == "system":
             if event.get("subtype") == "init":
                 async with self.changed:
                     self.accept_prompt()
                     self.awaiting_start_deadline = None
                     self.changed.notify_all()
-            if isinstance(model := event.get("model"), str) and model:
+            if is_root_event and isinstance(model := event.get("model"), str) and model:
                 self.record_model_selection(model, self.agent_config.effort)
             self.record_stream_activity(assistant_output=False)
         elif kind == "assistant":
             msg = event.get("message")
             if isinstance(msg, dict):
-                if isinstance(model := msg.get("model"), str) and model:
-                    self.record_model_selection(model, self.agent_config.effort)
+                if is_root_event and isinstance(model := msg.get("model"), str) and model:
+                    prior = self.live_model_selection[0] if self.live_model_selection else ""
+                    effective_model = (
+                        f"{model.strip()}[1m]"
+                        if "[1m]" in prior.lower()
+                        and "[1m]" not in model.lower()
+                        and same_claude_model_family(model, prior)
+                        else model
+                    )
+                    self.record_model_selection(effective_model, self.agent_config.effort)
                 content = msg.get("content")
                 saw_tool = False
                 sub_before = len(self.headless_subagent_tool_ids)
@@ -887,6 +898,22 @@ class ClaudeCodeAgentRuntime(AgentRuntime):
             self.start_ack_remaining != 0
             and (self.headless_active or self.connected)
             and await super().is_healthy()
+        )
+
+    def effective_auto_compact_tokens(self) -> int:
+        """Return Claude Code's active auto-compaction token budget across aliases and overrides."""
+        profile = (
+            Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+            .expanduser()
+            .resolve()
+        )
+        return resolve_claude_effective_compact_tokens(
+            profile,
+            Path.cwd(),
+            requested_model=self.agent_config.model,
+            live_model=self.live_model_selection[0] if self.live_model_selection else None,
+            context_window_tokens=self.agent_config.context_window_tokens,
+            auto_compact_percent=self.agent_config.auto_compact_percent,
         )
 
     def native_session_id(self) -> str | None:

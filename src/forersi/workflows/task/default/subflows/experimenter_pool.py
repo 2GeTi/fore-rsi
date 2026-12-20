@@ -888,6 +888,7 @@ class ExperimenterPoolBase:
                     if self.pending_team_revision is None:
                         self.team_recovery_not_before = 0.0
                     self.member_retry_not_before.pop(member, None)
+                    await subflow.maybe_rotate_settled_experimenter(member)
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(subflow, member, error)
         except AgentTransientTurnError as error:

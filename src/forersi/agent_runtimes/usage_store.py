@@ -105,6 +105,7 @@ class PromptTokenTrace:
     peak_prompt_tokens: int = 0
     compaction_events: int = 0
     conversation_key: str = ""
+    root_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +131,7 @@ class PromptTracker:
         self.active_call_id: object | None = None
         self.active_prompt_tokens: int = 0
         self.seen_call_ids: set[object] = set()
+        self.explicit_compaction_pending: bool = False
 
     def record_call(self, call_id: object, prompt_tokens: int) -> None:
         """Record one API call's prompt size; repeated streaming chunks for `call_id` update in place."""
@@ -137,15 +139,34 @@ class PromptTracker:
             return
         if self.active_call_id is not None and call_id == self.active_call_id:
             self.active_prompt_tokens = prompt_tokens
+            self.explicit_compaction_pending = False
             return
         if call_id in self.seen_call_ids:
             return
+        self.explicit_compaction_pending = False
         if self.active_call_id is not None:
             self.commit_active()
         self.active_call_id = call_id
         self.active_prompt_tokens = prompt_tokens
         self.seen_call_ids.add(call_id)
         self.call_count += 1
+
+    def record_compaction(self, event_id: object | None = None) -> None:
+        """Record an explicit transcript compaction marker and clear pre-compaction watermarks."""
+        if event_id is not None:
+            if event_id in self.seen_call_ids:
+                return
+            self.seen_call_ids.add(event_id)
+        if self.explicit_compaction_pending:
+            return
+        compactions_before = self.committed_compactions
+        self.commit_active()
+        if self.committed_compactions == compactions_before:
+            self.committed_compactions += 1
+        self.committed_peak = 0
+        self.active_call_id = None
+        self.active_prompt_tokens = 0
+        self.explicit_compaction_pending = True
 
     def commit_active(self) -> None:
         """Fold `active_prompt_tokens` into `(committed_peak, committed_compactions)`."""
@@ -160,7 +181,9 @@ class PromptTracker:
         elif prompt > self.committed_peak:
             self.committed_peak = prompt
 
-    def snapshot(self, *, conversation_key: str = "") -> PromptTokenTrace:
+    def snapshot(
+        self, *, conversation_key: str = "", root_model: str | None = None
+    ) -> PromptTokenTrace:
         """Return an immutable `PromptTokenTrace` reflecting all recorded calls including the active one."""
         peak = self.committed_peak
         compactions = self.committed_compactions
@@ -179,6 +202,7 @@ class PromptTracker:
             peak_prompt_tokens=max(0, peak),
             compaction_events=compactions,
             conversation_key=conversation_key,
+            root_model=root_model,
         )
 
     def clone(self) -> PromptTracker:
@@ -190,6 +214,7 @@ class PromptTracker:
         copied.active_call_id = self.active_call_id
         copied.active_prompt_tokens = self.active_prompt_tokens
         copied.seen_call_ids = set(self.seen_call_ids)
+        copied.explicit_compaction_pending = self.explicit_compaction_pending
         return copied
 
 
@@ -413,7 +438,10 @@ def build_normalized_call_usage(
     total_tokens = clamped_input + clamped_cache_read + clamped_cache_write + clamped_output
     if total_tokens == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
         return None
-    clean_model = model.strip() if model and model.strip() else None
+    raw_model = model.strip() if model and model.strip() else None
+    clean_model = (
+        None if raw_model and raw_model.startswith("<") and raw_model.endswith(">") else raw_model
+    )
     label = clean_model or f"{harness}:default"
     cost, is_priced = estimate_call_cost(
         clean_model,
@@ -554,6 +582,7 @@ class IncrementalFileLedger:
         output_tokens: int,
         provider_cost_usd: float | None = None,
         prompt_tokens: int = 0,
+        track_root_model: bool = True,
     ) -> None:
         """Insert or replace one streaming API call in O(1), adjusting per-model totals in place."""
         if prompt_tokens > 0:
@@ -570,6 +599,12 @@ class IncrementalFileLedger:
         )
         if built is None:
             return
+        if (
+            track_root_model
+            and (clean_model := (model.strip() if model and model.strip() else None))
+            and not (clean_model.startswith("<") and clean_model.endswith(">"))
+        ):
+            self.current_model = clean_model
         prior = self.calls_by_key.get(call_key)
         if prior == built:
             return
@@ -618,6 +653,10 @@ class IncrementalFileLedger:
         )
         if built is None:
             return
+        if (clean_model := (model.strip() if model and model.strip() else None)) and not (
+            clean_model.startswith("<") and clean_model.endswith(">")
+        ):
+            self.current_model = clean_model
         label, call_usage = built
         if label not in self.by_model:
             self.model_order.append(label)
@@ -641,7 +680,10 @@ class IncrementalFileLedger:
         return FileUsageSnapshot(
             by_model=dict(self.by_model),
             model_order=tuple(self.model_order),
-            prompt_trace=self.prompt_tracker.snapshot(conversation_key=self.conversation_key),
+            prompt_trace=self.prompt_tracker.snapshot(
+                conversation_key=self.conversation_key,
+                root_model=self.current_model,
+            ),
             subagent_ids=tuple(self.subagent_ids),
             current_model=self.current_model,
             seen_events=self.frozen_seen_events,

@@ -317,7 +317,11 @@ def collect_single_codex_member(
         if (
             active_thread_id
             and active_thread_id in rollout.name
-            and (snap.prompt_trace.latest_prompt_tokens > 0 or active_prompt_trace is None)
+            and (
+                snap.prompt_trace.call_count > 0
+                or snap.prompt_trace.compaction_events > 0
+                or active_prompt_trace is None
+            )
         ):
             active_prompt_trace = replace(
                 snap.prompt_trace,
@@ -396,7 +400,7 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
             pricing_overrides={},
             apply_record=apply_codex_record,
         )
-        if snap.prompt_trace.latest_prompt_tokens > 0:
+        if snap.prompt_trace.call_count > 0 or snap.prompt_trace.compaction_events > 0:
             latest = snap.prompt_trace.latest_prompt_tokens
     return max(0, latest)
 
@@ -419,6 +423,12 @@ def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
 def apply_codex_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
     """Fold one Codex rollout JSONL row into `ledger` in O(1)."""
     rec_type, payload = parsed.get("type"), parsed.get("payload")
+    payload_type = payload.get("type") if isinstance(payload, dict) else None
+    if rec_type in ("compacted", "context_compacted") or (
+        rec_type == "event_msg" and payload_type in ("compacted", "context_compacted")
+    ):
+        ledger.prompt_tracker.record_compaction()
+        return
     if not isinstance(payload, dict):
         return
     if rec_type == "session_meta":

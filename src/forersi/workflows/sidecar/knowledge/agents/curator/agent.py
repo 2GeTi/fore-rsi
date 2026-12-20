@@ -37,10 +37,11 @@ __all__ = ["CuratorAgent"]
 class CuratorAgent(BaseAgent):
     """Stateful knowledge architect and primary-source researcher in `SidecarKnowledgeWorkflow`.
 
-    `Curator` maintains one continuous auto-compacted conversation across `#0` inventory, thematic
-    primary-source research (external repositories, PRs, papers, and `--reference` session records),
-    and iterative `knowledge_base/` consolidation (`add` / `upgrade & merge` / `prune`) under
-    `workspaces/<id>-<slug>/knowledge_base/` before independent blind `Checker` verification:
+    `Curator` keeps a continuous conversation across `#0` inventory, thematic primary-source
+    research (external repositories, PRs, papers, and `--reference` session records), and iterative
+    `knowledge_base/` consolidation (`add` / `upgrade & merge` / `prune`) under
+    `workspaces/<id>-<slug>/knowledge_base/` (rotating cleanly via an on-disk handoff card only at
+    settled cycle boundaries on accumulated degradation) before independent blind `Checker` verification:
 
         `#0` snapshot formal target or cold-start `knowledge_base/` (`create_knowledge_batch`)
             --> branch thematic batch `workspaces/<id>-<slug>/knowledge_base/`

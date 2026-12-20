@@ -37281,8 +37281,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
     """Verify incremental usage/mirroring, compaction/overflow recovery, decoupled brief, chart cache, bounded reports, pool & monitor."""
     import re
     import sqlite3
-    from collections import deque
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import suppress
     from dataclasses import replace
@@ -37353,7 +37352,6 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
     from forersi.workflow_runtimes.task import (
         Task,
     )
-    from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
     from forersi.workflow_runtimes.workgroup import Workgroup
 
     with TemporaryDirectory(prefix="forersi-runtime-scaling-") as tmp_root_str:
@@ -37363,6 +37361,18 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         session_u = tmp_root / "usage-session"
         harnesses_u = session_u / "runtime" / "harnesses"
 
+        def pi_row(cid: str, inp: int, out: int, model: str = "tier-model") -> str:
+            return json.dumps(
+                {
+                    "id": cid,
+                    "message": {
+                        "role": "assistant",
+                        "model": model,
+                        "usage": {"input": inp, "cacheRead": 0, "cacheWrite": 0, "output": out},
+                    },
+                }
+            )
+
         # 1a. Pi: intra-step compaction (120K -> 25K -> 95K, avg 80K!) + tiered pricing + append-only growth.
         pi_stem = encode_member_stem("explorers", "explorer-1")
         pi_dir = harnesses_u / "pi" / pi_stem
@@ -37370,36 +37380,9 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         pi_log = pi_dir / "session.jsonl"
         pi_lines = [
             json.dumps({"type": "session", "id": "pi-sess-1"}),
-            json.dumps(
-                {
-                    "id": "call-1",
-                    "message": {
-                        "role": "assistant",
-                        "model": "tier-model",
-                        "usage": {"input": 120_000, "cacheRead": 0, "cacheWrite": 0, "output": 500},
-                    },
-                }
-            ),
-            json.dumps(
-                {
-                    "id": "call-2",
-                    "message": {
-                        "role": "assistant",
-                        "model": "tier-model",
-                        "usage": {"input": 25_000, "cacheRead": 0, "cacheWrite": 0, "output": 400},
-                    },
-                }
-            ),
-            json.dumps(
-                {
-                    "id": "call-3",
-                    "message": {
-                        "role": "assistant",
-                        "model": "tier-model",
-                        "usage": {"input": 95_000, "cacheRead": 0, "cacheWrite": 0, "output": 300},
-                    },
-                }
-            ),
+            pi_row("call-1", 120_000, 500),
+            pi_row("call-2", 25_000, 400),
+            pi_row("call-3", 95_000, 300),
         ]
         pi_log.write_text("\n".join(pi_lines) + "\n", encoding="utf-8")
         tiered_pricing = {
@@ -37444,42 +37427,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             )
         # Append streaming update to `call-3` + a new `call-4` and confirm incremental delta updates exact totals.
         with pi_log.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {
-                        "id": "call-3",
-                        "message": {
-                            "role": "assistant",
-                            "model": "tier-model",
-                            "usage": {
-                                "input": 95_000,
-                                "cacheRead": 0,
-                                "cacheWrite": 0,
-                                "output": 600,
-                            },
-                        },
-                    }
-                )
-                + "\n"
-            )
-            fh.write(
-                json.dumps(
-                    {
-                        "id": "call-4",
-                        "message": {
-                            "role": "assistant",
-                            "model": "tier-model",
-                            "usage": {
-                                "input": 100_000,
-                                "cacheRead": 0,
-                                "cacheWrite": 0,
-                                "output": 200,
-                            },
-                        },
-                    }
-                )
-                + "\n"
-            )
+            fh.write(pi_row("call-3", 95_000, 600) + "\n" + pi_row("call-4", 100_000, 200) + "\n")
         pi_member_after = collect_single_member_usage(
             session_u,
             workgroup="explorers",
@@ -37506,59 +37454,30 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             claude_dir / f"{claude_stem}.session",
             json.dumps({"id": conv_uuid}) + "\n",
         )
-        write_private_text(
-            claude_proj / f"{conv_uuid}.jsonl",
-            "\n".join(
-                [
-                    json.dumps(
-                        {
-                            "message": {
-                                "id": "msg-1",
-                                "model": "claude-sonnet-4-6",
-                                "usage": {
-                                    "input_tokens": 20_000,
-                                    "cache_read_input_tokens": 70_000,
-                                    "cache_creation_input_tokens": 0,
-                                    "output_tokens": 500,
-                                },
-                            }
-                        }
-                    ),
-                    json.dumps(
-                        {
-                            "message": {
-                                "id": "msg-1",
-                                "model": "claude-sonnet-4-6",
-                                "usage": {
-                                    "input_tokens": 20_000,
-                                    "cache_read_input_tokens": 70_000,
-                                    "cache_creation_input_tokens": 0,
-                                    "output_tokens": 900,
-                                },
-                            }
-                        }
-                    ),
-                ]
-            )
-            + "\n",
-        )
-        write_private_text(
-            claude_proj / conv_uuid / "subagents" / "sub-1.jsonl",
-            json.dumps(
+
+        def claude_row(mid: str, inp: int, cache_r: int, out: int) -> str:
+            return json.dumps(
                 {
                     "message": {
-                        "id": "sub-msg-1",
+                        "id": mid,
                         "model": "claude-sonnet-4-6",
                         "usage": {
-                            "input_tokens": 4_000,
-                            "cache_read_input_tokens": 0,
+                            "input_tokens": inp,
+                            "cache_read_input_tokens": cache_r,
                             "cache_creation_input_tokens": 0,
-                            "output_tokens": 100,
+                            "output_tokens": out,
                         },
                     }
                 }
             )
-            + "\n",
+
+        write_private_text(
+            claude_proj / f"{conv_uuid}.jsonl",
+            f"{claude_row('msg-1', 20_000, 70_000, 500)}\n{claude_row('msg-1', 20_000, 70_000, 900)}\n",
+        )
+        write_private_text(
+            claude_proj / conv_uuid / "subagents" / "sub-1.jsonl",
+            claude_row("sub-msg-1", 4_000, 0, 100) + "\n",
         )
         claude_member = collect_single_member_usage(
             session_u, workgroup="explorers", agent="explorer-c", harness="claude"
@@ -37812,48 +37731,34 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             / "logs"
             / "transcript.jsonl"
         )
-        write_private_text(
-            agy_root_log,
-            "\n".join(
-                [
-                    json.dumps(
-                        {
-                            "type": "PLANNER_RESPONSE",
-                            "step_index": 1,
-                            "created_at": "t1",
-                            "model": "gemini-2.5-pro",
-                            "input_tokens": 80_000,
-                            "cache_read_tokens": 0,
-                            "cache_write_tokens": 0,
-                            "output_tokens": 300,
-                        }
-                    ),
-                    json.dumps(
-                        {
-                            "type": "GENERIC",
-                            "content": f'Created the following subagent: {{"conversationId": "{agy_sub_cid}"}}',
-                        }
-                    ),
-                ]
-            )
-            + "\n",
-        )
-        write_private_text(
-            agy_sub_log,
-            json.dumps(
+
+        def agy_row(ts: str, inp: int, out: int) -> str:
+            return json.dumps(
                 {
                     "type": "PLANNER_RESPONSE",
                     "step_index": 1,
-                    "created_at": "t2",
+                    "created_at": ts,
                     "model": "gemini-2.5-pro",
-                    "input_tokens": 5_000,
+                    "input_tokens": inp,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
-                    "output_tokens": 100,
+                    "output_tokens": out,
+                }
+            )
+
+        write_private_text(
+            agy_root_log,
+            agy_row("t1", 80_000, 300)
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "GENERIC",
+                    "content": f'Created the following subagent: {{"conversationId": "{agy_sub_cid}"}}',
                 }
             )
             + "\n",
         )
+        write_private_text(agy_sub_log, agy_row("t2", 5_000, 100) + "\n")
         agy_custom_pricing = {"gemini-2.5-pro": ModelPricing(input=2.0, output=8.0)}
         agy_pricing_sig = tuple(sorted(agy_custom_pricing.items()))
         if discover_agy_descendant_ids(
@@ -37911,20 +37816,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         # Verify atomic inode-swap on a cached transcript never mixes old and new ledger counts.
         swap_log = tmp_root / "swap-transcript.jsonl"
         swap_tmp = tmp_root / "swap-transcript.new.jsonl"
-        swap_log.write_text(
-            json.dumps(
-                {
-                    "id": "swap-1",
-                    "message": {
-                        "role": "assistant",
-                        "model": "tier-model",
-                        "usage": {"input": 1000, "cacheRead": 0, "cacheWrite": 0, "output": 10},
-                    },
-                }
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        swap_log.write_text(pi_row("swap-1", 1000, 10) + "\n", encoding="utf-8")
         from forersi.agent_runtimes.pi.usage import apply_pi_record
         from forersi.agent_runtimes.usage_store import update_incremental_jsonl_ledger
 
@@ -37936,28 +37828,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             apply_record=apply_pi_record,
         )
         swap_tmp.write_text(
-            json.dumps(
-                {
-                    "id": "swap-2",
-                    "message": {
-                        "role": "assistant",
-                        "model": "tier-model",
-                        "usage": {"input": 5000, "cacheRead": 0, "cacheWrite": 0, "output": 50},
-                    },
-                }
-            )
-            + "\n"
-            + json.dumps(
-                {
-                    "id": "swap-3",
-                    "message": {
-                        "role": "assistant",
-                        "model": "tier-model",
-                        "usage": {"input": 2000, "cacheRead": 0, "cacheWrite": 0, "output": 20},
-                    },
-                }
-            )
-            + "\n",
+            f"{pi_row('swap-2', 5000, 50)}\n{pi_row('swap-3', 2000, 20)}\n",
             encoding="utf-8",
         )
         os.replace(swap_tmp, swap_log)
@@ -37980,26 +37851,14 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         class OverflowTestRuntime(AgentRuntime):
             harness_name = "pi"
 
-            def __init__(self, wf_dir: Path, wg: str, name: str) -> None:
-                self.agent_config = AgentConfig(harness="pi", model="fake-model")
-                self.workflow_directory = wf_dir
-                self.workgroup_name = wg
-                self.agent_name = name
-                self.tools = ()
-                self.is_entry_pane = False
-                self.closed = False
-                self.dormant = False
-                self.config_restart_pending = False
-                self.last_prompt_accepted = True
-                self.queue = deque()
-                self.steers = deque()
-                self.pending_delivery = None
-                self.step_completed = False
-                self.failure = None
-                self.on_model_selection_changed = None
-                self.on_auth_required_changed = None
-                self.on_entry_pane_activated = None
-                self.ephemeral_subagent_count = None
+            def __init__(self, wf_dir: Path, wg: str, name: str, host: ToolMcpHost) -> None:
+                super().__init__(
+                    AgentConfig(harness="pi", model="fake-model"),
+                    wf_dir,
+                    workgroup_name=wg,
+                    agent_name=name,
+                    tool_mcp_host=host,
+                )
                 self.sent_messages: list[str] = []
                 self.fail_errors: list[Exception] = []
                 self.resets = 0
@@ -38009,6 +37868,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
                 pass
 
             async def stop_agent_runtime(self, *, fast: bool = False) -> None:
+                _ = fast
                 self.closed = True
 
             async def send_message(
@@ -38032,6 +37892,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
                 return True
 
             async def reconnect(self, *, initial_state: str = "ready") -> bool:
+                _ = initial_state
                 return True
 
             async def reset_conversation(self) -> bool:
@@ -38041,40 +37902,8 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             def has_saved_conversation(self) -> bool:
                 return True
 
-            async def wait_for_operator_turn(self) -> None:
-                pass
-
-            def reset_step_completion(self) -> None:
-                pass
-
-            async def settle_lingering_completed_turn(self) -> None:
-                pass
-
-            def drain_unconsumed_steers(self) -> list[str]:
-                return []
-
-            async def publish_agent_state_to_pane(self, state: str) -> None:
-                pass
-
-            def model_selection(self) -> tuple[str | None, str | None]:
-                return ("fake-model", None)
-
-            def conversation_files(self) -> tuple[Path, ...]:
-                return ()
-
-            def native_session_id(self) -> str | None:
-                return None
-
-            def native_active_subagents(self) -> int:
-                return 0
-
-            def set_extra_directories(self, extra_directories: Sequence[Path]) -> None:
-                pass
-
-            def refresh_agent_config(self) -> None:
-                pass
-
             def build_launch_command(self, *args: object, **kwargs: object) -> list[str]:
+                _ = (args, kwargs)
                 return ["fake"]
 
             @classmethod
@@ -38082,12 +37911,10 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
                 return Path("fake")
 
             @classmethod
-            async def ensure_authenticated(cls, executable: Path) -> None:
-                pass
-
-            @classmethod
-            async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
-                pass
+            async def ensure_authenticated(
+                cls, executable: Path, *, model: str | None = None
+            ) -> None:
+                _ = (executable, model)
 
         class MinimalWorkflow(BaseWorkflow):
             workflow_name = "runtime-scaling-test"
@@ -38111,7 +37938,7 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         wf = MinimalWorkflow(WorkflowConfig(workflow_name="runtime-scaling-test"), wf_session)
         wg = wf.workgroups.ensure("explorers")
         agent = MinimalAgent("explorer-1", wg, AgentConfig(harness="pi"), workflow=wf)
-        fake_rt = OverflowTestRuntime(wf_session, "explorers", "explorer-1")
+        fake_rt = OverflowTestRuntime(wf_session, "explorers", "explorer-1", wf.tool_mcp_host)
         agent.agent_runtime = fake_rt  # type: ignore[assignment]
         wg.agents["explorer-1"] = agent
 
@@ -38194,15 +38021,6 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         ):
             raise AssertionError(
                 f"Expected workflow-neutral BaseAgent compaction re-anchor note, got:\n{first_sent}"
-            )
-        # Verify ResumableCycleSession compatibility: pre-consuming clears flag -> no duplicate note.
-        agent.compaction_detected_since_last_step = True
-        if not agent.consume_compaction_notice():
-            raise AssertionError("Expected `consume_compaction_notice` to return True.")
-        await agent.send_message("Cycle step already anchored.")
-        if "[Context compacted]" in fake_rt.sent_messages[-1]:
-            raise AssertionError(
-                "Expected pre-consumed compaction notice not to duplicate re-anchor."
             )
 
         # 2d. Verify `AgentContextOverflowError` auto-rotation recovery in submission & unstructured turns.
@@ -38330,17 +38148,9 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
                 raise AssertionError(
                     f"Escaped inbox payload exceeded 8192B: {len(bounded_escaped.encode('utf-8'))}B"
                 )
-        # Verify rollback (`restore_dispatched_inbox`) and `snapshot_pending_inboxes` preserve coalescing & cap.
+        # Verify `snapshot_pending_inboxes` coalesces saved and live notices.
         agent.inbox.clear()
-        agent.last_dispatched_inbox = [
-            {"sender": "workflow", "message": "Old frontier", "coalesce_key": "frontier"},
-        ]
         agent.add_to_inbox("New frontier", sender="workflow", coalesce_key="frontier")
-        agent.restore_dispatched_inbox()
-        if len(agent.inbox) != 1 or agent.inbox[0]["message"] != "New frontier":
-            raise AssertionError(
-                f"Expected restore_dispatched_inbox to keep newer coalesced notice: {agent.inbox!r}"
-            )
         wg.stash_saved_inbox(
             "explorer-1",
             [{"sender": "workflow", "message": "Stale saved frontier", "coalesce_key": "frontier"}],
@@ -38353,20 +38163,35 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         wg.saved_inboxes.clear()
         agent.inbox.clear()
 
-        # 3. Decoupled `frontier_brief_lock` and role-scoped compaction re-anchor hook in `TaskPoolWorkflow`.
-        class DummyTaskPoolWorkflow(TaskPoolWorkflow):
-            workflow_name = "runtime-scaling-pool"
-
-            async def run_workflow(self, workspace_id: str) -> None:
-                return None
+        # 3. Decoupled `frontier_brief_lock`, `TaskDefaultWorkflow` re-anchor priority, and clean-boundary rotation.
+        from forersi.workflow_runtimes.context_handoff import (
+            MAX_HANDOFF_CARD_BYTES,
+            render_context_handoff_card,
+        )
+        from forersi.workflow_runtimes.session_monitor import build_monitored_session_context
+        from forersi.workflow_runtimes.task_pool_workflow import append_decision_ledger_entry
+        from forersi.workflows.task.default.agents.experimenter.agent import ExperimenterAgent
+        from forersi.workflows.task.default.agents.explorer.agent import ExplorerAgent
+        from forersi.workflows.task.default.checkpoint import (
+            DeferredPublicationCheckpoint,
+            InterruptedRunCheckpoint,
+        )
+        from forersi.workflows.task.default.subflows.experiment_subflow import ExperimentSubflow
+        from forersi.workflows.task.default.subflows.experiment_tracking import (
+            ExperimentEntry,
+            UnitWarmState,
+        )
+        from forersi.workflows.task.default.subflows.exploration_subflow import ExplorationSubflow
+        from forersi.workflows.task.default.subflows.explorer_pool import ExplorerSlot
+        from forersi.workflows.task.default.workflow import TaskDefaultWorkflow
 
         tp_session = tmp_root / "task-pool-sess"
-        tp_wf = DummyTaskPoolWorkflow(
-            WorkflowConfig(workflow_name="runtime-scaling-pool"), tp_session
-        )
+        tp_wf = TaskDefaultWorkflow(WorkflowConfig(workflow_name="task-default"), tp_session)
         tp_wf.task.publish_task(build_minimal_sidecar_submission("Maximize throughput", {}))
         tp_wf.exploration_pool.add(
-            ExplorationItem(name="Baseline", description="Base", status="mature"),
+            ExplorationItem(
+                name="Baseline", description="Base", status="mature", explorer_name="explorer-1"
+            ),
             task_revision_number=1,
         )
         tp_wf.report_publisher_active = True
@@ -38397,43 +38222,675 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
         finally:
             release_lock.set()
             await holder
-        # Verify `request_report_refresh` & `ensure_fresh_report` advance past initial `report_flushed_seq == 1`.
         tp_wf.report_dirty_seq = 0
         tp_wf.report_flushed_seq = 1
         tp_wf.request_report_refresh()
         if tp_wf.report_dirty_seq <= tp_wf.report_flushed_seq:
-            raise AssertionError(
-                f"Expected request_report_refresh to advance report_dirty_seq past report_flushed_seq: dirty={tp_wf.report_dirty_seq}, flushed={tp_wf.report_flushed_seq}"
-            )
-        # Verify TaskPoolWorkflow supplies session reference files for Explorers, never for blind Checkers.
+            raise AssertionError("Expected request_report_refresh to advance report_dirty_seq.")
+        for idx in range(6):
+            write_private_text(tp_session / "shared" / f"a_doc_{idx}.md", "# Doc\n")
         write_private_text(tp_session / "shared" / "operator_intent.md", "Keep latency low.\n")
         write_private_text(tp_session / "shared" / "target_profile.md", "# Target profile\n")
+        write_private_text(tp_session / "shared" / "experiment_runbook.md", "# Runbook\n")
         write_private_text(
             tp_session / "runtime" / "workflow" / "cycle_state_card.md", "# Author state card\n"
         )
         tp_wg = tp_wf.workgroups.ensure("explorers")
-        tp_explorer = MinimalAgent("explorer-1", tp_wg, AgentConfig(harness="pi"), workflow=tp_wf)
+        tp_explorer = ExplorerAgent("explorer-1", tp_wg, AgentConfig(harness="pi"), workflow=tp_wf)
         tp_checker = BlindCheckerAgent(
             "checker-1", tp_wg, AgentConfig(harness="pi"), workflow=tp_wf
         )
-        explorer_note = tp_explorer.build_compaction_reanchor_note(reason="compaction")
-        checker_note = tp_checker.build_compaction_reanchor_note(reason="compaction")
+        explorer_note = tp_explorer.build_compaction_reanchor_note()
+        checker_note = tp_checker.build_compaction_reanchor_note()
         if (
             "Session reference files on disk:" not in explorer_note
-            or "Primary truth files" in explorer_note
             or "operator_intent.md" not in explorer_note
             or "target_profile.md" not in explorer_note
+            or "experiment_runbook.md" not in explorer_note
             or "frontier_brief.md" not in explorer_note
             or "cycle_state_card.md" in explorer_note
             or tp_checker.compaction_reanchor_paths() != ()
             or "frontier_brief.md" in checker_note
-            or "cycle_state_card.md" in checker_note
             or "operator_intent.md" in checker_note
-            or "Primary truth files" in checker_note
         ):
             raise AssertionError(
-                f"Unexpected TaskPoolWorkflow/Checker re-anchor notes:\nexplorer={explorer_note}\nchecker={checker_note}"
+                f"Unexpected TaskDefaultWorkflow/Checker re-anchor notes:\n{explorer_note}\n{checker_note}"
             )
+
+        from forersi import HandoffSection
+        from forersi.agent_runtimes.claude_code.context_window import resolve_claude_launch_context
+        from forersi.agent_runtimes.pi.runtime import PiAgentRuntime
+        from forersi.workflow_runtimes.pool_handoff import extract_recent_operator_intent_lines
+        from forersi.workflow_runtimes.task_pool_workflow import record_task_submission_intent
+        from forersi.workflows.sidecar.watchdog.workflow import SidecarWatchdogWorkflow
+
+        if HandoffSection is None:
+            raise AssertionError("Expected top-level `forersi.HandoffSection` export.")
+
+        fake_claude_dir = tmp_root / "claude-cfg"
+        fake_claude_dir.mkdir(parents=True, exist_ok=True)
+        fake_codex_dir = tmp_root / "codex-cfg"
+        fake_codex_dir.mkdir(parents=True, exist_ok=True)
+        write_private_text(
+            fake_codex_dir / "models_cache.json",
+            json.dumps({"models": [{"slug": "gpt-5.4", "max_context_window": 272_000}]}),
+        )
+        prev_env = {
+            k: os.environ.get(k)
+            for k in (
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_MODEL",
+                "CLAUDE_CONFIG_DIR",
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+                "CODEX_HOME",
+                "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+            )
+        }
+        try:
+            for clear_k in (
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_MODEL",
+            ):
+                os.environ.pop(clear_k, None)
+            os.environ["CLAUDE_CONFIG_DIR"] = str(fake_claude_dir)
+            os.environ["CODEX_HOME"] = str(fake_codex_dir)
+            os.environ["ANTHROPIC_API_KEY"] = "sk-test-only"
+            claude_api_default = ClaudeCodeAgentRuntime(
+                AgentConfig(harness="claude", model=None),
+                tp_session,
+                workgroup_name="explorers",
+                agent_name="c-api-def",
+                tool_mcp_host=tp_wf.tool_mcp_host,
+            )
+            claude_api_default.record_model_selection("claude-sonnet-4-6")
+            if claude_api_default.effective_auto_compact_tokens() != 160_000:
+                raise AssertionError(
+                    f"API-key unset model must stay 160K, got {claude_api_default.effective_auto_compact_tokens()}"
+                )
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            pi_rt = PiAgentRuntime(
+                AgentConfig(harness="pi", model="openai-codex/gpt-5.4"),
+                tp_session,
+                workgroup_name="explorers",
+                agent_name="pi-oauth",
+                tool_mcp_host=tp_wf.tool_mcp_host,
+            )
+            claude_alias = ClaudeCodeAgentRuntime(
+                AgentConfig(harness="claude", model="sonnet"),
+                tp_session,
+                workgroup_name="explorers",
+                agent_name="c-alias",
+                tool_mcp_host=tp_wf.tool_mcp_host,
+            )
+            write_private_text(
+                fake_claude_dir / ".claude.json",
+                json.dumps({"oauthAccount": {"organizationType": "claude_max"}}),
+            )
+            max_opus_sel, max_opus_win, _ = resolve_claude_launch_context(
+                fake_claude_dir, tp_session, requested_model="opus", resuming_in_place=False
+            )
+            _, max_def_win, _ = resolve_claude_launch_context(
+                fake_claude_dir, tp_session, requested_model="default", resuming_in_place=False
+            )
+            claude_max_default = ClaudeCodeAgentRuntime(
+                AgentConfig(harness="claude", model="default"),
+                tp_session,
+                workgroup_name="explorers",
+                agent_name="c-max-def",
+                tool_mcp_host=tp_wf.tool_mcp_host,
+            )
+            claude_max_opus = ClaudeCodeAgentRuntime(
+                AgentConfig(harness="claude", model="opus"),
+                tp_session,
+                workgroup_name="explorers",
+                agent_name="c-max",
+                tool_mcp_host=tp_wf.tool_mcp_host,
+            )
+            codex_rt = CodexAgentRuntime(
+                AgentConfig(harness="codex", model="gpt-5.4"),
+                tp_session,
+                workgroup_name="explorers",
+                agent_name="cx-oauth",
+                tool_mcp_host=tp_wf.tool_mcp_host,
+            )
+            codex_rt.launched_auto_compact_tokens = 217_600
+            os.environ["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = "180000"
+            agy_rt = AntigravityAgentRuntime(
+                AgentConfig(harness="antigravity", model="gemini-2.5-pro"),
+                tp_session,
+                workgroup_name="explorers",
+                agent_name="agy-ov",
+                tool_mcp_host=tp_wf.tool_mcp_host,
+            )
+            if (
+                pi_rt.effective_auto_compact_tokens() != 217_600
+                or claude_alias.effective_auto_compact_tokens() != 160_000
+                or max_opus_sel != "opus[1m]"
+                or max_opus_win != 500_000
+                or max_def_win is not None
+                or claude_max_default.effective_auto_compact_tokens() != 800_000
+                or claude_max_opus.effective_auto_compact_tokens() != 400_000
+                or codex_rt.effective_auto_compact_tokens() != 217_600
+                or agy_rt.effective_auto_compact_tokens() != 180_000
+            ):
+                raise AssertionError("Cross-harness effective_auto_compact_tokens mismatch.")
+            pi_rt.record_model_selection("anthropic/claude-sonnet-4-6")
+            pi_rt.live_context_window_tokens = 200_000
+            claude_max_opus.record_model_selection("claude-haiku-4-5")
+            codex_rt.record_model_selection("gpt-5.3-codex-spark")
+            if (
+                pi_rt.effective_auto_compact_tokens() != 160_000
+                or claude_max_opus.effective_auto_compact_tokens() != 160_000
+                or codex_rt.effective_auto_compact_tokens() != 102_400
+            ):
+                raise AssertionError("Live /model switch failed to update compact budgets.")
+            os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "240000"
+            os.environ["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = "75"
+            if claude_alias.effective_auto_compact_tokens() != 180_000:
+                raise AssertionError("Claude env compact overrides ignored.")
+        finally:
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        prev_rev = tp_wf.task.current_task
+        rev2 = tp_wf.task.publish_task(
+            build_minimal_sidecar_submission("Maximize throughput", {}).model_copy(
+                update={"task_comments": ["Keep VRAM <= 16GB", "Pin CUDA graphs"]}
+            )
+        )
+        record_task_submission_intent(tp_session, prev_rev, rev2)
+        intent_bullets = extract_recent_operator_intent_lines(
+            tp_session / "shared" / "operator_intent.md"
+        )
+        if not any(
+            "Keep VRAM <= 16GB" in line and "Pin CUDA graphs" in line for line in intent_bullets
+        ):
+            raise AssertionError(f"Mid-run task_comments dropped from handoff: {intent_bullets!r}")
+
+        wd_dir = tp_session / "subworkflows" / "sidecar-watchdog"
+        for idx in range(6):
+            write_private_text(wd_dir / "shared" / f"a_wd_{idx}.md", "# WD\n")
+        write_private_text(wd_dir / "runtime" / "workflow" / "cycle_state_card.md", "# Card\n")
+        wd_wf = SidecarWatchdogWorkflow(WorkflowConfig(workflow_name="sidecar-watchdog"), wd_dir)
+        wd_wf.attached_parent = tp_wf
+        wd_note = MinimalAgent(
+            "auditor-1", wd_wf.workgroups.ensure("lead"), AgentConfig(harness="pi"), workflow=wd_wf
+        ).build_compaction_reanchor_note()
+        if (
+            "cycle_state_card.md" not in wd_note
+            or "task-pool-sess/shared/operator_intent.md" not in wd_note
+        ):
+            raise AssertionError(f"Watchdog 1KB compaction note evicted priority files:\n{wd_note}")
+
+        cjk_card = render_context_handoff_card(
+            "[Context rotated]",
+            [
+                ("中文标题", ["首行超长" * 200, *["后续条目" * 80 for _ in range(30)]]),
+                (
+                    "Cycle State",
+                    [
+                        "## Active Cycle",
+                        "- Cycle #4: inspecting inner run",
+                        *["- x" * 60 for _ in range(25)],
+                    ],
+                ),
+            ],
+            [tp_session / "shared" / "operator_intent.md"],
+        )
+        tight_card = render_context_handoff_card(
+            "[Context rotated]",
+            [(f"Section Title {i} " * 4, [f"- line {i}"]) for i in range(15)],
+            [tp_session / "shared" / "operator_intent.md"],
+            max_bytes=512,
+        )
+        if (
+            len(cjk_card.encode("utf-8")) > MAX_HANDOFF_CARD_BYTES
+            or "Session reference files on disk:" not in cjk_card
+            or "- Cycle #4: inspecting inner run" not in cjk_card
+            or len(tight_card.encode("utf-8")) > 512
+            or "Session reference files on disk:" not in tight_card
+        ):
+            raise AssertionError(f"Handoff card exceeded cap or truncated core/footer:\n{cjk_card}")
+
+        tp_wf.exploration_pool.add(
+            ExplorationItem(
+                name="Failed naive spinlock",
+                description="Spinlock",
+                status="retired",
+                explorer_name="explorer-1",
+                branch_stop_reason="Caused 3x tail-latency spike.",
+            ),
+            task_revision_number=1,
+        )
+        tp_wf.exploration = ExplorationSubflow(tp_wf, "")
+        tp_wf.exploration.baseline_settled = True
+        tp_wf.experiments = ExperimentSubflow(tp_wf, "")
+        tp_wf.experiments.resource_units = {"gpu0": "A100"}
+        td_slot = ExplorerSlot(explorer_name="explorer-1", explorer=tp_explorer)
+        td_slot.direction_feedback = "Socratic challenge pending"
+        if tp_wf.exploration.can_rotate_explorer_at_round_start(td_slot, tp_explorer):
+            raise AssertionError("Must block Explorer rotation while direction_feedback is active.")
+        td_slot.direction_feedback = None
+        tp_wf.exploration.pending_baseline_publications["1"] = DeferredPublicationCheckpoint(
+            item_id="1", conclusion="start_new_round", publish=True
+        )
+        if tp_wf.exploration.can_rotate_explorer_at_round_start(td_slot, tp_explorer):
+            raise AssertionError("Must block Explorer rotation on pending_baseline_publications.")
+        tp_wf.exploration.pending_baseline_publications.clear()
+        if not tp_wf.exploration.can_rotate_explorer_at_round_start(td_slot, tp_explorer):
+            raise AssertionError("Expected clean settled round start to allow Explorer rotation.")
+        td_runner = ExperimenterAgent(
+            "experimenter-1",
+            tp_wf.workgroups.ensure("experimenters"),
+            AgentConfig(harness="pi"),
+            workflow=tp_wf,
+        )
+        td_runner.observed_compaction_events = 2
+        tp_wf.experiments.entries["1"] = ExperimentEntry(
+            exploration_id="1",
+            completion=asyncio.get_running_loop().create_future(),
+            resume_pin=InterruptedRunCheckpoint(owner="experimenters/experimenter-1"),
+        )
+        tp_wf.experiments.entries["2"] = ExperimentEntry(
+            exploration_id="2",
+            completion=asyncio.get_running_loop().create_future(),
+            phase="cleanup_pending",
+        )
+        tp_wf.experiments.unit_warm_states["gpu0"] = UnitWarmState(
+            owner=td_runner, last_item_id="1", note="vLLM warm", updated_at=time.monotonic()
+        )
+        if await tp_wf.experiments.maybe_rotate_settled_experimenter(td_runner) or not any(
+            line.startswith("- Warm unit gpu0: last=#1,")
+            for line in td_runner.handoff_state_lines()
+        ):
+            raise AssertionError("Expected resume_pin guard and clean warm-unit handoff lines.")
+        tp_wf.experiments.entries.pop("1")
+        if await tp_wf.experiments.maybe_rotate_settled_experimenter(td_runner):
+            raise AssertionError("Expected cleanup_pending entry to block Experimenter rotation.")
+
+        tp_fake_rt = OverflowTestRuntime(tp_session, "explorers", "explorer-1", tp_wf.tool_mcp_host)
+        tp_fake_rt.agent_config = AgentConfig(
+            harness="pi",
+            model=None,
+            effort="high",
+            context_window_tokens=200_000,
+            auto_compact_percent=80,
+        )
+        tp_explorer.agent_runtime = tp_fake_rt  # type: ignore[assignment]
+        tp_checker.agent_runtime = OverflowTestRuntime(
+            tp_session, "explorers", "checker-1", tp_wf.tool_mcp_host
+        )  # type: ignore[assignment]
+
+        # Must NOT preempt first native compaction (0 compactions @ 144K) or wipe right after 1st compaction (45K).
+        tp_explorer.last_observed_prompt_tokens = 144_000
+        if await tp_explorer.rotate_conversation_if_needed():
+            raise AssertionError("Must not preempt first native compaction at 0.90 * budget.")
+        tp_explorer.observed_compaction_events = 1
+        tp_explorer.last_observed_prompt_tokens = 45_000
+        if await tp_explorer.rotate_conversation_if_needed():
+            raise AssertionError("Must not wipe conversation immediately after 1st compaction.")
+        tp_checker.observed_compaction_events = 4
+        if await tp_checker.rotate_conversation_if_needed() or tp_wf.handoff_sections(tp_checker):
+            raise AssertionError("Blind Checker must never rotate or receive handoff sections.")
+
+        # Post-compaction refill >= 0.90 * budget rotates lazily; HTTP 429 preserves `.pending.json`; clean settle unlinks it.
+        tp_explorer.last_observed_prompt_tokens = 144_000
+        if not await tp_explorer.rotate_conversation_if_needed() or tp_fake_rt.resets != 1:
+            raise AssertionError("Expected post-compaction 0.90 * budget refill to rotate.")
+        pending_marker = (
+            tp_wf.workflow_runtime_directory / "handoffs" / "explorers--explorer-1.pending.json"
+        )
+        append_decision_ledger_entry(
+            tp_session,
+            candidate_id="2",
+            title="Lock-free ring",
+            outcome="retired",
+            rationale="False sharing degraded p99.",
+            invariant_note="Pad cursors to 64B.",
+        )
+        await tp_explorer.send_message("HTTP 429 turn.")
+        tp_fake_rt.fail_errors = [RuntimeError("HTTP 429 quota exhausted")]
+        with suppress(RuntimeError):
+            await tp_explorer.wait_for_settle()
+        if not pending_marker.is_file():
+            raise AssertionError("Failed Turn 1 (HTTP 429) must preserve `.pending.json` on disk.")
+        await tp_explorer.send_message("Accepted deferred Turn 1.")
+        tp_fake_rt.last_prompt_accepted = False
+        tp_fake_rt.on_turn_settle = lambda: setattr(tp_fake_rt, "last_prompt_accepted", True)
+        await tp_explorer.wait_for_settle()
+        tp_fake_rt.on_turn_settle = None
+        if pending_marker.is_file():
+            raise AssertionError(
+                "Expected `wait_for_settle()` to unlink `.pending.json` on settle."
+            )
+        await tp_explorer.send_message("Second turn.")
+        if (
+            "[Context rotated at clean boundary (compactions=1,prompt_tokens=144000/160000)]"
+            not in tp_fake_rt.sent_messages[-2]
+            or "Pad cursors to 64B" not in tp_fake_rt.sent_messages[-2]
+            or "[Context rotated at clean boundary" in tp_fake_rt.sent_messages[-1]
+        ):
+            raise AssertionError(f"Unexpected handoff messages: {tp_fake_rt.sent_messages[-2:]!r}")
+
+        # Post-resume hydration seeds root model (ignoring subagents, preserving `--effort`) + uncompacted >= 1.00 * budget rotates.
+        c_sub_rt = ClaudeCodeAgentRuntime(
+            AgentConfig(harness="claude", model=None, effort="high"),
+            session_u,
+            workgroup_name="explorers",
+            agent_name="explorer-c",
+            tool_mcp_host=tp_wf.tool_mcp_host,
+        )
+        c_sub_agent = MinimalAgent(
+            "explorer-c", wf.workgroups.ensure("explorers"), c_sub_rt.agent_config, workflow=wf
+        )
+        c_sub_agent.agent_runtime = c_sub_rt
+        with (claude_proj / f"{conv_uuid}.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "message": {
+                            "id": "syn-0",
+                            "model": "<synthetic>",
+                            "usage": {"input_tokens": 0, "output_tokens": 0},
+                        }
+                    }
+                )
+                + "\n"
+            )
+        write_private_text(
+            claude_proj / conv_uuid / "subagents" / "sub-1.jsonl",
+            json.dumps(
+                {
+                    "message": {
+                        "id": "sub-h",
+                        "model": "claude-haiku-4-5",
+                        "usage": {"input_tokens": 2_000, "output_tokens": 50},
+                    }
+                }
+            )
+            + "\n",
+        )
+        wf.hydrate_member_prompt_trace(c_sub_agent)
+        await c_sub_rt.apply_headless_stream_line(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "parent_tool_use_id": "toolu_sub",
+                    "message": {"model": "claude-haiku-4-5", "content": []},
+                }
+            )
+        )
+        await c_sub_rt.apply_headless_stream_line(
+            json.dumps({"type": "assistant", "message": {"model": "<synthetic>", "content": []}})
+        )
+        if c_sub_rt.live_model_selection != ("claude-sonnet-4-6", "high"):
+            raise AssertionError(
+                f"Subagent or <synthetic> polluted root model/effort: {c_sub_rt.live_model_selection!r}"
+            )
+        await c_sub_rt.apply_headless_stream_line(
+            json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-4-6[1m]"})
+        )
+        await c_sub_rt.apply_headless_stream_line(
+            json.dumps(
+                {"type": "assistant", "message": {"model": "claude-opus-4-6", "content": []}}
+            )
+        )
+        if c_sub_rt.live_model_selection != ("claude-opus-4-6[1m]", "high"):
+            raise AssertionError(
+                f"Assistant base model slug washed away [1m]: {c_sub_rt.live_model_selection!r}"
+            )
+        with (claude_proj / f"{conv_uuid}.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "isSidechain": True,
+                        "message": {
+                            "id": "sc-1",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 4_000, "output_tokens": 30},
+                        },
+                    }
+                )
+                + "\n"
+                + json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cb-1"})
+                + "\n"
+            )
+        claude_after_cb = collect_single_member_usage(
+            session_u, workgroup="explorers", agent="explorer-c", harness="claude"
+        )
+        if (
+            claude_after_cb is None
+            or claude_after_cb.active_prompt_trace is None
+            or claude_after_cb.active_prompt_trace.compaction_events != 1
+            or claude_after_cb.active_prompt_trace.latest_prompt_tokens != 0
+            or claude_after_cb.active_prompt_trace.root_model != "claude-sonnet-4-6"
+        ):
+            raise AssertionError(f"Claude sidechain/compact_boundary mismatch: {claude_after_cb!r}")
+
+        from forersi.agent_runtimes.codex.usage import apply_codex_record
+        from forersi.agent_runtimes.usage_store import IncrementalFileLedger
+        from forersi.workflow_runtimes.context_handoff import write_pending_handoff
+        from forersi.workflows.task.default.subflows.experiment_recovery import (
+            discard_experimenter_member,
+        )
+
+        cx_ledger = IncrementalFileLedger("codex", {})
+        for cx_row in (
+            {
+                "type": "event_msg",
+                "timestamp": "t1",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 220_000},
+                        "total_token_usage": {
+                            "input_tokens": 220_000,
+                            "output_tokens": 100,
+                            "total_tokens": 220_100,
+                        },
+                    },
+                },
+            },
+            {"type": "compacted", "payload": {"message": "compacted summary"}},
+            {"type": "event_msg", "payload": {"type": "context_compacted"}},
+            {
+                "type": "event_msg",
+                "timestamp": "t2",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 42_000},
+                        "total_token_usage": {
+                            "input_tokens": 262_000,
+                            "output_tokens": 200,
+                            "total_tokens": 262_200,
+                        },
+                    },
+                },
+            },
+        ):
+            cx_ledger.line_index += 1
+            apply_codex_record(cx_ledger, cx_row)
+        cx_trace = cx_ledger.snapshot().prompt_trace
+        if cx_trace.compaction_events != 1 or cx_trace.latest_prompt_tokens != 42_000:
+            raise AssertionError(
+                f"Codex explicit compaction double-counted or missed: {cx_trace!r}"
+            )
+
+        tp_fake_rt.agent_config = AgentConfig(
+            harness="pi",
+            model="gpt-5.4",
+            effort="high",
+            context_window_tokens=200_000,
+            auto_compact_percent=80,
+        )
+        tp_pi_dir = (
+            tp_session
+            / "runtime"
+            / "harnesses"
+            / "pi"
+            / encode_member_stem("explorers", "explorer-1")
+        )
+        tp_pi_dir.mkdir(parents=True, exist_ok=True)
+        write_private_text(tp_pi_dir / "history-0.jsonl", '{"type":"session","id":"pi-0"}\n')
+        write_private_text(
+            tp_pi_dir / "session.jsonl",
+            '{"type":"session","id":"pi-1"}\n'
+            + json.dumps(
+                {
+                    "id": "c-pre",
+                    "message": {
+                        "role": "assistant",
+                        "provider": "openai-codex",
+                        "model": "gpt-5.4",
+                        "usage": {"input": 165_000, "output": 20, "cacheRead": 0, "cacheWrite": 0},
+                    },
+                }
+            )
+            + "\n",
+        )
+        tp_wf.hydrate_member_prompt_trace(tp_explorer)
+        if tp_fake_rt.live_model_selection != ("openai-codex/gpt-5.4", "high"):
+            raise AssertionError(
+                f"Expected root_model to seed even when agent_config.model is set: {tp_fake_rt.live_model_selection!r}"
+            )
+        if await tp_explorer.rotate_conversation_if_needed():
+            raise AssertionError(
+                "Uncompacted 165K (< 1.15 * 160K) must not preempt first compaction."
+            )
+        tp_wf.record_member_turn_usage(tp_explorer)
+        with (tp_pi_dir / "session.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write('{"type":"compaction","id":"cmp-1"}\n')
+        tp_wf.record_member_turn_usage(tp_explorer)
+        if (
+            tp_explorer.observed_compaction_events != 1
+            or tp_explorer.last_observed_prompt_tokens != 0
+            or not tp_explorer.compaction_detected_since_last_step
+            or await tp_explorer.rotate_conversation_if_needed()
+        ):
+            raise AssertionError(
+                "Explicit end-of-turn compaction must preserve 1st native compaction and arm re-anchor."
+            )
+
+        tp_explorer.observed_compaction_events = 0
+        tp_explorer.last_observed_prompt_tokens = 0
+        write_private_text(
+            tp_pi_dir / "session.jsonl",
+            '{"type":"session","id":"pi-1b"}\n'
+            + pi_row("c-ov", 185_000, 20, "claude-sonnet-4")
+            + "\n",
+        )
+        if (
+            not await tp_explorer.rotate_conversation_if_needed()
+            or tp_fake_rt.resets != 2
+            or tp_fake_rt.live_model_selection is not None
+        ):
+            raise AssertionError(
+                "Expected uncompacted >= 1.15 * budget to rotate and clear live_model_selection."
+            )
+
+        # Overlay hot-switch delegates `handoff_sections` and `compaction_reanchor_paths` (keeping Checker blind).
+        ov_dir = tmp_root / "handoff-overlay-wf"
+        ov_extra_doc = tp_session / "shared" / "overlay_notes.md"
+        write_private_text(ov_extra_doc, "# Overlay Notes\n")
+        write_private_text(
+            ov_dir / "workflow.py",
+            "from pathlib import Path\n"
+            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n"
+            "class OverlayHandoffWorkflow(TaskDefaultWorkflow):\n"
+            "    workflow_name = 'overlay-handoff'\n"
+            "    def compaction_reanchor_paths(self, agent):\n"
+            f"        return (Path({str(ov_extra_doc)!r}), *super().compaction_reanchor_paths(agent))\n"
+            "    def handoff_sections(self, agent):\n"
+            "        return (('Overlay Rules', ('- Pin tensor layout',)), *super().handoff_sections(agent))\n",
+        )
+        tp_wf.mount_workflow_overlay(ov_dir)
+        if (
+            not any(title == "Overlay Rules" for title, _ in tp_wf.handoff_sections(tp_explorer))
+            or ov_extra_doc not in tp_wf.compaction_reanchor_paths(tp_explorer)
+            or tp_wf.handoff_sections(tp_checker) != ()
+            or tp_wf.compaction_reanchor_paths(tp_checker) != ()
+        ):
+            raise AssertionError("Overlay failed to delegate handoff hooks or leaked into Checker.")
+        tp_wf.active_overlay = None
+
+        # Experimenter Turn-1 quota failover (`experimenter-1` -> `experimenter-3`, skipping warm `experimenter-2`).
+        exp_wg = tp_wf.workgroups.ensure("experimenters")
+        write_pending_handoff(
+            tp_wf.workflow_runtime_directory,
+            "experimenters/experimenter-1",
+            reason="compactions=2",
+            role="Experimenter",
+        )
+        await discard_experimenter_member(tp_wf.experiments, td_runner, clear_saved_name=True)
+        tp_wf.save_checkpoint()
+        warm_peer = ExperimenterAgent(
+            "experimenter-2", exp_wg, AgentConfig(harness="pi"), workflow=tp_wf
+        )
+        warm_peer.model_verified = True
+        warm_peer.last_observed_prompt_tokens = 25_000
+        exp_wg.agents["experimenter-2"] = warm_peer
+        warm_rt = OverflowTestRuntime(
+            tp_session, "experimenters", "experimenter-2", tp_wf.tool_mcp_host
+        )
+        warm_peer.agent_runtime = warm_rt  # type: ignore[assignment]
+        await warm_peer.send_message("Warm peer turn.")
+        await warm_peer.wait_for_settle()
+        td_runner_2 = ExperimenterAgent(
+            "experimenter-3", exp_wg, AgentConfig(harness="pi"), workflow=tp_wf
+        )
+        exp_wg.agents["experimenter-3"] = td_runner_2
+        exp2_rt = OverflowTestRuntime(
+            tp_session, "experimenters", "experimenter-3", tp_wf.tool_mcp_host
+        )
+        td_runner_2.agent_runtime = exp2_rt  # type: ignore[assignment]
+        await td_runner_2.send_message("Failover Turn 1.")
+        await td_runner_2.wait_for_settle()
+        handoffs_dir = tp_wf.workflow_runtime_directory / "handoffs"
+        if (
+            "[Context rotated" in warm_rt.sent_messages[-1]
+            or "[Context rotated at clean boundary (compactions=2)]" not in exp2_rt.sent_messages[-1]
+            or (handoffs_dir / "experimenters--experimenter-1.pending.json").exists()
+            or (handoffs_dir / "experimenters--experimenter-3.pending.json").exists()
+        ):
+            raise AssertionError(
+                f"Experimenter failover failed to migrate/settle pending handoff: {exp2_rt.sent_messages!r}"
+            )
+
+        def finish_before_disconnect() -> None:
+            assert tp_explorer.step_tool_calls is not None
+            tp_explorer.step_tool_calls.successful_tools.add("done_step")
+            raise RuntimeError("post-submission stream closed")
+
+        tp_explorer.state = AgentState.READY
+        tp_fake_rt.on_turn_settle = finish_before_disconnect
+        if (
+            not await tp_explorer.request_submission(
+                "Finish Turn 1.", ExpectedToolCalls(step="s1", tools=frozenset({"done_step"}))
+            )
+            or pending_marker.is_file()
+        ):
+            raise AssertionError("Post-submission Turn-1 disconnect must clear `.pending.json`.")
+        tp_fake_rt.on_turn_settle = None
+        write_private_text(tp_pi_dir / "history-1.jsonl", '{"type":"session","id":"pi-2"}\n')
+        write_private_text(tp_pi_dir / "history-2.jsonl", '{"type":"session","id":"pi-bare"}\n')
+        mon = build_monitored_session_context(tmp_root, tp_session.name)
+        if (
+            mon is None
+            or mon.get("planned_context_rotations") != {"explorers/explorer-1": 2}
+            or mon.get("stateful_role_resets") != {"explorers/explorer-1": 1}
+        ):
+            raise AssertionError(f"Unexpected SessionMonitor reset accounting: {mon!r}")
 
         # 4. Chart LRU cache stability across ticking `active_seconds`, `total_turns`, `total_cost_usd`, `total_explorations`.
         chart_dir = tmp_root / "charts"
@@ -41835,6 +42292,30 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
             raise AssertionError(
                 f"Expected `cycle_state_card.md` <= 2.5 KB preserving carryover and tail:\n{card_text}"
             )
+        from forersi.workflow_runtimes.context_handoff import build_agent_handoff_card
+
+        rendered_sup_card = build_agent_handoff_card(
+            rsi_sup, headline="[Context rotated at clean boundary (compactions=2)]"
+        )
+        rsi_sup.observed_compaction_events = 2
+        rsi_sup.active_candidate_id = "1"
+        blocked_on_active_cand = await rsi_wf.rotate_lead_if_needed(rsi_sup)
+        rsi_sup.active_candidate_id = None
+        if (
+            len(rendered_sup_card.encode("utf-8")) > 3584
+            or "### Previous Cycle State & Carryover Open Items" not in rendered_sup_card
+            or "## Carryover Open Items" not in rendered_sup_card
+            or "Unmerged mature leader #12" not in rendered_sup_card
+            or "Final tail summary" not in rendered_sup_card
+            or blocked_on_active_cand
+            or await rsi_wf.rotate_lead_if_needed(
+                rsi_sup, next_reasons=("checker_rework_requested",)
+            )
+        ):
+            raise AssertionError(
+                f"Expected rendered LeadCheckerPoolWorkflow handoff card <=3.5 KB preserving carryover and active-candidate/rework guards:\n{rendered_sup_card}"
+            )
+        rsi_sup.observed_compaction_events = 0
 
         huge_context: dict[str, object] = {
             "session_directory": str(task_sess_dir),
@@ -41842,6 +42323,7 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
             "shared_directory": str(task_sess_dir / "shared"),
             "operator_intent_path": str(task_sess_dir / "shared" / "operator_intent.md"),
             "disk_free_gib": 120.5,
+            "planned_context_rotations": {"explorers/explorer-1": 2},
             "stateful_role_resets": {},
             "usage": {
                 "active_seconds": 3600.0,
@@ -41945,6 +42427,14 @@ async def verify_layer2_rsi_watchdog_and_layer3_gate_integrity() -> None:
                 "tool": "submit_workflow_check",
             },
         )
+        if (
+            compact_ctx.get("planned_context_rotations") != {"explorers/explorer-1": 2}
+            or 'planned_context_rotations={"explorers/explorer-1": 2}' not in rsi_pass2_rendered
+            or "- Active or recent nodes:" not in rsi_pass2_rendered
+        ):
+            raise AssertionError(
+                f"RSI Checker Pass 2 missed compact rotation fields:\n{rsi_pass2_rendered}"
+            )
         for label, rendered_prompt in (
             ("watchdog_step1", wd_step1_rendered),
             ("watchdog_checker", wd_checker_rendered),

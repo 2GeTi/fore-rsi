@@ -135,6 +135,7 @@ async def run_curation_subflow(workflow: SidecarKnowledgeWorkflow, workspace_id:
         workflow.request_report_refresh()
         if finished or workflow.shutting_down or workflow.task.should_stop:
             return
+        await workflow.rotate_lead_if_needed(curator, next_reasons=next_reasons)
         wake_reasons = next_reasons
 
 

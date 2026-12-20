@@ -46,6 +46,7 @@ from forersi.workflow_runtimes.base_agent import (
     first_recoverable_fault,
 )
 from forersi.workflow_runtimes.base_workflow import BaseWorkflow, ReferenceSession
+from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.experiment_report import ExperimentReport
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
@@ -76,7 +77,11 @@ from forersi.workflow_runtimes.task import (
     check_team_backends_ready,
     find_unpriced_budget_models,
 )
-from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
+from forersi.workflow_runtimes.task_pool_workflow import (
+    TaskPoolWorkflow,
+    decision_ledger_file_path,
+    operator_intent_file_path,
+)
 from forersi.workflow_runtimes.task_state import compute_cost_budget_remaining
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
@@ -812,6 +817,99 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.overlay_resync_task.cancel()
             await asyncio.gather(self.overlay_resync_task, return_exceptions=True)
         self.overlay_resync_task = None
+
+    def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
+        """Prioritize core task truth and `frontier_brief.md`, delegating to `active_overlay` when set."""
+        if agent.role_name == "Checker":
+            return ()
+        base_super = super().compaction_reanchor_paths
+
+        def default_paths(target_agent: BaseAgent) -> tuple[Path, ...]:
+            priority = [
+                path
+                for path in (
+                    operator_intent_file_path(self.session_directory),
+                    decision_ledger_file_path(self.session_directory),
+                    self.target_profile_path,
+                    self.runbook_path,
+                    self.frontier_brief_path,
+                )
+                if path.is_file()
+            ]
+            for extra in base_super(target_agent):
+                if len(priority) >= 7:
+                    break
+                if extra not in priority:
+                    priority.append(extra)
+            return tuple(priority)
+
+        overlay = self.dispatch_overlay(self.active_overlay)
+        if overlay is None:
+            return default_paths(agent)
+        raw = self.invoke_overlay_hook(
+            "compaction_reanchor_paths",
+            default_paths,
+            agent,
+            overlay=overlay,
+            propagate_value_error=False,
+        )
+        if (
+            isinstance(raw, (str, bytes))
+            or not isinstance(raw, Sequence)
+            or not all(isinstance(item, (str, Path)) for item in raw)
+        ):
+            self.rollback_overlay(
+                overlay,
+                "compaction_reanchor_paths",
+                TypeError(
+                    f"compaction_reanchor_paths expected Sequence[Path], got {type(raw).__name__}"
+                ),
+            )
+            return default_paths(agent)
+        return tuple(Path(item) for item in raw if Path(item).is_file())
+
+    def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
+        """Return task-pool handoff sections for non-blind roles, delegating to `active_overlay` when set."""
+        if agent.role_name == "Checker":
+            return ()
+        base_fn = super().handoff_sections
+        overlay = self.dispatch_overlay(self.active_overlay)
+        if overlay is None:
+            return base_fn(agent)
+        raw = self.invoke_overlay_hook(
+            "handoff_sections",
+            base_fn,
+            agent,
+            overlay=overlay,
+            propagate_value_error=False,
+        )
+        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+            self.rollback_overlay(
+                overlay,
+                "handoff_sections",
+                TypeError(f"handoff_sections expected Sequence, got {type(raw).__name__}"),
+            )
+            return base_fn(agent)
+        normalized: list[HandoffSection] = []
+        for entry in raw:
+            if (
+                isinstance(entry, Sequence)
+                and not isinstance(entry, (str, bytes))
+                and len(entry) == 2
+                and isinstance(entry[0], str)
+                and isinstance(entry[1], Sequence)
+                and not isinstance(entry[1], (str, bytes))
+                and all(isinstance(line, str) for line in entry[1])
+            ):
+                normalized.append((entry[0], tuple(entry[1])))
+            else:
+                self.rollback_overlay(
+                    overlay,
+                    "handoff_sections",
+                    TypeError(f"Invalid HandoffSection entry: {entry!r}"),
+                )
+                return base_fn(agent)
+        return tuple(normalized)
 
     def pulse_watchdog_lifecycle(self) -> None:
         """Broadcast Watchdog pickup, completion, or sidecar-exit transitions to event-driven waiters."""

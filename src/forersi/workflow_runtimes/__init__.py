@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         ReferenceSession,
         SharedCache,
     )
+    from forersi.workflow_runtimes.context_handoff import HandoffSection
     from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
     from forersi.workflow_runtimes.experiment_report import (
         ExperimentMetricResult,
@@ -126,6 +127,7 @@ LAZY_EXPORTS = {
     "ExplorationItem": "forersi.workflow_runtimes.exploration_pool:ExplorationItem",
     "ExplorationPool": "forersi.workflow_runtimes.exploration_pool:ExplorationPool",
     "ExplorationSubmission": "forersi.workflow_runtimes.exploration_pool:ExplorationSubmission",
+    "HandoffSection": "forersi.workflow_runtimes.context_handoff:HandoffSection",
     "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
@@ -204,6 +206,7 @@ __all__ = [
     "ExplorationItem",
     "ExplorationPool",
     "ExplorationSubmission",
+    "HandoffSection",
     "InboxMessage",
     "KnowledgeBase",
     "KnowledgeEntry",

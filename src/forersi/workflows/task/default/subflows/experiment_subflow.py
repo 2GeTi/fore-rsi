@@ -1076,6 +1076,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
             if self.pending_team_revision is None:
                 self.team_recovery_not_before = 0.0
             self.member_retry_not_before.pop(member, None)
+            if failure_reason is None:
+                await self.maybe_rotate_settled_experimenter(member)
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
@@ -1183,6 +1185,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
             if self.pending_team_revision is None:
                 self.team_recovery_not_before = 0.0
             self.member_retry_not_before.pop(member, None)
+            if failure_reason is None:
+                await self.maybe_rotate_settled_experimenter(member)
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
@@ -1229,6 +1233,8 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 if self.pending_team_revision is None:
                     self.team_recovery_not_before = 0.0
                 self.member_retry_not_before.pop(member, None)
+                if failure_reason is None:
+                    await self.maybe_rotate_settled_experimenter(member)
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
@@ -1278,6 +1284,7 @@ class ExperimentSubflow(ExperimenterPoolBase):
                 if self.pending_team_revision is None:
                     self.team_recovery_not_before = 0.0
                 self.member_retry_not_before.pop(member, None)
+                await self.maybe_rotate_settled_experimenter(member)
         except AgentQuotaExhaustedError as error:
             await failover_exhausted_experimenter(self, member, error)
         except AgentTransientTurnError as error:
@@ -1298,6 +1305,22 @@ class ExperimentSubflow(ExperimenterPoolBase):
             self.workflow.save_checkpoint()
             if not self.workflow.shutting_down:
                 self.dispatch_requested.set()
+
+    async def maybe_rotate_settled_experimenter(self, member: ExperimenterAgent) -> bool:
+        """Rotate `member` between settled turns when zero active, pinned, or cleanup items exist."""
+        member_ids = (member.get_full_name(), member.agent_name)
+        if (
+            self.is_stopping()
+            or bool(self.pool_cleanup_pending_ids())
+            or any(
+                (entry.is_active_assignment and entry.owner is member)
+                or entry.phase == "cleanup_pending"
+                or (entry.resume_pin is not None and entry.resume_pin.owner in member_ids)
+                for entry in self.entries.values()
+            )
+        ):
+            return False
+        return await member.rotate_conversation_if_needed()
 
     def pool_cleanup_pending_ids(self) -> tuple[str, ...]:
         """Return sorted exploration IDs holding `cleanup_pending` resources in `ExplorationPool`."""
