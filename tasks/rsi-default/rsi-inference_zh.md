@@ -19,7 +19,7 @@ forersi --session rsi-inference \
 
 - 起始 `#0`：原样快照 `src/forersi/workflows/task/inference`。所有候选工作流目录需保持自包含，同时支持 `forersi --workflow <dir>` 独立启动与运行期在线热切换。
 - 优化目标：提升内层单位时间的真实指标突破效率，消除多角色并发探索与 GPU 评测中的空转、撞车与冷启动浪费，提高 Token 与算力投入产出比。
-- 可改范围（候选目录内）：`workflow.py` 及子模块、`prompts/` 模板块覆盖（`{% extends "task-default/..." %}` 或 `{% extends "task-inference/..." %}`）与 `knowledge_base/`。
+- 可改范围（候选目录内）：`workflow.py` 及子模块、`prompts/` Jinja2 模板块覆盖与 `knowledge_base/` 知识条目。
 - 固定边界：不修改 `src/forersi/` 核心运行时源码，不直接编辑在跑内层候选代码工作树，不堆砌单次案例技巧清单或工作区正则/AST 拦截器。
 
 ## Agent 团队

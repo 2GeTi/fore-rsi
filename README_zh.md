@@ -213,7 +213,7 @@ forersi delete --session house-prices
 | `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 通用子工作流 | 独立盲审、单场会话巡检纠偏与知识编纂子工作流，可内嵌挂载或单独启动；其中 `sidecar-checker` 与 `sidecar-watchdog` 搭配 `--reference`，`sidecar-knowledge` 可独立运行 |
 | `<dir>` 或 `<file.py>` | 自定义工作流 | 基于顶层 `forersi` SDK 编写的本地工作流目录、Python 脚本或 `module:ClassName` 目标 |
 
-架构细节与编写自定义工作流的完整教程见[工作流架构与自定义扩展](docs/workflows_zh.md)。
+内置工作流包导航与编写自定义工作流的完整教程见[自定义工作流](docs/workflows_zh.md)。
 
 ## 文档导航
 
@@ -223,7 +223,7 @@ forersi delete --session house-prices
 | --- | --- |
 | [用户指南](docs/guide_zh.md) | 编写任务文件、配置 `pi` / `codex` / `claude` / `agy` 后端、运行中调控团队及查看报告 |
 | [CLI 参考](docs/cli_zh.md) | 命令语法、`list` 状态表、启动与日志参数、退出码与目录结构 |
-| [工作流架构与自定义扩展](docs/workflows_zh.md) | 三层设计、通用子工作流、内置阶段流转与 Python 工作流 SDK |
+| [自定义工作流](docs/workflows_zh.md) | 内置工作流包导航，以及使用 Python 编写、运行与打包自定义工作流的完整教程 |
 | [示例任务](tasks/README_zh.md) | 可直接通过 `--task` 运行的 CPU 房价预测、SGLang 推理优化与工作流演进示例 |
 | [贡献指南](CONTRIBUTING_zh.md) | 源码编译环境、本地检查脚本、发行包构建与 Pull Request 流程 |
 

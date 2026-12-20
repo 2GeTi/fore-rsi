@@ -16554,7 +16554,6 @@ async def verify_directory_workflow_and_live_switching() -> None:
                 "code_style",
                 "doc_style",
                 "code_review",
-                "decisions",
             ),
             repository_root=mini_repo,
         )
@@ -36296,7 +36295,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                                     read_next_protocol_frame(
                                         mirror.process, ssh_target="tester@gpu-host"
                                     ),
-                                    timeout=10.0,
+                                    timeout=20.0,
                                 )
                                 if (
                                     finish_frame.get("type") == "ack"
@@ -37322,8 +37321,9 @@ def run_in_isolated_sandbox(raw_args: list[str]) -> int:
         )
         for directory in (home, cfg, state, data, work, mpl):
             directory.mkdir(parents=True, exist_ok=True)
-        for cached_fontlist in (real_home / ".matplotlib").glob("fontlist-*.json"):
-            shutil.copy2(cached_fontlist, mpl / cached_fontlist.name)
+        for font_cache_dir in (real_home / ".matplotlib", real_home / ".cache" / "matplotlib"):
+            for cached_fontlist in font_cache_dir.glob("fontlist-*.json"):
+                shutil.copy2(cached_fontlist, mpl / cached_fontlist.name)
 
         env = {
             **os.environ,

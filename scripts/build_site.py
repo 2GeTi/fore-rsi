@@ -76,8 +76,8 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "workflows",
         "Reference & SDK",
         "参考手册与工作流",
-        "Workflows & Extensions",
-        "工作流架构与扩展",
+        "Custom Workflows",
+        "自定义工作流",
         "docs/workflows.md",
         "docs/workflows_zh.md",
     ),
@@ -163,15 +163,6 @@ PAGE_SPECS: tuple[PageSpec, ...] = (
         "docs/code-review_zh.md",
     ),
     PageSpec(
-        "architecture-decisions",
-        "Contributing",
-        "开发与贡献",
-        "Architecture Decisions",
-        "架构决策与历史原因",
-        "docs/architecture-decisions.md",
-        "docs/architecture-decisions_zh.md",
-    ),
-    PageSpec(
         "ci-cd",
         "Contributing",
         "开发与贡献",
@@ -211,8 +202,8 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "q2_d": "Run multi-branch feature engineering, anti-leakage review, and ensembling locally with the bundled MIT dataset.",
         "q3_t": "User Guide",
         "q3_d": "Write task specs, mix CLI backends, and steer running teams.",
-        "q4_t": "Workflows & Extensions",
-        "q4_d": "Understand the three RSI layers, universal sidecars, and the custom Python workflow SDK.",
+        "q4_t": "Custom Workflows",
+        "q4_d": "Browse the built-in workflow packages and write, run, or package custom Python workflows.",
     },
     "zh": {
         "site_suffix": "ForeRSI 文档",
@@ -242,8 +233,8 @@ UI_STRINGS: dict[str, dict[str, str]] = {
         "q2_d": "直接基于内置 MIT 许可数据集在本地跑通多分支特征工程、防数据泄漏独立审查与模型融合。",
         "q3_t": "用户指南",
         "q3_d": "编写任务文件、按角色混搭 CLI 后端并在运行中调控团队。",
-        "q4_t": "工作流架构与扩展",
-        "q4_d": "了解三层设计与通用子工作流架构，并基于 Python SDK 扩展自定义工作流。",
+        "q4_t": "自定义工作流",
+        "q4_d": "查阅内置工作流包导航，基于 Python SDK 编写、运行与打包自定义工作流。",
     },
 }
 

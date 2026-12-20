@@ -7,95 +7,145 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](doc-style_zh.md)
 
-This guide governs English documentation and website copy across ForeRSI: `README.md`, `docs/*.md`, `CONTRIBUTING.md`, `tasks/**/*.md`, `CHANGELOG.md`, and English sections under `site/`. Read this page before editing any English document; when syncing a Chinese counterpart as well, check [docs/doc-style_zh.md](doc-style_zh.md) for Chinese typography rules. For Python, Rust, and `.j2` prompt conventions, see [docs/code-style.md](code-style.md). For local verification and pull requests, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+This guide covers English documentation and website copy across ForeRSI, including `README.md`, `docs/*.md`, contributor and task guides, and English sections under `site/`.
 
-## Follow a clean workflow on every edit
+Read this page before editing English documentation. When syncing a Chinese counterpart, check [docs/doc-style_zh.md](doc-style_zh.md) for Chinese rhythm and typography. For Python, Rust, and `.j2` prompt rules, see [docs/code-style.md](code-style.md).
 
-Avoid patching stale sentences from memory or pull request notes:
+## Edit from code truth, not from diffs
 
-1. Check code truth and context: Open the owning Python or Rust module under `src/forersi/` or `terminal/` to confirm exact CLI flags, defaults, keybindings, timeouts, and file paths, then read the entire target section on disk.
-2. Put each fact in one owning page: Check the page ownership table below. Document a rule once in its owning file and link from sibling pages so flag tables and edge cases stay in sync.
-3. Rewrite outgrown sentences cleanly: When an old sentence carries parenthetical caveats or no longer matches current behavior, remove the old sentence and write two or three direct sentences. Draft natural English directly once technical tokens align.
-4. Read cold and build the site: Read the whole modified section top to bottom as someone arriving from search, then run `verify_local.py --hygiene-only` and `build_site.py --out /tmp/forersi-site-check` before removing `/tmp/forersi-site-check`.
+Check the owning Python or Rust module under `src/forersi/` or `terminal/` before writing so flags, defaults, keybindings, timeouts, and paths match the code on disk. Read the whole surrounding section rather than patching a single line from a pull request description.
 
-## Separate pages by reader goal
+When an existing sentence has accumulated parenthetical caveats or no longer matches current behavior, delete the old sentence and write two or three plain sentences from scratch.
 
-Readers arrive at documentation with one immediate question: running a quickstart demo, finishing a task, checking an exact flag, or understanding architecture and extension hooks. Keeping each goal on its own dedicated page helps both newcomers and experienced operators scan faster.
+## Give each page one job
+
+Readers rarely read technical documentation from cover to cover. They jump straight into a page from search or a deep link with one question in mind: running a first demo, finishing a task, looking up a flag, or extending the system.
+
+Mixing those modes on the same page breaks concentration. Keep each fact in its single owning page and link from sibling pages instead of repeating flag tables or edge cases:
 
 | File | Reader goal | What belongs here | What stays out |
 | --- | --- | --- | --- |
-| `README.md`, `README_zh.md` | First run | One-sentence positioning, one reliable path from install to launch, progress view, and stop, plus a concise architecture map | Internal filenames such as `.workflow-switch` or `.j2`, private classes, and edge-case matrices |
-| `docs/guide.md`, `docs/guide_zh.md` | Task recipes | Goal-oriented steps for writing task files, signing in to backends, steering a live team, and reading `Work progress` and `report.md` | Full flag synopsis tables and line-by-line recitations of internal fallback branches |
-| `docs/cli.md`, `docs/cli_zh.md` | Lookup dictionary | Exact command syntax, flags, default values, exit codes, and on-disk directory layout mirroring the CLI structure | Extended tutorials or historical design background packed inside parameter table cells |
-| `docs/workflows.md`, `docs/workflows_zh.md` | Architecture and SDK | Three-layer and `sidecar-*` boundaries, design trade-offs, built-in workflow stages, and custom workflows using public `forersi` exports | Private step-model class chains that custom workflow authors never import |
-| `tasks/**/*.md` | Runnable task specs | Concrete optimization objective, evaluation commands, fixed constraints, hardware or time budget, and team size | Built-in defaults, internal JSON keys, MCP tool names, and rules already enforced by built-in prompts |
-| `CONTRIBUTING*.md`, `docs/code-style*.md`, `docs/doc-style*.md`, `docs/code-review*.md`, `docs/architecture-decisions*.md`, `docs/ci-cd*.md` | Contributor standards | Local setup, code and documentation rules, review passes, historical rationale ledger, and CI/CD pipelines | End-user quickstart instructions duplicated from `README` or `guide` |
+| `README*.md` | First run | One-sentence positioning, one path from install to launch and stop, and a brief architecture overview | Internal filenames (`.workflow-switch`, `.j2`), private classes, and fallback matrices |
+| `docs/guide*.md` | Task recipes | Goal-oriented steps for writing tasks, signing in to backends, steering a team, and reading `Work progress` and `report.md` | Full flag reference tables and internal no-op skip branches |
+| `docs/cli*.md` | Lookup dictionary | Exact command syntax, flags, defaults, exit codes, and session directory layout | Multi-step tutorials or historical background inside parameter cells |
+| `docs/workflows*.md` | Custom workflows | Mental model of workflow execution, built-in package map, one runnable custom workflow, and short code blocks for public hooks | Built-in workflow internal role tables, private step classes, and prose lists of hook names |
+| `workflows/**/README.md` | Built-in workflow | Self-contained overview, launch command, role boundaries, and domain hooks next to each `workflow.py` | Duplicated global CLI flag tables or contributor rules |
+| `tasks/**/*.md` | Runnable tasks | Optimization goal, evaluation commands, fixed constraints, hardware budget, and team size | Built-in defaults, internal JSON keys, and rules already covered by built-in prompts |
+| `CONTRIBUTING*.md` and contributor guides | Project standards | Local setup, code and prose style guides, review passes, and CI/CD pipelines | End-user quickstarts duplicated from `README` or internal bugfix diaries |
 
-- Open pages with self-contained context: Readers often jump straight into a section from `Cmd+K` search or a deep link. Start each page with one or two sentences stating what the reader can do here and linking to prerequisites.
-- Write specific section headings: `scripts/build_site.py` turns every `##` and `###` into a table-of-contents link and search title. Start task headings with a base verb such as `Resume a session`, use noun phrases for reference sections such as `Session directory layout`, use sentence case without links inside headings, and keep heading levels contiguous (`#`, `##`, `###`) with a short orienting line before `###` subsections.
-- Fit structure to content: Use paragraphs for causal explanation, numbered lists for ordered steps, bulleted lists for peer items, and tables when comparing three or more parallel fields per row.
+Start every page with one or two sentences stating what the reader can do there and where prerequisites live. Keep headings concrete: `scripts/build_site.py` turns every second- and third-level heading into a table-of-contents entry and `Cmd+K` search title. Use verb phrases for actions (`Resume a session`) and noun phrases for reference sections (`Session directory layout`), without links inside headings.
 
-## Write clear instructions and explanations
+## Mental model first, then action and feedback
 
-- Make actors subjects and actions verbs: Name the actor (`you`, `ForeRSI`, `Explorer`, `forersi resume`) as the subject paired with a direct verb such as `validates` or `runs`. Open each sentence with familiar context from the previous sentence and place new details at the end so one sentence flows smoothly into the next.
-- State where and when before actions: Match execution order (`In a running session, press Ctrl+B then q to detach`), letting readers outside that condition skip straight ahead without running the wrong command.
-- Pair commands with expected output: Introduce each snippet with what it accomplishes (`List local sessions:`) and skip boilerplate like `Run the following command:`. Follow key commands with sample output in a `text` block or a short sentence showing what appears on screen or on disk.
-- Describe what users run and see: Explain normal operation and any boundary condition that changes what the user must do next, omitting internal Python or Rust skip branches that leave user behavior unchanged.
-- Ground terms once and keep names fixed: Tie ForeRSI terms such as `ExplorationPool`, `Watchdog`, and `--reference` to a concrete directory, command, or action on first mention, and reuse that exact name everywhere afterward.
-- Keep the default path clean: Put the primary setup (`uv` install, standard launch) first, and tuck secondary options such as `pip`, editable builds, HTTP proxies, and manual experiment handoffs into `<details>` folds.
+Dropping a 60-line file or a table of unfamiliar terms on readers without context forces them to guess how the pieces fit together. Before a multi-part tutorial or subsystem guide, give a two-to-four-sentence mental model (or a three-line ASCII flow) showing who owns what and how data moves. Once the mental shelves exist, every line of code slots into place.
 
-## Keep prose natural and free of AI clutter
+Inside procedural steps, match the order in which a person decides and acts:
 
-Clear engineering docs read like a knowledgeable colleague explaining how the tool works at a whiteboard:
+1. Context or goal first: Put the condition, location, or goal before the action (`In a running session, press Ctrl+B then q to detach`). Readers outside that situation can skip straight ahead without running the wrong command.
+2. Direct command introduction: Introduce snippets by what they accomplish (`List local sessions:`) rather than filler (`Run the following command:`).
+3. Expected feedback right after: Follow key commands with sample output in a `text` block or one sentence describing what changes on screen or on disk.
+4. Default path upfront: Show the standard workflow first and tuck secondary setups (`pip`, editable builds, proxies, manual handoffs) into `<details>` folds.
 
-- Vary sentence rhythm naturally: Mix crisp direct sentences with medium causal sentences when a relationship needs context. Read edited paragraphs aloud; split sentences that make you backtrack, and merge fragments that belong to a single thought.
-- Rewrite overloaded sentences cleanly: When an existing sentence acquires a new flag, fallback, or config key, delete the outgrown sentence and write two or three clear sentences around today's behavior instead of wedging in another parenthetical note.
-- Cut filler adjectives and clichés: Replace `serves as`, `functions as`, `boasts`, and `leverages` with `is`, `has`, and `uses`. Remove trailing `-ing` editorial clauses (`, ensuring seamless...`, `, highlighting...`, `, underscoring...`), rhetorical contrasts (`not X, but Y` or `not only ... but also ...`), empty modifiers (`seamless`, `robust`, `crucial`, `pivotal`, `delve`, `tapestry`), insider buzzwords (`yardstick`, `lever`, `flywheel`, `empower`), throat-clearing (`It is important to note that`, `In summary`), and pressure or politeness words (`simply`, `just`, `easily`, `obviously`, `please`). Let exact timeouts, limits, paths, and commands speak for themselves.
-- Use standard punctuation: Avoid em-dashes or double hyphens as mid-sentence breaks, decorative arrows in prose, and chained middle dots.
+## Let prose and code do different jobs
 
-### Concrete rewrite examples
+Natural language and code blocks serve complementary roles:
 
-Unstacking pull-request parentheticals because nested caveats force readers to untangle four historical additions inside one clause:
+- Prose: explains intent, causality, ownership, and lifetimes, such as when to use an interface, why two directories have different cleanup rules, and what boundary condition changes the user's next move. Keep at most one or two backticked entry symbols in a prose sentence as landmarks.
+- Code blocks, ASCII flows, and tables: carry exact syntax and multi-symbol details. Whenever you need to show three or more overridable attributes, imports, or method hooks, write a 6-to-10-line commented code block instead of packing gray inline-code pills into a sentence.
 
-```text
-Before:
-When a model hits its quota (402 or subscription cap), slots fail over to sibling models (or standby models configured with quota: 0), or pause cleanly until reset if --auto-resume-on-quota-reset (also toggleable in the Accounts modal or constraints.auto_resume_on_quota_reset, plus SIGKILL/OOM host recovery) is enabled.
+Avoid turning whole pages into walls of long `- Lead: four-line paragraph` bullets. When every bullet runs fifty words across three clauses, everything looks equally urgent and the eye cannot scan. Keep list items crisp, and promote multi-sentence explanations with commands into `###` subsections with short paragraphs.
 
-After:
-When a model hits its quota limit, ForeRSI moves active slots to another configured model for that role. If every model for a required role is exhausted, the session pauses and saves its checkpoint. Enable `--auto-resume-on-quota-reset` or turn on auto-resume in the Accounts panel to continue automatically once the provider window resets.
-```
+## Sentence rhythm and plain English
 
-Explaining user actions directly because five internal no-op skip checks obscure the one keybinding the user came to learn:
+Good technical prose sounds like an experienced engineer explaining how the system works to a colleague: clear, direct, and unhurried.
 
-```text
-Before:
-Opening the panel queries installed and logged-in backends. Completed child sessions also display quota when the local root session is running or resumable. Completed root sessions, SSH mirrors, and copied folders whose host or path differs from recorded metadata skip local queries. The system does not poll in the background and does not write quota balances into usage.json.
+Put the real actor ("you", "ForeRSI", `Explorer`, `forersi resume`) in the subject position paired with an ordinary verb ("runs", "checks", "keeps", "deletes", "rolls back"). Start sentences with familiar context from the previous sentence and place new information at the end. When ideas connect by cause and effect, you rarely need mechanical transitions like "Furthermore", "Additionally", or "It is worth noting that".
 
-After:
-In a running or resumable local session, press `b` to view remaining account quota and reset times for each signed-in backend. Results are cached locally for 5 minutes; click Refresh or switch accounts to query again immediately.
-```
+Read edited paragraphs out loud. If a sentence makes you run out of breath or uses stiff brochure phrasing you would never say to a teammate, rewrite it in plain words:
 
-Cutting rhetorical contrasts, copula inflation, and trailing `-ing` fluff:
+- Use ordinary verbs: prefer "is", "has", "uses", "starts", and "writes" over "serves as", "functions as", "boasts", "leverages", "orchestrates", or "encapsulates".
+- Stop when the fact lands: cut trailing "-ing" commentary (", ensuring seamless collaboration"), fake contrasts ("not X, but Y"; "not only ... but also ..."), empty intensifiers ("seamless", "robust", "crucial", "pivotal"), insider buzzwords ("yardstick", "lever", "flywheel", "empower"), and pressure or politeness filler ("simply", "just", "easily", "obviously", "please").
+- Keep terms consistent: anchor ForeRSI terms (`ExplorationPool`, `Watchdog`, `--reference`) to a concrete directory, command, or role on first mention, and use the exact same name afterward instead of rotating synonyms.
+- Keep punctuation clean: do not use em-dashes or double hyphens as mid-sentence breaks, decorative arrows in prose, or chained middle dots.
+
+### Before and after examples
+
+Unpacking stacked pull-request parentheticals into clear causal sentences:
 
 ```text
 Before:
-Rather than relying on heavy port forwarding, `--ssh` serves as a lightweight streaming transport, seamlessly eliminating terminal freezes and ensuring a responsive remote monitoring experience.
+When a model hits its quota (402 or subscription cap), slots fail over to
+sibling models (or standby models configured with quota: 0), or pause cleanly
+until reset if --auto-resume-on-quota-reset (also toggleable in the Accounts
+modal or constraints.auto_resume_on_quota_reset, plus SIGKILL/OOM host
+recovery) is enabled.
 
 After:
-On your laptop, run `forersi --ssh user@gpu-server --session my-task` to stream compressed session updates over one SSH connection and render `Work progress` locally without opening extra server ports.
+When a model hits its quota limit, ForeRSI moves active slots to another
+configured model for that role. If every model for a required role is
+exhausted, the session pauses and saves its checkpoint. Enable
+`--auto-resume-on-quota-reset` or turn on auto-resume in the Accounts panel
+to continue automatically once the provider window resets.
 ```
 
-## Site renderer and repository formatting rules
+Focusing on what the user runs and sees rather than internal skip checks:
 
-The rules below are parsed directly by `scripts/build_site.py`, `site/docs-assets/docs.js`, and `scripts/verify_local.py`:
+```text
+Before:
+Opening the panel queries installed and logged-in backends. Completed child
+sessions also display quota when the local root session is running or
+resumable. Completed root sessions, SSH mirrors, and copied folders whose
+host or path differs from recorded metadata skip local queries. The system
+does not poll in the background and does not write quota balances into
+usage.json.
 
-- Keep `bash` blocks pure click-to-copy: Clicking `Copy` copies `code.textContent` verbatim. Omit `$ ` prompt prefixes and `[optional]` or `{a|b}` syntax metacharacters from runnable `bash` blocks; place syntax synopses and sample command outputs in `text` blocks.
-- Keep Markdown free of bold emphasis: ForeRSI pages use headings, code spans, tables, and list leads for visual hierarchy. Omit double-asterisk and double-underscore bold markers in headings, prose, lists, and tables.
-- Follow Python-Markdown list syntax: `scripts/build_site.py` runs Python-Markdown (`tab_length=4`), so indent nested list items by 4 spaces because 2-space sublists flatten into top-level items. When writing `- Lead: explanation` items, keep `Lead` between 2 and 46 visible characters so `build_site.py` highlights every lead uniformly.
-- Place `<details>` tags at column 0: Keep `<details>`, `<summary>...</summary>`, and `</details>` at column 0 outside code fences with blank lines around inner Markdown blocks.
-- Keep numbers, headers, and links consistent: Use ASCII digits with a single space before unit symbols (`64 MB`, `5 minutes`) except `%`, express decreases as percentages (`latency drops by 35%`), include the 4-line Apache-2.0 SPDX comment header (`SPDX-License-Identifier` and `SPDX-FileCopyrightText`) at the top of `docs/*.md`, and maintain paired `*.md` and `*_zh.md` files across `README`, `CONTRIBUTING`, `docs/`, and `tasks/**/*.md` with top `English | [简体中文](...)` language links.
+After:
+In a running or resumable local session, press `b` to view remaining account
+quota and reset times for each signed-in backend. Results are cached locally
+for 5 minutes; click Refresh or switch accounts to query again immediately.
+```
 
-## Verification before committing
+Replacing inline-code symbol dumps with one concept sentence and a short code block:
 
-1. Cold-reader and code-truth check: Read the modified sections outside `git diff` from a newcomer's perspective, verifying clear actor-verb flow, conditions before actions, and exact agreement with `src/forersi/` and `terminal/`.
-2. Hygiene and site-build check: Run `uv run --no-sync python scripts/verify_local.py --hygiene-only` and `uv run --isolated --no-project --with markdown python scripts/build_site.py --out /tmp/forersi-site-check`, inspect the generated HTML, and delete `/tmp/forersi-site-check`.
+```text
+Before:
+Import `TaskDefaultWorkflow` from `forersi` to reuse parallel exploration
+while customizing `agent_roles`, `effective_team_roles`, `extra_role_tools`,
+`prompts_dirs`, `knowledge_base_dirs`, `extra_prompt_context()`, or
+submission hooks (`validate_direction_submission`, ...).
+
+After:
+Subclass `TaskDefaultWorkflow` to reuse parallel exploration and blind
+verification while layering domain prompts and knowledge articles:
+
+class KernelTaskWorkflow(TaskDefaultWorkflow):
+    workflow_name = "task-kernel"
+    prompts_dirs = (PACKAGE_DIR / "prompts", *TaskDefaultWorkflow.prompts_dirs)
+    knowledge_base_dirs = (
+        PACKAGE_DIR / "knowledge_base",
+        *TaskDefaultWorkflow.knowledge_base_dirs,
+    )
+```
+
+## Site renderer and repository conventions
+
+`scripts/build_site.py`, `site/docs-assets/docs.js`, and `scripts/verify_local.py` enforce these formatting contracts directly:
+
+- Pure click-to-copy `bash` blocks: clicking Copy copies the code text verbatim. Omit `$ ` prompts and bracketed syntax placeholders from runnable `bash` blocks; use `text` blocks for command synopses and sample output.
+- No bold markers: use headings, code spans, tables, and list leads for visual hierarchy without double-asterisk or double-underscore bold markup.
+- Four-space nested lists: Python-Markdown uses `tab_length=4`, so indent child list items by 4 spaces and keep child bullets contiguous with their parent item.
+- Uniform list leads: when using `- Lead: explanation` bullets, keep the lead text between 2 and 46 visible characters so `build_site.py` highlights leads consistently across the list.
+- Column-zero `<details>` folds: place collapsible tags and `<summary>` headers at column 0 outside code fences, with blank lines around inner Markdown blocks.
+- Numbers and units: use ASCII digits with one space before unit symbols (such as "64 MB" or "5 minutes") except `%`, and write decreases as percentages ("latency drops by 35%").
+- Headers and bilingual pairs: start `docs/*.md` files with the 4-line Apache-2.0 SPDX HTML comment header. Keep paired `*.md` and `*_zh.md` files synchronized across root guides, `docs/`, and task templates with top language links.
+
+## Verify before committing
+
+Read the modified page from top to bottom outside `git diff`, then run both hygiene and static-site checks:
+
+```bash
+uv run --no-sync python scripts/verify_local.py --hygiene-only
+uv run --isolated --no-project --with markdown \
+  python scripts/build_site.py --out /tmp/forersi-site-check
+rm -rf /tmp/forersi-site-check
+```

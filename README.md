@@ -213,7 +213,7 @@ Every built-in workflow runs on the same scheduler, pane manager, and lineage st
 | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Reusable sidecars | Standalone or embedded subworkflows for blind review, single-session oversight, and knowledge curation; pair `checker` or `watchdog` with `--reference`, while `sidecar-knowledge` also runs standalone |
 | `<dir>` or `<file.py>` | Custom workflow | Custom Python workflow directory, script, or `module:ClassName` built on top-level `forersi` SDK exports |
 
-See [Workflows and Custom Extensions](docs/workflows.md) for architecture details and the complete custom workflow tutorial.
+See [Custom Workflows](docs/workflows.md) for the built-in workflow package map and the complete custom workflow tutorial.
 
 ## Documentation
 
@@ -223,7 +223,7 @@ Browse the [Documentation Index](docs/README.md) or jump straight to a guide:
 | --- | --- |
 | [User Guide](docs/guide.md) | Task authoring, backend authentication (`pi`, `codex`, `claude`, `agy`), steering a live team, and reading reports |
 | [CLI Reference](docs/cli.md) | Command syntax, `list` states, startup and logging options, exit codes, and session directory layout |
-| [Workflows and Custom Extensions](docs/workflows.md) | Three-layer design, sidecar subworkflows, built-in stage flows, and the Python workflow SDK |
+| [Custom Workflows](docs/workflows.md) | Built-in workflow package map and tutorial for writing, running, and packaging custom Python workflows |
 | [Example Tasks](tasks/README.md) | Runnable tasks for CPU House Prices, GPU SGLang inference, and RSI workflow evolution |
 | [Contributing](CONTRIBUTING.md) | Source build prerequisites, verification checks, packaging, and pull request workflow |
 

@@ -7,51 +7,52 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](code-style_zh.md)
 
-This guide defines the module structure, code readability, commenting, error handling, and workflow prompt conventions for ForeRSI. For human-readable documentation standards, see [docs/doc-style.md](doc-style.md). For local setup, verification commands, and pull request workflow, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+This guide covers package layout, module ordering, docstrings, error handling, and `.j2` workflow prompts across ForeRSI.
 
-## Package and module layout
+For prose and website documentation rules, see [docs/doc-style.md](doc-style.md). For local setup and verification commands, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-Keep the package hierarchy navigable without opening every file:
+## Package boundaries
 
-- Root entry points only: Keep genuine top-level entry points and shared process configuration (`main.py`, `__main__.py`, `config.py`, `logging.py`, and lazy SDK exports in `__init__.py`) at `src/forersi/`. Do not scatter subsystem modules across the package root.
-- Cohesive subpackages: Group modules that share a domain or lifecycle into dedicated subpackages (`cli/`, `sessions/`, `workflow_runtimes/`, `workflows/`, `agent_runtimes/`, `reporting/`, `ui/tui/`, `utils/`). Partition built-in workflows into ForeRSI's three vertical layers (`workflows/task/`, `workflows/rsi/`, `workflows/maintain/`) plus reusable `workflows/sidecar/` subworkflows, self-declaring `workflow_name` on each concrete workflow class, and organize each package into `workflow.py`, `agents/<role>/{agent.py,tools.py}`, `subflows/`, `prompts/`, and `knowledge_base/` rather than scattering role files at the workflow root.
-- Sharp ownership and minimal MCP tools: Keep `workflow_runtimes/` workflow-neutral, keep `agent_runtimes/` as thin CLI adapters, and keep `ui/tui/` viewers read-only over session stores. Bind MCP tools only for transactional workflow state transitions, cross-workgroup wakeups, and shared store writes; do not wrap operations agents already run directly via Bash, Python, or file tools, and keep business logic out of `terminal/vendor/`.
-- Logic-first value judgment: Having callers and tests only proves code is wired in, not that it adds value. Trace the end-to-end execution path to confirm every module, hook, and state field delivers clear payoff on quality, speed, or resource cost, and remove bespoke static preflights or duplicated lifecycle plumbing.
-- Check historical designs before editing: Inspect `git log` (`-L` / `-S`), prior pull requests, `knowledge_base/meta-knowledge/`, and saved session postmortems before refactoring or deleting existing code so real cross-platform, backend, subclass-template, quota-recovery, and storage invariants stay protected while previously falsified pitfalls are not revived.
-- Upfront process design across cold paths: Map out state transitions, single resource owners, and teardown paths before editing runtime code, candidate workflows, or task workspaces. Check repository-wide callers alongside static type checks (`ty check`), and delete superseded code paths as soon as their consumer is removed.
+Keep the `src/forersi/` tree clear enough that a contributor can tell which subpackage owns a behavior before opening individual files:
 
-## Core logic first
+- Keep only entry points, shared config, logging setup, and lazy SDK exports (`__init__.py`) at `src/forersi/`. Put subsystem implementations inside their owning subpackages (see the layout table in [CONTRIBUTING.md](../CONTRIBUTING.md)).
+- Keep `workflow_runtimes/` neutral across workflows, `agent_runtimes/` focused on thin native CLI adapters, and `ui/tui/` viewers read-only over session stores. Never put ForeRSI business logic inside `terminal/vendor/`.
+- Give each built-in workflow under `src/forersi/workflows/` its own `workflow_name` and `README.md`, keeping role agents, subflows, prompts, and knowledge articles in separate subdirectories.
+- Register MCP tools strictly for workflow state transitions, cross-workgroup wakeups, and shared store writes. Leave shell commands and file edits to each agent's native CLI tools.
 
-Organize every module and class from the primary flow down to supporting details so readers never have to scroll past low-level plumbing to find what the code actually does:
+Before refactoring or deleting existing code, check `git log -S/-L`, GitHub Issues and PRs, and packaged `knowledge_base/` notes so cross-platform, harness, quota-failover, and storage invariants stay intact. Judge every module, hook, and field by whether it improves output quality, speed, or cost along the real execution path, since having callers and tests only proves code is wired in. When replacing a path, trace all callers with `ty check` and repo-wide search and delete the old path in the same change.
 
-1. SPDX license header and a concise module docstring stating the file's responsibility.
-2. Module imports, shared constants, and domain type declarations.
-3. Primary state-owning classes and main orchestration or entry-point functions.
-4. Stage helpers, serialization or SQL mapping routines, rollback plumbing, coordinate layout calculations, and auxiliary UI widgets.
+## Core logic at the top
 
-Apply the same top-down ordering inside every class:
+Order every file from main orchestration down to supporting details so readers meet the primary flow on screen 1:
 
-- Place `__init__` and core public entry methods (such as `run`, `run_workflow`, `request_submission`, `send_message`, or `compose`) at the top of the class.
-- Place stage helpers, event handlers, and formatting routines below the primary methods, grouped with clear section dividers when a class spans distinct lifecycle phases.
-- Give functions, methods, parameters, and local variables complete, self-explanatory domain names without leading underscores or cryptic abbreviations (for example `rollback_failed_launch` and `session_directory` rather than `_rollback_failed_launch`, `sdir`, `wg`, `cur`, or `hb`). Express public versus internal boundaries through explicit `__all__` exports, subpackage layout, and top-down ordering; reserve leading underscores for Python special methods (`__init__`, `__getattr__`) or third-party framework hooks that mandate them.
-- Decompose by single state ownership: Keep logic that must be read and changed together in one place, and split only genuinely orthogonal responsibilities that evolve independently (such as worker-pool scheduling versus domain subflows, or runtime persistence versus read-only UI views). Review any first-party file exceeding 300 effective code lines or function exceeding 150 effective code lines (excluding blank lines, pure comments, and docstrings) by reading the entire module end to end to converge accumulated structural drift rather than appending more methods at the bottom. Never chop a file mechanically by line count into scattered single-caller fragments, leave 1-line thin forwarding wrappers on the host class, pass multiple parallel mutable `dict`s across files, introduce reverse `TYPE_CHECKING` host callbacks (`host -> helper -> host`), or hand-mutate another module's storage file format from a caller or UI view: encapsulate extracted state into a cohesive owner class or pure one-way domain module, lift shared parsers/cycle runners/UI chrome into their single owning layer, group multi-file domains into cohesive subpackages (`<module>/{mod.rs, ...}` in Rust) rather than flat directory sprawl, and migrate all callers in one cut without legacy shims or defensive null-masking.
+1. SPDX license header and a short module docstring stating what the file owns.
+2. Imports, constants, and domain data types.
+3. Primary state-owning classes and public entry functions.
+4. Stage helpers, SQL or serialization routines, rollback cleanup, layout math, and helper widgets.
 
-## Function contracts, comments, and ASCII flow diagrams
+Follow the same discipline inside classes and across file splits:
 
-Code must be easy for humans to read in one pass. Do not strip docstrings down to bare stubs, and do not pad comments with vague filler.
+- Put `__init__` and primary public methods (`run`, `run_workflow`) above stage helpers, callbacks, and formatters.
+- Write complete, unabbreviated domain names without leading single underscores (`rollback_failed_launch`, not `_rollback_failed_launch`). Express public boundaries through `__all__`, subpackage layout, and top-down ordering, reserving leading underscores for Python dunder methods or third-party framework hooks.
+- Keep code that changes together in one single-owner module, splitting only orthogonal concerns such as worker scheduling versus domain subflows, or SQLite persistence versus read-only UI views.
+- When a first-party file grows past 300 effective code lines or a function grows past 150 effective code lines (excluding blank lines, comments, and docstrings), read the whole module and simplify accumulated drift instead of appending more branches at the bottom.
+- Never slice sequential steps by line count into single-caller fragments, leave one-line forwarding wrappers on host classes, pass parallel mutable dicts across modules, add reverse host callbacks, or mutate another module's storage files directly.
+
+## Docstrings, comments, and ASCII flow diagrams
 
 ### Function docstrings
 
-Every first-party public function, as well as every helper function that owns a complete stage, subprocess handshake, transaction, or non-obvious invariant, must have a clear English docstring stating:
+Write an English docstring on every public function and every stage helper that owns a subprocess handshake, database transaction, lock transition, or non-obvious invariant. Cover four points concisely:
 
 - Purpose: what decision, stage, or transformation the function performs.
-- Caller or consumer: which command, workflow stage, or runtime invokes it.
-- Output and side effects: what it returns, mutates in memory, or persists on disk.
-- Lifecycle invariants: lock ordering, slot reservation, cancellation behavior, or what remains clean on failure.
+- Caller: which CLI command, workflow stage, or runtime invokes it.
+- Output and side effects: return value plus any in-memory or on-disk mutations.
+- Failure invariants: lock ordering, slot reservation, cancellation, and what stays clean on rollback.
 
-### ASCII workflow and lifecycle diagrams
+### ASCII lifecycle diagrams
 
-Multi-stage workflows, subflows, agent-turn submission loops, cross-process handshakes, and session startup/stop/delete functions must include a compact ASCII flow diagram (`-->`, `+--`, `+->`) in their docstring so maintainers can see stages, branches, and rollback paths at a glance:
+Include a compact ASCII flow diagram (`-->`, `+--`, `+->`) in the docstring of multi-stage workflows, subflows, turn-submission loops, cross-process handshakes, and session startup/stop/delete routines:
 
 ```python
 async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Sequence[str]) -> None:
@@ -68,20 +69,19 @@ async def run_new_workflow(config: Config, terminal: TuiRunner, arguments: Seque
     """
 ```
 
-### Structural comments inside functions
+### Inline comments
 
-- Add short `# Stage:` or invariant comments ahead of major phases, lock-scope transitions, and subtle recovery branches to explain why two steps run in that order or who releases a resource after a handoff.
-- Do not narrate obvious syntax line by line, compare against deleted code, or leave PR/review discussion history in comments.
+Place brief `# Stage:` or invariant comments before major phase boundaries, lock-scope transitions, and recovery branches where code order alone is not obvious. Skip line-by-line narration of ordinary syntax, comparisons against deleted code, and PR review notes.
 
-## Error handling and diagnostics
+## Error handling and output streams
 
-- Validate at the owning boundary: Reject invalid CLI combinations in `cli/validation.py` (exit code `2`), validate structured agent inputs through Pydantic models, and raise `ToolError` in MCP tool handlers when an agent should correct and retry its submission.
-- Surface broken invariants: Catch only exceptions the caller can handle or roll back cleanly. Never replace missing required state or unexpected failures with silent empty defaults.
-- Separate output streams: Emit Python diagnostics through `from loguru import logger` configured via `logging.py`. Write explicit command results (`forersi list`, `--version`, `stopped session ...`) to `stdout` and usage errors to `stderr`.
+- Validate at the entry boundary: reject invalid CLI flag combinations in `cli/validation.py` with exit code `2`, validate structured agent inputs with Pydantic models, and raise `ToolError` inside MCP handlers when the agent should fix its input and retry in the same turn.
+- Fail loudly on broken invariants: catch only exceptions the caller can handle or roll back cleanly, and never hide missing state behind silent empty defaults.
+- Keep output streams separate: emit diagnostics via `from loguru import logger` configured in `logging.py`, sending normal command output to standard output and usage errors to standard error.
 
-## Workflow prompts and built-in knowledge
+## Workflow `.j2` prompts and built-in knowledge
 
-Workflow `.j2` templates and packaged `knowledge_base/` directories are executable workflow code and follow strict ownership boundaries:
+Workflow `.j2` templates and packaged `knowledge_base/` articles are executable workflow source code:
 
-- Clean standing charters versus turn briefs: Keep prompt-cached `system.j2` templates focused on durable role ownership, file layout, and hard state contracts, and keep `<step>.j2` templates focused on current turn context, submission format, and two or three plain decision-point principle sentences.
-- Single owning layer per rule: Express universal working paradigms once in `prompts/`, domain ecosystem references and companion scripts in `knowledge_base/`, and deterministic contracts in Python workflow code. Never hard-code single-incident patches or harness filenames into general prompts, never disguise a concrete example as a generalized synonym menu across multiple templates, and verify that every general prompt rule transfers unchanged to an unrelated task domain.
+- Keep prompt-cached `system.j2` files focused on durable role responsibilities, workspace paths, and state contracts. Keep `<step>.j2` files focused on live turn context, submission schemas, and two or three plain decision principles.
+- Put universal working principles once in `prompts/`, domain references and helper scripts in `knowledge_base/`, and deterministic state checks in Python workflow code. Do not hard-code single-incident patches or backend filenames into general prompts.

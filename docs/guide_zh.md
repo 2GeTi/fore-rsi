@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 - 初次安装与示例试跑：见[快速开始](../README_zh.md#快速开始)
 - 命令语法、参数默认值、退出码与目录结构：见 [CLI 参考](cli_zh.md)
-- 自定义工作流、多角色流水线与内置步骤细节：见[工作流手册](workflows_zh.md)
+- 内置工作流导航与 Python 工作流编写教程：见[自定义工作流](workflows_zh.md)
 
 ## 选择工作流
 

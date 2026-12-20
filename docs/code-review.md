@@ -7,53 +7,55 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](code-review_zh.md)
 
-This guide defines the shared review standard for ForeRSI across both self-review (before committing or opening a pull request) and reviewing incoming pull requests, for human contributors and AI coding agents alike. Every review runs top-down from first principles to verification so effort never goes into polishing line-level details inside a flawed premise or bloated scope.
+This guide sets the review bar for both self-review before committing and incoming pull request review across human contributors and coding agents.
 
-## Pass 0: First-Principles Premise and Scope Check
+Every review runs top-down from problem scope to local tests so nobody spends an hour polishing variable names inside code that should not exist.
 
-Run Pass 0 before inspecting line-level implementation details, whether evaluating your own draft or another contributor's pull request:
+## Pass 0: check premise, ownership, and scope first
 
-- Question every premise down to ground truth: Do not treat existing habits, an initial draft, or a pull request description as given. Strip away surface wrappers and verify first whether the problem genuinely exists given the project's current stage and existing paths, and whether the observed symptom is causally attributed to the right layer rather than an upstream workflow, protocol, or environmental mismatch. When a real problem exists at this layer, verify whether each proposed mechanism or constraint needs to exist at all, determine the single natural owner of state from its true lifecycle, and derive the irreducible minimal design from a blank sheet.
-- Prefer upstream dissolution and causal autonomy: Compare reshaping underlying state or ownership so extra commands, wrappers, and synchronization layers disappear, giving agents primary context and authority to judge by causality rather than hardcoded thresholds or static heuristics, and adding deterministic code strictly at genuine deterministic contracts such as locks, persistence, authentication, and exact syntax. Think two steps ahead across long-running sessions and unrelated task families to check incentives, user friction, and existing safety boundaries.
-- Converge scope before line-level review: When the problem does not exist or belongs upstream, keep zero added code (decline or close the proposal cleanly rather than inventing a trimmed-down version). During self-review, delete over-engineered layers and rebuild around the minimal design before writing tests or documentation. During pull request review, ask clearly for scope or ownership simplification upfront rather than debugging details inside code that should be removed or relocated.
+Before reading line-by-line diffs, answer three questions from primary code and session logs:
 
-## Four-Pass Deep Review
+1. Problem existence and layer: Check real code and run records rather than taking a draft or PR summary for granted. If the root cause sits upstream in a workflow prompt, external protocol, or environment setup, or no longer reproduces on `main`, stop there and keep zero added code.
+2. Simplest state ownership: Compare three options before accepting new plumbing: simplifying upstream state ownership so extra wrappers vanish, giving agents primary context and tools to judge directly instead of adding hardcoded thresholds, or writing deterministic code strictly for locks, persistence, auth, and exact syntax. Check two steps ahead across long unattended runs and unrelated task domains.
+3. Scope before line review: During self-review, delete over-built layers and rebuild around the minimal design before writing tests or docs. When reviewing a pull request whose scope or ownership is off, explain the simpler direction calmly upfront rather than leaving dozens of minor style nitpicks.
 
-Once Pass 0 confirms that the premise, state ownership, and scope are sound, review the change in four focused passes, setting aside prior notes between passes so each dimension receives fresh attention:
+## Four focused review passes
 
-### Pass 1: Complete Module Correctness and Symmetric Surfaces
+Once Pass 0 holds, inspect the change in four separate passes, setting aside earlier notes between passes so each angle gets fresh attention.
 
-- Read complete modified modules, callers, and readers on disk rather than diff hunks or summaries alone, and trace init, concurrency, cancellation, timeout, rollback, recovery, and cleanup end to end.
-- When changing prompts, tool schemas, or step transitions, read the rendered step template directly against `ExpectedToolCalls`, `is_step_complete`, `retry_prompt`, tool guards, and turn-start inbox delivery in `base_agent.py`, judging the naive worker's easiest move first.
-- Sweep implied symmetric surfaces (CLI modes, live vs dormant views, backends, OSes, packaging, EN/ZH docs) and report only reachable defects with concrete triggers.
+### Pass 1: full modules and related paths
 
-### Pass 2: Historical Invariants, Single Ownership, and Subtraction
+- Read complete modified files along with their callers and readers on disk rather than diff hunks alone, tracing startup, concurrency, cancellation, timeouts, rollback, recovery, and cleanup end to end.
+- When changing `.j2` prompts, tool schemas, or step transitions, read the rendered template alongside `base_agent.py` turn-start inbox delivery and step guards, asking what a model with zero outside context will do first.
+- Check related entry paths in the same sweep (lifecycle commands, live versus dormant views, all four CLI backends, Linux/macOS/Windows, packaging manifests, and paired EN/ZH docs). Report only reachable bugs with concrete triggers.
 
-- Inspect Git history on modified modules so load-bearing invariants and previously solved edge cases stay intact.
-- Verify clean single-owner module boundaries without parallel state maps, thin forwarding shims, silent fallback branches, or cross-module storage mutations.
-- Search repository-wide for every added, modified, or retired symbol and concept, deleting dead helpers, write-only fields, unused exports, compatibility shims, and stale comments or prompt prose in the same cut. Apply the same subtraction bar to tests: fold new assertions into existing real lifecycle flows instead of stacking standalone fixtures or synthetic micro-mocks, and enforce a hard overall deadline on every wait loop.
+### Pass 2: Git history, single ownership, and dead-code deletion
 
-### Pass 3: Code Craft, Interface Clarity, and Bilingual Documentation
+- Check `git log -S/-L` and related GitHub Issues or PRs on touched files so previously fixed edge cases stay intact.
+- Confirm single-owner boundaries without parallel mutable dicts across files, one-line forwarding shims, silent fallback branches, or cross-module writes into another module's storage files.
+- Search the repository for every touched or retired symbol and delete dead helpers, write-only fields, unused exports, shims, and outdated prompt or doc lines in the same change. Fold new assertions into existing lifecycle tests instead of stacking isolated micro-mocks, and put an overall timeout on every wait loop.
 
-- Verify top-down file organization (primary state and entry orchestration ahead of helpers), complete self-explanatory names, clear function contracts, and ASCII lifecycle diagrams on multi-stage flows as specified in [docs/code-style.md](code-style.md).
-- Check that user interfaces and status outputs remain proportional, readable at a glance, and free of duplicate notices or defensive micro-print.
-- Read affected documentation from a newcomer's path independent of the diff, following [docs/doc-style.md](doc-style.md) for English pages or [docs/doc-style_zh.md](doc-style_zh.md) for Chinese pages, and verifying every command, option, default, and behavioral claim directly against backend code.
+### Pass 3: readability, UI, and documentation
 
-### Pass 4: End-to-End Verification and Zero-Poisoning Blind Check
+- Check top-down module ordering, clear unabbreviated names, function docstrings, and ASCII flow diagrams against [docs/code-style.md](code-style.md).
+- Confirm terminal panes, modals, and status messages read cleanly at a glance without duplicate banners or defensive micro-print.
+- Read updated docs outside `git diff` from a newcomer's perspective ([docs/doc-style.md](doc-style.md) for English, [docs/doc-style_zh.md](doc-style_zh.md) for Chinese), verifying every flag, default, and command against source code.
 
-- Run `uv run --no-sync python scripts/verify_local.py` (see [docs/ci-cd.md](ci-cd.md)), inspect raw output, and confirm zero leftover build directories.
-- On major changes, run a fresh read-only blind review receiving only the verbatim goal, workspace path, and base Git ref (zero author rationale or checklists); treat any defect as a class signal and fix siblings together.
+### Pass 4: local verification and single blind review
 
-## Self-Review and Pull Request Workflows
+- Run `uv run --no-sync python scripts/verify_local.py` (see [docs/ci-cd.md](ci-cd.md)), read the raw output, and confirm no temporary build folders remain.
+- When submitting a pull request that an independent reviewer or standing PR maintainer will review, Pass 0 through Pass 4 self-review plus `verify_local.py` is enough, so do not spawn a duplicate blind-review subagent beforehand. Run one fresh read-only blind reviewer (passing only the verbatim user request, workspace path, base Git ref, and principle file paths) only when delivering a major cross-module refactor directly without independent PR review.
 
-### Self-Review Before Opening or Updating a PR
+## Pull request workflow
 
-- Audit your full `git diff origin/main` from Pass 0 through Pass 4 as if reviewing an unfamiliar submission.
-- Keep each pull request focused on one coherent responsibility. When a fix exposes sibling occurrences of the same root cause or supersedes an older path, converge and delete the superseded path in the same change rather than stacking partial patches.
-- Report only verification commands and outcomes that were actually executed.
+### Before opening or updating your PR
 
-### Reviewing and Merging Pull Requests
+- Review your full `git diff origin/main` from Pass 0 through Pass 4 as if reading an unfamiliar submission.
+- Keep one coherent responsibility per pull request, deleting any older code path that your change replaces.
+- Record only verification commands and results that you actually ran.
 
-- Isolated inspection: Fetch the latest `origin/main` and pull request head commit into a dedicated temporary `git worktree` so active local branches and uncommitted edits are never disturbed, and delete the temporary worktree as soon as the review pass finishes. When waiting on external CI runs, new commits, or contributor replies, use OS-level event blocking at zero idle token cost rather than short polling timers.
-- Calm and clear feedback: Keep all review comments calm, friendly, easy to understand, clear, and concise. Explain the root cause and the cleanest direction of convergence directly, skip minor line-level nitpicks inside sections that Pass 0 recommends simplifying or removing, and follow up kindly on long-inactive pull requests to offer help or rebasing guidance without pressure.
-- Merge discipline: Merge only after Pass 0 through Pass 4 hold with zero open defects and both local and CI checks pass on the exact head commit (including combined verification when concurrent pull requests modify overlapping or interacting modules). Keep squash commit titles and bodies accurate, concise, and free of AI attribution trailers.
+### Reviewing and merging incoming PRs
+
+- Inspect in a disposable worktree: fetch `origin/main` and the PR head into a temporary `/tmp` `git worktree` so local branches stay untouched, and remove the worktree when finished. Wait on CI runs or new commits with zero-token OS-level event scripts instead of polling timers.
+- Keep feedback calm and direct: state the root cause and cleanest fix clearly, and check in kindly on quiet pull requests without pressure.
+- Merge cleanly: merge only when Pass 0 through Pass 4 pass with zero open defects and CI is green on the head commit (running combined verification first when concurrent PRs touch interacting modules). Keep squash commit titles and bodies accurate and free of AI attribution trailers.

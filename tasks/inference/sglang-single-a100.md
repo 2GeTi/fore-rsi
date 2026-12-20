@@ -6,9 +6,9 @@ Optimize BF16 streaming inference for `Qwen/Qwen3.5-35B-A3B` on a single NVIDIA 
 
 ## Task requirements
 
-- Model and engine: `Qwen/Qwen3.5-35B-A3B` (original BF16 weights) on SGLang `v0.5.23` (`297e54fd105e974cdf401e5b4d20253a22c16f90`), `TP=1`, `262,144`-token context window.
-- Workload and fidelity: `agentx-harness==1.0.12` replaying `semianalysis_cc_traces_weka_062126_256k` at `1` and `16` concurrent sessions (`300`-second timed window per level, zero request errors, and zero grace-period cancellations).
-- Objectives: increase output throughput (`output_token_throughput`, tokens/s) and P95 interactivity (tok/s derived from `full_response_inter_token_latency`), and reduce mean and P95 TTFT (ms) and ITL (ms/token), reported separately at concurrency `1` and `16`.
+- Model and engine: `Qwen/Qwen3.5-35B-A3B` (original BF16 weights) on SGLang v0.5.23 (`297e54fd105e974cdf401e5b4d20253a22c16f90`), running single-GPU `TP=1` with a 262,144-token context window.
+- Workload and fidelity: `agentx-harness==1.0.12` replaying `semianalysis_cc_traces_weka_062126_256k` at 1 and 16 concurrent sessions (300-second timed window per level, zero request errors, and zero grace-period cancellations).
+- Objectives: increase output throughput (`output_token_throughput`, tokens/s) and P95 interactivity (tok/s derived from `full_response_inter_token_latency`), and reduce mean and P95 TTFT (ms) and ITL (ms/token), reported separately at concurrency 1 and 16.
 - Hardware budget: 1 NVIDIA A100 80GB GPU per service instance; up to 4 idle A100 80GB GPUs acquired dynamically across the shared cluster without pinning fixed GPU IDs or disturbing external jobs.
 - Scope: execution graphs, scheduling, hierarchical or recurrent state management, CUDA/Triton/CUTLASS kernels, speculative execution, and launch flags within single-GPU 80GB capacity.
 - Time budget: 8 hours.

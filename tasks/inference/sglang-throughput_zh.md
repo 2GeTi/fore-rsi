@@ -23,7 +23,7 @@
 
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
-export ARTIFACTS_DIR="${ARTIFACTS_DIR:?请设为当前探索条目的 artifacts/ 目录}"
+export ARTIFACTS_DIR="${ARTIFACTS_DIR:?设为当前探索节点的 artifacts/ 目录}"
 export ITERATION="tp2-bf16"
 export SGLANG_PORT=30000
 export MODEL_SERVICE_URL="http://127.0.0.1:${SGLANG_PORT}/v1/chat/completions"

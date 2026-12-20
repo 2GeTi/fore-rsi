@@ -11,7 +11,7 @@ Use this guide to pick a workflow across ForeRSI's three layers, write task file
 
 - Install & demo: see [Quick start](../README.md#quick-start)
 - Flags & files: see the [CLI Reference](cli.md)
-- Custom workflows: see [Workflows](workflows.md)
+- Custom workflows: see [Custom Workflows](workflows.md)
 
 ## Choose a workflow
 
