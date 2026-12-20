@@ -27,7 +27,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forersi.agent_runtimes import canonical_harness_name
 from forersi.config import WorkflowConfig
-from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.agent_scheduler import (
@@ -59,6 +58,7 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     commit_coordinator_task_submission,
     record_operator_intent,
 )
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
 from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces

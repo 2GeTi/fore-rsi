@@ -41,6 +41,7 @@ from forersi.utils.paths import (
 from forersi.workflow_runtimes.context_handoff import HandoffSection
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.shared_docs import SharedDocs, SharedVisibilityScope
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
     prune_git_worktrees,
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.agent_scheduler import AgentScheduler
     from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
+    from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
     from forersi.workflow_runtimes.subworkflows import SubworkflowResult
     from forersi.workflow_runtimes.task import TaskSubmission
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
@@ -391,10 +393,56 @@ class BaseWorkflow(ABC):
         return now - self.standby_started_at >= 15.0
 
     @classmethod
+    def render_session_report(
+        cls,
+        pool: ExplorationPool,
+        goal: str,
+        *,
+        outcome: str | None = None,
+        usage: SessionUsageSummary | None = None,
+        knowledge_base: KnowledgeBase | None = None,
+        selecting_focuses: Sequence[str] = (),
+        write_brief: bool = True,
+    ) -> None:
+        """Render `<session>/report.md` (and optional `frontier_brief.md`) via the default report publisher."""
+        from forersi.reporting.task_report import write_task_report
+
+        write_task_report(
+            pool,
+            goal,
+            outcome=outcome,
+            usage=usage,
+            knowledge_base=knowledge_base,
+            selecting_focuses=selecting_focuses,
+            write_brief=write_brief,
+        )
+
+    @classmethod
+    def render_session_frontier_brief(
+        cls,
+        pool: ExplorationPool,
+        goal: str,
+        *,
+        outcome: str | None = None,
+        usage: SessionUsageSummary | None = None,
+        knowledge_base: KnowledgeBase | None = None,
+        selecting_focuses: Sequence[str] = (),
+    ) -> None:
+        """Render `<session>/explorations/frontier_brief.md` via the default brief publisher."""
+        from forersi.reporting.frontier_brief import write_frontier_brief
+
+        write_frontier_brief(
+            pool,
+            goal,
+            outcome=outcome,
+            usage=usage,
+            knowledge_base=knowledge_base,
+            selecting_focuses=selecting_focuses,
+        )
+
+    @classmethod
     def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
         """Finalize an already-paused session offline when the user terminates it from the UI."""
-        from forersi.reporting import BASELINE_ID
-        from forersi.reporting.task_report import write_task_report
         from forersi.workflow_runtimes.exploration_pool import (
             ACTIVE_EXPLORATION_STATUSES,
             ExplorationPool,
@@ -438,7 +486,7 @@ class BaseWorkflow(ABC):
                 record["stop_reason"] = stop.reason
                 write_private_text(record_path, json.dumps(record, indent=2) + "\n")
         builtin_roots = tuple(getattr(cls, "knowledge_base_dirs", ()))
-        write_task_report(
+        cls.render_session_report(
             pool,
             task.current_task.task_submission.goal,
             outcome=stop.reason,

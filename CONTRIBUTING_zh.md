@@ -29,14 +29,14 @@ uv tool install --python 3.13 --reinstall -e .
 
 | 路径 | 职责说明 |
 | --- | --- |
-| `src/forersi/__init__.py` | 按需延迟加载的公开 SDK 导出（`BaseWorkflow`、`BaseAgent` 及顶层工作流与配置类）。 |
+| `src/forersi/__init__.py`、`py.typed` | 按需延迟加载的公开 SDK 导出（`BaseWorkflow`、`BaseAgent` 及顶层工作流与配置类）与 PEP 561 类型声明标记。 |
 | `src/forersi/cli/`、`main.py` | 命令行参数解析、入口边界校验（`cli/validation.py`，退出码 `2`）与命令分发。 |
 | `src/forersi/sessions/` | 独立工作流宿主启动、待命与恢复流程（`host.py`）、会话锁、SQLite 绑定（`manager.py`）与 `--ssh` 远程镜像。 |
 | `src/forersi/workflow_runtimes/` | 与具体工作流解耦的核心运行时：工作流发现（`loader.py`）、角色配额调度、工作组、子工作流、零空闲 Token 监听与 `ExplorationPool` 存储。 |
 | `src/forersi/workflows/` | 跨层原则 `principles/`，以及任务层、工作流层、基础设施层与通用子工作流包（各包同目录维护 `README.md`）。自定义工作流见 [docs/workflows_zh.md](docs/workflows_zh.md)。 |
 | `src/forersi/agent_runtimes/` | 原生 Agent CLI 适配层、登录检查、用量统计与本地回环 MCP 通信（`tool_mcp.py`）。 |
 | `src/forersi/reporting/` | 实时 `report.md` 与 `explorations/frontier_brief.md` 生成、对比表与 Matplotlib 进展曲线。 |
-| `src/forersi/ui/tui/` | 终端工作区管理与只读的 Textual `Work progress` 进展查看界面。 |
+| `src/forersi/ui/tui/`、`src/forersi/ui/web/` | 终端工作区管理、只读的 Textual `Work progress` 进展查看界面及同级只读 Web 前端包。 |
 | `src/forersi/utils/` | 分层 Jinja2 提示词渲染（`prompt_renderer.py`）、原子文件写入与跨平台进程工具。 |
 | `terminal/` | 内置 Rust 终端复用器与工作区服务端（`terminal/vendor/` 存放上游 crate，不放业务逻辑）。 |
 | `docs/`、`tasks/` | 成对维护的中英文用户手册、开发规范与可运行示例任务。 |

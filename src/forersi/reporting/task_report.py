@@ -174,7 +174,6 @@ def write_task_report(
             }
         )
 
-    is_evolving = outcome is None
     baseline_name = (
         items[baseline_index].name
         if baseline_index is not None and 0 <= baseline_index < len(items)
@@ -211,7 +210,6 @@ def write_task_report(
                 baseline_index,
                 items=items,
                 is_zh=is_zh,
-                is_evolving=is_evolving,
                 total_explorations=len(items),
                 usage=usage,
                 baseline_name=baseline_name,
@@ -316,7 +314,6 @@ def render_comparisons(
     *,
     items: Sequence[ExplorationItem] = (),
     is_zh: bool = False,
-    is_evolving: bool = False,
     total_explorations: int = 0,
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
@@ -335,7 +332,6 @@ def render_comparisons(
         metric="",
         unit="",
         is_zh=is_zh,
-        is_evolving=is_evolving,
         items=items,
         usage=usage,
         baseline_name=baseline_name,

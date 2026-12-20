@@ -31,6 +31,10 @@ from forersi.workflow_runtimes.knowledge_base import (
     META_KNOWLEDGE_KIND,
     KnowledgeBase,
 )
+from forersi.workflow_runtimes.metric_comparisons import (
+    FRONTIER_BRIEF_FILENAME,
+    MATURE_ARCHIVE_FILENAME,
+)
 from forersi.workflow_runtimes.shared_docs import PER_ITEM_WRAPPER_RE, SharedDocs
 from forersi.workflow_runtimes.task import read_task_budgets
 from forersi.workflow_runtimes.task_state import (
@@ -63,8 +67,6 @@ __all__ = [
     "write_frontier_brief",
 ]
 
-FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
-MATURE_ARCHIVE_FILENAME = "mature_archive.md"
 MAX_FRONTIER_BRIEF_BYTES = 16_384
 MAX_FRONTIER_CATALOG_ITEMS = 16
 MAX_FRONTIER_MATURE_UNBOUNDED = 24

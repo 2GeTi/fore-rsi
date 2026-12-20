@@ -18127,7 +18127,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
             await pilot.pause()
             ev_app.language = "en"
             ev_app.sync_tab_labels()
-            ev_app.graph.show_items(ev_app.items, ev_app.selected, frozenset(), ev_app.report_paths)
+            ev_app.graph.show_items(ev_app.items, ev_app.selected, ev_app.report_paths)
             en_dag_text = str(ev_app.graph.canvas_surface.render())
             ev_app.team_graph.show_team(ev_snap, live=True)
             await pilot.pause()
@@ -18141,7 +18141,7 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
             ev_app.language = "zh"
             ev_app.sync_tab_labels()
-            ev_app.graph.show_items(ev_app.items, ev_app.selected, frozenset(), ev_app.report_paths)
+            ev_app.graph.show_items(ev_app.items, ev_app.selected, ev_app.report_paths)
             zh_dag_text = str(ev_app.graph.canvas_surface.render())
             ev_app.team_graph.show_team(ev_snap, live=True)
             await pilot.pause()
@@ -18297,11 +18297,33 @@ async def verify_directory_workflow_and_live_switching() -> None:
 
             # Verify 14.3 FPS active animation + 0 FPS detached pause, Chinese runtime error diagnostic,
             # `--reference` archive exclusion, and lag-free `ProgressDivider` chart overlay clamping.
-            from forersi.ui.tui.work_progress.exploration_graph import ANIMATION_INTERVAL_SECONDS
+            from importlib.resources import files as package_files
+
+            from forersi.ui.tui.work_progress.canvas_view import ANIMATION_INTERVAL_SECONDS
             from forersi.ui.tui.work_progress.i18n import summarize_pause_reason
             from forersi.ui.tui.work_progress.subworkflow_sessions import (
                 excluded_reference_session_names,
             )
+
+            expected_packaged_files = (
+                package_files("forersi").joinpath("py.typed"),
+                package_files("forersi.ui.web").joinpath("README.md"),
+                package_files("forersi.workflows.task.default").joinpath("README.md"),
+                package_files("forersi.workflows.task.inference").joinpath("README.md"),
+                package_files("forersi.workflows.rsi.default").joinpath("README.md"),
+                package_files("forersi.workflows.maintain.default").joinpath("README.md"),
+                package_files("forersi.workflows.sidecar.checker").joinpath("README.md"),
+                package_files("forersi.workflows.sidecar.watchdog").joinpath("README.md"),
+                package_files("forersi.workflows.sidecar.knowledge").joinpath("README.md"),
+            )
+            for packaged_resource in expected_packaged_files:
+                if (
+                    not packaged_resource.is_file()
+                    or not packaged_resource.read_text(encoding="utf-8").strip()
+                ):
+                    raise AssertionError(
+                        f"Expected packaged wheel resource to exist and be non-empty: {packaged_resource}"
+                    )
 
             if ANIMATION_INTERVAL_SECONDS != 0.07:
                 raise AssertionError(
@@ -20932,7 +20954,7 @@ async def verify_scalable_pool_usage_and_reporting() -> None:
             total_explorations=3,
             active_seconds=1800.0,
         )
-        t_scale = build_chart_scale("higher", t_obs, t_base, t_meta)
+        t_scale = build_chart_scale("higher", t_base, t_meta)
         t_stops = select_milestone_chain(t_obs, t_base, t_bidx, t_scale, t_meta)
         if [st.exploration_id for st in t_stops] != ["0", "5", "2"]:
             raise AssertionError(
@@ -28707,7 +28729,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
         selected = app.selected
         original_width, original_height = graph.canvas_width, graph.canvas_height
         wrapped_reports = [Path(f"watchdog-1-review-{idx}.md") for idx in range(1, 7)]
-        graph.show_items(app.items, app.selected, frozenset(), wrapped_reports)
+        graph.show_items(app.items, app.selected, wrapped_reports)
         wrapped_text = str(graph.canvas_surface.render())
         if (
             graph.canvas_width > original_width
@@ -28719,7 +28741,7 @@ async def verify_outputs_and_tui(session_dir: Path) -> None:
                 f"Expected wrapped Watchdog chain to stay within DAG width ({graph.canvas_width} vs {original_width}) "
                 f"with row-wrap connector:\n{wrapped_text}"
             )
-        graph.show_items(app.items, app.selected, frozenset(), app.report_paths)
+        graph.show_items(app.items, app.selected, app.report_paths)
         zoom_out = app.query_one("#graph-zoom-out", Button)
         zoom_in = app.query_one("#graph-zoom-in", Button)
         zoom_reset = app.query_one("#graph-zoom-reset", Button)
@@ -39222,7 +39244,6 @@ async def verify_runtime_io_compaction_and_context_scaling() -> None:
             metric="throughput",
             unit="tok/s",
             is_zh=False,
-            is_evolving=True,
             total_explorations=5,
             active_seconds=305.0,
             total_turns=42,

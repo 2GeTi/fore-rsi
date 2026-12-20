@@ -22,14 +22,11 @@ from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
 from textual import events
-from textual.geometry import Offset, Region, Size
-from textual.strip import Strip
-from textual.timer import Timer
+from textual.geometry import Offset, Region
 
 from forersi.agent_runtimes.usage_store import infer_role_name
 
-from .exploration_graph import (
-    ANIMATION_INTERVAL_SECONDS,
+from .canvas_view import (
     ARROWHEAD,
     BOX_LINE_GLYPHS,
     BRIDGE_CROSS_GLYPH,
@@ -38,10 +35,11 @@ from .exploration_graph import (
     LINE_RIGHT,
     LINE_UP,
     BakedCometBox,
-    CanvasPanScrollView,
-    CanvasSurfaceProxy,
+    VirtualizedCardCanvas,
     bake_comet_box,
+    format_left_right_card_line,
     node_midpoint,
+    padded_card_line,
 )
 from .i18n import (
     COLOR_AMBER,
@@ -155,11 +153,11 @@ class TeamPlacedCard:
     painted_tick: int | None = field(default=None, repr=False)
 
 
-class AgentTeamGraph(CanvasPanScrollView):
+class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
     """Virtualized multi-pool canvas rendering any workflow or meta-workflow team topology.
 
-    Uses `ScrollView` line virtualization (`render_line`), cached per-row `Strip`s, pre-baked
-    `BakedCometBox` frames, and viewport culling so animation ticks run in O(visible_rows).
+    Inherits `VirtualizedCardCanvas` line virtualization (`render_line` with cached `Strip`s),
+    pre-baked `BakedCometBox` frames, and viewport culling so animation ticks run in O(visible_rows).
     """
 
     DEFAULT_CSS = """
@@ -167,32 +165,15 @@ class AgentTeamGraph(CanvasPanScrollView):
     """
 
     def __init__(self) -> None:
-        """Initialize empty canvas buffers, Strip cache, and paused animation timer."""
+        """Initialize team wire buffers and snapshot state above `VirtualizedCardCanvas`."""
         super().__init__()
-        self.canvas_surface = CanvasSurfaceProxy(self)
-        self.canvas_width = 0
-        self.canvas_height = 0
         self.header_row: Text | None = None
         self.box_lines: dict[tuple[int, int], tuple[int, Text]] = {}
         self.edge_h_cells: dict[tuple[int, int], int] = {}
         self.edge_v_cells: dict[tuple[int, int], int] = {}
         self.arrows_right: set[tuple[int, int]] = set()
-        self.cards: list[TeamPlacedCard] = []
-        self.active_nodes: list[TeamPlacedCard] = []
         self.member_regions: dict[Region, AgentMemberSnapshot] = {}
-        self.canvas_rows: list[Text] = []
-        self.row_strips: list[Strip | None] = []
-        self.anim_tick = 0
-        self.anim_timer: Timer | None = None
         self.snapshot: AgentTeamSnapshot = AgentTeamSnapshot()
-
-    def on_mount(self) -> None:
-        """Create the paused animation timer resumed only while active cards are visible."""
-        super().on_mount()
-        self.anim_timer = self.set_interval(
-            ANIMATION_INTERVAL_SECONDS, self.advance_animation, pause=True
-        )
-        self.sync_animation_timer()
 
     def show_team(
         self,
@@ -556,6 +537,56 @@ class AgentTeamGraph(CanvasPanScrollView):
         )
         return card, tracked
 
+    def bake_team_member_card(
+        self,
+        member: AgentMemberSnapshot,
+        *,
+        x: int,
+        y: int,
+        width: int,
+        color: str,
+        muted: bool,
+        working: bool,
+        eff_state: str,
+        top_line: Text,
+        status_text: str,
+        status_style: str,
+    ) -> TeamPlacedCard:
+        """Bake a 4-row team member card with `model ↗` rail badge and live spinner/comet state."""
+        model_tag = format_member_model(member, max_cells=max(8, width - 5))
+        base_glyph = (
+            "✕" if eff_state == "failed" else ("!" if eff_state == "auth_required" else "○")
+        )
+
+        def build_interior(spinner: str | None) -> list[Text]:
+            glyph = spinner if (spinner is not None and working) else base_glyph
+            status_row = padded_card_line(
+                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
+                width,
+            )
+            return [top_line, status_row]
+
+        baked = bake_comet_box(
+            width=width,
+            height=TEAM_CARD_HEIGHT,
+            color=color,
+            selected=False,
+            muted=muted,
+            working=working,
+            interior_builder=build_interior,
+            header_right=f"{model_tag} ↗" if model_tag else "↗",
+            header_right_style="dim",
+        )
+        return TeamPlacedCard(
+            x=x,
+            y=y,
+            width=width,
+            height=TEAM_CARD_HEIGHT,
+            working=working,
+            baked=baked,
+            member=member,
+        )
+
     def build_singleton_card(
         self,
         member: AgentMemberSnapshot,
@@ -582,18 +613,14 @@ class AgentTeamGraph(CanvasPanScrollView):
             )
         )
         muted = eff_state in ("paused", "sleeping", "retired") and not working
-        model_tag = format_member_model(member, max_cells=max(8, width - 5))
-
-        name_line = padded_box_line(
+        name_line = padded_card_line(
             Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
-            width=width,
+            width,
         )
         status_text = self.describe_member_activity(member, eff_state)
         if review_count > 0 and not working and not auth_needed:
             reviews_note = self.app.tr("{count} reviews").format(count=review_count)
             status_text = f"{status_text} · {reviews_note}"
-
-        base_glyph = "✕" if eff_state == "failed" else ("!" if auth_needed else "○")
         status_style = (
             "dim"
             if muted
@@ -603,35 +630,18 @@ class AgentTeamGraph(CanvasPanScrollView):
                 else (color if color != "default" else "")
             )
         )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_glyph
-            s_row = padded_box_line(
-                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
-                width=width,
-            )
-            return [name_line, s_row]
-
-        baked = bake_comet_box(
-            width=width,
-            height=TEAM_CARD_HEIGHT,
-            color=color,
-            selected=False,
-            muted=muted,
-            working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{model_tag} ↗" if model_tag else "↗",
-            header_right_style="dim",
-        )
-        return TeamPlacedCard(
+        return self.bake_team_member_card(
+            member,
             x=x,
             y=y,
             width=width,
-            height=TEAM_CARD_HEIGHT,
+            color=color,
+            muted=muted,
             working=working,
-            baked=baked,
-            member=member,
+            eff_state=eff_state,
+            top_line=name_line,
+            status_text=status_text,
+            status_style=status_style,
         )
 
     def build_aux_pool_card(
@@ -657,9 +667,7 @@ class AgentTeamGraph(CanvasPanScrollView):
         )
         muted = eff_state in ("paused", "sleeping") and not working
         item_badge = " ".join(f"#{eid}" for eid in member.item_ids) if working else ""
-        model_tag = format_member_model(member, max_cells=max(8, width - 5))
-
-        top_line = format_left_right_box_line(
+        top_line = format_left_right_card_line(
             left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
             right=Text(item_badge, style=f"bold {active_color}", no_wrap=True),
             width=width,
@@ -668,7 +676,6 @@ class AgentTeamGraph(CanvasPanScrollView):
         if review_count > 0 and not working and not auth_needed:
             reviews_note = self.app.tr("{count} reviews").format(count=review_count)
             status_text = f"{status_text} · {reviews_note}"
-        base_glyph = "✕" if eff_state == "failed" else ("!" if auth_needed else "○")
         status_style = (
             "dim"
             if muted
@@ -678,35 +685,18 @@ class AgentTeamGraph(CanvasPanScrollView):
                 else (f"bold {active_color}" if working else "")
             )
         )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_glyph
-            s_row = padded_box_line(
-                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
-                width=width,
-            )
-            return [top_line, s_row]
-
-        baked = bake_comet_box(
-            width=width,
-            height=TEAM_CARD_HEIGHT,
-            color=color,
-            selected=False,
-            muted=muted,
-            working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{model_tag} ↗" if model_tag else "↗",
-            header_right_style="dim",
-        )
-        return TeamPlacedCard(
+        return self.bake_team_member_card(
+            member,
             x=x,
             y=y,
             width=width,
-            height=TEAM_CARD_HEIGHT,
+            color=color,
+            muted=muted,
             working=working,
-            baked=baked,
-            member=member,
+            eff_state=eff_state,
+            top_line=top_line,
+            status_text=status_text,
+            status_style=status_style,
         )
 
     def build_pool_worker_card(
@@ -724,10 +714,8 @@ class AgentTeamGraph(CanvasPanScrollView):
         """Build a general pool worker card showing model, `#ID` badge, step, and optional review count."""
         ex_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and ex_state in ("running", "queued")
-
         item_id = member.item_id
-        stage = member.slot_stage
-        awaiting_exp = live and stage == "await_experiment" and item_id is not None
+        awaiting_exp = live and member.slot_stage == "await_experiment" and item_id is not None
         is_queued = awaiting_exp and item_id in queued_ids
 
         if ex_state == "failed":
@@ -751,14 +739,11 @@ class AgentTeamGraph(CanvasPanScrollView):
             if awaiting_exp and not is_queued
             else (COLOR_AMBER if is_queued else ("dim" if muted else f"bold {COLOR_BLUE}"))
         )
-
         ex_label = self.describe_member_activity(member, ex_state, queued_ids=queued_ids)
         if review_count > 0 and not working and not awaiting_exp:
             reviews_note = self.app.tr("{count} reviews").format(count=review_count)
             ex_label = f"{ex_label} · {reviews_note}"
-        ex_model_tag = format_member_model(member, max_cells=max(8, width - 5))
-
-        top_line = format_left_right_box_line(
+        top_line = format_left_right_card_line(
             left=Text(
                 member.agent,
                 style="bold" if working else ("dim" if (muted and not awaiting_exp) else ""),
@@ -766,9 +751,6 @@ class AgentTeamGraph(CanvasPanScrollView):
             ),
             right=Text(item_badge, style=badge_style, no_wrap=True),
             width=width,
-        )
-        base_ex_glyph = (
-            "✕" if ex_state == "failed" else ("!" if ex_state == "auth_required" else "○")
         )
         ex_status_style = (
             f"bold {COLOR_AMBER}"
@@ -779,41 +761,24 @@ class AgentTeamGraph(CanvasPanScrollView):
                 else (COLOR_SKY if awaiting_exp else ("dim" if muted else ""))
             )
         )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_ex_glyph
-            s_row = padded_box_line(
-                Text(f"{glyph} {ex_label}", style=ex_status_style, no_wrap=True),
-                width=width,
-            )
-            return [top_line, s_row]
-
-        baked = bake_comet_box(
-            width=width,
-            height=TEAM_CARD_HEIGHT,
-            color=color,
-            selected=False,
-            muted=muted,
-            working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{ex_model_tag} ↗" if ex_model_tag else "↗",
-            header_right_style="dim",
-        )
         wire_ids = (
             member.item_ids
             if (working or awaiting_exp or (member.workgroup != "explorers" and member.item_ids))
             else ()
         )
         return (
-            TeamPlacedCard(
+            self.bake_team_member_card(
+                member,
                 x=x,
                 y=y,
                 width=width,
-                height=TEAM_CARD_HEIGHT,
+                color=color,
+                muted=muted,
                 working=working,
-                baked=baked,
-                member=member,
+                eff_state=ex_state,
+                top_line=top_line,
+                status_text=ex_label,
+                status_style=ex_status_style,
             ),
             wire_ids,
         )
@@ -831,10 +796,9 @@ class AgentTeamGraph(CanvasPanScrollView):
         """Build a resource-leasing worker card showing model, compute leases, and active `#ID` runs."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         active_ids = member.item_ids
-        turn_active = live and eff_state in ("running", "queued")
-        gpu_active = live and member.monitoring_gpu and bool(active_ids)
-        working = turn_active or gpu_active
-
+        working = live and (
+            eff_state in ("running", "queued") or (member.monitoring_gpu and bool(active_ids))
+        )
         if eff_state == "failed":
             color, muted = COLOR_ROSE, False
         elif eff_state == "auth_required":
@@ -848,7 +812,6 @@ class AgentTeamGraph(CanvasPanScrollView):
 
         item_badge = " ".join(f"#{eid}" for eid in active_ids)
         units_str = ", ".join(member.leased_units)
-        model_tag = format_member_model(member, max_cells=max(8, width - 5))
         right_chip = Text(no_wrap=True)
         if units_str and item_badge:
             right_chip.append(units_str, style="dim" if muted else COLOR_SKY)
@@ -859,15 +822,12 @@ class AgentTeamGraph(CanvasPanScrollView):
         elif units_str:
             right_chip.append(units_str, style="dim" if muted else COLOR_SKY)
 
-        top_line = format_left_right_box_line(
+        top_line = format_left_right_card_line(
             left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
             right=right_chip,
             width=width,
         )
         status_text = self.describe_member_activity(member, eff_state)
-        base_glyph = (
-            "✕" if eff_state == "failed" else ("!" if eff_state == "auth_required" else "○")
-        )
         status_style = (
             "dim"
             if muted
@@ -881,35 +841,18 @@ class AgentTeamGraph(CanvasPanScrollView):
                 )
             )
         )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_glyph
-            s_row = padded_box_line(
-                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
-                width=width,
-            )
-            return [top_line, s_row]
-
-        baked = bake_comet_box(
-            width=width,
-            height=TEAM_CARD_HEIGHT,
-            color=color,
-            selected=False,
-            muted=muted,
-            working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{model_tag} ↗" if model_tag else "↗",
-            header_right_style="dim",
-        )
-        return TeamPlacedCard(
+        return self.bake_team_member_card(
+            member,
             x=x,
             y=y,
             width=width,
-            height=TEAM_CARD_HEIGHT,
+            color=color,
+            muted=muted,
             working=working,
-            baked=baked,
-            member=member,
+            eff_state=eff_state,
+            top_line=top_line,
+            status_text=status_text,
+            status_style=status_style,
         )
 
     def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
@@ -921,7 +864,7 @@ class AgentTeamGraph(CanvasPanScrollView):
         top = Text("╭" + lbl + ("┄" * fill) + "╮", style="dim", no_wrap=True)
         mid = Text.assemble(
             ("┆", "dim"),
-            padded_box_line(Text(f"◌ {sub}", style="dim", no_wrap=True), width=width),
+            padded_card_line(Text(f"◌ {sub}", style="dim", no_wrap=True), width),
             ("┆", "dim"),
         )
         bot = Text("╰" + "┄" * (width - 2) + "╯", style="dim", no_wrap=True)
@@ -1092,128 +1035,12 @@ class AgentTeamGraph(CanvasPanScrollView):
         }
         return self.app.tr(state_labels.get(eff_state, eff_state.capitalize()))
 
-    # ------------------------------------------------------------------
-    # Virtualized ScrollView rendering & viewport-culled 11 FPS animation
-    # ------------------------------------------------------------------
-
-    def sync_animation_timer(self) -> None:
-        """Run the 14.3 FPS animation timer only while viewed locally by an active terminal client."""
-        if self.anim_timer is None:
-            return
-        if (
-            self.active_nodes
-            and self.display
-            and getattr(self.app, "viewer_active", True)
-            and not getattr(self.app, "ssh_pty_viewer_active", False)
-        ):
-            self.anim_timer.resume()
-        else:
-            self.anim_timer.pause()
-
     def vertical_pad_offset(self) -> int:
         """Keep top header anchored cleanly with a 0 or centered offset on tall viewports."""
         view_h = self.scrollable_content_region.height
         if view_h > self.canvas_height + 1 and self.canvas_height > 0:
             return min(1, (view_h - self.canvas_height) // 2)
         return 0
-
-    def visible_doc_range(self) -> tuple[int, int]:
-        """Return `[doc_top, doc_bottom)` currently visible inside the scroll viewport."""
-        view_h = max(1, self.scrollable_content_region.height or self.size.height)
-        v_pad = self.vertical_pad_offset()
-        doc_top = max(0, int(self.scroll_offset.y) - v_pad)
-        doc_bottom = min(self.canvas_height, doc_top + view_h + 1)
-        return doc_top, doc_bottom
-
-    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
-        """Sync any newly scrolled-into-view active cards to `self.anim_tick` before drawing."""
-        if self.active_nodes and round(old_value) != round(new_value):
-            doc_top, doc_bottom = self.visible_doc_range()
-            for card in self.active_nodes:
-                if (
-                    card.working
-                    and card.painted_tick != self.anim_tick
-                    and card.y + card.height > doc_top
-                    and card.y < doc_bottom
-                ):
-                    self.paint_card(card)
-                    for row_y in range(
-                        max(0, card.y), min(len(self.canvas_rows), card.y + card.height)
-                    ):
-                        self.canvas_rows[row_y] = self.build_canvas_row(row_y)
-                        if row_y < len(self.row_strips):
-                            self.row_strips[row_y] = None
-        super().watch_scroll_y(old_value, new_value)
-
-    def advance_animation(self) -> None:
-        """Advance pre-baked comets and spinners ONLY on cards overlapping the visible viewport."""
-        if (
-            not self.active_nodes
-            or not self.display
-            or not getattr(self.app, "viewer_active", True)
-            or getattr(self.app, "ssh_pty_viewer_active", False)
-        ):
-            if self.anim_timer is not None:
-                self.anim_timer.pause()
-            return
-        if not self.is_mounted or not self.is_on_screen:
-            return
-        if not self.app.show_live_progress:
-            for card in self.active_nodes:
-                card.working = False
-                self.paint_card(card)
-                for row_y in range(
-                    max(0, card.y), min(len(self.canvas_rows), card.y + card.height)
-                ):
-                    self.canvas_rows[row_y] = self.build_canvas_row(row_y)
-                    if row_y < len(self.row_strips):
-                        self.row_strips[row_y] = None
-            self.active_nodes.clear()
-            self.sync_animation_timer()
-            self.refresh()
-            return
-
-        self.anim_tick += 1
-        doc_top, doc_bottom = self.visible_doc_range()
-        dirty_min: int | None = None
-        dirty_max = -1
-        for card in self.active_nodes:
-            if card.y + card.height <= doc_top or card.y >= doc_bottom:
-                continue
-            self.paint_card(card)
-            r0 = max(doc_top, card.y)
-            r1 = min(doc_bottom, card.y + card.height)
-            for row_y in range(r0, r1):
-                if 0 <= row_y < len(self.canvas_rows):
-                    self.canvas_rows[row_y] = self.build_canvas_row(row_y)
-                    if row_y < len(self.row_strips):
-                        self.row_strips[row_y] = None
-            if dirty_min is None or r0 < dirty_min:
-                dirty_min = r0
-            dirty_max = max(dirty_max, r1)
-        if dirty_min is not None and dirty_max > dirty_min:
-            v_pad = self.vertical_pad_offset()
-            screen_y = dirty_min + v_pad - int(self.scroll_offset.y)
-            self.refresh(Region(0, max(0, screen_y), self.size.width, dirty_max - dirty_min))
-
-    def render_line(self, y: int) -> Strip:
-        """Render visible viewport row `y` from cached `Strip`s in O(1)."""
-        view_w = self.scrollable_content_region.width
-        if view_w <= 0 or not self.canvas_rows:
-            return Strip.blank(max(0, view_w), self.rich_style)
-        scroll_x, scroll_y = self.scroll_offset
-        doc_y = scroll_y + y - self.vertical_pad_offset()
-        if doc_y < 0 or doc_y >= self.canvas_height:
-            return Strip.blank(view_w, self.rich_style)
-        strip = self.row_strips[doc_y]
-        if strip is None:
-            segments = list(self.canvas_rows[doc_y].render(self.app.console))
-            strip = Strip(segments, self.canvas_width)
-            self.row_strips[doc_y] = strip
-        cropped = strip.crop(scroll_x, scroll_x + view_w)
-        if cropped.cell_length < view_w:
-            cropped = cropped.extend_cell_length(view_w, self.rich_style)
-        return cropped.apply_style(self.rich_style)
 
     def build_canvas_row(self, y: int) -> Text:
         """Compose horizontal canvas row `y` across zone headers, boxes, and live `#ID` wires."""
@@ -1256,13 +1083,6 @@ class AgentTeamGraph(CanvasPanScrollView):
         if run_chars:
             row.append("".join(run_chars), style=run_style)
         return row
-
-    def flush_canvas(self, *, layout_changed: bool) -> None:
-        """Reset cached `Strip`s and update `virtual_size` when canvas dimensions change."""
-        self.row_strips = [None] * len(self.canvas_rows)
-        if layout_changed or self.virtual_size != Size(self.canvas_width, self.canvas_height):
-            self.virtual_size = Size(self.canvas_width, self.canvas_height)
-        self.refresh()
 
 
 def partition_team_workgroups(
@@ -1770,33 +1590,6 @@ def format_member_model(
 ) -> str:
     """Format `model · effort` cleanly without duplicate embedded effort tokens."""
     return format_model_effort_badge(member.model, member.effort, max_cells=max_cells)
-
-
-def padded_box_line(content: Text, *, width: int) -> Text:
-    """Truncate or right-pad `content` to `width - 4` inner cells with 1-space inner margins."""
-    inner_w = max(4, width - 4)
-    fitted = content.copy()
-    fitted.no_wrap = True
-    fitted.truncate(inner_w, overflow="ellipsis", pad=True)
-    return Text.assemble(" ", fitted, " ")
-
-
-def format_left_right_box_line(*, left: Text, right: Text, width: int) -> Text:
-    """Pair `left` and right-aligned `right` inside `width - 4` inner cells."""
-    inner_w = max(8, width - 4)
-    if not right.plain:
-        return padded_box_line(left, width=width)
-    l_copy = left.copy()
-    r_copy = right.copy()
-    if l_copy.cell_len + r_copy.cell_len + 2 > inner_w:
-        max_right = max(4, inner_w - min(l_copy.cell_len, max(8, inner_w // 2)) - 2)
-        if r_copy.cell_len > max_right:
-            r_copy.truncate(max_right, overflow="ellipsis")
-        max_left = max(6, inner_w - r_copy.cell_len - 2)
-        if l_copy.cell_len > max_left:
-            l_copy.truncate(max_left, overflow="ellipsis")
-    gap = max(2, inner_w - l_copy.cell_len - r_copy.cell_len)
-    return padded_box_line(Text.assemble(l_copy, " " * gap, r_copy), width=width)
 
 
 def member_number_key(name: str) -> tuple[int, str]:

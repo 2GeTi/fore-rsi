@@ -43,14 +43,14 @@ Conflict tie-breakers:
 
 ## Architecture and Single-Owner Boundaries
 
-Keep only entry points and shared config (`main.py`, `__main__.py`, `config.py`, `logging.py`, lazy `__init__.py`) at `src/forersi/`, binding CLI aliases (`forersi`, `fore-rsi`, `frsi`) solely in `pyproject.toml`:
+Keep only entry points, shared config, and PEP 561 typing metadata (`main.py`, `__main__.py`, `config.py`, `logging.py`, lazy `__init__.py`, `py.typed`) at `src/forersi/`, binding CLI aliases (`forersi`, `fore-rsi`, `frsi`) solely in `pyproject.toml`:
 
 - `src/forersi/cli/`, `main.py`: CLI parsing, boundary validation (`cli/validation.py`, exit code `2`), and command dispatch.
 - `src/forersi/sessions/`: Detached host startup and resume/standby orchestration (`host.py`), session locks, SQLite bindings (`manager.py`), and `--ssh` delta streaming (`remote_responder.py`, `remote_mirror.py`, `remote_ssh.py`).
 - `src/forersi/workflow_runtimes/`: Workflow-neutral AST discovery (`loader.py`), mechanical workflow hygiene (`hygiene.py`), scheduling, workgroups, subworkflows, zero-idle-token `SessionMonitor`, `KnowledgeTreeDiff`, shared pre-edit Socratic challenge (`checker_challenge.py`), CoW provisioning, `SharedCache`, and stores (`BaseWorkflow`, `TaskPoolWorkflow`, `LeadCheckerPoolWorkflow`, `ResumableCycleSession`, `BaseCoordinatorAgent`, `WorkflowRunner`, `BaseAgent`, `AgentScheduler`, `Task`, `ExplorationPool`, `ExperimentReport`, `WatchdogReports`, `KnowledgeBase`). Never leak workflow-specific or repo-specific policies here.
 - `src/forersi/workflows/`: `principles/` (single-source two-tier principles), the three vertical layers `task/` (`task-default`, `task-inference`), `rsi/` (`rsi-default`), and `maintain/` (`forersi-maintain`), plus cross-cutting `sidecar/` (`sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge`). Each workflow package maintains its own `README.md` alongside `workflow.py`, `agents/<role>/{agent.py,tools.py}`, `subflows/`, `prompts/`, and `knowledge_base/`.
 - `src/forersi/agent_runtimes/`: Thin native CLI adapters (`pi`, `codex`, `claude_code`, `antigravity`), auth/install checks, usage/pricing, and loopback MCP (`tool_mcp.py`, `tool_stdio.py`). Register MCP tools strictly for transactional state transitions, cross-workgroup wakeups, and shared store writes.
-- `src/forersi/reporting/`, `src/forersi/ui/tui/`, `src/forersi/utils/`: Live `report.md` / `frontier_brief.md` / PNG charts; read-only `TuiRunner` & Textual `Work progress` viewer; Jinja2 `prompt_renderer.py` (mounts `principles/` and `<workflow_name>/`), atomic `paths.py`, and cross-platform `process.py`.
+- `src/forersi/reporting/`, `src/forersi/ui/{tui,web}/`, `src/forersi/utils/`: Live `report.md` / `frontier_brief.md` / PNG charts; read-only `TuiRunner`, Textual `Work progress` viewer, & sibling Web frontend; Jinja2 `prompt_renderer.py` (mounts `principles/` and `<workflow_name>/`), atomic `paths.py`, and cross-platform `process.py`.
 - `terminal/`: Built-in Rust terminal multiplexer and workspace server. Never place ForeRSI logic inside `terminal/vendor/`.
 
 ## Local Verification and PR Authorization

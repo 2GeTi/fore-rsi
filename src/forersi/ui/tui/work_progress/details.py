@@ -23,9 +23,9 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
-from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge_base import HTML_COMMENT_RE
+from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .cost_tab import render_cost_view
 from .detail_widgets import (

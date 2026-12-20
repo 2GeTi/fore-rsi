@@ -93,6 +93,7 @@ namespaces = false
     "prompts/**/*.j2",
     "knowledge_base/**/*",
 ]
+"forersi" = ["py.typed"]
 "forersi.reporting" = ["templates/*.j2"]
 "forersi.ui.tui" = ["assets/*.png"]
 "forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]

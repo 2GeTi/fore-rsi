@@ -39,7 +39,15 @@ from pydantic import (
 )
 from rich.cells import cell_len
 
-from forersi.reporting import (
+from forersi.utils.paths import replace_path, write_private_text
+from forersi.workflow_runtimes.experiment_report import (
+    EXPERIMENT_REPORT_FILENAME,
+    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
+    ExperimentMetricResult,
+    MetricTarget,
+    StageEvaluationRecord,
+)
+from forersi.workflow_runtimes.metric_comparisons import (
     BASELINE_ID,
     ComparisonKey,
     Observation,
@@ -48,14 +56,6 @@ from forersi.reporting import (
     format_improvement_percent,
     group_measurements,
     improvement_percent,
-)
-from forersi.utils.paths import replace_path, write_private_text
-from forersi.workflow_runtimes.experiment_report import (
-    EXPERIMENT_REPORT_FILENAME,
-    EXPERIMENT_REPORT_MARKDOWN_FILENAME,
-    ExperimentMetricResult,
-    MetricTarget,
-    StageEvaluationRecord,
 )
 from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText

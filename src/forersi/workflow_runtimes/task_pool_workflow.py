@@ -53,8 +53,6 @@ from forersi.config import (
     WorkflowConfig,
     user_pricing_path,
 )
-from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME
-from forersi.reporting.task_report import write_task_report
 from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import merge_prompts, render_prompt_from_dirs
 from forersi.utils.terminal import call_terminal_rpc, run_terminal, terminal_session_snapshot
@@ -75,6 +73,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
 )
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
+from forersi.workflow_runtimes.metric_comparisons import FRONTIER_BRIEF_FILENAME
 from forersi.workflow_runtimes.pool_handoff import build_task_pool_handoff_sections
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_snapshots import (
@@ -881,8 +880,6 @@ class TaskPoolWorkflow(BaseWorkflow):
 
     async def refresh_frontier_brief(self, *, outcome: str | None = None) -> None:
         """Refresh `explorations/frontier_brief.md` under `frontier_brief_lock` (decoupled from charts)."""
-        from forersi.reporting.frontier_brief import write_frontier_brief
-
         if self.storage_abandoned:
             return
         revision = self.task.current_task
@@ -893,7 +890,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             focuses = self.live_selecting_focuses()
             brief_task = asyncio.create_task(
                 asyncio.to_thread(
-                    write_frontier_brief,
+                    self.render_session_frontier_brief,
                     self.exploration_pool,
                     revision.task_submission.goal,
                     outcome=effective_outcome,
@@ -992,7 +989,7 @@ class TaskPoolWorkflow(BaseWorkflow):
                         experiment_seconds=usage.experiment_seconds,
                         experiment_unit_seconds=usage.experiment_unit_seconds,
                     )
-                write_task_report(
+                self.render_session_report(
                     self.exploration_pool,
                     revision.task_submission.goal,
                     outcome=effective_outcome,
@@ -1104,7 +1101,7 @@ class TaskPoolWorkflow(BaseWorkflow):
             pool,
             (session_directory / cls.WORKSPACES_DIR_NAME).resolve(),
         )
-        write_task_report(
+        cls.render_session_report(
             pool,
             goal,
             outcome=stop_reason,

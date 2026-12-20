@@ -24,7 +24,6 @@ from . import (
     BASELINE_ID,
     MeasuredBaseline,
     Observation,
-    format_multiplier,
 )
 
 if TYPE_CHECKING:
@@ -128,7 +127,6 @@ class ChartSessionMeta:
     metric: str = ""
     unit: str = ""
     is_zh: bool = False
-    is_evolving: bool = False
     total_explorations: int = 0
     total_turns: int = 0
     total_cost_usd: float = 0.0
@@ -298,7 +296,6 @@ def build_chart_session_meta(
     metric: str,
     unit: str,
     is_zh: bool,
-    is_evolving: bool,
     items: Sequence[ExplorationItem] = (),
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
@@ -318,7 +315,6 @@ def build_chart_session_meta(
         metric=metric,
         unit=unit,
         is_zh=is_zh,
-        is_evolving=is_evolving,
         total_explorations=len(items),
         total_turns=usage.total.turns if usage is not None else 0,
         total_cost_usd=usage.total.cost_usd if usage is not None else 0.0,
@@ -337,27 +333,15 @@ def build_chart_session_meta(
 
 @dataclass(frozen=True)
 class ChartScale:
-    """Coordinate mapping between raw metric observations and plotted Y values."""
+    """Direct raw-value Y scale and badge formatter for progress charts."""
 
-    use_multiplier: bool
     direction: str
-    baseline_raw: float | None
     baseline_y: float | None
     unit: str
     y_label: str
 
-    def to_y(self, raw_value: float) -> float:
-        """Convert `raw_value` into the plotted Y coordinate (`×` gain when normalized)."""
-        if not self.use_multiplier or self.baseline_raw is None or self.baseline_raw <= 0:
-            return raw_value
-        if self.direction == "higher":
-            return raw_value / self.baseline_raw
-        return self.baseline_raw / raw_value
-
     def badge_text(self, raw_value: float) -> str:
-        """Format the primary bold badge (`2.55×` or compact raw value) for `raw_value`."""
-        if self.use_multiplier:
-            return format_multiplier(self.to_y(raw_value))
+        """Format the primary bold badge for `raw_value`."""
         if abs(raw_value) >= 1_000_000 or (0.0 < abs(raw_value) < 1e-3):
             return format_mathtext_scientific(raw_value, max_decimals=2)
         return format_compact_number(raw_value)
@@ -505,98 +489,63 @@ def abbreviate_mechanism_label(raw_title: str) -> str:
     return clause
 
 
-ZH_EXACT_METRICS: dict[str, str] = {
+ZH_METRIC_STEMS: dict[str, str] = {
     "output_token_throughput": "输出吞吐量",
     "total_token_throughput": "总吞吐量",
     "input_token_throughput": "输入吞吐量",
     "request_throughput": "请求吞吐量",
-    "p95_interactivity": "P95 交互速度",
-    "interactivity_p95": "P95 交互速度",
-    "p99_interactivity": "P99 交互速度",
-    "interactivity_p99": "P99 交互速度",
-    "mean_interactivity": "平均交互速度",
-    "interactivity_mean": "平均交互速度",
-    "median_interactivity": "中位交互速度",
-    "interactivity_median": "中位交互速度",
-    "ttft_mean": "平均首字延迟 TTFT",
-    "mean_ttft": "平均首字延迟 TTFT",
-    "mean_ttft_ms": "平均首字延迟 TTFT",
-    "ttft_median": "中位首字延迟 TTFT",
-    "median_ttft": "中位首字延迟 TTFT",
-    "p50_ttft": "中位首字延迟 TTFT",
-    "ttft_p95": "P95 首字延迟 TTFT",
-    "p95_ttft": "P95 首字延迟 TTFT",
-    "p95_ttft_ms": "P95 首字延迟 TTFT",
-    "ttft_p99": "P99 首字延迟 TTFT",
-    "p99_ttft": "P99 首字延迟 TTFT",
-    "p99_ttft_ms": "P99 首字延迟 TTFT",
-    "itl_mean": "平均逐字延迟 ITL",
-    "mean_itl": "平均逐字延迟 ITL",
-    "mean_itl_ms": "平均逐字延迟 ITL",
-    "itl_median": "中位逐字延迟 ITL",
-    "median_itl": "中位逐字延迟 ITL",
-    "p50_itl": "中位逐字延迟 ITL",
-    "itl_p95": "P95 逐字延迟 ITL",
-    "p95_itl": "P95 逐字延迟 ITL",
-    "p95_itl_ms": "P95 逐字延迟 ITL",
-    "itl_p99": "P99 逐字延迟 ITL",
-    "p99_itl": "P99 首字/逐字延迟 ITL",
-    "p99_itl_ms": "P99 逐字延迟 ITL",
-    "tpot_mean": "平均每词耗时 TPOT",
-    "mean_tpot": "平均每词耗时 TPOT",
-    "tpot_p95": "P95 每词耗时 TPOT",
-    "e2e_latency_mean": "平均端到端延迟",
-    "mean_e2e_latency": "平均端到端延迟",
-    "e2e_latency_p95": "P95 端到端延迟",
-    "p95_e2e_latency": "P95 端到端延迟",
-    "overall_score": "综合得分",
-    "total_score": "总分",
-    "score": "得分",
-    "cv_score": "交叉验证得分",
-    "holdout_score": "留出集得分",
-    "cv_log_rmse": "交叉验证 log-RMSE",
-    "holdout_log_rmse": "留出集 log-RMSE",
-    "log_rmse": "对数均方根误差",
-    "rmse": "均方根误差 RMSE",
-    "mae": "平均绝对误差 MAE",
-    "accuracy": "准确率",
-    "gsm8k_accuracy": "GSM8K 准确率",
-    "accept_length": "投机平均接受步长",
+    "e2e_latency": "端到端延迟",
     "spec_accept_length": "投机平均接受步长",
-    "accept_rate": "投机接受率",
+    "accept_length": "投机平均接受步长",
     "spec_accept_rate": "投机接受率",
+    "accept_rate": "投机接受率",
     "circuit_depth": "线路深度",
     "two_qubit_depth": "双比特门深度",
     "two_qubit_gates": "双比特门数",
     "gate_count": "总门数",
     "cx_count": "CNOT 门数",
     "cnot_count": "CNOT 门数",
-    "fidelity": "保真度",
+    "log_rmse": "对数均方根误差",
     "wall_time": "运行耗时",
+    "ttft": "首字延迟 TTFT",
+    "itl": "逐字延迟 ITL",
+    "tpot": "每词耗时 TPOT",
+    "interactivity": "交互速度",
+    "rmse": "均方根误差 RMSE",
+    "mae": "平均绝对误差 MAE",
+    "fidelity": "保真度",
     "runtime": "运行耗时",
     "latency": "延迟",
     "throughput": "吞吐量",
     "speedup": "加速比",
-    "peak_memory": "峰值内存",
-    "peak_vram": "峰值显存",
+    "accuracy": "准确率",
+    "score": "得分",
 }
 
-ZH_METRIC_WORDS: dict[str, str] = {
+ZH_STAT_MODIFIERS: dict[str, str] = {
     "mean": "平均",
     "avg": "平均",
     "median": "中位",
+    "p50": "中位",
     "min": "最小",
     "max": "最大",
     "total": "总",
     "overall": "综合",
+    "peak": "峰值",
+    "cv": "交叉验证",
+    "holdout": "留出集",
+}
+
+ZH_METRIC_WORDS: dict[str, str] = {
+    **ZH_STAT_MODIFIERS,
     "output": "输出",
     "input": "输入",
     "token": "Token",
     "tokens": "Token",
     "request": "请求",
     "requests": "请求",
-    "throughput": "吞吐量",
     "interactivity": "交互速度",
+    "throughput": "吞吐量",
     "latency": "延迟",
     "time": "耗时",
     "cost": "开销",
@@ -635,34 +584,12 @@ def humanize_identifier(raw: str) -> str:
     )
 
 
-def localize_metric_identifier(raw: str, *, is_zh: bool = False) -> str:
-    """Localize common `snake_case` benchmark metric names into crisp Chinese when `is_zh=True`."""
-    stripped = raw.strip()
-    if not stripped or not is_zh or contains_cjk(stripped):
-        return humanize_identifier(stripped)
-    norm = re.sub(r"[\s-]+", "_", stripped.lower()).strip("_")
-    if exact := ZH_EXACT_METRICS.get(norm):
-        return exact
-    for sfx in ("_ms", "_sec", "_s", "_tok_s", "_tps"):
-        if norm.endswith(sfx) and (trimmed := ZH_EXACT_METRICS.get(norm.removesuffix(sfx))):
-            return trimmed
-    parts = [p for p in norm.split("_") if p and p not in ("ms", "sec")]
-    if not parts:
-        return humanize_identifier(stripped)
-    mapped: list[str] = []
-    translated_any = False
-    for part in parts:
-        if zh_w := ZH_METRIC_WORDS.get(part):
-            mapped.append(zh_w)
-            translated_any = True
-        elif part in KNOWN_UPPER_TOKENS or re.fullmatch(r"p\d{2}", part):
-            mapped.append(part.upper())
-        else:
-            mapped.append(part.capitalize())
-    if not translated_any:
-        return humanize_identifier(stripped)
+def join_bilingual_tokens(tokens: Sequence[str]) -> str:
+    """Join Chinese and ASCII tokens inserting spaces only across ASCII boundaries."""
     out = ""
-    for tok in mapped:
+    for tok in tokens:
+        if not tok:
+            continue
         if not out:
             out = tok
         elif out[-1].isascii() or tok[0].isascii():
@@ -670,6 +597,51 @@ def localize_metric_identifier(raw: str, *, is_zh: bool = False) -> str:
         else:
             out += tok
     return out
+
+
+def localize_metric_identifier(raw: str, *, is_zh: bool = False) -> str:
+    """Localize `snake_case` benchmark metric names compositionally when `is_zh=True`."""
+    stripped = raw.strip()
+    if not stripped or not is_zh or contains_cjk(stripped):
+        return humanize_identifier(stripped)
+    norm = re.sub(r"[\s-]+", "_", stripped.lower()).strip("_")
+    for sfx in ("_tok_s", "_tps", "_sec", "_ms", "_s"):
+        if norm.endswith(sfx) and len(norm) > len(sfx):
+            norm = norm.removesuffix(sfx)
+            break
+    if exact_stem := ZH_METRIC_STEMS.get(norm):
+        return exact_stem
+
+    tokens = [part for part in norm.split("_") if part and part not in ("ms", "sec")]
+    if not tokens:
+        return humanize_identifier(stripped)
+
+    modifiers: list[str] = []
+    remaining: list[str] = []
+    for part in tokens:
+        if mod := ZH_STAT_MODIFIERS.get(part):
+            modifiers.append(mod)
+        elif re.fullmatch(r"p\d{2,3}", part):
+            modifiers.append(part.upper())
+        else:
+            remaining.append(part)
+    rem_key = "_".join(remaining)
+    if modifiers and (stem_zh := ZH_METRIC_STEMS.get(rem_key)):
+        return join_bilingual_tokens([*modifiers, stem_zh])
+
+    mapped: list[str] = []
+    translated_any = False
+    for part in tokens:
+        if zh_w := ZH_METRIC_WORDS.get(part):
+            mapped.append(zh_w)
+            translated_any = True
+        elif part in KNOWN_UPPER_TOKENS or re.fullmatch(r"p\d{2,3}", part):
+            mapped.append(part.upper())
+        else:
+            mapped.append(part.capitalize())
+    if not translated_any:
+        return humanize_identifier(stripped)
+    return join_bilingual_tokens(mapped)
 
 
 def format_mathtext_scientific(value: float, *, max_decimals: int = 2) -> str:
@@ -687,12 +659,10 @@ def format_mathtext_scientific(value: float, *, max_decimals: int = 2) -> str:
 
 def build_chart_scale(
     direction: str,
-    observations: Sequence[Observation],
     baseline: MeasuredBaseline | None,
     meta: ChartSessionMeta,
 ) -> ChartScale:
     """Construct direct raw-value `ChartScale` labeled cleanly with the metric name and unit."""
-    _ = observations
     raw_metric = meta.metric or ("指标" if meta.is_zh else "Metric")
     metric_name = localize_metric_identifier(raw_metric, is_zh=meta.is_zh)
     show_unit = bool(meta.unit and meta.unit.lower() not in ("ratio", "score", "count"))
@@ -700,9 +670,7 @@ def build_chart_scale(
     y_label = f"{metric_name}{unit_part}"
     base_val = baseline.value if baseline is not None else None
     return ChartScale(
-        use_multiplier=False,
         direction=direction,
-        baseline_raw=base_val,
         baseline_y=base_val,
         unit=meta.unit,
         y_label=y_label,
@@ -732,7 +700,7 @@ def select_milestone_chain(
     current_best_y: float | None = None
 
     if baseline is not None:
-        base_y = scale.to_y(baseline.value)
+        base_y = baseline.value
         base_title = meta.baseline_name or (
             baseline.source.item_name if baseline.source.exploration_id == BASELINE_ID else ""
         )
@@ -768,28 +736,28 @@ def select_milestone_chain(
         current_best_y = base_y
 
     def is_better(cand_y: float, ref_y: float) -> bool:
-        if scale.use_multiplier or scale.direction == "higher":
+        if scale.direction == "higher":
             return cand_y > ref_y + 1e-9
         return cand_y < ref_y - 1e-9
 
     def is_non_regressing_consolidation(row: Observation, cand_y: float, ref_y: float) -> bool:
         if not row.adopted or len(row.parent_ids) < 2:
             return False
-        if scale.use_multiplier or scale.direction == "higher":
+        if scale.direction == "higher":
             return cand_y >= ref_y * 0.998
         return cand_y <= ref_y * 1.002
 
     has_adopted_gain = any(
         row.adopted
         and row.measurement.value is not None
-        and (current_best_y is None or is_better(scale.to_y(row.measurement.value), current_best_y))
+        and (current_best_y is None or is_better(row.measurement.value, current_best_y))
         for row in valid
     )
 
     flat_streak = 0
     for pos, row in enumerate(valid):
         assert row.measurement.value is not None
-        cand_y = scale.to_y(row.measurement.value)
+        cand_y = row.measurement.value
         if current_best_y is None:
             accept = not has_adopted_gain or row.adopted
         elif is_better(cand_y, current_best_y):
@@ -797,10 +765,8 @@ def select_milestone_chain(
                 row.adopted
                 or not has_adopted_gain
                 or all(
-                    not is_better(scale.to_y(later.measurement.value), cand_y)
-                    and not (
-                        later.adopted and abs(scale.to_y(later.measurement.value) - cand_y) <= 1e-6
-                    )
+                    not is_better(later.measurement.value, cand_y)
+                    and not (later.adopted and abs(later.measurement.value - cand_y) <= 1e-6)
                     for later in valid[pos + 1 :]
                     if later.measurement.value is not None
                 )
@@ -845,19 +811,17 @@ def compute_search_frontier(
     """Compute frontier-advancing jumps and `(step_xs, step_ys)` for `*-search.png`."""
     by_x: dict[float, list[tuple[float, float, Observation | None]]] = defaultdict(list)
     if baseline is not None:
-        by_x[baseline_x].append((scale.to_y(baseline.value), baseline.value, None))
+        by_x[baseline_x].append((baseline.value, baseline.value, None))
 
     for row in sorted(valid_rows, key=observation_completion_key):
         if row.exploration_id == BASELINE_ID or row.measurement.value is None:
             continue
-        by_x[x_by_row[id(row)]].append(
-            (scale.to_y(row.measurement.value), row.measurement.value, row)
-        )
+        by_x[x_by_row[id(row)]].append((row.measurement.value, row.measurement.value, row))
 
     if not by_x:
         return [], [], []
 
-    maximize = scale.use_multiplier or direction == "higher"
+    maximize = direction == "higher"
     jumps: list[FrontierJump] = []
     step_xs: list[float] = []
     step_ys: list[float] = []

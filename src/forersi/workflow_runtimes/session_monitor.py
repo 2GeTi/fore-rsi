@@ -30,8 +30,6 @@ from forersi.agent_runtimes.saved_transcript import (
 )
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
-from forersi.reporting import BASELINE_ID
-from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME, MATURE_ARCHIVE_FILENAME
 from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.workflow_runtimes.context_handoff import read_planned_rotation_counts
 from forersi.workflow_runtimes.exploration_pool import (
@@ -41,8 +39,13 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     database_commit_token,
 )
+from forersi.workflow_runtimes.metric_comparisons import (
+    FRONTIER_BRIEF_FILENAME,
+    MATURE_ARCHIVE_FILENAME,
+)
 from forersi.workflow_runtimes.session_location import is_foreign_os_path
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 

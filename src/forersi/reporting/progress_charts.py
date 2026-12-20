@@ -262,7 +262,7 @@ def render_chart_pair(
             store_cached_chart_bundle(search_key, cached_search)
         else:
             families = resolve_chart_fonts()
-            scale = build_chart_scale(direction, observations, baseline, render_meta)
+            scale = build_chart_scale(direction, baseline, render_meta)
             with (
                 rc_context(
                     {
@@ -412,13 +412,12 @@ def render_milestones_chart(
     y_min_data, y_max_data = min(ys), max(ys)
     visible_refs = filter_horizon_references(
         meta,
-        scale,
         min_y=y_min_data,
         max_y=y_max_data,
         direction=direction,
     )
     if visible_refs:
-        ref_ys_data = [scale.to_y(rv) for _, rv in visible_refs]
+        ref_ys_data = [rv for _, rv in visible_refs]
         y_min_ext = min(y_min_data, *ref_ys_data)
         y_max_ext = max(y_max_data, *ref_ys_data)
     else:
@@ -768,7 +767,7 @@ def render_search_chart(
         return export_static_fallback_bundle(figure, canvas)
 
     numeric_ys = [
-        scale.to_y(row.measurement.value)
+        row.measurement.value
         for row in (*valid_rows, *ref_numeric)
         if row.measurement.value is not None
     ]
@@ -793,13 +792,12 @@ def render_search_chart(
 
     visible_refs = filter_horizon_references(
         meta,
-        scale,
         min_y=min_y,
         max_y=max_y,
         direction=direction,
     )
     if visible_refs:
-        ref_ys_data = [scale.to_y(rv) for _, rv in visible_refs]
+        ref_ys_data = [rv for _, rv in visible_refs]
         min_y = min(min_y, *ref_ys_data)
         max_y = max(max_y, *ref_ys_data)
     span = max(max_y - min_y, max(abs(max_y) * 0.16, 1.0))
@@ -983,7 +981,7 @@ def render_search_chart(
         sc_trials = axis.scatter(
             [x_by_row[id(row)] for row in non_frontier_trials],
             [
-                scale.to_y(row.measurement.value)
+                row.measurement.value
                 for row in non_frontier_trials
                 if row.measurement.value is not None
             ],
@@ -1096,9 +1094,7 @@ def render_search_chart(
             extra_pts: list[tuple[float, float]] = []
             for row in non_frontier_trials:
                 if row.measurement.value is not None:
-                    px, py = axis.transData.transform(
-                        (x_by_row[id(row)], scale.to_y(row.measurement.value))
-                    )
+                    px, py = axis.transData.transform((x_by_row[id(row)], row.measurement.value))
                     extra_pts.append((float(px), float(py)))
             place_search_callouts(
                 axis,
@@ -1255,7 +1251,6 @@ def finalize_kinetic_bundle(
 
 def filter_horizon_references(
     meta: ChartSessionMeta,
-    scale: ChartScale,
     *,
     min_y: float,
     max_y: float,
@@ -1267,7 +1262,7 @@ def filter_horizon_references(
     span = max(max_y - min_y, max(abs(max_y) * 0.15, 1.0))
     kept: list[tuple[str, float]] = []
     for label, raw_val in meta.reference_lines:
-        ref_y = scale.to_y(raw_val)
+        ref_y = raw_val
         if direction == "higher":
             upper_horizon = max(max_y * 2.45, max_y + span * 0.90)
             lower_horizon = min_y - span * 0.50
@@ -1300,7 +1295,7 @@ def draw_external_reference_lines(
     halo = [pe.withStroke(linewidth=2.8, foreground=PAPER_BG, alpha=0.94)]
     ranked = sorted(
         visible_refs,
-        key=lambda item: scale.to_y(item[1]),
+        key=lambda item: item[1],
         reverse=(direction == "higher"),
     )
     base_py = (
@@ -1315,7 +1310,7 @@ def draw_external_reference_lines(
     for label, raw_val in ranked:
         if len(chosen_ys_px) >= 3:
             break
-        ref_y = scale.to_y(raw_val)
+        ref_y = raw_val
         py = float(axis.transData.transform((x_left, ref_y))[1])
         if base_py is not None and abs(py - base_py) < 14.0:
             continue

@@ -15,8 +15,8 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 保持 `src/forersi/` 目录层次清晰，让维护者不用逐个点开文件就能看清某个功能归哪个子包负责：
 
-- `src/forersi/` 根目录只放程序入口、共享配置、日志初始化与按需延迟加载的公开 SDK（`__init__.py`），具体子系统全部放进各自子包（目录表见[贡献指南](../CONTRIBUTING_zh.md)）。
-- `workflow_runtimes/` 保持与具体工作流解耦，`agent_runtimes/` 只做原生 CLI 薄适配，`ui/tui/` 视图只读读取会话存储；不在 `terminal/vendor/` 上游源码里写 ForeRSI 业务逻辑。
+- `src/forersi/` 根目录只放程序入口、共享配置、日志初始化、按需延迟加载的公开 SDK（`__init__.py`）与 PEP 561 类型声明标记（`py.typed`），具体子系统全部放进各自子包（目录表见[贡献指南](../CONTRIBUTING_zh.md)）。
+- `workflow_runtimes/` 保持与具体工作流解耦，`agent_runtimes/` 只做原生 CLI 薄适配，`ui/tui/` 与 `ui/web/` 视图只读读取会话存储；不在 `terminal/vendor/` 上游源码里写 ForeRSI 业务逻辑。
 - `src/forersi/workflows/` 下的每个内置工作流包各自声明 `workflow_name` 并在同目录维护 `README.md`，将角色代码、子流程、提示词模板与内置知识库分目录存放。
 - MCP 工具只用于工作流状态流转、跨工作组唤醒和共享存储写入；角色自带原生工具能完成的命令执行与文件读写不再重复包装。
 

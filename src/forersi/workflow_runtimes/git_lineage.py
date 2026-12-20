@@ -32,9 +32,9 @@ from uuid import uuid4
 from loguru import logger
 
 from forersi.config import WorkflowConfig
-from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspace_provisioning import (
     acquire_git_worktree_lock,
     compute_workspace_fingerprint,

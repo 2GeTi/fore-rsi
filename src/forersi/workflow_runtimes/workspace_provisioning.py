@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Protocol
 
 from loguru import logger
 
-from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
     remove_directory_tree,
     replace_path,
@@ -27,6 +26,7 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool

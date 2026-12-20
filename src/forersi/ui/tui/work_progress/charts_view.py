@@ -281,7 +281,6 @@ class ProgressChartsView(Static):
             metric=metric,
             unit=resolved_unit,
             is_zh=app.language == "zh",
-            is_evolving=app.show_live_progress,
             items=items_list,
             usage=None if delegated_inner else app.usage_summary,
             baseline_name=base_item.name if base_item is not None else "",
@@ -845,7 +844,7 @@ class ProgressChartsView(Static):
                 ),
                 None,
             )
-            scale = build_chart_scale(direction, observations, baseline, meta)
+            scale = build_chart_scale(direction, baseline, meta)
             stops = select_milestone_chain(
                 observations,
                 baseline,

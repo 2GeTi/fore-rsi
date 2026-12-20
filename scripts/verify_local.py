@@ -305,6 +305,7 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
             )
 
     violations.extend(check_spdx_headers(resolved_root))
+    violations.extend(check_builtin_workflow_readmes(resolved_root))
     violations.extend(check_bilingual_counterparts(resolved_root))
     return violations
 
@@ -367,6 +368,35 @@ def check_spdx_headers(resolved_root: Path) -> list[str]:
             continue
         if SPDX_MARKER not in head:
             violations.append(f"`{rel_path}` is missing `{SPDX_MARKER}` header.")
+    return violations
+
+
+def check_builtin_workflow_readmes(resolved_root: Path) -> list[str]:
+    """Verify every built-in workflow package under `src/forersi/workflows/` maintains a sibling `README.md`."""
+    from forersi.workflow_runtimes.hygiene import has_excluded_directory
+
+    workflows_root = resolved_root / "src" / "forersi" / "workflows"
+    if not workflows_root.is_dir():
+        return []
+    violations: list[str] = []
+    for workflow_file in sorted(workflows_root.rglob("workflow.py")):
+        if not workflow_file.is_file() or has_excluded_directory(
+            workflow_file, relative_to=resolved_root
+        ):
+            continue
+        rel_parts = workflow_file.relative_to(resolved_root).parts
+        if "knowledge_base" in rel_parts or "templates" in rel_parts:
+            continue
+        readme_path = workflow_file.parent / "README.md"
+        rel_readme = readme_path.relative_to(resolved_root).as_posix()
+        if not readme_path.is_file():
+            violations.append(f"Built-in workflow package is missing `{rel_readme}`.")
+            continue
+        try:
+            if not readme_path.read_text(encoding="utf-8").strip():
+                violations.append(f"Built-in workflow `{rel_readme}` must not be empty.")
+        except (OSError, UnicodeDecodeError):
+            violations.append(f"Built-in workflow `{rel_readme}` is unreadable UTF-8.")
     return violations
 
 

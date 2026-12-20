@@ -15,7 +15,7 @@ from textual import events
 from textual.scrollbar import ScrollBar, ScrollBarRender, ScrollTo
 from textual.widget import Widget
 
-from .exploration_graph import HORIZONTAL_WHEEL_CELLS
+from .canvas_view import HORIZONTAL_WHEEL_CELLS
 
 __all__ = [
     "ThinScrollBarRender",

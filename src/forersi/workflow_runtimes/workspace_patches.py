@@ -21,7 +21,6 @@ from uuid import uuid4
 
 from loguru import logger
 
-from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import (
@@ -53,6 +52,7 @@ from forersi.workflow_runtimes.git_lineage import (
     standalone_repo_holds_surviving_refs,
     sync_external_lineage_bundles,
 )
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspace_provisioning import (
     acquire_git_worktree_lock,
     commit_dirty_git_checkout,

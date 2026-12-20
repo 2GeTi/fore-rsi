@@ -20,8 +20,8 @@ from forersi.agent_runtimes.usage import (
     resolve_model_pricing,
     session_overhead_usage,
 )
-from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import format_seconds
+from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .detail_widgets import (
     PROSE_MAX_WIDTH,

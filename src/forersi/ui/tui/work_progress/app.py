@@ -94,6 +94,7 @@ from .agent_team_graph import (
 )
 from .brand_logo import EmptyBrandState
 from .budget_modal import BudgetHarnessModal, BudgetModalOutcome
+from .canvas_view import HORIZONTAL_WHEEL_CELLS, CanvasPanScrollView
 from .charts_view import ProgressChartsView, client_ssh_active, hide_charts_overlay
 from .detail_widgets import (
     format_action_button,
@@ -103,8 +104,6 @@ from .detail_widgets import (
 )
 from .details import SESSION_TABS, ProgressDetails
 from .exploration_graph import (
-    HORIZONTAL_WHEEL_CELLS,
-    CanvasPanScrollView,
     ExplorationGraph,
     GraphNode,
     nodes_equal,
@@ -1555,7 +1554,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         elif self.active_graph_mode == "charts":
             self.charts_view.refresh()
         else:
-            self.graph.show_items(self.items, selection, frozenset(), self.report_paths)
+            self.graph.show_items(self.items, selection, self.report_paths)
         self.sync_tab_labels()
         self.sync_upper_graph_visibility(
             has_graph_nodes=has_graph_nodes,
@@ -1654,7 +1653,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
         elif self.active_graph_mode == "charts":
             self.charts_view.refresh()
         else:
-            self.graph.show_items(self.items, self.selected, frozenset(), self.report_paths)
+            self.graph.show_items(self.items, self.selected, self.report_paths)
         has_graph_nodes = bool(self.items or self.report_paths)
         has_team_nodes = bool(
             self.team_snapshot.members or self.team_snapshot.pending_explorer_slots > 0
@@ -1680,7 +1679,7 @@ class WorkProgressApp(App[str | None], inherit_bindings=False):
                     completed=self.workflow_state == WorkflowState.COMPLETED,
                 )
             else:
-                self.graph.show_items(self.items, self.selected, frozenset(), self.report_paths)
+                self.graph.show_items(self.items, self.selected, self.report_paths)
         self.sync_upper_graph_visibility(
             has_graph_nodes=has_graph_nodes,
             has_team_nodes=has_team_nodes,

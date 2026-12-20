@@ -15,8 +15,8 @@ For prose and website documentation rules, see [docs/doc-style.md](doc-style.md)
 
 Keep the `src/forersi/` tree clear enough that a contributor can tell which subpackage owns a behavior before opening individual files:
 
-- Keep only entry points, shared config, logging setup, and lazy SDK exports (`__init__.py`) at `src/forersi/`. Put subsystem implementations inside their owning subpackages (see the layout table in [CONTRIBUTING.md](../CONTRIBUTING.md)).
-- Keep `workflow_runtimes/` neutral across workflows, `agent_runtimes/` focused on thin native CLI adapters, and `ui/tui/` viewers read-only over session stores. Never put ForeRSI business logic inside `terminal/vendor/`.
+- Keep only entry points, shared config, logging setup, lazy SDK exports (`__init__.py`), and PEP 561 typing metadata (`py.typed`) at `src/forersi/`. Put subsystem implementations inside their owning subpackages (see the layout table in [CONTRIBUTING.md](../CONTRIBUTING.md)).
+- Keep `workflow_runtimes/` neutral across workflows, `agent_runtimes/` focused on thin native CLI adapters, and `ui/tui/` and `ui/web/` viewers read-only over session stores. Never put ForeRSI business logic inside `terminal/vendor/`.
 - Give each built-in workflow under `src/forersi/workflows/` its own `workflow_name` and `README.md`, keeping role agents, subflows, prompts, and knowledge articles in separate subdirectories.
 - Register MCP tools strictly for workflow state transitions, cross-workgroup wakeups, and shared store writes. Leave shell commands and file edits to each agent's native CLI tools.
 
