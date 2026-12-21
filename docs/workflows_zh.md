@@ -217,7 +217,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报还会汇总主干与 `shared/` 的累积代码体量，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报还会汇总主干与 `shared/` 的累积代码体量，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。覆盖 `validate_direction_submission` 或 `validate_experiment_report` 等提交校验钩子时，主动退回不合规提交可抛出 `WorkflowValidationError`（`from forersi import WorkflowValidationError`），让智能体在同一轮内修正重试；未捕获的运行期异常（包括 `json.JSONDecodeError` 等意外 `ValueError` 解析报错）则会在 1 ms 内把在线热切换的工作流回滚到上一版已验证快照。
 
 如果任务需要在盲审通过之后再更新全局最佳产物，可以在 `<session>/shared/on_mature_promoted.py` 放置发布脚本，或在 `TaskDefaultWorkflow` 子类中覆盖 `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None`。节点通过 `Checker` 盲审并在 `lineage.sqlite3` 中提交为 `mature` 后，默认实现会以会话目录为工作目录执行 `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>`（同时传入环境变量 `FRSI_SESSION_DIR`、`FRSI_EXPLORATION_ID` 与 `FRSI_WORKSPACE`），并将标准输出与错误写入 `<session>/runtime/hooks/on_mature_promoted-<id>.log`。常规中途晋级会在后台串行执行该脚本，不阻塞 `Explorer` 槽位继续探索；带 `finish` 结项的最终晋级则会在会话写入结束状态前同步等待脚本跑完。脚本返回非零退出码时不会回滚 `mature` 状态，而是记录日志并通知 `Watchdog` 与 `Experimenter`。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
 

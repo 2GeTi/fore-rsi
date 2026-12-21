@@ -403,7 +403,7 @@ def build_and_persist_working_register(
         touched_paths,
         planned_paths=planned_paths,
         repository_root=effective_repo,
-        compacted=(compaction_reanchor_due or compaction_events > 0),
+        compacted=compaction_reanchor_due,
         default_topics=default_topics,
     )
 
@@ -416,9 +416,7 @@ def build_and_persist_working_register(
     if active_step:
         focus_bits.append(f"step=`{active_step}`")
     focus_bits.append(f"compactions={compaction_events}")
-    focus_bits.append(
-        f"reanchor_due={'yes' if (compaction_reanchor_due or compaction_events > 0) else 'no'}"
-    )
+    focus_bits.append(f"reanchor_due={'yes' if compaction_reanchor_due else 'no'}")
     lines.append("- Live focus: " + " | ".join(focus_bits))
 
     if goal or task_constraint_lines or intent_lines:
@@ -572,9 +570,7 @@ def append_working_register_reminder(
         repository_root=repository_root,
         default_topics=default_topics,
     )
-    require_read = bool(
-        compaction_reanchor_due or compaction_events > 0 or touched_paths or planned_paths
-    )
+    require_read = bool(compaction_reanchor_due or touched_paths or planned_paths)
     reminder = format_working_register_reminder(
         register_md,
         reanchor_paths=reanchor_paths,

@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.experiment_report import (
     EXPERIMENT_REPORT_MARKDOWN_FILENAME,
 )
 from forersi.workflow_runtimes.exploration_pool import (
+    ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
     compute_settled_since_primary_advance,
     is_zero_hardware_local_retirement,
@@ -101,6 +102,8 @@ class ExplorerPoolDriver:
         self.primary_study_lock = asyncio.Lock()
         self.primary_study_owner_slot: int | None = None
         self.baseline_claim_owner_slot: int | None = None
+        self.last_all_parked_restudy_pool_count: int = -1
+        self.has_published_blocker: bool = False
 
     async def run_slot_loop(self, slot: ExplorerSlot, workspace_id: str) -> None:
         """Drive `slot` across `EXPLORER_STATE_GRAPH` with elastic zero-token sleep and clean kick resets.
@@ -125,6 +128,22 @@ class ExplorerPoolDriver:
         while not self.workflow.should_stop_execution():
             can_proceed = self.claim_foundation_state_if_needed(slot)
             desired = self.desired_active_slots()
+            if (
+                can_proceed
+                and slot.slot_index < desired
+                and slot.no_viable_direction_parked
+                and slot.active_item_id is None
+                and not self.workflow.checkpoint.requested_directions
+                and self.is_all_parked_deadlock()
+            ):
+                resolved_step = self.resolve_all_parked_impasse(
+                    slot,
+                    reason="all active Explorer slots parked with empty experiment queue",
+                )
+                if resolved_step == ExplorerStep.STUDY_PRIMARY:
+                    slot.state = ExplorerStep.STUDY_PRIMARY
+                    self.workflow.save_checkpoint()
+
             should_sleep = (
                 not can_proceed
                 or (
@@ -156,13 +175,24 @@ class ExplorerPoolDriver:
                 item = self.workflow.exploration_pool.get(slot.active_item_id)
                 if item.status == "retired":
                     slot.active_item_id = None
-                    next_step = ExplorerStep.SELECT_DIRECTION
+                    next_step = slot.kick_reset_target or ExplorerStep.SELECT_DIRECTION
+                    slot.kick_reset_target = None
+                    if next_step == ExplorerStep.STUDY_PRIMARY:
+                        if self.primary_study_owner_slot in (None, slot.slot_index):
+                            self.primary_study_owner_slot = slot.slot_index
+                            slot.study_mode = "self_requested"
+                        else:
+                            next_step = ExplorerStep.SELECT_DIRECTION
                 elif item.status == "exploring" and not item.experiment_result:
                     slot.feedback = item.experiment_summary
                     next_step = ExplorerStep.IMPLEMENT_AND_PROBE
                 else:
                     next_step = ExplorerStep.CONCLUDE_EXPLORATION
-                EXPLORER_STATE_GRAPH.validate_transition(slot.state, next_step)
+                EXPLORER_STATE_GRAPH.validate_transition(
+                    slot.state,
+                    next_step,
+                    is_kick_reset=(next_step == ExplorerStep.STUDY_PRIMARY),
+                )
                 slot.state = next_step
                 self.workflow.save_checkpoint()
                 if slot.agent is not None:
@@ -324,7 +354,7 @@ class ExplorerPoolDriver:
             },
             exploration_id=slot.active_item_id,
         )
-        compaction_reanchor_due = bool(slot.agent is not None and slot.agent.reanchor_due)
+        compaction_reanchor_due = agent.reanchor_due
         reanchor_paths = [
             operator_intent_file_path(self.workflow.session_directory),
             *(
@@ -756,9 +786,13 @@ class ExplorerPoolDriver:
             self.slots.append(ExplorerSlot(slot_index=len(self.slots)))
 
     def wake_all(self) -> None:
-        """Wake parked or scaled-down `ExplorerSlot` coroutines."""
+        """Wake parked or scaled-down `ExplorerSlot` coroutines and clear any all-parked blocker."""
         for slot in self.slots:
             slot.no_viable_direction_parked = False
+        if self.has_published_blocker and not self.workflow.storage_abandoned:
+            self.has_published_blocker = False
+            with suppress(OSError, PermissionError):
+                self.workflow.exploration_pool.set_experiment_blocker(None)
         with suppress(RuntimeError):
             asyncio.get_running_loop()
             self.workflow.subflow_tasks.create_task(self.broadcast_wake())
@@ -767,6 +801,67 @@ class ExplorerPoolDriver:
         """Notify all waiters on `self.wake_condition`."""
         async with self.wake_condition:
             self.wake_condition.notify_all()
+
+    def is_all_parked_deadlock(self) -> bool:
+        """Return True when every active Explorer slot is parked and zero candidates or leases remain."""
+        if (
+            self.primary_study_owner_slot is not None
+            or self.baseline_claim_owner_slot is not None
+            or self.workflow.checkpoint.requested_directions
+            or self.workflow.experiments.fifo_queue
+            or self.workflow.experiments.active_leases
+        ):
+            return False
+        desired = max(1, min(self.desired_active_slots(), len(self.slots)))
+        eligible_slots = self.slots[:desired]
+        if not eligible_slots:
+            return False
+        if any(s.active_item_id is not None for s in self.slots):
+            return False
+        if not all(s.no_viable_direction_parked for s in eligible_slots):
+            return False
+        items = self.workflow.exploration_pool.list()
+        return bool(items) and not any(it.status in ACTIVE_EXPLORATION_STATUSES for it in items)
+
+    def resolve_all_parked_impasse(
+        self,
+        trigger_slot: ExplorerSlot,
+        *,
+        reason: str,
+    ) -> ExplorerStep:
+        """Route one slot to `STUDY_PRIMARY` (`restudy_impasse`) or wake Watchdog & outer Supervisor."""
+        trigger_slot.no_viable_direction_parked = True
+        trigger_slot.live_focus = None
+        if not self.is_all_parked_deadlock():
+            return ExplorerStep.SELECT_DIRECTION
+
+        items = self.workflow.exploration_pool.list()
+        pool_count = len(items)
+        if self.last_all_parked_restudy_pool_count != pool_count:
+            self.last_all_parked_restudy_pool_count = pool_count
+            trigger_slot.no_viable_direction_parked = False
+            trigger_slot.study_mode = "restudy_impasse"
+            self.primary_study_owner_slot = trigger_slot.slot_index
+            self.workflow.checkpoint.impasse_restudy_pending = True
+            self.workflow.request_watchdog_review(
+                f"all_explorer_slots_parked_restudy(pool_nodes={pool_count})"
+            )
+            return ExplorerStep.STUDY_PRIMARY
+
+        desired = max(1, min(self.desired_active_slots(), len(self.slots)))
+        summary_reason = " ".join(reason.split())[:180]
+        blocker = (
+            f"All {desired} active Explorer slot(s) parked via report_no_viable_direction "
+            f"after restudy_impasse ({summary_reason})"
+        )
+        with suppress(OSError, PermissionError):
+            self.workflow.exploration_pool.set_experiment_blocker(blocker)
+            self.has_published_blocker = True
+        self.workflow.request_watchdog_review(
+            f"all_explorer_slots_parked_impasse(pool_nodes={pool_count})",
+            urgent=True,
+        )
+        return ExplorerStep.SELECT_DIRECTION
 
     def claim_foundation_state_if_needed(self, slot: ExplorerSlot) -> bool:
         """Assign cold-start `STUDY_PRIMARY`, `#0` setup, or baseline calibration to one elite slot."""

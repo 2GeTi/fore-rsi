@@ -460,6 +460,7 @@ def observe_agent_prompt_tokens(
         agent.observed_conversation_key = conversation_key
         agent.last_observed_prompt_tokens = agent.peak_prompt_tokens = clamped_tokens
         agent.observed_compaction_events = new_events = max(0, compaction_events or 0)
+        agent.last_reanchored_compaction_events = 0
         agent.observed_call_count = max(0, call_count or 0)
         if new_events > 0:
             agent.compaction_detected_since_last_step = True

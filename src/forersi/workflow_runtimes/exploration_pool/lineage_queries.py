@@ -448,9 +448,9 @@ def compute_settled_since_primary_advance(
     self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`),
     sub-floor micro-gains on any axis where a stronger reproducible external floor
     (`oss_floor` / `official_reference`) has neither been matched/beaten nor marked
-    `falsified_by_checker`, and sub-target micro-promotions while an unfalsified
-    `leaderboard_target` milestone remains unbeaten on that axis (resetting to `0` only when a
-    `mature` node clears `strongest_floor` and reaches at least one previously unbeaten
+    `falsified_by_checker`, and sub-target or unanchored auxiliary micro-promotions while any
+    unfalsified floor or `leaderboard_target` milestone remains unbeaten (resetting to `0` only
+    when a `mature` node clears `strongest_floor` and reaches at least one previously unbeaten
     `leaderboard_target`, or advances the frontier when no unbeaten floor or `leaderboard_target`
     remains).
     """
@@ -529,6 +529,8 @@ def compute_settled_since_primary_advance(
         advanced = False
         if has_any_comparable_metrics:
             adopted_set = set(candidate.adopted_conditions)
+            improved_anchored_milestone = False
+            improved_unanchored = False
             for measurement in candidate.measurements:
                 if measurement.status != "valid" or measurement.value is None:
                     continue
@@ -545,7 +547,11 @@ def compute_settled_since_primary_advance(
                 )
                 prior_best = running_best.get(metric_key)
                 if prior_best is None or oriented_value > prior_best + 1e-12:
-                    running_best[metric_key] = oriented_value
+                    if metric_key in milestones_by_key:
+                        if candidate.status == "mature" and measurement.condition in adopted_set:
+                            running_best[metric_key] = oriented_value
+                    else:
+                        running_best[metric_key] = oriented_value
                     if candidate.status == "mature" and measurement.condition in adopted_set:
                         floor_entry = strongest_floor_by_key.get(metric_key)
                         if floor_entry is not None:
@@ -572,7 +578,25 @@ def compute_settled_since_primary_advance(
                             for landmark, landmark_oriented in unbeaten_milestones
                         ):
                             continue
-                        advanced = True
+                        if metric_key in milestones_by_key:
+                            improved_anchored_milestone = True
+                        else:
+                            improved_unanchored = True
+            if improved_anchored_milestone:
+                advanced = True
+            elif improved_unanchored:
+                has_unmet_active_milestone = any(
+                    not milestone_lm.falsified_by_checker
+                    and (
+                        (best_val := running_best.get(milestone_key)) is None
+                        or best_val
+                        < milestone_oriented - max(1e-12, abs(milestone_lm.value) * 1e-9)
+                    )
+                    for milestone_key, key_milestones in milestones_by_key.items()
+                    for milestone_lm, milestone_oriented in key_milestones
+                )
+                if not has_unmet_active_milestone:
+                    advanced = True
         elif candidate.status == "mature" and candidate.adopted_conditions:
             advanced = True
         stagnant = 0 if advanced else stagnant + 1

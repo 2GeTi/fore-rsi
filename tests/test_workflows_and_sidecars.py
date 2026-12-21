@@ -890,27 +890,28 @@ async def test_custom_workflow_overlay_hot_switch_rollback_and_rsi_first_lap(
         write_private_text(good_overlay / "README.md", "# Evolved Overlay\n")
         write_private_text(
             good_overlay / "workflow.py",
+            "from forersi import TaskDefaultWorkflow, WorkflowValidationError\n"
             "from forersi.workflow_runtimes.exploration_pool import ExplorationSubmission\n"
-            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n"
             "__all__ = ['EvolvedTaskDefaultWorkflow']\n"
             "class EvolvedTaskDefaultWorkflow(TaskDefaultWorkflow):\n"
             "    workflow_name = 'task-default'\n"
             "    def validate_direction_submission(self, submission: ExplorationSubmission, record_markdown: str) -> None:\n"
             "        super().validate_direction_submission(submission, record_markdown)\n"
             "        if len(record_markdown.strip()) < 16:\n"
-            "            raise ValueError('Provide a concise causal hypothesis in record.md.')\n",
+            "            raise WorkflowValidationError('Provide a concise causal hypothesis in record.md.')\n",
         )
         broken_overlay = isolated_forersi_sandbox.root / "broken_overlay"
         broken_overlay.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_text(broken_overlay / "README.md", "# Broken Overlay\n")
         write_private_text(
             broken_overlay / "workflow.py",
-            "from forersi.workflows.task.default.workflow import TaskDefaultWorkflow\n"
+            "import json\n"
+            "from forersi import TaskDefaultWorkflow\n"
             "__all__ = ['BrokenOverlayWorkflow']\n"
             "class BrokenOverlayWorkflow(TaskDefaultWorkflow):\n"
             "    workflow_name = 'task-default'\n"
             "    def validate_direction_submission(self, submission, record_markdown):\n"
-            "        raise RuntimeError('simulated overlay hook crash')\n",
+            "        json.loads('{accidental_json_decode_error')\n",
         )
 
         rsi_dir = isolated_forersi_sandbox.output_dir / "rsi-evolve"

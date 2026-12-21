@@ -146,6 +146,7 @@ class BaseAgent:
         self.last_observed_prompt_tokens: int = 0
         self.peak_prompt_tokens: int = 0
         self.observed_compaction_events: int = 0
+        self.last_reanchored_compaction_events: int = 0
         self.observed_call_count: int = 0
         self.observed_conversation_key: str = ""
         self.compaction_detected_since_last_step: bool = False
@@ -272,9 +273,9 @@ class BaseAgent:
 
     @property
     def reanchor_due(self) -> bool:
-        """Return `True` when compaction, reconnect, or a pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
+        """Return `True` when a new compaction, reconnect, or pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
         return (
-            self.observed_compaction_events > 0
+            self.observed_compaction_events > self.last_reanchored_compaction_events
             or self.compaction_detected_since_last_step
             or has_pending_turn1_briefing(self)
         )
@@ -838,6 +839,7 @@ class BaseAgent:
 
         pending = self.take_inbox() if mode == "queue" else []
         previous_prompt_accepted = self.agent_runtime.last_prompt_accepted
+        previous_reanchored_events = self.last_reanchored_compaction_events
         reanchor_triggered = False
         pending_handoff: str | None = None
         if mode == "queue":
@@ -849,6 +851,7 @@ class BaseAgent:
             )
             if not self.agent_runtime.operator_chat_owned:
                 reanchor_triggered = self.consume_compaction_notice()
+                self.last_reanchored_compaction_events = self.observed_compaction_events
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
             )
@@ -895,6 +898,7 @@ class BaseAgent:
             if mode == "queue":
                 self.last_dispatched_inbox = []
                 self.agent_runtime.last_prompt_accepted = previous_prompt_accepted
+                self.last_reanchored_compaction_events = previous_reanchored_events
                 self.last_dispatched_compaction_reanchor = False
                 self.last_dispatched_handoff = False
                 if reanchor_triggered and pending_handoff is None:
@@ -1013,8 +1017,7 @@ class BaseAgent:
             raise ValueError("preempt_and_steer requires a non-empty factual message.")
         async with self.preempt_lock:
             is_retired = (
-                self.state == AgentState.RETIRED
-                and self not in self.agent_scheduler.dormant_agents
+                self.state == AgentState.RETIRED and self not in self.agent_scheduler.dormant_agents
             )
             if (
                 self.base_workflow.shutting_down
@@ -1074,8 +1077,7 @@ class BaseAgent:
                 and self.state != AgentState.FAILED
                 and not self.agent_runtime.closed
                 and (
-                    self.state != AgentState.RETIRED
-                    or self in self.agent_scheduler.dormant_agents
+                    self.state != AgentState.RETIRED or self in self.agent_scheduler.dormant_agents
                 )
             )
             if can_queue:
@@ -1633,6 +1635,7 @@ class BaseAgent:
         self.last_observed_prompt_tokens = max(0, latest_prompt_tokens)
         self.peak_prompt_tokens = max(self.last_observed_prompt_tokens, peak_prompt_tokens)
         self.observed_compaction_events = max(0, compaction_events)
+        self.last_reanchored_compaction_events = self.observed_compaction_events
         self.observed_call_count = max(0, call_count)
 
     def consume_compaction_notice(self) -> bool:
@@ -1688,6 +1691,7 @@ class BaseAgent:
         self.last_observed_prompt_tokens = 0
         self.peak_prompt_tokens = 0
         self.observed_compaction_events = 0
+        self.last_reanchored_compaction_events = 0
         self.observed_call_count = 0
         self.observed_conversation_key = ""
         self.compaction_detected_since_last_step = False

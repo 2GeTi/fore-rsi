@@ -179,6 +179,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
     initial_inner_dir = resolve_active_inner_dir(workflow)
     last_reviewed_kicks = read_inner_kick_counts(initial_inner_dir)
     last_stagnation_settled_count = 0
+    last_self_retire_escalation_watermark = 0
     state = (
         RsiStep.BOOTSTRAP_BASELINE
         if workflow.exploration_pool.is_empty()
@@ -235,13 +236,18 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                 ):
                     return False
                 sleep_inner_dir = resolve_active_inner_dir(workflow)
-                macro_reasons, last_stagnation_settled_count = filter_macro_outer_wake_reasons(
+                (
+                    macro_reasons,
+                    last_stagnation_settled_count,
+                    last_self_retire_escalation_watermark,
+                ) = filter_macro_outer_wake_reasons(
                     raw_reasons,
                     workflow=workflow,
                     inner_dir=sleep_inner_dir,
                     pre_sleep_settled=pre_sleep_settled,
                     last_reviewed_kicks=last_reviewed_kicks,
                     last_stagnation_settled_count=last_stagnation_settled_count,
+                    last_self_retire_escalation_watermark=last_self_retire_escalation_watermark,
                 )
             last_reviewed_kicks = read_inner_kick_counts(resolve_active_inner_dir(workflow))
             wake_reasons = macro_reasons
@@ -452,10 +458,25 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
 
                 # Stage 2: EVOLVE_OR_OBSERVE
                 supervisor.pending_turn_decision = None
+                compacted_stage2 = supervisor.reanchor_due
+                s2_ctx = {
+                    **common_ctx,
+                    "compaction_reanchor_due": compacted_stage2,
+                    "replenish_full_principles": should_replenish_full_principles(
+                        turn_index=workflow.checkpoint.supervisor_review_number + 1,
+                        compacted=compacted_stage2,
+                        stage_inflection=bool(first_lap_summary or feedback),
+                    ),
+                    "principle_reanchor_due": (
+                        compacted_stage2
+                        or workflow.checkpoint.supervisor_review_number >= 1
+                        or bool(wake_reasons)
+                    ),
+                }
                 s2_body = workflow.render_role_prompt(
                     "supervisor/decide_turn.j2",
                     {
-                        **common_ctx,
+                        **s2_ctx,
                         "review": supervisor.current_review,
                         "step1_review": supervisor.current_review,
                         "review_path": workflow.shared_directory / "latest_rsi_review.md",
@@ -476,7 +497,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                         inner_dir=inner_dir,
                         wake_reasons=wake_reasons,
                         first_lap_summary=first_lap_summary,
-                        principle_reanchor_due=reanchor_due,
+                        principle_reanchor_due=bool(s2_ctx["principle_reanchor_due"]),
                         feedback=feedback,
                     ),
                     ExpectedToolCalls(
@@ -1024,7 +1045,8 @@ def filter_macro_outer_wake_reasons(
     pre_sleep_settled: int,
     last_reviewed_kicks: Mapping[str, int],
     last_stagnation_settled_count: int,
-) -> tuple[list[str], int]:
+    last_self_retire_escalation_watermark: int = 0,
+) -> tuple[list[str], int, int]:
     """Filter raw `SessionMonitor` signals down to macro Workflow-layer wave or structural inflections."""
     macro: list[str] = []
     current_kicks = read_inner_kick_counts(inner_dir)
@@ -1062,21 +1084,31 @@ def filter_macro_outer_wake_reasons(
 
     stagnation_wave_step = max(MIN_OUTER_WAKE_EVENTS, wave_target)
     next_stagnation_count = last_stagnation_settled_count
+    next_self_retire_watermark = last_self_retire_escalation_watermark
     stagnation_due = current_settled >= last_stagnation_settled_count + stagnation_wave_step
-    if not stagnation_due and inner_dir is not None:
+    if inner_dir is not None:
         db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         if db_file.is_file():
             with suppress(OSError, sqlite3.Error, ValueError):
                 inner_items = ExplorationPool(inner_dir, read_only=True).list()
-                inner_slots = read_active_explorer_slot_count(inner_dir)
-                stagnation_due = bool(
-                    measure_self_retire_escalation(inner_items, active_explorer_slots=inner_slots)
+                inner_slots = max(1, read_active_explorer_slot_count(inner_dir))
+                self_retire_streak = measure_self_retire_escalation(
+                    inner_items,
+                    active_explorer_slots=inner_slots,
                 )
+                if self_retire_streak == 0:
+                    next_self_retire_watermark = 0
+                elif (
+                    next_self_retire_watermark == 0
+                    or self_retire_streak >= next_self_retire_watermark + max(2, inner_slots)
+                ):
+                    next_self_retire_watermark = self_retire_streak
+                    stagnation_due = True
     if stagnation_due and (stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)):
         next_stagnation_count = current_settled
         if stagnation not in macro:
             macro.append(stagnation)
-    return macro, next_stagnation_count
+    return macro, next_stagnation_count, next_self_retire_watermark
 
 
 def compute_first_lap_slot_summary(

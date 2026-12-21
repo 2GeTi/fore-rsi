@@ -335,7 +335,7 @@ class CuratorAgent(BaseAgent):
             active_step="curate_knowledge",
             active_member=self.get_full_name(),
             compaction_events=self.observed_compaction_events,
-            compaction_reanchor_due=self.reanchor_due,
+            compaction_reanchor_due=compacted_now,
             latest_steers=[feedback] if feedback else (),
             dynamic_sections=(
                 (

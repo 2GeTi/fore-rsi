@@ -217,7 +217,7 @@ class ExperimentLeaseTable:
                         pass
                     self.fifo_queue.popleft()
 
-                has_claimable = bool(self.fifo_queue and self.free_units())
+                has_claimable = self.has_claimable_queued_experiment()
                 has_inbox = bool(agent is not None and agent.inbox)
                 if not has_claimable and not has_inbox:
                     await self.workflow.wait_for_first_signal(
@@ -288,9 +288,14 @@ class ExperimentLeaseTable:
                     menu_ids = [
                         eid
                         for eid in list(self.fifo_queue)
-                        if self.workflow.exploration_pool.get(eid).status == "queued_for_experiment"
+                        if eid not in self.deferred_until_queue_change
+                        and self.workflow.exploration_pool.get(eid).status
+                        == "queued_for_experiment"
                     ]
                     if direct_id is None and not menu_ids:
+                        EXPERIMENTER_STATE_GRAPH.validate_transition(
+                            state, ExperimenterStep.AWAIT_QUEUE
+                        )
                         state = ExperimenterStep.AWAIT_QUEUE
                         continue
 

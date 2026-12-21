@@ -724,10 +724,17 @@ async def wait_for_watchdog_anomaly(
                 )
 
         items: list[ExplorationItem] = []
+        target_blocker = ""
         db_path = target_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         if db_path.is_file():
             with suppress(OSError, ValueError, sqlite3.Error):
-                items = ExplorationPool(target_dir, read_only=True).list()
+                items, target_progress = ExplorationPool(target_dir, read_only=True).read_progress()
+                target_blocker = (target_progress.experiment_blocker or "").strip()
+        if not target_blocker:
+            workflow.checkpoint.seen_experiment_blocker = ""
+        elif target_blocker != workflow.checkpoint.seen_experiment_blocker:
+            workflow.checkpoint.seen_experiment_blocker = target_blocker
+            reasons.append(f"exploration_pool_blocked({target_blocker})")
 
         # 1. Cold-start foundation events (`target_profile.md`, `experiment_runbook.md`, `#0` settled).
         shared_dir = target_dir / SHARED_DIR_NAME
@@ -861,7 +868,17 @@ async def wait_for_watchdog_anomaly(
             inner_db = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
             if inner_db.is_file():
                 with suppress(OSError, ValueError, sqlite3.Error):
-                    inner_items = ExplorationPool(inner_dir, read_only=True).list()
+                    inner_items, inner_progress = ExplorationPool(
+                        inner_dir, read_only=True
+                    ).read_progress()
+                    inner_blocker = (inner_progress.experiment_blocker or "").strip()
+                    if not inner_blocker:
+                        workflow.checkpoint.seen_inner_experiment_blocker = ""
+                    elif inner_blocker != workflow.checkpoint.seen_inner_experiment_blocker:
+                        workflow.checkpoint.seen_inner_experiment_blocker = inner_blocker
+                        reasons.append(
+                            f"inner_session({inner_dir.name}): exploration_pool_blocked({inner_blocker})"
+                        )
                     inner_landmarks = read_reference_landmarks(inner_dir)
                     inner_streak = max(
                         count_trailing_non_mature_candidates(inner_items),

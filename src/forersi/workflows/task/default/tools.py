@@ -67,6 +67,7 @@ from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
 from .lease_teardown import (
     InterruptedLeaseDisposition,
+    find_units_requiring_cleanup_command,
     teardown_experiment_lease,
     verify_and_release_interrupted_lease,
 )
@@ -625,13 +626,26 @@ class ExplorerAgent(BaseAgent):
         }
 
     async def report_no_viable_direction(self, reason: str) -> dict[str, object]:
-        """Park this Explorer slot at 0 tokens until the frontier or requested directions change."""
+        """Park this Explorer slot at 0 tokens, or route to `STUDY_PRIMARY` / escalate when all slots deadlock."""
         self.require_tool_submission("report_no_viable_direction")
+        cleaned_reason = reason.strip()
         if self.bound_slot is not None:
-            self.bound_slot.no_viable_direction_parked = True
-            self.bound_slot.live_focus = None
+            next_step = self.workflow.explorers.resolve_all_parked_impasse(
+                self.bound_slot,
+                reason=cleaned_reason,
+            )
+            self.step_next_state = next_step
+            return {
+                "parked": self.bound_slot.no_viable_direction_parked,
+                "next_step": str(next_step),
+                "reason": cleaned_reason,
+            }
         self.step_next_state = ExplorerStep.SELECT_DIRECTION
-        return {"parked": True, "reason": reason.strip()}
+        return {
+            "parked": True,
+            "next_step": str(ExplorerStep.SELECT_DIRECTION),
+            "reason": cleaned_reason,
+        }
 
     async def submit_reference_adoption(
         self,
@@ -799,6 +813,7 @@ class ExplorerAgent(BaseAgent):
                 task_revision_number=rev_num,
                 record_entry=record_md,
             )
+            self.workflow.pin_node_workflow(eid)
             slot.active_item_id = eid
             slot.prose_fix_used = False
             slot.live_focus = None
@@ -1331,12 +1346,15 @@ class ExperimenterAgent(BaseAgent):
         self.require_tool_submission("track_experiment", allow_multiple=True)
         eid = exploration_id.strip()
         if state == "waiting_for_capacity":
+            if required_units is not None and required_units >= 1:
+                self.workflow.exploration_pool.update(eid, required_units=int(required_units))
             if eid in self.workflow.experiments.active_leases:
                 cleaned_ok, cleanup_detail = await teardown_experiment_lease(
                     self.workflow.experiments,
                     eid,
                     reason=f"Deferred waiting_for_capacity ({self.agent_name})",
                     requeue=True,
+                    deferred=True,
                 )
                 if not cleaned_ok:
                     raise ToolError(
@@ -1344,9 +1362,7 @@ class ExperimenterAgent(BaseAgent):
                         "verify process termination and call `release_interrupted_lease`."
                     )
             else:
-                self.workflow.experiments.release_item_lease(eid, requeue=True)
-            if required_units is not None and required_units >= 1:
-                self.workflow.exploration_pool.update(eid, required_units=int(required_units))
+                self.workflow.experiments.release_item_lease(eid, requeue=True, deferred=True)
             self.tracked_in_turn.add(eid)
             self.workflow.save_checkpoint()
             return {"exploration_id": eid, "state": "waiting_for_capacity"}
@@ -1359,6 +1375,32 @@ class ExperimenterAgent(BaseAgent):
             )
 
         lease = self.workflow.experiments.active_leases.get(eid)
+        prospective_units = (
+            list(lease.units)
+            if lease is not None
+            else self.workflow.experiments.free_units()[: max(1, item.required_units)]
+        )
+        effective_commands = (
+            tuple(experiment_commands)
+            if experiment_commands
+            else (lease.experiment_commands if lease is not None else ())
+        )
+        effective_cleanup = cleanup_command.strip() or (
+            lease.cleanup_command if lease is not None else ""
+        )
+        remote_units = find_units_requiring_cleanup_command(
+            prospective_units,
+            self.workflow.experiments.resource_units,
+            experiment_commands=effective_commands,
+        )
+        if remote_units and not effective_cleanup:
+            raise ToolError(
+                f"Leased cross-host/cloud unit(s) {remote_units} require a non-empty "
+                "`cleanup_command` in `track_experiment` (for example `colab-pool -a <acct> "
+                "stop -s <job>` or `ssh <host> 'kill -TERM -<pgid>'`) so interrupted, "
+                "invalidated, or paused runs tear down remote compute cleanly."
+            )
+
         if lease is None:
             try:
                 lease = self.workflow.experiments.claim_units(

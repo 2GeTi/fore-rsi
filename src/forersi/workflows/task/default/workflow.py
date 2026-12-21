@@ -29,6 +29,7 @@ from typing import Any, ClassVar, Literal, cast
 
 from jinja2 import TemplateError
 from loguru import logger
+from mcp.server.mcpserver.exceptions import ToolError
 
 from forersi.agent_runtimes.tool_mcp import AgentTool
 from forersi.config import WorkflowConfig
@@ -103,6 +104,7 @@ from .checkpoint import (
 from .experimenter_driver import ExperimentLeaseTable
 from .explorer_driver import ExplorerPoolDriver
 from .lease_teardown import (
+    drain_active_experiment_leases,
     teardown_invalidated_node_lease,
     teardown_kicked_explorer_slot_lease,
     teardown_owner_experiment_leases,
@@ -114,6 +116,7 @@ from .overlay import (
     OVERLAY_HOOK_RUNTIME_ERRORS,
     WORKFLOW_SWITCH_REQUEST_NAME,
     WorkflowOverlay,
+    WorkflowValidationError,
     compile_workflow_overlay,
     find_hot_switch_incompatible_overrides,
     normalize_team_role_allocations,
@@ -135,6 +138,7 @@ __all__ = [
     "MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR",
     "TaskDefaultWorkflow",
     "WorkflowOverlay",
+    "WorkflowValidationError",
     "find_hot_switch_incompatible_overrides",
 ]
 
@@ -426,12 +430,29 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if not task_handle.done():
                     task_handle.cancel()
             await asyncio.gather(stop_waiter, *pool_tasks, return_exceptions=True)
+            task_stop = self.task.recorded_stop
+            is_terminal_stop = task_stop is not None and not task_stop.is_budget_limit
+            if self.experiments.active_leases:
+                stop_reason = (
+                    f"Workflow finalized ({task_stop.cause}): {task_stop.reason}"
+                    if is_terminal_stop and task_stop is not None
+                    else (
+                        task_stop.reason
+                        if task_stop is not None
+                        else (self.operator_pause_reason or "Session paused or interrupted")
+                    )
+                )
+                await drain_active_experiment_leases(
+                    self.experiments,
+                    reason=stop_reason,
+                    requeue=not is_terminal_stop,
+                )
             await self.promotion_hooks.drain()
             await self.checker_sidecar.close()
 
-        return self.finalize_run_outcome()
+        return await self.finalize_run_outcome()
 
-    def finalize_run_outcome(self) -> Literal[WorkflowState.STOPPED] | None:
+    async def finalize_run_outcome(self) -> Literal[WorkflowState.STOPPED] | None:
         """Settle terminal stop vs resumable pause vs natural completion on exit."""
         task_stop = self.task.recorded_stop
         if task_stop is None:
@@ -448,6 +469,11 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return WorkflowState.STOPPED
 
         reason = task_stop.reason
+        await drain_active_experiment_leases(
+            self.experiments,
+            reason=f"Workflow finalized ({task_stop.cause}): {reason}",
+            requeue=False,
+        )
         self.experiments.active_leases.clear()
         self.experiments.fifo_queue.clear()
         for item in self.exploration_pool.list():
@@ -609,9 +635,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         if workgroup_name == EXPLORERS_WORKGROUP_NAME:
             if self.explorers.slots:
                 names.extend(
-                    slot.saved_agent_name
-                    for slot in self.explorers.slots
-                    if slot.saved_agent_name
+                    slot.saved_agent_name for slot in self.explorers.slots if slot.saved_agent_name
                 )
             else:
                 names.extend(
@@ -1001,6 +1025,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     ) -> list[str]:
         """Deliver out-of-band `preempt_and_steer` factual updates to healthy in-flight workers."""
         delivered: list[str] = []
+        woke_explorer = False
         woke_experimenter = False
         members = (
             *self.agent_scheduler.active_agents,
@@ -1020,8 +1045,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             if member is not None:
                 await member.preempt_and_steer(text, sender=sender)
                 delivered.append(member.get_full_name())
-                if member.role_name == ExperimenterAgent.role_name:
+                if member.role_name == ExplorerAgent.role_name:
+                    woke_explorer = True
+                elif member.role_name == ExperimenterAgent.role_name:
                     woke_experimenter = True
+        if woke_explorer:
+            self.explorers.wake_all()
         if woke_experimenter:
             self.experiments.notify_queue()
         return delivered
@@ -1072,12 +1101,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     kick_reason=reason,
                 )
 
-            if slot.state != ExplorerStep.AWAIT_EXPERIMENT:
-                slot.kick_reset_target = (
-                    ExplorerStep.STUDY_PRIMARY
-                    if requires_restudy
-                    else ExplorerStep.SELECT_DIRECTION
-                )
+            slot.kick_reset_target = (
+                ExplorerStep.STUDY_PRIMARY if requires_restudy else ExplorerStep.SELECT_DIRECTION
+            )
             kicked = await slot.agent.kick_and_respawn(
                 KickDirective(
                     reason=reason,
@@ -1315,7 +1341,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         for item in self.exploration_pool.list():
             eid = item.exploration_id
             src = item.workflow_source
-            if not eid or eid == BASELINE_ID or item.status not in ACTIVE_EXPLORATION_STATUSES:
+            if not eid or item.status not in ACTIVE_EXPLORATION_STATUSES:
                 continue
             if not src or src == current_source:
                 continue
@@ -1345,7 +1371,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     def pin_node_workflow(self, exploration_id: str) -> None:
         """Pin the active workflow overlay onto `exploration_id` so in-flight rules stay consistent."""
         self.prune_settled_node_overlays()
-        if exploration_id and exploration_id != BASELINE_ID:
+        if exploration_id:
             self.node_overlays.setdefault(exploration_id, self.active_overlay)
 
     def prune_settled_node_overlays(self) -> None:
@@ -1583,10 +1609,16 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         default_fn: Callable[..., Any],
         *args: object,
         overlay: WorkflowOverlay | None = None,
-        propagate_value_error: bool = True,
+        allow_validation_rejection: bool = False,
         **kwargs: object,
     ) -> Any:
-        """Invoke `hook_name` on `overlay`, rolling back in `<1ms` on unhandled runtime errors."""
+        """Invoke `hook_name` on `overlay`, rolling back in `<1ms` on unhandled runtime errors.
+
+        Intentional validation rejections raised as `WorkflowValidationError` (or `ToolError`) from
+        `validate_*` hooks (`allow_validation_rejection=True`) propagate to the calling MCP tool;
+        accidental `ValueError` exceptions (`json.JSONDecodeError`, `pydantic.ValidationError`, parse
+        faults) and `OVERLAY_HOOK_RUNTIME_ERRORS` trigger `<1ms` `rollback_overlay`.
+        """
         target = self.dispatch_overlay(self.active_overlay if overlay is None else overlay)
         if target is None:
             return default_fn(*args, **kwargs)
@@ -1597,8 +1629,8 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             return default_fn(*args, **kwargs)
         try:
             return candidate_fn(target.delegate, *args, **kwargs)
-        except ValueError as error:
-            if propagate_value_error:
+        except (WorkflowValidationError, ToolError) as error:
+            if allow_validation_rejection:
                 raise
             self.rollback_overlay(target, hook_name, error)
         except OVERLAY_HOOK_RUNTIME_ERRORS as error:
@@ -1621,7 +1653,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.default_compaction_reanchor_paths,
             agent,
             overlay=overlay,
-            propagate_value_error=False,
         )
         if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
             self.rollback_overlay(
@@ -1645,7 +1676,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             base_fn,
             agent,
             overlay=overlay,
-            propagate_value_error=False,
         )
         if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
             self.rollback_overlay(
@@ -1672,7 +1702,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             lambda r: r,
             base_roles,
             overlay=overlay,
-            propagate_value_error=False,
         )
         try:
             return normalize_team_role_allocations(
@@ -1695,7 +1724,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             super().extra_role_tools,
             agent,
             overlay=overlay,
-            propagate_value_error=False,
         )
         if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
             self.rollback_overlay(
@@ -1727,6 +1755,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 submission,
                 record_markdown,
                 overlay=overlay,
+                allow_validation_rejection=True,
             )
 
     def validate_exploration_submission(
@@ -1739,7 +1768,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     ) -> None:
         """Validate physical submission contracts and dispatch optional workflow-overlay hooks."""
         if not record_markdown.strip():
-            raise ValueError(
+            raise WorkflowValidationError(
                 "Record implemented mechanism notes and verified probe observations in `record_draft.md` before submitting."
             )
         if (
@@ -1747,7 +1776,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             and not (experiment_spec or "").strip()
             and not item.target_metrics
         ):
-            raise ValueError(
+            raise WorkflowValidationError(
                 "Specify concrete evaluation conditions in `spec_draft.md` or declare `target_metrics` before queuing an experiment."
             )
         overlay = self.overlay_for_node(item.exploration_id)
@@ -1757,6 +1786,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 lambda *_a, **_kw: None,
                 item,
                 overlay=overlay,
+                allow_validation_rejection=True,
                 record_markdown=record_markdown,
                 experiment_spec=experiment_spec,
                 evaluation_mode=evaluation_mode,
@@ -1776,6 +1806,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 item,
                 report,
                 overlay=overlay,
+                allow_validation_rejection=True,
             )
 
     def validate_conclusion_submission(
@@ -1796,6 +1827,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 lambda *_a, **_kw: None,
                 item,
                 overlay=overlay,
+                allow_validation_rejection=True,
                 action=action,
                 analysis_summary=analysis_summary,
                 adopted_conditions=adopted_conditions,
@@ -1829,7 +1861,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             self.base_watchdog_interval_seconds,
             interval_seconds,
             overlay=overlay,
-            propagate_value_error=False,
             time_budget=time_budget,
         )
         if (
@@ -1883,7 +1914,6 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "extra_prompt_context",
                 lambda: base_ctx,
                 overlay=overlay,
-                propagate_value_error=False,
             )
             if isinstance(extra, Mapping):
                 base_ctx = {**base_ctx, **extra}

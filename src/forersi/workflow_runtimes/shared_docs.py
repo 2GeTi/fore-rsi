@@ -14,6 +14,7 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
+    "CODE_EXTENSIONS",
     "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
     "PER_ITEM_WRAPPER_RE",
@@ -32,11 +33,27 @@ MESSAGES_DIR_NAME = "messages"
 WORKGROUPS_SHARED_DIR_NAME = "workgroups"
 MAX_SHARED_PREVIEW_BYTES = 512 * 1024
 EPHEMERAL_SHARED_DIRS = frozenset(
-    {"state", "locks", "runs", "tmp", "temp", "logs", "cache", "artifacts"}
+    {
+        "state",
+        "locks",
+        "runs",
+        "tmp",
+        "temp",
+        "logs",
+        "cache",
+        "artifacts",
+        "checkpoints",
+        "deliverable_archive",
+        "replays",
+    }
 )
 CODE_EXTENSIONS = frozenset(
     {
         ".py",
+        ".mjs",
+        ".cjs",
+        ".js",
+        ".ts",
         ".c",
         ".cc",
         ".cpp",
