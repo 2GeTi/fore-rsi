@@ -17,7 +17,7 @@ Provides the single-owner 2D terminal canvas substrate shared by `ExplorationGra
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 
@@ -55,6 +55,7 @@ __all__ = [
     "bake_comet_box",
     "coalesce_styled_cells",
     "comet_border_cell",
+    "compose_box_and_wire_row",
     "format_left_right_card_line",
     "node_midpoint",
     "padded_card_line",
@@ -729,6 +730,40 @@ def coalesce_styled_cells(cells: Sequence[tuple[str, str]]) -> Text:
     if run:
         line.append("".join(run), style=current_style)
     return line
+
+
+def compose_box_and_wire_row(
+    canvas_width: int,
+    y: int,
+    box_map: Mapping[tuple[int, int], tuple[int, Text]],
+    resolve_cell: Callable[[int, int], tuple[str, str | None]],
+) -> Text:
+    """Compose horizontal canvas row `y`, splicing card slices and coalescing wire/space runs."""
+    row = Text(no_wrap=True)
+    run_chars: list[str] = []
+    run_style: str | None = None
+    x = 0
+    while x < canvas_width:
+        box_entry = box_map.get((x, y))
+        if box_entry is not None:
+            if run_chars:
+                row.append("".join(run_chars), style=run_style)
+                run_chars.clear()
+                run_style = None
+            box_width, box_line = box_entry
+            row.append_text(box_line)
+            x += box_width
+            continue
+        char, style = resolve_cell(x, y)
+        if style != run_style and run_chars:
+            row.append("".join(run_chars), style=run_style)
+            run_chars.clear()
+        run_style = style
+        run_chars.append(char)
+        x += 1
+    if run_chars:
+        row.append("".join(run_chars), style=run_style)
+    return row
 
 
 def node_midpoint(y: int, height: int) -> int:

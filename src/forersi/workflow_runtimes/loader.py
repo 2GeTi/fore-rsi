@@ -39,45 +39,31 @@ from typing import TYPE_CHECKING
 from forersi.config import Config, WorkflowConfig
 from forersi.utils.paths import resolve_project_path, write_private_text
 from forersi.workflow_runtimes.knowledge_base import KNOWLEDGE_BASE_DIR_NAME
+from forersi.workflow_runtimes.session_location import (
+    looks_like_workflow_path_spec,
+    split_workflow_spec_class_suffix,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
-    "BUILTIN_WORKFLOWS_ROOT",
-    "DYNAMIC_MODULE_SEQ",
-    "SKIPPED_WORKFLOW_COPY_NAMES",
-    "SLUG_CLEAN_RE",
-    "WORKFLOW_ENTRY_POINT_GROUP",
-    "BuiltinWorkflowDeclaration",
     "append_workflow_transition_history",
     "archive_prior_session_workflow",
-    "available_workflow_names",
-    "bind_directory_workflow_assets",
     "canonicalize_workflow_spec",
-    "clear_builtin_workflow_cache",
     "collect_workflow_files",
     "copy_workflow_tree",
     "create_workflow_runner",
-    "detect_active_session_workflow_spec",
     "discover_builtin_workflows",
-    "ensure_project_import_paths",
     "evict_dynamic_workflow_package",
-    "evict_unreferenced_dynamic_workflow_packages",
-    "is_builtin_workflow_name",
     "load_workflow_class",
     "load_workflow_class_from_directory",
-    "load_workflow_class_from_file",
-    "resolve_local_workflow_directory",
-    "resolve_workflow_source_file",
-    "sanitize_archive_slug",
     "scan_workflow_file_name",
     "validate_saved_workflow_session",
     "validate_workflow_spec",
     "workflow_requires_agent_runtime",
     "workflow_supports_standby",
-    "workflow_trees_equal",
 ]
 
 WORKFLOW_ENTRY_POINT_GROUP = "forersi.workflows"
@@ -225,16 +211,6 @@ def discover_builtin_workflows() -> Mapping[str, BuiltinWorkflowDeclaration]:
     return discovered
 
 
-def clear_builtin_workflow_cache() -> None:
-    """Clear the cached `discover_builtin_workflows()` table."""
-    discover_builtin_workflows.cache_clear()
-
-
-def is_builtin_workflow_name(workflow_spec: str) -> bool:
-    """Return True when `workflow_spec` matches a self-declared built-in `workflow_name`."""
-    return workflow_spec.strip() in discover_builtin_workflows()
-
-
 def scan_workflow_file_name(workflow_file: Path) -> str | None:
     """Extract the self-declared `workflow_name` string literal from `workflow_file`, if present."""
     if not workflow_file.is_file():
@@ -287,27 +263,13 @@ def canonicalize_workflow_spec(workflow_spec: str) -> str:
     if spec in discover_builtin_workflows():
         return spec
 
-    module_or_path, sep, class_name = spec.rpartition(":")
-    has_class_suffix = bool(
-        sep
-        and "/" not in class_name
-        and "\\" not in class_name
-        and not (len(module_or_path) == 1 and module_or_path.isalpha())
-    )
-    raw_path = module_or_path if has_class_suffix else spec
-    explicit_class = class_name if has_class_suffix else ""
-    looks_like_path = (
-        raw_path.endswith(".py")
-        or "/" in raw_path
-        or "\\" in raw_path
-        or raw_path.startswith((".", "~"))
-    )
+    raw_path, class_suffix = split_workflow_spec_class_suffix(spec)
     candidate = Path(raw_path).expanduser()
-    if looks_like_path or (candidate.is_dir() and (candidate / "workflow.py").is_file()):
+    if looks_like_workflow_path_spec(raw_path) or (
+        candidate.is_dir() and (candidate / "workflow.py").is_file()
+    ):
         resolved_file = resolve_workflow_source_file(candidate, original_spec=workflow_spec)
-        if explicit_class:
-            return f"{resolved_file}:{explicit_class}"
-        return str(resolved_file)
+        return f"{resolved_file}{class_suffix}"
     return spec
 
 
@@ -378,13 +340,9 @@ def load_workflow_class(workflow_spec: str) -> type[BaseWorkflow]:
     spec = canonicalize_workflow_spec(workflow_spec)
     builtins = discover_builtin_workflows()
     target: object
-    module_or_path, sep, class_name = spec.rpartition(":")
-    has_class_suffix = bool(
-        sep
-        and "/" not in class_name
-        and "\\" not in class_name
-        and not (len(module_or_path) == 1 and module_or_path.isalpha())
-    )
+    module_or_path, class_suffix = split_workflow_spec_class_suffix(spec)
+    class_name = class_suffix.removeprefix(":")
+    has_class_suffix = bool(class_suffix)
     if has_class_suffix and module_or_path.endswith(".py"):
         target = load_workflow_class_from_file(Path(module_or_path), class_name)
     elif spec.endswith(".py"):
@@ -891,14 +849,7 @@ def resolve_local_workflow_directory(
     cleaned = spec.strip()
     if not cleaned or cleaned in discover_builtin_workflows():
         return None
-    module_or_path, sep, class_name = cleaned.rpartition(":")
-    has_class_suffix = bool(
-        sep
-        and "/" not in class_name
-        and "\\" not in class_name
-        and not (len(module_or_path) == 1 and module_or_path.isalpha())
-    )
-    raw_path = module_or_path if has_class_suffix else cleaned
+    raw_path, _ = split_workflow_spec_class_suffix(cleaned)
     candidate = Path(raw_path).expanduser()
     if not candidate.is_absolute() and base_dir is not None and (base_dir / candidate).exists():
         candidate = base_dir / candidate

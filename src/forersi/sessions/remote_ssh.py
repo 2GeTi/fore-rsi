@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
+import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
@@ -143,14 +145,14 @@ async def view_remote_ssh_session(
                 await sync_task
         await mirror.close()
         if storage_bound:
-            with suppress(Exception):
+            with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                 await run_terminal(
                     ["session", "stop", "--", mirror.local_session_name], capture_output=True
                 )
                 await run_terminal(
                     ["session", "delete", "--", mirror.local_session_name], capture_output=True
                 )
-            with suppress(Exception):
+            with suppress(OSError, sqlite3.Error, RuntimeError):
                 unbind_session_storage(mirror.local_session_name, mirror.mirror_output_dir)
                 if mirror.mirror_directory.is_dir():
                     os.utime(mirror.mirror_directory, None)

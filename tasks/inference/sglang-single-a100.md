@@ -15,7 +15,7 @@ Optimize BF16 streaming inference for `Qwen/Qwen3.5-35B-A3B` on a single NVIDIA 
 
 ## Agent team
 
-4 Explorers, up to 4 Experimenters, 1 Checker, and 1 Watchdog on `agy` (`gemini-4-neon`, `high`).
+4 Explorers, up to 4 Experimenters, 1 Checker, and 1 Watchdog on `agy` (`gemini-4-carbon`, `medium`).
 
 ## Candidate server
 

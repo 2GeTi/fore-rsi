@@ -76,7 +76,6 @@ __all__ = [
     "detached_recovery_process_env",
     "effective_quota_auto_resume_enabled",
     "format_compact_eta_seconds",
-    "infer_paused_session_candidate_models",
     "infer_paused_session_harnesses",
     "inspect_paused_session_quota_state",
     "is_quota_auto_resume_enabled",
@@ -137,14 +136,8 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
     # and local `--ssh` mirror directories delegate quota recovery to the remote host.
     if session_directory.resolve().parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         return False
-    record_path = (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        if record_path.is_file():
-            raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-            if isinstance(raw_record, dict) and raw_record.get("remote_ssh_target"):
-                return False
+    if is_remote_ssh_mirror_directory(session_directory):
+        return False
     if not is_quota_auto_resume_enabled(session_directory):
         return False
     countdown = quota_reset_remaining_seconds(session_directory)
@@ -206,14 +199,8 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
     resolved_directory = session_directory.resolve()
     if resolved_directory.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         return False
-    record_path = (
-        resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    try:
-        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return False
-    if not isinstance(raw_record, dict) or raw_record.get("remote_ssh_target"):
+    raw_record = read_session_workflow_record(resolved_directory)
+    if raw_record is None or raw_record.get("remote_ssh_target"):
         return False
     if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
         return False
@@ -519,14 +506,8 @@ def should_recover_unexpected_host_death(
         return False
     if read_task_stop(session_directory) is not None:
         return False
-    record_path = (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    try:
-        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return False
-    if not isinstance(raw_record, dict) or raw_record.get("remote_ssh_target"):
+    raw_record = read_session_workflow_record(session_directory)
+    if raw_record is None or raw_record.get("remote_ssh_target"):
         return False
     if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
         return False
@@ -1200,14 +1181,13 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
 
         target_directory = Path(argv[1]).resolve()
         saved_record = WorkflowRunner.read_workflow_session(target_directory)
-        workflow_spec = str(
-            (saved_record or {}).get("workflow_spec")
-            or (saved_record or {}).get("workflow_name")
-            or WorkflowConfig.DEFAULT_WORKFLOW_NAME
+        inferred_workflow_name = WorkflowRunner.infer_saved_workflow_name(
+            target_directory, saved_record
         )
+        workflow_spec = str((saved_record or {}).get("workflow_spec") or inferred_workflow_name)
         try:
             workflow_class: type[BaseWorkflow] = load_workflow_class(workflow_spec)
-        except Exception:
+        except (ImportError, AttributeError, OSError, ValueError, RuntimeError, SyntaxError):
             workflow_class = BaseWorkflow
         workflow_class.finalize_paused_session_stop(target_directory, "Stopped from UI")
         WorkflowRunner.stop_request_path(target_directory).unlink(missing_ok=True)

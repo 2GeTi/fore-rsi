@@ -6,18 +6,34 @@
 import json
 import os
 import shutil
+from contextlib import suppress
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from forersi.utils.paths import write_private_text
+from forersi.agent_runtimes.account_profiles import (
+    is_known_local_claude_profile,
+    resolve_profile_config_dir,
+)
+from forersi.agent_runtimes.usage_store import (
+    decode_member_entry,
+    encode_member_stem,
+    mirror_transcript_file,
+)
+from forersi.utils.paths import append_unique_lines, read_unique_lines, write_private_text
+from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 __all__ = [
     "bind_session_transcript",
     "heal_dangling_claude_tool_uses",
     "is_bound_claude_transcript",
+    "mirror_claude_binding",
     "prepare_claude_session",
+    "reconcile_claude_relocated_storage",
+    "remove_claude_workflow_storage",
     "remove_project_link",
     "session_directory",
+    "snapshot_claude_member_transcript",
+    "snapshot_claude_portable_storage",
 ]
 
 
@@ -257,3 +273,322 @@ def heal_dangling_claude_tool_uses(transcript_path: Path) -> int:
     rewritten = (b"\n".join(valid_lines) + b"\n") if valid_lines else b""
     write_private_text(transcript_path, rewritten.decode("utf-8"))
     return len(dangling)
+
+
+def remove_claude_workflow_storage(workflow_directory: Path, claude_directory: Path) -> None:
+    """Unlink profile-level Claude transcript symlinks/hardlinks pointing into `workflow_directory`."""
+    if not owns_native_harness_storage(workflow_directory) or not claude_directory.is_dir():
+        return
+    records_and_bindings: list[tuple[Path, dict[str, object]]] = []
+    for record in claude_directory.glob("member-*.session"):
+        parsed_member = decode_member_entry(record.name)
+        anchor = (
+            claude_directory / f"{encode_member_stem(parsed_member[0], parsed_member[1])}.session"
+            if parsed_member is not None
+            else record
+        )
+        with suppress(OSError, ValueError):
+            parsed = json.loads(record.read_bytes())
+            if isinstance(parsed, dict) and "id" in parsed:
+                records_and_bindings.append((anchor, parsed))
+    for history_record in claude_directory.glob("member-*.history-sessions"):
+        anchor = history_record.with_suffix(".session")
+        for line in read_unique_lines(history_record):
+            with suppress(ValueError):
+                parsed = json.loads(line)
+                if isinstance(parsed, dict) and "id" in parsed:
+                    records_and_bindings.append((anchor, parsed))
+    for record, binding in records_and_bindings:
+        conversation = str(binding["id"])
+        project_directory = session_directory(record)
+        candidate_links: list[str] = []
+        if isinstance(primary_link := binding.get("transcript_link"), str) and primary_link:
+            candidate_links.append(primary_link)
+        if isinstance(prev_links := binding.get("previous_transcript_links"), list):
+            candidate_links.extend(item for item in prev_links if isinstance(item, str) and item)
+        expected_target = project_directory / f"{conversation}.jsonl"
+        for raw_link in dict.fromkeys(candidate_links):
+            link_path = Path(raw_link)
+            owned_link = is_bound_claude_transcript(link_path, expected_target)
+            remove_project_link(link_path, expected_target)
+            try:
+                valid_uuid = str(UUID(conversation))
+            except ValueError:
+                valid_uuid = ""
+            if valid_uuid and owned_link:
+                subagent_root = link_path.parent / valid_uuid
+                if subagent_root.is_dir() and not subagent_root.is_symlink():
+                    shutil.rmtree(subagent_root, ignore_errors=True)
+
+
+def snapshot_claude_member_transcript(
+    workflow_directory: Path,
+    claude_directory: Path,
+    member_base: Path,
+    *,
+    conversation_id: str | None,
+    profile: Path | None = None,
+) -> None:
+    """Mirror only one member's active Claude session and its active subagents into workflow storage."""
+    resolved_workflow = workflow_directory.resolve()
+    if not owns_native_harness_storage(resolved_workflow) or not claude_directory.is_dir():
+        return
+    record_file = member_base.with_suffix(".session")
+    member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
+    binding: dict[str, object] | None = None
+    if record_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed_binding = json.loads(record_file.read_text(encoding="utf-8"))
+            if isinstance(parsed_binding, dict):
+                binding = parsed_binding
+    if binding is None:
+        if not conversation_id:
+            return
+        binding = {"id": conversation_id}
+    default_profile = (
+        profile.expanduser() if profile is not None else resolve_profile_config_dir("claude")
+    )
+    mirror_claude_binding(
+        claude_directory,
+        resolved_workflow,
+        member_stem,
+        binding,
+        default_profile=default_profile,
+        is_history=False,
+    )
+
+
+def snapshot_claude_portable_storage(workflow_directory: Path, claude_directory: Path) -> None:
+    """Mirror unbound Turn-1 headless transcripts and native subagent JSONLs into `claude_directory`."""
+    resolved_workflow = workflow_directory.resolve()
+    if not owns_native_harness_storage(resolved_workflow) or not claude_directory.is_dir():
+        return
+    default_profile = resolve_profile_config_dir("claude")
+    bindings_by_stem: list[tuple[str, dict[str, object], bool]] = []
+    for record_file in sorted(claude_directory.glob("member-*.session")):
+        member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            parsed_binding = json.loads(record_file.read_text(encoding="utf-8"))
+            if isinstance(parsed_binding, dict):
+                bindings_by_stem.append((member_stem, parsed_binding, False))
+    for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
+        member_stem = history_file.name.removesuffix(".history-sessions")
+        for line in read_unique_lines(history_file):
+            with suppress(ValueError):
+                parsed_history = json.loads(line)
+                if isinstance(parsed_history, dict):
+                    bindings_by_stem.append((member_stem, parsed_history, True))
+
+    for member_stem, binding, is_history in bindings_by_stem:
+        mirror_claude_binding(
+            claude_directory,
+            resolved_workflow,
+            member_stem,
+            binding,
+            default_profile=default_profile,
+            is_history=is_history,
+        )
+
+
+def reconcile_claude_relocated_storage(workflow_directory: Path, claude_directory: Path) -> None:
+    """Archive relocated `member-*.session` bindings whose native profile or transcript differs."""
+    if not claude_directory.is_dir():
+        return
+    local_profile = str(resolve_profile_config_dir("claude").resolve())
+    resolved_workflow = workflow_directory.resolve()
+    for history_file in sorted(claude_directory.glob("member-*.history-sessions")):
+        member_stem = history_file.name.removesuffix(".history-sessions")
+        cleaned_lines: list[str] = []
+        mutated_history = False
+        try:
+            raw_history_lines = history_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for raw_line in raw_history_lines:
+            stripped_line = raw_line.strip()
+            if not stripped_line:
+                continue
+            try:
+                parsed_entry = json.loads(stripped_line)
+            except ValueError:
+                cleaned_lines.append(stripped_line)
+                continue
+            if isinstance(parsed_entry, dict) and "transcript_link" in parsed_entry:
+                raw_history_link = str(parsed_entry.get("transcript_link") or "").strip()
+                history_id = str(parsed_entry.get("id") or "").strip()
+                keep_history_link = False
+                if raw_history_link:
+                    history_candidate = Path(raw_history_link)
+                    expected_history_owned = (
+                        claude_directory / "projects" / "agents" / member_stem / f"{history_id}.jsonl"
+                        if history_id
+                        else None
+                    )
+                    with suppress(OSError):
+                        if history_candidate.is_absolute():
+                            if history_candidate.is_symlink():
+                                keep_history_link = history_candidate.resolve().is_relative_to(
+                                    resolved_workflow
+                                )
+                            elif expected_history_owned is not None:
+                                keep_history_link = is_bound_claude_transcript(
+                                    history_candidate, expected_history_owned
+                                )
+                if not keep_history_link:
+                    parsed_entry.pop("transcript_link", None)
+                    parsed_entry.pop("native_profile", None)
+                    mutated_history = True
+                    cleaned_lines.append(json.dumps(parsed_entry, ensure_ascii=False))
+                    continue
+            cleaned_lines.append(stripped_line)
+        if mutated_history:
+            with suppress(OSError):
+                write_private_text(history_file, "\n".join(cleaned_lines) + "\n")
+
+    for record_file in sorted(claude_directory.glob("member-*.session")):
+        try:
+            binding = json.loads(record_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(binding, dict):
+            continue
+        conversation_id = str(binding.get("id") or "").strip()
+        saved_profile = str(binding.get("native_profile") or "").strip()
+        raw_link = str(binding.get("transcript_link") or "").strip()
+        anchor_record = (
+            claude_directory / f"{record_file.name.split('.scope-', 1)[0]}"
+            if ".scope-" in record_file.name
+            else record_file
+        )
+        expected_owned = session_directory(anchor_record) / f"{conversation_id}.jsonl"
+        link_valid = False
+        if (
+            raw_link
+            and (saved_profile == local_profile or is_known_local_claude_profile(saved_profile))
+            and expected_owned.is_file()
+        ):
+            link_candidate = Path(raw_link)
+            if link_candidate.is_absolute():
+                link_valid = is_bound_claude_transcript(link_candidate, expected_owned)
+        if link_valid:
+            continue
+        member_stem = record_file.name.split(".scope-", 1)[0].removesuffix(".session")
+        history_file = claude_directory / f"{member_stem}.history-sessions"
+        if conversation_id:
+            existing_lines = read_unique_lines(history_file)
+            existing_ids: set[str] = set()
+            for existing_line in existing_lines:
+                with suppress(ValueError):
+                    parsed_history = json.loads(existing_line)
+                    if isinstance(parsed_history, dict) and isinstance(
+                        parsed_history.get("id"), str
+                    ):
+                        existing_ids.add(parsed_history["id"])
+            if conversation_id not in existing_ids:
+                with suppress(OSError):
+                    append_unique_lines(
+                        history_file, (json.dumps({"id": conversation_id}, ensure_ascii=False),)
+                    )
+        with suppress(OSError):
+            record_file.unlink(missing_ok=True)
+
+
+def mirror_claude_binding(
+    claude_directory: Path,
+    resolved_workflow: Path,
+    member_stem: str,
+    binding: dict[str, object],
+    *,
+    default_profile: Path,
+    is_history: bool,
+) -> None:
+    """Mirror one Claude session transcript and its native subagents into `claude_directory`."""
+    conversation_id = str(binding.get("id") or "").strip()
+    if not conversation_id:
+        return
+    raw_link = str(binding.get("transcript_link") or "").strip()
+    if is_history and not raw_link:
+        return
+    owned_dir = claude_directory / "projects" / "agents" / member_stem
+    owned_transcript = owned_dir / f"{conversation_id}.jsonl"
+    if (
+        raw_link
+        and owned_transcript.is_file()
+        and not is_bound_claude_transcript(Path(raw_link), owned_transcript)
+    ):
+        return
+    raw_profile = str(binding.get("native_profile") or "").strip()
+    profile_dir = Path(raw_profile).expanduser() if raw_profile else default_profile
+    native_candidates: list[Path] = []
+    bound_link_present = False
+    raw_previous = binding.get("previous_transcript_links")
+    all_links = [
+        raw_link,
+        *(
+            str(item).strip()
+            for item in (raw_previous if isinstance(raw_previous, list) else ())
+            if isinstance(item, str) and str(item).strip()
+        ),
+    ]
+    for link_str in all_links:
+        if not link_str:
+            continue
+        link_candidate = Path(link_str)
+        if link_candidate not in native_candidates:
+            native_candidates.append(link_candidate)
+        if link_str == raw_link:
+            with suppress(OSError):
+                bound_link_present = (
+                    link_candidate.is_file() or (link_candidate.parent / conversation_id).is_dir()
+                )
+    if not bound_link_present:
+        projects_root = profile_dir / "projects"
+        if projects_root.is_dir():
+            with suppress(OSError):
+                for candidate in sorted(projects_root.glob(f"*/{conversation_id}.jsonl")):
+                    if candidate not in native_candidates:
+                        native_candidates.append(candidate)
+                for subagent_root in sorted(projects_root.glob(f"*/{conversation_id}")):
+                    synthetic_root = subagent_root.parent / f"{conversation_id}.jsonl"
+                    if synthetic_root not in native_candidates:
+                        native_candidates.append(synthetic_root)
+
+    for native_transcript in native_candidates:
+        foreign_native = False
+        with suppress(OSError):
+            if native_transcript.is_symlink():
+                foreign_native = not native_transcript.resolve().is_relative_to(resolved_workflow)
+            elif (
+                native_transcript.is_file()
+                and owned_transcript.is_file()
+                and not is_bound_claude_transcript(native_transcript, owned_transcript)
+                and native_transcript.stat().st_nlink > 1
+            ):
+                foreign_native = True
+        if foreign_native:
+            continue
+        with suppress(OSError):
+            if (
+                native_transcript.is_file()
+                and not native_transcript.is_symlink()
+                and not is_bound_claude_transcript(native_transcript, owned_transcript)
+            ):
+                owned_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                mirror_transcript_file(native_transcript, owned_transcript)
+
+        native_subagents = native_transcript.parent / conversation_id / "subagents"
+        if not native_subagents.is_dir():
+            continue
+        owned_subagents = owned_dir / conversation_id / "subagents"
+        with suppress(OSError):
+            for subagent_file in sorted(native_subagents.glob("*.jsonl")):
+                if not subagent_file.is_file() or subagent_file.is_symlink():
+                    continue
+                target_subagent = owned_subagents / subagent_file.name
+                if target_subagent.is_file() and (
+                    target_subagent.resolve() == subagent_file.resolve()
+                    or os.path.samefile(target_subagent, subagent_file)
+                ):
+                    continue
+                owned_subagents.mkdir(mode=0o700, parents=True, exist_ok=True)
+                mirror_transcript_file(subagent_file, target_subagent)

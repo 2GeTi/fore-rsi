@@ -15,17 +15,16 @@ import json
 import re
 import sqlite3
 import subprocess
-from collections import deque
 from contextlib import closing, suppress
 from pathlib import Path
 
 from loguru import logger
 
 from forersi.config import WorkflowConfig
-from forersi.utils.paths import write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.paths import write_private_bytes, write_private_text
 from forersi.workflow_runtimes.git_lineage import (
     hydrate_relocated_git_lineage_refs,
+    iter_lineage_ancestor_ids,
     rotate_isolated_session_lineage_namespace,
 )
 from forersi.workflow_runtimes.session_location import (
@@ -35,12 +34,12 @@ from forersi.workflow_runtimes.session_location import (
 from forersi.workflow_runtimes.workspace_provisioning import (
     compute_workspace_fingerprint,
     is_ignored_fingerprint_rel_path,
+    resolve_git_head,
+    run_git,
     same_directory,
 )
 
-__all__ = [
-    "repair_relocated_git_workspaces",
-]
+__all__ = ["repair_relocated_git_workspaces"]
 
 REPOS_WORKTREE_RE = re.compile(r"[/\\]repos[/\\]([^/\\]+)[/\\]\.git[/\\]worktrees[/\\]([^/\\]+)$")
 SESSION_WORKTREE_RE = re.compile(
@@ -76,7 +75,8 @@ def repair_relocated_git_workspaces(
         if isolate_external_worktrees:
             rotate_isolated_session_lineage_namespace(session_root)
         return
-    topology = read_lineage_workspace_topology(session_root)
+    lineage_rows = read_sqlite_exploration_lineage(session_root)
+    topology = build_workspace_topology(lineage_rows)
     dangling_workspaces: list[Path] = []
 
     for workspace_dir in sorted(workspaces_root.iterdir()):
@@ -190,8 +190,77 @@ def repair_relocated_git_workspaces(
         )
 
     if materialized_dirs:
-        remap_relocated_workspace_patch_heads(session_root, materialized_dirs)
+        remap_relocated_workspace_patch_heads(session_root, materialized_dirs, lineage_rows)
         rebase_materialized_workspace_fingerprints(session_root, set(materialized_dirs))
+
+
+# ------------------------------------------------------------------
+# Stage helpers: SQLite topology, standalone Git init, and patch remapping
+# ------------------------------------------------------------------
+
+
+def read_sqlite_exploration_lineage(
+    session_root: Path,
+) -> dict[str, tuple[str, list[str], Path | None]]:
+    """Read `{exploration_id: (status, ordered_parent_ids, existing_workspace_dir)}` from SQLite."""
+    database_path = session_root / "explorations" / "lineage.sqlite3"
+    if not database_path.is_file():
+        return {}
+    by_id: dict[str, tuple[str, list[str], Path | None]] = {}
+    try:
+        with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
+            columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(explorations)").fetchall()
+            }
+            select_columns = (
+                "exploration_id, status, parent_exploration_ids, provisioned_from_parent_id, code_workspace_path"
+                if "provisioned_from_parent_id" in columns
+                else "exploration_id, status, parent_exploration_ids, NULL, code_workspace_path"
+            )
+            rows = connection.execute(f"SELECT {select_columns} FROM explorations").fetchall()
+        for raw_id, raw_status, raw_parents, raw_provisioned_parent, raw_workspace in rows:
+            parent_ids: list[str] = []
+            if isinstance(raw_provisioned_parent, str) and raw_provisioned_parent.strip():
+                parent_ids.append(raw_provisioned_parent.strip())
+            if isinstance(raw_parents, str) and raw_parents.strip():
+                with suppress(json.JSONDecodeError):
+                    parsed_parents = json.loads(raw_parents)
+                    if isinstance(parsed_parents, list):
+                        for parent_entry in parsed_parents:
+                            cleaned_parent = str(parent_entry).strip()
+                            if cleaned_parent and cleaned_parent not in parent_ids:
+                                parent_ids.append(cleaned_parent)
+            workspace_dir: Path | None = None
+            if raw_workspace:
+                candidate = Path(str(raw_workspace))
+                if candidate.is_dir():
+                    workspace_dir = candidate.resolve()
+            by_id[str(raw_id)] = (str(raw_status or ""), parent_ids, workspace_dir)
+    except sqlite3.Error:
+        return {}
+    return by_id
+
+
+def build_workspace_topology(
+    lineage_rows: dict[str, tuple[str, list[str], Path | None]],
+) -> dict[Path, tuple[str, Path | None]]:
+    """Map each existing `<workspace_dir>` to `(status, parent_workspace_dir)`."""
+    topology: dict[Path, tuple[str, Path | None]] = {}
+    baseline_dir = lineage_rows["0"][2] if "0" in lineage_rows else None
+    for _, (status_value, parent_ids, workspace_dir) in lineage_rows.items():
+        if workspace_dir is None:
+            continue
+        parent_dir: Path | None = None
+        for parent_id in parent_ids:
+            parent_entry = lineage_rows.get(parent_id)
+            if parent_entry is not None and parent_entry[2] is not None:
+                parent_dir = parent_entry[2]
+                break
+        if parent_dir is None and baseline_dir is not None and baseline_dir != workspace_dir:
+            parent_dir = baseline_dir
+        topology[workspace_dir] = (status_value, parent_dir)
+    return topology
 
 
 def select_primary_standalone_common_dir(
@@ -234,62 +303,6 @@ def select_primary_standalone_common_dir(
     return None
 
 
-def read_lineage_workspace_topology(
-    session_root: Path,
-) -> dict[Path, tuple[str, Path | None]]:
-    """Map `<workspace_dir>` to `(status, parent_workspace_dir)` from `explorations/lineage.sqlite3`."""
-    database_path = session_root / "explorations" / "lineage.sqlite3"
-    if not database_path.is_file():
-        return {}
-    by_id: dict[str, tuple[str, list[str], Path]] = {}
-    try:
-        with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
-            columns = {
-                str(row[1])
-                for row in connection.execute("PRAGMA table_info(explorations)").fetchall()
-            }
-            has_provisioned_column = "provisioned_from_parent_id" in columns
-            select_columns = (
-                "exploration_id, status, parent_exploration_ids, provisioned_from_parent_id, code_workspace_path"
-                if has_provisioned_column
-                else "exploration_id, status, parent_exploration_ids, NULL, code_workspace_path"
-            )
-            rows = connection.execute(
-                f"SELECT {select_columns} "
-                "FROM explorations WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
-            ).fetchall()
-        for raw_id, raw_status, raw_parents, raw_provisioned_parent, raw_workspace in rows:
-            workspace_path = Path(str(raw_workspace))
-            if not workspace_path.is_dir():
-                continue
-            parent_ids: list[str] = []
-            if isinstance(raw_provisioned_parent, str) and raw_provisioned_parent.strip():
-                parent_ids.append(raw_provisioned_parent.strip())
-            if isinstance(raw_parents, str) and raw_parents.strip():
-                with suppress(json.JSONDecodeError):
-                    parsed_parents = json.loads(raw_parents)
-                    if isinstance(parsed_parents, list):
-                        for parent_id in parsed_parents:
-                            cleaned_parent_id = str(parent_id).strip()
-                            if cleaned_parent_id and cleaned_parent_id not in parent_ids:
-                                parent_ids.append(cleaned_parent_id)
-            by_id[str(raw_id)] = (str(raw_status or ""), parent_ids, workspace_path.resolve())
-    except sqlite3.Error:
-        return {}
-
-    topology: dict[Path, tuple[str, Path | None]] = {}
-    for _, (status_value, parent_ids, workspace_dir) in by_id.items():
-        parent_dir: Path | None = None
-        for parent_id in parent_ids:
-            if parent_id in by_id:
-                parent_dir = by_id[parent_id][2]
-                break
-        if parent_dir is None and "0" in by_id and by_id["0"][2] != workspace_dir:
-            parent_dir = by_id["0"][2]
-        topology[workspace_dir] = (status_value, parent_dir)
-    return topology
-
-
 def worktree_admin_owned_elsewhere(worktree_admin_dir: Path, resolved_dot_git: Path) -> bool:
     """Return `True` when `worktree_admin_dir / 'gitdir'` still points to another live checkout."""
     back_pointer = worktree_admin_dir / "gitdir"
@@ -328,63 +341,34 @@ def materialize_standalone_git_workspace(
     dot_git = workspace_dir / ".git"
     with suppress(OSError, subprocess.SubprocessError):
         dot_git.unlink(missing_ok=True)
-        subprocess.run(
-            ["git", "-C", str(workspace_dir), "init", "-q"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=15,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        run_git(workspace_dir, ["init", "-q"], timeout=15, check=True)
         anchored_on_parent = False
         if (
             parent_workspace is not None
             and parent_workspace != workspace_dir
             and (parent_workspace / ".git").is_dir()
         ):
-            fetch_result = subprocess.run(
-                ["git", "-C", str(workspace_dir), "fetch", "-q", str(parent_workspace), "HEAD"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            fetch_result = run_git(
+                workspace_dir,
+                ["fetch", "-q", str(parent_workspace), "HEAD"],
                 timeout=30,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
             if fetch_result.returncode == 0:
-                reset_result = subprocess.run(
-                    ["git", "-C", str(workspace_dir), "reset", "--mixed", "-q", "FETCH_HEAD"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
+                reset_result = run_git(
+                    workspace_dir,
+                    ["reset", "--mixed", "-q", "FETCH_HEAD"],
                     timeout=15,
-                    check=False,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
                 )
                 anchored_on_parent = reset_result.returncode == 0
         if commit_snapshot or not anchored_on_parent:
             if anchored_on_parent:
-                subprocess.run(
-                    ["git", "-C", str(workspace_dir), "add", "-u"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=30,
-                    check=True,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
-                )
-            status_proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(workspace_dir),
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=all",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+                run_git(workspace_dir, ["add", "-u"], timeout=30, check=True)
+            status_proc = run_git(
+                workspace_dir,
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
                 timeout=30,
                 check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
+                binary=True,
             )
             untracked_to_stage = [
                 raw_path
@@ -399,41 +383,21 @@ def materialize_standalone_git_workspace(
                 )
             ]
             if untracked_to_stage:
-                subprocess.run(
-                    [
-                        "git",
-                        "--literal-pathspecs",
-                        "-C",
-                        str(workspace_dir),
-                        "add",
-                        "--pathspec-from-file=-",
-                        "--pathspec-file-nul",
-                    ],
-                    input=b"\x00".join(untracked_to_stage) + b"\x00",
-                    capture_output=True,
+                run_git(
+                    workspace_dir,
+                    ["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                    git_flags=("--literal-pathspecs",),
+                    input_bytes=b"\x00".join(untracked_to_stage) + b"\x00",
                     timeout=30,
                     check=True,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
+                    binary=True,
                 )
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(workspace_dir),
-                    "-c",
-                    "user.name=ForeRSI",
-                    "-c",
-                    "user.email=forersi@localhost",
-                    "commit",
-                    "-qm",
-                    "Materialize portable workspace snapshot",
-                    "--allow-empty",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            run_git(
+                workspace_dir,
+                ["commit", "-qm", "Materialize portable workspace snapshot", "--allow-empty"],
+                git_flags=("-c", "user.name=ForeRSI", "-c", "user.email=forersi@localhost"),
                 timeout=30,
                 check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
 
 
@@ -508,6 +472,7 @@ def rebase_materialized_workspace_fingerprints(
 def remap_relocated_workspace_patch_heads(
     session_root: Path,
     materialized_dirs: list[Path],
+    lineage_rows: dict[str, tuple[str, list[str], Path | None]],
 ) -> None:
     """Update `# base-git-head:` in `explorations/*/workspace.patch` after materializing parent Git snapshots.
 
@@ -518,56 +483,22 @@ def remap_relocated_workspace_patch_heads(
                 +-- `patch_applies_on_git_ancestor` (`git apply --check`) succeeds
                     --> rewrite `# base-git-head: <chosen_head>` atomically
     """
-    database_path = session_root / "explorations" / "lineage.sqlite3"
     explorations_root = session_root / "explorations"
-    if not database_path.is_file() or not explorations_root.is_dir():
+    if not lineage_rows or not explorations_root.is_dir():
         return
     materialized_set = {path.resolve() for path in materialized_dirs}
     new_heads_by_id: dict[str, tuple[Path, str]] = {}
     parents_by_id: dict[str, list[str]] = {}
-    with suppress(sqlite3.Error):
-        with closing(sqlite3.connect(database_path, timeout=5.0)) as connection:
-            columns = {
-                str(row[1])
-                for row in connection.execute("PRAGMA table_info(explorations)").fetchall()
-            }
-            select_columns = (
-                "exploration_id, parent_exploration_ids, provisioned_from_parent_id, code_workspace_path"
-                if "provisioned_from_parent_id" in columns
-                else "exploration_id, parent_exploration_ids, NULL, code_workspace_path"
-            )
-            rows = connection.execute(f"SELECT {select_columns} FROM explorations").fetchall()
-        for raw_id, raw_parents, raw_provisioned_parent, raw_workspace in rows:
-            item_id = str(raw_id)
-            ordered_parents: list[str] = []
-            if isinstance(raw_provisioned_parent, str) and raw_provisioned_parent.strip():
-                ordered_parents.append(raw_provisioned_parent.strip())
-            if isinstance(raw_parents, str) and raw_parents.strip():
-                with suppress(json.JSONDecodeError):
-                    parsed_parents = json.loads(raw_parents)
-                    if isinstance(parsed_parents, list):
-                        for parent_entry in parsed_parents:
-                            cleaned_parent = str(parent_entry).strip()
-                            if cleaned_parent and cleaned_parent not in ordered_parents:
-                                ordered_parents.append(cleaned_parent)
-            parents_by_id[item_id] = ordered_parents
-            if not raw_workspace:
-                continue
-            workspace_path = Path(str(raw_workspace)).resolve()
-            if workspace_path not in materialized_set or not (workspace_path / ".git").is_dir():
-                continue
-            with suppress(OSError, subprocess.SubprocessError):
-                head_result = subprocess.run(
-                    ["git", "-C", str(workspace_path), "rev-parse", "HEAD"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
-                )
-                if head_result.returncode == 0 and head_result.stdout.strip():
-                    new_heads_by_id[item_id] = (workspace_path, head_result.stdout.strip())
+    for item_id, (_, ordered_parents, workspace_path) in lineage_rows.items():
+        parents_by_id[item_id] = ordered_parents
+        if (
+            workspace_path is None
+            or workspace_path not in materialized_set
+            or not (workspace_path / ".git").is_dir()
+        ):
+            continue
+        if (head_sha := resolve_git_head(workspace_path)) is not None:
+            new_heads_by_id[item_id] = (workspace_path, head_sha)
     if not new_heads_by_id:
         return
 
@@ -601,21 +532,17 @@ def remap_relocated_workspace_patch_heads(
                 continue
 
             item_prefix = patch_file.parent.name.split("-", 1)[0].strip()
-            candidate_queue: deque[str] = deque()
-            if hinted_parent_id:
-                candidate_queue.append(hinted_parent_id)
-            for lineage_parent in parents_by_id.get(item_prefix, ()):
-                if lineage_parent not in candidate_queue:
-                    candidate_queue.append(lineage_parent)
-            visited_ids: set[str] = {item_prefix} if item_prefix in parents_by_id else set()
-            chosen_head: str | None = None
+            initial_candidates = [
+                *([hinted_parent_id] if hinted_parent_id else []),
+                *parents_by_id.get(item_prefix, ()),
+            ]
             diff_body = b"".join(lines[diff_start_index:]) if diff_start_index is not None else b""
-
-            while candidate_queue:
-                ancestor_id = candidate_queue.popleft()
-                if ancestor_id in visited_ids:
-                    continue
-                visited_ids.add(ancestor_id)
+            chosen_head: str | None = None
+            for ancestor_id in iter_lineage_ancestor_ids(
+                item_prefix if item_prefix in parents_by_id else None,
+                initial_candidates,
+                lambda aid: parents_by_id.get(aid, ()),
+            ):
                 if ancestor_id in new_heads_by_id:
                     ancestor_checkout, ancestor_head = new_heads_by_id[ancestor_id]
                     if patch_applies_on_git_ancestor(
@@ -625,22 +552,9 @@ def remap_relocated_workspace_patch_heads(
                     ):
                         chosen_head = ancestor_head
                         break
-                for grandparent_id in parents_by_id.get(ancestor_id, ()):
-                    if grandparent_id not in visited_ids:
-                        candidate_queue.append(grandparent_id)
-            if chosen_head is None and "0" not in visited_ids and "0" in new_heads_by_id:
-                baseline_checkout, baseline_head = new_heads_by_id["0"]
-                if patch_applies_on_git_ancestor(
-                    baseline_checkout,
-                    is_clean_patch=is_clean_patch,
-                    diff_body=diff_body,
-                ):
-                    chosen_head = baseline_head
 
             expected_head_line = f"# base-git-head: {chosen_head}".encode()
             if chosen_head is not None and lines[head_line_index].strip() != expected_head_line:
-                from forersi.utils.paths import write_private_bytes
-
                 lines[head_line_index] = expected_head_line + b"\n"
                 write_private_bytes(patch_file, b"".join(lines))
 

@@ -12,7 +12,6 @@ from pathlib import Path
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "WATCHDOG_DIR_NAME",
     "WatchdogReports",
 ]
 

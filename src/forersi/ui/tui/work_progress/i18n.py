@@ -3,8 +3,11 @@
 
 """Display status badges, colors, model labels, and English/Chinese UI translations."""
 
+from __future__ import annotations
+
 import json
 import re
+import sqlite3
 import time
 from collections.abc import Mapping
 from contextlib import suppress
@@ -85,7 +88,7 @@ type PauseKind = Literal[
 ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PauseDiagnostic:
     """Human-readable diagnosis and recovery guidance when a session is paused or stopped."""
 
@@ -129,6 +132,80 @@ STATUS_STYLES: dict[DisplayStatus, tuple[str, str]] = {
     "retired": ("Not adopted", "default"),
     "mature": ("Mature", COLOR_GREEN),
 }
+
+ROLE_NOUNS_ZH: dict[str, str] = {
+    "Coordinator": "协调者",
+    "Explorer": "探索者",
+    "Experimenter": "实验者",
+    "Checker": "审查者",
+    "Watchdog": "巡检者",
+    "Auditor": "稽核者",
+    "Verifier": "核验者",
+    "Supervisor": "监督者",
+    "Maintainer": "维护者",
+    "Curator": "编纂者",
+    "Designer": "设计者",
+}
+
+WORKGROUP_NAMES_ZH: dict[str, str] = {
+    "global": "全局",
+    "explorers": "探索组",
+    "experimenters": "实验组",
+    "checkers": "审查组",
+    "watchdogs": "巡检组",
+    "auditors": "稽核组",
+    "verifiers": "核验组",
+    "supervisors": "监督组",
+    "maintainers": "维护组",
+    "curators": "编纂组",
+    "designers": "设计组",
+}
+
+WORKGROUP_NAMES_EN: dict[str, str] = {
+    "global": "Global",
+    "explorers": "Explorers",
+    "experimenters": "Experimenters",
+    "checkers": "Checkers",
+    "watchdogs": "Watchdogs",
+    "auditors": "Auditors",
+    "verifiers": "Verifiers",
+    "supervisors": "Supervisors",
+    "maintainers": "Maintainers",
+    "curators": "Curators",
+    "designers": "Designers",
+}
+
+KNOWLEDGE_CATEGORIES_ZH: dict[str, str] = {
+    "evaluation": "评测与实验基建",
+    "speculative decoding": "投机解码",
+    "speculative-decoding": "投机解码",
+    "engineering": "工程与代码演进",
+    "architecture": "架构设计",
+    "kernels": "算子与内核",
+    "workflow": "工作流机制",
+    "optimization": "性能优化",
+    "algorithms": "算法与数学结构",
+    "systems": "系统与运行时",
+}
+
+MODEL_BADGE_ALIASES: dict[str, str] = {
+    "gemini-4-neon": "neon",
+    "gemini-4-hydrogen": "hydrogen",
+    "gemini-4-carbon": "carbon",
+    "claude-opus-4-6": "opus-4.6",
+    "claude-4.6-opus": "opus-4.6",
+    "claude-sonnet-4-6": "sonnet-4.6",
+    "claude-4.6-sonnet": "sonnet-4.6",
+    "claude-haiku-4-5": "haiku-4.5",
+    "gemini-3.1-pro-preview": "gemini-3.1-pro",
+    "gemini-3-flash-preview": "gemini-3-flash",
+}
+
+BASELINE_SNAPSHOT_SUMMARY_RE = re.compile(r"^Baseline workflow snapshot \((.+)\)\.?$")
+DEPLOYED_INNER_SUMMARY_RE = re.compile(r"^Deployed onto inner session `?([^`.]+?)`?\.?$")
+AUDITING_NODES_SUMMARY_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
+MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
+AUTO_WORKGROUP_RE = re.compile(r"^workgroup-\d+$")
 
 
 def measurement_parent_gains(
@@ -297,67 +374,31 @@ def format_model_effort_badge(
     return compact[: max_cells - 1] + "…"
 
 
-ROLE_NOUNS_ZH: dict[str, str] = {
-    "Coordinator": "协调者",
-    "Explorer": "探索者",
-    "Experimenter": "实验者",
-    "Checker": "审查者",
-    "Watchdog": "巡检者",
-    "Auditor": "稽核者",
-    "Verifier": "核验者",
-    "Supervisor": "监督者",
-    "Maintainer": "维护者",
-    "Curator": "编纂者",
-    "Designer": "设计者",
-}
-
-
-WORKGROUP_NAMES_ZH: dict[str, str] = {
-    "global": "全局",
-    "explorers": "探索组",
-    "experimenters": "实验组",
-    "checkers": "审查组",
-    "watchdogs": "巡检组",
-    "auditors": "稽核组",
-    "verifiers": "核验组",
-    "supervisors": "监督组",
-    "maintainers": "维护组",
-    "curators": "编纂组",
-    "designers": "设计组",
-}
-
-
-def localize_workgroup_name(workgroup: str, language: UiLanguage) -> str:
+def localize_workgroup_name(
+    workgroup: str,
+    language: UiLanguage,
+    *,
+    role: str | None = None,
+) -> str:
     """Return a clean human workgroup label (`探索组` in Chinese, `Explorers` in English)."""
     cleaned = workgroup.strip()
     if not cleaned:
         return ""
     if "/" in cleaned:
         prefix, tail = cleaned.rsplit("/", 1)
-        return f"{prefix}/{localize_workgroup_name(tail, language)}"
+        return f"{prefix}/{localize_workgroup_name(tail, language, role=role)}"
+    if role and AUTO_WORKGROUP_RE.match(cleaned):
+        cleaned = f"{role.lower()}s"
     lower = cleaned.lower()
     if language == "zh":
         if zh := WORKGROUP_NAMES_ZH.get(lower):
             return zh
-        role = infer_role_name(lower.rstrip("s"), {})
-        tr_role = translate(role, language)
-        if tr_role != role:
+        role_raw = role or infer_role_name(lower.rstrip("s"), {})
+        tr_role = translate(role_raw, language)
+        if tr_role != role_raw:
             return f"{tr_role}组"
         return cleaned
-    builtin_en = {
-        "global": "Global",
-        "explorers": "Explorers",
-        "experimenters": "Experimenters",
-        "checkers": "Checkers",
-        "watchdogs": "Watchdogs",
-        "auditors": "Auditors",
-        "verifiers": "Verifiers",
-        "supervisors": "Supervisors",
-        "maintainers": "Maintainers",
-        "curators": "Curators",
-        "designers": "Designers",
-    }
-    return builtin_en.get(lower, cleaned)
+    return WORKGROUP_NAMES_EN.get(lower, cleaned)
 
 
 def localize_role_noun(role: str, language: UiLanguage) -> str:
@@ -370,24 +411,6 @@ def localize_role_noun(role: str, language: UiLanguage) -> str:
     if translated != role and not translated.endswith("者"):
         return f"{translated}者"
     return translated
-
-
-KNOWLEDGE_CATEGORIES_ZH: dict[str, str] = {
-    "evaluation": "评测与实验基建",
-    "speculative decoding": "投机解码",
-    "speculative-decoding": "投机解码",
-    "engineering": "工程与代码演进",
-    "architecture": "架构设计",
-    "kernels": "算子与内核",
-    "workflow": "工作流机制",
-    "optimization": "性能优化",
-    "algorithms": "算法与数学结构",
-    "systems": "系统与运行时",
-}
-
-BASELINE_SNAPSHOT_SUMMARY_RE = re.compile(r"^Baseline workflow snapshot \((.+)\)\.?$")
-DEPLOYED_INNER_SUMMARY_RE = re.compile(r"^Deployed onto inner session `?([^`.]+?)`?\.?$")
-AUDITING_NODES_SUMMARY_RE = re.compile(r"^Auditing (\d+) node\(s\) in `?([^`.]+?)`?\.?$")
 
 
 def localize_knowledge_category(category_title: str, language: UiLanguage) -> str:
@@ -557,7 +580,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Collapse goal": "收起",
     "Explorations": "探索进展",
     "Unadopted": "未采纳",
-    "Unadopted ({count})": "未采纳（{count}）",
     "Benchmark comparison": "实验对比",
     "Subworkflows": "子工作流",
     "{count} runs": "共 {count} 个",
@@ -573,7 +595,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     ),
     "Cost & usage": "成本与用量",
     "Message space": "消息空间",
-    "Message space ({count})": "消息空间（{count} 条）",
     "Global shared": "全局共享",
     "Global messages": "全局消息",
     "Workgroup · {name}": "同组可见 · {name}",
@@ -589,23 +610,10 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Group channel": "组内频道",
     "{count} msgs": "{count} 条消息",
     "latest {time}": "最新 {time}",
-    "Global shared ({count})": "全局共享（{count} 项）",
-    "Global messages ({count})": "全局消息（{count} 频道）",
-    "Workgroup · {name} ({count})": "同组可见 · {name}（{count} 项）",
-    "Direct messages ({count})": "定向消息（{count} 频道）",
-    "Shared benchmarks ({count})": "基准与验证（{count} 项）",
-    "Shared profiles ({count})": "性能画像（{count} 项）",
-    "Shared tools ({count})": "共享工具（{count} 项）",
-    "Shared simulators ({count})": "模拟与重放（{count} 项）",
-    "Shared scripts ({count})": "运行脚本（{count} 项）",
-    "Shared fixtures ({count})": "测试样本（{count} 项）",
-    "Shared folder · {name} ({count})": "{name}（{count} 项）",
     "No messages in message space yet": "消息空间暂无内容",
     "Task knowledge": "任务知识库",
     "Domain knowledge": "领域知识",
     "Meta-knowledge": "元知识",
-    "Domain knowledge ({count})": "知识（{count} 篇）",
-    "Meta-knowledge ({count})": "元知识（{count} 篇）",
     "+{count} files": "+{count} 个文件",
     "Companion files ({count})": "配套文件（{count}）",
     "No knowledge entries yet": "暂无知识条目",
@@ -625,7 +633,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "By role": "按角色查看",
     "By model": "按模型查看",
     "By node": "按节点查看",
-    "By member": "按成员查看",
     "($/1M: in/cache/out, ↑ tiered)": "（单价 $/1M：输入/缓存/输出，↑ 含长上下文阶梯）",
     "Role": "角色",
     "Model": "模型",
@@ -679,7 +686,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "PNG ↗": "高清图 ↗",
     "Milestones chart": "里程碑图",
     "Trajectory chart": "轨迹图",
-    "Opened {name}": "已打开 {name}",
     "Rendering chart PNG…": "正在生成高清图表…",
     "{valid} valid": "{valid} 有效",
     "{screen} screen": "{screen} 快筛",
@@ -690,7 +696,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Review pool": "审查池",
     "Experiment pool": "实验池",
     "Exploration pool": "探索池",
-    "Workflow roles": "工作流角色",
     "To conclude": "待结项",
     "Pending explorers (×{count})": "待启动探索者（×{count}）",
     "Starts once baseline #0 is registered": "基线 #0 登记通过后启动",
@@ -758,7 +763,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Waiting in experiment queue": "排队等待评测资源",
     "Running evaluation…": "评测运行中…",
     "Verified & adopted": "已验证定稿",
-    "Unadopted branch": "未采纳",
     "Published": "已发布",
     "Metric": "指标",
     "Measured value": "实验值",
@@ -769,24 +773,18 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Improved": "有效提升",
     "Screen reference": "快筛参考",
     "Regressed / failed": "回退/失败",
-    "Screening / partial": "快筛/局部",
     "Branch stop reason": "分支停止原因",
     "Paused": "已暂停",
     "Running": "运行中",
     "Completed": "已完成",
     "Interrupted": "已中断",
-    "Best vs #0": "当前最优",
     "new": "本轮",
     "Release divider to fit chart": "松开分隔条后自动适配图表",
     "Expand upper pane to view chart": "拉高上方区域以查看图表",
-    "{count} messages": "消息 {count} 条",
-    "{count} shared files": "共享基建 {count} 项",
-    "{count} knowledge articles": "知识条目 {count} 篇",
     "Doc": "文档",
     "Config": "配置",
     "Data": "数据",
     "Registered starting workflow baseline #0.": "已登记初始工作流基线 #0。",
-    "New explorations paused": "新探索已暂停",
     "Stopped": "已停止",
     "{phase} ({state})": "{phase}（{state}）",
     "Experiment team blocked": "实验团队受阻",
@@ -813,10 +811,8 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Not adopted": "未采纳",
     "Mature": "已成熟",
     "ref": "快筛",
-    "Subscriptions & budgets": "账号与预算",
     "Accounts & budgets": "账号与预算",
     "Models & budgets": "账号与预算",
-    "Retry resume": "立即重试恢复",
     "By harness & budget": "按后端统计",
     "Cap": "分项上限",
     "Unlimited": "不限",
@@ -825,7 +821,6 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Cap reached": "已达上限",
     "Partial quota": "部分模型限流",
     "Failover active": "已自动接力",
-    "Click any member card to open its terminal": "点击成员卡片可直达对话终端",
     "Compute slots": "实验资源",
     "{online} online · {busy} in use ({total} total)": "已申请 {online} · 使用中 {busy}（共 {total}）",
     "{online} online · {busy} in use": "已申请 {online} · 使用中 {busy}",
@@ -863,6 +858,14 @@ ZH_TRANSLATIONS: dict[str, str] = {
     "Slots {busy}/{online} ({total})": "槽位 {busy}/{online}（共 {total}）",
     "Slots {busy}/{online}": "槽位 {busy}/{online}",
     "Inner experiments · {name}": "内层实验 ({name})",
+    "Compacted {count}x (press R to refresh)": "已压缩 {count} 次（按 R 刷新）",
+    "Refresh {agent} conversation ({count} compactions)?": "原位刷新 {agent} 对话会话（已压缩 {count} 次）？",
+    "Replaces the degraded context window in place while deterministically carrying over all verbatim user prompts, recent visible replies, and live session ledgers.": (
+        "原位替换多次压缩老化的对话窗口，自动零改写带入本场全部用户原话、近期完整可见问答与实时工作台账。"
+    ),
+    "Refresh now [R]": "立即刷新 [R]",
+    "Cancel [Esc]": "取消 [Esc]",
+    "Refreshing {agent} conversation in place…": "正在原位刷新 {agent} 对话窗口…",
 }
 
 
@@ -1116,8 +1119,6 @@ def summarize_pause_reason(
 # Internal badge, model-lookup, and diagnostic formatting helpers
 # ------------------------------------------------------------------
 
-MEMBER_INDEX_SUFFIX_RE = re.compile(r"^(.+?)([-_]\d+)$")
-
 
 def clean_model_label(raw_model: str | None) -> str:
     """Normalize display or transcript model strings into clean canonical model IDs."""
@@ -1129,20 +1130,7 @@ def compact_model_badge(raw_model: str | None, *, max_cells: int = 14) -> str:
     cleaned = clean_model_label(raw_model)
     if not cleaned:
         return ""
-    lower = cleaned.lower()
-    aliases = {
-        "gemini-4-neon": "neon",
-        "gemini-4-hydrogen": "hydrogen",
-        "gemini-4-carbon": "carbon",
-        "claude-opus-4-6": "opus-4.6",
-        "claude-4.6-opus": "opus-4.6",
-        "claude-sonnet-4-6": "sonnet-4.6",
-        "claude-4.6-sonnet": "sonnet-4.6",
-        "claude-haiku-4-5": "haiku-4.5",
-        "gemini-3.1-pro-preview": "gemini-3.1-pro",
-        "gemini-3-flash-preview": "gemini-3-flash",
-    }
-    short = aliases.get(lower, cleaned)
+    short = MODEL_BADGE_ALIASES.get(cleaned.lower(), cleaned)
     if len(short) > max_cells:
         return short[: max(1, max_cells - 1)] + "…"
     return short
@@ -1213,7 +1201,7 @@ def resolve_cached_reference_model(app: Any, reused_from: str) -> str:
             if not reference_dir.is_dir():
                 break
             source_item: ExplorationItem | None = None
-            with suppress(OSError, ValueError, FileNotFoundError):
+            with suppress(OSError, sqlite3.Error, ValueError):
                 source_item = ExplorationPool(reference_dir, read_only=True).get(
                     reference_id.strip()
                 )

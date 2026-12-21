@@ -237,20 +237,6 @@ async def prompt_secret(prompt: str) -> str:
     return value
 
 
-def stat_mtime_ns(path: Path) -> int:
-    """Return `path.stat().st_mtime_ns`, or `-1` when `path` is absent or unreadable."""
-    try:
-        return path.stat().st_mtime_ns
-    except OSError:
-        return -1
-
-
-def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
-    """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
-    with suppress(OSError):
-        write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))
-
-
 def has_fast_local_harness_credentials(harness_key: str) -> tuple[bool, bool]:
     """Return `(cli_installed, has_local_credentials)` in `<3ms` without spawning subprocesses."""
     snapshot = inspect_local_harness_account(harness_key)
@@ -304,3 +290,17 @@ async def run_isolated_or_default_sign_in(
             if harness_name == "claude":
                 run_claude_isolated_logout(staging_dir)
             remove_directory_tree(staging_dir, ignore_errors=True)
+
+
+def stat_mtime_ns(path: Path) -> int:
+    """Return `path.stat().st_mtime_ns`, or `-1` when `path` is absent or unreadable."""
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def write_auth_probe_cache(cache_file: Path, entries: Mapping[str, object]) -> None:
+    """Persist `entries` privately (`0o600`) to `auth_probe_cache.json`."""
+    with suppress(OSError):
+        write_private_text(cache_file, json.dumps(dict(entries), separators=(",", ":")))

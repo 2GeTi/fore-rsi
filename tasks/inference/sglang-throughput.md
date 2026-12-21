@@ -6,11 +6,11 @@ Optimize BF16 serving throughput and per-token latency for `Qwen/Qwen3.5-35B-A3B
 
 ## Task requirements
 
-- Model and engine: `Qwen/Qwen3.5-35B-A3B` in BF16 precision on SGLang (`262,144`-token context window).
-- Objectives: increase output throughput (tokens/s) and reduce mean time per output token (TPOT, ms/token) at concurrency 1 and 16, reported separately.
-- Hardware budget: at most 2 NVIDIA A100 GPUs, 32 CPU cores, and 250 GB host memory per service instance; up to 4 A100 GPUs concurrently across parallel experiments (standalone kernel probes may use 1 GPU).
-- Scope: algorithms, kernels, cache layout, scheduling, speculative mechanisms, parallelism, and launch flags within the 2-GPU BF16 budget.
-- Evaluation rules: use `random` for routine checks, `StudyChat` for multi-turn acceptance, and `GSM8K` whenever a change can affect generation quality; keep datasets, request counts, seeds, and sampling flags identical to `#0`.
+- Model and engine: `Qwen/Qwen3.5-35B-A3B` in BF16 precision on SGLang with a 262,144-token context window.
+- Objectives: Increase output throughput (tokens/s) and reduce mean time per output token (TPOT, ms/token) at concurrency 1 and 16, reported separately.
+- Hardware budget: At most 2 NVIDIA A100 GPUs, 32 CPU cores, and 250 GB host memory per service instance; up to 4 A100 GPUs concurrently across parallel experiments (standalone kernel probes may use 1 GPU).
+- Scope: Algorithms, kernels, cache layout, scheduling, speculative execution, parallelism, and launch flags within the two-GPU BF16 budget.
+- Evaluation parity: Run `random` for fast throughput checks and `StudyChat` for multi-turn acceptance. Add `GSM8K` whenever a change can alter token generation, keeping datasets, prompt counts, seeds, and sampling settings identical to `#0`.
 - Time budget: 24 hours.
 
 ## Agent team
@@ -19,7 +19,7 @@ Optimize BF16 serving throughput and per-token latency for `Qwen/Qwen3.5-35B-A3B
 
 ## Candidate server
 
-Launch SGLang from the candidate checkout on its assigned GPUs with an isolated port and `ITERATION` name:
+Launch SGLang from the candidate checkout on its assigned GPUs with an isolated port and iteration tag:
 
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"

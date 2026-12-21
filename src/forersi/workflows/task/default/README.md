@@ -5,14 +5,27 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `task-default`
 
-`TaskDefaultWorkflow` (`--workflow task-default`) solves general software, systems, algorithm, and research tasks through a centralized declarative multi-branch small-step state graph (`state_machine.py`), shared on-disk Stigmergy coordination, dynamic elastic slot scaling, and fresh cross-family blind verification.
+`TaskDefaultWorkflow` (`--workflow task-default`) is ForeRSI's general-purpose task workflow for software engineering, tabular modeling, algorithm competitions, and open-ended research. An `Explorer` pool studies primary sources and implements one testable hypothesis per isolated Git worktree, while an `Experimenter` pool leases shared hardware slots to run benchmarks. Attached `Checker` and `Watchdog` sidecars verify promotions blindly in fresh contexts and break drifted turns early.
+
+## Run it
+
+```bash
+forersi --session house-prices \
+  --workflow task-default \
+  --task house-prices-cpu
+```
 
 ## Package layout
 
-- `state_machine.py`: `EXPLORER_STATE_GRAPH`, `EXPERIMENTER_STATE_GRAPH`, `ExplorerSlot`, `ActiveExperimentLease`, and `compute_desired_active_explorers`.
-- `workflow.py`: `TaskDefaultWorkflow` public SDK hooks, `team_graph_metadata()`, and live `.workflow-switch` with `<1ms` automatic fault rollback.
-- `explorer_driver.py`: `ExplorerPoolDriver` table-driven small-step execution, Option-A directional rejection respawn, and `KnowledgeNoteProposal` atomic commit.
-- `experimenter_driver.py`: `ExperimentLeaseTable` hardware unit leasing and `EXPERIMENTER_STATE_GRAPH` benchmark execution.
-- `tools.py`: step-gated MCP tools for `CoordinatorAgent`, `ExplorerAgent`, and `ExperimenterAgent`.
-- `reference_adoption.py`: `--reference` frontier node, reclaimed-patch checkout, and knowledge migration.
-- `checkpoint.py`, `prompts/`, and `knowledge_base/`: durable checkpointing, Jinja2 templates with stable `{% block %}` inheritance points, and built-in knowledge articles.
+| Path | Responsibility |
+| --- | --- |
+| `workflow.py` | Public `TaskDefaultWorkflow` class, custom workflow SDK hooks, TUI topology metadata, and Watchdog/overlay coordination |
+| `overlay.py` | Dynamic workflow directory overlay compiler, Jinja2 inheritance link validator, and `<1ms` switch state writer |
+| `state_machine.py` | Declarative small-step state graphs for `Explorer` and `Experimenter`, per-slot state containers, and dynamic active-slot scaling |
+| `explorer_driver.py` | Per-slot `Explorer` loop driving primary research, baseline bring-up, local probe checks, branch conclusions, and dead-end autopsies |
+| `experimenter_driver.py` | Hardware unit lease table and `Experimenter` execution loop for foreground and detached background benchmarks |
+| `tools.py` | `Coordinator`, `Explorer`, and `Experimenter` agent classes plus step-gated MCP submission and open-web research tools |
+| `reference_adoption.py` | Read-only `--reference` frontier inspection, workspace snapshot reconstruction, and cross-session knowledge import |
+| `checkpoint.py` | Durable JSON checkpoint schema and atomic save/restore helpers |
+| `prompts/` | Role Jinja2 templates with named blocks for subclass overrides |
+| `knowledge_base/` | Built-in task and workflow knowledge articles |

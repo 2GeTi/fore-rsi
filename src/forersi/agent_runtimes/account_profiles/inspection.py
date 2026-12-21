@@ -338,6 +338,84 @@ def read_agy_account_email(home: Path) -> str:
     return ""
 
 
+def has_local_pi_credentials(environment: Mapping[str, str], *, home: Path | None = None) -> bool:
+    """Return `True` when `environment`'s `PI_CODING_AGENT_DIR/auth.json` or `default` key vars hold credentials."""
+    default_dir = default_harness_config_dir("pi", home=home)
+    effective_env = dict(environment) if "PATH" in environment else (os.environ | dict(environment))
+    override = effective_env.get("PI_CODING_AGENT_DIR")
+    profile_dir = Path(override).expanduser().absolute() if override else default_dir
+    is_default = True
+    with suppress(OSError):
+        is_default = profile_dir.resolve() == default_dir.resolve()
+    return inspect_profile_directory(
+        "pi", profile_dir, is_default=is_default, home=home, ambient_env=effective_env
+    ).signed_in
+
+
+def profile_config(path: Path) -> dict[str, Any] | None:
+    """Return `{}` only when `path` is genuinely absent (not a broken symlink); `None` on parse error."""
+    try:
+        profile = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None if path.is_symlink() else {}
+    except (OSError, ValueError, RecursionError):
+        return None
+    return profile if isinstance(profile, dict) else None
+
+
+def infer_harnesses_from_quota_text(
+    text: str,
+    *,
+    fallback_harness: str,
+    matched_harnesses: Sequence[str] = (),
+    unhinted_active_harnesses: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Resolve canonical backend harness keys from provider CLI tokens and model-family prefixes."""
+    ordered: list[str] = list(matched_harnesses)
+    lowered = text.lower()
+    for token, canonical in (
+        ("antigravity", "antigravity"),
+        ("agy/", "antigravity"),
+        (" agy ", "antigravity"),
+        ("codex", "codex"),
+        ("chatgpt", "codex"),
+        ("claude code", "claude"),
+        ("claude_code", "claude"),
+        ("anthropic", "claude"),
+        ("claude/", "claude"),
+        ("pi/", "pi"),
+        ("pi agent", "pi"),
+    ):
+        if token in lowered and canonical not in ordered:
+            ordered.append(canonical)
+    for harness_name in unhinted_active_harnesses:
+        if harness_name not in ordered:
+            ordered.append(harness_name)
+    if not ordered:
+        if any(prefix in lowered for prefix in ("gemini", "claude-sonnet-5", "claude-opus-5")):
+            ordered.append("antigravity")
+        elif any(prefix in lowered for prefix in ("gpt-", "o3", "o4")):
+            ordered.append(fallback_harness if fallback_harness in ("codex", "pi") else "codex")
+        elif "claude-" in lowered:
+            ordered.append(
+                fallback_harness
+                if fallback_harness in ("claude", "pi", "antigravity")
+                else "claude"
+            )
+    if not ordered:
+        ordered.append(fallback_harness)
+    return tuple(ordered)
+
+
+def read_json_dict(path: Path) -> dict[str, object]:
+    """Read `path` as a JSON dictionary, returning `{}` when absent or malformed."""
+    if path.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
+                return parsed
+    return {}
+
+
 def read_log_head_and_tail(
     log_path: Path, *, head_bytes: int = 32768, tail_bytes: int = 65536
 ) -> str:
@@ -417,81 +495,3 @@ def read_codex_account_email(token_map: Mapping[str, object]) -> str:
             ):
                 return email
     return ""
-
-
-def has_local_pi_credentials(environment: Mapping[str, str], *, home: Path | None = None) -> bool:
-    """Return `True` when `environment`'s `PI_CODING_AGENT_DIR/auth.json` or `default` key vars hold credentials."""
-    default_dir = default_harness_config_dir("pi", home=home)
-    effective_env = dict(environment) if "PATH" in environment else (os.environ | dict(environment))
-    override = effective_env.get("PI_CODING_AGENT_DIR")
-    profile_dir = Path(override).expanduser().absolute() if override else default_dir
-    is_default = True
-    with suppress(OSError):
-        is_default = profile_dir.resolve() == default_dir.resolve()
-    return inspect_profile_directory(
-        "pi", profile_dir, is_default=is_default, home=home, ambient_env=effective_env
-    ).signed_in
-
-
-def profile_config(path: Path) -> dict[str, Any] | None:
-    """Return `{}` only when `path` is genuinely absent (not a broken symlink); `None` on parse error."""
-    try:
-        profile = json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return None if path.is_symlink() else {}
-    except (OSError, ValueError, RecursionError):
-        return None
-    return profile if isinstance(profile, dict) else None
-
-
-def infer_harnesses_from_quota_text(
-    text: str,
-    *,
-    fallback_harness: str,
-    matched_harnesses: Sequence[str] = (),
-    unhinted_active_harnesses: Sequence[str] = (),
-) -> tuple[str, ...]:
-    """Resolve canonical backend harness keys from provider CLI tokens and model-family prefixes."""
-    ordered: list[str] = list(matched_harnesses)
-    lowered = text.lower()
-    for token, canonical in (
-        ("antigravity", "antigravity"),
-        ("agy/", "antigravity"),
-        (" agy ", "antigravity"),
-        ("codex", "codex"),
-        ("chatgpt", "codex"),
-        ("claude code", "claude"),
-        ("claude_code", "claude"),
-        ("anthropic", "claude"),
-        ("claude/", "claude"),
-        ("pi/", "pi"),
-        ("pi agent", "pi"),
-    ):
-        if token in lowered and canonical not in ordered:
-            ordered.append(canonical)
-    for harness_name in unhinted_active_harnesses:
-        if harness_name not in ordered:
-            ordered.append(harness_name)
-    if not ordered:
-        if any(prefix in lowered for prefix in ("gemini", "claude-sonnet-5", "claude-opus-5")):
-            ordered.append("antigravity")
-        elif any(prefix in lowered for prefix in ("gpt-", "o3", "o4")):
-            ordered.append(fallback_harness if fallback_harness in ("codex", "pi") else "codex")
-        elif "claude-" in lowered:
-            ordered.append(
-                fallback_harness
-                if fallback_harness in ("claude", "pi", "antigravity")
-                else "claude"
-            )
-    if not ordered:
-        ordered.append(fallback_harness)
-    return tuple(ordered)
-
-
-def read_json_dict(path: Path) -> dict[str, object]:
-    """Read `path` as a JSON dictionary, returning `{}` when absent or malformed."""
-    if path.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
-                return parsed
-    return {}

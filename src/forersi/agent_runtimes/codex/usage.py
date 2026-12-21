@@ -10,7 +10,7 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -366,12 +366,18 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
         return 0
 
     native_rollouts: list[Path] = []
-    with suppress(OSError, sqlite3.Error, ValueError), open_thread_index() as index:
-        row = index.execute(
-            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
-            "WHERE workflow = ? AND member = ?",
-            (str(session_dir), id_file.name),
-        ).fetchone()
+    with (
+        suppress(OSError, sqlite3.Error, ValueError),
+        open_thread_index() as index,
+        closing(
+            index.execute(
+                "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+                "WHERE workflow = ? AND member = ?",
+                (str(session_dir), id_file.name),
+            )
+        ) as cursor,
+    ):
+        row = cursor.fetchone()
         if row is not None and row[0] == saved_thread_id:
             thread_id, codex_home, sqlite_home, log_dir = row
             home = resolve_recorded_codex_home(codex_home, sqlite_home)
@@ -411,12 +417,18 @@ def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
     # Break import cycle: base_workflow -> usage -> codex.usage -> codex.threads -> sessions.manager.
     from forersi.agent_runtimes.codex.threads import open_thread_index
 
-    with suppress(OSError, sqlite3.Error), open_thread_index() as index:
-        rows = index.execute(
-            "SELECT DISTINCT member FROM codex_thread_history WHERE workflow = ? "
-            "UNION SELECT DISTINCT member FROM codex_subagent_threads WHERE workflow = ?",
-            (str(session_dir), str(session_dir)),
-        ).fetchall()
+    with (
+        suppress(OSError, sqlite3.Error),
+        open_thread_index() as index,
+        closing(
+            index.execute(
+                "SELECT DISTINCT member FROM codex_thread_history WHERE workflow = ? "
+                "UNION SELECT DISTINCT member FROM codex_subagent_threads WHERE workflow = ?",
+                (str(session_dir), str(session_dir)),
+            )
+        ) as cursor,
+    ):
+        rows = cursor.fetchall()
         return tuple(str(row[0]) for row in rows if row and isinstance(row[0], str))
     return ()
 

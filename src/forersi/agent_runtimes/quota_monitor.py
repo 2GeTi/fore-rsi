@@ -73,15 +73,6 @@ class AccountQuota(BaseModel, frozen=True, allow_inf_nan=False):
     readings: list[QuotaReading]
 
 
-def close_account_lock(handle: BinaryIO, locked: bool) -> None:
-    """Release the OS byte-range lock if held and unconditionally close `handle`."""
-    try:
-        if locked:
-            unlock_file(handle)
-    finally:
-        handle.close()
-
-
 async def refresh_account(
     directory: Path,
     harness: str,
@@ -175,6 +166,107 @@ def quota_pool_matches_model(pool: str, model: str | None) -> bool:
     return bool(pool_compact and (pool_compact in model_compact or model_compact in pool_compact))
 
 
+async def query_depleted_profile_reset_at(
+    directory: Path, harness: str, profile_id: str, *, model: str | None = None
+) -> float | None:
+    """Query `quota_monitor` live for `(harness, profile_id)`, coalescing concurrent exhaustion probes."""
+    now = time()
+    quota = await refresh_account(
+        directory, harness, profile_id=profile_id, requested=max(0.0, now - DEPLETED_REUSE_SECONDS)
+    )
+    matched = depleted_matching_resets(quota, model=model, now=now)
+    if not matched and quota is not None and quota.checked < now:
+        quota = await refresh_account(directory, harness, profile_id=profile_id, requested=now)
+        matched = depleted_matching_resets(quota, model=model, now=now)
+    return float(max(matched)) if matched else None
+
+
+def parse_account_windows(harness: str, payload: dict[str, Any]) -> list[QuotaReading]:
+    """Normalize native percentages without guessing missing windows or reset times."""
+    windows: list[QuotaReading] = []
+
+    def rows(value: object) -> Iterator[dict[str, Any]]:
+        if isinstance(value, list):
+            yield from (row for row in value if isinstance(row, dict))
+
+    def record(pool: object, minutes: object, value: object, reset: object) -> None:
+        fraction = harness == "antigravity"
+        if (
+            not isinstance(pool, str)
+            or type(minutes) is not int
+            or minutes <= 0
+            or isinstance(value, bool)
+            or not isinstance(value, (float, int))
+            or not math.isfinite(value)
+            or value < 0
+            or (fraction and value > 1)
+        ):
+            return
+        with suppress(ValueError):
+            remaining = value * 100 if fraction else max(0, 100 - value)
+            windows.append(
+                QuotaReading(
+                    pool=pool,
+                    minutes=minutes,
+                    remaining=remaining,
+                    resets_at=reset_timestamp(reset),
+                )
+            )
+
+    if harness == "codex":
+        pools = payload.get("rateLimitsByLimitId")
+        pools = pools if isinstance(pools, dict) and pools else {"codex": payload.get("rateLimits")}
+        for key, pool in pools.items():
+            if isinstance(pool, dict):
+                for name in ("primary", "secondary"):
+                    if isinstance(window := pool.get(name), dict):
+                        record(
+                            pool.get("limitId") or key,
+                            window.get("windowDurationMins"),
+                            window.get("usedPercent"),
+                            window.get("resetsAt"),
+                        )
+    elif harness == "antigravity" and payload.get("status") == "SUCCESS":
+        command = payload.get("command")
+        data = command.get("data") if isinstance(command, dict) else None
+        for group in rows(data.get("groups") if isinstance(data, dict) else None):
+            for bucket in rows(group.get("buckets")):
+                minutes = {"weekly": 10080, "5h": 300, "daily": 1440}.get(str(bucket.get("window")))
+                record(
+                    bucket.get("id"),
+                    minutes,
+                    bucket.get("remaining_fraction"),
+                    bucket.get("reset_time"),
+                )
+    elif harness == "claude":
+        report = payload.get("usage_report")
+        rates = report.get("rate_limits") if isinstance(report, dict) else None
+        for row in rows(rates.get("limits") if isinstance(rates, dict) else None):
+            kind = str(row.get("kind"))
+            minutes = {"session": 300, "weekly_all": 10080, "weekly_scoped": 10080}.get(kind)
+            pool_id = "claude"
+            if kind == "weekly_scoped":
+                if not isinstance(scope := row.get("scope"), dict):
+                    continue
+                labels = [
+                    str(part["display_name"])
+                    for part in (scope.get("model"), scope.get("surface"))
+                    if isinstance(part, dict) and part.get("display_name")
+                ]
+                pool_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", "-".join(labels)).strip("-")
+            record(pool_id, minutes, row.get("percent"), row.get("resets_at"))
+    return windows
+
+
+def close_account_lock(handle: BinaryIO, locked: bool) -> None:
+    """Release the OS byte-range lock if held and unconditionally close `handle`."""
+    try:
+        if locked:
+            unlock_file(handle)
+    finally:
+        handle.close()
+
+
 def depleted_matching_resets(
     quota: AccountQuota | None, *, model: str | None, now: float
 ) -> list[int]:
@@ -190,21 +282,6 @@ def depleted_matching_resets(
         and row.resets_at > now
         and quota_pool_matches_model(row.pool, model)
     ]
-
-
-async def query_depleted_profile_reset_at(
-    directory: Path, harness: str, profile_id: str, *, model: str | None = None
-) -> float | None:
-    """Query `quota_monitor` live for `(harness, profile_id)`, coalescing concurrent exhaustion probes."""
-    now = time()
-    quota = await refresh_account(
-        directory, harness, profile_id=profile_id, requested=max(0.0, now - DEPLETED_REUSE_SECONDS)
-    )
-    matched = depleted_matching_resets(quota, model=model, now=now)
-    if not matched and quota is not None and quota.checked < now:
-        quota = await refresh_account(directory, harness, profile_id=profile_id, requested=now)
-        matched = depleted_matching_resets(quota, model=model, now=now)
-    return float(max(matched)) if matched else None
 
 
 def quota_login(harness: str, profile_id: str | None = None) -> tuple[str, dict[str, str]]:
@@ -321,83 +398,6 @@ async def query_account_windows(
             ):
                 return windows
     return []
-
-
-def parse_account_windows(harness: str, payload: dict[str, Any]) -> list[QuotaReading]:
-    """Normalize native percentages without guessing missing windows or reset times."""
-    windows: list[QuotaReading] = []
-
-    def rows(value: object) -> Iterator[dict[str, Any]]:
-        if isinstance(value, list):
-            yield from (row for row in value if isinstance(row, dict))
-
-    def record(pool: object, minutes: object, value: object, reset: object) -> None:
-        fraction = harness == "antigravity"
-        if (
-            not isinstance(pool, str)
-            or type(minutes) is not int
-            or minutes <= 0
-            or isinstance(value, bool)
-            or not isinstance(value, (float, int))
-            or not math.isfinite(value)
-            or value < 0
-            or (fraction and value > 1)
-        ):
-            return
-        with suppress(ValueError):
-            remaining = value * 100 if fraction else max(0, 100 - value)
-            windows.append(
-                QuotaReading(
-                    pool=pool,
-                    minutes=minutes,
-                    remaining=remaining,
-                    resets_at=reset_timestamp(reset),
-                )
-            )
-
-    if harness == "codex":
-        pools = payload.get("rateLimitsByLimitId")
-        pools = pools if isinstance(pools, dict) and pools else {"codex": payload.get("rateLimits")}
-        for key, pool in pools.items():
-            if isinstance(pool, dict):
-                for name in ("primary", "secondary"):
-                    if isinstance(window := pool.get(name), dict):
-                        record(
-                            pool.get("limitId") or key,
-                            window.get("windowDurationMins"),
-                            window.get("usedPercent"),
-                            window.get("resetsAt"),
-                        )
-    elif harness == "antigravity" and payload.get("status") == "SUCCESS":
-        command = payload.get("command")
-        data = command.get("data") if isinstance(command, dict) else None
-        for group in rows(data.get("groups") if isinstance(data, dict) else None):
-            for bucket in rows(group.get("buckets")):
-                minutes = {"weekly": 10080, "5h": 300, "daily": 1440}.get(str(bucket.get("window")))
-                record(
-                    bucket.get("id"),
-                    minutes,
-                    bucket.get("remaining_fraction"),
-                    bucket.get("reset_time"),
-                )
-    elif harness == "claude":
-        report = payload.get("usage_report")
-        rates = report.get("rate_limits") if isinstance(report, dict) else None
-        for row in rows(rates.get("limits") if isinstance(rates, dict) else None):
-            kind = str(row.get("kind"))
-            minutes = {"session": 300, "weekly_all": 10080, "weekly_scoped": 10080}.get(kind)
-            pool_id = "claude"
-            if kind == "weekly_scoped":
-                if not isinstance(scope := row.get("scope"), dict):
-                    continue
-                labels = [
-                    str(part["display_name"])
-                    for part in (scope.get("model"), scope.get("surface"))
-                    if isinstance(part, dict) and part.get("display_name")
-                ]
-                pool_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", "-".join(labels)).strip("-")
-            record(pool_id, minutes, row.get("percent"), row.get("resets_at"))
-    return windows
 
 
 def reset_timestamp(value: object) -> int | None:

@@ -55,6 +55,7 @@ from .i18n import (
     compact_metric_unit,
     compact_node_owner_badge,
     localize_system_summary,
+    localize_workgroup_name,
     resolve_node_display_color,
 )
 from .resource_status import (
@@ -70,7 +71,9 @@ if TYPE_CHECKING:
 __all__ = [
     "OVERVIEW_NOTE_CELLS",
     "active_prenode_activities",
+    "build_measurement_color_legend",
     "format_overview_metric_cell",
+    "format_subworkflow_progress_text",
     "render_overview_view",
 ]
 
@@ -144,14 +147,14 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                 parts.append(
                     MaxWidthBlock(ProseText(compact_goal), max_width=PROSE_MAX_WIDTH, indent="  ")
                 )
-            elif not details.goal_expanded:
+            elif not details.is_section_expanded("overview:goal_full", default=False):
                 snippet = summarize_goal_preview(compact_goal, GOAL_PREVIEW_CELLS)
                 preview = ProseText(snippet)
                 preview.append("  ")
                 preview.append_text(
                     format_action_button(
                         f"▸ {app.tr('Show full goal')}",
-                        action="app.toggle_goal",
+                        action="app.toggle_section('overview:goal_full', False)",
                     )
                 )
                 parts.append(MaxWidthBlock(preview, max_width=PROSE_MAX_WIDTH, indent="  "))
@@ -165,7 +168,7 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                 collapse_line.append_text(
                     format_action_button(
                         f"▾ {app.tr('Collapse goal')}",
-                        action="app.toggle_goal",
+                        action="app.toggle_section('overview:goal_full', False)",
                     )
                 )
                 parts.append(collapse_line)
@@ -174,7 +177,15 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
 
     # Section 2a: Live inner experiment dashboard on Workflow-layer outer RSI sessions.
     is_root = getattr(app, "is_root_view", True)
-    inner_pulse = read_inner_experiment_pulse(app.session_directory) if is_root else None
+    inner_pulse = (
+        (
+            app.inner_experiment_pulse
+            if getattr(app, "inner_experiment_pulse_polled", False)
+            else read_inner_experiment_pulse(app.session_directory)
+        )
+        if is_root
+        else None
+    )
     if inner_pulse is not None:
         if parts:
             parts.append(Text(""))
@@ -193,14 +204,6 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         parts.append(inner_heading)
         if inner_expanded:
             avail_w = min(TABLE_MAX_WIDTH, details.available_content_width())
-            state_labels = {
-                "running": app.tr("Running"),
-                "stopped": app.tr("Paused"),
-                "paused": app.tr("Paused"),
-                "completed": app.tr("Completed"),
-                "failed": app.tr("Failed"),
-                "interrupted": app.tr("Interrupted"),
-            }
             prepared_rows: list[tuple[Text, Text, str, str, bool, Text, Text]] = []
             max_name_w = 0
             max_wf_w = 0
@@ -236,22 +239,13 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
                     else ""
                 )
 
-                progress_parts = [state_labels.get(sess.state, sess.state or "—")]
-                if sess.inner_node_count > 0:
-                    counts_text = (
-                        app.tr("{total} nodes ({mature} mature)").format(
-                            total=sess.inner_node_count,
-                            mature=sess.inner_mature_count,
-                        )
-                        if sess.inner_mature_count > 0
-                        else app.tr("{total} nodes").format(total=sess.inner_node_count)
-                    )
-                    progress_parts.append(counts_text)
-                if sess.knowledge_count > 0:
-                    progress_parts.append(
-                        app.tr("{count} articles").format(count=sess.knowledge_count)
-                    )
-                prog_txt = " · ".join(progress_parts)
+                prog_txt = format_subworkflow_progress_text(
+                    app.tr,
+                    state=sess.state,
+                    node_count=sess.inner_node_count,
+                    mature_count=sess.inner_mature_count,
+                    knowledge_count=sess.knowledge_count,
+                )
                 max_prog_w = max(max_prog_w, display_cell_len(prog_txt))
                 prog_cell = Text(prog_txt, style=COLOR_SKY if sess.live else "dim")
                 open_cell = format_action_button(
@@ -315,6 +309,36 @@ def render_overview_view(details: ProgressDetails) -> RenderableType:
         parts.append(Text(app.empty_message(), style="dim"))
 
     return Group(*parts)
+
+
+def format_subworkflow_progress_text(
+    tr: Callable[[str], str],
+    *,
+    state: str,
+    node_count: int,
+    mature_count: int,
+    knowledge_count: int,
+) -> str:
+    """Format localized `<state> · <N> nodes (<M> mature) · <K> articles` subworkflow summary."""
+    state_labels = {
+        "running": tr("Running"),
+        "stopped": tr("Paused"),
+        "paused": tr("Paused"),
+        "completed": tr("Completed"),
+        "failed": tr("Failed"),
+        "interrupted": tr("Interrupted"),
+    }
+    progress_parts = [state_labels.get(state, state or "—")]
+    if node_count > 0:
+        counts_text = (
+            tr("{total} nodes ({mature} mature)").format(total=node_count, mature=mature_count)
+            if mature_count > 0
+            else tr("{total} nodes").format(total=node_count)
+        )
+        progress_parts.append(counts_text)
+    if knowledge_count > 0:
+        progress_parts.append(tr("{count} articles").format(count=knowledge_count))
+    return " · ".join(progress_parts)
 
 
 def build_measurement_color_legend(tr: Callable[[str], str]) -> Text:
@@ -391,6 +415,9 @@ def render_inner_experiment_pulse(
     blocks.append(MaxWidthBlock(strip, max_width=TABLE_MAX_WIDTH, indent="  "))
 
     if pulse.frontier_metrics:
+        show_external = any(
+            bool(r.vs_floor_summary or r.vs_target_summary) for r in pulse.frontier_metrics
+        )
         mtable = Table(
             box=None,
             padding=(0, 2),
@@ -403,6 +430,11 @@ def render_inner_experiment_pulse(
         mtable.add_column(app.tr("Best valid"), justify="right", no_wrap=True)
         mtable.add_column(app.tr("Change"), justify="right", no_wrap=True)
         mtable.add_column(app.tr("Node"), no_wrap=True)
+        if show_external:
+            mtable.add_column(
+                "外部参考差距" if app.language == "zh" else "External gap",
+                no_wrap=True,
+            )
         for row in pulse.frontier_metrics:
             unit_short = compact_metric_unit(row.unit) or row.unit
             unit_suffix = f" {unit_short}" if unit_short else ""
@@ -444,13 +476,37 @@ def render_inner_experiment_pulse(
                     f"◌ #{row.best_item_id} ({app.tr('awaiting review')})",
                     style=Style(color=COLOR_SKY, meta=open_meta),
                 )
-            mtable.add_row(
+            row_cells: list[RenderableType] = [
                 Text(label_txt),
                 Text(base_str, style="dim"),
                 Text(best_str, style=best_style),
                 gain_cell,
                 node_cell,
-            )
+            ]
+            if show_external:
+                ext_cell = Text(no_wrap=True)
+                if row.vs_floor_summary:
+                    floor_style = (
+                        COLOR_GREEN
+                        if (row.vs_floor_pct is not None and row.vs_floor_pct >= 0.0)
+                        else COLOR_AMBER
+                    )
+                    floor_short, _ = summarize_lead_text(row.vs_floor_summary, 52)
+                    ext_cell.append(f"Floor {floor_short}", style=floor_style)
+                if row.vs_target_summary:
+                    if ext_cell:
+                        ext_cell.append(" | ", style="dim")
+                    target_style = (
+                        COLOR_GREEN
+                        if (row.vs_target_pct is not None and row.vs_target_pct >= 0.0)
+                        else "dim"
+                    )
+                    target_short, _ = summarize_lead_text(row.vs_target_summary, 52)
+                    ext_cell.append(f"Target {target_short}", style=target_style)
+                if not ext_cell:
+                    ext_cell.append("-", style="dim")
+                row_cells.append(ext_cell)
+            mtable.add_row(*row_cells)
         blocks.append(MaxWidthBlock(mtable, max_width=TABLE_MAX_WIDTH, indent="  "))
 
     if pulse.active_feed:
@@ -839,7 +895,7 @@ def active_prenode_activities(details: ProgressDetails) -> list[tuple[str, str]]
             "select_direction",
             "resume_guidance",
         ):
-            wg_label = app.team_graph.localize_group_badge(member.workgroup)
+            wg_label = localize_workgroup_name(member.workgroup, app.language, role=member.role)
             actor = f"{wg_label} ({member.agent})"
             activity = app.team_graph.describe_member_activity(member, "running")
             rows.append((actor, activity))

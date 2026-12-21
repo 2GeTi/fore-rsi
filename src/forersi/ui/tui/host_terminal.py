@@ -25,7 +25,6 @@ from forersi.ui.tui.tui_runner import inside_forersi_pane
 __all__ = [
     "detect_active_host_terminal",
     "format_workspace_handoff_notice",
-    "host_terminal_supports_kitty_graphics",
     "maybe_handoff_to_gpu_terminal",
     "resolve_linux_gpu_terminal",
     "resolve_macos_gpu_terminal_app",
@@ -204,13 +203,6 @@ def detect_active_host_terminal(
     if env.get("ITERM_SESSION_ID", "").strip():
         return "iterm"
     return None
-
-
-def host_terminal_supports_kitty_graphics(
-    environ: Mapping[str, str] | None = None,
-) -> bool:
-    """Return `True` when the active outer terminal natively renders inline Kitty PNG graphics."""
-    return detect_active_host_terminal(environ) in KITTY_GRAPHICS_TERM_PROGRAMS
 
 
 def resolve_macos_gpu_terminal_app(

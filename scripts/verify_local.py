@@ -13,6 +13,8 @@ Usage:
     uv run --no-sync python scripts/verify_local.py --full-terminal      # force 3-OS terminal clippy even when terminal/ is unchanged
     uv run --no-sync python scripts/verify_local.py --skip-wheel-e2e     # pre-commit only (fast check)
     uv run --no-sync python scripts/verify_local.py --hygiene-only       # pre-commit repo hygiene hook
+    uv run --no-sync python scripts/verify_local.py --pulse              # <2s host watermark, live register, base->current footprint & standards
+    uv run --no-sync python scripts/verify_local.py --pulse --export-handoff /tmp/handoff.md
 """
 
 from __future__ import annotations
@@ -152,8 +154,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Force serialized local execution even when a remote verification host is configured.",
     )
+    parser.add_argument(
+        "--pulse",
+        action="store_true",
+        help="Run a <2s zero-token pulse dump: host context watermark, live working register, base->current file line counts, orphan new files, and matched topic standard paths.",
+    )
+    parser.add_argument(
+        "--register-file",
+        type=Path,
+        default=None,
+        help="Explicit working register Markdown path for --pulse (defaults to <git-dir>/forersi_register.md or runtime/working_register.md).",
+    )
+    parser.add_argument(
+        "--export-handoff",
+        type=Path,
+        default=None,
+        help="Export a deterministic zero-LLM Turn-1 slice handoff Markdown bundle to this path.",
+    )
     parsed = parser.parse_args(raw_arguments)
     resolved_root = parsed.root.expanduser().resolve()
+
+    if parsed.pulse or parsed.export_handoff is not None:
+        bootstrap_code = ensure_worktree_dependencies_installed(
+            resolved_root,
+            raw_arguments=raw_arguments,
+        )
+        if bootstrap_code is not None:
+            return bootstrap_code
+        return run_fast_pulse_check(
+            resolved_root,
+            register_file=parsed.register_file,
+            export_handoff_path=parsed.export_handoff,
+            emit_pulse_stdout=parsed.pulse or parsed.export_handoff is None,
+        )
 
     if parsed.hygiene_only:
         bootstrap_code = ensure_worktree_dependencies_installed(
@@ -275,6 +308,65 @@ def run_full_local_verification(
     return 0
 
 
+def run_fast_pulse_check(
+    resolved_root: Path,
+    *,
+    register_file: Path | None = None,
+    export_handoff_path: Path | None = None,
+    emit_pulse_stdout: bool = True,
+) -> int:
+    """Print `<2s` zero-token host context watermark, register, `base -> current` footprint, and standards."""
+    target_src_dir = resolved_root / "src"
+    if target_src_dir.is_dir() and str(target_src_dir) not in sys.path:
+        sys.path.insert(0, str(target_src_dir))
+
+    from forersi.workflow_runtimes.host_pulse import run_host_fast_pulse
+    from forersi.workflows.maintain.default.state_machine import scan_orphan_new_files
+
+    base_ref = resolve_git_merge_base(resolved_root)
+    diff_target = base_ref or "HEAD"
+    diff_stat = ""
+    changed_rel_paths: list[str] = []
+    if shutil.which("git") is not None and (resolved_root / ".git").exists():
+        stat_proc = subprocess.run(
+            ["git", "diff", "--stat", diff_target],
+            cwd=str(resolved_root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=subprocess_background_flags(),
+        )
+        if stat_proc.returncode == 0:
+            diff_stat = stat_proc.stdout.strip()
+        diff_names = (
+            run_git_nul_paths(resolved_root, "diff", "-z", "--name-only", diff_target) or []
+        )
+        untracked_names = (
+            run_git_nul_paths(
+                resolved_root,
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+            )
+            or []
+        )
+        changed_rel_paths = sorted({*diff_names, *untracked_names})
+
+    orphans = scan_orphan_new_files(resolved_root, git_base=base_ref)
+    return run_host_fast_pulse(
+        resolved_root,
+        base_ref=base_ref,
+        changed_rel_paths=changed_rel_paths,
+        diff_stat=diff_stat,
+        orphan_files=orphans,
+        register_file=register_file,
+        export_handoff_path=export_handoff_path,
+        emit_pulse_stdout=emit_pulse_stdout,
+    )
+
+
 def check_repo_hygiene(root_directory: Path) -> list[str]:
     """Run workflow-neutral hygiene plus ForeRSI-repo mechanical checks (SPDX, AGENTS.md size, EN/ZH pairs)."""
     resolved_root = root_directory.expanduser().resolve()
@@ -309,6 +401,11 @@ def check_repo_hygiene(root_directory: Path) -> list[str]:
     violations.extend(check_spdx_headers(resolved_root))
     violations.extend(check_builtin_workflow_readmes(resolved_root))
     violations.extend(check_bilingual_counterparts(resolved_root))
+    if (resolved_root / "src" / "forersi" / "workflows").is_dir():
+        from forersi.workflow_runtimes.workflow_check import verify_all_builtin_workflows
+
+        for bundle in verify_all_builtin_workflows().values():
+            violations.extend(bundle.violations)
     return violations
 
 
@@ -919,7 +1016,14 @@ def run_remote_verification(
         )
         sys.stdout.flush()
         process = subprocess.Popen(
-            ["ssh", "-o", "BatchMode=yes", "--", target.host, f"sh -c {shlex.quote(remote_command)}"],
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "--",
+                target.host,
+                f"sh -c {shlex.quote(remote_command)}",
+            ],
             stdin=subprocess.PIPE,
             creationflags=subprocess_background_flags(),
         )

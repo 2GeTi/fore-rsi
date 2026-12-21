@@ -15,17 +15,17 @@ Every review runs top-down from problem scope to local tests so nobody spends an
 
 Before reading line-by-line diffs, answer three questions from primary code and session logs:
 
-1. Problem existence and layer: Check real code and run records rather than taking a draft or PR summary for granted. If the root cause sits upstream in a workflow prompt, external protocol, or environment setup, or no longer reproduces on `main`, stop there and keep zero added code.
-2. Simplest state ownership: Compare three options before accepting new plumbing: simplifying upstream state ownership so extra wrappers vanish, giving agents primary context and tools to judge directly instead of adding hardcoded thresholds, or writing deterministic code strictly for locks, persistence, auth, and exact syntax. Check two steps ahead across long unattended runs and unrelated task domains.
-3. Scope before line review: During self-review, delete over-built layers and rebuild around the minimal design before writing tests or docs. When reviewing a pull request whose scope or ownership is off, explain the simpler direction calmly upfront rather than leaving dozens of minor style nitpicks.
+1. Problem existence and layer: Check real code and run records rather than taking a draft or PR summary for granted, and verify whether the change physically blocks the primary failure mode without creating maintenance liability. If the root cause sits upstream in a workflow prompt, external protocol, or environment setup, or no longer reproduces on `main`, stop there and keep zero added code.
+2. Simplest state ownership: Compare three options before accepting new plumbing: simplifying upstream state ownership so extra wrappers vanish, giving agents primary context and tools to judge directly instead of adding hardcoded thresholds, or writing deterministic code strictly for locks, persistence, auth, and exact syntax. For major structural changes, study external primary specs/open-source references, evaluate bidirectional drawbacks and hedging per candidate route, and check two steps ahead across long unattended runs and unrelated task domains.
+3. Scope and frozen slices before line review: During self-review, delete over-built layers and rebuild around the minimal design before writing tests or docs, freezing per-module slices with `<3s` probes. When reviewing a pull request whose scope or ownership is off, explain the simpler direction calmly upfront rather than leaving dozens of minor style nitpicks.
 
 ## Four focused review passes
 
 Once Pass 0 holds, inspect the change in four separate passes, setting aside earlier notes between passes so each angle gets fresh attention.
 
-### Pass 1: full modules and related paths
+### Pass 1: full-module causal logic and related paths
 
-- Read complete modified files along with their callers and readers on disk rather than diff hunks alone, tracing startup, concurrency, cancellation, timeouts, rollback, recovery, and cleanup end to end.
+- Read complete modified files along with their callers and readers on disk rather than diff hunks alone, tracing startup, concurrency locks and cancellation safety, SQLite transaction boundaries, timeouts, rollback recovery, and cleanup end to end.
 - When changing `.j2` prompts, tool schemas, or step transitions, read the rendered template alongside `base_agent.py` turn-start inbox delivery and step guards, asking what a model with zero outside context will do first.
 - Check related entry paths in the same sweep (lifecycle commands, live versus dormant views, all four CLI backends, Linux/macOS/Windows, packaging manifests, and paired EN/ZH docs). Report only reachable bugs with concrete triggers.
 
@@ -33,7 +33,8 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 - Check `git log -S/-L` and related GitHub Issues or PRs on touched files so previously fixed edge cases stay intact.
 - Confirm single-owner boundaries without parallel mutable dicts across files, one-line forwarding shims, silent fallback branches, or cross-module writes into another module's storage files.
-- Search the repository for every touched or retired symbol and delete dead helpers, write-only fields, unused exports, shims, and outdated prompt or doc lines in the same change. Fold new assertions into existing lifecycle tests instead of stacking isolated micro-mocks, and put an overall timeout on every wait loop.
+- Search the repository for every touched or retired symbol and delete dead helpers, write-only fields, unused exports, shims, zero-caller new modules, and outdated prompt or doc lines in the same change. When continuing a `--reference` worktree or modifying an already oversized multi-responsibility module, audit the whole module beyond the single-step delta, splitting bloated responsibilities and deleting inherited dead branches instead of appending patches to crowded files. Never add isolated unit tests, hand-crafted fake fixtures, `read_text()` source/prompt regex assertions, or internal mocks for helper functions or single classes; never fault a change for lacking unit tests, require deleting newly added unit-test bloat, and keep `tests/` strictly focused on the simple practical real end-to-end lifecycle closed loop (with an overall timeout on every wait loop and obsolete assertions pruned alongside deleted code).
+- Reconcile the delivered diff 100% item-by-item against the original goal and frozen slices, rejecting any half-finished tail pushed off to "future work".
 
 ### Pass 3: readability, UI, and documentation
 
@@ -50,7 +51,7 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 ### Before opening or updating your PR
 
-- Review your full `git diff origin/main` from Pass 0 through Pass 4 as if reading an unfamiliar submission.
+- Re-read primary standards from disk against your full `git diff origin/main` after context compactions or long debugging stretches, then run Pass 0 through Pass 4 as if reading an unfamiliar submission.
 - Keep one coherent responsibility per pull request, deleting any older code path that your change replaces.
 - Record only verification commands and results that you actually ran.
 

@@ -11,7 +11,7 @@ ForeRSI tests what users actually install. Every CI and release run builds a rea
 
 ## Testing philosophy
 
-- Test complete lifecycles rather than getters: one cohesive flow verifies package installation, `forersi-terminal` startup and teardown, loopback MCP tool calls, SQLite lineage persistence, live `report.md` and PNG generation, and `Work progress` TUI rendering. We do not add micro-unit tests for trivial wrappers or private helpers.
+- Maintain one simple practical real end-to-end closed loop without adding isolated unit tests: one cohesive session flow verifies package installation, `forersi-terminal` startup and teardown, loopback MCP tool calls, SQLite and Git lineage persistence, `.workflow-switch` fault rollback, report rendering, and `Work progress` UI views; routine development never adds isolated unit tests for internal functions or local classes to `tests/`, relying instead on ephemeral real-data probes during debugging (deleted before commit) plus full-module call-chain causal logic checks.
 - Real processes, zero mocks, zero API spend: automated tests run against real SQLite files, local sockets, and terminal daemons, and never call external paid LLM endpoints.
 - Test the built wheel outside the repo: editable installs (`-e .`) read straight from the Git checkout and can hide missing `package-data` files, so CI installs the built `.whl` into an isolated directory before running tests.
 

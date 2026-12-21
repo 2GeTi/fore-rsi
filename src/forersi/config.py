@@ -57,7 +57,8 @@ class AgentConfig:
 class WorkflowConfig:
     """Workflow and agent execution options."""
 
-    DEFAULT_WORKFLOW_NAME: ClassVar[str] = "task-default"
+    DEFAULT_WORKFLOW_NAME: ClassVar[str] = "rsi-default"
+    LEGACY_SAVED_WORKFLOW_FALLBACK: ClassVar[str] = "task-default"
     GLOBAL_WORKGROUP_NAME: ClassVar[str] = "global"
     WORKSPACES_DIR_NAME: ClassVar[str] = "workspaces"
     SUBWORKFLOWS_DIR_NAME: ClassVar[str] = "subworkflows"
@@ -73,7 +74,7 @@ class WorkflowConfig:
     STOP_POLL_INTERVAL_SECONDS: ClassVar[float] = 0.1
     STOP_TIMEOUT_SECONDS: ClassVar[float] = 30.0
 
-    # Built-in workflow (task-default, task-inference, rsi-default, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
+    # Built-in workflow (rsi-default, task-default, task-inference, forersi-maintain, sidecar-watchdog, sidecar-checker, sidecar-knowledge), workflow directory, .py file, plugin, or module:ClassName target.
     workflow_name: Annotated[str, arg(name="workflow", prefix_name=False)] = DEFAULT_WORKFLOW_NAME
     # Markdown task file or built-in starter task (house-prices-cpu, house-prices-cpu_zh). Omit to describe the task in the conversation.
     task: Annotated[Path | None, arg(prefix_name=False, help_behavior_hint="")] = None
@@ -153,10 +154,10 @@ class Config:
     WORK_PROGRESS_PANE_KEY: ClassVar[str] = "forersi.work-progress"
     WORK_PROGRESS_LABEL: ClassVar[str] = "Work progress"
 
-    # Start or resume a workflow, open Work progress for an existing session, or manage sessions.
+    # Start or resume a workflow, run pre-flight workflow contract checks, or manage sessions.
     session_action: Positional[
         Annotated[
-            Literal["run", "resume", "list", "stop", "delete"] | None,
+            Literal["run", "resume", "check", "list", "stop", "delete"] | None,
             arg(help_behavior_hint=""),
         ]
     ] = None
@@ -170,8 +171,10 @@ class Config:
     output_dir: Annotated[Path, arg(name="output-dir", prefix_name=False)] = Path("./outputs")
     # Shared reusable cache directory across branches and sessions (repos, builds, environments).
     cache_dir: Annotated[Path, arg(name="cache-dir", prefix_name=False)] = Path("./cache")
-    # Start or resume the session in the background without attaching an interactive terminal client.
+    # Start or resume a session in the background, or run `forersi check` headlessly without opening the TUI.
     detach: Annotated[bool, arg(prefix_name=False)] = False
+    # Run 0-token deterministic workflow contract checks and exit without invoking an LLM (`forersi check` only).
+    static_only: Annotated[bool, arg(name="static-only", prefix_name=False)] = False
 
     workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)

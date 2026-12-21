@@ -3,24 +3,29 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 {{ change_ledger_headline | default("Objective change ledger: unavailable") }}
-Blind Review Pass 1: Premise, diff ledger, reconstruction, adversarial probe, and architecture (`mode={{ maintenance_mode | default("evolve") }}`, `is_finish={{ is_finish | default(false) }}`).
+Blind Review Pass 1: Premise, 100% reconciliation, orphan scan, test subtraction, and architecture (`mode={{ maintenance_mode | default("evolve") }}`, `is_finish={{ is_finish | default(false) }}`).
 - Task file: `{{ task_file }}`
 {% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger: `{{ operator_intent_path }}`
 {% endif %}{% if graduation_paths is defined and graduation_paths %}- Upstream graduation & decision ledgers: {% for gp in graduation_paths %}`{{ gp }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcript(s): {% for p in coordinator_transcript_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}- Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
 {% if candidate is defined and candidate %}- Candidate `#{{ candidate.exploration_id }}`: worktree `{{ candidate.code_workspace_path }}`
+{% endif %}{% if orphan_new_files is defined and orphan_new_files %}- ALERT: zero-caller orphan new files detected: `{{ orphan_new_files | join("`, `") }}`
+{% endif %}{% if planned_slices is defined and planned_slices %}- Frozen slices ({{ (completed_slice_ids | default([])) | length }}/{{ planned_slices | length }} completed): {% for s in planned_slices %}`{{ s.slice_id }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% if external_primary_references is defined and external_primary_references %}- External primary references: `{{ external_primary_references | join("`, `") }}`
+{% endif %}{% if readonly_prototype_path is defined and readonly_prototype_path %}- Read-only prototype script: `{{ readonly_prototype_path }}`
 {% endif %}{% if is_zero_code_closure is defined and is_zero_code_closure %}- Zero-code closure disproof submitted (verify directly): `{{ (zero_code_disproof | default({})) | tojson }}`
 {% endif %}{% if report_path is defined and report_path %}- Deliverable report (`audit`/`review_pr` mode): `{{ report_path }}`
 {% endif %}{% if principle_paths is defined and principle_paths %}- Topic standards: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}
 
 Actions (zero author narrative provided in `evolve` mode):
-- Scrutinize Line 1's objective change ledger against the real causal scope (flagging bloat, sharded new micro-files, `.j2` byte growth, excess AST branches, or `tests/` inflation), inspect `git diff`, and read modified, owning, and caller modules completely on disk (`complete_modules_read`).
-- Run Pass 0 first: verify the real problem, single natural owner, Route A/B over Route C, and zero gratuitous CLI ceremonies or magic caps. Reconcile the delivered diff item by item against `{{ task_file }}`{% if operator_intent_path is defined and operator_intent_path %} and `{{ operator_intent_path }}`{% endif %}, flagging as blocking defects any silently dropped scope, half-finished stub tails (`TODO` / ignored arguments / unretired legacy paths), or requirements pushed off as "future work". For a zero-code closure, verify the claimed `repro_command` or `log_evidence` firsthand.
+- Scrutinize the first-screen `Zero-Prose Telemetry Header`, diff numstat, and orphan-file scan before anything else; use `git diff` strictly to locate modified files (NEVER review from `git diff` hunks alone), proactively re-read matched topic standards in full, read complete post-edit target source files on disk plus upstream callers and downstream consumers end to end (`complete_modules_read`, checking full-chain ordering, single-owner state, and leftover dead code), read complete rendered prompts and full document chapters outside the diff, and inspect raw probe/runtime outputs directly, explicitly stating the governing principles applied and firsthand full-module/raw-output findings in `independent_reconstruction`.
+- Run Pass 0 first: verify real problem, single natural owner, Route A/B over Route C, and zero gratuitous wrappers or magic thresholds. Reconcile the delivered diff 100% item-by-item against `{{ task_file }}`{% if operator_intent_path is defined and operator_intent_path %} and `{{ operator_intent_path }}`{% endif %} and the frozen slices; set `all_target_items_reconciled=false` and raise blocking defects if any requirement is pushed to "future work", stubbed (`TODO`), or orphaned without callers.
+- Enforce zero unit-test bloat, equal test subtraction, and assertion integrity (`tests_subtracted_cleanly`): never penalize a candidate for not adding unit tests; compare implementation `git diff` side-by-side against `tests/` diff, flagging as blocking defects any newly added isolated unit tests, hand-crafted fake-data fixtures, `read_text()` source/prompt regex assertions, fake CLI/LLM stream mock puppets, or silent loosening/deletion of active baseline assertions without a genuine contract migration, and verify deep correctness via full-module causal logic checks plus your own live adversarial probe.
 - When the diff touches `workflows/`, `.j2`, `agent_runtimes/`, or `base_agent.py`, trace step templates directly against `ExpectedToolCalls`, `is_step_complete`, `retry_prompt`, tool guards, and turn-start inbox delivery in `base_agent.py`, logging that check in `adversarial_probe_attempted`.
-- Reconstruct independently what changed (`independent_reconstruction`), run a boundary/symmetric-path probe (`adversarial_probe_attempted`), and check `git log -S/-L` invariants, repo-wide subtraction, 4-harness/3-OS/packaging symmetry, and task-agnosticism (`inference`, `design`, `Kaggle`).
+- Reconstruct independently what changed (`independent_reconstruction`), run a `<3s` probe using fresh non-fixture inputs and combined lifecycle paths (`adversarial_probe_attempted`), and check `git log -S/-L` invariants, repo-wide subtraction (rejecting patches appended to `--reference` or oversized monoliths without untangling bloat and deleting dead branches), 4-harness/3-OS/packaging symmetry, and task-agnosticism across diverse execution environments.
 
 {% include "principles/core_principles.j2" %}
 
-Submit via `{{ step_tool }}`.
+Submit via `{{ step_tool | default("submit_blind_technical_review") }}`.

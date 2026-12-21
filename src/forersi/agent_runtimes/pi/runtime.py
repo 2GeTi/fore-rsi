@@ -44,6 +44,7 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
+    iter_jsonl_dicts,
     run_headless_cli,
     spawn_headless_tree,
     terminate_ephemeral_tree,
@@ -60,6 +61,16 @@ __all__ = [
     "PiAgentRuntime",
     "has_local_pi_credentials",
 ]
+
+
+class IpcEndpoint(TypedDict):
+    """Bearer capability token, private token file, and `0700` Unix socket or loopback port."""
+
+    token: str
+    token_file: str
+    socket_dir: NotRequired[str]
+    socket_path: NotRequired[str]
+    port: NotRequired[int]
 
 
 class PiAgentRuntime(AgentRuntime):
@@ -355,7 +366,7 @@ class PiAgentRuntime(AgentRuntime):
         if process is None:
             return
         if process.stdin is not None:
-            with suppress(Exception):
+            with suppress(OSError):
                 process.stdin.close()
         if process.returncode is None and os.name != "nt":
             with suppress(ProcessLookupError, PermissionError, OSError):
@@ -374,16 +385,7 @@ class PiAgentRuntime(AgentRuntime):
         if system_prompt is not None:
             write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
 
-    async def reset_conversation(self) -> bool:
-        """Archive the active Pi `session.jsonl` so the next turn opens a clean conversation."""
-        async with self.lifecycle, self.message_lock:
-            await self.prepare_for_conversation_reset()
-            archived = await self.archive_active_record_file()
-            if self.workspace_id is not None and (archived or not self.dormant):
-                await self.suspend_to_dormant_pane()
-            return archived
-
-    async def archive_active_record_file(self) -> bool:
+    async def archive_active_conversation(self) -> bool:
         """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
         self.session_id = None
         self.live_context_window_tokens = None
@@ -455,7 +457,7 @@ class PiAgentRuntime(AgentRuntime):
                     await self.stop_agent_runtime(fast=True)
                 else:
                     self.cleanup_ipc_endpoint()
-                return await self.archive_active_record_file()
+                return await self.archive_active_conversation()
             finally:
                 await self.finalize_kicked_pane_and_permits()
 
@@ -892,9 +894,9 @@ class PiAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
-        _ = extra_directories
         excluded = [
             "ask_question",
             "ask_user",
@@ -906,6 +908,14 @@ class PiAgentRuntime(AgentRuntime):
             "exit_plan_mode",
             "subagent",
         ]
+        if read_only:
+            excluded.extend(["bash", "write", "edit"])
+        has_extra_dirs = any(Path(item).exists() for item in extra_directories)
+        tool_flags = (
+            ["--no-tools"]
+            if (read_only and not has_extra_dirs)
+            else ["--exclude-tools", ",".join(excluded)]
+        )
         cmd = [
             str(executable),
             "-p",
@@ -915,18 +925,16 @@ class PiAgentRuntime(AgentRuntime):
             "--no-approve",
             "--no-mcp",
             "--no-extensions",
-            "--exclude-tools",
-            ",".join(excluded),
+            *tool_flags,
         ]
         if model is not None:
             cmd.extend(["--model", model])
         if effort is not None:
             cmd.extend(["--thinking", effort])
-        cmd.extend(["--", prompt])
         stdout, stderr, code, timed_out = await run_headless_cli(
             cmd,
             cwd=cwd,
-            stdin_text=None,
+            stdin_text=prompt,
             env=apply_harness_profile_environment("pi"),
             timeout_seconds=timeout_seconds,
         )
@@ -953,16 +961,7 @@ def parse_pi_ephemeral_jsonl(
     out = 0
     cost_sum = 0.0
     saw_json = False
-    for raw_line in stdout.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(record, dict):
-            continue
+    for record in iter_jsonl_dicts(stdout):
         saw_json = True
         msg = record.get("message")
         if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -1005,13 +1004,3 @@ def parse_pi_ephemeral_jsonl(
         output_tokens=out,
         provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
     )
-
-
-class IpcEndpoint(TypedDict):
-    """Bearer capability token, private token file, and `0700` Unix socket or loopback port."""
-
-    token: str
-    token_file: str
-    socket_dir: NotRequired[str]
-    socket_path: NotRequired[str]
-    port: NotRequired[int]

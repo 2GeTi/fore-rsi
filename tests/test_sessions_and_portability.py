@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Contract tests for `sessions/`, CLI lifecycle commands, relocation portability, and `--ssh` sync."""
+"""End-to-end contract tests for `sessions/`, CLI lifecycle commands, relocation, and `--ssh` sync."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -23,10 +26,9 @@ from forersi.sessions.manager import (
     stop_inactive_session,
 )
 from forersi.sessions.remote_mirror import (
-    LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES,
     RemoteSessionMirror,
+    read_next_protocol_frame,
 )
-from forersi.sessions.remote_responder import EXCLUDED_FILE_NAMES
 from forersi.utils.paths import write_private_text
 from forersi.utils.terminal import run_terminal, terminal_attached_clients
 from forersi.workflow_runtimes import WorkflowRunner
@@ -47,7 +49,6 @@ __all__ = [
     "test_host_location_marker_o1_relocation_and_rebase",
     "test_orphaned_workflow_runner_exits_without_resurrecting_storage",
     "test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding",
-    "test_ssh_mirror_preserves_viewer_transient_files",
     "test_unlinked_terminal_server_socket_exits_cleanly",
 ]
 
@@ -222,114 +223,119 @@ def test_host_location_marker_o1_relocation_and_rebase(
     )
 
 
-def test_ssh_mirror_preserves_viewer_transient_files() -> None:
-    """Keep `.client-light` excluded from remote overwrites so local TUI theme switches persist."""
-    assert ".client-light" in LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES
-    assert ".client-light" in EXCLUDED_FILE_NAMES
-
-
 @pytest.mark.asyncio
 async def test_remote_session_mirror_batch_atomic_deltas_and_control_forwarding(
     isolated_forersi_sandbox: ForersiSandbox,
 ) -> None:
-    """Stage multi-chunk `--ssh` deltas atomically and forward pause/resume/revision controls only when idle."""
-    _ = isolated_forersi_sandbox
-    import base64
-    import zlib
+    """Sync live `remote_responder.py` snapshots/deltas over stdio and forward controls end-to-end."""
+    remote_outputs = isolated_forersi_sandbox.root / "remote_outputs"
+    remote_session = remote_outputs / "remote-exp"
+    remote_runtime = remote_session / "runtime"
+    remote_runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ExplorationPool(remote_session).add(
+        ExplorationItem(name="Remote Baseline", description="SQLite online backup check"),
+        task_revision_number=1,
+    )
+    write_private_text(remote_session / "report.md", "# Mirrored Report\n")
+    write_private_text(
+        remote_runtime / "workflow.json",
+        json.dumps(
+            {
+                "session_name": "remote-exp",
+                "workflow_name": "task-default",
+                "state": "running",
+                "pid": os.getpid(),
+                "standby_pid": os.getpid(),
+            }
+        )
+        + "\n",
+    )
 
-    def encode_blob(payload: bytes) -> str:
-        return base64.b64encode(zlib.compress(payload)).decode("ascii")
+    ssh_shim = isolated_forersi_sandbox.root / "local_ssh_transport.py"
+    write_private_text(
+        ssh_shim,
+        "import subprocess, sys\nraise SystemExit(subprocess.run(sys.argv[2], shell=True).returncode)\n",
+    )
 
     mirror = RemoteSessionMirror(
         "gpu-host",
         "remote-exp",
-        remote_output_dir="/remote/outputs",
+        remote_output_dir=str(remote_outputs),
     )
     mirror.mirror_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private_text(mirror.mirror_directory / "runtime" / ".client-light", "1\n")
     write_private_text(mirror.mirror_directory / "stale.txt", "remove-on-initial\n")
 
-    # Chunk 1 (`batch_complete=False`) stages updates in memory without touching disk yet.
-    partial_changed = mirror.apply_delta_frame(
-        {
-            "type": "delta",
-            "batch_complete": False,
-            "updates": {
-                "runtime/workflow.json": encode_blob(
-                    json.dumps(
-                        {
-                            "session_name": "remote-exp",
-                            "workflow_name": "task-default",
-                            "state": "running",
-                        }
-                    ).encode("utf-8")
+    with scoped_ssh_transport(ssh_shim):
+        is_live = await asyncio.wait_for(mirror.start(resume_remote=False), timeout=15.0)
+        try:
+            assert is_live is True
+            assert not (mirror.mirror_directory / "stale.txt").exists()
+            assert (mirror.mirror_directory / "runtime" / ".client-light").is_file()
+            assert (mirror.mirror_directory / "report.md").read_text(
+                encoding="utf-8"
+            ) == "# Mirrored Report\n"
+            assert ExplorationPool(mirror.mirror_directory, read_only=True).get("0").name == (
+                "Remote Baseline"
+            )
+            mirrored_rec = WorkflowRunner.read_workflow_session(mirror.mirror_directory)
+            assert mirrored_rec is not None and mirrored_rec.get("remote_ssh_target") == "gpu-host"
+
+            # Verify control forwarding pauses while an incremental multi-chunk batch is open.
+            mirror.batch_in_progress = True
+            write_private_text(WorkflowRunner.stop_request_path(mirror.mirror_directory), "finish\n")
+            await mirror.forward_local_controls()
+            assert WorkflowRunner.stop_request_path(mirror.mirror_directory).is_file()
+            assert not (remote_runtime / ".stop-request").exists()
+
+            # Unlocking the batch forwards `push_task_revision`, `stop_request`, and `resume_request`
+            # over live stdio to `remote_responder.py`, which writes them atomically and returns `ack`s.
+            mirror.batch_in_progress = False
+            write_private_text(
+                mirror.mirror_directory / "runtime" / "task" / "revision_1.json",
+                '{"revision_number": 1}\n',
+            )
+            write_private_text(WorkflowRunner.resume_request_path(mirror.mirror_directory), "1\n")
+            await mirror.forward_local_controls()
+
+            assert mirror.process is not None
+            acked_cmds: list[str] = []
+            while len(acked_cmds) < 3:
+                frame = await read_next_protocol_frame(
+                    mirror.process,
+                    ssh_target="gpu-host",
+                    timeout_seconds=10.0,
                 )
-            },
-            "removed": [],
-        },
-        initial=True,
-    )
-    assert partial_changed == set()
-    assert mirror.batch_in_progress is True
-    assert not (mirror.mirror_directory / "runtime" / "workflow.json").exists()
+                if frame.get("type") == "ack":
+                    assert frame.get("error") is None
+                    acked_cmds.append(str(frame.get("cmd")))
+                elif frame.get("type") == "delta":
+                    mirror.apply_delta_frame(frame, initial=False)
 
-    # Chunk 2 (`batch_complete=True`) commits atomically, purges unlisted stale files, and keeps `.client-light`.
-    final_changed = mirror.apply_delta_frame(
-        {
-            "type": "delta",
-            "batch_complete": True,
-            "updates": {"report.md": encode_blob(b"# Mirrored Report\n")},
-            "removed": [],
-        },
-        initial=True,
-    )
-    assert "runtime/workflow.json" in final_changed and "report.md" in final_changed
-    assert mirror.batch_in_progress is False
-    assert not (mirror.mirror_directory / "stale.txt").exists()
-    assert (mirror.mirror_directory / "runtime" / ".client-light").is_file()
-    mirrored_rec = WorkflowRunner.read_workflow_session(mirror.mirror_directory)
-    assert mirrored_rec is not None and mirrored_rec.get("remote_ssh_target") == "gpu-host"
+            assert acked_cmds == ["push_task_revision", "stop_request", "resume_request"]
+            assert not WorkflowRunner.stop_request_path(mirror.mirror_directory).exists()
+            assert not WorkflowRunner.resume_request_path(mirror.mirror_directory).exists()
+            assert (remote_runtime / "task" / "revision_1.json").read_text(
+                encoding="utf-8"
+            ) == '{"revision_number": 1}\n'
+            assert (remote_runtime / ".stop-request").read_text(encoding="utf-8") == "finish\n"
+            assert (remote_runtime / ".resume-request").read_text(encoding="utf-8") == "resume\n"
 
-    # Incremental multi-chunk delta (`initial=False`, `batch_complete=False`) defers control forwarding.
-    mirror.apply_delta_frame(
-        {
-            "type": "delta",
-            "batch_complete": False,
-            "updates": {"frontier_brief.md": encode_blob(b"# Frontier\n")},
-            "removed": [],
-        },
-        initial=False,
-    )
-    sent_commands: list[dict[str, object]] = []
-
-    async def record_command(payload) -> None:
-        sent_commands.append(dict(payload))
-
-    mirror.send_command = record_command  # type: ignore[method-assign]
-    write_private_text(WorkflowRunner.stop_request_path(mirror.mirror_directory), "finish\n")
-    await mirror.forward_local_controls()
-    assert sent_commands == []
-    assert WorkflowRunner.stop_request_path(mirror.mirror_directory).is_file()
-
-    # Completing the incremental batch unlocks revision + finish-stop + resume forwarding in order.
-    mirror.apply_delta_frame(
-        {"type": "delta", "batch_complete": True, "updates": {}, "removed": []},
-        initial=False,
-    )
-    rev_path = mirror.mirror_directory / "runtime" / "task" / "revision_1.json"
-    write_private_text(rev_path, '{"revision_number": 1}\n')
-    write_private_text(WorkflowRunner.resume_request_path(mirror.mirror_directory), "1\n")
-    await mirror.forward_local_controls()
-    cmds = [str(item["cmd"]) for item in sent_commands]
-    assert cmds == ["push_task_revision", "stop_request", "resume_request"]
-    assert sent_commands[1]["mode"] == "finish"
-    assert not WorkflowRunner.stop_request_path(mirror.mirror_directory).exists()
-    assert not WorkflowRunner.resume_request_path(mirror.mirror_directory).exists()
-
-
-async def is_terminal_stopped(session_name: str) -> bool:
-    """Return `True` once `forersi-terminal` reports no live server socket for `session_name`."""
-    return await terminal_attached_clients(session_name) is None
+            # Verify live incremental delta streaming from `remote_responder.py` to `mirror_directory`.
+            write_private_text(remote_session / "frontier_brief.md", "# Live Frontier\n")
+            while not (mirror.mirror_directory / "frontier_brief.md").is_file():
+                frame = await read_next_protocol_frame(
+                    mirror.process,
+                    ssh_target="gpu-host",
+                    timeout_seconds=10.0,
+                )
+                if frame.get("type") == "delta":
+                    mirror.apply_delta_frame(frame, initial=False)
+            assert (mirror.mirror_directory / "frontier_brief.md").read_text(
+                encoding="utf-8"
+            ) == "# Live Frontier\n"
+        finally:
+            await mirror.close()
 
 
 @pytest.mark.e2e
@@ -360,3 +366,27 @@ async def test_unlinked_terminal_server_socket_exits_cleanly(
     )
     assert not (state_dir / "session.json").exists()
     shutil.rmtree(state_dir, ignore_errors=True)
+
+
+async def is_terminal_stopped(session_name: str) -> bool:
+    """Return `True` once `forersi-terminal` reports no live server socket for `session_name`."""
+    return await terminal_attached_clients(session_name) is None
+
+
+@contextmanager
+def scoped_ssh_transport(ssh_shim: Path) -> Generator[None]:
+    """Point `RemoteSessionMirror` at a local Python stdio transport executing `remote_responder.py`."""
+    overrides = {
+        "FORERSI_SSH_COMMAND": f'"{sys.executable}" "{ssh_shim}"',
+        "FORERSI_SSH_PYTHON": sys.executable,
+    }
+    previous = {key: os.environ.get(key) for key in overrides}
+    os.environ.update(overrides)
+    try:
+        yield
+    finally:
+        for key, prior_val in previous.items():
+            if prior_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prior_val

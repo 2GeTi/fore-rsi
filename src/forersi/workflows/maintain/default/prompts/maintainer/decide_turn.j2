@@ -3,15 +3,16 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Stage 3: Cycle settlement (`mode={{ mode | default("evolve") }}`, `scope={{ scope | default("major_structural") }}`).
+Stage 3 (`SETTLE_TURN`): Cycle settlement (`mode={{ mode | default("evolve") }}`, `scope={{ scope | default("major_structural") }}`).
 - Active candidate: `{{ (active_candidate_id | default(none)) or "none" }}` | worktree: `{{ (active_worktree_path | default(none)) or "(none)" }}`
+- Completed slices: `{{ (completed_slice_ids | default([])) | join(", ") or "none" }}` | remaining: `{{ (remaining_slice_ids | default([])) | join(", ") or "none" }}`
 - Local verification passed: `{{ local_verification_passed | default(false) }}` | unresolved defects: `{{ (unresolved_defects | default([])) | length }}`
 - Optional review note path: `{{ review_path }}`
 {% if stop_conditions is defined and stop_conditions %}- Declared `stop_conditions`: `{{ stop_conditions | join("`, `") }}`
 {% endif %}
 
 Choose the action via `{{ tool }}`:
-- `promote_candidate`: hand `#candidate_id` to fresh zero-poisoning blind `Checker` (set `finalize_session=true` when this candidate completes the task).
+- `promote_candidate`: hand `#candidate_id` to fresh zero-poisoning blind `Checker` after re-reading `shared/operator_intent.md` and matched primary standards in full, reading complete post-edit target modules plus upstream callers/downstream consumers, complete rendered prompts, and full document chapters end to end beyond `git diff` (using `git diff` only to locate touched paths), verifying `<3s` real-data probe and runtime outputs, confirming zero ephemeral probes or newly added unit-test bloat remain in `tests/`, and explicitly stating in `analysis_summary`: (1) complete original user intent and unmet targets, (2) confirmed changes alongside any follow-up gaps, and (3) the governing principles applied plus firsthand full-module and raw-output evidence (set `finalize_session=true` when this candidate completes the task).
 - `continue_iteration`: keep iterating if defects or failing checks remain.
 - `retire_candidate`: archive patch and discard a falsified candidate worktree.
 - `finish`: conclude once a verified `mature` candidate already satisfies the task.

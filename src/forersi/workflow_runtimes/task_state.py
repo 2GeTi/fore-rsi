@@ -1,26 +1,66 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Lightweight read-only task budget and stop-latch readers shared by viewers and launchers."""
+"""Task budget, stop-latch, and session reference-landmark stores shared by runtimes and viewers.
+
+Owns lightweight JSON readers for `<session>/runtime/task/revision_<N>.json` and `stop.json`, plus
+the single-source reference landmark store `<session>/shared/reference_landmarks.json` that merges
+Coordinator-declared `reference_benchmarks` with primary-study calibrated external anchors.
+"""
+
+from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import math
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from forersi.config import WorkflowConfig
+from forersi.utils.paths import write_private_text
+
+if TYPE_CHECKING:
+    from forersi.workflow_runtimes.task import ReferenceBenchmark
 
 TASK_DIR_NAME = "task"
 TASK_STOP_FILENAME = "stop.json"
 TASK_ELAPSED_FILENAME = "elapsed.json"
+SHARED_SUBDIR_NAME = "shared"
+REFERENCE_LANDMARKS_FILENAME = "reference_landmarks.json"
+
+type MetricDirection = Literal["higher", "lower"]
+type ReferenceLandmarkKind = Literal[
+    "oss_floor",
+    "official_reference",
+    "leaderboard_target",
+    "theoretical_bound",
+]
+
+VALID_REFERENCE_LANDMARK_KINDS: frozenset[str] = frozenset(
+    {
+        "oss_floor",
+        "official_reference",
+        "leaderboard_target",
+        "theoretical_bound",
+    }
+)
+LEGACY_RANK_OR_MEDAL_RE = re.compile(
+    r"(?:\b\d+(?:st|nd|rd|th)\b|第\s*\d+\s*[名位]|前\s*\d+\s*[名线])",
+    re.IGNORECASE,
+)
 
 __all__ = [
+    "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
     "CostBudgetRemaining",
     "HarnessBudgetSpec",
+    "MetricDirection",
+    "ReferenceLandmark",
+    "ReferenceLandmarkKind",
     "TaskBudgets",
     "TaskStop",
     "compute_cost_budget_remaining",
@@ -32,17 +72,37 @@ __all__ = [
     "read_reference_landmarks",
     "read_task_budgets",
     "read_task_stop",
+    "write_discovered_landmarks",
 ]
 
 
-def normalize_budget_harness_key(raw_name: str) -> str:
-    """Normalize harness aliases (`agy` -> `antigravity`, `claude_code` -> `claude`)."""
-    cleaned = raw_name.strip().lower()
-    if cleaned == "agy":
-        return "antigravity"
-    if cleaned in ("claude_code", "claude-code"):
-        return "claude"
-    return cleaned
+@dataclass(frozen=True, slots=True)
+class ReferenceLandmark:
+    """Normalized external reference anchor on a `(condition, metric)` axis."""
+
+    condition: str
+    metric: str
+    label: str
+    value: float
+    unit: str = ""
+    direction: MetricDirection | None = None
+    kind: ReferenceLandmarkKind = "leaderboard_target"
+    source_ref: str = ""
+    reproducible_in_env: bool | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize this landmark into a plain JSON-compatible dictionary."""
+        return {
+            "condition": self.condition,
+            "metric": self.metric,
+            "label": self.label,
+            "value": self.value,
+            "unit": self.unit,
+            "direction": self.direction,
+            "kind": self.kind,
+            "source_ref": self.source_ref,
+            "reproducible_in_env": self.reproducible_in_env,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,58 +115,12 @@ class CostBudgetRemaining:
     partial: bool = False
 
 
-def compute_cost_budget_remaining(
-    budget_usd: float,
-    *,
-    used_tokens: int,
-    used_cost_usd: float,
-    has_cost: bool,
-    partial_cost: bool,
-) -> CostBudgetRemaining:
-    """Compute honest remaining USD budget (`None` when spent tokens have no priced cost yet)."""
-    if has_cost:
-        return CostBudgetRemaining(
-            budget_usd=budget_usd,
-            used_usd=used_cost_usd,
-            remaining_usd=max(0.0, budget_usd - used_cost_usd),
-            partial=partial_cost,
-        )
-    if used_tokens == 0:
-        return CostBudgetRemaining(
-            budget_usd=budget_usd,
-            used_usd=0.0,
-            remaining_usd=budget_usd,
-            partial=False,
-        )
-    return CostBudgetRemaining(budget_usd=budget_usd)
-
-
 @dataclass(frozen=True)
 class HarnessBudgetSpec:
     """Optional per-harness token and USD budget caps."""
 
     token_budget: int | None = None
     cost_budget: float | None = None
-
-
-def merge_harness_budget_spec(
-    existing: HarnessBudgetSpec | None,
-    incoming: HarnessBudgetSpec,
-) -> HarnessBudgetSpec:
-    """Combine colliding harness-alias caps conservatively by keeping the tighter non-null bound."""
-    if existing is None:
-        return incoming
-    token_budget = (
-        min(existing.token_budget, incoming.token_budget)
-        if existing.token_budget is not None and incoming.token_budget is not None
-        else (existing.token_budget if existing.token_budget is not None else incoming.token_budget)
-    )
-    cost_budget = (
-        min(existing.cost_budget, incoming.cost_budget)
-        if existing.cost_budget is not None and incoming.cost_budget is not None
-        else (existing.cost_budget if existing.cost_budget is not None else incoming.cost_budget)
-    )
-    return HarnessBudgetSpec(token_budget=token_budget, cost_budget=cost_budget)
 
 
 @dataclass(frozen=True)
@@ -142,6 +156,335 @@ class TaskStop:
     def is_budget_limit(self) -> bool:
         """Return whether this stop represents a resumable time, token, or cost budget cap."""
         return self.cause in ("deadline", "budget")
+
+
+# ------------------------------------------------------------------
+# Reference landmark single-source persistence and merged readers
+# ------------------------------------------------------------------
+
+
+def write_discovered_landmarks(
+    session_directory: Path,
+    discovered: Sequence[ReferenceBenchmark] = (),
+    superseded_labels: Sequence[str] = (),
+) -> Path:
+    """Atomically update `<session>/shared/reference_landmarks.json` with calibrated primary-study anchors.
+
+    Called by primary-study completion handlers (such as `complete_primary_study`) while holding
+    the session's primary-study write lock. Merges incoming `discovered` entries by
+    `(condition, metric, label)` over any earlier calibrated landmarks in the same session, unions
+    `superseded_labels` so uncalibrated draft labels from `revision_<N>.json` are filtered out, and
+    returns the persisted `<session>/shared/reference_landmarks.json` path.
+    """
+    resolved_session = session_directory.expanduser().resolve()
+    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
+    existing_landmarks, existing_superseded = read_discovered_landmarks_file(landmarks_path)
+
+    incoming_landmarks: list[ReferenceLandmark] = []
+    for raw_item in discovered:
+        converted = coerce_reference_landmark(raw_item)
+        if converted is not None:
+            incoming_landmarks.append(converted)
+
+    merged_superseded = set(existing_superseded)
+    for raw_label in superseded_labels:
+        if isinstance(raw_label, str) and (cleaned := raw_label.strip()):
+            merged_superseded.add(cleaned)
+
+    newly_declared_labels = {
+        key_variant
+        for lm in incoming_landmarks
+        for key_variant in (lm.label, f"{lm.condition}/{lm.label}")
+    }
+    merged_superseded.difference_update(newly_declared_labels)
+
+    merged_by_key: dict[tuple[str, str, str], ReferenceLandmark] = {}
+    for prior in existing_landmarks:
+        if not is_landmark_superseded(prior, merged_superseded):
+            merged_by_key[(prior.condition, prior.metric, prior.label)] = prior
+    for current in incoming_landmarks:
+        merged_by_key[(current.condition, current.metric, current.label)] = current
+
+    payload = {
+        "landmarks": [lm.to_dict() for lm in merged_by_key.values()],
+        "superseded_labels": sorted(merged_superseded),
+    }
+    write_private_text(
+        landmarks_path,
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+    )
+    return landmarks_path
+
+
+def read_reference_landmarks(
+    session_directory: Path,
+) -> tuple[ReferenceLandmark, ...]:
+    """Merge latest `TaskRevision` `reference_benchmarks` with `shared/reference_landmarks.json`.
+
+    Entries in `shared/reference_landmarks.json` override matching `(condition, metric, label)`
+    drafts from `runtime/task/revision_<N>.json`, and draft entries whose labels appear in
+    `superseded_labels` are excluded. Returns `()` when no external anchors exist.
+    """
+    resolved_session = session_directory.expanduser().resolve()
+    revision_payload = read_latest_task_revision(resolved_session)
+    revision_landmarks = (
+        parse_reference_landmarks(revision_payload) if revision_payload is not None else ()
+    )
+    shared_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
+    discovered_landmarks, superseded_labels = read_discovered_landmarks_file(shared_path)
+
+    if not revision_landmarks and not discovered_landmarks:
+        return ()
+
+    merged: dict[tuple[str, str, str], ReferenceLandmark] = {}
+    for rev_lm in revision_landmarks:
+        if not is_landmark_superseded(rev_lm, superseded_labels):
+            merged[(rev_lm.condition, rev_lm.metric, rev_lm.label)] = rev_lm
+    for disc_lm in discovered_landmarks:
+        merged[(disc_lm.condition, disc_lm.metric, disc_lm.label)] = disc_lm
+    return tuple(merged.values())
+
+
+def parse_reference_landmarks(
+    payload: Mapping[str, object],
+) -> tuple[ReferenceLandmark, ...]:
+    """Extract normalized `ReferenceLandmark` entries from a raw `revision_<N>.json` mapping."""
+    raw_list = payload.get("reference_benchmarks")
+    if not isinstance(raw_list, list):
+        return ()
+    out: list[ReferenceLandmark] = []
+    for entry in raw_list:
+        if isinstance(entry, Mapping) and (parsed := parse_landmark_mapping(entry)) is not None:
+            out.append(parsed)
+    return tuple(out)
+
+
+def read_discovered_landmarks_file(
+    landmarks_path: Path,
+) -> tuple[tuple[ReferenceLandmark, ...], frozenset[str]]:
+    """Read `(landmarks, superseded_labels)` from `shared/reference_landmarks.json` if present."""
+    if not landmarks_path.is_file():
+        return (), frozenset()
+    try:
+        raw = json.loads(landmarks_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return (), frozenset()
+
+    raw_entries: object
+    raw_superseded: object = ()
+    if isinstance(raw, list):
+        raw_entries = raw
+    elif isinstance(raw, Mapping):
+        raw_entries = raw.get("landmarks", ())
+        raw_superseded = raw.get("superseded_labels", ())
+    else:
+        return (), frozenset()
+
+    landmarks: list[ReferenceLandmark] = []
+    if isinstance(raw_entries, list):
+        for entry in raw_entries:
+            if isinstance(entry, Mapping) and (parsed := parse_landmark_mapping(entry)) is not None:
+                landmarks.append(parsed)
+
+    superseded: set[str] = set()
+    if isinstance(raw_superseded, list):
+        for item in raw_superseded:
+            if isinstance(item, str) and (cleaned := item.strip()):
+                superseded.add(cleaned)
+    return tuple(landmarks), frozenset(superseded)
+
+
+def coerce_reference_landmark(raw_item: object) -> ReferenceLandmark | None:
+    """Convert a `ReferenceBenchmark` model, `ReferenceLandmark`, or mapping into `ReferenceLandmark`."""
+    if isinstance(raw_item, ReferenceLandmark):
+        return raw_item
+    if isinstance(raw_item, Mapping):
+        return parse_landmark_mapping(raw_item)
+    dump_fn = getattr(raw_item, "model_dump", None)
+    if callable(dump_fn):
+        dumped = dump_fn()
+        if isinstance(dumped, Mapping):
+            return parse_landmark_mapping(dumped)
+    return None
+
+
+def parse_landmark_mapping(entry: Mapping[str, object]) -> ReferenceLandmark | None:
+    """Validate and normalize one raw JSON dictionary into a `ReferenceLandmark`."""
+    cond = entry.get("condition", "default")
+    metric = entry.get("metric")
+    label = entry.get("label")
+    val = entry.get("value")
+    if (
+        not isinstance(cond, str)
+        or not cond.strip()
+        or not isinstance(metric, str)
+        or not metric.strip()
+        or not isinstance(label, str)
+        or not label.strip()
+        or not isinstance(val, (int, float))
+        or isinstance(val, bool)
+        or not math.isfinite(float(val))
+    ):
+        return None
+
+    clean_label = label.strip()
+    raw_unit = entry.get("unit")
+    unit = raw_unit.strip() if isinstance(raw_unit, str) else ""
+
+    raw_dir = entry.get("direction")
+    direction: MetricDirection | None = (
+        cast("MetricDirection", raw_dir) if raw_dir in ("higher", "lower") else None
+    )
+
+    raw_kind = entry.get("kind")
+    if isinstance(raw_kind, str) and raw_kind in VALID_REFERENCE_LANDMARK_KINDS:
+        kind = cast("ReferenceLandmarkKind", raw_kind)
+    else:
+        kind = infer_legacy_landmark_kind(clean_label)
+
+    raw_source = entry.get("source_ref")
+    source_ref = raw_source.strip() if isinstance(raw_source, str) else ""
+
+    raw_repro = entry.get("reproducible_in_env")
+    reproducible_in_env = raw_repro if isinstance(raw_repro, bool) else None
+
+    return ReferenceLandmark(
+        condition=cond.strip(),
+        metric=metric.strip(),
+        label=clean_label,
+        value=float(val),
+        unit=unit,
+        direction=direction,
+        kind=kind,
+        source_ref=source_ref,
+        reproducible_in_env=reproducible_in_env,
+    )
+
+
+def infer_legacy_landmark_kind(label: str) -> ReferenceLandmarkKind:
+    """Classify pre-schema `reference_benchmarks` entries that lacked an explicit `kind` field."""
+    lower = label.lower()
+    if any(
+        token in lower
+        for token in (
+            "theoretical",
+            "roofline",
+            "upper bound",
+            "lower bound",
+            "shannon",
+            "carnot",
+            "理论",
+            "上界",
+            "下界",
+            "极限",
+        )
+    ):
+        return "theoretical_bound"
+    if any(token in lower for token in ("official", "starter", "golden", "官方")):
+        return "official_reference"
+    if (
+        any(
+            token in lower
+            for token in (
+                "record",
+                "leaderboard",
+                "sota",
+                "target",
+                "human",
+                "tas",
+                "medal",
+                "gold",
+                "silver",
+                "bronze",
+                "place",
+                "top ",
+                "1st",
+                "2nd",
+                "3rd",
+                "纪录",
+                "金牌",
+                "银牌",
+                "铜牌",
+                "奖牌",
+                "榜",
+                "目标",
+            )
+        )
+        or LEGACY_RANK_OR_MEDAL_RE.search(lower) is not None
+    ):
+        return "leaderboard_target"
+    return "oss_floor"
+
+
+def is_landmark_superseded(
+    landmark: ReferenceLandmark, superseded_labels: frozenset[str] | set[str]
+) -> bool:
+    """Return True when `landmark` matches a draft label explicitly superseded during primary study."""
+    return (
+        landmark.label in superseded_labels
+        or f"{landmark.condition}/{landmark.label}" in superseded_labels
+    )
+
+
+# ------------------------------------------------------------------
+# Task budget, revision, and stop-latch readers
+# ------------------------------------------------------------------
+
+
+def normalize_budget_harness_key(raw_name: str) -> str:
+    """Normalize harness aliases (`agy` -> `antigravity`, `claude_code` -> `claude`)."""
+    cleaned = raw_name.strip().lower()
+    if cleaned == "agy":
+        return "antigravity"
+    if cleaned in ("claude_code", "claude-code"):
+        return "claude"
+    return cleaned
+
+
+def compute_cost_budget_remaining(
+    budget_usd: float,
+    *,
+    used_tokens: int,
+    used_cost_usd: float,
+    has_cost: bool,
+    partial_cost: bool,
+) -> CostBudgetRemaining:
+    """Compute honest remaining USD budget (`None` when spent tokens have no priced cost yet)."""
+    if has_cost:
+        return CostBudgetRemaining(
+            budget_usd=budget_usd,
+            used_usd=used_cost_usd,
+            remaining_usd=max(0.0, budget_usd - used_cost_usd),
+            partial=partial_cost,
+        )
+    if used_tokens == 0:
+        return CostBudgetRemaining(
+            budget_usd=budget_usd,
+            used_usd=0.0,
+            remaining_usd=budget_usd,
+            partial=False,
+        )
+    return CostBudgetRemaining(budget_usd=budget_usd)
+
+
+def merge_harness_budget_spec(
+    existing: HarnessBudgetSpec | None,
+    incoming: HarnessBudgetSpec,
+) -> HarnessBudgetSpec:
+    """Combine colliding harness-alias caps conservatively by keeping the tighter non-null bound."""
+    if existing is None:
+        return incoming
+    token_budget = (
+        min(existing.token_budget, incoming.token_budget)
+        if existing.token_budget is not None and incoming.token_budget is not None
+        else (existing.token_budget if existing.token_budget is not None else incoming.token_budget)
+    )
+    cost_budget = (
+        min(existing.cost_budget, incoming.cost_budget)
+        if existing.cost_budget is not None and incoming.cost_budget is not None
+        else (existing.cost_budget if existing.cost_budget is not None else incoming.cost_budget)
+    )
+    return HarnessBudgetSpec(token_budget=token_budget, cost_budget=cost_budget)
 
 
 def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
@@ -206,35 +549,6 @@ def parse_task_budgets(payload: Mapping[str, object]) -> TaskBudgets:
     )
 
 
-def parse_reference_landmarks(
-    payload: Mapping[str, object],
-) -> tuple[tuple[str, str, str, float], ...]:
-    """Extract `(condition, metric, label, value)` external reference landmarks from `revision_<N>.json`."""
-    raw_list = payload.get("reference_benchmarks")
-    if not isinstance(raw_list, list):
-        return ()
-    out: list[tuple[str, str, str, float]] = []
-    for entry in raw_list:
-        if not isinstance(entry, Mapping):
-            continue
-        cond = entry.get("condition")
-        metric = entry.get("metric")
-        label = entry.get("label")
-        val = entry.get("value")
-        if (
-            isinstance(cond, str)
-            and cond.strip()
-            and isinstance(metric, str)
-            and metric.strip()
-            and isinstance(label, str)
-            and label.strip()
-            and isinstance(val, (int, float))
-            and not isinstance(val, bool)
-        ):
-            out.append((cond.strip(), metric.strip(), label.strip(), float(val)))
-    return tuple(out)
-
-
 def read_latest_task_revision(session_directory: Path) -> Mapping[str, object] | None:
     """Load the latest `<session>/runtime/task/revision_<N>.json` object, or `None` if absent."""
     task_dir = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME
@@ -250,14 +564,6 @@ def read_latest_task_revision(session_directory: Path) -> Mapping[str, object] |
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     return payload if isinstance(payload, Mapping) else None
-
-
-def read_reference_landmarks(
-    session_directory: Path,
-) -> tuple[tuple[str, str, str, float], ...]:
-    """Read `(condition, metric, label, value)` external landmarks from the latest task revision."""
-    payload = read_latest_task_revision(session_directory)
-    return parse_reference_landmarks(payload) if payload is not None else ()
 
 
 def read_task_budgets(session_directory: Path) -> TaskBudgets:

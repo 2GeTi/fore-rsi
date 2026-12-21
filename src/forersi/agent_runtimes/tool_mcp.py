@@ -218,14 +218,14 @@ def register_agent_tool(
             continue
         ann = parameter.annotation
         if isinstance(ann, str) and isinstance(tool_globals, dict):
-            with suppress(Exception):
+            with suppress(NameError, SyntaxError, TypeError, AttributeError):
                 ann = eval(ann, tool_globals)
         exposed_parameters.append(parameter.replace(annotation=ann))
         if ann is not public.empty:
             resolved_annotations[parameter.name] = ann
     return_ann = public.return_annotation
     if isinstance(return_ann, str) and isinstance(tool_globals, dict):
-        with suppress(Exception):
+        with suppress(NameError, SyntaxError, TypeError, AttributeError):
             return_ann = eval(return_ann, tool_globals)
     if return_ann is not public.empty:
         resolved_annotations["return"] = return_ann

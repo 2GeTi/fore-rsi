@@ -23,6 +23,7 @@ from forersi.reporting import (
     format_improvement_percent,
     relative_improvement_percent,
 )
+from forersi.reporting.chart_layout import localize_metric_identifier
 from forersi.workflow_runtimes.exploration_pool import format_seconds
 
 from .detail_widgets import (
@@ -48,10 +49,13 @@ from .i18n import (
     classify_measurement_gain,
     compact_metric_unit,
     localize_system_summary,
+    localize_workgroup_name,
     resolve_node_agent_role,
     resolve_node_display_color,
     resolve_node_role_model,
 )
+from .overview_tab import build_measurement_color_legend, format_subworkflow_progress_text
+from .subworkflow_sessions import NodeInnerSession
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
@@ -65,6 +69,10 @@ __all__ = [
 ]
 
 LONG_EXPERIMENT_RESULT_CHARS = 480
+INLINE_ADOPTION_HEADER_RE = re.compile(
+    r"^\*\*Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    flags=re.DOTALL,
+)
 
 
 def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> RenderableType:
@@ -142,9 +150,23 @@ def render_proposal_view(details: ProgressDetails, item: ExplorationItem) -> Ren
     # Section 3: Collapsible disclosures (`Design & iteration log`, `Experiment request`, `Commands`).
     disclosures: list[list[RenderableType]] = []
     if inline_record := extract_inline_record_markdown(details, item):
-        disclosures.append(render_collapsible_record(details, inline_record))
+        disclosures.append(
+            render_collapsible_markdown_section(
+                details,
+                title=app.tr("Design & iteration log"),
+                section_key="node:record",
+                markdown_text=inline_record,
+            )
+        )
     if item.experiment_spec:
-        disclosures.append(render_collapsible_spec(details, item.experiment_spec))
+        disclosures.append(
+            render_collapsible_markdown_section(
+                details,
+                title=app.tr("Experiment request"),
+                section_key="node:spec",
+                markdown_text=item.experiment_spec,
+            )
+        )
     if item.experiment_commands:
         disclosures.append(render_collapsible_commands(details, item.experiment_commands))
     append_disclosure_groups(parts, disclosures)
@@ -195,7 +217,14 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
             or item.experiment_result.count("\n") >= 10
         )
         if collapse_notes:
-            disclosures.append(render_collapsible_result(details, item.experiment_result))
+            disclosures.append(
+                render_collapsible_markdown_section(
+                    details,
+                    title=app.tr("Experiment details"),
+                    section_key="node:result",
+                    markdown_text=item.experiment_result,
+                )
+            )
         else:
             parts.append(Text(""))
             exp_heading, exp_expanded = details.collapsible_section_heading(
@@ -215,7 +244,14 @@ def render_experiments_view(details: ProgressDetails, item: ExplorationItem) -> 
     if item.experiment_commands:
         disclosures.append(render_collapsible_commands(details, item.experiment_commands))
     if item.experiment_spec:
-        disclosures.append(render_collapsible_spec(details, item.experiment_spec))
+        disclosures.append(
+            render_collapsible_markdown_section(
+                details,
+                title=app.tr("Experiment request"),
+                section_key="node:spec",
+                markdown_text=item.experiment_spec,
+            )
+        )
     append_disclosure_groups(parts, disclosures)
 
     return Group(*parts) if parts else Text(app.tr("No experiment result yet"), style="dim")
@@ -267,7 +303,7 @@ def render_node_header_block(
                 seen_participants.add((item.explorer_name, owner_role))
         elif item.workgroup_name:
             subtitle_parts.append(
-                f"{app.tr('Team')} {localize_workgroup(details, item.workgroup_name)}"
+                f"{app.tr('Team')} {localize_workgroup_name(item.workgroup_name, app.language)}"
             )
         if item.checker_name or checker_model:
             reviewer_role = resolve_node_agent_role(app, item.checker_name, None, "Checker")
@@ -371,8 +407,6 @@ def render_node_subworkflows_section(
     node_sessions: Sequence[object],
 ) -> list[RenderableType]:
     """Render the collapsible `Subworkflows` table on a node's `Proposal` page with 1-click drill-down."""
-    from .subworkflow_sessions import NodeInnerSession
-
     app = details.app
     typed_sessions = [s for s in node_sessions if isinstance(s, NodeInnerSession)]
     if not typed_sessions:
@@ -386,14 +420,6 @@ def render_node_subworkflows_section(
     if not expanded:
         return blocks
 
-    state_labels = {
-        "running": app.tr("Running"),
-        "stopped": app.tr("Paused"),
-        "paused": app.tr("Paused"),
-        "completed": app.tr("Completed"),
-        "failed": app.tr("Failed"),
-        "interrupted": app.tr("Interrupted"),
-    }
     grid = Table(
         box=None,
         pad_edge=False,
@@ -401,10 +427,8 @@ def render_node_subworkflows_section(
         padding=(0, 2),
         expand=False,
     )
-    grid.add_column(no_wrap=True)
-    grid.add_column(no_wrap=True)
-    grid.add_column(no_wrap=True)
-    grid.add_column(no_wrap=True)
+    for _ in range(4):
+        grid.add_column(no_wrap=True)
     for sess in typed_sessions:
         click_meta = {"@click": f"app.open_inner_session({sess.name!r}, {exploration_id!r})"}
         name_cell = Text("  ")
@@ -423,21 +447,14 @@ def render_node_subworkflows_section(
         wf_cell = Text(wf_label, style="dim")
 
         raw_st = "running" if sess.live else (sess.state or "completed")
-        progress_bits: list[str] = [state_labels.get(raw_st, raw_st)]
-        if sess.node_count > 0:
-            counts_text = (
-                app.tr("{total} nodes ({mature} mature)").format(
-                    total=sess.node_count,
-                    mature=sess.mature_count,
-                )
-                if sess.mature_count > 0
-                else app.tr("{total} nodes").format(total=sess.node_count)
-            )
-            progress_bits.append(counts_text)
-        if sess.knowledge_count > 0:
-            progress_bits.append(app.tr("{count} articles").format(count=sess.knowledge_count))
         prog_cell = Text(
-            " · ".join(progress_bits),
+            format_subworkflow_progress_text(
+                app.tr,
+                state=raw_st,
+                node_count=sess.node_count,
+                mature_count=sess.mature_count,
+                knowledge_count=sess.knowledge_count,
+            ),
             style=COLOR_SKY if sess.live else "dim",
         )
         open_cell = format_action_button(
@@ -507,7 +524,6 @@ def render_measurements(details: ProgressDetails, item: ExplorationItem) -> list
     )
     if not meas_expanded:
         return [meas_heading]
-    from .overview_tab import build_measurement_color_legend
 
     meas_bar = Table.grid(expand=True)
     meas_bar.add_column(no_wrap=True)
@@ -623,8 +639,6 @@ def format_measurement_metric_cell(
     is_zh: bool = False,
 ) -> Text:
     """Format clickable `<metric> (<short_unit>) ↑/↓` for one row of the `Measurements` table."""
-    from forersi.reporting.chart_layout import localize_metric_identifier
-
     arrow = "↑" if result.direction == "higher" else "↓"
     short_unit = compact_metric_unit(result.unit)
     disp_metric = localize_metric_identifier(result.metric, is_zh=is_zh)
@@ -764,62 +778,27 @@ def format_reference_comparison_cell(
     return Text.assemble(("0%", "dim"), (f" ({ref_str})", "dim"), no_wrap=True)
 
 
-def render_collapsible_record(details: ProgressDetails, record_md: str) -> list[RenderableType]:
-    """Render a clickable major-section toggle for the node's design & iteration log (`record.md`)."""
-    header, _ = details.collapsible_section_heading(
-        details.app.tr("Design & iteration log"),
-        section_key="node:record",
-        default_expanded=details.record_expanded,
-        action="app.toggle_record",
+def render_collapsible_markdown_section(
+    details: ProgressDetails,
+    *,
+    title: str,
+    section_key: str,
+    markdown_text: str,
+) -> list[RenderableType]:
+    """Render a clickable major-section toggle and guide-railed Markdown disclosure body."""
+    header, expanded = details.collapsible_section_heading(
+        title,
+        section_key=section_key,
+        default_expanded=False,
     )
-    return (
-        [
-            header,
-            DisclosureBody(
-                MaxWidthBlock(details.cached_markdown(record_md), max_width=PROSE_MAX_WIDTH)
-            ),
-        ]
-        if details.record_expanded
-        else [header]
-    )
-
-
-def render_collapsible_result(details: ProgressDetails, result_md: str) -> list[RenderableType]:
-    """Render a clickable major-section toggle for lengthy Markdown `experiment_result` notes."""
-    header, _ = details.collapsible_section_heading(
-        details.app.tr("Experiment details"),
-        section_key="node:result",
-        default_expanded=details.result_expanded,
-        action="app.toggle_experiment_result",
-    )
-    return (
-        [
-            header,
-            DisclosureBody(
-                MaxWidthBlock(details.cached_markdown(result_md), max_width=PROSE_MAX_WIDTH)
-            ),
-        ]
-        if details.result_expanded
-        else [header]
-    )
-
-
-def render_collapsible_spec(details: ProgressDetails, spec: str) -> list[RenderableType]:
-    """Render a clickable major-section toggle and optional guide-railed Markdown experiment spec."""
-    header, _ = details.collapsible_section_heading(
-        details.app.tr("Experiment request"),
-        section_key="node:spec",
-        default_expanded=details.spec_expanded,
-        action="app.toggle_spec",
-    )
-    return (
-        [
-            header,
-            DisclosureBody(MaxWidthBlock(details.cached_markdown(spec), max_width=PROSE_MAX_WIDTH)),
-        ]
-        if details.spec_expanded
-        else [header]
-    )
+    if not expanded:
+        return [header]
+    return [
+        header,
+        DisclosureBody(
+            MaxWidthBlock(details.cached_markdown(markdown_text), max_width=PROSE_MAX_WIDTH)
+        ),
+    ]
 
 
 def render_collapsible_commands(
@@ -827,14 +806,13 @@ def render_collapsible_commands(
     commands: list[str],
 ) -> list[RenderableType]:
     """Render a clickable major-section toggle and optional guide-railed shell command list."""
-    header, _ = details.collapsible_section_heading(
+    header, expanded = details.collapsible_section_heading(
         details.app.tr("Commands"),
         section_key="node:commands",
         subtitle=str(len(commands)),
-        default_expanded=details.commands_expanded,
-        action="app.toggle_commands",
+        default_expanded=False,
     )
-    if not details.commands_expanded:
+    if not expanded:
         return [header]
 
     cmd_text = Text()
@@ -859,14 +837,13 @@ def render_collapsible_controls(
 ) -> list[RenderableType]:
     """Render a clickable major-section toggle for measured parent control baselines."""
     total = sum(len(parents) for _, _, parents in control_entries)
-    header, _ = details.collapsible_section_heading(
+    header, expanded = details.collapsible_section_heading(
         details.app.tr("Parent controls"),
         section_key="node:controls",
         subtitle=str(total),
-        default_expanded=details.controls_expanded,
-        action="app.toggle_controls",
+        default_expanded=False,
     )
-    if not details.controls_expanded:
+    if not expanded:
         return [header]
 
     body = Text()
@@ -881,11 +858,6 @@ def render_collapsible_controls(
     return [header, DisclosureBody(MaxWidthBlock(body, max_width=PROSE_MAX_WIDTH))]
 
 
-def localize_workgroup(details: ProgressDetails, workgroup_name: str) -> str:
-    """Localize pool names (`探索池`, `审查池`, `实验池`, `巡检池`, `全局`) in Chinese mode."""
-    return details.app.team_graph.localize_group_badge(workgroup_name)
-
-
 def format_role_owner(role_label: str, agent_name: str | None, model_name: str) -> str:
     """Format `<Role> <agent> (<model>)` cleanly for node header attribution."""
     if agent_name and model_name:
@@ -895,12 +867,6 @@ def format_role_owner(role_label: str, agent_name: str | None, model_name: str) 
     return f"{role_label} {agent_name}"
 
 
-INLINE_ADOPTION_HEADER_RE = re.compile(
-    r"^\*\*Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
-    flags=re.DOTALL,
-)
-
-
 def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationItem) -> str:
     """Return cleaned `record.md` technical logic for inline display below `item.description`."""
     record_path = details.item_record_path(item)
@@ -908,11 +874,6 @@ def extract_inline_record_markdown(details: ProgressDetails, item: ExplorationIt
         return ""
     cached = details.file_cache.get(record_path)
     raw = cached[2] if cached is not None else ""
-    if not raw and record_path.is_file():
-        try:
-            raw = record_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
     cleaned = raw.lstrip("\ufeff").strip()
     if not cleaned:
         return ""

@@ -10,7 +10,6 @@ import os
 import subprocess
 import tempfile
 import threading
-from collections import deque
 from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -22,7 +21,6 @@ from uuid import uuid4
 from loguru import logger
 
 from forersi.utils.paths import remove_directory_tree, replace_path, write_private_bytes
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     ExplorationItem,
@@ -31,11 +29,13 @@ from forersi.workflow_runtimes.exploration_pool import (
 from forersi.workflow_runtimes.git_lineage import (
     acquire_session_lineage_lock,
     clone_git_workspace_from_bundle,
+    collect_existing_checkouts,
     commit_workspace_snapshot_ref,
     compute_refs_digest,
     ensure_session_snapshot_namespace,
     extract_namespace_from_snapshot_ref,
     fetch_git_snapshot_bundle_refs,
+    iter_lineage_ancestor_ids,
     iter_pool_git_repositories,
     iter_session_lineage_bundles,
     list_git_node_snapshot_refs,
@@ -63,6 +63,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     is_git_commit_ancestor,
     is_git_working_tree_dirty,
     is_populated_checkout_directory,
+    list_non_ignored_workspace_files,
     move_git_worktree,
     provision_workspace_checkout,
     provision_workspace_checkout_readonly,
@@ -71,6 +72,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     remove_provisioned_workspace,
     resolve_git_common_dir,
     resolve_git_head,
+    run_git,
     safe_regular_checkout_file,
     same_directory,
 )
@@ -82,7 +84,6 @@ __all__ = [
     "WorkspaceReplacement",
     "apply_archived_workspace_patch",
     "archive_retired_workspace",
-    "provision_workspace_from_parent",
     "reclaim_retired_workspaces",
     "resolve_live_item_checkout",
     "resolve_parent_checkout_source",
@@ -114,6 +115,19 @@ ACTIVE_SWITCH_TEMP_PATHS: set[Path] = set()
 LIVE_CHECKOUT_ACCESS_GUARD = threading.Lock()
 ACTIVE_CLONE_SOURCE_COUNTS: dict[Path, int] = {}
 RECLAIMING_CHECKOUT_PATHS: set[Path] = set()
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedPatchMetadata:
+    """Base provenance metadata parsed from comment headers in `workspace.patch`."""
+
+    base_git_head: str | None = None
+    base_parent_id: str | None = None
+    git_snapshot_ref: str | None = None
+    git_snapshot_commit: str | None = None
+    git_parent_ref: str | None = None
+    is_git_head_diff: bool = False
+    is_clean_checkout: bool = False
 
 
 # ------------------------------------------------------------------
@@ -228,11 +242,7 @@ def provision_workspace_from_parent(
     overwrite_non_empty: bool = False,
     read_only_source: bool = False,
 ) -> bool:
-    """Materialize `dest_workspace` from `parent_id`'s live checkout, Git snapshot ref, or `workspace.patch`.
-
-    When `read_only_source=True` (used by `--reference` adoption and read-only `sidecar-checker`),
-    materializes a standalone Git checkout without mutating `pool`'s session or `.git` directories.
-    """
+    """Materialize `dest_workspace` from `parent_id`'s live checkout, Git snapshot ref, or `workspace.patch`."""
     if dest_workspace.is_symlink():
         return False
     resolved_dest = dest_workspace.resolve()
@@ -326,6 +336,29 @@ def provision_workspace_from_parent(
     return False
 
 
+def resolve_live_item_checkout(
+    pool: ExplorationPool,
+    item_id: str,
+    *,
+    exclude_workspace: Path | None = None,
+) -> Path | None:
+    """Return `item_id`'s live populated checkout path (excluding `exclude_workspace`), or `None`."""
+    try:
+        item = pool.get(item_id)
+    except (FileNotFoundError, KeyError):
+        return None
+    if not is_populated_checkout_directory(item.code_workspace_path):
+        return None
+    assert item.code_workspace_path is not None
+    with suppress(OSError):
+        resolved = Path(item.code_workspace_path).resolve()
+        if is_checkout_reclaiming(resolved):
+            return None
+        if exclude_workspace is None or not same_directory(resolved, exclude_workspace.resolve()):
+            return resolved
+    return None
+
+
 def resolve_parent_checkout_source(
     pool: ExplorationPool,
     parent_id: str,
@@ -417,33 +450,18 @@ def resolve_parent_checkout_source(
     if patch_metadata.base_parent_id is not None:
         return match_patch_base(patch_metadata.base_parent_id)
 
-    initial_ancestors = list(
-        dict.fromkeys(
-            [
-                *(
-                    [parent_item.provisioned_from_parent_id]
-                    if parent_item.provisioned_from_parent_id
-                    else []
-                ),
-                *parent_item.parent_exploration_ids,
-            ]
-        )
-    )
-    queue: deque[str] = deque(initial_ancestors)
-    visited: set[str] = {parent_id}
-    while queue:
-        ancestor_id = queue.popleft()
-        if ancestor_id in visited:
-            continue
-        visited.add(ancestor_id)
+    def lookup_parents(aid: str) -> Sequence[str]:
+        with suppress(FileNotFoundError, KeyError):
+            return pool.get(aid).parent_exploration_ids
+        return ()
+
+    initial_ancestors = [
+        *([parent_item.provisioned_from_parent_id] if parent_item.provisioned_from_parent_id else []),
+        *parent_item.parent_exploration_ids,
+    ]
+    for ancestor_id in iter_lineage_ancestor_ids(parent_id, initial_ancestors, lookup_parents):
         if matched := match_patch_base(ancestor_id):
             return matched
-        with suppress(FileNotFoundError, KeyError):
-            for next_ancestor_id in pool.get(ancestor_id).parent_exploration_ids:
-                if next_ancestor_id not in visited:
-                    queue.append(next_ancestor_id)
-    if BASELINE_ID not in visited and (matched := match_patch_base(BASELINE_ID)):
-        return matched
     return None
 
 
@@ -690,7 +708,13 @@ def archive_retired_workspace(
             diff_blocks.extend(dir_diffs)
             untracked_rel_paths.extend(added_paths)
         elif not (checkout_root / ".git").exists():
-            untracked_rel_paths.extend(list_workspace_relative_paths(checkout_root))
+            untracked_rel_paths.extend(
+                list_non_ignored_workspace_files(
+                    checkout_root,
+                    skipped_dirs=SKIPPED_ARCHIVE_DIRS,
+                    ignored_suffixes=IGNORED_MANIFEST_SUFFIXES,
+                )
+            )
 
         assemble_and_write_patch(
             checkout_root,
@@ -765,49 +789,39 @@ def apply_archived_workspace_patch(
         commit_dirty_git_checkout(resolved, commit_message)
 
 
+def run_archived_patch(
+    checkout: Path,
+    diff_body: bytes,
+    *,
+    check_only: bool = False,
+) -> subprocess.CompletedProcess[bytes]:
+    """Check or replay raw diff bytes, independent of the host's checkout newline defaults."""
+    env = None
+    if not (checkout / ".git").exists():
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(checkout.parent.resolve())}
+    arguments = ["apply", "--whitespace=nowarn"]
+    if check_only:
+        arguments.append("--check")
+    timeout = 15 if check_only else 30
+
+    def apply(autocrlf: str) -> subprocess.CompletedProcess[bytes]:
+        return run_git(
+            checkout,
+            [*arguments, "-"],
+            git_flags=("-c", f"core.autocrlf={autocrlf}"),
+            input_bytes=diff_body,
+            env=env,
+            timeout=timeout,
+            binary=True,
+        )
+
+    result = apply("false")
+    return result if result.returncode == 0 else apply("input")
+
+
 # ------------------------------------------------------------------
 # Reclamation planning, execution, locking, and orphan cleanup helpers
 # ------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class ArchivedPatchMetadata:
-    """Base provenance metadata parsed from comment headers in `workspace.patch`."""
-
-    base_git_head: str | None = None
-    base_parent_id: str | None = None
-    git_snapshot_ref: str | None = None
-    git_snapshot_commit: str | None = None
-    git_parent_ref: str | None = None
-    is_git_head_diff: bool = False
-    is_clean_checkout: bool = False
-
-
-def collect_existing_checkouts(
-    items: Sequence[ExplorationItem],
-) -> tuple[dict[str, Path], dict[str, Path]]:
-    """Map live on-disk `exploration_id`s to resolved directories and durable Git `common_dir`s."""
-    existing_checkout_by_id: dict[str, Path] = {}
-    git_common_by_id: dict[str, Path] = {}
-    for item in items:
-        if item.exploration_id is None or not item.code_workspace_path:
-            continue
-        raw_path = Path(item.code_workspace_path)
-        if raw_path.is_symlink() or not raw_path.is_dir():
-            continue
-        resolved = raw_path.resolve()
-        existing_checkout_by_id[item.exploration_id] = resolved
-        if (resolved / ".git").exists():
-            common_dir = resolve_git_common_dir(resolved)
-            if common_dir is not None and (
-                item.exploration_id == BASELINE_ID
-                or (
-                    not same_directory(common_dir, resolved)
-                    and not inside_directory(common_dir, resolved)
-                )
-            ):
-                git_common_by_id[item.exploration_id] = common_dir
-    return existing_checkout_by_id, git_common_by_id
 
 
 def compute_reclaim_protection_sets(
@@ -1177,7 +1191,6 @@ def execute_reclaim_targets(
             if verified_sha != snapshot_sha or common_dir in failed_bundle_common_dirs:
                 if is_mature_target:
                     continue
-                snapshot_record = None
             else:
                 for member in group_items:
                     if member.exploration_id is None:
@@ -1385,29 +1398,6 @@ def prune_affected_git_repositories(
         shared_cache.prune_worktrees()
 
 
-def resolve_live_item_checkout(
-    pool: ExplorationPool,
-    item_id: str,
-    *,
-    exclude_workspace: Path | None = None,
-) -> Path | None:
-    """Return `item_id`'s live populated checkout path (excluding `exclude_workspace`), or `None`."""
-    try:
-        item = pool.get(item_id)
-    except (FileNotFoundError, KeyError):
-        return None
-    if not is_populated_checkout_directory(item.code_workspace_path):
-        return None
-    assert item.code_workspace_path is not None
-    with suppress(OSError):
-        resolved = Path(item.code_workspace_path).resolve()
-        if is_checkout_reclaiming(resolved):
-            return None
-        if exclude_workspace is None or not same_directory(resolved, exclude_workspace.resolve()):
-            return resolved
-    return None
-
-
 # ------------------------------------------------------------------
 # Diff generation, snapshot checkout, and patch metadata helpers
 # ------------------------------------------------------------------
@@ -1453,80 +1443,39 @@ def write_git_snapshot_patch_file(
         header_lines.append(f"# base-git-parent-id: {base_parent_id}")
 
     diff_blocks: list[bytes] = []
-    truncated_early = False
     if diff_base_commit is not None:
-        name_status_proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.quotepath=false",
-                "-C",
-                str(common_dir),
-                "diff",
-                "--name-status",
-                diff_base_commit,
-                snapshot_sha,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        name_status_proc = run_git(
+            common_dir,
+            ["diff", "--name-status", diff_base_commit, snapshot_sha],
+            git_flags=("-c", "core.quotepath=false"),
             timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
-        diff_proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.quotepath=false",
-                "-c",
-                "core.autocrlf=false",
-                "-C",
-                str(common_dir),
-                "diff",
-                "--no-ext-diff",
-                diff_base_commit,
-                snapshot_sha,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
+        diff_proc = run_git(
+            common_dir,
+            ["diff", "--no-ext-diff", diff_base_commit, snapshot_sha],
+            git_flags=("-c", "core.quotepath=false", "-c", "core.autocrlf=false"),
             timeout=30,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
+            binary=True,
         )
         name_status_text = name_status_proc.stdout.strip()
         if name_status_text:
             header_lines.append(f"# git diff --name-status\n{name_status_text}")
         elif diff_proc.returncode == 0 and not diff_proc.stdout.strip():
             header_lines.append("# clean-checkout: true")
-
-        header = ("\n".join(header_lines) + "\n").encode("utf-8")
-        truncation_marker = b"\n# [truncated]\n"
-        reserved_bytes = 1 + len(truncation_marker)
-        budget_bytes = len(header)
         if diff_proc.returncode == 0 and diff_proc.stdout:
-            for file_patch in split_git_diff_blocks(diff_proc.stdout):
-                if is_binary_git_diff_block(file_patch):
-                    continue
-                if budget_bytes + len(file_patch) + reserved_bytes > MAX_ARCHIVED_DIFF_BYTES:
-                    truncated_early = True
-                    continue
-                diff_blocks.append(file_patch)
-                budget_bytes += len(file_patch)
-    else:
-        header = ("\n".join(header_lines) + "\n").encode("utf-8")
-        truncation_marker = b"\n# [truncated]\n"
+            diff_blocks = [
+                block
+                for block in split_git_diff_blocks(diff_proc.stdout)
+                if not is_binary_git_diff_block(block)
+            ]
 
-    combined = (header + b"\n" + b"".join(diff_blocks)) if diff_blocks else header
-    if len(combined) > MAX_ARCHIVED_DIFF_BYTES:
-        limit = MAX_ARCHIVED_DIFF_BYTES - len(truncation_marker)
-        combined = combined[:limit].decode("utf-8", errors="ignore").encode("utf-8")
-        truncated_early = True
-    if truncated_early:
-        combined = combined.rstrip(b"\n") + truncation_marker
-    write_private_bytes(patch_file, combined)
+    assemble_and_write_patch(
+        checkout_root,
+        patch_file,
+        status_header="\n".join(header_lines) + "\n",
+        diff_blocks=diff_blocks,
+        untracked_rel_paths=(),
+    )
 
 
 def collect_git_fallback_diff(
@@ -1565,66 +1514,36 @@ def collect_git_fallback_diff(
         use_unborn_git_listing = True
 
     if use_unborn_git_listing:
-        untracked_rel_paths.extend(list_workspace_relative_paths(checkout_root))
+        untracked_rel_paths.extend(
+            list_non_ignored_workspace_files(
+                checkout_root,
+                skipped_dirs=SKIPPED_ARCHIVE_DIRS,
+                ignored_suffixes=IGNORED_MANIFEST_SUFFIXES,
+            )
+        )
         return status_header, diff_blocks, untracked_rel_paths, use_parent_dir_diff
     if use_parent_dir_diff:
         return status_header, diff_blocks, untracked_rel_paths, True
 
     diff_target = diff_base_head or "HEAD"
-    status_proc = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.quotepath=false",
-            "-C",
-            str(checkout_root),
-            "status",
-            "--short",
-            "--untracked-files=all",
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+    status_proc = run_git(
+        checkout_root,
+        ["status", "--short", "--untracked-files=all"],
+        git_flags=("-c", "core.quotepath=false"),
         timeout=10,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
     )
-    diff_proc = subprocess.run(
-        [
-            "git",
-            "-c",
-            "core.quotepath=false",
-            "-C",
-            str(checkout_root),
-            "-c",
-            "core.autocrlf=false",
-            "diff",
-            diff_target,
-            "--no-ext-diff",
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
+    diff_proc = run_git(
+        checkout_root,
+        ["diff", diff_target, "--no-ext-diff"],
+        git_flags=("-c", "core.quotepath=false", "-c", "core.autocrlf=false"),
         timeout=10,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
+        binary=True,
     )
-    ls_proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(checkout_root),
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
+    ls_proc = run_git(
+        checkout_root,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
         timeout=10,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
+        binary=True,
     )
     if diff_proc.stdout:
         diff_blocks.extend(split_git_diff_blocks(diff_proc.stdout))
@@ -1667,25 +1586,11 @@ def build_git_fallback_status_header(
     """Format provenance and status comment lines for a non-snapshot Git `workspace.patch`."""
     committed_status = ""
     if diff_base_head is not None and current_head is not None and diff_base_head != current_head:
-        name_status_proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.quotepath=false",
-                "-C",
-                str(checkout_root),
-                "diff",
-                "--name-status",
-                diff_base_head,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        name_status_proc = run_git(
+            checkout_root,
+            ["diff", "--name-status", diff_base_head],
+            git_flags=("-c", "core.quotepath=false"),
             timeout=10,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         committed_status = name_status_proc.stdout.strip()
 
@@ -1725,8 +1630,20 @@ def collect_directory_fallback_diff(
     checkout_is_populated: bool,
 ) -> tuple[str, list[bytes], list[str]]:
     """Collect directory-to-directory unified diffs for non-Git or cross-repo checkouts."""
-    base_files = set(list_workspace_relative_paths(valid_base_checkout))
-    current_files = set(list_workspace_relative_paths(checkout_root))
+    base_files = set(
+        list_non_ignored_workspace_files(
+            valid_base_checkout,
+            skipped_dirs=SKIPPED_ARCHIVE_DIRS,
+            ignored_suffixes=IGNORED_MANIFEST_SUFFIXES,
+        )
+    )
+    current_files = set(
+        list_non_ignored_workspace_files(
+            checkout_root,
+            skipped_dirs=SKIPPED_ARCHIVE_DIRS,
+            ignored_suffixes=IGNORED_MANIFEST_SUFFIXES,
+        )
+    )
     status_lines: list[str] = []
     parent_diffs: list[bytes] = []
     added_paths: list[str] = []
@@ -1859,24 +1776,14 @@ def checkout_git_snapshot_in_place(checkout: Path, commit_or_ref: str) -> bool:
     if resolved_sha is None:
         return False
     with suppress(OSError, subprocess.SubprocessError):
-        proc = subprocess.run(
-            ["git", "-C", str(checkout), "checkout", "--detach", "--force", "-q", resolved_sha],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
+        proc = run_git(
+            checkout,
+            ["checkout", "--detach", "--force", "-q", resolved_sha],
             timeout=30,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         if proc.returncode != 0:
             return False
-        subprocess.run(
-            ["git", "-C", str(checkout), "clean", "-fd"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        run_git(checkout, ["clean", "-fd"], timeout=15)
         restore_snapshot_base_head(checkout, resolved_sha)
         return True
     return False
@@ -1891,35 +1798,18 @@ def resolve_reclaim_base_checkout(
     reclaiming_paths: Collection[Path] = (),
 ) -> tuple[Path | None, str | None]:
     """Return `(base_checkout, base_parent_id)` for archiving a retired Git or plain workspace."""
-    initial_ancestors = list(
-        dict.fromkeys(
-            [
-                *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else []),
-                *item.parent_exploration_ids,
-            ]
-        )
+
+    def item_parents(node: ExplorationItem) -> list[str]:
+        return [
+            *([node.provisioned_from_parent_id] if node.provisioned_from_parent_id else []),
+            *node.parent_exploration_ids,
+        ]
+
+    ordered_ancestor_ids = iter_lineage_ancestor_ids(
+        item.exploration_id,
+        item_parents(item),
+        lambda aid: item_parents(anc) if (anc := items_by_id.get(aid)) is not None else (),
     )
-    queue: deque[str] = deque(initial_ancestors)
-    visited: set[str] = {item.exploration_id} if item.exploration_id is not None else set()
-    ordered_ancestor_ids: list[str] = []
-    while queue:
-        ancestor_id = queue.popleft()
-        if ancestor_id in visited:
-            continue
-        visited.add(ancestor_id)
-        ordered_ancestor_ids.append(ancestor_id)
-        ancestor_item = items_by_id.get(ancestor_id)
-        if ancestor_item is not None:
-            if (
-                ancestor_item.provisioned_from_parent_id
-                and ancestor_item.provisioned_from_parent_id not in visited
-            ):
-                queue.append(ancestor_item.provisioned_from_parent_id)
-            for next_parent_id in ancestor_item.parent_exploration_ids:
-                if next_parent_id not in visited:
-                    queue.append(next_parent_id)
-    if BASELINE_ID not in visited:
-        ordered_ancestor_ids.append(BASELINE_ID)
 
     checkout_has_git = (resolved_checkout / ".git").exists()
     current_head = resolve_git_head(resolved_checkout) if checkout_has_git else None
@@ -2010,23 +1900,10 @@ def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: bytes) -> bool:
     temp_worktree = Path(tempfile.mkdtemp(prefix="forersi-patch-check-"))
     try:
         with acquire_git_worktree_lock(common_dir):
-            add_proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(repo_checkout),
-                    "worktree",
-                    "add",
-                    "--detach",
-                    "--force",
-                    str(temp_worktree),
-                    "HEAD",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            add_proc = run_git(
+                repo_checkout,
+                ["worktree", "add", "--detach", "--force", str(temp_worktree), "HEAD"],
                 timeout=15,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
         if add_proc.returncode != 0:
             return False
@@ -2038,53 +1915,10 @@ def can_apply_patch_to_git_head(repo_checkout: Path, diff_body: bytes) -> bool:
         remove_provisioned_workspace(temp_worktree, repo_checkout)
 
 
-def run_archived_patch(
-    checkout: Path,
-    diff_body: bytes,
-    *,
-    check_only: bool = False,
-) -> subprocess.CompletedProcess[bytes]:
-    """Check or replay raw diff bytes, independent of the host's checkout newline defaults."""
-    env = None
-    if not (checkout / ".git").exists():
-        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(checkout.parent.resolve())}
-    arguments = ["apply", "--whitespace=nowarn"]
-    if check_only:
-        arguments.append("--check")
-
-    def apply(autocrlf: str) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(
-            ["git", "-C", str(checkout), "-c", f"core.autocrlf={autocrlf}", *arguments, "-"],
-            input=diff_body,
-            capture_output=True,
-            env=env,
-            timeout=15 if check_only else 30,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-
-    result = apply("false")
-    return result if result.returncode == 0 else apply("input")
-
-
 def reset_git_checkout_to_head(checkout: Path) -> None:
     """Reset tracked edits and remove untracked files on a freshly cloned Git `checkout`."""
-    subprocess.run(
-        ["git", "-C", str(checkout), "checkout", "--", "."],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=15,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
-    subprocess.run(
-        ["git", "-C", str(checkout), "clean", "-fd"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=15,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
+    run_git(checkout, ["checkout", "--", "."], timeout=15)
+    run_git(checkout, ["clean", "-fd"], timeout=15)
 
 
 def read_archived_patch_metadata(patch_file: Path) -> ArchivedPatchMetadata:
@@ -2158,82 +1992,6 @@ def extract_archived_patch_diff(patch_file: Path) -> bytes | None:
             return None
         raw = raw[diff_start + 1 :]
     return raw if raw.endswith(b"\n") else raw + b"\n"
-
-
-# ------------------------------------------------------------------
-# Unified diff formatting and workspace file listing helpers
-# ------------------------------------------------------------------
-
-
-def list_workspace_relative_paths(root: Path, *, max_files: int | None = None) -> list[str]:
-    """Return sorted non-symlink relative POSIX file paths under `root`, honoring `.gitignore`."""
-    if (root / ".git").exists():
-        with suppress(OSError, subprocess.SubprocessError):
-            listed_process = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(root),
-                    "ls-files",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "-z",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
-            if listed_process.returncode == 0:
-                git_paths: list[str] = []
-                seen_relative_paths: set[str] = set()
-                for raw_entry in listed_process.stdout.split(b"\x00"):
-                    if not raw_entry:
-                        continue
-                    relative_path = raw_entry.decode("utf-8", errors="surrogateescape").replace(
-                        "\\", "/"
-                    )
-                    if relative_path in seen_relative_paths or is_ignored_workspace_rel_path(
-                        relative_path
-                    ):
-                        continue
-                    candidate_path = root / relative_path
-                    if candidate_path.is_symlink() or not candidate_path.is_file():
-                        continue
-                    seen_relative_paths.add(relative_path)
-                    git_paths.append(relative_path)
-                git_paths.sort()
-                return git_paths[:max_files] if max_files is not None else git_paths
-
-    rel_paths: list[str] = []
-    with suppress(OSError):
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            current_dir = Path(dirpath)
-            dirnames[:] = sorted(
-                name
-                for name in dirnames
-                if name not in SKIPPED_ARCHIVE_DIRS and not (current_dir / name).is_symlink()
-            )
-            for filename in sorted(filenames):
-                if max_files is not None and len(rel_paths) >= max_files:
-                    return rel_paths
-                candidate_path = current_dir / filename
-                if candidate_path.is_symlink():
-                    continue
-                rel = candidate_path.relative_to(root).as_posix()
-                if not is_ignored_workspace_rel_path(rel):
-                    rel_paths.append(rel)
-    return rel_paths
-
-
-def is_ignored_workspace_rel_path(rel_str: str) -> bool:
-    """Return True if `rel_str` is empty, unsafe, cached/compiled artifact noise, or inside `.git`."""
-    if not rel_str or rel_str.endswith(IGNORED_MANIFEST_SUFFIXES):
-        return True
-    parts = rel_str.split("/")
-    return any(part in ("", ".", "..") or part in SKIPPED_ARCHIVE_DIRS for part in parts)
 
 
 def read_utf8_archive_file(root: Path, rel_str: str) -> tuple[str, bool] | None:

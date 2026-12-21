@@ -34,6 +34,7 @@ from forersi.workflow_runtimes.agent_scheduler import (
     infer_model_family,
 )
 from forersi.workflow_runtimes.base_agent import (
+    TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
     AgentState,
     AgentTransientTurnError,
@@ -56,8 +57,14 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     TaskPoolWorkflow,
     commit_coordinator_task_submission,
     record_operator_intent,
+    resolve_coordinator_task_submission,
 )
-from forersi.workflow_runtimes.turn1_briefing import HandoffSection
+from forersi.workflow_runtimes.turn1_briefing import (
+    HandoffSection,
+    Turn1Briefing,
+    should_rotate_conversation,
+    write_pending_turn1_briefing,
+)
 from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
@@ -702,27 +709,73 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         agent: BaseAgent | None,
         *,
         next_reasons: Sequence[str] = (),
+        allow_active_worktree_relay: bool = False,
+        force_relay: bool = False,
+        relay_reason: str = "",
+        relay_briefing: Turn1Briefing | None = None,
     ) -> bool:
-        """Rotate `agent` at a settled cycle boundary when no rework or mid-candidate state is open."""
+        """Rotate `agent` at a settled cycle boundary or clean active-worktree slice relay."""
         if (
             agent is None
             or self.shutting_down
-            or self.checkpoint.pending_cycle_state
             or bool(self.checkpoint.pending_feedback)
-            or any(reason.startswith(("checker_", "continue_")) for reason in next_reasons)
-            or any(nid != BASELINE_ID for nid in agent.active_usage_node_ids() if nid)
+            or any(reason.startswith("checker_") for reason in next_reasons)
         ):
             return False
-        if self.has_owned_exploration_pool():
-            with suppress(OSError, ValueError):
-                if any(
-                    item.exploration_id
-                    and item.exploration_id != BASELINE_ID
-                    and item.status in ACTIVE_EXPLORATION_STATUSES
-                    for item in self.exploration_pool.list()
-                ):
-                    return False
-        return await agent.rotate_conversation_if_needed()
+        if not allow_active_worktree_relay:
+            if (
+                self.checkpoint.pending_cycle_state
+                or any(reason.startswith("continue_") for reason in next_reasons)
+                or any(nid != BASELINE_ID for nid in agent.active_usage_node_ids() if nid)
+            ):
+                return False
+            if self.has_owned_exploration_pool():
+                with suppress(OSError, ValueError):
+                    if any(
+                        item.exploration_id
+                        and item.exploration_id != BASELINE_ID
+                        and item.status in ACTIVE_EXPLORATION_STATUSES
+                        for item in self.exploration_pool.list()
+                    ):
+                        return False
+        effective_reason = relay_reason
+        if not force_relay:
+            if (
+                agent.last_observed_prompt_tokens == 0
+                and agent.observed_compaction_events == 0
+                and agent.observed_call_count == 0
+                and agent.agent_runtime.has_saved_conversation()
+            ):
+                self.hydrate_member_prompt_trace(agent)
+            detected_reason = should_rotate_conversation(
+                compaction_events=agent.observed_compaction_events,
+                latest_prompt_tokens=agent.last_observed_prompt_tokens,
+                auto_compact_tokens=agent.agent_runtime.effective_auto_compact_tokens(),
+                call_count=agent.observed_call_count,
+            )
+            if detected_reason is None:
+                return False
+            effective_reason = effective_reason or detected_reason
+            if relay_briefing is None:
+                return await agent.rotate_conversation_if_needed()
+
+        reset_ok = False
+        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+            reset_ok = await agent.reset_conversation()
+        if not reset_ok and (force_relay and not agent.agent_runtime.has_saved_conversation()):
+            reset_ok = True
+        if not reset_ok:
+            return False
+        write_pending_turn1_briefing(
+            self.workflow_runtime_directory,
+            agent.get_full_name(),
+            kind="boundary",
+            reason=effective_reason or f"compactions={agent.observed_compaction_events}",
+            role=agent.role_name,
+            planned=True,
+            briefing=relay_briefing,
+        )
+        return True
 
     async def activate_from_coordinator(self) -> None:
         """Transition out of `standby` (when needed), restore quotas, and wake `wait_until_active`."""
@@ -1107,6 +1160,7 @@ class ResumableCycleSession:
         retry_prompt: str,
         validate: Callable[[ModelT], ModelT] | None = None,
         on_restored: Callable[[ModelT], ModelT | None] | None = None,
+        prompt_tail_builder: Callable[[str], str] | None = None,
     ) -> ModelT:
         """Restore `cache_key` from `saved_cycle` if valid, or execute `agent.ask` and checkpoint it."""
         if cache_key is not None:
@@ -1133,6 +1187,8 @@ class ResumableCycleSession:
                     )
         rendered_step = self.workflow.render_role_prompt(template, dict(context))
         prompt = self.prefix_user_header_once(rendered_step)
+        if prompt_tail_builder is not None:
+            prompt = prompt_tail_builder(prompt)
         result = await self.agent.ask(
             prompt,
             model_cls,
@@ -1281,13 +1337,19 @@ def save_pool_checkpoint(session_directory: Path, checkpoint: BaseModel) -> None
 
 
 async def submit_lead_checker_task(
-    task_submission: TaskSubmission,
+    task_submission: TaskSubmission | None,
+    submission_file: str | None = None,
     *,
     workflow: LeadCheckerPoolWorkflow[Any],
     role_guidance: str,
 ) -> dict[str, int]:
     """Validate 3-role `Coordinator` + `Lead` + `Checker` allocations and publish `task_submission`."""
-    roles = task_submission.agent_team.roles
+    resolved_submission = resolve_coordinator_task_submission(
+        task_submission,
+        submission_file,
+        session_directory=workflow.session_directory,
+    )
+    roles = resolved_submission.agent_team.roles
     coordinator_role = workflow.coordinator_role_cls.role_name
     lead_role = workflow.lead_role_cls.role_name
     checker_role = workflow.checker_role_cls.role_name
@@ -1334,7 +1396,7 @@ async def submit_lead_checker_task(
     had_prior_task = workflow.task.current_task is not None
     _, revision = await commit_coordinator_task_submission(
         workflow,
-        task_submission,
+        resolved_submission,
         effective_roles,
     )
     await workflow.activate_from_coordinator()

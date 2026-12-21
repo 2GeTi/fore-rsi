@@ -169,27 +169,6 @@ def load_claude_context_settings(
     return merged_settings, effective_env, oauth_account
 
 
-def claude_1m_entitlements(
-    effective_env: dict[str, str],
-    oauth_account: dict[str, Any],
-) -> tuple[bool, bool]:
-    """Return `(full_1m_access, opus_4_6_included)` for active Claude Code credentials."""
-    full_1m_access = bool(
-        effective_env.get("ANTHROPIC_API_KEY")
-        or effective_env.get("ANTHROPIC_AUTH_TOKEN")
-        or effective_env.get("ANTHROPIC_BASE_URL")
-        or effective_env.get("CLAUDE_CODE_USE_BEDROCK", "").strip().lower() in TRUTHY_VALUES
-        or effective_env.get("CLAUDE_CODE_USE_VERTEX", "").strip().lower() in TRUTHY_VALUES
-        or effective_env.get("CLAUDE_CODE_USE_FOUNDRY", "").strip().lower() in TRUTHY_VALUES
-        or oauth_account.get("hasExtraUsageEnabled") is True
-        or oauth_account.get("organizationType") == "anthropic_api"
-    )
-    opus_4_6_included = full_1m_access or (
-        oauth_account.get("organizationType") in SUBSCRIPTION_OPUS_1M_ORGS
-    )
-    return full_1m_access, opus_4_6_included
-
-
 def upgrade_claude_1m_variant(
     model: str | None,
     *,
@@ -244,38 +223,6 @@ def is_recognized_claude_model(model: str) -> bool:
     if lowered in CLAUDE_ALIASES:
         return True
     return normalize_model_slug(lowered).startswith("claude-")
-
-
-def parse_positive_int(raw: object) -> int | None:
-    """Parse a positive integer from JSON `int` or decimal string `raw`, ignoring booleans."""
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
-        return raw
-    if isinstance(raw, str) and raw.strip().isdigit() and int(raw.strip()) > 0:
-        return int(raw.strip())
-    return None
-
-
-def configured_autocompact_window(
-    active_model: str | None,
-    settings: dict[str, Any],
-    effective_env: dict[str, str],
-) -> int | None:
-    """Return an explicit operator `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` value."""
-    if (
-        env_win := parse_positive_int(effective_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
-    ) is not None:
-        return env_win
-    model_settings = settings.get("modelSettings")
-    if isinstance(model_settings, dict) and active_model is not None:
-        slug = normalize_model_slug(active_model)
-        for key, entry in model_settings.items():
-            if (
-                isinstance(entry, dict)
-                and (key == active_model or normalize_model_slug(str(key)) == slug)
-                and (model_win := parse_positive_int(entry.get("autoCompactWindow"))) is not None
-            ):
-                return model_win
-    return parse_positive_int(settings.get("autoCompactWindow"))
 
 
 def same_claude_model_family(model_a: str, model_b: str) -> bool:
@@ -384,3 +331,56 @@ def has_configured_autocompact_window(
         or settings.get("autoCompactWindow") is not None
         or configured_autocompact_window(active_model, settings, effective_env) is not None
     )
+
+
+def claude_1m_entitlements(
+    effective_env: dict[str, str],
+    oauth_account: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Return `(full_1m_access, opus_4_6_included)` for active Claude Code credentials."""
+    full_1m_access = bool(
+        effective_env.get("ANTHROPIC_API_KEY")
+        or effective_env.get("ANTHROPIC_AUTH_TOKEN")
+        or effective_env.get("ANTHROPIC_BASE_URL")
+        or effective_env.get("CLAUDE_CODE_USE_BEDROCK", "").strip().lower() in TRUTHY_VALUES
+        or effective_env.get("CLAUDE_CODE_USE_VERTEX", "").strip().lower() in TRUTHY_VALUES
+        or effective_env.get("CLAUDE_CODE_USE_FOUNDRY", "").strip().lower() in TRUTHY_VALUES
+        or oauth_account.get("hasExtraUsageEnabled") is True
+        or oauth_account.get("organizationType") == "anthropic_api"
+    )
+    opus_4_6_included = full_1m_access or (
+        oauth_account.get("organizationType") in SUBSCRIPTION_OPUS_1M_ORGS
+    )
+    return full_1m_access, opus_4_6_included
+
+
+def parse_positive_int(raw: object) -> int | None:
+    """Parse a positive integer from JSON `int` or decimal string `raw`, ignoring booleans."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit() and int(raw.strip()) > 0:
+        return int(raw.strip())
+    return None
+
+
+def configured_autocompact_window(
+    active_model: str | None,
+    settings: dict[str, Any],
+    effective_env: dict[str, str],
+) -> int | None:
+    """Return an explicit operator `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` value."""
+    if (
+        env_win := parse_positive_int(effective_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+    ) is not None:
+        return env_win
+    model_settings = settings.get("modelSettings")
+    if isinstance(model_settings, dict) and active_model is not None:
+        slug = normalize_model_slug(active_model)
+        for key, entry in model_settings.items():
+            if (
+                isinstance(entry, dict)
+                and (key == active_model or normalize_model_slug(str(key)) == slug)
+                and (model_win := parse_positive_int(entry.get("autoCompactWindow"))) is not None
+            ):
+                return model_win
+    return parse_positive_int(settings.get("autoCompactWindow"))

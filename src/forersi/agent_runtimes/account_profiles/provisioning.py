@@ -17,7 +17,11 @@ from contextlib import suppress
 from pathlib import Path
 
 from forersi.config import user_state_dir
-from forersi.utils.paths import write_private_bytes, write_private_text
+from forersi.utils.paths import (
+    link_directory,
+    write_private_bytes,
+    write_private_text,
+)
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
@@ -61,11 +65,6 @@ HARNESS_AMBIENT_API_KEYS: dict[str, tuple[str, ...]] = {
     "pi": PI_AMBIENT_KEY_ENV_VARS,
 }
 PROFILE_STAMP_CACHE: dict[Path, tuple[int, int, tuple[str, int, int]]] = {}
-
-
-def harness_profiles_root(harness_key: str) -> Path:
-    """Return `<user_state_dir>/account_profiles/<harness>` (`0o700`)."""
-    return user_state_dir() / "account_profiles" / normalize_budget_harness_key(harness_key)
 
 
 def isolated_profiles_directory(harness_key: str) -> Path:
@@ -154,13 +153,6 @@ def write_active_profile_marker(normalized_harness: str, profile_id: str) -> Non
     PROFILE_STAMP_CACHE.pop(marker, None)
     with suppress(OSError):
         (user_state_dir() / AUTH_PROBE_CACHE_FILENAME).unlink(missing_ok=True)
-
-
-def ensure_signed_out_directory(normalized_harness: str) -> Path:
-    """Return an empty `.resolve()`d `0o700` directory used only when `active.json` is `'none'`."""
-    empty_dir = harness_profiles_root(normalized_harness) / ".signed-out"
-    empty_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return empty_dir.resolve()
 
 
 def resolve_profile_config_dir(
@@ -277,7 +269,11 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
         for session_subdir in ("sessions", "archived_sessions"):
             with suppress(OSError):
                 (default_dir / session_subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
-                link_shared_directory(profile_dir / session_subdir, default_dir / session_subdir)
+                link_directory(
+                    profile_dir / session_subdir,
+                    default_dir / session_subdir,
+                    replace_stale=True,
+                )
         shared_dirs = ("skills", "rules", "memories", "memories_v2", "plugins", "packages")
         shared_files = ("AGENTS.md", "hooks.json", "herdr-agent-state.sh")
         sync_codex_config_toml(profile_dir / "config.toml", default_dir / "config.toml")
@@ -291,7 +287,7 @@ def sync_isolated_profile_links(harness_key: str, profile_dir: Path, default_dir
     for name in shared_dirs:
         if (default_dir / name).is_dir():
             with suppress(OSError):
-                link_shared_directory(profile_dir / name, default_dir / name)
+                link_directory(profile_dir / name, default_dir / name, replace_stale=True)
     for name in shared_files:
         if (default_dir / name).is_file():
             with suppress(OSError):
@@ -344,36 +340,6 @@ def sync_sanitized_claude_settings(target_path: Path, source_path: Path) -> None
             write_private_text(target_path, formatted)
 
 
-def is_link_or_junction(path: Path) -> bool:
-    """Return whether `path` is a symbolic link or Windows directory junction."""
-    checker = getattr(path, "is_junction", None)
-    return path.is_symlink() or bool(callable(checker) and checker())
-
-
-def link_shared_directory(link_path: Path, target_dir: Path) -> None:
-    """Create directory symlink `link_path -> target_dir` with Windows junction fallback."""
-    resolved_target = target_dir.resolve()
-    if is_link_or_junction(link_path):
-        with suppress(OSError):
-            if link_path.resolve() == resolved_target:
-                return
-        with suppress(OSError):
-            link_path.unlink()
-        with suppress(OSError):
-            os.rmdir(link_path)
-    if link_path.exists():
-        return
-    try:
-        link_path.symlink_to(resolved_target, target_is_directory=True)
-    except OSError as error:
-        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
-            raise
-        import _winapi
-
-        if not is_link_or_junction(link_path) and not link_path.exists():
-            _winapi.CreateJunction(str(resolved_target), str(link_path))
-
-
 def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
     """Symlink `link_path -> source_file` (replacing stale copies), falling back to a refreshed copy on Windows `1314`."""
     resolved_source = source_file.resolve()
@@ -392,3 +358,15 @@ def link_or_copy_shared_file(link_path: Path, source_file: Path) -> None:
         source_bytes = resolved_source.read_bytes()
         if not link_path.is_file() or link_path.read_bytes() != source_bytes:
             write_private_bytes(link_path, source_bytes)
+
+
+def harness_profiles_root(harness_key: str) -> Path:
+    """Return `<user_state_dir>/account_profiles/<harness>` (`0o700`)."""
+    return user_state_dir() / "account_profiles" / normalize_budget_harness_key(harness_key)
+
+
+def ensure_signed_out_directory(normalized_harness: str) -> Path:
+    """Return an empty `.resolve()`d `0o700` directory used only when `active.json` is `'none'`."""
+    empty_dir = harness_profiles_root(normalized_harness) / ".signed-out"
+    empty_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return empty_dir.resolve()

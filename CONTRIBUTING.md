@@ -39,7 +39,7 @@ For prebuilt wheels or virtual-environment `pip install -e .` instructions, see 
 | `src/forersi/ui/tui/`, `src/forersi/ui/web/` | Terminal workspace management, the read-only Textual `Work progress` viewer, and the sibling read-only Web frontend package. |
 | `src/forersi/utils/` | Layered Jinja2 prompt rendering (`prompt_renderer.py`), atomic file writes, and cross-platform process utilities. |
 | `terminal/` | Built-in Rust terminal multiplexer and workspace server (`terminal/vendor/` holds upstream crates without ForeRSI business logic). |
-| `tests/` | Isolated sandbox contract and subprocess lifecycle tests (`pytest`). |
+| `tests/` | Isolated sandbox real end-to-end lifecycle verification suite (`pytest`, zero mocks and zero isolated internal-function unit tests). |
 | `docs/`, `tasks/` | Paired English and Chinese user guides, contributor references, and runnable task templates. |
 
 ## Code and documentation conventions
@@ -69,7 +69,7 @@ Before opening or updating a pull request, run the full local verification scrip
 uv run --no-sync python scripts/verify_local.py
 ```
 
-`verify_local.py` runs `pre-commit --all-files` (Ruff, three-OS type checks, repository hygiene, and three-OS Rust clippy when `terminal/` or packaging files change; pass `--full-terminal` to force). It then builds a wheel, validates package metadata with `twine check --strict`, runs `pytest tests/` in an isolated temporary sandbox (or offloads parallel runs via `--remote`), and removes temporary build directories. See [docs/ci-cd.md](docs/ci-cd.md) for pipeline details.
+`verify_local.py` runs `pre-commit --all-files` (Ruff, three-OS type checks, repository hygiene, and three-OS Rust clippy when `terminal/` or packaging files change; pass `--full-terminal` to force). It then builds a wheel, validates package metadata with `twine check --strict`, runs `pytest tests/` in an isolated temporary sandbox (or offloads parallel runs via `--remote`), and removes temporary build directories. Routine feature work and refactors never add isolated unit tests or hand-crafted fake-data mocks to `tests/`; run ephemeral diagnostic probes directly on real session data or live processes during development and delete them before committing, rely on `verify_local.py` for the built-wheel end-to-end closed loop, and read modified modules plus their upstream and downstream call chains end to end for causal logic verification. See [docs/ci-cd.md](docs/ci-cd.md) for pipeline details.
 
 ## Building distributions
 

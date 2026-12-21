@@ -24,7 +24,7 @@ To co-evolve alongside a live inference session, add the inner session launch co
 
 ## Agent team
 
-1 Supervisor (`high`) and 1 cross-family Checker (`high`).
+1 Supervisor (`medium`) and 1 cross-family Checker (`medium`).
 
 ## Validation
 

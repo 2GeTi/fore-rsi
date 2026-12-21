@@ -3,6 +3,8 @@
 
 """Coordinate ForeRSI session lifecycles (`list`, `stop`, `delete`) and SQLite storage bindings."""
 
+from __future__ import annotations
+
 import asyncio
 import errno
 import hashlib
@@ -11,7 +13,7 @@ import os
 import sqlite3
 import subprocess
 from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from time import monotonic
 
@@ -32,6 +34,7 @@ __all__ = [
     "delete_session",
     "find_terminal_session",
     "get_workflow_session_directory",
+    "immediate_sqlite_transaction",
     "list_sessions",
     "open_session_index",
     "read_session_bindings",
@@ -44,10 +47,8 @@ __all__ = [
 ]
 
 EXPECTED_SESSIONS_COLUMNS = frozenset({"session_name", "output_dir"})
-
-# ------------------------------------------------------------------
-# Top-level session commands (`list`, `stop`, `delete`)
-# ------------------------------------------------------------------
+SQLITE_BUSY_TIMEOUT_MS = 30_000
+INITIALIZED_SESSION_INDEXES: set[Path] = set()
 
 
 async def list_sessions(output_dir: Path) -> None:
@@ -65,7 +66,7 @@ async def list_sessions(output_dir: Path) -> None:
     scan_directories: dict[Path, Path] = {}
     for candidate in (output_dir, *bindings.values()):
         scan_directories.setdefault(resolve_project_path(candidate).resolve(), candidate)
-    workflows = {}
+    workflows: dict[str, dict[str, object]] = {}
     for canonical_dir, directory in scan_directories.items():
         for session in WorkflowRunner.list_workflow_sessions(directory):
             name = str(session["session_name"])
@@ -109,6 +110,8 @@ async def stop_session(
     honor_binding: bool = True,
 ) -> None:
     """Stop `name`'s workflow host and terminal server while preserving all saved session data.
+
+    Called by `forersi stop --session <name>`. Raises `ValueError` when no matching session exists.
 
     Shutdown order:
         stop workflow host (wait for agent & report cleanup) --> stop terminal server --> retain storage
@@ -193,12 +196,13 @@ async def delete_session(
 ) -> None:
     """Stop `name` and remove its terminal session, session output directory, and storage binding.
 
+    Called by `forersi delete --session <name>`. Shared caches under `--cache-dir` are preserved;
+    if stopping or terminal deletion fails, the session output directory and binding remain intact.
+
     Deletion order:
         stop workflow host --> stop & delete terminal session
                            --> remove session output directory & external harness threads
                            --> unbind session from sessions.sqlite3
-    Shared caches under `--cache-dir` are preserved; if stopping or terminal deletion fails, the
-    session output directory and binding remain intact.
     """
     bound_output_dir = read_session_bindings().get(name)
     if honor_binding and bound_output_dir is not None:
@@ -239,9 +243,9 @@ async def delete_session(
 def session_startup(name: str) -> Generator[None]:
     """Serialize startup, stop, and deletion operations for `name` across processes.
 
-    Called by `main` and `sessions.host` before inspecting or mutating a session's
-    output directory or terminal server. Uses an OS file lock on a persistent
-    per-session lockfile so concurrent commands never lock different inodes.
+    Called by `main` and `sessions.host` before inspecting or mutating a session's output directory
+    or terminal server. Holds an exclusive OS file lock on a persistent per-session lockfile and
+    exits cleanly if contended.
     """
     WorkflowRunner.session_directory(Path(), name)
     lock_stem = (
@@ -256,7 +260,7 @@ def session_startup(name: str) -> Generator[None]:
             if os.name == "nt":
                 import msvcrt
 
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
             else:
                 import fcntl
 
@@ -268,11 +272,6 @@ def session_startup(name: str) -> Generator[None]:
                 f"forersi: Session {name!r} is already being opened or managed."
             ) from None
         yield
-
-
-# ------------------------------------------------------------------
-# Storage binding index and terminal inventory helpers
-# ------------------------------------------------------------------
 
 
 def resolve_session_storage(session_name: str | None, output_dir: Path) -> Path:
@@ -290,84 +289,134 @@ def get_workflow_session_directory(session_name: str) -> Path:
     return WorkflowRunner.session_directory(resolve_project_path(output_dir), session_name)
 
 
+def read_session_bindings() -> dict[str, Path]:
+    """Read all `session_name -> output_dir` bindings without creating an empty database file."""
+    index_path = session_index_path()
+    if not index_path.exists():
+        return {}
+    with (
+        open_session_index() as index,
+        closing(index.execute("SELECT session_name, output_dir FROM sessions")) as cursor,
+    ):
+        return {name: Path(directory) for name, directory in cursor.fetchall()}
+
+
 def bind_session_storage(session_name: str | None, output_dir: Path) -> bool:
     """Bind `session_name` to canonical absolute `output_dir` in `sessions.sqlite3`; return True if newly created."""
     name = session_name if session_name is not None else Config.DEFAULT_SESSION_NAME
     resolved_output_dir = resolve_project_path(output_dir)
-    with open_session_index() as index:
-        inserted = index.execute(
-            "INSERT INTO sessions (session_name, output_dir) VALUES (?, ?) "
-            "ON CONFLICT(session_name) DO NOTHING",
-            (name, str(resolved_output_dir)),
-        )
-        row = index.execute(
-            "SELECT output_dir FROM sessions WHERE session_name = ?", (name,)
-        ).fetchone()
+    with open_session_index(write=True) as index:
+        with closing(
+            index.execute(
+                "INSERT INTO sessions (session_name, output_dir) VALUES (?, ?) "
+                "ON CONFLICT(session_name) DO NOTHING",
+                (name, str(resolved_output_dir)),
+            )
+        ) as insert_cursor:
+            was_inserted = insert_cursor.rowcount == 1
+        with closing(
+            index.execute("SELECT output_dir FROM sessions WHERE session_name = ?", (name,))
+        ) as select_cursor:
+            row = select_cursor.fetchone()
         existing_dir = Path(row[0])
         if not existing_dir.is_absolute():
-            index.execute(
-                "UPDATE sessions SET output_dir = ? WHERE session_name = ?",
-                (str(resolved_output_dir), name),
-            )
+            with closing(
+                index.execute(
+                    "UPDATE sessions SET output_dir = ? WHERE session_name = ?",
+                    (str(resolved_output_dir), name),
+                )
+            ):
+                pass
             existing_dir = resolved_output_dir
         if resolve_project_path(existing_dir).resolve() != resolved_output_dir.resolve():
             raise RuntimeError(
                 f"Session {name!r} was bound to {row[0]!r} by another startup. "
                 "Run the command again to use that location."
             )
-        return inserted.rowcount == 1
+        return was_inserted
 
 
 def unbind_session_storage(name: str, output_dir: Path) -> None:
     """Delete the `(name, output_dir)` binding after session deletion or startup rollback."""
     canonical_output_dir = resolve_project_path(output_dir).resolve()
-    with open_session_index() as index:
-        row = index.execute(
-            "SELECT output_dir FROM sessions WHERE session_name = ?",
-            (name,),
-        ).fetchone()
+    with open_session_index(write=True) as index:
+        with closing(
+            index.execute(
+                "SELECT output_dir FROM sessions WHERE session_name = ?",
+                (name,),
+            )
+        ) as cursor:
+            row = cursor.fetchone()
         if row is not None and resolve_project_path(Path(row[0])).resolve() == canonical_output_dir:
-            index.execute("DELETE FROM sessions WHERE session_name = ?", (name,))
-
-
-def read_session_bindings() -> dict[str, Path]:
-    """Read all `session_name -> output_dir` bindings without creating an empty database file."""
-    index_path = session_index_path()
-    if not index_path.exists():
-        return {}
-    with open_session_index() as index:
-        return {
-            name: Path(directory)
-            for name, directory in index.execute("SELECT session_name, output_dir FROM sessions")
-        }
-
-
-INITIALIZED_SESSION_INDEXES: set[Path] = set()
+            with closing(index.execute("DELETE FROM sessions WHERE session_name = ?", (name,))):
+                pass
 
 
 @contextmanager
-def open_session_index() -> Generator[sqlite3.Connection]:
-    """Open a WAL-backed SQLite transaction on `session_index_path()` (shared with Codex threads)."""
+def immediate_sqlite_transaction(connection: sqlite3.Connection) -> Generator[sqlite3.Connection]:
+    """Execute a mutating SQLite block under `BEGIN IMMEDIATE` with deterministic rollback on error."""
+    if connection.in_transaction:
+        yield connection
+        return
+    with closing(connection.execute("BEGIN IMMEDIATE")):
+        pass
+    try:
+        yield connection
+    except BaseException:
+        if connection.in_transaction:
+            with suppress(sqlite3.Error), closing(connection.execute("ROLLBACK")):
+                pass
+        raise
+    else:
+        if connection.in_transaction:
+            with closing(connection.execute("COMMIT")):
+                pass
+
+
+@contextmanager
+def open_session_index(*, write: bool = False) -> Generator[sqlite3.Connection]:
+    """Open a WAL-backed SQLite connection on `session_index_path()` (shared with Codex threads).
+
+    Configures `WAL`, `synchronous=NORMAL`, `busy_timeout`, and `foreign_keys=ON` outside any
+    transaction (`isolation_level=None`) and enters `BEGIN IMMEDIATE` only for schema migration or
+    when `write=True`.
+    """
     index_path = session_index_path()
     index_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     resolved_index = index_path.resolve()
     needs_init = resolved_index not in INITIALIZED_SESSION_INDEXES or not resolved_index.is_file()
-    with closing(sqlite3.connect(resolved_index, timeout=30.0)) as index:
-        index.execute("PRAGMA journal_mode=WAL")
-        index.execute("PRAGMA synchronous=NORMAL")
-        with index:
-            if needs_init:
-                index.execute(
-                    "CREATE TABLE IF NOT EXISTS sessions ("
-                    "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
-                )
-                columns = {row[1] for row in index.execute("PRAGMA table_info(sessions)")}
+    with closing(
+        sqlite3.connect(resolved_index, timeout=30.0, isolation_level=None)
+    ) as index:
+        for pragma_sql in (
+            "PRAGMA journal_mode=WAL",
+            "PRAGMA synchronous=NORMAL",
+            f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}",
+            "PRAGMA foreign_keys=ON",
+        ):
+            with closing(index.execute(pragma_sql)):
+                pass
+        if needs_init:
+            with immediate_sqlite_transaction(index):
+                with closing(
+                    index.execute(
+                        "CREATE TABLE IF NOT EXISTS sessions ("
+                        "session_name TEXT PRIMARY KEY NOT NULL, output_dir TEXT NOT NULL)"
+                    )
+                ):
+                    pass
+                with closing(index.execute("PRAGMA table_info(sessions)")) as cursor:
+                    columns = {row[1] for row in cursor.fetchall()}
                 if columns != EXPECTED_SESSIONS_COLUMNS:
                     raise RuntimeError(
                         f"Session index at {index_path} uses an incompatible schema; "
                         f"remove {index_path} and retry."
                     )
-                INITIALIZED_SESSION_INDEXES.add(resolved_index)
+            INITIALIZED_SESSION_INDEXES.add(resolved_index)
+        if write:
+            with immediate_sqlite_transaction(index):
+                yield index
+        else:
             yield index
 
 

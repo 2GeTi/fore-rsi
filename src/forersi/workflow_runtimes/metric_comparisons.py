@@ -1,28 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-neutral baseline comparison, measurement grouping, and frontier filename contracts.
+"""Workflow-neutral baseline and multi-anchor reference comparison primitives.
 
-Owns the `(condition, metric, unit, direction)` comparison primitives and `<session>/explorations/`
-artifact filename constants shared between `workflow_runtimes` (`ExplorationPool`,
-`SessionMonitor`, `TaskPoolWorkflow`) and read-only presentation layers (`reporting`, `ui/tui`,
+Owns the `(condition, metric, unit, direction)` comparison primitives, external landmark gap
+evaluation (`AnchorGapSummary`, `evaluate_landmark_gaps`), and `<session>/explorations/` artifact
+filename constants shared between `workflow_runtimes` (`ExplorationPool`, `SessionMonitor`,
+`TaskPoolWorkflow`, `telemetry_header`) and read-only presentation layers (`reporting`, `ui/tui`,
 `ui/web`), so `workflow_runtimes` never imports backward from `forersi.reporting`.
 """
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.experiment_report import ExperimentMetricResult
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+    from forersi.workflow_runtimes.task_state import ReferenceLandmark
 
 type ComparisonKey = tuple[str, str, str, str]
+type AnchorVerdict = Literal["BEAT", "MATCHED", "BEHIND", "GAP"]
 
 FRONTIER_BRIEF_FILENAME = "frontier_brief.md"
 MATURE_ARCHIVE_FILENAME = "mature_archive.md"
@@ -31,6 +35,9 @@ __all__ = [
     "BASELINE_ID",
     "FRONTIER_BRIEF_FILENAME",
     "MATURE_ARCHIVE_FILENAME",
+    "AnchorDelta",
+    "AnchorGapSummary",
+    "AnchorVerdict",
     "ComparisonKey",
     "MeasuredBaseline",
     "Observation",
@@ -38,7 +45,9 @@ __all__ = [
     "comparison_baseline",
     "comparison_key",
     "compute_ancestors_map",
+    "evaluate_landmark_gaps",
     "format_improvement_percent",
+    "format_landmark_number",
     "group_measurements",
     "improvement_percent",
     "relative_improvement_percent",
@@ -70,6 +79,243 @@ class MeasuredBaseline:
 
     value: float
     source: Observation
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorDelta:
+    """Signed physical delta and anchor-denominator relative gap against one external landmark."""
+
+    anchor: ReferenceLandmark
+    role: Literal["floor", "target"]
+    unit: str
+    candidate_value: float
+    signed_delta: float
+    relative_vs_anchor_pct: float | None
+    verdict: AnchorVerdict
+
+    @property
+    def is_behind(self) -> bool:
+        """Return True when `candidate_value` has not yet reached `anchor.value`."""
+        return self.verdict in ("BEHIND", "GAP")
+
+    def format_delta_only(self, *, is_zh: bool = False) -> str:
+        """Format `BEHIND by +20880 ms (-21.51% vs floor)` without repeating the anchor label."""
+        unit_suffix = f" {self.unit}" if self.unit else ""
+        delta_txt = format_landmark_number(self.signed_delta, signed=True)
+        pct_txt = (
+            f"{self.relative_vs_anchor_pct:+.2f}%"
+            if self.relative_vs_anchor_pct is not None
+            else "n/a"
+        )
+        if is_zh:
+            if self.verdict == "BEAT":
+                return f"领先 {delta_txt}{unit_suffix}（{pct_txt}）"
+            if self.verdict == "MATCHED":
+                return f"持平（{pct_txt}）"
+            if self.verdict == "BEHIND":
+                return f"落后 {delta_txt}{unit_suffix}（{pct_txt}）"
+            return f"差距 {delta_txt}{unit_suffix}（{pct_txt}）"
+
+        role_word = "floor" if self.role == "floor" else "target"
+        if self.verdict == "BEAT":
+            return f"BEAT by {delta_txt}{unit_suffix} ({pct_txt} vs {role_word})"
+        if self.verdict == "MATCHED":
+            return f"MATCHED ({pct_txt} vs {role_word})"
+        if self.verdict == "BEHIND":
+            return f"BEHIND by {delta_txt}{unit_suffix} ({pct_txt} vs floor)"
+        return f"GAP {delta_txt}{unit_suffix} ({pct_txt} vs target)"
+
+    def format_clause(
+        self,
+        *,
+        include_label: bool = True,
+        include_source: bool = False,
+        is_zh: bool = False,
+    ) -> str:
+        """Format a complete human/agent-readable anchor comparison clause."""
+        delta_clause = self.format_delta_only(is_zh=is_zh)
+        if not include_label:
+            return delta_clause
+        unit_suffix = f" {self.unit}" if self.unit else ""
+        anchor_val_txt = format_landmark_number(self.anchor.value)
+        src_clause = (
+            f", {self.anchor.source_ref}" if (include_source and self.anchor.source_ref) else ""
+        )
+        if is_zh:
+            return (
+                f"{self.anchor.label}（{anchor_val_txt}{unit_suffix}{src_clause}）：{delta_clause}"
+            )
+        return f"{self.anchor.label} ({anchor_val_txt}{unit_suffix}{src_clause}): {delta_clause}"
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize this anchor comparison into JSON-safe primitives for prompt catalogs."""
+        return {
+            "label": self.anchor.label,
+            "kind": self.anchor.kind,
+            "anchor_value": self.anchor.value,
+            "source_ref": self.anchor.source_ref,
+            "reproducible_in_env": self.anchor.reproducible_in_env,
+            "signed_delta": round(self.signed_delta, 8),
+            "relative_vs_anchor_pct": (
+                round(self.relative_vs_anchor_pct, 4)
+                if self.relative_vs_anchor_pct is not None
+                else None
+            ),
+            "verdict": self.verdict,
+            "summary": self.format_clause(include_label=True, is_zh=False),
+            "summary_zh": self.format_clause(include_label=True, is_zh=True),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorGapSummary:
+    """Strongest reproducible floor, strongest target/bound, and candidate gap deltas on `key`."""
+
+    key: ComparisonKey
+    matched_landmarks: tuple[ReferenceLandmark, ...] = ()
+    strongest_floor: ReferenceLandmark | None = None
+    strongest_target: ReferenceLandmark | None = None
+    vs_floor: AnchorDelta | None = None
+    vs_target: AnchorDelta | None = None
+
+    @property
+    def has_landmarks(self) -> bool:
+        """Return True when at least one external landmark matches `key`."""
+        return bool(self.matched_landmarks)
+
+
+def evaluate_landmark_gaps(
+    key: ComparisonKey,
+    candidate_value: float | None,
+    landmarks: Sequence[ReferenceLandmark],
+) -> AnchorGapSummary:
+    """Select `strongest_floor` and `strongest_target` on `key` and compute anchor-denominator gaps.
+
+    Floor selection picks the best landmark with `kind in ('oss_floor', 'official_reference')` and
+    `reproducible_in_env is not False`. Target selection picks the best landmark with
+    `kind in ('leaderboard_target', 'theoretical_bound')`. Relative percentage gaps divide by
+    `abs(anchor.value)` so trailing a fast anchor (such as `117,952 ms` vs `97,072 ms`) reports an
+    uncompressed deficit (`BEHIND by +20880 ms (-21.51% vs floor)`).
+    """
+    if not landmarks:
+        return AnchorGapSummary(key=key)
+
+    condition, metric, unit, direction = key
+    higher_is_better = direction == "higher"
+    matched = tuple(
+        lm
+        for lm in landmarks
+        if lm.condition == condition
+        and lm.metric == metric
+        and (lm.direction is None or lm.direction == direction)
+        and (not lm.unit or not unit or lm.unit.lower() == unit.lower())
+    )
+    if not matched:
+        return AnchorGapSummary(key=key)
+
+    floor_candidates = [
+        lm
+        for lm in matched
+        if lm.kind in ("oss_floor", "official_reference") and lm.reproducible_in_env is not False
+    ]
+    target_candidates = [
+        lm for lm in matched if lm.kind in ("leaderboard_target", "theoretical_bound")
+    ]
+
+    def orient(lm: ReferenceLandmark) -> float:
+        return lm.value if higher_is_better else -lm.value
+
+    strongest_floor = max(floor_candidates, key=orient) if floor_candidates else None
+    strongest_target = max(target_candidates, key=orient) if target_candidates else None
+
+    if candidate_value is None or not math.isfinite(candidate_value):
+        return AnchorGapSummary(
+            key=key,
+            matched_landmarks=matched,
+            strongest_floor=strongest_floor,
+            strongest_target=strongest_target,
+        )
+
+    resolved_unit = unit
+    vs_floor = (
+        compute_single_anchor_delta(
+            anchor=strongest_floor,
+            role="floor",
+            unit=resolved_unit or strongest_floor.unit,
+            direction=direction,
+            candidate_value=float(candidate_value),
+        )
+        if strongest_floor is not None
+        else None
+    )
+    vs_target = (
+        compute_single_anchor_delta(
+            anchor=strongest_target,
+            role="target",
+            unit=resolved_unit or strongest_target.unit,
+            direction=direction,
+            candidate_value=float(candidate_value),
+        )
+        if strongest_target is not None
+        else None
+    )
+    return AnchorGapSummary(
+        key=key,
+        matched_landmarks=matched,
+        strongest_floor=strongest_floor,
+        strongest_target=strongest_target,
+        vs_floor=vs_floor,
+        vs_target=vs_target,
+    )
+
+
+def compute_single_anchor_delta(
+    *,
+    anchor: ReferenceLandmark,
+    role: Literal["floor", "target"],
+    unit: str,
+    direction: str,
+    candidate_value: float,
+) -> AnchorDelta:
+    """Compute signed physical difference and `abs(anchor.value)`-normalized percentage gap."""
+    signed_delta = candidate_value - anchor.value
+    oriented_gain = signed_delta if direction == "higher" else -signed_delta
+    denom = abs(anchor.value)
+    relative_pct = (oriented_gain / denom * 100.0) if denom > 0.0 else None
+    tol = max(1e-12, denom * 1e-9)
+    if abs(oriented_gain) <= tol:
+        verdict: AnchorVerdict = "MATCHED"
+    elif oriented_gain > 0.0:
+        verdict = "BEAT"
+    else:
+        verdict = "BEHIND" if role == "floor" else "GAP"
+    return AnchorDelta(
+        anchor=anchor,
+        role=role,
+        unit=unit,
+        candidate_value=candidate_value,
+        signed_delta=signed_delta,
+        relative_vs_anchor_pct=relative_pct,
+        verdict=verdict,
+    )
+
+
+def format_landmark_number(value: float, *, signed: bool = False) -> str:
+    """Format physical metric values and deltas without scientific-notation distortion on integers."""
+    if not math.isfinite(value):
+        return str(value)
+    if abs(value) < 1e-15:
+        return "+0" if signed else "0"
+    abs_val = abs(value)
+    if abs_val >= 1.0 and abs_val < 1e12 and abs(value - round(value)) < 1e-6:
+        rounded_int = round(value)
+        return f"{rounded_int:+d}" if signed else f"{rounded_int:d}"
+    if 1e-4 <= abs_val < 1e9:
+        decimals = 2 if abs_val >= 1000.0 else 5
+        text = f"{value:+.{decimals}f}" if signed else f"{value:.{decimals}f}"
+        stripped = text.rstrip("0").rstrip(".")
+        return stripped if stripped not in ("", "+", "-") else ("+0" if signed else "0")
+    return f"{value:+.3e}" if signed else f"{value:.3e}"
 
 
 def compute_ancestors_map(items: Sequence[ExplorationItem]) -> dict[str, frozenset[str]]:

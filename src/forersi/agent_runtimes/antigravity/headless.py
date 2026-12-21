@@ -15,8 +15,10 @@ from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.ephemeral import (
     spawn_headless_tree,
+    stop_headless_runner,
     terminate_ephemeral_tree,
     wait_for_leader_exit,
+    write_headless_stdin,
 )
 
 from .auth_gate import (
@@ -24,6 +26,7 @@ from .auth_gate import (
     invalidate_agy_headless_auth,
     is_agy_session_auth_error,
 )
+from .ephemeral import format_agy_stream_user_input
 from .native_status import RUNNER_DIR_ENV
 
 if TYPE_CHECKING:
@@ -78,7 +81,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
 
             executable = runtime.headless_executable or await runtime.ensure_installed()
             runtime.headless_executable = executable
-            command, env = build_agy_headless_command(runtime, executable, prompt)
+            command, env, stdin_payload = build_agy_headless_command(runtime, executable, prompt)
             await ensure_agy_headless_auth(
                 executable,
                 env,
@@ -89,7 +92,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 command,
                 cwd=Path.cwd(),
                 env=env,
-                stdin_mode=asyncio.subprocess.DEVNULL,
+                stdin_mode=asyncio.subprocess.PIPE,
                 stdout_mode=asyncio.subprocess.PIPE,
                 stderr_mode=asyncio.subprocess.PIPE,
             )
@@ -99,6 +102,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
             stderr_task = asyncio.create_task(process.stderr.read())
             result_error: str | None = None
             try:
+                await write_headless_stdin(process, stdin_payload, append_newline=True)
                 result_error = await consume_agy_headless_stdout(runtime, process.stdout)
             except BaseException:
                 await terminate_ephemeral_tree(process, job)
@@ -114,7 +118,7 @@ async def run_agy_headless_turn_loop(runtime: AntigravityAgentRuntime) -> None:
                 runtime.headless_job = None
                 runtime.headless_awaiting_background = False
                 runtime.headless_in_flight_steps.clear()
-                runtime.pending_step_spawns = 0
+                runtime.subagents.pending_step_spawns = 0
                 runtime.sync_owned_conversations()
 
             rc = process.returncode or 0
@@ -188,19 +192,14 @@ async def stop_agy_headless_turn(runtime: AntigravityAgentRuntime) -> None:
     task, runtime.headless_runner_task = runtime.headless_runner_task, None
     process, runtime.headless_process = runtime.headless_process, None
     job, runtime.headless_job = runtime.headless_job, None
-    if process is not None:
-        await terminate_ephemeral_tree(process, job)
-    if task is not None and not task.done():
-        task.cancel()
-        with suppress(asyncio.CancelledError, BaseException):
-            await task
+    await stop_headless_runner(task, process, job)
     runtime.sync_owned_conversations()
     async with runtime.changed:
         runtime.headless_in_flight_steps.clear()
         runtime.headless_awaiting_background = False
         runtime.headless_steer_preempted = False
         runtime.headless_stop_error = None
-        runtime.pending_step_spawns = 0
+        runtime.subagents.pending_step_spawns = 0
         if runtime.headless_active:
             runtime.queue.clear()
             runtime.awaiting_turn_start = False
@@ -215,8 +214,8 @@ def build_agy_headless_command(
     runtime: AntigravityAgentRuntime,
     executable: Path,
     prompt: str,
-) -> tuple[list[str], dict[str, str]]:
-    """Build the `agy --print --output-format stream-json` argv and hook-enabled environment."""
+) -> tuple[list[str], dict[str, str], str]:
+    """Build `agy --input-format stream-json --output-format stream-json`, env, and `stdin` payload."""
     # Break import cycle with `.runtime`.
     from .runtime import resolve_agy_model_args, sanitize_composer_prompt
 
@@ -231,7 +230,8 @@ def build_agy_headless_command(
     command = [
         str(executable),
         *([f"--conversation={conv_id}"] if conv_id else []),
-        f"--print={safe_prompt}",
+        "--input-format",
+        "stream-json",
         "--output-format",
         "stream-json",
         "--dangerously-skip-permissions",
@@ -253,7 +253,7 @@ def build_agy_headless_command(
         existing = {os.path.normcase(entry) for entry in current_path.split(os.pathsep) if entry}
         if os.path.normcase(runner_dir) not in existing:
             env["PATH"] = f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
-    return command, env
+    return command, env, format_agy_stream_user_input(safe_prompt)
 
 
 HEADLESS_IDLE_STALL_TIMEOUT_SECONDS = 900.0

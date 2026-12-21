@@ -65,6 +65,7 @@ Read edited paragraphs out loud. If a sentence makes you run out of breath or us
 
 - Use ordinary verbs: prefer "is", "has", "uses", "starts", and "writes" over "serves as", "functions as", "boasts", "leverages", "orchestrates", or "encapsulates".
 - Stop when the fact lands: cut trailing "-ing" commentary (", ensuring seamless collaboration"), fake contrasts ("not X, but Y"; "not only ... but also ..."), empty intensifiers ("seamless", "robust", "crucial", "pivotal"), insider buzzwords ("yardstick", "lever", "flywheel", "empower"), and pressure or politeness filler ("simply", "just", "easily", "obviously", "please").
+- Conciseness is not compression: remove empty filler and outdated chronological logs, but never flatten active mechanisms, boundary conditions, or tutorial walkthroughs into telegraphic bullet fragments. Explain how parts interact and why edge cases behave the way they do in full, natural sentences.
 - Keep terms consistent: anchor ForeRSI terms (`ExplorationPool`, `Watchdog`, `--reference`) to a concrete directory, command, or role on first mention, and use the exact same name afterward instead of rotating synonyms.
 - Keep punctuation clean: do not use em-dashes or double hyphens as mid-sentence breaks, decorative arrows in prose, or chained middle dots.
 

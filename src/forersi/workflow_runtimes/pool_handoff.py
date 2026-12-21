@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Read-only handoff section assembly over `Task`, `ExplorationPool`, and session ledgers."""
+"""Read-only handoff section assembly over `Task`, `ExplorationPool`, and session ledgers.
+
+Preserves complete active task goals, stop conditions, non-superseded operator directives across
+all revisions of `operator_intent.md`, decision-ledger rationales, and falsified dead-end causes
+without arbitrary mid-sentence character chopping.
+"""
 
 from __future__ import annotations
 
@@ -30,21 +35,28 @@ def build_task_pool_handoff_sections(
     intent_path: Path,
     ledger_path: Path,
 ) -> tuple[HandoffSection, ...]:
-    """Assemble task directives, decision ledger entries, and pool history for non-blind roles."""
+    """Assemble full task directives, decision ledger entries, and pool history for non-blind roles."""
     if agent.role_name == "Checker":
         return ()
     sections: list[HandoffSection] = []
     directive_lines: list[str] = []
     if (current_rev := workflow.task.current_task) is not None:
-        compact_goal = " ".join(current_rev.task_submission.goal.split())[:220]
+        full_goal = " ".join(current_rev.task_submission.goal.split())
         directive_lines.append(
             f"- Task r{current_rev.revision_number} "
-            f"(`{current_rev.revision_file_path.resolve()}`): {compact_goal}"
+            f"(`{current_rev.revision_file_path.resolve()}`): {full_goal}"
         )
         stops = current_rev.task_submission.constraints.stop_conditions
         if stops:
-            joined_stops = "; ".join(" ".join(str(cond).split())[:90] for cond in stops[:4])
-            directive_lines.append(f"- Stop conditions: {joined_stops}")
+            joined_stops = "; ".join(" ".join(str(cond).split()) for cond in stops if str(cond).strip())
+            if joined_stops:
+                directive_lines.append(f"- Stop conditions: {joined_stops}")
+        comments = current_rev.task_submission.task_comments
+        if comments:
+            for comment in comments:
+                cleaned_comment = " ".join(str(comment).split())
+                if cleaned_comment:
+                    directive_lines.append(f"- Task comment: {cleaned_comment}")
     directive_lines.extend(extract_recent_operator_intent_lines(intent_path))
     if directive_lines:
         sections.append(("Task & Operator Directives", tuple(directive_lines)))
@@ -59,15 +71,15 @@ def build_task_pool_handoff_sections(
             and item.status == "mature"
             and item.exploration_id not in covered_ids
         ]
-        for item in mature_items[-4:]:
+        for item in mature_items[-6:]:
             adopted = (
                 ", ".join(item.adopted_conditions)
                 if item.adopted_conditions
                 else "stepping-stone/base"
             )
+            clean_name = " ".join(item.name.split())
             history_lines.append(
-                f"- Mature #{item.exploration_id} "
-                f"{' '.join(item.name.split())[:80]} (adopted: {adopted})"
+                f"- Mature #{item.exploration_id} {clean_name} (adopted: {adopted})"
             )
         retired_items = [
             item
@@ -76,7 +88,7 @@ def build_task_pool_handoff_sections(
             and item.status == "retired"
             and item.exploration_id not in covered_ids
         ]
-        for item in retired_items[-5:]:
+        for item in retired_items[-6:]:
             why = " ".join(
                 (
                     item.branch_stop_reason
@@ -84,61 +96,71 @@ def build_task_pool_handoff_sections(
                     or item.experiment_summary
                     or "retired"
                 ).split()
-            )[:160]
-            history_lines.append(
-                f"- Retired #{item.exploration_id} {' '.join(item.name.split())[:70]}: {why}"
             )
+            clean_name = " ".join(item.name.split())
+            history_lines.append(f"- Retired #{item.exploration_id} {clean_name}: {why}")
     if history_lines:
         sections.append(("Frontier & Rejected Paths", tuple(history_lines)))
     return tuple(sections)
 
 
-def extract_recent_operator_intent_lines(intent_path: Path, *, max_entries: int = 2) -> list[str]:
-    """Return compact tail directive bullets extracted structurally from `operator_intent.md`."""
+def extract_recent_operator_intent_lines(intent_path: Path) -> list[str]:
+    """Return all distinct active directive bullets across every revision in `operator_intent.md`."""
     if not intent_path.is_file():
         return []
     with suppress(OSError):
-        raw = intent_path.read_text(encoding="utf-8").strip()
+        raw = intent_path.read_text(encoding="utf-8", errors="replace").strip()
         if not raw:
             return []
         if "\n## [" not in f"\n{raw}":
             plain = [
-                " ".join(line.lstrip("-* ").split())[:180]
+                " ".join(line.lstrip("-* ").split())
                 for line in raw.splitlines()
                 if line.strip() and not line.lstrip().startswith("#")
             ]
-            return [f"- Operator intent: {entry}" for entry in plain[-3:] if entry]
+            deduped_plain = list(dict.fromkeys(entry for entry in plain if entry))
+            return [f"- Operator intent: {entry}" for entry in deduped_plain]
+
         chunks = [part.strip() for part in f"\n{raw}".split("\n## [")[1:] if part.strip()]
         bullets: list[str] = []
-        for chunk in chunks[-max_entries:]:
+        seen_norms: set[str] = set()
+        for chunk in chunks:
+            header_line = chunk.splitlines()[0].strip()
+            rev_tag = f"[{header_line}" if not header_line.startswith("[") else header_line
             subsections = [sub.strip() for sub in f"\n{chunk}".split("\n### ")[1:] if sub.strip()]
             chosen_lines: list[str] = []
-            active_subs = subsections[:2] if len(subsections) >= 3 else subsections[:1]
-            for sub in active_subs:
+            for sub in subsections:
                 _, _, sub_rest = sub.partition("\n")
-                sub_items = [
-                    cleaned
-                    for line in sub_rest.splitlines()
-                    if (cleaned := " ".join(line.lstrip("-* ").split()))
-                    and not cleaned.startswith("#")
-                    and not cleaned.endswith("`task_comments`:")
-                ]
-                if sub_items:
-                    chosen_lines.append("; ".join(sub_items)[:150])
+                for line in sub_rest.splitlines():
+                    cleaned = " ".join(line.lstrip("-* ").split())
+                    if (
+                        not cleaned
+                        or cleaned.startswith("#")
+                        or cleaned.endswith("`task_comments`:")
+                    ):
+                        continue
+                    norm = cleaned.lower()
+                    if norm not in seen_norms:
+                        seen_norms.add(norm)
+                        chosen_lines.append(cleaned)
             if not chosen_lines:
-                chosen_lines = [
-                    " ".join(line.lstrip("-* ").split())
-                    for line in chunk.splitlines()[1:]
-                    if line.strip() and not line.lstrip().startswith("#")
-                ][:2]
+                for line in chunk.splitlines()[1:]:
+                    cleaned = " ".join(line.lstrip("-* ").split())
+                    if cleaned and not cleaned.startswith("#"):
+                        norm = cleaned.lower()
+                        if norm not in seen_norms:
+                            seen_norms.add(norm)
+                            chosen_lines.append(cleaned)
             if chosen_lines:
-                bullets.append(f"- Operator directive: {' | '.join(chosen_lines)[:200]}")
+                bullets.append(f"- Operator directive {rev_tag}: {' | '.join(chosen_lines)}")
         return bullets
     return []
 
 
 def extract_recent_decision_ledger_lines(
-    ledger_path: Path, *, max_entries: int = 5
+    ledger_path: Path,
+    *,
+    max_entries: int = 8,
 ) -> tuple[list[str], set[str]]:
     """Return `(summary_lines, covered_candidate_ids)` from tail entries of `decision_ledger.md`."""
     lines: list[str] = []
@@ -146,21 +168,21 @@ def extract_recent_decision_ledger_lines(
     if not ledger_path.is_file():
         return lines, covered_ids
     with suppress(OSError):
-        raw = ledger_path.read_text(encoding="utf-8")
+        raw = ledger_path.read_text(encoding="utf-8", errors="replace")
         entries = [part.strip() for part in f"\n{raw}".split("\n## #")[1:] if part.strip()]
         for entry in entries[-max_entries:]:
             entry_lines = [row.strip() for row in entry.splitlines() if row.strip()]
             if not entry_lines:
                 continue
-            head = entry_lines[0]
+            head = " ".join(entry_lines[0].split())
             cand_token = head.split()[0].strip()
             if cand_token:
                 covered_ids.add(cand_token)
             details = [
-                " ".join(row.lstrip("- ").split())[:150]
-                for row in entry_lines[1:3]
+                " ".join(row.lstrip("- ").split())
+                for row in entry_lines[1:5]
                 if row.startswith("- ")
             ]
             joined = f": {' | '.join(details)}" if details else ""
-            lines.append(f"- #{head[:110]}{joined}")
+            lines.append(f"- #{head}{joined}")
     return lines, covered_ids

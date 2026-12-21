@@ -15,7 +15,7 @@
 
 ## Agent 团队
 
-4 个 Explorer、最多 4 个 Experimenter、1 个 Checker 与 1 个 Watchdog（`agy`，`gemini-4-neon` `high`）。
+4 个 Explorer、最多 4 个 Experimenter、1 个 Checker 与 1 个 Watchdog（`agy`，`gemini-4-carbon` `medium`）。
 
 ## 启动候选服务
 

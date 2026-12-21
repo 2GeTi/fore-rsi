@@ -18,8 +18,8 @@ __all__ = [
     "try_fast_parse_args",
 ]
 
-SessionActionLiteral = Literal["run", "resume", "list", "stop", "delete"]
-SESSION_ACTIONS: frozenset[str] = frozenset({"run", "resume", "list", "stop", "delete"})
+SessionActionLiteral = Literal["run", "resume", "check", "list", "stop", "delete"]
+SESSION_ACTIONS: frozenset[str] = frozenset({"run", "resume", "check", "list", "stop", "delete"})
 
 
 def parse_args(args: Sequence[str] | None = None) -> Config:
@@ -93,6 +93,10 @@ def try_fast_parse_args(arguments: list[str]) -> Config | None:
         normalized = option.replace("_", "-")
         if normalized == "--detach" and not has_eq:
             config.detach = True
+            idx += 1
+            continue
+        if normalized == "--static-only" and not has_eq:
+            config.static_only = True
             idx += 1
             continue
         if normalized not in ("--session", "--ssh", "--output-dir", "--cache-dir"):

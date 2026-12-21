@@ -68,6 +68,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             exit_tools=frozenset({"complete_primary_study"}),
             allowed_next=frozenset(
                 {
+                    ExplorerStep.STUDY_PRIMARY,
                     ExplorerStep.ADOPT_REFERENCE,
                     ExplorerStep.PREPARE_BASELINE,
                     ExplorerStep.SELECT_DIRECTION,
@@ -81,6 +82,7 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             exit_tools=frozenset({"submit_reference_adoption", "submit_exploration_item"}),
             allowed_next=frozenset(
                 {
+                    ExplorerStep.STUDY_PRIMARY,
                     ExplorerStep.PREPARE_BASELINE,
                     ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.CONCLUDE_EXPLORATION,
@@ -95,6 +97,8 @@ EXPLORER_STATE_GRAPH: StateGraph[ExplorerStep] = StateGraph(
             exit_tools=frozenset({"submit_exploration_item", "submit_reference_adoption"}),
             allowed_next=frozenset(
                 {
+                    ExplorerStep.STUDY_PRIMARY,
+                    ExplorerStep.PREPARE_BASELINE,
                     ExplorerStep.AWAIT_EXPERIMENT,
                     ExplorerStep.CONCLUDE_EXPLORATION,
                     ExplorerStep.SELECT_DIRECTION,
@@ -187,7 +191,7 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
             state=ExperimenterStep.STUDY_ENVIRONMENT,
             purpose="Survey execution hosts/units, verify locks and caches, and write shared/experiment_runbook.md.",
             template="experimenter/study_framework.j2",
-            exit_tools=frozenset({"complete_environment_study", "set_experiment_capacity"}),
+            exit_tools=frozenset({"complete_environment_study"}),
             allowed_next=frozenset({ExperimenterStep.AWAIT_QUEUE}),
         ),
         StepSpec(
@@ -235,6 +239,7 @@ EXPERIMENTER_STATE_GRAPH: StateGraph[ExperimenterStep] = StateGraph(
             allowed_next=frozenset(
                 {
                     ExperimenterStep.AWAIT_QUEUE,
+                    ExperimenterStep.RUN_EXPERIMENT,
                     ExperimenterStep.CHECK_EXPERIMENTS,
                 }
             ),
@@ -254,6 +259,7 @@ class PendingConclusionSubmission:
     adopted_conditions: tuple[str, ...]
     publish: bool
     knowledge_note: Any = None
+    working_mode_reflection: str = ""
 
 
 @dataclass(slots=True)
@@ -274,6 +280,7 @@ class ExplorerSlot:
     no_viable_direction_parked: bool = False
     kick_reset_target: ExplorerStep | None = None
     pending_conclusion: PendingConclusionSubmission | None = None
+    latest_working_mode_reflection: str = ""
     dead_ends: list[DeadEndAutopsy] = field(default_factory=list)
 
 
@@ -288,6 +295,7 @@ class ActiveExperimentLease:
     pid: int | None = None
     note: str = ""
     check_after_seconds: float = 15.0
+    due_at_monotonic: float = 0.0
     experiment_commands: tuple[str, ...] = ()
     estimated_seconds: int | None = None
 

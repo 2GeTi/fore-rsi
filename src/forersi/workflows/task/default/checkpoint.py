@@ -45,6 +45,7 @@ type EvaluationMode = Literal["screen", "full"]
 type TargetProfileStudyMode = Literal[
     "cold_start",
     "calibrate_baseline",
+    "refresh_reference_ceiling",
     "restudy_impasse",
     "self_requested",
 ]
@@ -67,6 +68,7 @@ class ExplorerSlotCheckpoint(BaseModel):
     item_id: str | None = None
     prose_fix_used: bool = False
     dormant: bool = False
+    latest_working_mode_reflection: str = ""
 
 
 class InterruptedRunCheckpoint(BaseModel):
@@ -79,6 +81,8 @@ class InterruptedRunCheckpoint(BaseModel):
     pid: int | None = None
     note: str = ""
     evaluation_mode: EvaluationMode | None = None
+    experiment_commands: list[str] = Field(default_factory=list)
+    estimated_seconds: int | None = None
 
 
 class TaskDefaultWorkflowCheckpoint(BaseModel):
@@ -90,7 +94,11 @@ class TaskDefaultWorkflowCheckpoint(BaseModel):
     coordinator_name: str | None = None
     baseline_settled: bool = False
     target_profile_baseline_calibrated: bool = False
+    reference_profile_needs_refresh: bool = False
+    inherited_target_profile_sha256: str = ""
     impasse_restudy_pending: bool = False
+    study_rounds: int = 0
+    network_reachability: str = ""
     last_impasse_restudy_settled_count: int = 0
     suggested_orthogonal_tracks: int = 0
     requested_directions: list[str] = Field(default_factory=list)
@@ -109,17 +117,6 @@ def checkpoint_file_path(session_directory: Path) -> Path:
         / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
         / CHECKPOINT_FILENAME
     )
-
-
-def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
-    """Decode `(workgroup_name, agent_name)` pairs from `member-<group_hex>-<agent_hex>*` entries."""
-    if not harness_directory.is_dir():
-        return set()
-    members: set[tuple[str, str]] = set()
-    for entry in harness_directory.iterdir():
-        if (parsed := decode_member_entry(entry.name)) is not None:
-            members.add((parsed[0], parsed[1]))
-    return members
 
 
 def load_checkpoint(session_directory: Path) -> TaskDefaultWorkflowCheckpoint:
@@ -183,3 +180,14 @@ def save_checkpoint(session_directory: Path, checkpoint: TaskDefaultWorkflowChec
         checkpoint_file_path(session_directory),
         checkpoint.model_dump_json(indent=2, exclude_none=True) + "\n",
     )
+
+
+def scan_harness_members(harness_directory: Path) -> set[tuple[str, str]]:
+    """Decode `(workgroup_name, agent_name)` pairs from `member-<group_hex>-<agent_hex>*` entries."""
+    if not harness_directory.is_dir():
+        return set()
+    members: set[tuple[str, str]] = set()
+    for entry in harness_directory.iterdir():
+        if (parsed := decode_member_entry(entry.name)) is not None:
+            members.add((parsed[0], parsed[1]))
+    return members

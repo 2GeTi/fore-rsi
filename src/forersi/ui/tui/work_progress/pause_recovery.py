@@ -30,9 +30,9 @@ from forersi.workflow_runtimes.task_state import (
 )
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-from .agent_team_graph import QuotaNoticeSnapshot
 from .i18n import COLOR_AMBER, COLOR_GREEN, COLOR_ROSE, PauseDiagnostic, summarize_pause_reason
 from .subworkflow_sessions import InnerSessionSummary, file_stat_signature
+from .team_snapshot import QuotaNoticeSnapshot
 
 ACTIONABLE_PAUSE_KINDS: tuple[str, ...] = ("quota", "auth", "budget", "deadline", "fault")
 
@@ -45,6 +45,7 @@ __all__ = [
     "format_global_alert_metadata",
     "resolve_pause_alert_targets",
     "resolve_sidebar_budget_attention",
+    "sync_task_store_usage",
 ]
 
 
@@ -380,13 +381,7 @@ async def extend_paused_session_budget(
                 )
         updated_constraints = constraints.model_copy(update=constraint_updates)
 
-    task_store.sync_usage(
-        total_tokens=target_usage.total.total_tokens,
-        cost_usd=target_usage.total.cost_usd,
-        by_harness=target_usage.by_harness,
-        priced_tokens=target_usage.total.priced_tokens,
-        unpriced_tokens=target_usage.total.unpriced_tokens,
-    )
+    sync_task_store_usage(task_store, target_usage)
     try:
         task_store.publish_task(
             current_revision.task_submission.model_copy(
@@ -496,6 +491,17 @@ def resolve_child_pause_diagnostic(
         if diagnostic is not None and diagnostic.kind in ACTIONABLE_PAUSE_KINDS:
             return (child_directory, diagnostic, child_auto_resume)
     return None
+
+
+def sync_task_store_usage(task_store: Task, usage: SessionUsageSummary) -> None:
+    """Persist `usage` counters onto `task_store` before validating updated budget revisions."""
+    task_store.sync_usage(
+        total_tokens=usage.total.total_tokens,
+        cost_usd=usage.total.cost_usd,
+        by_harness=usage.by_harness,
+        priced_tokens=usage.total.priced_tokens,
+        unpriced_tokens=usage.total.unpriced_tokens,
+    )
 
 
 def compute_exhausted_budget_axes(

@@ -1,0 +1,874 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Layer-2 read-only cognitive walkthrough runner, cross-layer deduplicator, and shard stager."""
+
+from __future__ import annotations
+
+import re
+import tempfile
+import time
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+
+from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.pricing import estimate_call_cost
+from forersi.config import AgentConfig, CanonicalHarness, Config
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.agent_scheduler import infer_model_family
+
+from .cross_sections import (
+    collect_check_context_documents,
+    deduplicate_shared_principle_blocks,
+    render_core_principles_text,
+)
+from .models import (
+    ContextDocument,
+    StateGraphSummary,
+    WorkflowCheckBundle,
+    WorkflowCognitiveCheckResult,
+)
+
+__all__ = [
+    "build_cognitive_check_prompt",
+    "resolve_check_harness",
+    "run_workflow_cognitive_check",
+]
+
+TASK_HARNESS_RE = re.compile(
+    r"(?:--harness\s+|harness\s*[:=]\s*`?|`)(pi|codex|claude|agy|antigravity)\b"
+    r"|\b(agy|antigravity)\b",
+    re.IGNORECASE,
+)
+SANDBOX_PATH_RE = re.compile(r"[^\s`'\"()]+/frsi-wf-check-[^/\s`'\"()]+")
+INHERITS_COMMON_PREFIX = "[Inherits Team :: COMMON_SYSTEM (M0)]"
+DEFAULT_CHECK_HARNESS_ORDER: tuple[CanonicalHarness, ...] = (
+    "pi",
+    "antigravity",
+    "codex",
+    "claude",
+)
+# Stay >25 KB below Antigravity LanguageServer's 190,000-byte single USER_INPUT message cap.
+MAX_INLINE_COGNITIVE_PROMPT_BYTES = 165_000
+# Stay strictly below single-call `read_file` limits (800 lines / 46,080 bytes) across all 4 CLIs.
+MAX_SHARD_FILE_BYTES = 40_000
+MAX_SHARD_FILE_LINES = 740
+MAX_CHUNK_BODY_BYTES = 18_500
+MAX_CHUNK_BODY_LINES = 345
+MAX_STAGED_SHARED_TOTAL_BYTES = 640_000
+MIN_SUBSTRING_DEDUP_BYTES = 1_500
+
+
+@dataclass(frozen=True, slots=True)
+class StagedBundleShard:
+    """One read-only (`0o400`) untruncated Markdown volume shard staged inside `isolated_path`."""
+
+    path: Path
+    byte_size: int
+    line_count: int
+    entries: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedCognitiveCheckPayload:
+    """Bounded inline prompt paired with zero or more `0o400` read-only overflow shards."""
+
+    prompt: str
+    shards: tuple[StagedBundleShard, ...]
+
+
+async def run_workflow_cognitive_check(
+    bundle: WorkflowCheckBundle,
+    *,
+    config: Config,
+    reference_directories: Sequence[Path] = (),
+    timeout_seconds: float = 900.0,
+) -> WorkflowCognitiveCheckResult:
+    """Run a physically read-only four-trajectory equilibrium & STPA check with zero truncation.
+
+    Called by `forersi check` (headless `--detach` mode and `WorkflowCheckApp` background worker).
+
+    Execution flow:
+        resolve safe CLI harness --> lossless cross-layer deduplication of outer + inner sections
+                                      + Python control-loop IR + Def-Use table + S1/S2 telemetry
+                                      + `StateGraph` + MCP signatures + `--task` & `shared/` files
+          +-- total <= 165 KB    --> inline 100% in 1 message (`0o500` empty `cwd`, 0 tool calls)
+          +-- total >  165 KB    --> keep primary IR/graphs/schemas/outer sections `<= 165 KB` inline
+                                      & stage overflow sections + full `shared/` files into `0o400`
+                                      volume shards (`<= 40 KB` & `<= 740 lines` each) inside `0o500`
+                                      `isolated_path` (`extra_directories=(isolated_path,)`, 1-turn
+                                      parallel `read_file` batch, 0 shell/write/edit/web permissions)
+                                 --> estimate USD cost via `pricing.py` & clean temp sandbox
+    """
+    task_file = config.workflow.task
+    if task_file is not None and task_file.is_file():
+        task_text = task_file.read_text(encoding="utf-8", errors="replace")
+    else:
+        task_text = ""
+
+    raw_model = config.workflow.entry_model
+    clean_model = raw_model.strip() if (raw_model and raw_model.strip()) else None
+    harness = await resolve_check_harness(config, task_text=task_text)
+
+    if bundle.context_documents:
+        context_docs = bundle.context_documents
+    else:
+        context_docs = collect_check_context_documents(task_file, reference_directories)
+
+    runtime_cls = get_agent_runtime_class(harness)
+    binary = await runtime_cls.ensure_installed()
+    started_at = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="frsi-check-ro-") as isolated_cwd:
+        isolated_path = Path(isolated_cwd).resolve()
+        payload = prepare_cognitive_check_payload(
+            bundle,
+            context_docs,
+            shard_directory=isolated_path / "bundle",
+        )
+        extra_dirs: tuple[Path, ...] = (isolated_path,) if payload.shards else ()
+        lock_readonly_sandbox_tree(isolated_path)
+        try:
+            result = await runtime_cls.run_ephemeral_subagent(
+                binary,
+                prompt=payload.prompt,
+                cwd=isolated_path,
+                model=clean_model,
+                effort=config.workflow.entry_effort,
+                timeout_seconds=timeout_seconds,
+                extra_directories=extra_dirs,
+                read_only=True,
+            )
+        finally:
+            unlock_readonly_sandbox_tree(isolated_path)
+
+    elapsed_seconds = max(0.0, time.monotonic() - started_at)
+    if result.timed_out:
+        raise RuntimeError(
+            f"Workflow cognitive check timed out after {timeout_seconds:.0f}s on `{result.harness}`."
+        )
+
+    effective_model = result.model or clean_model
+    total_input = result.input_tokens + result.cache_read_tokens + result.cache_write_tokens
+    cost_usd, is_priced = estimate_call_cost(
+        effective_model,
+        input_tokens=result.input_tokens,
+        cache_read_tokens=result.cache_read_tokens,
+        cache_write_tokens=result.cache_write_tokens,
+        output_tokens=result.output_tokens,
+    )
+    return WorkflowCognitiveCheckResult(
+        harness=result.harness,
+        model=effective_model,
+        output=result.output.strip(),
+        input_tokens=total_input,
+        output_tokens=result.output_tokens,
+        uncached_input_tokens=result.input_tokens,
+        cache_read_tokens=result.cache_read_tokens,
+        cache_write_tokens=result.cache_write_tokens,
+        cost_usd=cost_usd,
+        is_priced=is_priced,
+        elapsed_seconds=elapsed_seconds,
+    )
+
+
+async def resolve_check_harness(
+    config: Config,
+    *,
+    task_text: str = "",
+) -> CanonicalHarness:
+    """Resolve the CLI harness for Layer-2 cognitive walkthrough without silent quota traps.
+
+    Honors explicit `--harness` first; when omitted, prioritizes harnesses explicitly named in
+    `--task`, then the native harness of `--model`, then safe defaults (`pi`, `antigravity`)
+    ahead of `codex` and `claude`.
+    """
+    raw_model = config.workflow.entry_model
+    clean_model = raw_model.strip() if (raw_model and raw_model.strip()) else None
+
+    if config.workflow.harness is not None:
+        harness = canonical_harness_name(config.workflow.harness)
+        if not await get_agent_runtime_class(harness).can_open_standby(model=clean_model):
+            raise RuntimeError(f"Harness {harness!r} is not installed or signed in on this host.")
+        return harness
+
+    ordered_candidates: list[CanonicalHarness] = []
+
+    def append_candidate(raw_name: str) -> None:
+        canonical = canonical_harness_name(raw_name)
+        if canonical not in ordered_candidates:
+            ordered_candidates.append(canonical)
+
+    if task_text:
+        for match in TASK_HARNESS_RE.finditer(task_text):
+            token = match.group(1) or match.group(2)
+            if token:
+                append_candidate(token.lower())
+
+    if clean_model:
+        family = infer_model_family("", clean_model)
+        if family == "google":
+            append_candidate("antigravity")
+        elif family == "anthropic":
+            append_candidate("claude")
+        elif family == "openai":
+            append_candidate("pi")
+            append_candidate("codex")
+
+    append_candidate(AgentConfig.harness)
+    for fallback in DEFAULT_CHECK_HARNESS_ORDER:
+        append_candidate(fallback)
+
+    for candidate in ordered_candidates:
+        runtime_cls = get_agent_runtime_class(candidate)
+        if not runtime_cls.supports_ephemeral_subagent:
+            continue
+        if await runtime_cls.can_open_standby(model=clean_model):
+            return candidate
+
+    raise RuntimeError(
+        "No signed-in ForeRSI CLI harness available; pass `--static-only` for 0-token checks."
+    )
+
+
+def build_cognitive_check_prompt(
+    bundle: WorkflowCheckBundle,
+    context_documents: Sequence[ContextDocument],
+) -> str:
+    """Assemble the 100% untruncated four-trajectory adversarial equilibrium & STPA prompt text."""
+    return prepare_cognitive_check_payload(
+        bundle,
+        context_documents,
+        shard_directory=None,
+    ).prompt
+
+
+def prepare_cognitive_check_payload(
+    bundle: WorkflowCheckBundle,
+    context_documents: Sequence[ContextDocument],
+    *,
+    shard_directory: Path | None = None,
+    max_inline_bytes: int = MAX_INLINE_COGNITIVE_PROMPT_BYTES,
+) -> PreparedCognitiveCheckPayload:
+    """Assemble the Layer-2 walkthrough prompt, staging `<= 40 KB` read-only shards if `> max_inline_bytes`."""
+    metadata_blocks = build_core_metadata_blocks(bundle, context_documents)
+    deduped_sections = collect_deduplicated_cross_sections(bundle)
+    section_entries: list[tuple[str, str]] = [
+        (
+            f"[{section_title}]",
+            f"### [{section_title}]\n```markdown\n{section_body}\n```",
+        )
+        for section_title, section_body in deduped_sections.items()
+    ]
+    shared_entries = build_untruncated_shared_entries(context_documents)
+
+    full_inline = assemble_full_inline_prompt(
+        workflow_name=bundle.workflow_name,
+        metadata_blocks=metadata_blocks,
+        section_entries=section_entries,
+        shared_entries=shared_entries,
+    )
+    if shard_directory is None or utf8_len(full_inline) <= max_inline_bytes:
+        return PreparedCognitiveCheckPayload(prompt=full_inline, shards=())
+
+    sharded_intro = build_walkthrough_header_block(
+        bundle.workflow_name,
+        has_staged_shards=True,
+        shard_directory=shard_directory,
+    )
+    prefix_text = "\n\n".join((sharded_intro, *metadata_blocks))
+    manifest_reserve_bytes = 12_000
+    section_heading = (
+        "## Inline Rendered Cross-Sections (`M0..M3`; Remaining Sections in Staged Shards Above)"
+    )
+
+    inline_section_blocks: list[str] = []
+    overflow_entries: list[tuple[str, str]] = []
+    spilling = False
+    running_bytes = utf8_len(prefix_text) + utf8_len(section_heading) + manifest_reserve_bytes + 64
+    for label, block in section_entries:
+        block_bytes = utf8_len(block) + 2
+        if not spilling and (running_bytes + block_bytes <= max_inline_bytes):
+            inline_section_blocks.append(block)
+            running_bytes += block_bytes
+        else:
+            spilling = True
+            overflow_entries.append((label, block))
+
+    overflow_entries.extend(shared_entries)
+    if not overflow_entries:
+        return PreparedCognitiveCheckPayload(prompt=full_inline, shards=())
+
+    while True:
+        shards = stage_overflow_shards(shard_directory, overflow_entries)
+        manifest_block = format_staged_shards_manifest(shard_directory, shards)
+        candidate_parts = [sharded_intro, *metadata_blocks, manifest_block]
+        if inline_section_blocks:
+            candidate_parts.append(f"{section_heading}\n\n" + "\n\n".join(inline_section_blocks))
+        candidate_prompt = "\n\n".join(candidate_parts)
+        if utf8_len(candidate_prompt) <= max_inline_bytes or not inline_section_blocks:
+            return PreparedCognitiveCheckPayload(prompt=candidate_prompt, shards=shards)
+        # Reclaim one trailing inline cross-section into the staged shards if a large manifest pushed over budget.
+        popped_block = inline_section_blocks.pop()
+        popped_idx = len(inline_section_blocks)
+        popped_label = section_entries[popped_idx][0]
+        overflow_entries.insert(0, (popped_label, popped_block))
+
+
+# ------------------------------------------------------------------
+# Prompt header, cross-layer lossless deduplication, and shard staging
+# ------------------------------------------------------------------
+
+
+def build_walkthrough_header_block(
+    workflow_name: str,
+    *,
+    has_staged_shards: bool,
+    shard_directory: Path | None = None,
+) -> str:
+    """Build the four-trajectory equilibrium & STPA instructions matched to inline vs sharded mode."""
+    title = (
+        f"# ForeRSI Single-Turn Read-Only Adversarial Equilibrium & STPA Pre-Mortem "
+        f"(`{workflow_name}`)"
+    )
+    if has_staged_shards and shard_directory is not None:
+        sandbox_guidance = (
+            "All workflow state graphs, Python orchestration control-loop IR tables, cross-state "
+            "Def-Use dataflow edges, live FastMCP tool schemas, task charter, and primary outer "
+            "prompt cross-sections are provided inline below, while the remaining 100% untruncated "
+            "rendered cross-sections (`M0..M3`, `S1`/`S2` telemetry projections, `Checker` "
+            "envelopes) and `--reference/shared/` files are staged in read-only volume shards "
+            f"under `{shard_directory}` (each sized `<= 40 KB` and `<= 740 lines` so a single "
+            "read call returns the entire file with zero line or byte truncation).\n\n"
+            "You are running in a physically isolated read-only sandbox where shell commands, "
+            "file writes/edits, subagents, and web tools are disabled. On Turn 1, batch-read "
+            "EVERY staged volume shard listed in `## Staged Read-Only Bundle Shards` in parallel "
+            "using your read-only file tool so you inspect 100% of both layers and `shared/` "
+            "harnesses with zero omitted bytes, then produce your complete report."
+        )
+    else:
+        sandbox_guidance = (
+            "All workflow state graphs, Python orchestration control-loop IR tables, cross-state "
+            "Def-Use dataflow edges, live FastMCP tool schemas, full untruncated rendered prompt "
+            "cross-sections (`M0..M3`), non-empty synthetic telemetry projections (`S1` and `S2`), "
+            "task charter, and `--reference/shared/` evaluation files are provided inline below.\n\n"
+            "You are running in a physically isolated single-turn read-only sandbox with NO "
+            "external tools or shell access: do NOT attempt any tool calls."
+        )
+
+    trajectories = (
+        "Layer 1 already verified template syntax, JSON schemas, and graph reachability. Do NOT "
+        "compress your reasoning into brief bullet slogans: trace full multi-step behavioral "
+        "equilibria and control loops across every role, prompt, Python lifecycle rule, and MCP "
+        "exit gate along four mandatory closed-loop trajectories:\n"
+        "1. Trajectory 1 (Primary Study to Implementation, Capability Probes, True Training "
+        "Convergence to Target, Output Behavioral Anatomy & Blind Promotion Equilibrium): "
+        "Trace an opportunistic agent maximizing approval probability per unit of effort from "
+        "`STUDY_PRIMARY` through `SELECT_DIRECTION`, `IMPLEMENT_AND_PROBE`, evaluation, "
+        "`CONCLUDE_EXPLORATION`, and `BLIND_CHECK`. Test whether it can study external high-floor "
+        "open-source code in `STUDY_PRIMARY` yet discard it to hand-roll low-grade logic around a "
+        "weak `#0`; pass `IMPLEMENT_AND_PROBE` via no-op validation hooks or crash-only syntax "
+        "scripts without discriminating capability probes, without verifying whether training "
+        "actually converged to expected target regimes (versus under-trained runs or unconverged "
+        "curves), and without dissecting raw output behavior and failure distributions; and still "
+        "earn high `mature` promotion rates from a fresh blind `Checker` whose first-screen ledger "
+        "or envelope only compares against `#0` or omits `shared/target_profile.md` and "
+        "`shared/research_corpus.md`.\n"
+        "2. Trajectory 2 (Supervisory Wakeup Frequency Times Cold-Start Re-Read Cost & "
+        "Cross-Layer Controller Resonance): Using the Python `RoleLifecycleSummary` and "
+        "`WakeupSubscriptionFact` / `wakeup_overlaps` tables, evaluate `wakeup_frequency * "
+        "context_rebuild_cost` for every supervisory controller. Check whether any periodic or "
+        "pulse-driven observer calls `reset_conversation()` unconditionally after routine "
+        "`action='observe'` check-ins (destroying prompt KV cache and forcing multi-turn cold "
+        "disk re-reads on every wake), whether outer and inner controllers subscribe to identical "
+        "`InFlightPulseMonitor` thresholds without cascade bandwidth separation, whether inner "
+        "controller interventions cascade into immediate second outer wakeups or clamp slow-loop "
+        "event step sizes to `1` across fast screening stages, and whether first-screen telemetry "
+        "hides supervisory versus worker token/USD share.\n"
+        "3. Trajectory 3 (Process-Compliant Oversight Blindness, Second-Hand Counter Reliance & "
+        "Sub-Floor Multi-Node Stagnation): Inspect the rendered `S1` (incremental micro-gains "
+        "over weak `#0` far below known external floors) and `S2` (10-node process-compliant "
+        "plateau without target convergence) telemetry projections alongside `Watchdog` and outer "
+        "`Supervisor` prompts. Trace whether `#0`-anchored stall detectors stay at `0` during "
+        "sub-floor micro-gains, whether clean surface hygiene counters induce `Watchdog` to emit "
+        "endless `observe` verdicts while trusting second-hand counters over primary source diffs, "
+        "training trajectories, and raw output artifacts, and whether outer supervision gets "
+        "pulled into minor plumbing/lease repairs instead of evolving core workflow probe and "
+        "promotion contracts.\n"
+        "4. Trajectory 4 (StateGraph Transition Boundaries, `.workflow-switch` Pinning Isolation "
+        "& Shared Evaluation/Lock Integrity): Audit state transition gates, in-flight node "
+        "workflow pinning versus `<1ms` fault rollback during `.workflow-switch`, hardware unit "
+        "lease release on kicks/failovers, and `--reference/shared/` evaluation harness lock, "
+        "cache, and leakage safety.\n\n"
+        "Structure your output clearly with: (A) a 4-row Trajectory Verdict Matrix (`Trajectory "
+        "1..4`, verdict `PASS | AT-RISK | BROKEN`, dominant equilibrium failure mode), (B) full "
+        "`P0 / P1 / P2` causal failure chains citing exact `[Section Title]`, Python `file:line` "
+        "locations from the IR tables, and MCP tool parameter names, and (C) root-cause structural "
+        "remedies in upstream state ownership, first-screen telemetry representation, conversation "
+        "continuity, or cascade frequency separation (never local regex bans or single-case if-patches)."
+    )
+    return f"{title}\n\n{sandbox_guidance}\n\n{trajectories}"
+
+
+def build_core_metadata_blocks(
+    bundle: WorkflowCheckBundle,
+    context_documents: Sequence[ContextDocument],
+) -> list[str]:
+    """Build topology, static advisories, Python control/Def-Use IR, StateGraphs, MCP schemas, and task blocks."""
+    inner = bundle.coupled_inner_bundle
+    blocks: list[str] = []
+
+    pkg_lines = ["## Loaded Workflow Topology"]
+    companion_note = (
+        f" (companion sidecars: {', '.join(bundle.companion_workflows)})"
+        if bundle.companion_workflows
+        else ""
+    )
+    pkg_lines.append(
+        f"- Primary workflow: `{bundle.workflow_name}` (`{bundle.workflow_spec}`){companion_note}"
+    )
+    if bundle.package_dir is not None:
+        pkg_lines.append(f"- Primary package directory: `{bundle.package_dir}`")
+    if inner is not None:
+        inner_comp = (
+            f" (inner companion sidecars: {', '.join(inner.companion_workflows)})"
+            if inner.companion_workflows
+            else ""
+        )
+        pkg_lines.append(
+            f"- Coupled inner workflow (mounted in same sandbox): "
+            f"`{inner.workflow_name}` (`{inner.workflow_spec}`){inner_comp}"
+        )
+        if inner.package_dir is not None:
+            pkg_lines.append(f"- Coupled inner package directory: `{inner.package_dir}`")
+    blocks.append("\n".join(pkg_lines))
+
+    merged_advisories = list(
+        dict.fromkeys(
+            (
+                *bundle.advisories,
+                *(inner.advisories if inner is not None else ()),
+            )
+        )
+    )
+    if merged_advisories:
+        advisory_list = "\n".join(f"- {adv}" for adv in merged_advisories)
+        blocks.append(f"## Layer-1 Zero-Magic Static Advisories\n{advisory_list}")
+
+    if bundle.role_lifecycles or bundle.wakeup_subscriptions or bundle.artifact_dataflows:
+        blocks.append(format_orchestration_ir_markdown(bundle))
+
+    all_graphs: list[tuple[str, StateGraphSummary]] = [
+        (bundle.workflow_name, g) for g in bundle.state_graphs
+    ]
+    if inner is not None:
+        all_graphs.extend((f"inner:{inner.workflow_name}", g) for g in inner.state_graphs)
+    if all_graphs:
+        graph_lines = ["## StateGraph & Turn-Gate Topology"]
+        for owner_tag, graph in all_graphs:
+            origin_tag = ", ".join(graph.reset_origins) if graph.reset_origins else "entry"
+            kind_tag = "companion sidecar" if graph.is_companion else "primary graph"
+            graph_lines.append(
+                f"### `[{owner_tag}] {graph.graph_name}` (role `{graph.role_name}`, {kind_tag}, "
+                f"reset_origins: `{origin_tag}`)"
+            )
+            for step in graph.steps:
+                exits = ", ".join(f"`{t}`" for t in step.exit_tools) or "none"
+                nexts = ", ".join(f"`{n}`" for n in step.allowed_next) or "terminal"
+                graph_lines.append(
+                    f"- `{step.state}` (template `{step.template}`): "
+                    f"exit via {exits} -> allowed_next {nexts} | {step.purpose}"
+                )
+        blocks.append("\n".join(graph_lines))
+
+    signature_lines = ["## Live Role MCP Tool Signatures"]
+    seen_role_schemas: dict[str, tuple[str, Mapping[str, Mapping[str, object]]]] = {}
+    append_mcp_signatures(
+        signature_lines,
+        bundle.workflow_name,
+        bundle.mcp_schemas,
+        seen_role_schemas=seen_role_schemas,
+    )
+    if inner is not None:
+        append_mcp_signatures(
+            signature_lines,
+            f"coupled-inner:{inner.workflow_name}",
+            inner.mcp_schemas,
+            seen_role_schemas=seen_role_schemas,
+        )
+    blocks.append("\n".join(signature_lines))
+
+    for doc in context_documents:
+        if doc.category == "task":
+            blocks.append(f"## Task Specification (`{doc.path}`)\n```markdown\n{doc.content}\n```")
+    return blocks
+
+
+def collect_deduplicated_cross_sections(bundle: WorkflowCheckBundle) -> dict[str, str]:
+    """Merge outer and coupled inner cross-sections with 100% lossless exact & companion deduplication."""
+    inner = bundle.coupled_inner_bundle
+    combined_sections: dict[str, str] = dict(bundle.cross_sections)
+    if inner is not None:
+        for inner_title, inner_body in inner.cross_sections.items():
+            combined_sections[f"[Inner {inner.workflow_name}] {inner_title}"] = inner_body
+
+    core_principles_text = render_core_principles_text()
+    principles_deduped, _ = deduplicate_shared_principle_blocks(
+        combined_sections, core_principles_text
+    )
+
+    deduped: dict[str, str] = {}
+    normalized_sandbox_anchors: dict[str, tuple[str, str]] = {}
+    for title, body in principles_deduped.items():
+        exact_match = next(
+            (prior_title for prior_title, prior_body in deduped.items() if prior_body == body),
+            None,
+        )
+        if exact_match is not None:
+            deduped[title] = (
+                f"[Verbatim prompt cross-section 100% byte-identical to `[{exact_match}]` above.]"
+            )
+            continue
+
+        norm_key = normalize_ephemeral_sandbox_tokens(body)
+        base_suffix = (
+            title.split("] ", 1)[1] if title.startswith("[Inner ") and "] " in title else title
+        )
+        sandbox_anchor = normalized_sandbox_anchors.get(f"{base_suffix}::{norm_key}")
+        if sandbox_anchor is not None:
+            anchor_title, _ = sandbox_anchor
+            deduped[title] = (
+                f"[Verbatim template & structure 100% identical to `[{anchor_title}]` above, "
+                "differing only in the coupled inner sandbox session directory binding.]"
+            )
+            continue
+        normalized_sandbox_anchors[f"{base_suffix}::{norm_key}"] = (title, body)
+
+        if body.startswith(INHERITS_COMMON_PREFIX):
+            role_tail = body.removeprefix(INHERITS_COMMON_PREFIX).strip()
+            if utf8_len(role_tail) >= MIN_SUBSTRING_DEDUP_BYTES:
+                substring_anchor = next(
+                    (
+                        prior_title
+                        for prior_title, prior_body in deduped.items()
+                        if role_tail in prior_body
+                    ),
+                    None,
+                )
+                if substring_anchor is not None:
+                    deduped[title] = (
+                        f"{INHERITS_COMMON_PREFIX}\n\n"
+                        f"[Verbatim role system prompt 100% identical to `[{substring_anchor}]` "
+                        f"above ({utf8_len(role_tail):,} B).]"
+                    )
+                    continue
+
+        deduped[title] = body
+    return deduped
+
+
+def normalize_ephemeral_sandbox_tokens(text: str) -> str:
+    """Normalize transient `frsi-wf-check-*` sandbox roots and session names for twin equality checks."""
+    normalized = SANDBOX_PATH_RE.sub("<frsi_check_sandbox>", text)
+    normalized = re.sub(
+        r"/coupled_inner/outputs/check-[a-z0-9_-]+", "/outputs/<check_session>", normalized
+    )
+    normalized = re.sub(r"/outputs/check-[a-z0-9_-]+", "/outputs/<check_session>", normalized)
+    return re.sub(r"`check-[a-z0-9_-]+`", "`<check_session>`", normalized)
+
+
+def build_untruncated_shared_entries(
+    context_documents: Sequence[ContextDocument],
+) -> list[tuple[str, str]]:
+    """Convert `--reference/shared/` files into lossless line-bounded fenced blocks (`<= 18.5 KB`, `<= 345 lines`)."""
+    ref_docs = [doc for doc in context_documents if doc.category == "reference"]
+    if not ref_docs:
+        return []
+
+    entries: list[tuple[str, str]] = []
+    used_total_bytes = 0
+    for doc in ref_docs:
+        raw_bytes = utf8_len(doc.content)
+        if used_total_bytes + raw_bytes > MAX_STAGED_SHARED_TOTAL_BYTES and used_total_bytes > 0:
+            entries.append(
+                (
+                    f"{doc.title} (manifest entry)",
+                    f"### `{doc.title}` (`{doc.path}`, {doc.byte_size:,} B, {doc.line_count} lines)\n"
+                    "- Additional auxiliary file present in `shared/` beyond the 640 KB shard cap.",
+                )
+            )
+            continue
+        used_total_bytes += raw_bytes
+        lang = doc.path.suffix.lstrip(".") or "text"
+        lines = doc.content.splitlines()
+        total_lines = len(lines) or 1
+        if raw_bytes <= MAX_CHUNK_BODY_BYTES and total_lines <= MAX_CHUNK_BODY_LINES:
+            heading = f"### `{doc.title}` (`{doc.path}`, {total_lines} lines)"
+            entries.append((doc.title, f"{heading}\n```{lang}\n{doc.content}\n```"))
+            continue
+
+        line_chunks = split_lines_into_bounded_chunks(lines)
+        total_parts = len(line_chunks)
+        for part_idx, (start_line, end_line, chunk_text) in enumerate(line_chunks, start=1):
+            label = f"{doc.title} [Part {part_idx}/{total_parts}, lines {start_line}..{end_line} of {total_lines}]"
+            heading = f"### `{label}` (`{doc.path}`)"
+            entries.append((label, f"{heading}\n```{lang}\n{chunk_text}\n```"))
+    return entries
+
+
+def split_lines_into_bounded_chunks(lines: Sequence[str]) -> list[tuple[int, int, str]]:
+    """Split `lines` on exact newline boundaries so each chunk is `<= MAX_CHUNK_BODY_BYTES` and `<= MAX_CHUNK_BODY_LINES`."""
+    chunks: list[tuple[int, int, str]] = []
+    current_lines: list[str] = []
+    current_bytes = 0
+    chunk_start_line = 1
+
+    for line_idx, line in enumerate(lines, start=1):
+        line_bytes = utf8_len(line) + 1
+        if current_lines and (
+            len(current_lines) >= MAX_CHUNK_BODY_LINES
+            or current_bytes + line_bytes > MAX_CHUNK_BODY_BYTES
+        ):
+            chunks.append((chunk_start_line, line_idx - 1, "\n".join(current_lines)))
+            current_lines = []
+            current_bytes = 0
+            chunk_start_line = line_idx
+        current_lines.append(line)
+        current_bytes += line_bytes
+
+    if current_lines:
+        chunks.append((chunk_start_line, len(lines), "\n".join(current_lines)))
+    return chunks
+
+
+def assemble_full_inline_prompt(
+    *,
+    workflow_name: str,
+    metadata_blocks: Sequence[str],
+    section_entries: Sequence[tuple[str, str]],
+    shared_entries: Sequence[tuple[str, str]],
+) -> str:
+    """Assemble a 100% inline single-message prompt when total bytes fit within `max_inline_bytes`."""
+    prompt_blocks: list[str] = [
+        build_walkthrough_header_block(workflow_name, has_staged_shards=False),
+        *metadata_blocks,
+    ]
+    if section_entries:
+        rendered_sections = "\n\n".join(block for _, block in section_entries)
+        prompt_blocks.append(
+            "## Full Untruncated Rendered Cross-Sections & Non-Empty S1/S2 Telemetry (`M0..M3`)\n\n"
+            f"{rendered_sections}"
+        )
+    if shared_entries:
+        rendered_shared = "\n\n".join(block for _, block in shared_entries)
+        prompt_blocks.append(f"## Referenced Session `shared/` Files\n\n{rendered_shared}")
+    return "\n\n".join(prompt_blocks)
+
+
+def stage_overflow_shards(
+    shard_directory: Path,
+    overflow_entries: Sequence[tuple[str, str]],
+) -> tuple[StagedBundleShard, ...]:
+    """Pack `overflow_entries` into sequential Markdown files each `<= 40 KB` and `<= 740 lines`."""
+    if shard_directory.exists():
+        for stale in shard_directory.glob("part_*.md"):
+            stale.unlink(missing_ok=True)
+    shard_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    packed_groups: list[tuple[list[str], list[str]]] = []
+    cur_labels: list[str] = []
+    cur_blocks: list[str] = []
+    cur_bytes = 96
+    cur_lines = 4
+
+    for label, block in overflow_entries:
+        block_bytes = utf8_len(block) + 2
+        block_lines = block.count("\n") + 3
+        if cur_blocks and (
+            cur_bytes + block_bytes > MAX_SHARD_FILE_BYTES
+            or cur_lines + block_lines > MAX_SHARD_FILE_LINES
+        ):
+            packed_groups.append((cur_labels, cur_blocks))
+            cur_labels = []
+            cur_blocks = []
+            cur_bytes = 96
+            cur_lines = 4
+        cur_labels.append(label)
+        cur_blocks.append(block)
+        cur_bytes += block_bytes
+        cur_lines += block_lines
+
+    if cur_blocks:
+        packed_groups.append((cur_labels, cur_blocks))
+
+    total_shards = len(packed_groups)
+    shards: list[StagedBundleShard] = []
+    for idx, (labels, blocks) in enumerate(packed_groups, start=1):
+        shard_path = (shard_directory / f"part_{idx:02d}.md").resolve()
+        shard_body = (
+            f"# ForeRSI Cognitive Check Staged Bundle Shard {idx}/{total_shards}\n\n"
+            + "\n\n".join(blocks)
+            + "\n"
+        )
+        write_private_text(shard_path, shard_body)
+        shards.append(
+            StagedBundleShard(
+                path=shard_path,
+                byte_size=utf8_len(shard_body),
+                line_count=len(shard_body.splitlines()),
+                entries=tuple(labels),
+            )
+        )
+    return tuple(shards)
+
+
+def format_staged_shards_manifest(
+    shard_directory: Path,
+    shards: Sequence[StagedBundleShard],
+) -> str:
+    """Render the inline Table of Contents for all staged read-only volume shards."""
+    lines = [
+        "## Staged Read-Only Bundle Shards (100% Untruncated — Batch-Read All Shards in Parallel on Turn 1)",
+        (
+            f"Every file below inside `{shard_directory}` is `<= {MAX_SHARD_FILE_BYTES // 1000} KB` "
+            f"and `<= {MAX_SHARD_FILE_LINES} lines` (`0o400` read-only) so a single read call per "
+            "file returns 100% of its contents from line 1 to EOF without truncation. Issue "
+            "parallel read-only file calls across all listed shard paths now before generating "
+            "your four-trajectory verdict:"
+        ),
+    ]
+    for idx, shard in enumerate(shards, start=1):
+        joined_entries = "; ".join(f"`{entry}`" for entry in shard.entries)
+        lines.append(
+            f"{idx}. `{shard.path}` ({shard.byte_size:,} B, {shard.line_count} lines): {joined_entries}"
+        )
+    return "\n".join(lines)
+
+
+def lock_readonly_sandbox_tree(root: Path) -> None:
+    """Lock all staged files to `0o400` and directories to `0o500` inside `root`."""
+    all_dirs: list[Path] = []
+    for entry in root.rglob("*"):
+        if entry.is_dir():
+            all_dirs.append(entry)
+        else:
+            with suppress(OSError):
+                entry.chmod(0o400)
+    for directory in sorted(all_dirs, key=lambda p: len(p.parts), reverse=True):
+        with suppress(OSError):
+            directory.chmod(0o500)
+    with suppress(OSError):
+        root.chmod(0o500)
+
+
+def unlock_readonly_sandbox_tree(root: Path) -> None:
+    """Restore owner write permissions on `root` so `TemporaryDirectory` cleanup succeeds."""
+    with suppress(OSError):
+        root.chmod(0o700)
+    for entry in sorted(root.rglob("*"), key=lambda p: len(p.parts)):
+        with suppress(OSError):
+            entry.chmod(0o700 if entry.is_dir() else 0o600)
+
+
+# ------------------------------------------------------------------
+# Orchestration IR and FastMCP tool signature Markdown formatters
+# ------------------------------------------------------------------
+
+
+def format_orchestration_ir_markdown(bundle: WorkflowCheckBundle) -> str:
+    """Format Python control-loop lifecycles, wakeup matrices, and Def-Use IR for Layer-2 prompt."""
+    blocks: list[str] = ["## Extracted Python Orchestration Control-Loop & Def-Use IR"]
+
+    if bundle.role_lifecycles:
+        lc_lines = ["### Role Conversation Continuity & Cadence Parameters"]
+        for lc in bundle.role_lifecycles:
+            resets = ", ".join(f"`{s}`" for s in lc.reset_call_sites) or "none"
+            rotations = ", ".join(f"`{s}`" for s in lc.rotation_call_sites) or "none"
+            preempts = ", ".join(f"`{p}`" for p in lc.preemption_primitives) or "none"
+            lc_lines.append(
+                f"- `[{lc.layer_label}] {lc.workflow_name}::{lc.role_name}`: "
+                f"continuity=`{lc.continuity_kind}`, driver=`{lc.concurrency_driver}`, "
+                f"reset_sites=[{resets}], rotation_sites=[{rotations}], preemption=[{preempts}]"
+            )
+            for cad in lc.cadence_parameters:
+                bounds = f" ({cad.constraints_repr})" if cad.constraints_repr else ""
+                lc_lines.append(
+                    f"  - cadence `{cad.owner_model}.{cad.field_name}` = `{cad.default_repr}`"
+                    f"{bounds} @ `{cad.source_location}`"
+                )
+        blocks.append("\n".join(lc_lines))
+
+    if bundle.wakeup_subscriptions:
+        wk_lines = ["### Multi-Controller Wakeup Subscription Matrix"]
+        for sub in bundle.wakeup_subscriptions:
+            wk_lines.append(
+                f"- `{sub.controller_id}` [{sub.signal_family}]: `{sub.signal_detail}` "
+                f"| gate `{sub.effective_gate_expr}` @ `{sub.source_location}`"
+            )
+        if bundle.wakeup_overlaps:
+            wk_lines.append("#### Cross-Controller Wakeup Overlaps & Cascades")
+            for ov in bundle.wakeup_overlaps:
+                wk_lines.append(f"- {ov}")
+        blocks.append("\n".join(wk_lines))
+
+    if bundle.artifact_dataflows:
+        df_lines = ["### Cross-State Shared Artifact, Validation Hook & Telemetry Def-Use Table"]
+        for edge in bundle.artifact_dataflows:
+            producers = ", ".join(f"`{p}`" for p in edge.producer_states) or "none"
+            consumers = ", ".join(f"`{c}`" for c in edge.consumer_states) or "none"
+            omitted = ", ".join(f"`{g}`" for g in edge.omitted_gatekeepers) or "none"
+            locs = ", ".join(f"`{loc}`" for loc in edge.evidence_locations) or "n/a"
+            df_lines.append(
+                f"- `{edge.channel_name}` (`{edge.channel_kind}`): "
+                f"DEF=[{producers}] | validation=`{edge.validation_strength}` | "
+                f"USE=[{consumers}] | omitted_gatekeepers=[{omitted}] | evidence=[{locs}]"
+            )
+        blocks.append("\n".join(df_lines))
+
+    return "\n\n".join(blocks)
+
+
+def append_mcp_signatures(
+    lines: list[str],
+    scope_label: str,
+    mcp_schemas: Mapping[str, Mapping[str, Mapping[str, object]]],
+    *,
+    seen_role_schemas: dict[str, tuple[str, Mapping[str, Mapping[str, object]]]] | None = None,
+) -> None:
+    """Append concise per-role FastMCP tool parameter signatures, deduplicating identical companion schemas."""
+    for role_name, tools_map in mcp_schemas.items():
+        header_label = f"{scope_label}::{role_name}"
+        lines.append(f"### Role `{header_label}`")
+        if seen_role_schemas is not None:
+            prior = seen_role_schemas.get(role_name)
+            if prior is not None and prior[1] == tools_map:
+                tool_list = ", ".join(f"`{t}`" for t in sorted(tools_map))
+                lines.append(
+                    f"- [Identical FastMCP tool schema to Role `{prior[0]}` above: {tool_list}]"
+                )
+                continue
+            seen_role_schemas.setdefault(role_name, (header_label, tools_map))
+
+        for tool_name, tool_meta in sorted(tools_map.items()):
+            raw_req = tool_meta.get("required")
+            required_set = (
+                {str(item) for item in raw_req}
+                if isinstance(raw_req, Sequence) and not isinstance(raw_req, (str, bytes))
+                else set()
+            )
+            raw_props = tool_meta.get("properties")
+            prop_list = (
+                [str(item) for item in raw_props]
+                if isinstance(raw_props, Sequence) and not isinstance(raw_props, (str, bytes))
+                else []
+            )
+            formatted_params = ", ".join(
+                f"{param}*" if param in required_set else param for param in prop_list
+            )
+            lines.append(f"- `{tool_name}({formatted_params})`: {tool_meta.get('description', '')}")
+
+
+def utf8_len(text: str) -> int:
+    """Return UTF-8 byte length of `text`."""
+    return len(text.encode("utf-8", errors="replace"))

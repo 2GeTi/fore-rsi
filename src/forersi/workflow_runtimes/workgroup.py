@@ -191,17 +191,6 @@ class Workgroup:
             for agent in self.agents.values()
         )
 
-    async def park_members(self) -> None:
-        """Park all live members into `RETIRED` dormancy without closing their terminal panes."""
-        live = [
-            agent
-            for agent in self.agents.values()
-            if agent.state not in (AgentState.RETIRED, AgentState.FAILED)
-        ]
-        if not live:
-            return
-        await asyncio.gather(*(agent.park_in_place() for agent in live))
-
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
         """Reactivate dormant `RETIRED` members in place, discarding only failed or quota-ineligible ones."""
         await self.discard_failed_members()

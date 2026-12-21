@@ -7,26 +7,26 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 English | [简体中文](guide_zh.md)
 
-Use this guide to pick a workflow across ForeRSI's three layers, write task files, sign in to agent backends, manage quota and budgets, steer live sessions, and read results in `Work progress` and `report.md`.
+Use this guide to choose a workflow, author task files, sign in to all four CLI backends, manage multi-account quota and cross-machine migration, steer live teams, and inspect results in `Work progress` and `report.md`.
 
-- Install & demo: see [Quick start](../README.md#quick-start)
-- Flags & files: see the [CLI Reference](cli.md)
-- Custom workflows: see [Custom Workflows](workflows.md)
+- First install and starter demo: see [Quick start](../README.md#quick-start)
+- Commands, flags, exit codes, and files: see the [CLI Reference](cli.md)
+- Built-in workflow map and Python SDK tutorial: see [Custom Workflows](workflows.md)
 
 ## Choose a workflow
 
-ForeRSI separates self-improvement into three layers alongside reusable sidecars you can run standalone or attach as subworkflows.
+ForeRSI separates autonomous improvement across three layers alongside reusable sidecar workflows that run either attached or standalone:
 
-| Target | Built-in workflow | Typical use |
+| Goal | Built-in workflow | Typical use |
 | --- | --- | --- |
-| Solve a concrete task | `task-default`, `task-inference` | Optimize code, ML models, benchmarks, or LLM inference throughput |
-| Improve a workflow package | `rsi-default` | Diagnose bottlenecks in a workflow's code or prompts across real runs |
-| Maintain ForeRSI itself | `forersi-maintain` | Evolve ForeRSI runtimes, CLI, TUI, terminal, built-in workflows, or docs |
-| Review, repair, or curate | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Inspect nodes, diagnose and repair a live session, or curate knowledge |
+| Solve a concrete task | `task-default`, `task-inference` | Optimize codebases, ML models, benchmarks, or LLM serving throughput |
+| Improve a workflow package | `rsi-default` | Diagnose bottlenecks in workflow code or prompts across real task runs |
+| Maintain ForeRSI itself | `forersi-maintain` | Evolve ForeRSI runtimes, CLI, TUI, terminal, built-in workflows, or docs in Git worktrees |
+| Review, repair, or curate | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Blind-check candidate nodes, diagnose and repair a session, or curate knowledge |
 
-Start from `task-default` for most engineering, benchmark, and Kaggle-style optimization tasks. Use `task-inference` when optimizing LLM serving latency, concurrency, or GPU memory where cluster profiling comes first.
+Start with `task-default` for general software engineering, algorithm competitions, and benchmark tuning. Pick `task-inference` when optimizing LLM serving latency, concurrency, or GPU memory where model and hardware roofline profiling comes first.
 
-Run the built-in inference workflow against a task file:
+Launch the built-in inference workflow against a task file:
 
 ```bash
 forersi --session vllm-opt \
@@ -34,9 +34,9 @@ forersi --session vllm-opt \
   --task tasks/inference/sglang-throughput.md
 ```
 
-This opens a new session named `vllm-opt`, starts with cluster profiling, and writes outputs to `outputs/vllm-opt/`.
+This creates a session named `vllm-opt`, profiles the target model and cluster topology first, and writes deliverables to `outputs/vllm-opt/`.
 
-Run `rsi-default` on a target workflow package:
+Run `rsi-default` to evolve an existing workflow package:
 
 ```bash
 forersi --session refine-task-flow \
@@ -44,13 +44,11 @@ forersi --session refine-task-flow \
   --task tasks/rsi-default/rsi-inference.md
 ```
 
-ForeRSI evolves a working copy of the target workflow over real inner task runs and writes candidate workflow directories under `outputs/refine-task-flow/workspaces/`.
+ForeRSI validates candidate workflow changes on real inner task runs and saves blind-verified workflow directories under `outputs/refine-task-flow/workspaces/`.
 
 ## Write a task
 
-You can omit `--task` and describe your goal directly in the Coordinator chat pane, or write a Markdown file with `--task path/to/task.md` for repeatable multi-hour runs.
-
-A good task file gives the team clear success criteria, hard boundaries, and a command that measures real outputs without polluting git checkouts.
+Omit `--task` when you want to describe your objective directly in the Coordinator chat pane. For repeatable multi-hour runs, put your goal, fixed constraints, budgets, and evaluation command in a Markdown file and pass `--task`:
 
 ```markdown
 # Minimize RMSE on tabular validation split
@@ -77,16 +75,17 @@ Run evaluation with ARTIFACTS_DIR set to the node's artifacts folder:
 python eval.py --output-dir "$ARTIFACTS_DIR"
 ```
 
-Keep these principles in mind when defining teams and constraints:
+Four habits keep long runs focused and easy to verify:
 
-- Team role sizing: Two to four Explorers create healthy parallel branches, while one Experimenter and one Checker keep resource contention and review overhead low. Set the Coordinator's backend and model on the launch command (`--harness`, `--model`, `--effort`), and assign the remaining workgroups under `## Agent team`.
-- Cross-family Checker: Put Checker on a different model family than Explorers so implementation and evaluation bugs get caught independently.
-- Whole-task vs branch stops: Put overall end conditions in stop conditions, while time, token, USD, and per-backend limits belong in budgets so raising a limit later does not alter the scientific goal.
-- Evaluation isolation: Write predictions, logs, and temporary build files inside `ARTIFACTS_DIR` instead of the code checkout so `workspaces/` stay clean across candidate branches.
+- Right-size team concurrency: Two to four Explorers explore orthogonal branches cleanly, while one Experimenter schedules shared hardware and one Checker verifies candidates. Set the entry Coordinator's backend and model with `--harness` and `--model`, and list the remaining roles under your team section.
+- Use a cross-family Checker: Assign Checker to a different model family than Explorers so subtle leakage and evaluation bugs get caught in a fresh context.
+- Separate stop conditions from budgets: Put scientific or engineering target scores in stop conditions, and keep time, token, USD, and per-backend caps in budgets so extending a budget later never alters the goal.
+- Isolate evaluation outputs: Write predictions, logs, and temporary build artifacts into `$ARTIFACTS_DIR` so candidate Git checkouts under `workspaces/` stay clean.
 
-Try the bundled CPU starter task to see this structure in action:
+Before starting a full run, inspect the rendered prompts, state graphs, and single-turn read-only walkthrough with `forersi check` (or add `--static-only` for a sub-second 0-token check):
 
 ```bash
+forersi check --workflow task-default --task house-prices-cpu
 forersi --session house-prices \
   --workflow task-default \
   --task house-prices-cpu
@@ -94,20 +93,20 @@ forersi --session house-prices \
 
 ## Configure agent backends
 
-ForeRSI supports `pi`, `codex`, `claude`, and `agy` as native CLI backends. By default every role uses `--harness`, or you can assign different backends and models per role inside your task prompt or task file.
+ForeRSI runs Pi, OpenAI Codex, Claude Code, and Google Antigravity natively. Every role defaults to the backend selected by `--harness` unless assigned separately in the task specification.
 
 ### Sign in and run headless
 
-Run `forersi` once interactively to follow each backend's guided login flow, or configure API credentials before starting detached sessions on headless hosts.
+Launch `forersi` interactively once to follow guided terminal sign-in for any unauthenticated backend, or export API credentials ahead of time on headless servers:
 
-| Backend | Interactive sign-in | Headless API or token variables | Profile directory override |
+| `--harness` | Interactive sign-in | Headless API or token variables | Profile directory override |
 | --- | --- | --- | --- |
-| `pi` | Provider selector TUI | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
-| `codex` | ChatGPT browser, device code, or API key | `OPENAI_API_KEY`, or `codex login --with-api-key` | `CODEX_HOME` |
+| `pi` | Built-in provider selector | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, or run `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
-| `agy` | Antigravity login or `GEMINI_API_KEY` | `GEMINI_API_KEY`, or `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
+| `agy` | Antigravity sign-in or Gemini API key | `GEMINI_API_KEY`, or set `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
 
-Start a session where `Explorer` agents use Claude and the rest of the team uses Codex:
+Launch a mixed-backend session with Codex as the entry default and per-role Claude or Pi assignments inside the task file:
 
 ```bash
 forersi --session mixed-team \
@@ -115,9 +114,7 @@ forersi --session mixed-team \
   --task path/to/task.md
 ```
 
-Specify the per-role breakdown inside `path/to/task.md` or in your opening Coordinator message so each workgroup launches on its assigned backend.
-
-When your `claude` CLI is wrapped in an alias or launcher script instead of sitting directly on `PATH`, point ForeRSI to it explicitly:
+When your `claude` CLI sits behind a custom wrapper script outside `PATH`, point ForeRSI to the executable explicitly:
 
 ```bash
 export FORERSI_CLAUDE_EXECUTABLE="$HOME/.local/bin/claude-work"
@@ -126,9 +123,9 @@ forersi --session work --harness claude
 
 ### Context window and custom pricing
 
-Every team member defaults to a `500,000` token context window and compacts earlier conversation history at `80%` usage. You can change `context_window_tokens` and `auto_compact_percent` per task by instructing the Coordinator.
+Team members default to a 500,000-token context window and compact earlier conversation history at 80% usage. You can adjust the target window size or compaction percentage in your task description or by messaging the Coordinator.
 
-If your session uses self-hosted or unlisted models and you set a USD `cost_budget`, add per-1M-token rates to `~/.config/forersi/pricing.toml` so cost estimates stay accurate:
+If your session uses self-hosted or unlisted models alongside a USD cost budget, add per-1M-token USD rates in `~/.config/forersi/pricing.toml`:
 
 ```toml
 [models."deepseek/deepseek-reasoner"]
@@ -138,61 +135,65 @@ output = 2.19
 ```
 
 <details>
-<summary>Backend defaults, context-window overrides, and custom Pi provider setup</summary>
+<summary>Backend context windows, compaction variables, and web-access defaults</summary>
 
-- `codex`: When `$CODEX_HOME/config.toml` leaves `model_context_window` unset, ForeRSI caps `context_window_tokens` to the model's catalog limit from `model_catalog_json`, `$CODEX_HOME/models_cache.json`, or ForeRSI's built-in table, while unrecognized custom models keep Codex's native window. When `model_auto_compact_token_limit` and `model_post_turn_compact_threshold_percent` are unset, ForeRSI sets `model_post_turn_compact_threshold_percent` to `auto_compact_percent`. When `web_search` and `[features]` search toggles (`web_search_cached = true`, `web_search_request = false`, or `web_search = false`) are unset and enterprise requirements permit `"live"`, ForeRSI sets `web_search = "live"`; set `sandbox_workspace_write.network_access = true` if you also want shell commands such as `git clone` or `curl` inside the sandbox.
-- `claude`: ForeRSI enables `[1m]` automatically for `Opus 4.6`, `Sonnet 4.6`, and `Sonnet 4.5` models (as well as `opus` and `sonnet` aliases) when active credentials support 1M context, unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is set to a truthy value (`1`, `true`, `yes`, `on`). Set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to preserve custom gateway model limits, or set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` to control compaction thresholds. ForeRSI passes read-only `WebSearch` and `WebFetch` in `--allowedTools`, leaving `permissions.deny`, `permissions.ask`, and managed enterprise rules in control; shell commands remain subject to your `Bash` permission rules.
-- `pi`: Built-in providers follow each model's catalog limit. If `$PI_CODING_AGENT_DIR/models.json` (`~/.pi/agent/models.json` by default) defines custom `models` or `modelOverrides.<id>.contextWindow`, `pi` keeps your limit instead.
-- `agy`: ForeRSI stores per-member runtime settings under `<session>/runtime/harnesses/agy/` (reading `statusLine` from `~/.gemini/antigravity-cli/settings.json` and setting `modelProvider` to `gemini` when `GEMINI_API_KEY` is set without `AGY_ADC_AUTH=true`) and sets `AGY_CLI_AUTO_COMPACT_OVERRIDE` from the task window and compaction percent unless already set in your environment.
+| Backend | Default window and compaction | Overrides and web access |
+| --- | --- | --- |
+| `codex` | Caps to the model catalog window when `config.toml` leaves it unset, and sets post-turn compaction to the task threshold | Enables `web_search = "live"` when search settings are unset and permitted; set `sandbox_workspace_write.network_access = true` for direct sandbox networking |
+| `claude` | Enables `[1m]` automatically on Opus 4.6 and Sonnet 4.6 / 4.5 when credentials support 1M context | Set `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` to opt out; override limits via `CLAUDE_CODE_MAX_CONTEXT_TOKENS` or `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`; allows read-only web search subject to local permission rules |
+| `pi` | Built-in providers follow model catalog limits and compact at the task percentage | Set custom windows in `$PI_CODING_AGENT_DIR/models.json` under `modelOverrides.<id>.contextWindow` |
+| `agy` | Writes per-member runtime settings under `<session>/runtime/harnesses/agy/` and computes the compaction token threshold | Export `AGY_CLI_AUTO_COMPACT_OVERRIDE` to override the compaction token limit explicitly |
 
 </details>
 
 ## Monitor quota, pause, resume, and migrate
 
-ForeRSI keeps session cost, model quota, and runtime state separate so you can pause, recover, extend limits, or move across machines without losing exploration history.
+ForeRSI tracks session spend separately from provider account balances so you can pause anytime, rotate across accounts on quota limits, run detached in the background, or move a session directory across machines.
 
 ### Manage multiple accounts and check quota
 
-In a running or resumable local session, focus `Work progress` and press `b`, or click `[⚙ Accounts & Budgets]` in the left sidebar, to manage accounts and view live quota alongside session spend (completed root sessions and `--ssh` mirrors skip local quota queries):
+In a running or resumable local session, focus `Work progress` and press `b` to open the Accounts & Budgets panel (completed root sessions and `--ssh` mirrors skip local balance queries):
 
-- Directory-isolated profiles: On `codex` (`CODEX_HOME`), `claude` (`CLAUDE_CONFIG_DIR`), and `pi` (`PI_CODING_AGENT_DIR`), click `[+ Account]` to run native CLI sign-in inside an isolated directory without modifying global `~/.codex/auth.json`, `~/.claude`, or `~/.pi/agent/auth.json`. ForeRSI promotes and activates the profile only after sign-in succeeds, so pressing `Ctrl+C` leaves your active account unchanged, and `[Sign out]` detaches ForeRSI without deleting host default credentials. Running members and an idle Coordinator pick up account switches between turns while keeping conversation history.
-- Single-instance Antigravity (`agy`): Desktop login uses a single OS Keychain session; click `[Switch]` to run `agy acp --login` in place.
-- Subscription quota: Reads rolling remaining percentages and reset timestamps for `codex`, `claude`, and `agy` without touching session cost ledgers.
-- API balances: Displays live balances for `pi` when `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, or `MOONSHOT_API_KEY` is active in your standard configuration.
-- Refresh cadence: Quota readings cache locally for 5 minutes and never poll in the background when the modal is closed. Click `[↻ Refresh]` inside the modal for an immediate re-query.
+- Directory-isolated profiles: Clicking add-account under Codex, Claude Code, or Pi runs native CLI login inside an isolated profile directory without touching global credentials on the host. Profiles activate only after login succeeds, so cancelling with `Ctrl+C` leaves your active account intact, and running agents pick up account switches between turns without losing chat history.
+- Antigravity account switch: Desktop login uses a single OS Keychain session; clicking switch runs `agy acp --login` in place.
+- Subscription windows and API balances: Displays rolling remaining percentages and reset timestamps for Codex, Claude Code, and Antigravity, plus live API balances for Pi when standard DeepSeek, OpenRouter, or Moonshot keys are active.
+- Cached queries: Readings cache locally for 5 minutes with zero background polling while closed; click the refresh button inside the panel to re-query immediately.
 
 ### Pause, recover, and resume
 
-While attached to the interactive workspace, the bottom of the left sidebar shows `Status: Running`, `[|| Pause]`, and `[■ Terminate]`, plus `[▶ Resume]` whenever paused.
+While attached to a workspace, the left sidebar footer provides session lifecycle controls, and the top alert bar surfaces one-click actions whenever a budget cap, quota limit, or expired login pauses execution:
 
-When a session pauses on a time limit, token cap, USD cap, quota limit, or missing login, the top alert bar in `Work progress` offers one-click recovery:
+| Control or alert button | Action |
+| --- | --- |
+| `[|| Pause]` / `[▶ Resume]` | Pause all active members at a clean checkpoint, or resume execution |
+| `[■ Terminate]` | Finalize the session and write the closing report |
+| `[detach]` | Close the terminal viewer while keeping the workflow running in the background |
+| `[+2h & Resume]`, `[+$200 & Resume]`, `[+500M & Resume]` | Extend a reached runtime, USD, or token budget cap and resume in one click |
+| `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
+| `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
 
-- Limit or login pause: Click `[+2h & Resume]`, `[+$200 & Resume]`, `[+500M & Resume]`, `[+$200/+500M & Resume]`, or `[Sign in / Switch]` to resolve the pause in one step, or press `b` to enter custom caps and per-harness failover budgets.
-- Account rotation and quota wait: When `codex`, `claude`, or `pi` hits a quota limit, ForeRSI records any deterministic reset timestamp reported by the error or provider quota query and rotates to the next healthy saved account on that backend before shifting slots to fallback models. Auto-resume stays off by default; toggle `[○ Auto-resume]` in the alert bar, `Quota auto-resume` in `Accounts & Budgets`, or start with `--auto-resume-on-quota-reset` to resume automatically once a provider-reported reset window opens, without inventing fallback timers when unreported.
-- Unexpected process exit: Enabled `--auto-resume-on-quota-reset` sessions also respawn active members from the latest checkpoint after unexpected host kills, excluding manual `[|| Pause]` and `forersi stop`.
+When Codex, Claude Code, or Pi hits a quota limit, ForeRSI rotates to the next available saved account on that backend before shifting slots to fallback models. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
-When you start an interactive local session from a desktop terminal without inline Kitty PNG graphics, ForeRSI automatically opens Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smoother mouse handling and inline charts. Set `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
+When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
 
-Run long sessions unattended in the background:
+Start a long run unattended in the background:
 
 ```bash
 forersi --session nightly-run --task path/to/task.md --detach
 ```
 
-This starts the session and prints its name and output directory without attaching a terminal UI. Check status or reattach later:
+ForeRSI prints the session name and output directory and returns immediately. Check status or attach anytime:
 
 ```bash
 forersi list
 forersi --session nightly-run
 ```
 
-Click `[detach]` in the left sidebar footer or press `Ctrl+B` then `q` to close only your viewer while keeping running agents active. Pressing `Ctrl+C` behaves differently by session state: while agents are running, press `Ctrl+C` twice in short succession to stop cleanly; when paused, in standby, finished, or viewing an archived report, a single `Ctrl+C` exits.
-
 ### Continue or migrate sessions
 
-You can carry verified discoveries into a fresh session with `--reference` or copy an entire session directory to a stronger machine.
+Carry prior work into a fresh session with `--reference`, or copy an entire session directory to another host and resume there.
 
-Start a follow-up session referencing one or more prior runs:
+Start a follow-up run referencing one or more prior sessions:
 
 ```bash
 forersi --session sglang-round2 \
@@ -200,30 +201,42 @@ forersi --session sglang-round2 \
   --task tasks/inference/sglang-throughput.md
 ```
 
-ForeRSI mounts each `--reference` session read-only without modifying it, letting `rsi-default` and `sidecar-*` inspect those records directly. In `task-default` and `task-inference`, when constraints and evaluation rules match, the lead Explorer and Checker can adopt pool nodes from one compatible reference session. They can seed `#0` directly from a verified `mature` or valid-measured `retired` node, or keep `#0` or a settled ancestor as a common root to bring in complementary `mature` frontier branches, reconstructible `retired` plateau branches, or interrupted partial snapshots (imported as immutable `retired` snapshots so new work opens a child branch). Referenced `shared/` docs remain available, and `knowledge_base/` entries can be imported across multiple `--reference` sessions.
+ForeRSI mounts every `--reference` target read-only so prior sessions are never altered:
 
-Move an entire session directory (`outputs/<session>/`) to another machine using `--session path/to/session` to view history offline or resume work there:
+- Task workflow continuation: When constraints and evaluation rules match, the new team can seed `#0` directly from a verified frontier node in a compatible reference run, or import complementary prior branches as read-only snapshots to open clean child branches on top while reusing `shared/` notes and `knowledge_base/` articles across multiple references.
+- Workflow evolution and sidecars: `rsi-default` and `sidecar-*` inspect the referenced exploration graph, workspace diffs, and raw transcripts directly to diagnose workflow bottlenecks, blind-check nodes, or curate knowledge.
+
+To move a session onto a larger machine, copy `<output-dir>/<session>/` and resume by directory path:
 
 ```bash
 forersi resume --session /data/runs/sglang-round1
 ```
 
-If paths inside the moved folder still point to the old host, adjust them once in your opening prompt so the team continues on local resources.
+If runbooks inside the copied folder still point to paths from the previous host, send one note to the Coordinator in chat so the team updates local paths and continues.
 
 ## Steer a running team
 
-Once a session is running, talk to the Coordinator in plain language in its chat pane whenever you want to shift priorities, adjust budgets, pause exploration, or assign different models.
+You do not need to wait for a round to finish before changing course. Message the Coordinator in plain language anytime:
 
-- Priority shifts: Ask the Coordinator to drop a dead-end line of work, toggle `elastic_slots`, or stop a specific exploration branch.
-- Live budget and team updates: Press `b` in `Work progress` to adjust time, token, or USD limits, per-harness caps, role concurrency and models, or `Quota auto-resume` without restarting running agents (you can also ask the Coordinator in chat).
-- Built-in oversight: Watchdog sleeps at zero idle tokens during healthy runs and wakes on physical progress anomalies to audit raw diffs and exit codes, preempt-steer healthy slots, reset poisoned turns with clean Turn-1 briefings, and flag invalid measurements (while breakthrough knowledge notes are co-verified by Checker during promotion).
-- On-demand sidecars: Run `sidecar-watchdog` against an existing session with `--reference <session>` to review progress externally, or run `sidecar-knowledge` offline to curate findings across sessions.
+- Shift exploration priorities: Ask the Coordinator to retire low-yield branches, prioritize a new mechanism, or toggle elastic concurrency slots.
+- Update budgets and roles live: Press `b` in `Work progress` to change time, token, USD, or per-backend limits, role concurrency, assigned models, or quota auto-resume without restarting active agents (or ask the Coordinator in chat).
+- Built-in oversight and on-demand sidecars: Watchdog sleeps at zero idle tokens during healthy runs and wakes on physical progress anomalies to inspect raw diffs and exit codes, steer healthy slots with new facts, reset drifted turns with clean Turn-1 briefings, and repair invalid pool records, while breakthrough knowledge notes are co-verified by Checker during promotion. You can also run `sidecar-watchdog` externally with `--reference`, or run `sidecar-knowledge` standalone to curate findings offline.
 
 <details>
 <summary>Run manual external experiments or clear unconfirmed cleanup</summary>
 
-- External operator handoff: If benchmarks must run on an external cluster or under manual control, ask the Coordinator to omit the `Experimenter` role after any active team runs finish. When a node enters `queued_for_experiment`, inspect `<output-dir>/<session>/explorations/<id>-<name>/record.md` for its checkout path and evaluation request. Run the benchmark, stop any test processes, write narrative notes to `experiment_report.md` (`<= 1 MiB`), write structured metrics to `experiment_report.json`, and ask the Coordinator in chat to relay the result. Use `"status": "valid"` for full baseline-equivalent runs, `"reference"` for fast screens, `"failed"` with `"value": null` for crashed or truncated runs, or `"measurements": []` for qualitative checks.
-- Clearing unconfirmed cleanup: When an interrupted experiment reports `resources_released: false`, ForeRSI holds the leased units and flags the node `Blocked` (`Experiment cleanup unconfirmed` in `Work progress` and `report.md`) so later runs do not collide with leftover processes. Verify on the host that processes, GPUs, and ports are free, then tell the Coordinator in chat to confirm cleanup so queued experiments continue without re-running valid measurements.
+When benchmarks must run manually on an external cluster, ask the Coordinator to set Experimenter quota to 0 after in-flight runs finish. Once a candidate enters the experiment queue, check `<output-dir>/<session>/explorations/<id>-<name>/record.md` for its workspace path and benchmark request. After running the benchmark and stopping all test processes, write notes to `experiment_report.md` (up to 1 MiB) and structured results to `experiment_report.json` in that node folder, then tell the Coordinator in chat to record the report.
+
+Use these `status` values for each entry in `experiment_report.json`:
+
+| `status` value | When to use it |
+| --- | --- |
+| `"valid"` | Full baseline-equivalent evaluation completed with zero errors |
+| `"reference"` | Reduced-sample or single-component fast screening measurement |
+| `"failed"` | Crashed, timed-out, or truncated run (set `value` to `null`) |
+| Empty list `[]` | Qualitative build or correctness check with no numeric metrics (`"measurements": []`) |
+
+If an interrupted benchmark reports `resources_released: false`, ForeRSI holds the hardware lease and marks the node as waiting for cleanup confirmation so queued runs do not collide with stray processes. Once you verify on the host that processes, GPUs, and ports are free, tell the Coordinator in chat to confirm cleanup and release the queue without re-running valid measurements.
 
 Sample `experiment_report.json`:
 
@@ -257,26 +270,32 @@ Sample `experiment_report.json`:
 
 ## Inspect Work progress and report.md
 
-Open any active or saved session to watch progress live in `Work progress` or inspect finished artifacts directly on disk.
+Attach to any active or saved session to explore the live `Work progress` canvas in your terminal, or read the generated Markdown report directly on disk.
 
 ### Work progress workspace
 
-The left sidebar lists every agent pane, `Status: ...`, `[|| Pause]` / `[▶ Resume]`, `[■ Terminate]`, `[detach]`, `[⚙ Accounts & Budgets]`, and active or saved `Inner sessions` (such as `sidecar-checker`, `sidecar-watchdog`, or inner `task-*` runs under `rsi-default`). Click any item to switch panes (focusing a live child or `--ssh` session's `Coordinator` attaches directly to its native interactive CLI), or click `EN/中文` at the bottom to toggle interface language.
+The left sidebar lists every agent pane, lifecycle controls, the Accounts & Budgets button, and active or saved inner sessions. Click any entry to switch panes; selecting the Coordinator of a live child session or `--ssh` remote session connects directly to its native interactive CLI.
 
-Keyboard shortcuts inside `Work progress`:
+Keyboard shortcuts when `Work progress` is focused:
 
-- Upper canvas tabs: Press `1` for `Exploration graph` or `2` for `Agent team`. In terminals with Kitty PNG graphics support (Ghostty, Kitty, WezTerm), chart-producing workflows keep `Progress charts` visible in the top bar from startup (press `3`). Click a member card in `Agent team` to jump straight to that agent's terminal pane.
-- Graph controls: Click `[−]` / `[100%]` / `[+]` on the horizontal middle divider (or press `-`, `0`, `+`/`=`) to zoom, press `h`/`l` or `[`/`]` (uppercase `H`/`L` for larger steps) to pan horizontally, and click any exploration card to inspect its proposal, iteration logs, and experiment measurements.
-- Lower detail tabs: Press `o` for `Overview`, `c` for `Cost & usage`, `m` for `Message space`, or `k` for `Task knowledge`. Selecting an exploration card reveals `Proposal` and `Experiments`; selecting a Watchdog card reveals `Watchdog report`.
-- Quick actions: Press `b` to open `Accounts & Budgets`, `r` to resume a paused or interrupted session, or `Esc` / `Backspace` to return from an inner session back to its parent.
+| Key | Action |
+| --- | --- |
+| `1` / `2` / `3` | Switch the upper canvas between Exploration graph, Agent team, and Progress charts (always visible on Kitty-capable terminals) |
+| `-`, `0`, `+` or `=` | Zoom out, reset to 100%, or zoom in on the graph (or click the divider zoom buttons) |
+| `h` / `l` or `[` / `]` | Pan horizontally across the graph; hold Shift (`H` / `L`) for larger steps |
+| `o` / `c` / `m` / `k` | Switch the lower detail pane between Overview, Cost & usage, Message space, and Task knowledge (selecting a card adds Proposal, Experiments, or Watchdog report tabs) |
+| `b` | Open the Accounts & Budgets modal |
+| `r` or `R` | Resume a paused or interrupted session from its latest checkpoint, or confirm an in-place conversation refresh when a live idle Coordinator reaches the compaction rotation threshold |
+| `Esc` or `Backspace` | Return from an inner session view to its parent session |
+| `Ctrl+B` then `q` | Detach back to your shell while keeping active agents running |
 
-Inside `Progress charts`, switch X-axes between active runtime, evaluation step, USD cost, LLM calls, tokens, and compute time, or click `[PNG ↗]` to open a high-resolution static or animated PNG of the active chart in your OS viewer. On terminals without Kitty graphics (such as macOS `Terminal.app` or iTerm2), click any metric column header in `Overview` (`Benchmark comparison`) to open its PNG chart directly.
+Inside Progress charts, switch the X-axis across active runtime, evaluation step, USD cost, LLM calls, total tokens, or experiment compute time, and click the PNG button to open a high-resolution static or animated chart in your OS viewer. On terminals without Kitty graphics (such as macOS Terminal.app or iTerm2), click any metric column header in the Overview benchmark table to open its PNG chart directly.
 
 ### Live report.md and charts
 
-ForeRSI updates `<output-dir>/<session>/report.md` and `report_assets/` continuously whenever nodes finish measurements or branches converge:
+ForeRSI refreshes `<output-dir>/<session>/report.md` and `report_assets/` automatically whenever nodes record measurements or branches settle:
 
-- Overview & Metric progress: Summarizes the active goal, latest Watchdog link, and baseline vs strongest score per condition and metric.
-- Efficiency and cost: Breaks down active runtime, experiment compute (wall-clock and device unit-time), deduplicated LLM token counts across forks, call counts, and estimated USD cost by role, model, and exploration node.
-- Explorations, Knowledge base & Measurements: Lists key nodes (baseline, active, leading, mature, and recent attempts; complete unpruned history lives in `explorations/lineage.sqlite3`), promoted domain and meta-knowledge entries, condition-grouped measurement tables, and any stopped branches or unconfirmed experiment cleanups.
-- Progress charts: Pairs adopted milestone progression with full search trajectory in both SVG and animated PNG formats, alongside collapsible alternate X-axis views by active runtime and evaluation step.
+- Overview and metric progress: Summarizes the task goal, latest Watchdog report link, and baseline versus strongest verified score per condition.
+- Efficiency and cost: Breaks down active runtime, experiment compute time, deduplicated token usage across branch forks, call counts, and estimated USD spend by role, model, and node.
+- Explorations, knowledge, and measurements: Lists baseline, active, leading, mature, and recent nodes (full unpruned history lives in `explorations/lineage.sqlite3`), promoted knowledge articles, condition-grouped benchmark tables, and any pending resource cleanup notices.
+- Milestone and trajectory charts: Renders adopted milestone progression alongside the full search trajectory in SVG and animated PNG formats, with collapsible alternate views plotted against active runtime and evaluation steps.

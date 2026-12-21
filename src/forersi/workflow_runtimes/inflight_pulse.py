@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 from collections import OrderedDict
@@ -25,13 +26,13 @@ from pathlib import Path
 from forersi.agent_runtimes.saved_transcript import list_saved_member_transcript_files
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.agent_runtimes.usage_store import MemberUsage, stat_sig
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
 )
+from forersi.workflow_runtimes.workspace_provisioning import run_git
 
 __all__ = [
     "InFlightPulseMonitor",
@@ -55,9 +56,18 @@ READ_TOOL_TOKENS = frozenset(
         "view",
         "view_file",
         "inspect",
+    }
+)
+EXTERNAL_RESEARCH_TOOL_TOKENS = frozenset(
+    {
         "websearch",
         "webfetch",
         "search_web",
+        "web_search",
+        "web_fetch",
+        "fetch_url",
+        "research_search",
+        "research_fetch_fulltext",
     }
 )
 WRITE_TOOL_TOKENS = frozenset(
@@ -83,6 +93,21 @@ EXEC_TOOL_TOKENS = frozenset(
         "execute",
     }
 )
+SLICE_READ_TOOL_TOKENS = frozenset({"read", "read_file", "view", "view_file"})
+EXTERNAL_FETCH_CMD_RE = re.compile(
+    r"(?:git\s+clone\b|curl\s+|wget\s+|gh\s+repo\b|arxiv\.org|huggingface\.co|api\.openalex\.org|research_fetch)",
+    re.IGNORECASE,
+)
+VISUAL_ASSET_RE = re.compile(r"\.(?:png|jpe?g|svg|pdf)\b", re.IGNORECASE)
+PRINCIPLE_REANCHOR_TOKENS = (
+    "workflows/principles/",
+    "operator_intent.md",
+    "code-style.md",
+    "code-review.md",
+    "eval_and_velocity.md",
+    "oversight_and_hygiene.md",
+    "blind_review.md",
+)
 EXIT_CODE_RE = re.compile(r"(?:exit[ _-]?code|returncode)\s*[:=]\s*(-?\d+)", re.IGNORECASE)
 
 
@@ -107,6 +132,15 @@ class MemberInFlightPulse:
     write_calls: int = 0
     exec_calls: int = 0
     mcp_calls: int = 0
+    external_research_calls: int = 0
+    external_fetch_commands: int = 0
+    file_slice_reads: int = 0
+    micro_slice_reads: int = 0
+    visual_assets_generated: int = 0
+    visual_asset_reads: int = 0
+    principle_read_count: int = 0
+    calls_since_principle_read: int = 0
+    compactions_since_principle_read: int = 0
     tool_error_count: int = 0
     consecutive_tool_error_streak: int = 0
     repeated_error_signature_streak: int = 0
@@ -117,11 +151,21 @@ class MemberInFlightPulse:
     workspace_deleted_lines: int = 0
     workspace_untracked_files: int = 0
 
+    @property
+    def micro_slice_ratio(self) -> float:
+        """Share of explicit slice reads inspecting at most 120 lines."""
+        return (
+            round(self.micro_slice_reads / self.file_slice_reads, 3)
+            if self.file_slice_reads
+            else 0.0
+        )
+
     def to_dict(self) -> dict[str, object]:
         """Serialize this pulse snapshot for `target_context` JSON artifacts."""
         data = asdict(self)
         data["item_ids"] = list(self.item_ids)
         data["active_cost_usd"] = round(self.active_cost_usd, 6)
+        data["micro_slice_ratio"] = self.micro_slice_ratio
         return data
 
 
@@ -147,6 +191,15 @@ class TranscriptIncrementalCursor:
     write_calls: int = 0
     exec_calls: int = 0
     mcp_calls: int = 0
+    external_research_calls: int = 0
+    external_fetch_commands: int = 0
+    file_slice_reads: int = 0
+    micro_slice_reads: int = 0
+    visual_assets_generated: int = 0
+    visual_asset_reads: int = 0
+    principle_read_count: int = 0
+    calls_since_principle_read: int = 0
+    last_principle_read_compaction: int = -1
     tool_error_count: int = 0
     consecutive_tool_error_streak: int = 0
     repeated_error_signature_streak: int = 0
@@ -161,7 +214,7 @@ class MemberWakeWatermark:
 
     transcript_path: str = ""
     compaction_events: int = 0
-    degraded_compaction_alerted: bool = False
+    alerted_compaction_count: int = 0
     error_streak_watermark: int = 0
     unprobed_writes_watermark: int = 0
     unprobed_lines_watermark: int = 0
@@ -227,13 +280,18 @@ class InFlightPulseMonitor:
                 if isinstance(raw_ids, (list, tuple))
                 else ()
             )
+            member_usage = members_by_name.get(member_name)
+            prompt_trace = member_usage.active_prompt_trace if member_usage is not None else None
+            compactions_now = prompt_trace.compaction_events if prompt_trace is not None else 0
+
             tx_path = resolve_live_transcript_path(
                 resolved_session, member_name, row.get("transcript_path")
             )
-            cursor = self.advance_transcript_cursor(tx_path) if tx_path is not None else None
-
-            member_usage = members_by_name.get(member_name)
-            prompt_trace = member_usage.active_prompt_trace if member_usage is not None else None
+            cursor = (
+                self.advance_transcript_cursor(tx_path, current_compactions=compactions_now)
+                if tx_path is not None
+                else None
+            )
 
             ws_path = resolve_bound_workspace_path(item_ids, items_by_id)
             files_changed, added_lines, deleted_lines, untracked_files = (
@@ -273,6 +331,31 @@ class InFlightPulseMonitor:
                     write_calls=cursor.write_calls if cursor is not None else 0,
                     exec_calls=cursor.exec_calls if cursor is not None else 0,
                     mcp_calls=cursor.mcp_calls if cursor is not None else 0,
+                    external_research_calls=(
+                        cursor.external_research_calls if cursor is not None else 0
+                    ),
+                    external_fetch_commands=(
+                        cursor.external_fetch_commands if cursor is not None else 0
+                    ),
+                    file_slice_reads=cursor.file_slice_reads if cursor is not None else 0,
+                    micro_slice_reads=cursor.micro_slice_reads if cursor is not None else 0,
+                    visual_assets_generated=(
+                        cursor.visual_assets_generated if cursor is not None else 0
+                    ),
+                    visual_asset_reads=cursor.visual_asset_reads if cursor is not None else 0,
+                    principle_read_count=cursor.principle_read_count if cursor is not None else 0,
+                    calls_since_principle_read=(
+                        cursor.calls_since_principle_read if cursor is not None else 0
+                    ),
+                    compactions_since_principle_read=(
+                        max(
+                            0,
+                            (prompt_trace.compaction_events if prompt_trace is not None else 0)
+                            - cursor.last_principle_read_compaction,
+                        )
+                        if (cursor is not None and cursor.last_principle_read_compaction >= 0)
+                        else (prompt_trace.compaction_events if prompt_trace is not None else 0)
+                    ),
                     tool_error_count=cursor.tool_error_count if cursor is not None else 0,
                     consecutive_tool_error_streak=(
                         cursor.consecutive_tool_error_streak if cursor is not None else 0
@@ -297,12 +380,26 @@ class InFlightPulseMonitor:
         session_key: str,
         pulses: Sequence[MemberInFlightPulse],
     ) -> None:
-        """Record initial per-member watermarks at the start of a `wait_for_wakeup` window."""
+        """Record initial per-member watermarks at the start of a `wait_for_wakeup` window.
+
+        Preserves `alerted_compaction_count` whenever a member remains on the same `transcript_path`
+        so previously handled `compaction_events` generations never re-fire false wakeup storms on
+        subsequent sleep cycles.
+        """
         with self.lock:
             for pulse in pulses:
-                self.wake_watermarks[(session_key, pulse.member)] = MemberWakeWatermark(
-                    transcript_path=pulse.transcript_path or "",
+                key = (session_key, pulse.member)
+                tx = pulse.transcript_path or ""
+                prior = self.wake_watermarks.get(key)
+                preserved_alerted_compactions = (
+                    prior.alerted_compaction_count
+                    if prior is not None and prior.transcript_path == tx
+                    else 0
+                )
+                self.wake_watermarks[key] = MemberWakeWatermark(
+                    transcript_path=tx,
                     compaction_events=pulse.compaction_events,
+                    alerted_compaction_count=preserved_alerted_compactions,
                     error_streak_watermark=max(
                         pulse.consecutive_tool_error_streak,
                         pulse.repeated_error_signature_streak,
@@ -330,32 +427,39 @@ class InFlightPulseMonitor:
                     wm = MemberWakeWatermark(transcript_path=tx)
                     self.wake_watermarks[key] = wm
 
-                if pulse.compaction_events > wm.compaction_events:
+                compaction_advanced = pulse.compaction_events > wm.compaction_events
+                if compaction_advanced:
                     wm.compaction_events = pulse.compaction_events
                     signals.append(
                         f"inflight_compaction_detected({pulse.member},compactions={pulse.compaction_events})"
-                    )
-                if (
-                    not wm.degraded_compaction_alerted
-                    and pulse.compaction_events >= 2
-                    and (
-                        pulse.active_tokens >= 80_000
-                        or pulse.call_count >= 120
-                        or pulse.writes_since_last_exec >= 3
-                        or pulse.tool_error_count >= 2
-                    )
-                ):
-                    wm.degraded_compaction_alerted = True
-                    signals.append(
-                        f"inflight_multi_compaction_degradation({pulse.member},"
-                        f"compactions={pulse.compaction_events},calls={pulse.call_count},"
-                        f"tokens={pulse.active_tokens})"
                     )
 
                 streak = max(
                     pulse.consecutive_tool_error_streak,
                     pulse.repeated_error_signature_streak,
                 )
+                if pulse.compaction_events > wm.alerted_compaction_count:
+                    window_degraded = (
+                        pulse.latest_prompt_tokens >= 136_000
+                        if pulse.latest_prompt_tokens > 0
+                        else compaction_advanced
+                    )
+                    if pulse.compaction_events >= 3 or (
+                        pulse.compaction_events >= 2
+                        and (
+                            window_degraded
+                            or pulse.call_count >= 200
+                            or pulse.writes_since_last_exec >= 3
+                            or streak >= 2
+                        )
+                    ):
+                        wm.alerted_compaction_count = pulse.compaction_events
+                        signals.append(
+                            f"inflight_multi_compaction_degradation({pulse.member},"
+                            f"compactions={pulse.compaction_events},calls={pulse.call_count},"
+                            f"prompt_tokens={pulse.latest_prompt_tokens})"
+                        )
+
                 if streak == 0:
                     wm.error_streak_watermark = 0
                 else:
@@ -394,7 +498,12 @@ class InFlightPulseMonitor:
                         )
         return signals
 
-    def advance_transcript_cursor(self, transcript_path: Path) -> TranscriptIncrementalCursor:
+    def advance_transcript_cursor(
+        self,
+        transcript_path: Path,
+        *,
+        current_compactions: int = 0,
+    ) -> TranscriptIncrementalCursor:
         """Seek to the last committed newline offset of `transcript_path` and parse new rows only."""
         try:
             resolved = transcript_path.resolve()
@@ -444,7 +553,9 @@ class InFlightPulseMonitor:
                     except ValueError:
                         continue
                     if isinstance(parsed, dict):
-                        apply_pulse_jsonl_record(cursor, parsed)
+                        apply_pulse_jsonl_record(
+                            cursor, parsed, current_compactions=current_compactions
+                        )
 
         cursor.inode = end_stat.st_ino
         cursor.mtime_ns = end_stat.st_mtime_ns
@@ -495,15 +606,7 @@ class InFlightPulseMonitor:
         deleted_lines = 0
         untracked_files = 0
         with suppress(OSError, subprocess.TimeoutExpired):
-            numstat = subprocess.run(
-                ["git", "-C", str(resolved), "diff", "--numstat", "HEAD"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
+            numstat = run_git(resolved, ["diff", "--numstat", "HEAD"], timeout=2.0)
             if numstat.returncode == 0:
                 for line in numstat.stdout.splitlines():
                     parts = line.split("\t")
@@ -513,13 +616,11 @@ class InFlightPulseMonitor:
                             added_lines += int(parts[0])
                         if parts[1].isdigit():
                             deleted_lines += int(parts[1])
-            untracked = subprocess.run(
-                ["git", "-C", str(resolved), "ls-files", "--others", "--exclude-standard", "-z"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            untracked = run_git(
+                resolved,
+                ["ls-files", "--others", "--exclude-standard", "-z"],
                 timeout=2.0,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
+                binary=True,
             )
             if untracked.returncode == 0 and untracked.stdout:
                 entries = [item for item in untracked.stdout.split(b"\0") if item]
@@ -543,6 +644,8 @@ class InFlightPulseMonitor:
 def apply_pulse_jsonl_record(
     cursor: TranscriptIncrementalCursor,
     record: Mapping[str, object],
+    *,
+    current_compactions: int = 0,
 ) -> None:
     """Update `cursor` tool-call and error counters from one Pi, Claude, Codex, or AGY JSONL row."""
     row_type = str(record.get("type") or "")
@@ -560,7 +663,13 @@ def apply_pulse_jsonl_record(
                 if btype in ("tool_use", "server_tool_use", "toolCall"):
                     tool_name = str(block.get("name") or "").strip()
                     call_id = str(block.get("id") or "").strip()
-                    record_tool_invocation(cursor, tool_name, call_id)
+                    record_tool_invocation(
+                        cursor,
+                        tool_name,
+                        call_id,
+                        tool_input=block.get("input") or block.get("arguments"),
+                        current_compactions=current_compactions,
+                    )
         elif role == "toolResult":
             call_id = str(msg.get("toolCallId") or "").strip()
             tool_name = str(msg.get("toolName") or cursor.open_tools.pop(call_id, "")).strip()
@@ -593,7 +702,13 @@ def apply_pulse_jsonl_record(
         if ptype in ("function_call", "custom_tool_call"):
             tool_name = str(payload.get("name") or "").strip()
             call_id = str(payload.get("call_id") or payload.get("id") or "").strip()
-            record_tool_invocation(cursor, tool_name, call_id)
+            record_tool_invocation(
+                cursor,
+                tool_name,
+                call_id,
+                tool_input=payload.get("arguments") or payload.get("input"),
+                current_compactions=current_compactions,
+            )
         elif ptype in ("function_call_output", "custom_tool_call_output"):
             call_id = str(payload.get("call_id") or "").strip()
             tool_name = cursor.open_tools.pop(call_id, "tool")
@@ -618,7 +733,13 @@ def apply_pulse_jsonl_record(
                 if isinstance(call, Mapping):
                     t_name = str(call.get("name") or call.get("tool_name") or "").strip()
                     c_id = str(call.get("id") or f"agy-{cursor.tool_calls_total}-{idx}")
-                    record_tool_invocation(cursor, t_name, c_id)
+                    record_tool_invocation(
+                        cursor,
+                        t_name,
+                        c_id,
+                        tool_input=call.get("args") or call.get("arguments"),
+                        current_compactions=current_compactions,
+                    )
         return
     if row_type == "GENERIC" and isinstance(gen_text := record.get("content"), str):
         if cursor.open_tools:
@@ -645,7 +766,13 @@ def apply_pulse_jsonl_record(
     if isinstance(tool_call, Mapping):
         tool_name = str(tool_call.get("name") or tool_call.get("tool_name") or "").strip()
         call_id = str(tool_call.get("id") or "").strip()
-        record_tool_invocation(cursor, tool_name, call_id)
+        record_tool_invocation(
+            cursor,
+            tool_name,
+            call_id,
+            tool_input=tool_call.get("arguments") or tool_call.get("input"),
+            current_compactions=current_compactions,
+        )
     tool_resp = record.get("tool_response") or record.get("toolResponse")
     if isinstance(tool_resp, Mapping):
         call_id = str(tool_resp.get("id") or "").strip()
@@ -659,12 +786,42 @@ def apply_pulse_jsonl_record(
         )
 
 
+def coerce_tool_args(raw: object) -> dict[str, object]:
+    """Decode JSON-string or mapping tool arguments into a normalized dict."""
+    if isinstance(raw, Mapping):
+        return {str(k): v for k, v in raw.items()}
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.startswith("{"):
+            with suppress(json.JSONDecodeError):
+                loaded = json.loads(stripped)
+                if isinstance(loaded, dict):
+                    return {str(k): v for k, v in loaded.items()}
+    return {}
+
+
+def coerce_int_arg(args: Mapping[str, object], *keys: str) -> int | None:
+    """Return the first integer-convertible argument among candidate keys."""
+    for key in keys:
+        val = args.get(key)
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str) and val.strip().lstrip("-").isdigit():
+            return int(val.strip())
+    return None
+
+
 def record_tool_invocation(
     cursor: TranscriptIncrementalCursor,
     tool_name: str,
     call_id: str,
+    *,
+    tool_input: object = None,
+    current_compactions: int = 0,
 ) -> None:
-    """Classify one tool call into MCP, read, write, or exec counters."""
+    """Classify one tool call into MCP, external-research, read, slice, write, or exec."""
     normalized = tool_name.strip().lower()
     if not normalized:
         return
@@ -674,18 +831,85 @@ def record_tool_invocation(
             oldest = next(iter(cursor.open_tools))
             cursor.open_tools.pop(oldest, None)
     cursor.tool_calls_total += 1
+    cursor.calls_since_principle_read += 1
+    args = coerce_tool_args(tool_input)
+    mcp_leaf = normalized.split("__")[-1].rsplit(".", 1)[-1].rsplit(":", 1)[-1]
     if normalized.startswith(("mcp__", "mcp_", "forersi:", "forersi/", "submit_")):
         cursor.mcp_calls += 1
+        if mcp_leaf in EXTERNAL_RESEARCH_TOOL_TOKENS:
+            cursor.external_research_calls += 1
         return
     leaf = normalized.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
-    if leaf in EXEC_TOOL_TOKENS:
+    if leaf in EXTERNAL_RESEARCH_TOOL_TOKENS:
+        cursor.external_research_calls += 1
+    elif leaf in EXEC_TOOL_TOKENS:
         cursor.exec_calls += 1
         cursor.writes_since_last_exec = 0
+        cmd = " ".join(
+            str(args.get(k) or "")
+            for k in ("command", "cmd", "CommandLine", "script")
+            if args.get(k)
+        )
+        if cmd and EXTERNAL_FETCH_CMD_RE.search(cmd):
+            cursor.external_fetch_commands += 1
+        if (
+            cmd
+            and VISUAL_ASSET_RE.search(cmd)
+            and any(
+                tok in cmd.lower()
+                for tok in (
+                    "savefig",
+                    "write_image",
+                    "matplotlib",
+                    "render",
+                    ".png",
+                    ".pdf",
+                    ".svg",
+                )
+            )
+        ):
+            cursor.visual_assets_generated += 1
     elif leaf in WRITE_TOOL_TOKENS:
         cursor.write_calls += 1
         cursor.writes_since_last_exec += 1
+        target_path = str(
+            args.get("Path")
+            or args.get("path")
+            or args.get("file_path")
+            or args.get("TargetFile")
+            or ""
+        )
+        if target_path and VISUAL_ASSET_RE.search(target_path):
+            cursor.visual_assets_generated += 1
     elif leaf in READ_TOOL_TOKENS:
         cursor.read_calls += 1
+        target_path = str(
+            args.get("Path")
+            or args.get("path")
+            or args.get("file_path")
+            or args.get("AbsolutePath")
+            or ""
+        )
+        lower_path = target_path.replace("\\", "/").lower()
+        if lower_path and any(tok in lower_path for tok in PRINCIPLE_REANCHOR_TOKENS):
+            cursor.principle_read_count += 1
+            cursor.calls_since_principle_read = 0
+            cursor.last_principle_read_compaction = max(0, int(current_compactions))
+        if target_path and VISUAL_ASSET_RE.search(target_path):
+            cursor.visual_asset_reads += 1
+        elif leaf in SLICE_READ_TOOL_TOKENS and args:
+            start_line = coerce_int_arg(args, "StartLine", "start_line", "offset", "StartOffset")
+            end_line = coerce_int_arg(args, "EndLine", "end_line")
+            limit = coerce_int_arg(args, "limit", "lines")
+            span: int | None = None
+            if start_line is not None and end_line is not None and end_line >= start_line:
+                span = end_line - start_line + 1
+            elif limit is not None and limit > 0:
+                span = limit
+            if span is not None:
+                cursor.file_slice_reads += 1
+                if span <= 120:
+                    cursor.micro_slice_reads += 1
 
 
 def record_tool_outcome(
@@ -763,7 +987,7 @@ def read_pool_items_safe(session_dir: Path) -> list[ExplorationItem]:
     db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
     if not db_path.is_file():
         return []
-    with suppress(Exception):
+    with suppress(OSError, sqlite3.Error, ValueError):
         return ExplorationPool(session_dir, read_only=True).list()
     return []
 

@@ -7,7 +7,7 @@ import asyncio
 import inspect
 import json
 import re
-import subprocess
+import sqlite3
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
@@ -39,7 +39,6 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.utils.paths import write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.ephemeral_subagent import delegate_subagent
 from forersi.workflow_runtimes.shared_docs import SharedVisibilityScope
 from forersi.workflow_runtimes.turn1_briefing import (
@@ -49,9 +48,12 @@ from forersi.workflow_runtimes.turn1_briefing import (
     consume_pending_turn1_briefing,
     observe_agent_prompt_tokens,
     rotate_agent_conversation,
+    should_rotate_conversation,
     write_pending_turn1_briefing,
 )
 from forersi.workflow_runtimes.turn_active_work import TurnActiveWorkTracker
+from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflow_runtimes.workspace_provisioning import run_git
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -61,7 +63,6 @@ __all__ = [
     "INVALID_API_KEY_RE",
     "SESSION_AUTH_EXPIRED_RE",
     "TURN_RUNTIME_EXCEPTIONS",
-    "AgentContextOverflowError",
     "AgentKickedTurnError",
     "AgentNonRetryableTurnError",
     "AgentQuotaExhaustedError",
@@ -73,7 +74,6 @@ __all__ = [
     "InboxMessage",
     "StepToolCalls",
     "TurnActiveWorkTracker",
-    "archive_and_reset_git_workspace",
     "build_step_retry_prompt",
     "classify_turn_error",
     "coalesce_inbox_messages",
@@ -307,6 +307,7 @@ class BaseAgent:
     """
 
     role_name: ClassVar[str]
+    operator_chat_owned: ClassVar[bool] = False
     step_models: ClassVar[tuple[type[BaseModel], ...]] = ()
     TURN_WAIT_LOG_INTERVAL_SECONDS: ClassVar[float] = 300.0
     INFLIGHT_USAGE_REFRESH_SECONDS: ClassVar[float] = 2.0
@@ -392,6 +393,7 @@ class BaseAgent:
             tools=self.core_observed_tools,
             extra_directories=self.extra_accessible_directories(),
         )
+        self.agent_runtime.operator_chat_owned = self.operator_chat_owned
         self.agent_runtime.bind_terminal_scope(
             terminal_session_name=workflow.terminal_session_name,
             inner_session_name=workflow.subworkflow_pane_prefix,
@@ -435,9 +437,11 @@ class BaseAgent:
             )
             for name, tool in selected.items()
         )
+        from mcp.server.mcpserver.exceptions import ToolError
+
         server = self.agent_runtime.tool_mcp
         for prior_name in self.extra_tool_names:
-            with suppress(Exception):
+            with suppress(ToolError, KeyError, ValueError):
                 server.remove_tool(prior_name)
         extra_observed: list[AgentTool] = []
         for tool in selected.values():
@@ -655,35 +659,19 @@ class BaseAgent:
                 while status == "not_submitted":
                     attempt_started = time.monotonic()
                     try:
-                        with self.track_turn_active_work():
-                            if not sent_this_attempt:
-                                turn_started_epoch = time.time()
-                                prior_stamp = self.agent_runtime.launched_profile_stamp
-                                await self.send_message(
-                                    active_prompt,
-                                    expected_tool_calls=expected,
-                                    completion_check=is_step_complete,
-                                )
-                                dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
-                                sent_this_attempt = True
-                                stamp = self.agent_runtime.launched_profile_stamp
-                                turn_profile = stamp[0] if stamp is not None else None
-                                if stamp != prior_stamp:
-                                    turn_started_epoch = time.time()
-                            await self.wait_for_settle()
-                        if (kicked := self.consume_pending_kick(active_generation)) is not None:
-                            if self.state == AgentState.RUNNING:
-                                await self.set_state(self.idle_state)
-                            raise AgentKickedTurnError(kicked, agent=self)
-                        dispatched_inbox_for_overflow.clear()
-                        self.model_verified = True
-                        self.agent_scheduler.record_turn_quota_healthy(
-                            self,
-                            turn_started_at=turn_started_epoch,
-                            profile_id=turn_profile,
-                        )
-                        self.base_workflow.set_harness_auth_required(
-                            self.agent_runtime.harness_name, False
+                        (
+                            sent_this_attempt,
+                            turn_started_epoch,
+                            turn_profile,
+                        ) = await self.run_single_turn_attempt(
+                            active_prompt,
+                            active_generation=active_generation,
+                            sent_this_attempt=sent_this_attempt,
+                            turn_started_epoch=turn_started_epoch,
+                            turn_profile=turn_profile,
+                            dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
+                            expected_tool_calls=expected,
+                            completion_check=is_step_complete,
                         )
                         prompt_accepted = True
                     except AgentKickedTurnError:
@@ -691,10 +679,7 @@ class BaseAgent:
                             await self.set_state(self.idle_state)
                         raise
                     except TURN_RUNTIME_EXCEPTIONS as error:
-                        if (kicked := self.consume_pending_kick(active_generation)) is not None:
-                            if self.state == AgentState.RUNNING:
-                                await self.set_state(self.idle_state)
-                            raise AgentKickedTurnError(kicked, agent=self) from error
+                        await self.raise_if_turn_kicked(active_generation, cause=error)
                         (
                             already_completed,
                             transient_failures,
@@ -742,16 +727,7 @@ class BaseAgent:
                         active_prompt = next_prompt
                 return status == "submitted"
         finally:
-            self.consume_pending_kick(active_generation)
-            # Cancellation or exhausted recovery must disarm tools before releasing the assignment.
-            if (calls := self.active_step_calls) is not None and calls.expected is expected:
-                self.step_tool_calls = None
-            self.base_workflow.record_member_turn_usage(
-                self, node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids
-            )
-            if self.active_step_name == expected.step:
-                self.active_step_name = None
-                self.base_workflow.publish_agent_states()
+            self.finalize_foreground_turn(expected.step, active_generation, expected=expected)
 
     async def handle_submission_turn_error(
         self,
@@ -819,14 +795,7 @@ class BaseAgent:
                 and calls.outcome is None
             ):
                 calls.outcome = "interrupted"
-            if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
-                self.inbox = coalesce_inbox_messages(
-                    [*dispatched_inbox_for_overflow, *self.last_dispatched_inbox, *self.inbox],
-                    max_messages=self.MAX_INBOX_MESSAGES,
-                )
-                dispatched_inbox_for_overflow.clear()
-                self.last_dispatched_inbox.clear()
-            self.last_dispatched_compaction_reanchor = False
+            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
             if await self.try_recover_context_overflow(
                 overflow_error,
                 recoveries=overflow_recoveries,
@@ -901,31 +870,17 @@ class BaseAgent:
                 turn_profile: str | None = None
                 while True:
                     try:
-                        with self.track_turn_active_work():
-                            if not sent_this_attempt:
-                                turn_started_epoch = time.time()
-                                prior_stamp = self.agent_runtime.launched_profile_stamp
-                                await self.send_message(active_prompt)
-                                dispatched_inbox_for_overflow = list(self.last_dispatched_inbox)
-                                sent_this_attempt = True
-                                stamp = self.agent_runtime.launched_profile_stamp
-                                turn_profile = stamp[0] if stamp is not None else None
-                                if stamp != prior_stamp:
-                                    turn_started_epoch = time.time()
-                            await self.wait_for_settle()
-                        if (kicked := self.consume_pending_kick(active_generation)) is not None:
-                            if self.state == AgentState.RUNNING:
-                                await self.set_state(self.idle_state)
-                            raise AgentKickedTurnError(kicked, agent=self)
-                        dispatched_inbox_for_overflow.clear()
-                        self.model_verified = True
-                        self.agent_scheduler.record_turn_quota_healthy(
-                            self,
-                            turn_started_at=turn_started_epoch,
-                            profile_id=turn_profile,
-                        )
-                        self.base_workflow.set_harness_auth_required(
-                            self.agent_runtime.harness_name, False
+                        (
+                            sent_this_attempt,
+                            turn_started_epoch,
+                            turn_profile,
+                        ) = await self.run_single_turn_attempt(
+                            active_prompt,
+                            active_generation=active_generation,
+                            sent_this_attempt=sent_this_attempt,
+                            turn_started_epoch=turn_started_epoch,
+                            turn_profile=turn_profile,
+                            dispatched_inbox_for_overflow=dispatched_inbox_for_overflow,
                         )
                         return
                     except AgentKickedTurnError:
@@ -933,10 +888,7 @@ class BaseAgent:
                             await self.set_state(self.idle_state)
                         raise
                     except TURN_RUNTIME_EXCEPTIONS as error:
-                        if (kicked := self.consume_pending_kick(active_generation)) is not None:
-                            if self.state == AgentState.RUNNING:
-                                await self.set_state(self.idle_state)
-                            raise AgentKickedTurnError(kicked, agent=self) from error
+                        await self.raise_if_turn_kicked(active_generation, cause=error)
                         try:
                             transient_failures, resume = await self.recover_after_turn_error(
                                 error,
@@ -946,18 +898,7 @@ class BaseAgent:
                             )
                         except AgentContextOverflowError as overflow_error:
                             sent_this_attempt = False
-                            if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
-                                self.inbox = coalesce_inbox_messages(
-                                    [
-                                        *dispatched_inbox_for_overflow,
-                                        *self.last_dispatched_inbox,
-                                        *self.inbox,
-                                    ],
-                                    max_messages=self.MAX_INBOX_MESSAGES,
-                                )
-                                dispatched_inbox_for_overflow.clear()
-                                self.last_dispatched_inbox.clear()
-                            self.last_dispatched_compaction_reanchor = False
+                            self.restore_overflow_inbox(dispatched_inbox_for_overflow)
                             if await self.try_recover_context_overflow(
                                 overflow_error,
                                 recoveries=overflow_recoveries,
@@ -982,13 +923,94 @@ class BaseAgent:
                                 "then continue from your existing context and finish the current step."
                             )
         finally:
-            self.consume_pending_kick(active_generation)
-            self.base_workflow.record_member_turn_usage(
-                self, node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids
+            self.finalize_foreground_turn(step, active_generation)
+
+    async def run_single_turn_attempt(
+        self,
+        active_prompt: str,
+        *,
+        active_generation: int,
+        sent_this_attempt: bool,
+        turn_started_epoch: float,
+        turn_profile: str | None,
+        dispatched_inbox_for_overflow: list[InboxMessage],
+        expected_tool_calls: ExpectedToolCalls | None = None,
+        completion_check: Callable[[], bool] | None = None,
+    ) -> tuple[bool, float, str | None]:
+        """Dispatch `active_prompt` (unless resuming a late start), await settle, and mark quota healthy."""
+        with self.track_turn_active_work():
+            if not sent_this_attempt:
+                turn_started_epoch = time.time()
+                prior_stamp = self.agent_runtime.launched_profile_stamp
+                await self.send_message(
+                    active_prompt,
+                    expected_tool_calls=expected_tool_calls,
+                    completion_check=completion_check,
+                )
+                dispatched_inbox_for_overflow[:] = self.last_dispatched_inbox
+                sent_this_attempt = True
+                stamp = self.agent_runtime.launched_profile_stamp
+                turn_profile = stamp[0] if stamp is not None else None
+                if stamp != prior_stamp:
+                    turn_started_epoch = time.time()
+            await self.wait_for_settle()
+        await self.raise_if_turn_kicked(active_generation)
+        dispatched_inbox_for_overflow.clear()
+        self.model_verified = True
+        self.agent_scheduler.record_turn_quota_healthy(
+            self,
+            turn_started_at=turn_started_epoch,
+            profile_id=turn_profile,
+        )
+        self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
+        return sent_this_attempt, turn_started_epoch, turn_profile
+
+    async def raise_if_turn_kicked(
+        self,
+        active_generation: int,
+        *,
+        cause: BaseException | None = None,
+    ) -> None:
+        """Raise `AgentKickedTurnError` if a mid-turn `kick_and_respawn` targeted `active_generation`."""
+        if (kicked := self.consume_pending_kick(active_generation)) is not None:
+            if self.state == AgentState.RUNNING:
+                await self.set_state(self.idle_state)
+            if cause is not None:
+                raise AgentKickedTurnError(kicked, agent=self) from cause
+            raise AgentKickedTurnError(kicked, agent=self)
+
+    def restore_overflow_inbox(self, dispatched_inbox_for_overflow: list[InboxMessage]) -> None:
+        """Re-queue inbox notices consumed by an overflowed turn before rotating the conversation."""
+        if dispatched_inbox_for_overflow or self.last_dispatched_inbox:
+            self.inbox = coalesce_inbox_messages(
+                [*dispatched_inbox_for_overflow, *self.last_dispatched_inbox, *self.inbox],
+                max_messages=self.MAX_INBOX_MESSAGES,
             )
-            if self.active_step_name == step:
-                self.active_step_name = None
-                self.base_workflow.publish_agent_states()
+            dispatched_inbox_for_overflow.clear()
+            self.last_dispatched_inbox.clear()
+        self.last_dispatched_compaction_reanchor = False
+
+    def finalize_foreground_turn(
+        self,
+        step: str,
+        active_generation: int,
+        *,
+        expected: ExpectedToolCalls | None = None,
+    ) -> None:
+        """Disarm active step tools, flush member turn usage, and clear `active_step_name`."""
+        self.consume_pending_kick(active_generation)
+        if (
+            expected is not None
+            and (calls := self.active_step_calls) is not None
+            and calls.expected is expected
+        ):
+            self.step_tool_calls = None
+        self.base_workflow.record_member_turn_usage(
+            self, node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids
+        )
+        if self.active_step_name == step:
+            self.active_step_name = None
+            self.base_workflow.publish_agent_states()
 
     async def try_recover_context_overflow(
         self,
@@ -1001,13 +1023,13 @@ class BaseAgent:
         can_rotate = (
             recoveries < self.CONTEXT_OVERFLOW_RECOVERY_LIMIT
             and not self.base_workflow.shutting_down
-            and not self.agent_runtime.is_entry_pane
+            and (not self.agent_runtime.operator_chat_owned or self.active_step_name is not None)
             and self.state not in (AgentState.RETIRED, AgentState.FAILED)
         )
         if can_rotate:
             reset_ok = False
             with suppress(*TURN_RUNTIME_EXCEPTIONS):
-                reset_ok = await self.reset_conversation()
+                reset_ok = await self.reset_conversation(allow_operator_chat_reset=True)
             if reset_ok:
                 write_pending_turn1_briefing(
                     self.base_workflow.workflow_runtime_directory,
@@ -1085,57 +1107,6 @@ class BaseAgent:
                             self,
                             unsynced_credited_by_node=unsynced,
                         )
-
-    @contextmanager
-    def share_pre_binding_active_work(
-        self,
-        lead_agent: "BaseAgent",
-        *,
-        bound_candidate_id: str | None = None,
-    ) -> Generator[None]:
-        """Bind a companion challenge turn to `bound_candidate_id` or forward unbound work to `lead_agent`."""
-        clean_bound = (bound_candidate_id or "").strip().lstrip("#") or None
-        prior_bound = self.temporary_bound_node_ids
-        if clean_bound is not None:
-            self.temporary_bound_node_ids = (clean_bound,)
-        with self.track_step_active_work():
-            try:
-                yield
-            finally:
-                if clean_bound is None and self.active_turn_work is not None:
-                    captured = tuple(self.active_turn_work.unbound_segments)
-                    self.active_turn_work.unbound_segments.clear()
-                    if captured and lead_agent.active_turn_work is not None:
-                        lead_agent.active_turn_work.record_companion_unbound_segments(captured)
-                self.temporary_bound_node_ids = prior_bound
-
-    def has_unbound_active_work(self) -> bool:
-        """Return whether this agent currently holds unattributed pre-binding turn segments."""
-        return (
-            self.participates_in_node_active_work()
-            and self.active_turn_work is not None
-            and self.active_turn_work.has_unbound_segments()
-        )
-
-    def inflight_active_work_by_node(self, now_clock: float) -> dict[str, float]:
-        """Return per-node active seconds accumulated or currently open in an active attempt."""
-        if not self.participates_in_node_active_work() or self.active_turn_work is None:
-            return {}
-        return self.active_turn_work.inflight_seconds_by_node(now_clock)
-
-    def has_pending_active_work_for_node(
-        self,
-        candidate_id: str,
-        *,
-        already_deducted: float = 0.0,
-    ) -> bool:
-        """Return whether this agent currently holds open, unbound, or un-deducted work on `candidate_id`."""
-        if not self.participates_in_node_active_work() or self.active_turn_work is None:
-            return False
-        return self.active_turn_work.has_pending_work_for_node(
-            candidate_id,
-            already_deducted=already_deducted,
-        )
 
     def resolved_active_work_node_ids(self) -> Sequence[str]:
         """Return active work node IDs including any temporary companion-challenge binding."""
@@ -1443,8 +1414,8 @@ class BaseAgent:
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
-            if not self.agent_runtime.is_entry_pane:
-                pending_handoff = consume_pending_turn1_briefing(self)
+            pending_handoff = consume_pending_turn1_briefing(self)
+            if not self.agent_runtime.operator_chat_owned:
                 reanchor_triggered = self.consume_compaction_notice()
             self.last_dispatched_compaction_reanchor = (
                 reanchor_triggered and pending_handoff is None
@@ -1458,6 +1429,19 @@ class BaseAgent:
                 reanchor_note = self.build_compaction_reanchor_note().strip()
                 if reanchor_note:
                     composed = f"{reanchor_note}\n\n{composed}"
+                if not self.agent_runtime.operator_chat_owned and self.role_name not in (
+                    "Coordinator",
+                    "Checker",
+                    "Watchdog",
+                ):
+                    composed = append_working_register_reminder(
+                        composed,
+                        self.base_workflow.session_directory,
+                        active_step=self.active_step_name,
+                        active_member=self.get_full_name(),
+                        compaction_events=self.observed_compaction_events,
+                        compaction_reanchor_due=True,
+                    )
             if pending:
                 now = datetime.now(UTC).astimezone().isoformat(sep=" ", timespec="seconds")
                 inbox_json = format_bounded_inbox_json(
@@ -1536,6 +1520,7 @@ class BaseAgent:
         """Refresh incremental token/USD billing mid-turn whenever live transcript bytes advance."""
         last_activity = 0.0
         last_mtime = 0.0
+        emergency_compaction_steered = False
         while not self.base_workflow.shutting_down:
             await asyncio.sleep(self.INFLIGHT_USAGE_REFRESH_SECONDS)
             current_activity = self.agent_runtime.last_stream_activity_at
@@ -1547,11 +1532,26 @@ class BaseAgent:
                 continue
             last_activity = current_activity
             last_mtime = current_mtime
-            with suppress(Exception):
+            with suppress(OSError, ValueError, sqlite3.Error):
                 self.base_workflow.record_member_turn_usage(
                     self,
                     node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
                 )
+            if (
+                not emergency_compaction_steered
+                and not self.agent_runtime.operator_chat_owned
+                and self.observed_compaction_events >= 3
+                and not self.agent_runtime.step_completed
+            ):
+                emergency_compaction_steered = True
+                with suppress(*TURN_RUNTIME_EXCEPTIONS):
+                    await self.agent_runtime.send_message(
+                        "[Host context watermark notice] This turn has accumulated >= 3 context "
+                        "compactions. Stabilize your current edit, run its fast probe, and submit "
+                        "the active step tool cleanly so the host can rotate onto a fresh window.",
+                        mode="steer",
+                        sender="workflow",
+                    )
 
     def consume_pending_kick(self, generation: int) -> KickDirective | None:
         """Pop and return the `KickDirective` targeting `generation`, or `None`."""
@@ -1592,6 +1592,19 @@ class BaseAgent:
                 self.add_to_inbox(cleaned, sender=sender_label)
                 return False
             notice = f"[Urgent factual update from {sender_label}]\n{cleaned}"
+            if not self.agent_runtime.operator_chat_owned and self.role_name not in (
+                "Coordinator",
+                "Checker",
+                "Watchdog",
+            ):
+                notice = append_working_register_reminder(
+                    notice,
+                    self.base_workflow.session_directory,
+                    active_step=self.active_step_name,
+                    active_member=self.get_full_name(),
+                    compaction_events=self.observed_compaction_events,
+                    latest_steers=(cleaned,),
+                )
             steered = await self.agent_runtime.preempt_and_steer(notice, sender=sender_label)
             self.base_workflow.record_member_turn_usage(
                 self,
@@ -1611,7 +1624,7 @@ class BaseAgent:
         async with self.preempt_lock:
             if (
                 self.base_workflow.shutting_down
-                or self.agent_runtime.is_entry_pane
+                or self.agent_runtime.operator_chat_owned
                 or self.agent_runtime.closed
                 or self.state in (AgentState.RETIRED, AgentState.FAILED)
             ):
@@ -1638,14 +1651,7 @@ class BaseAgent:
                 )
 
             self.clear_pending_inbox()
-            self.last_observed_prompt_tokens = 0
-            self.peak_prompt_tokens = 0
-            self.observed_compaction_events = 0
-            self.observed_call_count = 0
-            self.observed_conversation_key = ""
-            self.compaction_detected_since_last_step = False
-            self.last_dispatched_compaction_reanchor = False
-            self.last_dispatched_handoff = False
+            self.clear_prompt_observation_state()
             write_pending_turn1_briefing(
                 self.base_workflow.workflow_runtime_directory,
                 self.get_full_name(),
@@ -1698,12 +1704,12 @@ class BaseAgent:
             if self.on_entry_activated is not None:
                 self.on_entry_activated()
 
-    async def reset_conversation(self) -> bool:
+    async def reset_conversation(self, *, allow_operator_chat_reset: bool = False) -> bool:
         """Archive and reset this member's native conversation at a clean unit-of-work boundary."""
         self.pending_tool_refresh = False
         if (
             self.state in (AgentState.RETIRED, AgentState.FAILED)
-            or self.agent_runtime.is_entry_pane
+            or (self.agent_runtime.operator_chat_owned and not allow_operator_chat_reset)
             or self.agent_runtime.closed
         ):
             return False
@@ -1714,17 +1720,21 @@ class BaseAgent:
                 self.base_workflow.workflow_runtime_directory,
                 self.get_full_name(),
             )
-            self.last_observed_prompt_tokens = 0
-            self.peak_prompt_tokens = 0
-            self.observed_compaction_events = 0
-            self.observed_call_count = 0
-            self.observed_conversation_key = ""
-            self.compaction_detected_since_last_step = False
-            self.last_dispatched_compaction_reanchor = False
-            self.last_dispatched_handoff = False
+            self.clear_prompt_observation_state()
             self.agent_runtime.live_model_selection = None
             self.base_workflow.publish_agent_states()
         return reset
+
+    def clear_prompt_observation_state(self) -> None:
+        """Reset per-conversation prompt token, compaction, and handoff watermarks."""
+        self.last_observed_prompt_tokens = 0
+        self.peak_prompt_tokens = 0
+        self.observed_compaction_events = 0
+        self.observed_call_count = 0
+        self.observed_conversation_key = ""
+        self.compaction_detected_since_last_step = False
+        self.last_dispatched_compaction_reanchor = False
+        self.last_dispatched_handoff = False
 
     async def refresh_tools_if_needed(self) -> bool:
         """Reconnect the live CLI in place when MCP tools, runtime config, or account profile changed."""
@@ -1780,18 +1790,6 @@ class BaseAgent:
                 )
             return reconnected
         return False
-
-    async def park_in_place(self) -> None:
-        """Retire the agent from active scheduling while keeping its terminal pane open.
-
-        Moves the agent's quota reservation into `AgentScheduler.dormant_agents` and marks it
-        `RETIRED` so workflow turns and peer messages skip it, while leaving the native CLI pane
-        live for operator inspection, direct chat, or later reactivation.
-        """
-        self.step_tool_calls = None
-        self.active_step_name = None
-        await self.agent_scheduler.park_agent(self)
-        await self.set_state(AgentState.RETIRED)
 
     async def close(self) -> None:
         """Retire or pause the agent, close its native runtime, and release its scheduler slot."""
@@ -1986,6 +1984,42 @@ class BaseAgent:
                     step=step_tool_calls.expected.step,
                     attempt=step_tool_calls.attempt_number,
                 )
+            if (
+                self.agent_runtime.operator_chat_owned
+                and isinstance(result, dict)
+                and tool.__name__ != "rotate_coordinator_session"
+            ):
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    self.base_workflow.record_member_turn_usage(self)
+                rotation_reason = should_rotate_conversation(
+                    compaction_events=self.observed_compaction_events,
+                    latest_prompt_tokens=self.last_observed_prompt_tokens,
+                    auto_compact_tokens=self.agent_runtime.effective_auto_compact_tokens(),
+                    call_count=self.observed_call_count,
+                )
+                if rotation_reason is not None and not getattr(
+                    self, "operator_rotation_requested", False
+                ):
+                    result = {
+                        **result,
+                        "context_rotation_notice": (
+                            f"[CONTEXT ROTATION DUE ({rotation_reason})] Your Coordinator "
+                            "conversation has accumulated multiple context compactions. After "
+                            "answering the user's current request, ask in one plain sentence "
+                            "whether to refresh the Coordinator conversation now (preserving all "
+                            "verbatim user prompts, recent visible dialogue, and live ledgers), "
+                            "and call `rotate_coordinator_session` once the user agrees."
+                        ),
+                    }
+                elif self.consume_compaction_notice():
+                    result = {
+                        **result,
+                        "context_reanchor_notice": (
+                            "[CONTEXT RE-ANCHOR DUE] Context compaction occurred. Re-read "
+                            "`shared/operator_intent.md` and `shared/decision_ledger.md` before "
+                            "modifying task charters or steering workers."
+                        ),
+                    }
             return result
 
         return observed
@@ -2404,20 +2438,8 @@ def archive_and_reset_git_workspace(
     if not resolved.is_dir() or not (resolved / ".git").exists():
         return False
     if archive_patch_path is not None:
-        subprocess.run(
-            ["git", "-C", str(resolved), "add", "-N", "."],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        diff_res = subprocess.run(
-            ["git", "-C", str(resolved), "diff", "--binary", "HEAD"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        run_git(resolved, ["add", "-N", "."])
+        diff_res = run_git(resolved, ["diff", "--binary", "HEAD"], binary=True)
         if diff_res.returncode == 0 and diff_res.stdout:
             archive_target = archive_patch_path.expanduser().resolve()
             archive_target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2425,18 +2447,6 @@ def archive_and_reset_git_workspace(
                 archive_target,
                 diff_res.stdout.decode("utf-8", errors="replace"),
             )
-    reset_res = subprocess.run(
-        ["git", "-C", str(resolved), "reset", "--hard", "HEAD"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
-    clean_res = subprocess.run(
-        ["git", "-C", str(resolved), "clean", "-fdx"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
+    reset_res = run_git(resolved, ["reset", "--hard", "HEAD"])
+    clean_res = run_git(resolved, ["clean", "-fdx"])
     return reset_res.returncode == 0 and clean_res.returncode == 0

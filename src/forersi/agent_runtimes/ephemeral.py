@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Shared result model and process-tree runner for headless CLI turns and ephemeral subagents."""
+"""Shared result model, NDJSON stream readers, and process-tree runner for headless CLI turns."""
+
+from __future__ import annotations
 
 import asyncio
+import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +16,11 @@ from typing import TYPE_CHECKING
 
 import psutil
 
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, terminate_process_tree
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    iter_stream_lines,
+    terminate_process_tree,
+)
 
 if TYPE_CHECKING:
     from .windows_job import WindowsProcessJob
@@ -21,10 +28,14 @@ if TYPE_CHECKING:
 __all__ = [
     "DEFAULT_EPHEMERAL_TIMEOUT_SECONDS",
     "EphemeralSubagentResult",
+    "iter_jsonl_dicts",
+    "iter_ndjson_objects",
     "run_headless_cli",
     "spawn_headless_tree",
+    "stop_headless_runner",
     "terminate_ephemeral_tree",
     "wait_for_leader_exit",
+    "write_headless_stdin",
 ]
 
 DEFAULT_EPHEMERAL_TIMEOUT_SECONDS = 900
@@ -56,7 +67,7 @@ async def run_headless_cli(
     """Run a headless CLI and return `(stdout, stderr, returncode, timed_out)`.
 
     Execution flow:
-        spawn_headless_tree --> write stdin_text (if given) --> wait_for_leader_exit (bounded)
+        spawn_headless_tree --> write_headless_stdin (if given) --> wait_for_leader_exit (bounded)
             +-- TimeoutError --> terminate_ephemeral_tree --> drain partial stdout/stderr --> timed_out=True
             +-- normal exit  --> terminate_ephemeral_tree --> drain stdout/stderr         --> timed_out=False
             +-- CancelledError / error --> terminate_ephemeral_tree & cancel pipe readers --> re-raise
@@ -81,11 +92,8 @@ async def run_headless_cli(
         try:
 
             async def feed_and_wait() -> None:
-                if stdin_text is not None and process.stdin is not None:
-                    with suppress(BrokenPipeError, ConnectionResetError):
-                        process.stdin.write(stdin_text.encode("utf-8") + b"\n")
-                        await process.stdin.drain()
-                    process.stdin.close()
+                if stdin_text is not None:
+                    await write_headless_stdin(process, stdin_text, append_newline=True)
                 await wait_for_leader_exit(process)
 
             try:
@@ -124,7 +132,7 @@ async def spawn_headless_tree(
     stdin_mode: int | None = asyncio.subprocess.DEVNULL,
     stdout_mode: int | None = asyncio.subprocess.PIPE,
     stderr_mode: int | None = asyncio.subprocess.PIPE,
-) -> tuple[asyncio.subprocess.Process, "WindowsProcessJob | None"]:
+) -> tuple[asyncio.subprocess.Process, WindowsProcessJob | None]:
     """Start an isolated POSIX process-group or Windows Job Object CLI process without a PTY."""
     job = None
     creationflags = BACKGROUND_PROCESS_FLAGS
@@ -153,6 +161,79 @@ async def spawn_headless_tree(
         raise
 
 
+async def write_headless_stdin(
+    process: asyncio.subprocess.Process,
+    text: str,
+    *,
+    append_newline: bool = False,
+) -> None:
+    """Write UTF-8 `text` to `process.stdin`, drain, and close cleanly without pipe errors."""
+    if process.stdin is None:
+        return
+    payload = text.encode("utf-8") + (b"\n" if append_newline else b"")
+    with suppress(BrokenPipeError, ConnectionResetError, OSError):
+        process.stdin.write(payload)
+        await process.stdin.drain()
+    with suppress(OSError):
+        process.stdin.close()
+    with suppress(BrokenPipeError, ConnectionResetError, OSError):
+        await process.stdin.wait_closed()
+
+
+async def iter_ndjson_objects(
+    stream: asyncio.StreamReader,
+    *,
+    idle_timeout: float | None = None,
+    stall_message: str = "Headless CLI stream stalled without output.",
+) -> AsyncIterator[dict[str, object]]:
+    """Yield decoded JSON dictionary events from an NDJSON `stream` with optional idle stall check."""
+    try:
+        async for raw_line in iter_stream_lines(stream, read_timeout=idle_timeout):
+            stripped = raw_line.decode("utf-8", errors="replace").strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                yield parsed
+    except TimeoutError as error:
+        raise RuntimeError(stall_message) from error
+
+
+def iter_jsonl_dicts(raw_text: str) -> Iterator[dict[str, object]]:
+    """Yield JSON dictionary rows from multi-line JSONL `raw_text`, skipping non-JSON noise lines."""
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or not stripped.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            yield parsed
+
+
+async def stop_headless_runner(
+    runner_task: asyncio.Task[None] | None,
+    process: asyncio.subprocess.Process | None,
+    job: WindowsProcessJob | None = None,
+) -> None:
+    """Cancel an in-flight headless turn runner task and reap its subprocess tree deterministically."""
+    if (
+        runner_task is not None
+        and runner_task is not asyncio.current_task()
+        and not runner_task.done()
+    ):
+        runner_task.cancel()
+    if process is not None and process.returncode is None:
+        await terminate_ephemeral_tree(process, job)
+    if runner_task is not None and runner_task is not asyncio.current_task():
+        await asyncio.gather(runner_task, return_exceptions=True)
+
+
 async def wait_for_leader_exit(process: asyncio.subprocess.Process) -> None:
     """Return once the top-level CLI PID exits even if an orphaned child holds pipe FDs open."""
     while process.returncode is None:
@@ -173,7 +254,7 @@ async def wait_for_leader_exit(process: asyncio.subprocess.Process) -> None:
 
 async def terminate_ephemeral_tree(
     process: asyncio.subprocess.Process,
-    job: "WindowsProcessJob | None",
+    job: WindowsProcessJob | None,
 ) -> None:
     """Release the headless invocation's Windows job or POSIX process group immediately."""
     await terminate_process_tree(process, timeout=0.0, job=job)

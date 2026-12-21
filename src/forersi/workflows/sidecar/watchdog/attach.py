@@ -29,37 +29,18 @@ __all__ = [
 ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
 
 
-def build_watchdog_sidecar_submission(
-    parent: TaskPoolWorkflow,
-    revision: TaskRevision,
-) -> TaskSubmission | None:
-    """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled."""
-    parent_sub = revision.task_submission
-    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
-    raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
-    if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs):
-        return None
-
-    sidecar_team = parent_sub.agent_team.model_copy(
-        update={
-            "roles": {
-                AuditorAgent.role_name: [
-                    alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
-                    for alloc in raw_watchdog_allocs
-                ],
-            },
-        }
-    )
-    sidecar_constraints = parent_sub.constraints.model_copy(
-        update={"time_budget": None, "token_budget": None, "cost_budget": None}
-    )
-    return parent_sub.model_copy(
-        update={"agent_team": sidecar_team, "constraints": sidecar_constraints}
-    )
-
-
 async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
-    """Supervise `<session>/subworkflows/sidecar-watchdog/` whenever `parent` allocates `Watchdog` quota."""
+    """Supervise `<session>/subworkflows/sidecar-watchdog/` whenever `parent` allocates `Watchdog` quota.
+
+    Called as a background coroutine by `TaskDefaultWorkflow.run_workflow` and
+    `ForersiMaintainWorkflow.run_lead_subflow`. Sleeps at zero tokens whenever `Watchdog` quota is
+    `0` and stops the attached subworkflow cleanly when the parent session pauses or concludes:
+
+        build_watchdog_sidecar_submission(parent, revision)
+            +-- [Watchdog quota == 0] --> 0-token wait on quota_changed / stop_requested
+            +-> [Watchdog quota >= 1] --> parent.run_subworkflow(SidecarWatchdogWorkflow)
+                                              --> stop cleanly on parent stop or await quota change
+    """
     while (
         not parent.shutting_down
         and not parent.task.should_stop
@@ -108,7 +89,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
         )
         mark_running = getattr(parent, "mark_watchdog_sidecar_running", None)
         if callable(mark_running):
-            mark_running(True)
+            mark_running(running=True)
         run_task = asyncio.create_task(
             parent.run_subworkflow(
                 SidecarWatchdogWorkflow,
@@ -136,7 +117,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
             elif run_task in done:
                 await run_task
                 if callable(mark_running):
-                    mark_running(False)
+                    mark_running(running=False)
                 if not parent.shutting_down and not parent.task.should_stop:
                     await parent.wait_for_first_signal(
                         parent.agent_scheduler.quota_changed.wait(),
@@ -145,7 +126,7 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                     )
         finally:
             if callable(mark_running):
-                mark_running(False)
+                mark_running(running=False)
             if not stop_watcher.done():
                 stop_watcher.cancel()
             if not run_task.done():
@@ -153,3 +134,32 @@ async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
                     mounted[0].request_operator_stop("Parent session stopping")
                 run_task.cancel()
                 await asyncio.gather(run_task, return_exceptions=True)
+
+
+def build_watchdog_sidecar_submission(
+    parent: TaskPoolWorkflow,
+    revision: TaskRevision,
+) -> TaskSubmission | None:
+    """Derive a budget-neutral `TaskSubmission` for `SidecarWatchdogWorkflow`, or `None` if disabled."""
+    parent_sub = revision.task_submission
+    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
+    raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
+    if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs):
+        return None
+
+    sidecar_team = parent_sub.agent_team.model_copy(
+        update={
+            "roles": {
+                AuditorAgent.role_name: [
+                    alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
+                    for alloc in raw_watchdog_allocs
+                ],
+            },
+        }
+    )
+    sidecar_constraints = parent_sub.constraints.model_copy(
+        update={"time_budget": None, "token_budget": None, "cost_budget": None}
+    )
+    return parent_sub.model_copy(
+        update={"agent_team": sidecar_team, "constraints": sidecar_constraints}
+    )

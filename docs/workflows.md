@@ -13,13 +13,15 @@ For everyday session commands, see the [User Guide](guide.md) and [CLI Reference
 
 ## Built-in workflows
 
+Omitting `--workflow` starts `rsi-default`, which launches a managed inner task session while an outer supervisor evolves workflow code and prompts when recurring process bottlenecks appear. Pass `--workflow task-default` or `--workflow task-inference` when you want a direct single-layer task run.
+
 Each built-in workflow documents its own roles, directory conventions, and extension points in a `README.md` next to its `workflow.py` source:
 
 | Layer | `--workflow` value | What it does | Guide |
 | --- | --- | --- | --- |
-| Task | `task-default` | Explores ideas in parallel, runs benchmarks, and checks winners blindly | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
-| Task | `task-inference` | Profiles model and GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
-| Workflow | `rsi-default` | Diagnoses real task runs and evolves a workflow directory live | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
+| Workflow | `rsi-default` | Default entry workflow that supervises inner task runs and evolves a workflow directory live | [rsi/default/README.md](../src/forersi/workflows/rsi/default/README.md) |
+| Task | `task-default` | Direct single-layer workflow for parallel exploration, benchmark runs, and blind verification | [task/default/README.md](../src/forersi/workflows/task/default/README.md) |
+| Task | `task-inference` | Direct single-layer workflow that profiles GPU limits and optimizes LLM serving engines | [task/inference/README.md](../src/forersi/workflows/task/inference/README.md) |
 | Infrastructure | `forersi-maintain` | Updates ForeRSI runtimes, terminal, workflows, and docs in Git worktrees | [maintain/default/README.md](../src/forersi/workflows/maintain/default/README.md) |
 | Sidecar | `sidecar-checker` | Reviews baselines, imports, and candidate promotions in a fresh session | [sidecar/checker/README.md](../src/forersi/workflows/sidecar/checker/README.md) |
 | Sidecar | `sidecar-watchdog` | Wakes on physical anomalies to steer or reset drifted workers | [sidecar/watchdog/README.md](../src/forersi/workflows/sidecar/watchdog/README.md) |
@@ -181,9 +183,9 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 
 - `self.session_directory`: User-facing deliverables and reports under `<output-dir>/<session>/`.
 - `self.workflow_runtime_directory`: Internal workflow checkpoints under `<session>/runtime/workflow/`.
-- `self.shared_cache`: Cloned repositories, weights, and build caches shared across sessions. Running `forersi delete` removes the session directory while keeping `self.shared_cache`.
+- `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session directory while keeping `self.shared_cache`.
 
-When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. In multi-hour loops, call `await author.rotate_conversation_if_needed()` after a unit of work settles so degraded conversations rotate cleanly from on-disk state.
+When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. Workflows doing external research expose built-in zero-key tools (`research_search` and `research_fetch_fulltext`) for primary literature and repository pulls. Calling `complete_primary_study` persists multi-round findings into `shared/research_corpus.md` and calibrates external open-source floors and target anchors in `shared/reference_landmarks.json`. Pair fast capability probes in `shared/` (testing mechanism headroom and raw `artifacts/` behavior beyond basic smoke checks) with written reflections at direction and conclusion steps, and call `await author.rotate_conversation_if_needed()` once a unit of work settles.
 
 ## Extend `TaskDefaultWorkflow`
 
@@ -215,7 +217,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
+Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in telemetry also exposes cumulative workspace/shared footprint (`[WORKSPACE CODE FOOTPRINT]`) so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
 
 ## Run a subworkflow
 
@@ -230,6 +232,23 @@ result = await self.run_subworkflow(
 ```
 
 Token usage and cost roll up into the parent session automatically, and the child run appears on node `#3` in `Work progress`.
+
+## Check workflow contracts
+
+Before starting a multi-hour session, verify your workflow package and task setup with `forersi check`. Layer 1 runs in under half a second with zero LLM tokens, checking package hygiene, Jinja2 template inheritance and conditional branches, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), and FastMCP tool parameter parity. Layer 2 runs a single-turn physically read-only cognitive walkthrough against the full untruncated rendered prompts and any `--reference` shared evaluation scripts without writing to `outputs/` or modifying referenced directories.
+
+Open the interactive TUI inspector to browse the walkthrough report, `StateGraph` and MCP signatures, and full rendered prompts while Layer 2 runs in the background:
+
+```bash
+forersi check --workflow ./my_workflow --task task.md
+```
+
+Use `--static-only` in CI hooks or `--detach` for headless plain-text output with token and USD cost estimates:
+
+```bash
+forersi check --workflow ./my_workflow --static-only
+forersi check --workflow ./my_workflow --task task.md --detach
+```
 
 ## Package as a plugin
 

@@ -5,11 +5,24 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `rsi-default`
 
-`RsiDefaultWorkflow` (`--workflow rsi-default`) treats task workflow packages (`workflow.py`, `prompts/*.j2`, `knowledge_base/`, `README.md`) as live code to diagnose and evolve against real inner sessions, exclusively owning `<inner>/runtime/.workflow-switch` and publishing `<session>/shared/upstream_graduation.md`.
+`RsiDefaultWorkflow` (`--workflow rsi-default`) treats a task workflow package as live code to diagnose and evolve against real inner task runs. `Supervisor` sleeps at zero idle tokens while an inner session progresses normally, wakes on milestone or anomaly pulses to inspect raw SQLite records and transcripts, authors delta-only candidate workflow directories, and hot-switches them onto the inner run with falsifiable first-lap hypotheses. Every promoted workflow candidate passes a two-pass fresh cross-family blind `Checker` review and produces a standalone workflow directory alongside `shared/upstream_graduation.md`.
+
+## Run it
+
+```bash
+forersi --session rsi-inference \
+  --workflow rsi-default \
+  --reference sglang-throughput \
+  --task tasks/rsi-default/rsi-inference.md
+```
 
 ## Package layout
 
-- `workflow.py`: `RsiDefaultWorkflow`, managed inner-session tracking, combined outer+inner budget enforcement, and `upstream_graduation.md` publication.
-- `supervision_loop.py`: declarative `RSI_STATE_GRAPH` reactive evolution loop (`Zero-Prose Telemetry Header` + `SessionMonitor` / `InFlightPulseMonitor` wakeups with zero `settled == 0` deadlock) and 2-pass cross-family blind `Checker` verification.
-- `tools.py`: `CoordinatorAgent`, `SupervisorAgent`, `CheckerAgent`, delta-only overlay scaffolding, `.workflow-switch` staging, and causal inner `Watchdog` replacement (`replace_inner_watchdog`).
-- `checkpoint.py`, `prompts/`, and `knowledge_base/`: durable `RsiCheckpoint` (`RSI_CHECKPOINT_KEYS`), Jinja2 templates, and Workflow-layer SDK knowledge articles.
+| Path | Responsibility |
+| --- | --- |
+| `workflow.py` | `RsiDefaultWorkflow` host managing inner-session bindings, optional outer `sidecar-watchdog` attachment (`Watchdog` quota), combined outer and inner budget accounting, and graduation handoff notes |
+| `supervision_loop.py` | Declarative supervision state graph, zero-prose physical telemetry headers, reactive inner-session wakeups, and two-pass blind `Checker` verification |
+| `tools.py` | `Coordinator`, `Supervisor`, and `Checker` roles, mutual self/inner anti-corruption audits, delta-only candidate scaffolding, live `.workflow-switch` staging, and causal inner Watchdog resets |
+| `checkpoint.py` | Durable checkpoint model tracking managed inner sessions, active first-lap hypotheses, and review schedules |
+| `prompts/` | Jinja2 templates for inner-run diagnosis, workflow overlay authoring, and two-pass blind verification |
+| `knowledge_base/` | Built-in Workflow-layer SDK and process-design knowledge articles |

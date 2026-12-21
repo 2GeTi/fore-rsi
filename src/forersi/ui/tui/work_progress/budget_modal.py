@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,10 +18,10 @@ from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches, WrongType
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Static
 
-from forersi.agent_runtimes import canonical_harness_name
 from forersi.agent_runtimes.account_profiles import (
     ISOLATED_PROFILE_HARNESSES,
     activate_account_profile,
@@ -50,11 +50,9 @@ from forersi.workflow_runtimes.quota_recovery import (
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import is_remote_ssh_mirror_directory
-from forersi.workflow_runtimes.task import HarnessBudget, Task
-from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+from forersi.workflow_runtimes.task import HarnessBudget, Task, TaskRevision, TaskSubmission
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-from .agent_team_graph import QuotaNoticeSnapshot
 from .budget_accounts import (
     HarnessAccountStatus,
     SavedProfileButton,
@@ -67,8 +65,10 @@ from .budget_accounts import (
 )
 from .budget_specs import (
     ALL_HARNESS_KEYS,
-    DEFAULT_HARNESS_MODELS,
-    LEAD_REVIEW_ROLES,
+    adjust_allocations_concurrency,
+    append_standby_harness_spec,
+    build_agy_hybrid_role_spec,
+    build_backend_preset_role_spec,
     count_active_role_slots,
     format_account_quota,
     format_allocation_spec,
@@ -78,6 +78,8 @@ from .budget_specs import (
     parse_role_allocations_spec,
     parse_token_input,
     parse_usd_input,
+    prune_zero_quota_allocations,
+    resolve_migrated_entry_harness_updates,
 )
 from .i18n import (
     COLOR_AMBER,
@@ -86,6 +88,8 @@ from .i18n import (
     display_harness_badge,
     localize_role_noun,
 )
+from .pause_recovery import sync_task_store_usage
+from .team_snapshot import QuotaNoticeSnapshot
 
 __all__ = [
     "BudgetHarnessModal",
@@ -568,7 +572,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
     def sync_preset_bar_layout(self, viewport_width: int | None = None) -> None:
         """Keep all 7 role-preset buttons on 1 row when wide (`>= 98`) and 2 unclipped rows when narrow."""
         width = viewport_width if viewport_width is not None else self.size.width
-        with suppress(Exception):
+        with suppress(NoMatches, WrongType):
             self.query_one("#preset-bar", Container).set_class(width < 98, "-stacked")
 
     def query_subscription_quota(self, *, force: bool = False) -> None:
@@ -881,78 +885,50 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                             classes="section-title",
                         )
 
-                    with Horizontal(classes="field-row"):
-                        yield Label(
+                    for label_text, input_id, init_val, bumps, clear_id in (
+                        (
                             "运行时间上限" if is_zh else "Time limit",
-                            classes="field-label",
-                        )
-                        yield Input(
-                            value=format_duration_input(constraints.time_budget),
-                            placeholder="不限" if is_zh else "Unlimited",
-                            id="in-time-budget",
-                            classes="compact-input",
-                        )
-                        yield Button(
-                            bracket_button_label("+2h"), id="bump-time-2h", classes="quick-btn"
-                        )
-                        yield Button(
-                            bracket_button_label("+6h"), id="bump-time-6h", classes="quick-btn"
-                        )
-                        yield Button(
-                            bracket_button_label("不限" if is_zh else "None"),
-                            id="clear-time",
-                            classes="quick-btn",
-                        )
-
-                    with Horizontal(classes="field-row"):
-                        yield Label(
+                            "in-time-budget",
+                            format_duration_input(constraints.time_budget),
+                            (("bump-time-2h", "+2h"), ("bump-time-6h", "+6h")),
+                            "clear-time",
+                        ),
+                        (
                             "总费用上限 (USD)" if is_zh else "Total USD cap",
-                            classes="field-label",
-                        )
-                        yield Input(
-                            value=f"{constraints.cost_budget:g}"
+                            "in-cost-budget",
+                            f"{constraints.cost_budget:g}"
                             if constraints.cost_budget is not None
                             else "",
-                            placeholder="不限" if is_zh else "Unlimited",
-                            id="in-cost-budget",
-                            classes="compact-input",
-                        )
-                        yield Button(
-                            bracket_button_label("+$200"), id="bump-cost-200", classes="quick-btn"
-                        )
-                        yield Button(
-                            bracket_button_label("+$500"), id="bump-cost-500", classes="quick-btn"
-                        )
-                        yield Button(
-                            bracket_button_label("不限" if is_zh else "None"),
-                            id="clear-cost",
-                            classes="quick-btn",
-                        )
-
-                    with Horizontal(classes="field-row"):
-                        yield Label(
+                            (("bump-cost-200", "+$200"), ("bump-cost-500", "+$500")),
+                            "clear-cost",
+                        ),
+                        (
                             "总 Token 上限" if is_zh else "Total token cap",
-                            classes="field-label",
-                        )
-                        yield Input(
-                            value=format_token_input(constraints.token_budget),
-                            placeholder="不限" if is_zh else "Unlimited",
-                            id="in-token-budget",
-                            classes="compact-input",
-                        )
-                        yield Button(
-                            bracket_button_label("+500M"),
-                            id="bump-token-500m",
-                            classes="quick-btn",
-                        )
-                        yield Button(
-                            bracket_button_label("+2B"), id="bump-token-2b", classes="quick-btn"
-                        )
-                        yield Button(
-                            bracket_button_label("不限" if is_zh else "None"),
-                            id="clear-token",
-                            classes="quick-btn",
-                        )
+                            "in-token-budget",
+                            format_token_input(constraints.token_budget),
+                            (("bump-token-500m", "+500M"), ("bump-token-2b", "+2B")),
+                            "clear-token",
+                        ),
+                    ):
+                        with Horizontal(classes="field-row"):
+                            yield Label(label_text, classes="field-label")
+                            yield Input(
+                                value=init_val,
+                                placeholder="不限" if is_zh else "Unlimited",
+                                id=input_id,
+                                classes="compact-input",
+                            )
+                            for bump_id, bump_label in bumps:
+                                yield Button(
+                                    bracket_button_label(bump_label),
+                                    id=bump_id,
+                                    classes="quick-btn",
+                                )
+                            yield Button(
+                                bracket_button_label("不限" if is_zh else "None"),
+                                id=clear_id,
+                                classes="quick-btn",
+                            )
 
                     with Horizontal(classes="field-row"):
                         yield Label(
@@ -1004,7 +980,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         input_id = event.input.id or ""
         if not input_id.startswith("in-role-") or self.latest_revision is None:
             return
-        with suppress(ValueError, Exception):
+        with suppress(ValueError, IndexError, NoMatches, WrongType):
             role_index = int(input_id.removeprefix("in-role-"))
             role_name = self.role_keys[role_index]
             parsed_allocations = parse_role_allocations_spec(
@@ -1108,32 +1084,7 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         if button_id.startswith("role-inc-"):
             self.adjust_role_concurrency(int(button_id.removeprefix("role-inc-")), 1)
             return
-        if button_id == "bump-time-2h":
-            self.bump_time_hours(2.0)
-            return
-        if button_id == "bump-time-6h":
-            self.bump_time_hours(6.0)
-            return
-        if button_id == "clear-time":
-            self.query_one("#in-time-budget", Input).value = ""
-            return
-        if button_id == "bump-cost-200":
-            self.bump_cost_usd(200.0)
-            return
-        if button_id == "bump-cost-500":
-            self.bump_cost_usd(500.0)
-            return
-        if button_id == "clear-cost":
-            self.query_one("#in-cost-budget", Input).value = ""
-            return
-        if button_id == "bump-token-500m":
-            self.bump_tokens(500_000_000)
-            return
-        if button_id == "bump-token-2b":
-            self.bump_tokens(2_000_000_000)
-            return
-        if button_id == "clear-token":
-            self.query_one("#in-token-budget", Input).value = ""
+        if self.apply_limit_action(button_id):
             return
         if button_id == "toggle-quota-autoresume":
             self.auto_resume_on_quota = not self.auto_resume_on_quota
@@ -1179,10 +1130,10 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             )
             return
         if button_id in ("btn-save-only", "btn-save-live"):
-            self.commit_changes(resume_after=False)
+            await self.commit_changes(resume_after=False)
             return
         if button_id == "btn-save-resume":
-            self.commit_changes(resume_after=True)
+            await self.commit_changes(resume_after=True)
 
     async def refresh_account_statuses(self) -> None:
         """Re-probe local CLI auth status in place without closing the modal."""
@@ -1236,126 +1187,106 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             )
         except ValueError:
             return
-        if any(allocation.quota == "unlimited" for allocation in allocations):
+        updated = adjust_allocations_concurrency(allocations, delta)
+        if updated is None:
             return
-        active_indices = [
-            index for index, allocation in enumerate(allocations) if int(allocation.quota) > 0
-        ]
-        total_active = sum(int(allocations[index].quota) for index in active_indices)
-        if delta < 0 and total_active <= 1:
-            return
-        target_index = active_indices[-1] if active_indices else 0
-        next_quota = max(0, int(allocations[target_index].quota) + delta)
-        if next_quota == 0 and len(active_indices) <= 1:
-            next_quota = 1
-        allocations[target_index] = allocations[target_index].model_copy(
-            update={"quota": next_quota}
-        )
         input_widget.value = format_allocation_spec(
-            allocations,
+            updated,
             default_harness=self.default_harness,
         )
-        self.query_one(f"#role-count-{role_index}", Static).update(
-            count_active_role_slots(allocations)
-        )
+        self.query_one(f"#role-count-{role_index}", Static).update(count_active_role_slots(updated))
 
-    def prune_zero_quota_slots(self) -> None:
-        """Remove inactive `x 0` standby entries across all role inputs."""
+    def map_role_inputs(
+        self,
+        transform: Callable[[str, list[AgentAllocation]], tuple[str, str]],
+        *,
+        skip_invalid: bool = False,
+    ) -> None:
+        """Apply `transform(role_name, allocations) -> (spec, count_label)` across all role rows."""
         if self.latest_revision is None:
             return
-        submission = self.latest_revision.task_submission
+        roles = self.latest_revision.task_submission.agent_team.roles
         for role_index, role_name in enumerate(self.role_keys):
             input_widget = self.query_one(f"#in-role-{role_index}", Input)
+            prior = roles[role_name]
             try:
                 allocations = parse_role_allocations_spec(
                     input_widget.value,
                     default_harness=self.default_harness,
-                    prior_allocations=submission.agent_team.roles[role_name],
+                    prior_allocations=prior,
                 )
             except ValueError:
-                continue
-            kept = [allocation for allocation in allocations if allocation.quota != 0]
-            if not kept and allocations:
-                kept = [allocations[0].model_copy(update={"quota": 1})]
-            input_widget.value = format_allocation_spec(kept, default_harness=self.default_harness)
-            self.query_one(f"#role-count-{role_index}", Static).update(
-                count_active_role_slots(kept)
-            )
+                if skip_invalid:
+                    continue
+                allocations = prior
+            spec, count_label = transform(role_name, allocations)
+            input_widget.value = spec
+            self.query_one(f"#role-count-{role_index}", Static).update(count_label)
+
+    def prune_zero_quota_slots(self) -> None:
+        """Remove inactive `x 0` standby entries across all role inputs."""
+        self.map_role_inputs(
+            lambda _role, allocs: (
+                format_allocation_spec(
+                    kept := prune_zero_quota_allocations(allocs),
+                    default_harness=self.default_harness,
+                ),
+                count_active_role_slots(kept),
+            ),
+            skip_invalid=True,
+        )
 
     def apply_agy_hybrid_preset(self) -> None:
         """Configure Explorers as `1 Carbon@medium + (N-1) Neon@high` and other roles on `agy`."""
-        if self.latest_revision is None:
-            return
-        submission = self.latest_revision.task_submission
-        for role_index, role_name in enumerate(self.role_keys):
-            input_widget = self.query_one(f"#in-role-{role_index}", Input)
-            try:
-                current_allocations = parse_role_allocations_spec(
-                    input_widget.value,
-                    default_harness=self.default_harness,
-                    prior_allocations=submission.agent_team.roles[role_name],
-                )
-            except ValueError:
-                current_allocations = submission.agent_team.roles[role_name]
-            total_slots = max(
-                1,
-                sum(
-                    1 if allocation.quota == "unlimited" else max(0, int(allocation.quota))
-                    for allocation in current_allocations
-                ),
+        self.map_role_inputs(build_agy_hybrid_role_spec)
+
+    def apply_limit_action(self, button_id: str) -> bool:
+        """Handle quick budget bump and clear buttons, returning `True` when matched."""
+        clear_targets = {
+            "clear-time": "#in-time-budget",
+            "clear-cost": "#in-cost-budget",
+            "clear-token": "#in-token-budget",
+        }
+        if target_selector := clear_targets.get(button_id):
+            self.query_one(target_selector, Input).value = ""
+            return True
+        if button_id in ("bump-time-2h", "bump-time-6h"):
+            delta_hours = 2.0 if button_id == "bump-time-2h" else 6.0
+            widget = self.query_one("#in-time-budget", Input)
+            with suppress(ValueError):
+                parsed = parse_duration_input(widget.value)
+                base = max(parsed or 0.0, self.task_store.elapsed_seconds)
+                widget.value = format_duration_input(base + delta_hours * 3600.0)
+                return True
+            widget.value = format_duration_input(
+                self.task_store.elapsed_seconds + delta_hours * 3600.0
             )
-            lowered_role = role_name.strip().lower()
-            if lowered_role == "explorer" and total_slots >= 2:
-                input_widget.value = (
-                    f"agy/gemini-4-carbon@medium x 1, agy/gemini-4-neon@high x {total_slots - 1}"
-                )
-            elif lowered_role in ("supervisor", "maintainer"):
-                input_widget.value = f"agy/gemini-4-carbon@medium x {total_slots}"
-            else:
-                input_widget.value = f"agy/gemini-4-neon@high x {total_slots}"
-            self.query_one(f"#role-count-{role_index}", Static).update(str(total_slots))
-
-    def bump_time_hours(self, delta_hours: float) -> None:
-        """Increase the session time limit input by `delta_hours` above elapsed time."""
-        input_widget = self.query_one("#in-time-budget", Input)
-        try:
-            current_seconds = parse_duration_input(input_widget.value)
-        except ValueError:
-            current_seconds = None
-        base_seconds = max(current_seconds or 0.0, self.task_store.elapsed_seconds)
-        input_widget.value = format_duration_input(base_seconds + delta_hours * 3600.0)
-
-    def bump_cost_usd(self, delta_usd: float) -> None:
-        """Increase the session USD budget input by `delta_usd` above cumulative spend."""
-        input_widget = self.query_one("#in-cost-budget", Input)
-        try:
-            current_usd = parse_usd_input(input_widget.value)
-        except ValueError:
-            current_usd = None
-        base_usd = max(current_usd or 0.0, self.usage_summary.total.cost_usd)
-        input_widget.value = f"{round(base_usd + delta_usd, 2):g}"
-
-    def bump_tokens(self, delta_tokens: int) -> None:
-        """Increase the session token cap input by `delta_tokens` above cumulative usage."""
-        input_widget = self.query_one("#in-token-budget", Input)
-        try:
-            current_tokens = parse_token_input(input_widget.value)
-        except ValueError:
-            current_tokens = None
-        base_tokens = max(current_tokens or 0, self.usage_summary.total.total_tokens)
-        input_widget.value = format_token_input(base_tokens + delta_tokens)
+            return True
+        if button_id in ("bump-cost-200", "bump-cost-500"):
+            delta_usd = 200.0 if button_id == "bump-cost-200" else 500.0
+            widget = self.query_one("#in-cost-budget", Input)
+            current_usd: float | None = None
+            with suppress(ValueError):
+                current_usd = parse_usd_input(widget.value)
+            base_usd = max(current_usd or 0.0, self.usage_summary.total.cost_usd)
+            widget.value = f"{round(base_usd + delta_usd, 2):g}"
+            return True
+        if button_id in ("bump-token-500m", "bump-token-2b"):
+            delta_tokens = 500_000_000 if button_id == "bump-token-500m" else 2_000_000_000
+            widget = self.query_one("#in-token-budget", Input)
+            current_tokens: int | None = None
+            with suppress(ValueError):
+                current_tokens = parse_token_input(widget.value)
+            base_tokens = max(current_tokens or 0, self.usage_summary.total.total_tokens)
+            widget.value = format_token_input(base_tokens + delta_tokens)
+            return True
+        return False
 
     def append_standby_harness(self, harness_alias: str) -> None:
         """Append an `x 0` standby failover slot for `harness_alias` across all role rows."""
-        canonical_harness = normalize_budget_harness_key(harness_alias)
-        model_name = DEFAULT_HARNESS_MODELS.get(canonical_harness, "gpt-5.4")
-        badge = display_harness_badge(canonical_harness)
-        standby_spec = f"{badge}/{model_name}@high x 0"
         for role_index in range(len(self.role_keys)):
             input_widget = self.query_one(f"#in-role-{role_index}", Input)
-            if f"{badge}/" not in input_widget.value:
-                existing = input_widget.value.strip()
-                input_widget.value = f"{existing}, {standby_spec}" if existing else standby_spec
+            input_widget.value = append_standby_harness_spec(input_widget.value, harness_alias)
 
     def apply_backend_preset(
         self,
@@ -1366,37 +1297,19 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
         lead_effort: str | None = None,
     ) -> None:
         """Rebind every role row onto `harness_alias` while preserving active concurrency totals."""
-        if self.latest_revision is None:
-            return
-        canonical_harness = normalize_budget_harness_key(harness_alias)
-        badge = display_harness_badge(canonical_harness)
-        submission = self.latest_revision.task_submission
-        for role_index, role_name in enumerate(self.role_keys):
-            input_widget = self.query_one(f"#in-role-{role_index}", Input)
-            try:
-                current_allocations = parse_role_allocations_spec(
-                    input_widget.value,
-                    default_harness=self.default_harness,
-                    prior_allocations=submission.agent_team.roles[role_name],
-                )
-            except ValueError:
-                current_allocations = submission.agent_team.roles[role_name]
-            total_quota: int | str = 0
-            effort = current_allocations[0].effort if current_allocations else "high"
-            for allocation in current_allocations:
-                if allocation.quota == "unlimited":
-                    total_quota = "unlimited"
-                    break
-                total_quota = int(total_quota) + int(allocation.quota)
-            quota_label = "∞" if total_quota == "unlimited" else str(max(1, int(total_quota)))
-            is_lead = role_name.strip().lower() in LEAD_REVIEW_ROLES
-            chosen_model = lead_model if is_lead else pool_model
-            chosen_effort = lead_effort if (is_lead and lead_effort) else effort
-            input_widget.value = f"{badge}/{chosen_model}@{chosen_effort} x {quota_label}"
-            self.query_one(f"#role-count-{role_index}", Static).update(quota_label)
+        self.map_role_inputs(
+            lambda role_name, allocs: build_backend_preset_role_spec(
+                role_name,
+                allocs,
+                harness_alias=harness_alias,
+                lead_model=lead_model,
+                pool_model=pool_model,
+                lead_effort=lead_effort,
+            )
+        )
 
-    def commit_changes(self, *, resume_after: bool) -> None:
-        """Validate form inputs, publish a new `TaskRevision`, and dismiss the modal."""
+    async def commit_changes(self, *, resume_after: bool) -> None:
+        """Validate form inputs, publish a new `TaskRevision` off-thread, and dismiss the modal."""
         error_widget = self.query_one("#budget-error", Static)
         if self.latest_revision is None:
             self.dismiss(None)
@@ -1445,46 +1358,28 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
                     "agent_team": submission.agent_team.model_copy(update={"roles": new_roles}),
                 }
             )
-
-            fresh_task = Task(self.session_directory, auto_start_clock=False)
-            fresh_usage = collect_session_usage(self.session_directory)
-            fresh_task.sync_usage(
-                total_tokens=fresh_usage.total.total_tokens,
-                cost_usd=fresh_usage.total.cost_usd,
-                by_harness=fresh_usage.by_harness,
-                priced_tokens=fresh_usage.total.priced_tokens,
-                unpriced_tokens=fresh_usage.total.unpriced_tokens,
-            )
-            revision = fresh_task.publish_task(updated_submission, allow_clear_stop=True)
             record_updates: dict[str, object] = {
                 "auto_resume_on_quota_reset": self.auto_resume_on_quota,
                 "auto_resume_configured": True,
+                **resolve_migrated_entry_harness_updates(
+                    new_roles,
+                    default_harness=self.default_harness,
+                    is_running=(self.workflow_state == WorkflowState.RUNNING),
+                ),
             }
-            record_updates.update(self.resolve_migrated_entry_harness_updates(new_roles))
-            WorkflowRunner.update_session_record_fields(
-                self.session_directory,
-                record_updates,
+            revision = await asyncio.to_thread(
+                persist_budget_modal_revision,
+                session_directory=self.session_directory,
                 output_dir=self.output_dir,
+                updated_submission=updated_submission,
+                record_updates=record_updates,
+                is_remote_ssh=self.is_remote_ssh,
+                auto_resume_on_quota=self.auto_resume_on_quota,
+                workflow_state=self.workflow_state,
+                resume_after=resume_after,
+                pause_diag=self.pause_diag,
             )
-            if not self.is_remote_ssh:
-                if self.auto_resume_on_quota:
-                    if self.workflow_state == WorkflowState.RUNNING:
-                        spawn_detached_host_guardian(
-                            self.session_directory.name,
-                            self.session_directory,
-                        )
-                    elif (
-                        not resume_after
-                        and self.pause_diag is not None
-                        and self.pause_diag.kind == "quota"
-                    ):
-                        spawn_detached_quota_resume_watcher(
-                            self.session_directory.name,
-                            self.session_directory,
-                        )
-                else:
-                    stop_detached_recovery_helpers(self.session_directory)
-        except Exception as exc:
+        except (ValueError, OSError, RuntimeError) as exc:
             error_widget.update(str(exc))
             return
 
@@ -1503,29 +1398,35 @@ class BudgetHarnessModal(ModalScreen[BudgetModalOutcome | None]):
             )
         )
 
-    def resolve_migrated_entry_harness_updates(
-        self,
-        new_roles: Mapping[str, list[AgentAllocation]],
-    ) -> dict[str, object]:
-        """Return `harness`/`entry_model` record updates when a stopped session migrated backends."""
-        if self.workflow_state == WorkflowState.RUNNING:
-            return {}
-        active_pairs = [
-            (
-                canonical_harness_name(allocation.harness or self.default_harness),
-                allocation.model,
-            )
-            for allocations in new_roles.values()
-            for allocation in allocations
-            if allocation.quota != 0
-        ]
-        if not active_pairs:
-            return {}
-        current_canonical = canonical_harness_name(self.default_harness)
-        if any(harness_name == current_canonical for harness_name, _ in active_pairs):
-            return {}
-        next_canonical, next_model = active_pairs[0]
-        return {
-            "harness": "agy" if next_canonical == "antigravity" else next_canonical,
-            "entry_model": next_model,
-        }
+
+def persist_budget_modal_revision(
+    *,
+    session_directory: Path,
+    output_dir: Path,
+    updated_submission: TaskSubmission,
+    record_updates: dict[str, object],
+    is_remote_ssh: bool,
+    auto_resume_on_quota: bool,
+    workflow_state: WorkflowState | None,
+    resume_after: bool,
+    pause_diag: PauseDiagnostic | None,
+) -> TaskRevision:
+    """Sync usage, publish `updated_submission`, update `workflow.json`, and manage recovery helpers."""
+    fresh_task = Task(session_directory, auto_start_clock=False)
+    fresh_usage = collect_session_usage(session_directory)
+    sync_task_store_usage(fresh_task, fresh_usage)
+    revision = fresh_task.publish_task(updated_submission, allow_clear_stop=True)
+    WorkflowRunner.update_session_record_fields(
+        session_directory,
+        record_updates,
+        output_dir=output_dir,
+    )
+    if not is_remote_ssh:
+        if auto_resume_on_quota:
+            if workflow_state == WorkflowState.RUNNING:
+                spawn_detached_host_guardian(session_directory.name, session_directory)
+            elif not resume_after and pause_diag is not None and pause_diag.kind == "quota":
+                spawn_detached_quota_resume_watcher(session_directory.name, session_directory)
+        else:
+            stop_detached_recovery_helpers(session_directory)
+    return revision

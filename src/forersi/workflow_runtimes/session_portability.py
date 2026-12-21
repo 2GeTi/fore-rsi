@@ -42,6 +42,7 @@ from forersi.workflow_runtimes.session_location import (
     is_foreign_os_path,
     is_inside,
     is_valid_terminal_session_name,
+    looks_like_workflow_path_spec,
     rebase_session_internal_path,
     rebase_task_file_path,
     rebase_workflow_spec,
@@ -667,7 +668,7 @@ def rebase_workflow_record_fields(
                     record["task"] = str(rebased_task)
                     record_changed = True
 
-    workflow_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
+    workflow_name = WorkflowRunner.infer_saved_workflow_name(session_root, record)
     workflow_source_map: dict[str, str] = {}
     if not is_ssh_mirror:
         saved_spec = str(record.get("workflow_spec") or workflow_name)
@@ -1620,17 +1621,7 @@ def rebase_node_workflow_source(
     rebased_internal = rebase_session_internal_path(source_path_text, session_root)
     if rebased_internal != source_path_text:
         return rebased_internal
-    looks_like_path = (
-        "/" in source_path_text
-        or "\\" in source_path_text
-        or source_path_text.endswith(".py")
-        or (
-            len(source_path_text) >= 2
-            and source_path_text[0].isalpha()
-            and source_path_text[1] == ":"
-        )
-    )
-    if not looks_like_path:
+    if not looks_like_workflow_path_spec(source_path_text):
         return raw_source
     local_dir = resolve_local_workflow_spec_dir(source_path_text)
     if local_dir is not None and not prefer_portable and is_inside(local_dir, session_root):

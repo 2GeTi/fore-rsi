@@ -66,7 +66,7 @@ class ForeRSIHotWorkerExtension:
                 return {
                     "ok": True,
                     "rank": rank,
-                    **self.rollback_hot_transactions(bool(payload.get("all"))),
+                    **self.rollback_hot_transactions(all_transactions=bool(payload.get("all"))),
                 }
             if action == "hot_code":
                 return {"ok": True, "rank": rank, **self.apply_vllm_hot_code(payload)}
@@ -190,7 +190,7 @@ class ForeRSIHotWorkerExtension:
         runner.capture_model()
         return True, cleared
 
-    def rollback_hot_transactions(self, all_transactions: bool = False) -> dict[str, Any]:
+    def rollback_hot_transactions(self, *, all_transactions: bool = False) -> dict[str, Any]:
         """Revert the latest (or all) hot transactions and recapture clean vLLM graphs if needed."""
         if not VLLM_TRANSACTIONS:
             return {"rolled_back": 0, "graph_recaptured": False}

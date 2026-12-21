@@ -14,7 +14,6 @@ from typing import Literal
 from forersi.utils.paths import write_private_text
 
 __all__ = [
-    "CODE_EXTENSIONS",
     "EPHEMERAL_SHARED_DIRS",
     "MESSAGES_DIR_NAME",
     "PER_ITEM_WRAPPER_RE",
@@ -132,11 +131,6 @@ class SharedDocs:
         """Bind `<session>/shared/` for `session_directory`."""
         self.session_directory = session_directory.resolve()
         self.directory = self.session_directory / SHARED_DIR_NAME
-
-    def workgroup_directory(self, workgroup_name: str) -> Path:
-        """Return `<session>/shared/workgroups/<workgroup_name>` for same-group shared files."""
-        token = sanitize_scope_token(workgroup_name)
-        return self.directory / WORKGROUPS_SHARED_DIR_NAME / token
 
     def append_message(
         self,

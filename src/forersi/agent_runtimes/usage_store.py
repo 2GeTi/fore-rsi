@@ -59,6 +59,7 @@ __all__ = [
     "mirror_transcript_file",
     "normalize_harness_usage_map",
     "parse_usage_map",
+    "read_checkpoint_retired_records",
     "sort_usage_map",
     "stat_sig",
     "store_cached_member",
@@ -118,104 +119,6 @@ class FileUsageSnapshot:
     subagent_ids: tuple[str, ...] = ()
     current_model: str | None = None
     seen_events: frozenset[tuple[str, int]] = frozenset()
-
-
-class PromptTracker:
-    """Track single-call prompt-token watermarks without masking intra-step drops via averaging."""
-
-    def __init__(self) -> None:
-        """Initialize an empty prompt-token compaction state machine."""
-        self.call_count: int = 0
-        self.committed_peak: int = 0
-        self.committed_compactions: int = 0
-        self.active_call_id: object | None = None
-        self.active_prompt_tokens: int = 0
-        self.seen_call_ids: set[object] = set()
-        self.explicit_compaction_pending: bool = False
-
-    def record_call(self, call_id: object, prompt_tokens: int) -> None:
-        """Record one API call's prompt size; repeated streaming chunks for `call_id` update in place."""
-        if prompt_tokens <= 0:
-            return
-        if self.active_call_id is not None and call_id == self.active_call_id:
-            self.active_prompt_tokens = prompt_tokens
-            self.explicit_compaction_pending = False
-            return
-        if call_id in self.seen_call_ids:
-            return
-        self.explicit_compaction_pending = False
-        if self.active_call_id is not None:
-            self.commit_active()
-        self.active_call_id = call_id
-        self.active_prompt_tokens = prompt_tokens
-        self.seen_call_ids.add(call_id)
-        self.call_count += 1
-
-    def record_compaction(self, event_id: object | None = None) -> None:
-        """Record an explicit transcript compaction marker and clear pre-compaction watermarks."""
-        if event_id is not None:
-            if event_id in self.seen_call_ids:
-                return
-            self.seen_call_ids.add(event_id)
-        if self.explicit_compaction_pending:
-            return
-        compactions_before = self.committed_compactions
-        self.commit_active()
-        if self.committed_compactions == compactions_before:
-            self.committed_compactions += 1
-        self.committed_peak = 0
-        self.active_call_id = None
-        self.active_prompt_tokens = 0
-        self.explicit_compaction_pending = True
-
-    def commit_active(self) -> None:
-        """Fold `active_prompt_tokens` into `(committed_peak, committed_compactions)`."""
-        prompt = self.active_prompt_tokens
-        if prompt <= 0:
-            return
-        if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
-            self.committed_peak * COMPACTION_DROP_RATIO
-        ):
-            self.committed_compactions += 1
-            self.committed_peak = prompt
-        elif prompt > self.committed_peak:
-            self.committed_peak = prompt
-
-    def snapshot(
-        self, *, conversation_key: str = "", root_model: str | None = None
-    ) -> PromptTokenTrace:
-        """Return an immutable `PromptTokenTrace` reflecting all recorded calls including the active one."""
-        peak = self.committed_peak
-        compactions = self.committed_compactions
-        active_prompt = self.active_prompt_tokens
-        if active_prompt > 0:
-            if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
-                peak * COMPACTION_DROP_RATIO
-            ):
-                compactions += 1
-                peak = active_prompt
-            elif active_prompt > peak:
-                peak = active_prompt
-        return PromptTokenTrace(
-            call_count=self.call_count,
-            latest_prompt_tokens=max(0, active_prompt),
-            peak_prompt_tokens=max(0, peak),
-            compaction_events=compactions,
-            conversation_key=conversation_key,
-            root_model=root_model,
-        )
-
-    def clone(self) -> PromptTracker:
-        """Return a shallow copy used only when folding an incomplete non-newline-terminated EOF line."""
-        copied = PromptTracker()
-        copied.call_count = self.call_count
-        copied.committed_peak = self.committed_peak
-        copied.committed_compactions = self.committed_compactions
-        copied.active_call_id = self.active_call_id
-        copied.active_prompt_tokens = self.active_prompt_tokens
-        copied.seen_call_ids = set(self.seen_call_ids)
-        copied.explicit_compaction_pending = self.explicit_compaction_pending
-        return copied
 
 
 @dataclass(frozen=True)
@@ -419,54 +322,6 @@ class MemberUsage:
         )
 
 
-def build_normalized_call_usage(
-    harness: str,
-    model: str | None,
-    *,
-    input_tokens: int,
-    cache_read_tokens: int = 0,
-    cache_write_tokens: int = 0,
-    output_tokens: int,
-    provider_cost_usd: float | None = None,
-    pricing_overrides: Mapping[str, ModelPricing],
-) -> tuple[str, TokenUsage] | None:
-    """Normalize and price one unique LLM API call, returning `(model_label, TokenUsage)` or `None`."""
-    clamped_input = max(0, input_tokens)
-    clamped_cache_read = max(0, cache_read_tokens)
-    clamped_cache_write = max(0, cache_write_tokens)
-    clamped_output = max(0, output_tokens)
-    total_tokens = clamped_input + clamped_cache_read + clamped_cache_write + clamped_output
-    if total_tokens == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
-        return None
-    raw_model = model.strip() if model and model.strip() else None
-    clean_model = (
-        None if raw_model and raw_model.startswith("<") and raw_model.endswith(">") else raw_model
-    )
-    label = clean_model or f"{harness}:default"
-    cost, is_priced = estimate_call_cost(
-        clean_model,
-        input_tokens=clamped_input,
-        cache_read_tokens=clamped_cache_read,
-        cache_write_tokens=clamped_cache_write,
-        output_tokens=clamped_output,
-        provider_cost_usd=provider_cost_usd,
-        custom_pricing=pricing_overrides,
-    )
-    return (
-        label,
-        TokenUsage(
-            turns=1,
-            input_tokens=clamped_input,
-            cache_read_tokens=clamped_cache_read,
-            cache_write_tokens=clamped_cache_write,
-            output_tokens=clamped_output,
-            cost_usd=cost,
-            priced_tokens=total_tokens if is_priced else 0,
-            unpriced_tokens=0 if is_priced else total_tokens,
-        ),
-    )
-
-
 class MemberAccumulator:
     """Accumulate normalized model calls into an immutable `MemberUsage` snapshot."""
 
@@ -478,35 +333,6 @@ class MemberAccumulator:
         self.harness = harness
         self.by_model: dict[str, TokenUsage] = defaultdict(TokenUsage)
         self.model_order: list[str] = []
-
-    def add_call(
-        self,
-        model: str | None,
-        *,
-        input_tokens: int,
-        cache_read_tokens: int = 0,
-        cache_write_tokens: int = 0,
-        output_tokens: int,
-        provider_cost_usd: float | None = None,
-        pricing_overrides: Mapping[str, ModelPricing],
-    ) -> None:
-        """Record one unique model call if it consumed tokens or reported positive cost."""
-        built = build_normalized_call_usage(
-            self.harness,
-            model,
-            input_tokens=input_tokens,
-            cache_read_tokens=cache_read_tokens,
-            cache_write_tokens=cache_write_tokens,
-            output_tokens=output_tokens,
-            provider_cost_usd=provider_cost_usd,
-            pricing_overrides=pricing_overrides,
-        )
-        if built is None:
-            return
-        label, call_usage = built
-        if label not in self.by_model:
-            self.model_order.append(label)
-        self.by_model[label] = self.by_model[label].add(call_usage)
 
     def merge_model_usage(
         self,
@@ -942,42 +768,6 @@ def mirror_transcript_file(source: Path, target: Path) -> bool:
         return True
 
 
-def handles_match_strict_prefix(
-    src_fh: BinaryIO,
-    tgt_fh: BinaryIO,
-    target_size: int,
-) -> bool:
-    """Verify the head and tail windows (`<= 4 KB` each) match byte-for-byte on already-open FDs."""
-    if target_size <= 0:
-        return False
-    check_len = min(target_size, MIRROR_PREFIX_CHECK_BYTES)
-    try:
-        src_fh.seek(0)
-        tgt_fh.seek(0)
-        if src_fh.read(check_len) != tgt_fh.read(check_len):
-            return False
-        if target_size > check_len:
-            tail_offset = target_size - check_len
-            src_fh.seek(tail_offset)
-            tgt_fh.seek(tail_offset)
-            if src_fh.read(check_len) != tgt_fh.read(check_len):
-                return False
-    except OSError:
-        return False
-    return True
-
-
-def target_is_strict_prefix(source: Path, target: Path, target_size: int) -> bool:
-    """Verify the head and tail windows (`<= 4 KB` each) of `target` match `source` byte-for-byte."""
-    if target_size <= 0:
-        return False
-    try:
-        with source.open("rb") as src_fh, target.open("rb") as tgt_fh:
-            return handles_match_strict_prefix(src_fh, tgt_fh, target_size)
-    except OSError:
-        return False
-
-
 def stat_sig(path: Path) -> tuple[int, int] | None:
     """Return `(st_mtime_ns, st_size)` for `path`, or `None` when absent."""
     try:
@@ -1123,3 +913,211 @@ def merge_codex_rollout_files(
             if candidate.stat().st_size > existing.stat().st_size:
                 by_logical_name[logical_name] = candidate
     return list(by_logical_name.values())
+
+
+def read_checkpoint_retired_records(session_directory: Path) -> dict[str, tuple[str, ...]]:
+    """Read `retired_records` (`member_key -> raw_paths`) from `runtime/workflow/checkpoint.json`."""
+    checkpoint_path = (
+        session_directory
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / "checkpoint.json"
+    )
+    if not checkpoint_path.is_file():
+        return {}
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        raw_checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        retired = (
+            raw_checkpoint.get("retired_records")
+            if isinstance(raw_checkpoint, dict)
+            else None
+        )
+        if isinstance(retired, dict):
+            return {
+                str(member_key): tuple(str(path) for path in paths if isinstance(path, str) and path)
+                for member_key, paths in retired.items()
+                if isinstance(member_key, str) and isinstance(paths, list)
+            }
+    return {}
+
+
+class PromptTracker:
+    """Track single-call prompt-token watermarks without masking intra-step drops via averaging."""
+
+    def __init__(self) -> None:
+        """Initialize an empty prompt-token compaction state machine."""
+        self.call_count: int = 0
+        self.committed_peak: int = 0
+        self.committed_compactions: int = 0
+        self.active_call_id: object | None = None
+        self.active_prompt_tokens: int = 0
+        self.seen_call_ids: set[object] = set()
+        self.explicit_compaction_pending: bool = False
+
+    def record_call(self, call_id: object, prompt_tokens: int) -> None:
+        """Record one API call's prompt size; repeated streaming chunks for `call_id` update in place."""
+        if prompt_tokens <= 0:
+            return
+        if self.active_call_id is not None and call_id == self.active_call_id:
+            self.active_prompt_tokens = prompt_tokens
+            self.explicit_compaction_pending = False
+            return
+        if call_id in self.seen_call_ids:
+            return
+        self.explicit_compaction_pending = False
+        if self.active_call_id is not None:
+            self.commit_active()
+        self.active_call_id = call_id
+        self.active_prompt_tokens = prompt_tokens
+        self.seen_call_ids.add(call_id)
+        self.call_count += 1
+
+    def record_compaction(self, event_id: object | None = None) -> None:
+        """Record an explicit transcript compaction marker and clear pre-compaction watermarks."""
+        if event_id is not None:
+            if event_id in self.seen_call_ids:
+                return
+            self.seen_call_ids.add(event_id)
+        if self.explicit_compaction_pending:
+            return
+        compactions_before = self.committed_compactions
+        self.commit_active()
+        if self.committed_compactions == compactions_before:
+            self.committed_compactions += 1
+        self.committed_peak = 0
+        self.active_call_id = None
+        self.active_prompt_tokens = 0
+        self.explicit_compaction_pending = True
+
+    def commit_active(self) -> None:
+        """Fold `active_prompt_tokens` into `(committed_peak, committed_compactions)`."""
+        prompt = self.active_prompt_tokens
+        if prompt <= 0:
+            return
+        if self.committed_peak >= COMPACTION_PEAK_FLOOR_TOKENS and prompt < int(
+            self.committed_peak * COMPACTION_DROP_RATIO
+        ):
+            self.committed_compactions += 1
+            self.committed_peak = prompt
+        elif prompt > self.committed_peak:
+            self.committed_peak = prompt
+
+    def snapshot(
+        self, *, conversation_key: str = "", root_model: str | None = None
+    ) -> PromptTokenTrace:
+        """Return an immutable `PromptTokenTrace` reflecting all recorded calls including the active one."""
+        peak = self.committed_peak
+        compactions = self.committed_compactions
+        active_prompt = self.active_prompt_tokens
+        if active_prompt > 0:
+            if peak >= COMPACTION_PEAK_FLOOR_TOKENS and active_prompt < int(
+                peak * COMPACTION_DROP_RATIO
+            ):
+                compactions += 1
+                peak = active_prompt
+            elif active_prompt > peak:
+                peak = active_prompt
+        return PromptTokenTrace(
+            call_count=self.call_count,
+            latest_prompt_tokens=max(0, active_prompt),
+            peak_prompt_tokens=max(0, peak),
+            compaction_events=compactions,
+            conversation_key=conversation_key,
+            root_model=root_model,
+        )
+
+    def clone(self) -> PromptTracker:
+        """Return a shallow copy used only when folding an incomplete non-newline-terminated EOF line."""
+        copied = PromptTracker()
+        copied.call_count = self.call_count
+        copied.committed_peak = self.committed_peak
+        copied.committed_compactions = self.committed_compactions
+        copied.active_call_id = self.active_call_id
+        copied.active_prompt_tokens = self.active_prompt_tokens
+        copied.seen_call_ids = set(self.seen_call_ids)
+        copied.explicit_compaction_pending = self.explicit_compaction_pending
+        return copied
+
+
+def build_normalized_call_usage(
+    harness: str,
+    model: str | None,
+    *,
+    input_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+    output_tokens: int,
+    provider_cost_usd: float | None = None,
+    pricing_overrides: Mapping[str, ModelPricing],
+) -> tuple[str, TokenUsage] | None:
+    """Normalize and price one unique LLM API call, returning `(model_label, TokenUsage)` or `None`."""
+    clamped_input = max(0, input_tokens)
+    clamped_cache_read = max(0, cache_read_tokens)
+    clamped_cache_write = max(0, cache_write_tokens)
+    clamped_output = max(0, output_tokens)
+    total_tokens = clamped_input + clamped_cache_read + clamped_cache_write + clamped_output
+    if total_tokens == 0 and not (provider_cost_usd and provider_cost_usd > 0.0):
+        return None
+    raw_model = model.strip() if model and model.strip() else None
+    clean_model = (
+        None if raw_model and raw_model.startswith("<") and raw_model.endswith(">") else raw_model
+    )
+    label = clean_model or f"{harness}:default"
+    cost, is_priced = estimate_call_cost(
+        clean_model,
+        input_tokens=clamped_input,
+        cache_read_tokens=clamped_cache_read,
+        cache_write_tokens=clamped_cache_write,
+        output_tokens=clamped_output,
+        provider_cost_usd=provider_cost_usd,
+        custom_pricing=pricing_overrides,
+    )
+    return (
+        label,
+        TokenUsage(
+            turns=1,
+            input_tokens=clamped_input,
+            cache_read_tokens=clamped_cache_read,
+            cache_write_tokens=clamped_cache_write,
+            output_tokens=clamped_output,
+            cost_usd=cost,
+            priced_tokens=total_tokens if is_priced else 0,
+            unpriced_tokens=0 if is_priced else total_tokens,
+        ),
+    )
+
+
+def handles_match_strict_prefix(
+    src_fh: BinaryIO,
+    tgt_fh: BinaryIO,
+    target_size: int,
+) -> bool:
+    """Verify the head and tail windows (`<= 4 KB` each) match byte-for-byte on already-open FDs."""
+    if target_size <= 0:
+        return False
+    check_len = min(target_size, MIRROR_PREFIX_CHECK_BYTES)
+    try:
+        src_fh.seek(0)
+        tgt_fh.seek(0)
+        if src_fh.read(check_len) != tgt_fh.read(check_len):
+            return False
+        if target_size > check_len:
+            tail_offset = target_size - check_len
+            src_fh.seek(tail_offset)
+            tgt_fh.seek(tail_offset)
+            if src_fh.read(check_len) != tgt_fh.read(check_len):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def target_is_strict_prefix(source: Path, target: Path, target_size: int) -> bool:
+    """Verify the head and tail windows (`<= 4 KB` each) of `target` match `source` byte-for-byte."""
+    if target_size <= 0:
+        return False
+    try:
+        with source.open("rb") as src_fh, target.open("rb") as tgt_fh:
+            return handles_match_strict_prefix(src_fh, tgt_fh, target_size)
+    except OSError:
+        return False

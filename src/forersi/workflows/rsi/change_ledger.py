@@ -165,7 +165,7 @@ def collect_inherited_overlay_entries(
     loaded_class = workflow_class
     for root in () if loaded_class is not None else (candidate_root, base_root):
         if root is not None and (root / "workflow.py").is_file():
-            with suppress(Exception):
+            with suppress(OSError, SyntaxError, ImportError, TypeError, ValueError):
                 loaded_class = load_workflow_class_from_directory(root)
                 break
     if loaded_class is None:

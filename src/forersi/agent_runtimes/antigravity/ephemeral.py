@@ -19,9 +19,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
+    iter_jsonl_dicts,
     run_headless_cli,
 )
 from forersi.agent_runtimes.pricing import float_field, int_field
+from forersi.sessions.manager import immediate_sqlite_transaction
 from forersi.utils.paths import write_private_text
 
 from .auth_gate import (
@@ -31,13 +33,43 @@ from .auth_gate import (
     is_agy_session_auth_error,
 )
 from .native_status import agy_python_command, stage_agy_script, stage_windows_runner
-from .turn_events import EPHEMERAL_ID_FILE_ENV
+from .turn_events import EPHEMERAL_DENY_REASON_ENV, EPHEMERAL_ID_FILE_ENV
 from .usage import discover_agy_descendant_ids, find_agy_transcript
 
 __all__ = [
+    "READ_ONLY_DENIED_TOOLS",
     "delete_agy_conversations",
+    "format_agy_stream_user_input",
     "run_agy_ephemeral_subagent",
 ]
+
+
+def format_agy_stream_user_input(prompt: str) -> str:
+    """Encode a prompt as one Antigravity `stream-json` NDJSON user-turn message."""
+    return json.dumps(
+        {"event": "user", "message": {"role": "user", "content": prompt}},
+        ensure_ascii=False,
+    )
+
+
+READ_ONLY_DENIED_TOOLS: tuple[str, ...] = (
+    "run_command",
+    "manage_task",
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "create_file",
+    "delete_file",
+    "move_file",
+    "notebook_edit",
+    "call_mcp_tool",
+    "search_web",
+    "list_resources",
+    "read_resource",
+    "bash",
+    "sh",
+    "exec",
+)
 
 
 async def run_agy_ephemeral_subagent(
@@ -50,16 +82,19 @@ async def run_agy_ephemeral_subagent(
     environment: Mapping[str, str],
     timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     extra_directories: Sequence[Path] = (),
+    read_only: bool = False,
 ) -> EphemeralSubagentResult:
     """Execute `agy --print --output-format json` and remove transient host conversation files.
 
-    Called by `AntigravityAgentRuntime.run_ephemeral_subagent` for `delegate_subagent(harness="agy")`.
+    Called by `AntigravityAgentRuntime.run_ephemeral_subagent` for `delegate_subagent(harness="agy")`
+    and `forersi check` (`read_only=True`).
 
     Execution & cleanup flow:
         stage `.agents/hooks.json` (`SessionStart` records `conversationId`; `PreToolUse` denies
-            interactive prompt forms and nested subagent/workflow tools)
-            --> `run_headless_cli` (`agy --print=<prompt> --output-format json`)
-            --> merge stdout JSON + transient `transcript.jsonl` (`model` & disjoint token counts)
+            interactive prompt forms, nested subagent/workflow tools, and when `read_only=True`
+            denies all shell/write/edit mutations or all tools when `extra_directories` is empty)
+            --> `run_headless_cli` (`agy --input-format stream-json --output-format stream-json`)
+            --> merge stdout JSON/NDJSON + transient `transcript.jsonl` (`model` & token counts)
             --> `finally`: `delete_agy_conversations` removes `.db`/`.pb`, `brain/<uuid>`, & SQLite rows
     """
     session_ids: set[str] = set()
@@ -80,17 +115,28 @@ async def run_agy_ephemeral_subagent(
             "ask_user_question",
             "invoke_subagent",
             "define_subagent",
+            "manage_subagents",
+            "send_message",
             "browser_subagent",
             "swarm",
             "run_workflow",
             "schedule",
         ]
+        resolved_extra_dirs = tuple(
+            Path(item).expanduser().resolve() for item in extra_directories if Path(item).exists()
+        )
+        if read_only and not resolved_extra_dirs:
+            tool_matcher = ".*"
+        elif read_only:
+            tool_matcher = "|".join((*denied_tools, *READ_ONLY_DENIED_TOOLS))
+        else:
+            tool_matcher = "|".join(denied_tools)
         hooks_config = {
             "forersi-ephemeral": {
                 "SessionStart": [{"type": "command", "command": hook_command, "timeout": 10}],
                 "PreToolUse": [
                     {
-                        "matcher": "|".join(denied_tools),
+                        "matcher": tool_matcher,
                         "hooks": [{"type": "command", "command": hook_command, "timeout": 10}],
                     }
                 ],
@@ -101,7 +147,7 @@ async def run_agy_ephemeral_subagent(
         settings: dict[str, object] = {
             "agentMode": "",
             "artifactReviewPolicy": "always-proceed",
-            "allowNonWorkspaceAccess": True,
+            "allowNonWorkspaceAccess": not read_only,
         }
         if (
             environment.get("GEMINI_API_KEY")
@@ -119,35 +165,38 @@ async def run_agy_ephemeral_subagent(
         env["FORERSI_AGY_PYTHON"] = sys.executable
         env["FORERSI_AGY_TURN_HOOK"] = str(staged_hook)
         env[EPHEMERAL_ID_FILE_ENV] = str(cid_file)
+        if read_only and not resolved_extra_dirs:
+            env[EPHEMERAL_DENY_REASON_ENV] = (
+                "Read-only single-turn mode: all sections, schemas, and files are already "
+                "provided inline in the prompt; respond directly without calling tools."
+            )
+        elif read_only:
+            env[EPHEMERAL_DENY_REASON_ENV] = (
+                "Read-only ephemeral mode: shell commands and file modifications are disabled."
+            )
         if os.name == "nt":
             runner_dir = str(stage_windows_runner(staged_hook.parent).parent)
             current_path = env.get("PATH", "")
             env["PATH"] = f"{runner_dir}{os.pathsep}{current_path}" if current_path else runner_dir
 
         add_dir_args: list[str] = []
-        for directory in dict.fromkeys(
-            (
-                ephemeral_ws.resolve(),
-                *(
-                    Path(item).expanduser().resolve()
-                    for item in extra_directories
-                    if Path(item).exists()
-                ),
-            )
-        ):
+        for directory in dict.fromkeys((ephemeral_ws.resolve(), *resolved_extra_dirs)):
             add_dir_args.extend(["--add-dir", str(directory)])
         cmd = [
             str(executable),
-            f"--print={prompt}",
+            "--input-format",
+            "stream-json",
             "--output-format",
-            "json",
+            "stream-json",
             "--dangerously-skip-permissions",
             "--disable-slash-commands",
+            *(["--sandbox"] if read_only else []),
             *add_dir_args,
             "--settings",
             str(settings_path),
             *model_args,
         ]
+        effective_cwd = ephemeral_ws.resolve() if read_only else cwd
 
         effective_auth_wait = (
             min(AGY_AUTH_WAIT_TIMEOUT_SECONDS, max(5.0, float(timeout_seconds)))
@@ -166,8 +215,8 @@ async def run_agy_ephemeral_subagent(
         try:
             stdout, stderr, code, timed_out = await run_headless_cli(
                 cmd,
-                cwd=cwd,
-                stdin_text=None,
+                cwd=effective_cwd,
+                stdin_text=format_agy_stream_user_input(prompt),
                 env=env,
                 timeout_seconds=timeout_seconds,
             )
@@ -228,23 +277,33 @@ def delete_agy_conversations(
         if summaries_db.is_file():
             with (
                 suppress(sqlite3.Error, OSError),
-                closing(sqlite3.connect(summaries_db, timeout=2.0)) as conn,
-                conn,
+                closing(sqlite3.connect(summaries_db, timeout=2.0, isolation_level=None)) as conn,
+                immediate_sqlite_transaction(conn),
             ):
                 placeholders = ",".join("?" for _ in session_ids)
                 params = tuple(session_ids)
                 for table in ("conversation_summaries", "conversations_fts"):
-                    with suppress(sqlite3.Error):
+                    with (
+                        suppress(sqlite3.Error),
+                        closing(
+                            conn.execute(
+                                f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
+                                params,
+                            )
+                        ),
+                    ):
+                        pass
+                with (
+                    suppress(sqlite3.Error),
+                    closing(
                         conn.execute(
-                            f"DELETE FROM {table} WHERE conversation_id IN ({placeholders})",
-                            params,
+                            f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
+                            f"OR parent_id IN ({placeholders})",
+                            params + params,
                         )
-                with suppress(sqlite3.Error):
-                    conn.execute(
-                        f"DELETE FROM conversation_parents WHERE conversation_id IN ({placeholders}) "
-                        f"OR parent_id IN ({placeholders})",
-                        params + params,
-                    )
+                    ),
+                ):
+                    pass
 
 
 def parse_agy_ephemeral_output(
@@ -258,20 +317,14 @@ def parse_agy_ephemeral_output(
     raw_text = stdout.strip()
     parsed: dict[str, object] | None = None
     stream_init_model: str | None = None
-    for raw_line in raw_text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped.startswith("{"):
-            continue
-        with suppress(ValueError):
-            loaded_line = json.loads(stripped)
-            if (
-                isinstance(loaded_line, dict)
-                and loaded_line.get("event") == "init"
-                and isinstance(init_obj := loaded_line.get("init"), dict)
-                and isinstance(raw_model := init_obj.get("model"), str)
-                and raw_model.strip()
-            ):
-                stream_init_model = raw_model.strip()
+    for loaded_line in iter_jsonl_dicts(raw_text):
+        if (
+            loaded_line.get("event") == "init"
+            and isinstance(init_obj := loaded_line.get("init"), dict)
+            and isinstance(raw_model := init_obj.get("model"), str)
+            and raw_model.strip()
+        ):
+            stream_init_model = raw_model.strip()
     for candidate in (raw_text, *(reversed(raw_text.splitlines()))):
         stripped = candidate.strip()
         if not stripped.startswith("{"):
@@ -373,18 +426,11 @@ def read_agy_ephemeral_transcripts(
         if tp is None:
             continue
         try:
-            raw_lines = tp.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_content = tp.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for raw_line in raw_lines:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                entry = json.loads(stripped)
-            except ValueError:
-                continue
-            if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
+        for entry in iter_jsonl_dicts(raw_content):
+            if entry.get("type") != "PLANNER_RESPONSE":
                 continue
             if isinstance(entry.get("model"), str) and str(entry["model"]).strip():
                 detected_model = str(entry["model"]).strip()

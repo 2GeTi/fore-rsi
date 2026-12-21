@@ -99,113 +99,19 @@ ANSI_THEME_ALIASES: dict[str, str] = {
 }
 ACTIVE_SYNTAX_LIGHT_THEME = False
 
-
-def syntax_theme_for_light(light_theme: bool) -> str:
-    """Return the Rich `Syntax` ANSI theme matching `light_theme`."""
-    return "ansi_light" if light_theme else "ansi_dark"
-
-
-def set_active_syntax_light_theme(light_theme: bool) -> None:
-    """Sync the active dark/light syntax palette used by Rich `CleanCodeBlock` renders."""
-    global ACTIVE_SYNTAX_LIGHT_THEME
-    ACTIVE_SYNTAX_LIGHT_THEME = bool(light_theme)
-
-
-def install_forersi_ansi_themes(app: App[Any]) -> None:
-    """Register ANSI-background themes (`Screen` `ansi_default`) with crisp dark/light `$surface` & `$panel` fills."""
-    app.register_theme(
-        Theme(
-            name=FORERSI_ANSI_DARK_THEME,
-            primary="#2f6fed",
-            secondary="#0ea5e9",
-            warning="#f59e0b",
-            error="#e11d48",
-            success="#10b981",
-            accent="#22c55e",
-            foreground="ansi_default",
-            background="ansi_default",
-            surface="#1e2430",
-            panel="#283244",
-            dark=True,
-            variables={
-                "text": "ansi_default",
-                "text-muted": "#94a3b8",
-                "text-disabled": "#64748b",
-            },
-        )
-    )
-    app.register_theme(
-        Theme(
-            name=FORERSI_ANSI_LIGHT_THEME,
-            primary="#2563eb",
-            secondary="#0284c7",
-            warning="#b45309",
-            error="#be123c",
-            success="#047857",
-            accent="#059669",
-            foreground="ansi_default",
-            background="ansi_default",
-            surface="#e6ebf2",
-            panel="#d8e0ec",
-            dark=False,
-            variables={
-                "text": "ansi_default",
-                "text-muted": "#64748b",
-                "text-disabled": "#94a3b8",
-            },
-        )
-    )
-
-
-def read_client_light_signal(session_directory: Path | None) -> bool | None:
-    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
-    if session_directory is None:
-        return None
-    current = session_directory.resolve()
-    candidates = [current]
-    while current.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-        current = current.parent.parent
-        candidates.append(current)
-    for root_dir in candidates:
-        marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
-        with suppress(OSError, UnicodeError):
-            if marker.is_file():
-                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
-                if raw == "1":
-                    return True
-                if raw == "0":
-                    return False
-    return None
-
-
-def resolve_tui_theme_config(session_directory: Path | None = None) -> tuple[bool, str]:
-    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, live `.client-light`, or `COLORFGBG`."""
-    env_theme = (os.environ.get("TEXTUAL_THEME") or "").strip()
-    if env_theme:
-        mapped = ANSI_THEME_ALIASES.get(env_theme, env_theme)
-        return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
-    client_light = read_client_light_signal(session_directory)
-    if client_light is not None:
-        return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
-    colorfgbg = (os.environ.get("COLORFGBG") or "").strip()
-    if ";" in colorfgbg and colorfgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
-        return True, FORERSI_ANSI_LIGHT_THEME
-    return True, FORERSI_ANSI_DARK_THEME
-
-
-def format_action_button(
-    label: str,
-    *,
-    action: str,
-    color: str = COLOR_BLUE,
-) -> Text:
-    """Build a crisp bracketed `[label]` clickable Rich action pill with full-span `@click` metadata."""
-    meta = {"@click": action}
-    pill = Text(no_wrap=True)
-    pill.append("[", style=Style(color=color, dim=True, meta=meta))
-    pill.append(label, style=Style(color=color, bold=True, meta=meta))
-    pill.append("]", style=Style(color=color, dim=True, meta=meta))
-    return pill
+CJK_WORD_UNIT_RE = re.compile(
+    r"\s*(?:"
+    r"[（《【「『“‘]*"
+    r"[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
+    r"[，。、；：！？）》】」』”’…—·]*"
+    r"|"
+    r"[^\s\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+"
+    r"[，。、；：！？）》】」』”’…]*"
+    r")\s*"
+)
+MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
+INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
 
 
 class SelectableBody(Static):
@@ -422,59 +328,6 @@ class CleanCodeBlock(CodeBlock):
             yield newline
 
 
-CJK_WORD_UNIT_RE = re.compile(
-    r"\s*(?:"
-    r"[（《【「『“‘]*"
-    r"[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
-    r"[，。、；：！？）》】」』”’…—·]*"
-    r"|"
-    r"[^\s\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+"
-    r"[，。、；：！？）》】」』”’…]*"
-    r")\s*"
-)
-
-
-def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
-    """Compute wrap break offsets across mixed CJK and Latin text without orphan punctuation."""
-    if width <= 1 or not text:
-        return []
-    breaks: list[int] = []
-    cell_offset = 0
-    pos = 0
-    while match := CJK_WORD_UNIT_RE.match(text, pos):
-        start, end = match.span()
-        token = match.group(0)
-        pos = end
-        stripped_len = cell_len(token.rstrip())
-        full_len = cell_len(token)
-        if cell_offset + stripped_len <= width:
-            cell_offset += full_len
-            continue
-        if stripped_len > width:
-            if fold:
-                if cell_offset and start:
-                    breaks.append(start)
-                chunks = chop_cells(token, width=width)
-                offset = start
-                for idx, chunk in enumerate(chunks):
-                    if idx > 0 and offset:
-                        breaks.append(offset)
-                    if idx == len(chunks) - 1:
-                        cell_offset = cell_len(chunk)
-                    else:
-                        offset += len(chunk)
-            else:
-                if start:
-                    breaks.append(start)
-                cell_offset = full_len
-        elif cell_offset and start:
-            breaks.append(start)
-            cell_offset = full_len
-        else:
-            cell_offset += full_len
-    return breaks
-
-
 class ProseText(Text):
     """`rich.text.Text` subclass wrapping mixed Chinese and English prose smoothly at full width."""
 
@@ -575,6 +428,155 @@ class CleanMarkdown(Markdown):
         )
 
 
+def install_forersi_ansi_themes(app: App[Any]) -> None:
+    """Register ANSI-background themes (`Screen` `ansi_default`) with crisp dark/light `$surface` & `$panel` fills."""
+    app.register_theme(
+        Theme(
+            name=FORERSI_ANSI_DARK_THEME,
+            primary="#2f6fed",
+            secondary="#0ea5e9",
+            warning="#f59e0b",
+            error="#e11d48",
+            success="#10b981",
+            accent="#22c55e",
+            foreground="ansi_default",
+            background="ansi_default",
+            surface="#1e2430",
+            panel="#283244",
+            dark=True,
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#94a3b8",
+                "text-disabled": "#64748b",
+            },
+        )
+    )
+    app.register_theme(
+        Theme(
+            name=FORERSI_ANSI_LIGHT_THEME,
+            primary="#2563eb",
+            secondary="#0284c7",
+            warning="#b45309",
+            error="#be123c",
+            success="#047857",
+            accent="#059669",
+            foreground="ansi_default",
+            background="ansi_default",
+            surface="#e6ebf2",
+            panel="#d8e0ec",
+            dark=False,
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#64748b",
+                "text-disabled": "#94a3b8",
+            },
+        )
+    )
+
+
+def resolve_tui_theme_config(session_directory: Path | None = None) -> tuple[bool, str]:
+    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, live `.client-light`, or `COLORFGBG`."""
+    env_theme = (os.environ.get("TEXTUAL_THEME") or "").strip()
+    if env_theme:
+        mapped = ANSI_THEME_ALIASES.get(env_theme, env_theme)
+        return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
+    client_light = read_client_light_signal(session_directory)
+    if client_light is not None:
+        return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
+    colorfgbg = (os.environ.get("COLORFGBG") or "").strip()
+    if ";" in colorfgbg and colorfgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
+        return True, FORERSI_ANSI_LIGHT_THEME
+    return True, FORERSI_ANSI_DARK_THEME
+
+
+def read_client_light_signal(session_directory: Path | None) -> bool | None:
+    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
+    if session_directory is None:
+        return None
+    current = session_directory.resolve()
+    candidates = [current]
+    while current.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        current = current.parent.parent
+        candidates.append(current)
+    for root_dir in candidates:
+        marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
+        with suppress(OSError, UnicodeError):
+            if marker.is_file():
+                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw == "1":
+                    return True
+                if raw == "0":
+                    return False
+    return None
+
+
+def set_active_syntax_light_theme(light_theme: bool) -> None:
+    """Sync the active dark/light syntax palette used by Rich `CleanCodeBlock` renders."""
+    global ACTIVE_SYNTAX_LIGHT_THEME
+    ACTIVE_SYNTAX_LIGHT_THEME = bool(light_theme)
+
+
+def syntax_theme_for_light(light_theme: bool) -> str:
+    """Return the Rich `Syntax` ANSI theme matching `light_theme`."""
+    return "ansi_light" if light_theme else "ansi_dark"
+
+
+def format_action_button(
+    label: str,
+    *,
+    action: str,
+    color: str = COLOR_BLUE,
+) -> Text:
+    """Build a crisp bracketed `[label]` clickable Rich action pill with full-span `@click` metadata."""
+    meta = {"@click": action}
+    pill = Text(no_wrap=True)
+    pill.append("[", style=Style(color=color, dim=True, meta=meta))
+    pill.append(label, style=Style(color=color, bold=True, meta=meta))
+    pill.append("]", style=Style(color=color, dim=True, meta=meta))
+    return pill
+
+
+def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
+    """Compute wrap break offsets across mixed CJK and Latin text without orphan punctuation."""
+    if width <= 1 or not text:
+        return []
+    breaks: list[int] = []
+    cell_offset = 0
+    pos = 0
+    while match := CJK_WORD_UNIT_RE.match(text, pos):
+        start, end = match.span()
+        token = match.group(0)
+        pos = end
+        stripped_len = cell_len(token.rstrip())
+        full_len = cell_len(token)
+        if cell_offset + stripped_len <= width:
+            cell_offset += full_len
+            continue
+        if stripped_len > width:
+            if fold:
+                if cell_offset and start:
+                    breaks.append(start)
+                chunks = chop_cells(token, width=width)
+                offset = start
+                for idx, chunk in enumerate(chunks):
+                    if idx > 0 and offset:
+                        breaks.append(offset)
+                    if idx == len(chunks) - 1:
+                        cell_offset = cell_len(chunk)
+                    else:
+                        offset += len(chunk)
+            else:
+                if start:
+                    breaks.append(start)
+                cell_offset = full_len
+        elif cell_offset and start:
+            breaks.append(start)
+            cell_offset = full_len
+        else:
+            cell_offset += full_len
+    return breaks
+
+
 def section_heading(title: str, subtitle: str = "") -> Text:
     """Build a calm `▍ Title  subtitle` visual anchor for major sections."""
     heading = Text()
@@ -649,11 +651,6 @@ def normalize_prose_markdown(text: str) -> str:
                 updated = updated.replace('\\"', '"')
             normalized.append(updated)
     return "".join(normalized)
-
-
-MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
-MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
-INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
 
 
 def format_inline_code_title(

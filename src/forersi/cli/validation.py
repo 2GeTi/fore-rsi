@@ -31,6 +31,18 @@ RESUME_OVERRIDE_OPTIONS = frozenset(
     }
 )
 
+CHECK_REJECTED_OPTIONS = frozenset(
+    {
+        "--session",
+        "--ssh",
+        "--max-attempts",
+        "--elastic-slots",
+        "--no-elastic-slots",
+        "--auto-resume-on-quota-reset",
+        "--no-auto-resume-on-quota-reset",
+    }
+)
+
 RUN_ONLY_OPTIONS = NEW_SESSION_ONLY_OPTIONS | RESUME_OVERRIDE_OPTIONS
 
 __all__ = [
@@ -52,11 +64,24 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
     new_only_options = supplied_options & NEW_SESSION_ONLY_OPTIONS
 
     # Stage 1: check subcommand vs flag compatibility and session name syntax.
+    if "--static-only" in supplied_options and config.session_action != "check":
+        print("forersi: --static-only is only valid with 'forersi check'.", file=sys.stderr)
+        raise SystemExit(2)
+    if config.session_action == "check":
+        rejected_check = sorted(
+            (supplied_options & CHECK_REJECTED_OPTIONS)
+            | ({"--session"} if config.session is not None else set())
+            | ({"--ssh"} if config.ssh is not None else set())
+        )
+        if rejected_check:
+            options_list = ", ".join(rejected_check)
+            print(f"forersi: check does not accept {options_list}.", file=sys.stderr)
+            raise SystemExit(2)
     if config.session_action == "resume" and new_only_options:
         options_list = ", ".join(sorted(new_only_options))
         print(f"forersi: resume does not accept {options_list}.", file=sys.stderr)
         raise SystemExit(2)
-    if config.session_action not in (None, "run", "resume") and (
+    if config.session_action not in (None, "run", "resume", "check") and (
         run_options or "--detach" in supplied_options
     ):
         rejected = sorted(run_options | ({"--detach"} & supplied_options))
@@ -166,17 +191,19 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
         bindings = read_session_bindings()
         explicit_output_dir = "--output-dir" in supplied_options
         resolved_output_dir = resolve_project_path(config.output_dir)
-        try:
-            target_inspected = inspect_cli_session_target(
-                config.session,
-                resolved_output_dir,
-                bindings=bindings,
-                explicit_output_dir=explicit_output_dir,
-                allow_new_directory=config.session_action in (None, "run"),
-            )
-        except (OSError, ValueError) as error:
-            print(f"forersi: {error}", file=sys.stderr)
-            raise SystemExit(2) from None
+        target_inspected = None
+        if config.session_action != "check":
+            try:
+                target_inspected = inspect_cli_session_target(
+                    config.session,
+                    resolved_output_dir,
+                    bindings=bindings,
+                    explicit_output_dir=explicit_output_dir,
+                    allow_new_directory=config.session_action in (None, "run"),
+                )
+            except (OSError, ValueError) as error:
+                print(f"forersi: {error}", file=sys.stderr)
+                raise SystemExit(2) from None
         for reference_name in config.workflow.references:
             cleaned_reference = reference_name.strip()
             if not cleaned_reference or not Path(cleaned_reference).expanduser().resolve().name:
@@ -198,7 +225,10 @@ def validate_config(config: Config, arguments: Sequence[str]) -> None:
             except (OSError, ValueError) as error:
                 print(f"forersi: {error}", file=sys.stderr)
                 raise SystemExit(2) from None
-            if inspected_reference.session_directory == target_inspected.session_directory:
+            if (
+                target_inspected is not None
+                and inspected_reference.session_directory == target_inspected.session_directory
+            ):
                 print(
                     f"forersi: --reference cannot point to the current session {reference_name!r}.",
                     file=sys.stderr,

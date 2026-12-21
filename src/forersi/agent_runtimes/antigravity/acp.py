@@ -4,6 +4,7 @@
 """Antigravity authentication probe and transcript label formatting helpers."""
 
 import asyncio
+import json
 import re
 from collections.abc import Mapping
 from contextlib import suppress
@@ -15,6 +16,7 @@ from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 
 __all__ = [
     "check_auth_method",
+    "decode_transcript_arg",
     "extract_user_request",
     "format_tool_label",
 ]
@@ -90,9 +92,9 @@ async def check_auth_method(
     except (OSError, EOFError, RequestError, TimeoutError, RuntimeError):
         return False
     finally:
-        with suppress(Exception):
+        with suppress(OSError, EOFError, RequestError, TimeoutError, RuntimeError):
             await connection.close()
-        with suppress(Exception):
+        with suppress(OSError, TimeoutError, RuntimeError):
             process.stdin.close()
             await asyncio.wait_for(process.stdin.wait_closed(), timeout=2.0)
         if process.returncode is None:
@@ -132,8 +134,44 @@ def format_tool_label(raw_name: str, *, mcp_server_name: str | None = None) -> s
     return MCP_TOOL_PREFIX_PATTERN.sub("", cleaned)
 
 
+def decode_transcript_arg(value: str) -> str:
+    """Unwrap a JSON-encoded (or truncated JSON-quoted) string argument from `tool_calls[].args`."""
+    stripped = value.strip()
+    closed = stripped.startswith('"') and has_unescaped_closing_quote(stripped)
+    if closed:
+        try:
+            decoded = json.loads(stripped)
+            if isinstance(decoded, str):
+                return decoded.strip()
+        except json.JSONDecodeError:
+            pass
+    if stripped.startswith('"'):
+        inner = stripped[1:-1] if closed else stripped[1:]
+        inner = (
+            inner.replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\\t", " ")
+            .replace('\\"', '"')
+            .replace("\\\\", "\\")
+        )
+        return inner.strip()
+    return stripped
+
+
 class AuthProbeClient:
     """No-op ACP `Client` receiver used strictly during `check_auth_method` handshakes."""
 
     async def session_update(self, *_args: object, **_kwargs: object) -> None:
         """Ignore telemetry notifications during auth probes."""
+
+
+def has_unescaped_closing_quote(text: str) -> bool:
+    """Return True when `text` has length `>= 2` and ends with an unescaped `"`."""
+    if len(text) < 2 or text[-1] != '"':
+        return False
+    backslashes = 0
+    idx = len(text) - 2
+    while idx >= 1 and text[idx] == "\\":
+        backslashes += 1
+        idx -= 1
+    return backslashes % 2 == 0

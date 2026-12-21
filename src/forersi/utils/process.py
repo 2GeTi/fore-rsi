@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from typing import Protocol
 
@@ -18,6 +19,7 @@ import psutil
 __all__ = [
     "BACKGROUND_PROCESS_FLAGS",
     "CloseableProcessJob",
+    "iter_stream_lines",
     "process_create_time",
     "read_stream_line",
     "terminate_process_tree",
@@ -202,3 +204,34 @@ async def read_stream_line(
                 raise RuntimeError(
                     f"Stream line exceeded {max_line_bytes} bytes without newline terminator."
                 ) from None
+
+
+async def iter_stream_lines(
+    stream: asyncio.StreamReader,
+    *,
+    read_timeout: float | None = None,
+    chunk_size: int = 65_536,
+) -> AsyncIterator[bytes]:
+    """Yield newline-delimited byte lines from `stream` without buffer caps, enforcing optional idle timeout.
+
+    Called by headless CLI adapters (`claude`, `agy`) to consume arbitrarily large NDJSON stdout
+    frames while aborting promptly if a subprocess stalls without emitting output for `read_timeout`
+    seconds. Yields any non-empty trailing partial line before EOF.
+    """
+    buffer = bytearray()
+    while True:
+        read_coro = stream.read(chunk_size)
+        chunk = (
+            await asyncio.wait_for(read_coro, timeout=read_timeout)
+            if read_timeout is not None
+            else await read_coro
+        )
+        if not chunk:
+            break
+        buffer.extend(chunk)
+        while (newline_index := buffer.find(b"\n")) != -1:
+            line = bytes(buffer[:newline_index])
+            del buffer[: newline_index + 1]
+            yield line
+    if buffer:
+        yield bytes(buffer)

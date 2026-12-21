@@ -47,8 +47,8 @@ from forersi.workflow_runtimes.quota_recovery import (
 from forersi.workflow_runtimes.task import TaskRevision
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
-from .agent_team_graph import QuotaNoticeSnapshot
 from .i18n import COLOR_AMBER, COLOR_GREEN, PauseDiagnostic, display_harness_badge
+from .team_snapshot import QuotaNoticeSnapshot
 from .work_progress_runtime import resolve_active_progress_runtime
 
 __all__ = [
@@ -223,7 +223,9 @@ def probe_harness_account_status(
                 active_profile = None
                 has_rotated = profile_generation > 0
                 active_exhausted = profile_exhausted_models(normalized, "default")
-            if (active_profile is not None or normalized not in ISOLATED_PROFILE_HARNESSES) and has_rotated:
+            if (
+                active_profile is not None or normalized not in ISOLATED_PROFILE_HARNESSES
+            ) and has_rotated:
                 notice_models = effective_notice.models or (None,)
                 if not any(
                     any(models_match_quota_key(m, k) for k, _ in active_exhausted)
@@ -375,7 +377,7 @@ async def open_harness_login_pane(
         "--pane-key",
         pane_key,
     ]
-    with suppress(Exception):
+    with suppress(OSError, subprocess.SubprocessError, ValueError, KeyError):
         for existing in await list_terminal_panes(term_session) or ():
             managed_key = str(existing.get("managed_key") or existing.get("key") or "")
             if managed_key == pane_key or managed_key.startswith(f"{pane_key}."):
@@ -459,7 +461,7 @@ async def run_login_flow(
             with suppress(EOFError, KeyboardInterrupt):
                 input(prompt_zh if is_zh else prompt_en)
         if term_session:
-            with suppress(Exception):
+            with suppress(OSError, subprocess.SubprocessError, ValueError, KeyError):
                 panes = await list_terminal_panes(term_session) or ()
                 progress_id = next(
                     (

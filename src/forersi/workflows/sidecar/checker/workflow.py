@@ -42,9 +42,6 @@ from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     SidecarCheckerCheckpoint,
-    checker_checkpoint_path,
-    load_checker_checkpoint,
-    save_checker_checkpoint,
 )
 
 if TYPE_CHECKING:
@@ -55,9 +52,6 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "SidecarCheckerCheckpoint",
     "SidecarCheckerWorkflow",
-    "checker_checkpoint_path",
-    "load_checker_checkpoint",
-    "save_checker_checkpoint",
 ]
 
 
@@ -163,6 +157,10 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         reports.publish(draft, draft, is_intervention=False)
         self.save_checkpoint()
 
+    # ------------------------------------------------------------------
+    # Read-only target pool, directory access, and prompt context queries
+    # ------------------------------------------------------------------
+
     def effective_target_pool(self) -> ExplorationPool | None:
         """Return attached parent's live `ExplorationPool` when mounted in-process."""
         if (
@@ -176,34 +174,6 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
     def active_work_pool(self) -> ExplorationPool | None:
         """Attribute active verification spans onto the attached parent pool when mounted."""
         return self.effective_target_pool()
-
-    def resolve_target_session_dir(self) -> Path:
-        """Resolve attached parent, `--reference` target, enclosing parent, or `session_directory`."""
-        if self.attached_parent is not None:
-            return self.attached_parent.session_directory.resolve()
-        enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
-        sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
-        persisted_refs = read_persisted_session_references(self.session_directory)
-        if self.reference_sessions:
-            _, _, resolved = resolve_monitored_session_target(
-                sibling_root, str(self.reference_sessions[0].directory)
-            )
-            self.checkpoint.target_session = str(resolved)
-            return resolved
-        if enclosing is not None and not persisted_refs:
-            self.checkpoint.target_session = str(enclosing)
-            return enclosing
-        raw_target = (self.checkpoint.target_session or "").strip()
-        if raw_target:
-            _, _, candidate = resolve_monitored_session_target(sibling_root, raw_target)
-            if candidate.is_dir() or not persisted_refs:
-                self.checkpoint.target_session = str(candidate)
-                return candidate
-        if persisted_refs:
-            _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
-            self.checkpoint.target_session = str(resolved)
-            return resolved
-        return self.session_directory.resolve()
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
         """Grant read access to `<session>`, `<target_session>`, and external checkouts."""
@@ -245,6 +215,38 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
             "runbook_path": (target_root / "shared" / "experiment_runbook.md").resolve(),
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
         }
+
+    # ------------------------------------------------------------------
+    # Target-session binding and `<1ms` fault-rollback prompt rendering
+    # ------------------------------------------------------------------
+
+    def resolve_target_session_dir(self) -> Path:
+        """Resolve attached parent, `--reference` target, enclosing parent, or `session_directory`."""
+        if self.attached_parent is not None:
+            return self.attached_parent.session_directory.resolve()
+        enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
+        sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
+        persisted_refs = read_persisted_session_references(self.session_directory)
+        if self.reference_sessions:
+            _, _, resolved = resolve_monitored_session_target(
+                sibling_root, str(self.reference_sessions[0].directory)
+            )
+            self.checkpoint.target_session = str(resolved)
+            return resolved
+        if enclosing is not None and not persisted_refs:
+            self.checkpoint.target_session = str(enclosing)
+            return enclosing
+        raw_target = (self.checkpoint.target_session or "").strip()
+        if raw_target:
+            _, _, candidate = resolve_monitored_session_target(sibling_root, raw_target)
+            if candidate.is_dir() or not persisted_refs:
+                self.checkpoint.target_session = str(candidate)
+                return candidate
+        if persisted_refs:
+            _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
+            self.checkpoint.target_session = str(resolved)
+            return resolved
+        return self.session_directory.resolve()
 
     def render_role_prompt(
         self,

@@ -26,6 +26,7 @@ async def main(args: Sequence[str] | None = None) -> None:
 
     Execution flow:
         parse_args --> config.ssh is set                       --> stream remote deltas & render locally --> END
+                   +-> session_action == "check"               --> dispatch_workflow_check --> END
                    +-> non-interactive session_action          --> dispatch_local_session_action --> END
                    +-> session route (`--detach` skips TTY & nested-pane checks)
                            +-- session_action == "resume"      --> resume_existing_workflow(standby=False)
@@ -54,6 +55,13 @@ async def main(args: Sequence[str] | None = None) -> None:
     supplied_options = supplied_option_names(arguments)
     explicit_output_dir = "--output-dir" in supplied_options
     explicit_cache_dir = config.cache_dir if "--cache-dir" in supplied_options else None
+
+    if config.session_action == "check":
+        await dispatch_workflow_check(
+            config,
+            explicit_output_dir=explicit_output_dir,
+        )
+        return
 
     if config.session_action in ("list", "stop", "delete"):
         await dispatch_local_session_action(
@@ -194,6 +202,116 @@ async def main(args: Sequence[str] | None = None) -> None:
         except SystemExit:
             if stop_requested:
                 raise
+
+
+async def dispatch_workflow_check(
+    config: Config,
+    *,
+    explicit_output_dir: bool = False,
+) -> None:
+    """Execute `forersi check` across `--static-only`, `--detach`/non-TTY, or interactive TUI modes.
+
+    Dispatch flow:
+        resolve `--reference` dirs --> run Layer-1 `verify_workflow_contracts` (< 0.4s, 0 tokens)
+          +-- `--static-only`          --> print static report (exit 1 on violations, else 0)
+          +-- `--detach` or non-TTY    --> exit 1 on violations; else run single-turn read-only
+                                           cognitive walkthrough & print report + USD cost
+          +-- interactive TTY          --> mount `WorkflowCheckApp` immediately (< 0.4s)
+                                           while Layer-2 runs asynchronously in background
+                                       --> on `q` / `Ctrl+C`, print static + completed report
+                                           into terminal scrollback and exit 0 / 1
+    """
+    from forersi.logging import setup_logging
+    from forersi.sessions.manager import read_session_bindings
+    from forersi.workflow_runtimes.session_portability import inspect_cli_session_target
+    from forersi.workflow_runtimes.workflow_check import (
+        format_walkthrough_terminal_report,
+        run_workflow_cognitive_check,
+        verify_workflow_contracts,
+    )
+
+    setup_logging(config.logging)
+    reference_dirs: tuple[Path, ...] = ()
+    if config.workflow.references:
+        try:
+            bindings = await asyncio.to_thread(read_session_bindings)
+            resolved_list: list[Path] = []
+            for ref_name in config.workflow.references:
+                inspected_ref = await asyncio.to_thread(
+                    inspect_cli_session_target,
+                    ref_name,
+                    config.output_dir,
+                    bindings=bindings,
+                    explicit_output_dir=explicit_output_dir,
+                    allow_new_directory=False,
+                    bind_storage=False,
+                    allow_bound_fallback=True,
+                )
+                if not inspected_ref.saved_record_exists:
+                    raise ValueError(f"Referenced session {ref_name!r} does not exist.")
+                ref_path = inspected_ref.session_directory.resolve()
+                if ref_path not in resolved_list:
+                    resolved_list.append(ref_path)
+            reference_dirs = tuple(resolved_list)
+        except (OSError, ValueError, RuntimeError) as error:
+            usage_error(str(error))
+
+    try:
+        bundle = await asyncio.to_thread(
+            verify_workflow_contracts,
+            config.workflow.workflow_name,
+            task_file=config.workflow.task,
+            reference_directories=reference_dirs,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise SystemExit(f"forersi: {error}") from None
+
+    static_report = bundle.format_static_report()
+    if config.static_only:
+        if bundle.violations:
+            print(static_report, file=sys.stderr)
+            raise SystemExit(1)
+        print(static_report)
+        return
+
+    interactive_tty = not config.detach and sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive_tty:
+        if bundle.violations:
+            print(static_report, file=sys.stderr)
+            raise SystemExit(1)
+        print(static_report)
+        try:
+            cognitive = await run_workflow_cognitive_check(
+                bundle,
+                config=config,
+                reference_directories=reference_dirs,
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            raise SystemExit(f"forersi: {error}") from None
+        print(format_walkthrough_terminal_report(cognitive))
+        return
+
+    from forersi.ui.tui.workflow_check import WorkflowCheckApp
+
+    inspector_app = WorkflowCheckApp(
+        bundle=bundle,
+        config=config,
+        reference_directories=reference_dirs,
+    )
+    exit_code = await inspector_app.run_async()
+
+    if bundle.violations:
+        print(static_report, file=sys.stderr)
+        raise SystemExit(1)
+
+    print(static_report)
+    if inspector_app.cognitive_result is not None:
+        print(format_walkthrough_terminal_report(inspector_app.cognitive_result))
+    elif inspector_app.cognitive_error:
+        print(f"forersi: {inspector_app.cognitive_error}", file=sys.stderr)
+        raise SystemExit(1)
+    if exit_code:
+        raise SystemExit(exit_code)
 
 
 async def dispatch_local_session_action(

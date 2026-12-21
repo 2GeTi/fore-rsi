@@ -164,10 +164,10 @@ def execute_worker_command(scheduler: Any, recv_req: Any, cmd_file: Path) -> Any
 
     if status_path and getattr(scheduler, "tp_rank", 0) == 0:
         Path(str(status_path)).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-    return make_state_response(recv_req, bool(result.get("ok")), result)
+    return make_state_response(recv_req, ok=bool(result.get("ok")), info=result)
 
 
-def make_state_response(recv_req: Any, ok: bool, info: dict[str, Any]) -> Any:
+def make_state_response(recv_req: Any, *, ok: bool, info: dict[str, Any]) -> Any:
     """Construct SGLang's `SetInternalStateReqOutput` across upstream SGLang versions."""
     from sglang.srt.managers.io_struct import SetInternalStateReqOutput
 
@@ -388,23 +388,8 @@ def collect_worker_stats(scheduler: Any) -> dict[str, Any]:
 
 def diff_python_modules(base_dir: Path, candidate_dir: Path) -> list[dict[str, str]]:
     """Collect modified `.py` files between `base_dir` and `candidate_dir` without requiring `.git`."""
-    ignored_dirs = {".git", "__pycache__", "build", "dist", ".venv", ".mypy_cache", ".ruff_cache"}
-
-    def list_py_files(root: Path) -> dict[str, Path]:
-        found: dict[str, Path] = {}
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                d for d in dirnames if d not in ignored_dirs and not d.endswith(".egg-info")
-            ]
-            rel_dir = Path(dirpath).relative_to(root)
-            for fname in filenames:
-                if fname.endswith(".py"):
-                    rel_posix = (rel_dir / fname).as_posix()
-                    found[rel_posix] = Path(dirpath) / fname
-        return found
-
-    base_files = list_py_files(base_dir)
-    cand_files = list_py_files(candidate_dir)
+    base_files = list_python_files(base_dir)
+    cand_files = list_python_files(candidate_dir)
 
     for rel in sorted(set(base_files) - set(cand_files)):
         raise ColdRestartRequiredError(f"Deleted Python file {rel} requires a worker restart.")
@@ -437,6 +422,20 @@ def diff_python_modules(base_dir: Path, candidate_dir: Path) -> list[dict[str, s
             entry["original_source"] = base_fp.read_text(encoding="utf-8")
         modules.append(entry)
     return modules
+
+
+def list_python_files(root: Path) -> dict[str, Path]:
+    """Walk `root` and map relative POSIX paths to `.py` files outside build/cache directories."""
+    ignored_dirs = {".git", "__pycache__", "build", "dist", ".venv", ".mypy_cache", ".ruff_cache"}
+    found: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in ignored_dirs and not d.endswith(".egg-info")]
+        rel_dir = Path(dirpath).relative_to(root)
+        for fname in filenames:
+            if fname.endswith(".py"):
+                rel_posix = (rel_dir / fname).as_posix()
+                found[rel_posix] = Path(dirpath) / fname
+    return found
 
 
 def send_sglang_command(

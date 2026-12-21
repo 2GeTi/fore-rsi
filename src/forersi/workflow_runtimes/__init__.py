@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         ExplorationItem,
         ExplorationPool,
         ExplorationSubmission,
+        validate_and_select_parent_anchors,
     )
     from forersi.workflow_runtimes.hygiene import (
         WorkflowHygieneReport,
@@ -129,6 +130,16 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
+    from forersi.workflow_runtimes.working_register import (
+        WORKING_REGISTER_FILENAME,
+        WORKING_REGISTER_NOTE_FILENAME,
+        append_working_register_reminder,
+        build_and_persist_working_register,
+        format_working_register_reminder,
+        match_sensitive_principle_paths,
+        read_working_register_text,
+        working_register_path,
+    )
     from forersi.workflow_runtimes.workspace_provisioning import (
         provision_workspace_checkout,
         prune_git_worktrees,
@@ -198,12 +209,16 @@ LAZY_EXPORTS = {
     "Turn1Briefing": "forersi.workflow_runtimes.turn1_briefing:Turn1Briefing",
     "VerifiedFact": "forersi.workflow_runtimes.turn1_briefing:VerifiedFact",
     "WORKGROUPS_SHARED_DIR_NAME": "forersi.workflow_runtimes.shared_docs:WORKGROUPS_SHARED_DIR_NAME",
+    "WORKING_REGISTER_FILENAME": "forersi.workflow_runtimes.working_register:WORKING_REGISTER_FILENAME",
+    "WORKING_REGISTER_NOTE_FILENAME": "forersi.workflow_runtimes.working_register:WORKING_REGISTER_NOTE_FILENAME",
     "WatchdogReports": "forersi.workflow_runtimes.watchdog_reports:WatchdogReports",
     "WorkflowHygieneReport": "forersi.workflow_runtimes.hygiene:WorkflowHygieneReport",
     "WorkflowRunner": "forersi.workflow_runtimes.workflow_runner:WorkflowRunner",
     "WorkflowState": "forersi.workflow_runtimes.run_state:WorkflowState",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
+    "append_working_register_reminder": "forersi.workflow_runtimes.working_register:append_working_register_reminder",
+    "build_and_persist_working_register": "forersi.workflow_runtimes.working_register:build_and_persist_working_register",
     "build_global_situation_snapshot": "forersi.workflow_runtimes.telemetry_header:build_global_situation_snapshot",
     "build_monitored_session_context": "forersi.workflow_runtimes.session_monitor:build_monitored_session_context",
     "build_zero_prose_telemetry_header": "forersi.workflow_runtimes.telemetry_header:build_zero_prose_telemetry_header",
@@ -215,17 +230,22 @@ LAZY_EXPORTS = {
     "delegate_subagent": "forersi.workflow_runtimes.ephemeral_subagent:delegate_subagent",
     "diff_knowledge_trees": "forersi.workflow_runtimes.knowledge_trees:diff_knowledge_trees",
     "evaluate_wakeup_reasons": "forersi.workflow_runtimes.session_monitor:evaluate_wakeup_reasons",
+    "format_working_register_reminder": "forersi.workflow_runtimes.working_register:format_working_register_reminder",
     "initialize_empty_knowledge_tree": "forersi.workflow_runtimes.knowledge_trees:initialize_empty_knowledge_tree",
     "knowledge_template_path": "forersi.workflow_runtimes.knowledge_base:knowledge_template_path",
+    "match_sensitive_principle_paths": "forersi.workflow_runtimes.working_register:match_sensitive_principle_paths",
     "mirror_knowledge_tree": "forersi.workflow_runtimes.knowledge_trees:mirror_knowledge_tree",
     "provision_workspace_checkout": "forersi.workflow_runtimes.workspace_provisioning:provision_workspace_checkout",
     "prune_git_worktrees": "forersi.workflow_runtimes.workspace_provisioning:prune_git_worktrees",
+    "read_working_register_text": "forersi.workflow_runtimes.working_register:read_working_register_text",
     "remove_provisioned_workspace": "forersi.workflow_runtimes.workspace_provisioning:remove_provisioned_workspace",
     "resolve_monitored_session_target": "forersi.workflow_runtimes.session_monitor:resolve_monitored_session_target",
     "resolve_source_knowledge_dir": "forersi.workflow_runtimes.knowledge_trees:resolve_source_knowledge_dir",
     "summarize_session_agent_conversations": "forersi.workflow_runtimes.session_monitor:summarize_session_agent_conversations",
+    "validate_and_select_parent_anchors": "forersi.workflow_runtimes.exploration_pool:validate_and_select_parent_anchors",
     "validate_knowledge_markdown": "forersi.workflow_runtimes.knowledge_base:validate_knowledge_markdown",
     "validate_knowledge_tree": "forersi.workflow_runtimes.knowledge_base:validate_knowledge_tree",
+    "working_register_path": "forersi.workflow_runtimes.working_register:working_register_path",
 }
 
 __all__ = [
@@ -234,6 +254,8 @@ __all__ = [
     "MESSAGES_DIR_NAME",
     "SHARED_DIR_NAME",
     "WORKGROUPS_SHARED_DIR_NAME",
+    "WORKING_REGISTER_FILENAME",
+    "WORKING_REGISTER_NOTE_FILENAME",
     "AgentAllocation",
     "AgentKickedTurnError",
     "AgentScheduler",
@@ -297,6 +319,8 @@ __all__ = [
     "WorkflowState",
     "Workgroup",
     "Workgroups",
+    "append_working_register_reminder",
+    "build_and_persist_working_register",
     "build_global_situation_snapshot",
     "build_monitored_session_context",
     "build_zero_prose_telemetry_header",
@@ -308,17 +332,22 @@ __all__ = [
     "delegate_subagent",
     "diff_knowledge_trees",
     "evaluate_wakeup_reasons",
+    "format_working_register_reminder",
     "initialize_empty_knowledge_tree",
     "knowledge_template_path",
+    "match_sensitive_principle_paths",
     "mirror_knowledge_tree",
     "provision_workspace_checkout",
     "prune_git_worktrees",
+    "read_working_register_text",
     "remove_provisioned_workspace",
     "resolve_monitored_session_target",
     "resolve_source_knowledge_dir",
     "summarize_session_agent_conversations",
+    "validate_and_select_parent_anchors",
     "validate_knowledge_markdown",
     "validate_knowledge_tree",
+    "working_register_path",
 ]
 
 

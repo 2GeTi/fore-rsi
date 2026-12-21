@@ -57,15 +57,6 @@ UNIT_SECONDS: dict[str, float] = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0
 QUOTA_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
 
 
-def valid_epoch(value: object, *, after: float = 0.0) -> float | None:
-    """Return finite `float(value)` when strictly greater than `after`, else `None`."""
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        numeric = float(value)
-        if math.isfinite(numeric) and numeric > after:
-            return numeric
-    return None
-
-
 def parse_reset_eta_seconds(raw_eta: str) -> float | None:
     """Parse multi-day or sub-day duration strings (`2d 4h`, `1h47m39s`, `45m`, `30s`) into seconds."""
     matches = ETA_CHUNK_RE.findall(raw_eta.lower())
@@ -139,11 +130,6 @@ def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | 
     return format_compact_eta_seconds(epoch - base_now) if epoch and epoch > base_now else None
 
 
-def normalize_quota_model_key(model: str | None) -> str:
-    """Normalize a model name into a comparable key, stripping `[1m]` suffixes."""
-    return (model or "").strip().lower().removesuffix("[1m]").strip() or WILD_MODEL_KEY
-
-
 def models_match_quota_key(configured_model: str | None, recorded_key: str) -> bool:
     """Return whether `recorded_key` blocks `configured_model` (`*` blocks all; `None` matches only `*`)."""
     recorded_normalized = normalize_quota_model_key(recorded_key)
@@ -158,16 +144,6 @@ def models_match_quota_key(configured_model: str | None, recorded_key: str) -> b
                 or recorded_normalized.endswith(f"/{configured_normalized}")
             )
         )
-    )
-
-
-def quota_state_path(harness_key: str) -> Path:
-    """Return `<user_state_dir>/account_profiles/<harness>/quota_state.json`."""
-    return (
-        user_state_dir()
-        / "account_profiles"
-        / normalize_budget_harness_key(harness_key)
-        / PROFILE_QUOTA_STATE_FILENAME
     )
 
 
@@ -352,3 +328,27 @@ def persist_quota_state(
         write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
         file_stat = path.stat()
         QUOTA_STATE_CACHE[path] = (file_stat.st_mtime_ns, file_stat.st_size, payload)
+
+
+def valid_epoch(value: object, *, after: float = 0.0) -> float | None:
+    """Return finite `float(value)` when strictly greater than `after`, else `None`."""
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        numeric = float(value)
+        if math.isfinite(numeric) and numeric > after:
+            return numeric
+    return None
+
+
+def normalize_quota_model_key(model: str | None) -> str:
+    """Normalize a model name into a comparable key, stripping `[1m]` suffixes."""
+    return (model or "").strip().lower().removesuffix("[1m]").strip() or WILD_MODEL_KEY
+
+
+def quota_state_path(harness_key: str) -> Path:
+    """Return `<user_state_dir>/account_profiles/<harness>/quota_state.json`."""
+    return (
+        user_state_dir()
+        / "account_profiles"
+        / normalize_budget_harness_key(harness_key)
+        / PROFILE_QUOTA_STATE_FILENAME
+    )

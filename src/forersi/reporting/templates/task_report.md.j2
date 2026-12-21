@@ -28,11 +28,19 @@
 {% if metric_progress %}
 ## {{ '核心指标进展' if is_zh else 'Metric progress' }}
 
+{% if has_external_landmarks -%}
+| {{ '工况与指标' if is_zh else 'Condition & metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} | {{ '外部地板 / 目标与差距' if is_zh else 'External floor / target & gap' }} |
+| --- | ---: | ---: | --- |
+{% for row in metric_progress -%}
+| {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} | {{ markdown_cell(row.external or '-') }} |
+{% endfor %}
+{% else -%}
 | {{ '工况与指标' if is_zh else 'Condition & metric' }} | {{ '初始基线' if is_zh else 'Baseline' }} | {{ '当前最强节点' if is_zh else 'Strongest node' }} |
 | --- | ---: | ---: |
 {% for row in metric_progress -%}
 | {{ markdown_cell(row.label) }} | {{ markdown_cell(row.baseline) }} | {{ markdown_cell(row.best) }} |
 {% endfor %}
+{% endif -%}
 {% endif %}
 {% if efficiency_cost %}
 ## {{ '效率与成本' if is_zh else 'Efficiency and cost' }}

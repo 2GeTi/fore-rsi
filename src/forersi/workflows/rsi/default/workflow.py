@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Clean-slate `RsiDefaultWorkflow` supervising and live-evolving inner task workflows."""
+"""Workflow-layer `RsiDefaultWorkflow` supervising and live-evolving inner task workflows."""
 
 from __future__ import annotations
 
+import asyncio
+import json
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
-from typing import ClassVar, cast
+from typing import ClassVar, Literal, cast
 
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
@@ -23,13 +26,23 @@ from forersi.reporting import BASELINE_ID
 from forersi.sessions.manager import stop_session
 from forersi.utils.paths import prune_covered_directories, write_private_text
 from forersi.workflow_runtimes.base_agent import BaseAgent
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
-from forersi.workflow_runtimes.lead_checker_workflow import LeadCheckerPoolWorkflow
-from forersi.workflow_runtimes.loader import collect_workflow_files
+from forersi.workflow_runtimes.lead_checker_workflow import (
+    LeadCheckerPoolWorkflow,
+    load_pool_checkpoint,
+)
+from forersi.workflow_runtimes.loader import (
+    canonicalize_workflow_spec,
+    collect_workflow_files,
+    discover_builtin_workflows,
+    load_workflow_class,
+)
 from forersi.workflow_runtimes.quota_recovery import (
     is_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
     spawn_detached_session_resume,
+    stop_detached_recovery_helpers,
 )
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
@@ -38,7 +51,13 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
+from forersi.workflow_runtimes.task import AgentAllocation
 from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
+from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
+from forersi.workflow_runtimes.telemetry_header import OVERSIGHT_ROLE_NAMES
+from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
+from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
 
 from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .checkpoint import (
@@ -46,9 +65,6 @@ from .checkpoint import (
     CHECKPOINT_FILENAME,
     SUPERVISORS_WORKGROUP_NAME,
     RsiCheckpoint,
-    load_rsi_checkpoint,
-    rsi_checkpoint_path,
-    save_rsi_checkpoint,
 )
 from .supervision_loop import run_supervision_subflow
 from .tools import CheckerAgent, CoordinatorAgent, SupervisorAgent
@@ -59,9 +75,6 @@ __all__ = [
     "SUPERVISORS_WORKGROUP_NAME",
     "RsiCheckpoint",
     "RsiDefaultWorkflow",
-    "load_rsi_checkpoint",
-    "rsi_checkpoint_path",
-    "save_rsi_checkpoint",
 ]
 
 
@@ -76,6 +89,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         SupervisorAgent.role_name: SupervisorAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
+    companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog"})
     checkpoint_cls = RsiCheckpoint
     coordinator_role_cls = CoordinatorAgent
     lead_role_cls = SupervisorAgent
@@ -98,11 +112,34 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         self.lead_subflow_concluded = False
         self.last_combined_budget_refresh_at = 0.0
         self.auto_resumed_inner_quota_signatures: set[tuple[str, tuple[int, int]]] = set()
+        self.watchdog_sidecar_running = False
+        self.watchdog_wake = asyncio.Event()
+        self.watchdog_wake_reasons: list[str] = []
+        self.watchdog_accountability_queue: list[tuple[str, str]] = []
+
+    # ------------------------------------------------------------------
+    # Primary lifecycle entry and teardown
+    # ------------------------------------------------------------------
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Drive the declarative `RSI_STATE_GRAPH` supervision and blind verification loop."""
+        """Drive `RSI_STATE_GRAPH` concurrently with optional attached `sidecar-watchdog`."""
         self.lead_subflow_concluded = False
-        self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
+        if (
+            self.resume
+            and not self.standby
+            and not self.shutting_down
+            and not self.stop_requested.is_set()
+            and not self.task.should_stop
+        ):
+            await self.resume_paused_managed_inner_sessions()
+        watchdog_task = asyncio.create_task(run_attached_watchdog_sidecar(self))
+        try:
+            self.lead_subflow_concluded = await run_supervision_subflow(self, workspace_id)
+        finally:
+            if not watchdog_task.done():
+                watchdog_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await watchdog_task
 
     async def after_lead_subflow(self) -> None:
         """Stop managed detached inner sessions on terminal conclusion and write graduation handoff."""
@@ -110,6 +147,195 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             await self.stop_managed_inner_sessions()
         if not self.storage_abandoned and not self.exploration_pool.is_empty():
             self.write_upstream_graduation_handoff()
+
+    @classmethod
+    def finalize_paused_session_stop(cls, session_directory: Path, reason: str) -> None:
+        """Finalize a paused `rsi-default` session offline and cascade terminal stop to managed paused inner sessions.
+
+        Cascade flow:
+            load saved `RsiCheckpoint` (`managed_inner_sessions`)
+                --> `super().finalize_paused_session_stop` on outer session
+                --> for each managed inner session:
+                    +-- stop detached quota/guardian recovery helpers
+                    +-- live or standby inner host --> write `finish` to `<inner>/runtime/.stop-request`
+                    +-- paused non-completed inner session without terminal `TaskStop`
+                        --> load inner workflow class --> `inner_cls.finalize_paused_session_stop`
+        """
+        saved_checkpoint: RsiCheckpoint | None = None
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            saved_checkpoint = cast(
+                "RsiCheckpoint",
+                load_pool_checkpoint(session_directory, cls.checkpoint_cls),
+            )
+        super().finalize_paused_session_stop(session_directory, reason)
+        if saved_checkpoint is None or not saved_checkpoint.managed_inner_sessions:
+            return
+
+        resolved_outer = session_directory.resolve()
+        output_root = resolved_outer.parent
+        seen_inner: set[Path] = set()
+        for raw_ref in saved_checkpoint.managed_inner_sessions:
+            with suppress(OSError, ValueError, RuntimeError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, raw_ref)
+                resolved_inner = inner_dir.resolve()
+                if (
+                    resolved_inner == resolved_outer
+                    or resolved_inner in seen_inner
+                    or not resolved_inner.is_dir()
+                ):
+                    continue
+                seen_inner.add(resolved_inner)
+                stop_detached_recovery_helpers(resolved_inner)
+                inner_session = WorkflowRunner.read_workflow_session(resolved_inner)
+                if inner_session is None:
+                    continue
+                inner_state = str(inner_session.get("state") or "").strip().lower()
+                if inner_state == WorkflowState.COMPLETED.value:
+                    continue
+                if inner_state == WorkflowState.RUNNING.value or bool(
+                    inner_session.get("standby_live")
+                ):
+                    write_private_text(
+                        WorkflowRunner.stop_request_path(resolved_inner),
+                        "finish\n",
+                    )
+                    continue
+                existing_stop = read_task_stop(resolved_inner)
+                if existing_stop is not None and not existing_stop.is_budget_limit:
+                    WorkflowRunner.stop_request_path(resolved_inner).unlink(missing_ok=True)
+                    continue
+                inner_wf_name = WorkflowRunner.infer_saved_workflow_name(
+                    resolved_inner, inner_session
+                )
+                inner_spec = str(inner_session.get("workflow_spec") or inner_wf_name)
+                try:
+                    inner_cls: type[BaseWorkflow] = load_workflow_class(inner_spec)
+                except (
+                    ImportError,
+                    AttributeError,
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    RuntimeError,
+                    SyntaxError,
+                ):
+                    inner_cls = BaseWorkflow
+                if issubclass(inner_cls, RsiDefaultWorkflow):
+                    BaseWorkflow.finalize_paused_session_stop(resolved_inner, reason)
+                else:
+                    inner_cls.finalize_paused_session_stop(resolved_inner, reason)
+                WorkflowRunner.stop_request_path(resolved_inner).unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------
+    # Read-only session, inner-target, directory, and spend queries
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def resolve_coupled_inner_workflow_spec(
+        cls,
+        *,
+        task_text: str = "",
+        reference_workflow_specs: Sequence[str] = (),
+    ) -> str | None:
+        """Resolve the coupled inner Task-layer workflow spec for pre-flight `forersi check` verification.
+
+        Priority order:
+            1. First non-`rsi-default` (and non-`sidecar-*`) workflow in `reference_workflow_specs`.
+            2. Explicit inner workflow (`--workflow <spec>`, `source_workflow=...`, `task-inference`,
+               or custom workflow path) declared in `task_text`.
+            3. Default Task-layer workflow `'task-default'`.
+        """
+        builtins = discover_builtin_workflows()
+
+        def accept_candidate_spec(raw_candidate: str) -> str | None:
+            cleaned = raw_candidate.strip().strip("\"'`").rstrip(".,;:)")
+            if not cleaned or cleaned == cls.workflow_name or cleaned.startswith("sidecar-"):
+                return None
+            if cleaned in builtins:
+                return cleaned
+            with suppress(Exception):
+                canonical = canonicalize_workflow_spec(cleaned)
+                if canonical == cls.workflow_name or canonical.startswith("sidecar-"):
+                    return None
+                loaded_cls = load_workflow_class(canonical)
+                if (
+                    issubclass(loaded_cls, RsiDefaultWorkflow)
+                    or loaded_cls.workflow_name == cls.workflow_name
+                    or loaded_cls.workflow_name.startswith("sidecar-")
+                ):
+                    return None
+                return canonical
+            return None
+
+        for raw_ref_spec in reference_workflow_specs:
+            if (matched := accept_candidate_spec(raw_ref_spec)) is not None:
+                return matched
+
+        if task_text:
+            for flag_match in re.finditer(
+                r"(?:--workflow|source_workflow)\s*(?:=|:|\s)\s*[\"'`]?([^\s\"'`,;)]+)",
+                task_text,
+            ):
+                if (matched := accept_candidate_spec(flag_match.group(1))) is not None:
+                    return matched
+            for quoted_match in re.finditer(r"[`\"']([^`\"'\n]+)[`\"']", task_text):
+                token = quoted_match.group(1).strip()
+                if ("/" in token or "\\" in token or ":" in token) and (
+                    matched := accept_candidate_spec(token)
+                ) is not None:
+                    return matched
+            if re.search(r"\btask-inference\b", task_text):
+                return "task-inference"
+            if re.search(r"\btask-default\b", task_text):
+                return "task-default"
+
+        return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+
+    def default_outer_wave_events(self, inner_dir: Path | None = None) -> int:
+        """Compute default wave wakeup size (`max(active_explorer_slots, 3)`) from inner session slots."""
+        target_dir = inner_dir
+        if target_dir is None and self.checkpoint.active_inner_session:
+            with suppress(OSError, ValueError):
+                _, _, resolved = resolve_monitored_session_target(
+                    self.session_directory.parent.resolve(),
+                    self.checkpoint.active_inner_session,
+                )
+                if resolved.is_dir():
+                    target_dir = resolved
+        explorer_slots = 0
+        if target_dir is not None and target_dir.is_dir():
+            states_file = WorkflowRunner.runtime_directory(target_dir) / "agent_states.json"
+            if states_file.is_file():
+                with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                    payload = json.loads(states_file.read_text(encoding="utf-8"))
+                    members = payload.get("members") if isinstance(payload, dict) else None
+                    if isinstance(members, list):
+                        explorer_slots = sum(
+                            1
+                            for entry in members
+                            if isinstance(entry, dict)
+                            and entry.get("role") == "Explorer"
+                            and entry.get("state") not in ("retired", "failed")
+                        )
+            if explorer_slots <= 0:
+                revision = read_latest_task_revision(target_dir)
+                if isinstance(revision, Mapping):
+                    submission = revision.get("task_submission", revision)
+                    roles = (
+                        submission.get("agent_team", {}).get("roles", {})
+                        if isinstance(submission, Mapping)
+                        and isinstance(submission.get("agent_team"), Mapping)
+                        else {}
+                    )
+                    if isinstance(roles, Mapping):
+                        raw_explorers = roles.get("Explorer")
+                        if isinstance(raw_explorers, list):
+                            for alloc in raw_explorers:
+                                if isinstance(alloc, Mapping):
+                                    quota = alloc.get("quota")
+                                    if isinstance(quota, int) and not isinstance(quota, bool):
+                                        explorer_slots += max(0, quota)
+        return max(3, explorer_slots)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
@@ -124,14 +350,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             else "exploring"
         )
 
-    def after_checkpoint_restored(self) -> None:
-        """Refresh combined outer + inner budget accounting after checkpoint restore."""
-        self.refresh_combined_budget_usage()
-
-    def extra_retire_cleanup(self) -> None:
-        """Clear `observing_candidate_id` when retiring active candidates."""
-        self.checkpoint.observing_candidate_id = None
-
     def active_workflow_source(self) -> str:
         """Return canonical workflow spec governing this RSI session."""
         return str(self.config.workflow_name)
@@ -144,6 +362,23 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             return None
         if baseline.code_workspace_path and Path(baseline.code_workspace_path).is_dir():
             return Path(baseline.code_workspace_path).resolve()
+        return None
+
+    def resolve_active_inner_directory(self) -> Path | None:
+        """Return the active or first managed inner session directory on disk without mutating state."""
+        output_root = self.session_directory.parent.resolve()
+        for raw_ref in (
+            self.checkpoint.active_inner_session or "",
+            *self.checkpoint.managed_inner_sessions,
+        ):
+            cleaned = raw_ref.strip()
+            if not cleaned:
+                continue
+            with suppress(OSError, ValueError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, cleaned)
+                resolved = inner_dir.resolve()
+                if resolved.is_dir() and resolved != self.session_directory.resolve():
+                    return resolved
         return None
 
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
@@ -177,6 +412,105 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                 return None
             return str(resolved) if resolved.parent != output_root else name
         return cleaned
+
+    def collect_managed_inner_usages(
+        self,
+    ) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
+        """Collect `TokenUsage` totals across detached managed inner sessions."""
+        if not self.checkpoint.managed_inner_sessions:
+            return TokenUsage(), {}, {}
+        subworkflow_dirs = {
+            b.directory.resolve() for b in discover_session_subworkflows(self.session_directory)
+        }
+        seen: set[Path] = set()
+        usage_by_dir: dict[Path, SessionUsageSummary] = {}
+        extra_total = TokenUsage()
+        extra_by_harness: dict[str, TokenUsage] = {}
+        output_root = self.session_directory.parent.resolve()
+        for ref in self.checkpoint.managed_inner_sessions:
+            with suppress(OSError, ValueError):
+                _, _, target_dir = resolve_monitored_session_target(output_root, ref)
+                resolved = target_dir.resolve()
+                if (
+                    resolved == self.session_directory.resolve()
+                    or resolved in subworkflow_dirs
+                    or resolved in seen
+                ):
+                    continue
+                seen.add(resolved)
+                live = collect_session_usage(resolved)
+                saved = read_saved_session_usage(resolved)
+                chosen = (
+                    saved
+                    if saved is not None and saved.total.total_tokens > live.total.total_tokens
+                    else live
+                )
+                usage_by_dir[resolved] = chosen
+                extra_total = extra_total.add(chosen.total)
+                for hk, hu in normalize_harness_usage_map(chosen.by_harness).items():
+                    extra_by_harness[hk] = extra_by_harness.get(hk, TokenUsage()).add(hu)
+        return extra_total, extra_by_harness, usage_by_dir
+
+    def combined_spend_telemetry(self) -> dict[str, object]:
+        """Return outer, managed-inner, combined, and workers-vs-oversight token/cost telemetry."""
+        outer = self.cached_usage_summary or self.collect_usage()
+        inner_total, _, inner_by_dir = self.collect_managed_inner_usages()
+        worker_usage = TokenUsage()
+        oversight_usage = TokenUsage()
+        for summary in (outer, *inner_by_dir.values()):
+            if summary.by_role:
+                for role_name, role_usage in summary.by_role.items():
+                    if role_name.strip().lower() in OVERSIGHT_ROLE_NAMES:
+                        oversight_usage = oversight_usage.add(role_usage)
+                    else:
+                        worker_usage = worker_usage.add(role_usage)
+            elif summary is outer:
+                oversight_usage = oversight_usage.add(summary.total)
+            else:
+                worker_usage = worker_usage.add(summary.total)
+
+        combined_cost = outer.total.cost_usd + inner_total.cost_usd
+        combined_tokens = outer.total.total_tokens + inner_total.total_tokens
+        if (worker_usage.cost_usd + oversight_usage.cost_usd) > 0.0:
+            cost_denom = worker_usage.cost_usd + oversight_usage.cost_usd
+            workers_pct = round(worker_usage.cost_usd / cost_denom * 100.0, 1)
+            oversight_pct = round(oversight_usage.cost_usd / cost_denom * 100.0, 1)
+        elif (worker_usage.total_tokens + oversight_usage.total_tokens) > 0:
+            tok_denom = worker_usage.total_tokens + oversight_usage.total_tokens
+            workers_pct = round(worker_usage.total_tokens / tok_denom * 100.0, 1)
+            oversight_pct = round(oversight_usage.total_tokens / tok_denom * 100.0, 1)
+        else:
+            workers_pct = 0.0
+            oversight_pct = 0.0
+
+        return {
+            "outer_active_seconds": round(self.task.elapsed_seconds, 1),
+            "outer_turns": outer.total.turns,
+            "outer_tokens": outer.total.total_tokens,
+            "outer_cost_usd": round(outer.total.cost_usd, 4),
+            "managed_inner_tokens": inner_total.total_tokens,
+            "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
+            "combined_tokens": combined_tokens,
+            "combined_cost_usd": round(combined_cost, 4),
+            "workers_tokens": worker_usage.total_tokens,
+            "workers_cost_usd": round(worker_usage.cost_usd, 4),
+            "workers_share_pct": workers_pct,
+            "oversight_tokens": oversight_usage.total_tokens,
+            "oversight_cost_usd": round(oversight_usage.cost_usd, 4),
+            "oversight_share_pct": oversight_pct,
+        }
+
+    # ------------------------------------------------------------------
+    # State mutations, inner-session bindings, graduation handoff, and budget polling
+    # ------------------------------------------------------------------
+
+    def after_checkpoint_restored(self) -> None:
+        """Refresh combined outer + inner budget accounting after checkpoint restore."""
+        self.refresh_combined_budget_usage()
+
+    def extra_retire_cleanup(self) -> None:
+        """Clear `observing_candidate_id` when retiring active candidates."""
+        self.checkpoint.observing_candidate_id = None
 
     def bind_active_inner_session(self, session_ref: str) -> None:
         """Set `checkpoint.active_inner_session`."""
@@ -259,13 +593,18 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     )
 
         spend = self.combined_spend_telemetry()
+        latest_review_path = (self.session_directory / "shared" / "latest_rsi_review.md").resolve()
         lines = [
             "# Upstream Graduation Handoff",
             "",
             f"- Outer RSI session: `{self.session_directory.resolve()}`",
             f"- Decision rationale ledger: `{decision_ledger_file_path(self.session_directory)}`",
+            f"- Latest principle & raw-evidence diagnosis: `{latest_review_path}`",
             f"- Active inner session: `{self.checkpoint.active_inner_session or 'none'}`",
             f"- Combined usage: {spend['combined_tokens']} tokens (${spend['combined_cost_usd']})",
+            "",
+            "## Re-Read Principles & Raw Primary-Content Verification Contract",
+            "- Before graduating or editing code, re-read `workflows/principles/` and `docs/code-style.md` in full alongside complete workflow `.py` source files, upstream/downstream runtime call chains, full rendered `.j2` prompts outside `git diff`, first-hand inner `shared/research_corpus.md`, complete candidate business source code, and raw experiment/training convergence `artifacts/` (never relying on `git diff` hunks alone, `record.md`, `watchdog` digests, or runtime counters), and state the governing principles and verified raw evidence explicitly in the review and PR record.",
             "",
             "## Verified Mature Delta Files",
             *(changed_labels or ["- None promoted beyond baseline #0 yet."]),
@@ -281,59 +620,6 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
         ]
         write_private_text(handoff_path, "\n".join(lines).rstrip() + "\n")
         return handoff_path
-
-    def collect_managed_inner_usages(
-        self,
-    ) -> tuple[TokenUsage, dict[str, TokenUsage], dict[Path, SessionUsageSummary]]:
-        """Collect `TokenUsage` totals across detached managed inner sessions."""
-        if not self.checkpoint.managed_inner_sessions:
-            return TokenUsage(), {}, {}
-        subworkflow_dirs = {
-            b.directory.resolve() for b in discover_session_subworkflows(self.session_directory)
-        }
-        seen: set[Path] = set()
-        usage_by_dir: dict[Path, SessionUsageSummary] = {}
-        extra_total = TokenUsage()
-        extra_by_harness: dict[str, TokenUsage] = {}
-        output_root = self.session_directory.parent.resolve()
-        for ref in self.checkpoint.managed_inner_sessions:
-            with suppress(OSError, ValueError):
-                _, _, target_dir = resolve_monitored_session_target(output_root, ref)
-                resolved = target_dir.resolve()
-                if (
-                    resolved == self.session_directory.resolve()
-                    or resolved in subworkflow_dirs
-                    or resolved in seen
-                ):
-                    continue
-                seen.add(resolved)
-                live = collect_session_usage(resolved)
-                saved = read_saved_session_usage(resolved)
-                chosen = (
-                    saved
-                    if saved is not None and saved.total.total_tokens > live.total.total_tokens
-                    else live
-                )
-                usage_by_dir[resolved] = chosen
-                extra_total = extra_total.add(chosen.total)
-                for hk, hu in normalize_harness_usage_map(chosen.by_harness).items():
-                    extra_by_harness[hk] = extra_by_harness.get(hk, TokenUsage()).add(hu)
-        return extra_total, extra_by_harness, usage_by_dir
-
-    def combined_spend_telemetry(self) -> dict[str, object]:
-        """Return outer, managed-inner, and combined token/cost telemetry."""
-        outer = self.cached_usage_summary or self.collect_usage()
-        inner_total, _, _ = self.collect_managed_inner_usages()
-        return {
-            "outer_active_seconds": round(self.task.elapsed_seconds, 1),
-            "outer_turns": outer.total.turns,
-            "outer_tokens": outer.total.total_tokens,
-            "outer_cost_usd": round(outer.total.cost_usd, 4),
-            "managed_inner_tokens": inner_total.total_tokens,
-            "managed_inner_cost_usd": round(inner_total.cost_usd, 4),
-            "combined_tokens": outer.total.total_tokens + inner_total.total_tokens,
-            "combined_cost_usd": round(outer.total.cost_usd + inner_total.cost_usd, 4),
-        }
 
     def on_usage_updated(
         self,
@@ -383,14 +669,14 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
             or is_quota_auto_resume_enabled(self.session_directory)
         )
         for ref in tuple(self.checkpoint.managed_inner_sessions):
-            with suppress(Exception):
+            with suppress(OSError, ValueError, RuntimeError):
                 snap = self.inner_monitor.snapshot(ref)
                 if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
                     return
         for ref in (
             (self.checkpoint.active_inner_session,) if self.checkpoint.active_inner_session else ()
         ):
-            with suppress(Exception):
+            with suppress(OSError, ValueError, RuntimeError):
                 snap = self.inner_monitor.snapshot(ref)
                 if snap is None or not snap.exists or snap.state != WorkflowState.STOPPED.value:
                     continue
@@ -405,10 +691,73 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
                     self.auto_resumed_inner_quota_signatures.add((snap.session_name, due_sig))
                     spawn_detached_session_resume(snap.session_name, inner_dir.parent)
 
+    async def resume_paused_managed_inner_sessions(self) -> list[str]:
+        """Symmetrically resume paused managed inner sessions when `forersi resume --session <outer>` runs."""
+        if not self.checkpoint.managed_inner_sessions:
+            return []
+        managed_keys = {
+            key
+            for ref in self.checkpoint.managed_inner_sessions
+            if (key := self.canonical_inner_session_key(ref)) is not None
+        }
+        active_key = self.canonical_inner_session_key(self.checkpoint.active_inner_session)
+        candidates = (
+            (active_key,)
+            if active_key is not None and active_key in managed_keys
+            else tuple(
+                key
+                for ref in self.checkpoint.managed_inner_sessions
+                if (key := self.canonical_inner_session_key(ref)) is not None
+            )
+        )
+        resumed: list[str] = []
+        output_root = self.session_directory.parent.resolve()
+        for ref in candidates:
+            with suppress(OSError, ValueError, RuntimeError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, ref)
+                resolved_inner = inner_dir.resolve()
+                if (
+                    resolved_inner == self.session_directory.resolve()
+                    or not resolved_inner.is_dir()
+                ):
+                    continue
+                inner_record = WorkflowRunner.read_workflow_session(resolved_inner)
+                if inner_record is None:
+                    continue
+                if (
+                    WorkflowRunner.infer_saved_workflow_name(resolved_inner, inner_record)
+                    == self.workflow_name
+                ):
+                    continue
+                inner_state = str(inner_record.get("state") or "").strip().lower()
+                if inner_state not in (
+                    WorkflowState.STOPPED.value,
+                    WorkflowState.INTERRUPTED.value,
+                ):
+                    continue
+                existing_stop = read_task_stop(resolved_inner)
+                if existing_stop is not None and not existing_stop.is_budget_limit:
+                    continue
+                if bool(inner_record.get("standby_live")) or bool(
+                    inner_record.get("remote_ssh_target")
+                ):
+                    write_private_text(
+                        WorkflowRunner.resume_request_path(resolved_inner),
+                        "resume\n",
+                    )
+                    resumed.append(resolved_inner.name)
+                elif await asyncio.to_thread(
+                    spawn_detached_session_resume,
+                    resolved_inner.name,
+                    resolved_inner.parent,
+                ):
+                    resumed.append(resolved_inner.name)
+        return resumed
+
     async def stop_managed_inner_sessions(self) -> None:
         """Stop still-running detached inner sessions when outer RSI concludes or stops."""
         for ref in tuple(self.checkpoint.managed_inner_sessions):
-            with suppress(Exception):
+            with suppress(OSError, ValueError, RuntimeError):
                 snap = self.inner_monitor.snapshot(ref)
                 if snap is not None and snap.exists and snap.state == WorkflowState.RUNNING.value:
                     await stop_session(
@@ -418,3 +767,204 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint]):
     async def ensure_supervisor_member(self, workspace_id: str) -> SupervisorAgent:
         """Ensure one live quota-eligible `SupervisorAgent` in `supervisors`."""
         return cast("SupervisorAgent", await self.ensure_lead_member(workspace_id))
+
+    # ------------------------------------------------------------------
+    # Optional Layer-2 `sidecar-watchdog` host coordination hooks
+    # ------------------------------------------------------------------
+
+    def mark_watchdog_sidecar_running(self, *, running: bool) -> None:
+        """Record whether the attached outer `sidecar-watchdog` subworkflow is active."""
+        self.watchdog_sidecar_running = running
+
+    def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
+        """Wake attached outer `sidecar-watchdog` on a Checker rejection or accountability fault."""
+        _ = urgent
+        cleaned = reason.strip()
+        if cleaned and cleaned not in self.watchdog_wake_reasons:
+            self.watchdog_wake_reasons.append(cleaned)
+        self.watchdog_wake.set()
+
+    def consume_watchdog_wake_reasons(self) -> tuple[str, ...]:
+        """Drain pending explicit anomaly wake reasons for outer `sidecar-watchdog`."""
+        self.watchdog_wake.clear()
+        reasons = tuple(self.watchdog_wake_reasons)
+        self.watchdog_wake_reasons.clear()
+        return reasons
+
+    def record_checker_directional_rejection(self, exploration_id: str, reason: str) -> None:
+        """Queue a `premise_or_bloat` Checker rejection for outer `Watchdog` missed-interception review."""
+        self.watchdog_accountability_queue.append((exploration_id, reason))
+        if self.watchdog_sidecar_running:
+            self.request_watchdog_review(
+                f"Outer Checker rejected workflow candidate #{exploration_id} on premise_or_bloat; check joint accountability.",
+                urgent=True,
+            )
+
+    def consume_watchdog_accountability_faults(
+        self,
+        observed_node_ids: Sequence[str],
+    ) -> list[tuple[str, str]]:
+        """Pop `(node_id, reason)` pairs where outer `Watchdog` previously passed `node_id` via `observe`."""
+        observed = set(observed_node_ids)
+        matched = [pair for pair in self.watchdog_accountability_queue if pair[0] in observed]
+        self.watchdog_accountability_queue.clear()
+        return matched
+
+    async def execute_watchdog_steers(
+        self,
+        steers: Mapping[str, str],
+        *,
+        sender: str,
+    ) -> list[str]:
+        """Deliver objective outer `Watchdog` preemption notices to live `Supervisor` members."""
+        delivered: list[str] = []
+        woke_sleeping_supervisor = False
+        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if group is None:
+            return delivered
+        for raw_target, text in steers.items():
+            target = raw_target.strip().strip("\"'`").strip()
+            member = next(
+                (
+                    m
+                    for m in group.members_of_role(SupervisorAgent)
+                    if target in (m.get_full_name(), m.agent_name)
+                ),
+                None,
+            )
+            if member is not None:
+                steered_in_turn = await member.preempt_and_steer(text, sender=sender)
+                delivered.append(member.get_full_name())
+                if not steered_in_turn:
+                    woke_sleeping_supervisor = True
+        if woke_sleeping_supervisor:
+            self.operator_interrupt.set()
+        return delivered
+
+    async def execute_watchdog_kick(
+        self,
+        target_member: str,
+        *,
+        briefing: Turn1Briefing,
+        reason: str,
+        requires_restudy: bool,
+        sender: str,
+    ) -> bool:
+        """Execute `<1s` `kick_and_respawn` on `Supervisor` and reset the outer loop to `DIAGNOSE_INNER`."""
+        _ = requires_restudy
+        target = target_member.strip().strip("\"'`").strip()
+        group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if group is None:
+            return False
+        member = next(
+            (
+                m
+                for m in group.members_of_role(SupervisorAgent)
+                if target in (m.get_full_name(), m.agent_name)
+            ),
+            None,
+        )
+        if member is None:
+            return False
+        kicked = await member.kick_and_respawn(
+            KickDirective(
+                reason=reason,
+                sender=sender,
+                briefing=briefing,
+            )
+        )
+        if kicked:
+            self.checkpoint.current_stage = "diagnose_inner"
+            self.checkpoint.pending_feedback = (
+                f"[Outer Watchdog anti-corruption reset from {sender}] {reason}"
+            )
+            self.save_checkpoint()
+            self.operator_interrupt.set()
+        return kicked
+
+    async def execute_watchdog_pool_repair(
+        self,
+        *,
+        invalidate_node_ids: Sequence[str],
+        demote_mature_node_ids: Sequence[str],
+        role_quotas: Mapping[str, int | Literal["unlimited"]],
+        reason: str,
+    ) -> dict[str, object]:
+        """Invalidate flawed outer workflow measurements, demote bad `mature` candidates, or update quotas."""
+        invalidated: list[str] = []
+        demoted: list[str] = []
+        updated_quotas: dict[str, int | Literal["unlimited"]] = {}
+        for raw_id in invalidate_node_ids:
+            eid = raw_id.strip().lstrip("#")
+            if eid and eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    self.exploration_pool.update(eid, measurements=[])
+                    invalidated.append(eid)
+        for raw_id in demote_mature_node_ids:
+            eid = raw_id.strip().lstrip("#")
+            if eid and eid != BASELINE_ID:
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(eid)
+                    if item.status == "mature":
+                        self.exploration_pool.update(
+                            eid,
+                            status="retired",
+                            branch_stop_reason=f"Demoted by Watchdog: {reason}",
+                        )
+                        demoted.append(eid)
+                        if self.checkpoint.observing_candidate_id == eid:
+                            self.checkpoint.observing_candidate_id = None
+        rev = self.task.current_task
+        if role_quotas and rev is not None:
+            allowed_roles = {*self.agent_roles, *self.companion_role_names} - {
+                CoordinatorAgent.role_name
+            }
+            roles_map = self.effective_team_roles(rev.task_submission.agent_team.roles)
+            for raw_role, raw_quota in role_quotas.items():
+                role_name = str(raw_role).strip()
+                if role_name not in allowed_roles:
+                    continue
+                min_quota = (
+                    1 if role_name in (SupervisorAgent.role_name, CheckerAgent.role_name) else 0
+                )
+                norm_quota: int | Literal["unlimited"] = (
+                    "unlimited" if raw_quota == "unlimited" else max(min_quota, int(raw_quota))
+                )
+                existing = roles_map.get(role_name, [])
+                if existing:
+                    roles_map[role_name] = [
+                        existing[0].model_copy(update={"quota": norm_quota}),
+                        *existing[1:],
+                    ]
+                else:
+                    roles_map[role_name] = [AgentAllocation.model_validate({"quota": norm_quota})]
+                updated_quotas[role_name] = norm_quota
+            if updated_quotas:
+                team = rev.task_submission.agent_team
+                effective = await self.with_standby_harness_allocations(
+                    roles_map,
+                    constraints=rev.task_submission.constraints,
+                )
+                async with self.agent_scheduler.role_quota_update(
+                    effective,
+                    context_window_tokens=team.effective_context_window_tokens,
+                    auto_compact_percent=team.effective_auto_compact_percent,
+                    elastic_slots=team.elastic_slots,
+                ):
+                    pass
+        if invalidated or demoted or updated_quotas:
+            self.save_checkpoint()
+            self.operator_interrupt.set()
+        return {
+            "invalidated_node_ids": invalidated,
+            "demoted_mature_node_ids": demoted,
+            "updated_role_quotas": updated_quotas,
+        }
+
+    def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
+        """Forward a non-blocking charter ambiguity note from outer `Watchdog` to `Coordinator`."""
+        if self.coordinator is not None:
+            self.coordinator.deliver_inbox_message(
+                f"[Watchdog intent ambiguity notice from {source}] {note}",
+                sender=source,
+            )

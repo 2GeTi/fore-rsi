@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from forersi.agent_runtimes.ephemeral import iter_jsonl_dicts
 from forersi.agent_runtimes.pricing import ModelPricing, int_field
 from forersi.agent_runtimes.usage_store import (
     JSONL_CACHE_LOCK,
@@ -28,23 +30,201 @@ from forersi.agent_runtimes.usage_store import (
     store_cached_member,
     update_incremental_jsonl_ledger,
 )
+from forersi.utils.paths import write_private_text
 
+from .acp import decode_transcript_arg
 from .record_file import AGY_BRAIN_STORES, can_use_native_agy_brain, is_link_or_junction
 
 __all__ = [
     "AGY_SUBAGENT_CREATED_RE",
+    "AgySubagentCursor",
+    "apply_agy_record",
     "collect_agy_members",
     "collect_single_agy_member",
     "discover_agy_descendant_ids",
     "find_agy_transcript",
     "latest_agy_prompt_tokens",
+    "record_agy_conversation_cost",
 ]
 
 AGY_SUBAGENT_CREATED_RE = re.compile(
     r'Created the following subagent:\s*\{.*?"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"',
     re.DOTALL,
 )
+AGY_MESSAGE_SENT_RE = re.compile(r'Message sent to "([0-9a-fA-F-]{36})"')
+AGY_SYSTEM_SENDER_RE = re.compile(r"\bsender=([0-9a-fA-F-]{36})\b")
 AGY_SESSION_USAGE_CACHE: OrderedDict[tuple[object, ...], tuple[MemberUsage, ...]] = OrderedDict()
+
+
+@dataclass
+class AgySubagentCursor:
+    """Incremental byte-offset tracker for live `agy` subagent spawns and child mtimes."""
+
+    cursor_path: Path | None = None
+    cursor_ino: int = 0
+    cursor_offset: int = 0
+    session_spawned: int = 0
+    known_ids: set[str] = field(default_factory=set)
+    running_ids: set[str] = field(default_factory=set)
+    latest_planner_step_index: int = -1
+    pending_step_spawns: int = 0
+    pending_step_anchor: int = -1
+    last_child_mtime_check_mono: float = 0.0
+    cached_child_mtime: float = 0.0
+
+    def reset_watermark(self, conversation_files: Sequence[Path]) -> None:
+        """Advance the live subagent cursor past pre-restart transcript history on launch/resume."""
+        self.session_spawned = 0
+        self.known_ids.clear()
+        self.running_ids.clear()
+        self.latest_planner_step_index = -1
+        self.pending_step_spawns = 0
+        self.pending_step_anchor = -1
+        self.last_child_mtime_check_mono = 0.0
+        self.cached_child_mtime = 0.0
+        if not conversation_files:
+            self.cursor_path = None
+            self.cursor_ino = 0
+            self.cursor_offset = 0
+            return
+        primary = conversation_files[0]
+        try:
+            st = primary.stat()
+        except OSError:
+            self.cursor_path = None
+            self.cursor_ino = 0
+            self.cursor_offset = 0
+            return
+        self.cursor_path = primary
+        self.cursor_ino = st.st_ino
+        self.cursor_offset = st.st_size
+
+    def inspect(
+        self,
+        conversation_files: Sequence[Path],
+        *,
+        id_file: Path,
+        include_child_mtime: bool = False,
+    ) -> tuple[int, int, float]:
+        """Incrementally scan newly appended `transcript.jsonl` bytes for active subagent state."""
+        if conversation_files:
+            primary = conversation_files[0]
+            try:
+                st = primary.stat()
+            except OSError:
+                st = None
+            if st is not None:
+                same_migrated_transcript = (
+                    self.cursor_path is not None
+                    and len(self.cursor_path.parents) > 2
+                    and len(primary.parents) > 2
+                    and self.cursor_path.parents[2].name == primary.parents[2].name
+                    and st.st_size >= self.cursor_offset
+                )
+                if same_migrated_transcript:
+                    self.cursor_path = primary
+                    self.cursor_ino = st.st_ino
+                elif (
+                    self.cursor_path != primary
+                    or self.cursor_ino != st.st_ino
+                    or st.st_size < self.cursor_offset
+                ):
+                    self.cursor_path = primary
+                    self.cursor_ino = st.st_ino
+                    self.cursor_offset = 0
+                    self.session_spawned = 0
+                    self.known_ids.clear()
+                    self.running_ids.clear()
+                    self.latest_planner_step_index = -1
+                    self.pending_step_spawns = 0
+                    self.pending_step_anchor = -1
+                if st.st_size > self.cursor_offset:
+                    try:
+                        with primary.open("rb") as stream:
+                            stream.seek(self.cursor_offset)
+                            chunk = stream.read()
+                    except OSError:
+                        chunk = b""
+                    last_nl = chunk.rfind(b"\n")
+                    if last_nl != -1:
+                        complete = chunk[: last_nl + 1]
+                        self.cursor_offset += len(complete)
+                        for entry in iter_jsonl_dicts(complete.decode("utf-8", errors="replace")):
+                            self.apply_entry(entry)
+
+        if not include_child_mtime or not self.known_ids:
+            return (self.session_spawned, len(self.running_ids), 0.0)
+
+        now_mono = time.monotonic()
+        if (now_mono - self.last_child_mtime_check_mono) >= 2.0:
+            self.last_child_mtime_check_mono = now_mono
+            latest_mtime = 0.0
+            agy_dir = id_file.parent
+            all_children = dict.fromkeys(
+                (
+                    *self.known_ids,
+                    *discover_agy_descendant_ids(self.known_ids, agy_dir=agy_dir),
+                )
+            )
+            for cid in all_children:
+                if (
+                    child_tp := find_agy_transcript(
+                        cid, agy_dir=agy_dir, member_stem=id_file.stem
+                    )
+                ) is not None:
+                    with suppress(OSError):
+                        latest_mtime = max(latest_mtime, child_tp.stat().st_mtime)
+            self.cached_child_mtime = latest_mtime
+        return (self.session_spawned, len(self.running_ids), self.cached_child_mtime)
+
+    def apply_entry(self, entry: dict[str, object]) -> None:
+        """Update live subagent tracking counters from one newly appended `transcript.jsonl` row."""
+        entry_type = entry.get("type")
+        content = entry.get("content")
+        if entry_type == "GENERIC" and isinstance(content, str):
+            if "Created the following subagent:" in content:
+                for raw_cid in AGY_SUBAGENT_CREATED_RE.findall(content):
+                    cid = raw_cid.lower()
+                    self.session_spawned += 1
+                    self.known_ids.add(cid)
+                    self.running_ids.add(cid)
+                    self.pending_step_spawns = max(0, self.pending_step_spawns - 1)
+            elif 'Message sent to "' in content:
+                for raw_cid in AGY_MESSAGE_SENT_RE.findall(content):
+                    cid = raw_cid.lower()
+                    if cid in self.known_ids:
+                        self.running_ids.add(cid)
+        elif entry_type == "SYSTEM_MESSAGE" and isinstance(content, str):
+            for raw_cid in AGY_SYSTEM_SENDER_RE.findall(content):
+                self.running_ids.discard(raw_cid.lower())
+        elif entry_type == "PLANNER_RESPONSE":
+            raw_step = entry.get("step_index")
+            if isinstance(raw_step, int):
+                self.latest_planner_step_index = raw_step
+            tool_calls = entry.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                return
+            for call in tool_calls:
+                if not isinstance(call, dict) or call.get("name") != "manage_subagents":
+                    continue
+                args = call.get("args")
+                if not isinstance(args, dict):
+                    continue
+                action_raw = args.get("Action")
+                action = decode_transcript_arg(action_raw) if isinstance(action_raw, str) else ""
+                if action == "kill_all":
+                    self.running_ids.clear()
+                elif action == "kill":
+                    ids_raw = args.get("ConversationIds")
+                    if isinstance(ids_raw, str):
+                        try:
+                            ids_raw = json.loads(ids_raw)
+                        except json.JSONDecodeError:
+                            ids_raw = []
+                    if isinstance(ids_raw, list):
+                        for killed in ids_raw:
+                            if isinstance(killed, str):
+                                self.running_ids.discard(decode_transcript_arg(killed).lower())
 
 
 def collect_agy_members(
@@ -297,6 +477,114 @@ def discover_agy_descendant_ids(
     return tuple(descendants)
 
 
+def record_agy_conversation_cost(
+    cost_path: Path,
+    *,
+    conversation_key: str,
+    total_usd: float,
+    cost_by_conversation: dict[str, float] | None,
+    last_recorded_cost_usd: float | None,
+) -> tuple[dict[str, float] | None, float | None]:
+    """Persist cumulative USD cost across active and rotated `agy` conversations to `.cost.json`."""
+    amount = round(max(0.0, total_usd), 6)
+    if amount <= 0:
+        return cost_by_conversation, last_recorded_cost_usd
+    if cost_by_conversation is None:
+        loaded: dict[str, float] = {}
+        if cost_path.is_file():
+            with suppress(OSError, ValueError):
+                raw = json.loads(cost_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    by_conv = raw.get("by_conversation")
+                    if isinstance(by_conv, dict):
+                        for k, v in by_conv.items():
+                            if isinstance(k, str) and isinstance(v, (int, float)) and v > 0:
+                                loaded[k] = round(float(v), 6)
+                    elif isinstance(raw.get("amount"), (int, float)) and raw["amount"] > 0:
+                        loaded[conversation_key] = round(float(raw["amount"]), 6)
+        cost_by_conversation = loaded
+    norm_key = conversation_key.lower()
+    prior = cost_by_conversation.get(norm_key, 0.0)
+    if amount <= prior and last_recorded_cost_usd is not None:
+        return cost_by_conversation, last_recorded_cost_usd
+    cost_by_conversation[norm_key] = max(prior, amount)
+    total_amount = round(sum(cost_by_conversation.values()), 6)
+    if total_amount != last_recorded_cost_usd:
+        last_recorded_cost_usd = total_amount
+        write_private_text(
+            cost_path,
+            json.dumps(
+                {
+                    "amount": total_amount,
+                    "currency": "USD",
+                    "by_conversation": cost_by_conversation,
+                }
+            )
+            + "\n",
+        )
+    return cost_by_conversation, last_recorded_cost_usd
+
+
+def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
+    """Fold one Antigravity JSONL row into `ledger` in O(1)."""
+    rec_type = parsed.get("type")
+    if rec_type == "PLANNER_RESPONSE":
+        step_key = (
+            parsed.get("step_index", ledger.line_index),
+            parsed.get("created_at", ledger.line_index),
+        )
+        model_str = str(parsed["model"]) if isinstance(parsed.get("model"), str) else None
+        input_tokens = int_field(parsed, "input_tokens")
+        cache_read = int_field(parsed, "cache_read_tokens")
+        cache_write = int_field(parsed, "cache_write_tokens")
+        ledger.upsert_call(
+            step_key,
+            model_str,
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            output_tokens=int_field(parsed, "output_tokens"),
+            prompt_tokens=input_tokens + cache_read + cache_write,
+        )
+        return
+    if rec_type == "CHECKPOINT":
+        checkpoint_key = (
+            "checkpoint",
+            parsed.get("step_index", ledger.line_index),
+            parsed.get("created_at", ledger.line_index),
+        )
+        model_str = (
+            str(parsed["model"])
+            if isinstance(parsed.get("model"), str)
+            else ledger.current_model
+        )
+        input_tokens = int_field(parsed, "input_tokens")
+        cache_read = int_field(parsed, "cache_read_tokens")
+        cache_write = int_field(parsed, "cache_write_tokens")
+        output_tokens = int_field(parsed, "output_tokens")
+        if input_tokens + cache_read + cache_write + output_tokens > 0:
+            ledger.upsert_call(
+                checkpoint_key,
+                model_str,
+                input_tokens=input_tokens,
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                output_tokens=output_tokens,
+                prompt_tokens=0,
+                track_root_model=False,
+            )
+        ledger.prompt_tracker.record_compaction(checkpoint_key)
+        return
+    if (
+        rec_type == "GENERIC"
+        and isinstance(content := parsed.get("content"), str)
+        and "Created the following subagent:" in content
+    ):
+        ids = AGY_SUBAGENT_CREATED_RE.findall(content)
+        if ids:
+            ledger.add_subagent_ids(ids)
+
+
 def build_agy_member_usage(
     *,
     workgroup: str,
@@ -460,63 +748,3 @@ def build_agy_dir_signature(agy_dir: Path) -> tuple[object, ...]:
             (f"subagent:{sub_id}", None, stat_sig(sub_tp) if sub_tp is not None else None)
         )
     return tuple(entries)
-
-
-def apply_agy_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
-    """Fold one Antigravity JSONL row into `ledger` in O(1)."""
-    rec_type = parsed.get("type")
-    if rec_type == "PLANNER_RESPONSE":
-        step_key = (
-            parsed.get("step_index", ledger.line_index),
-            parsed.get("created_at", ledger.line_index),
-        )
-        model_str = str(parsed["model"]) if isinstance(parsed.get("model"), str) else None
-        input_tokens = int_field(parsed, "input_tokens")
-        cache_read = int_field(parsed, "cache_read_tokens")
-        cache_write = int_field(parsed, "cache_write_tokens")
-        ledger.upsert_call(
-            step_key,
-            model_str,
-            input_tokens=input_tokens,
-            cache_read_tokens=cache_read,
-            cache_write_tokens=cache_write,
-            output_tokens=int_field(parsed, "output_tokens"),
-            prompt_tokens=input_tokens + cache_read + cache_write,
-        )
-        return
-    if rec_type == "CHECKPOINT":
-        checkpoint_key = (
-            "checkpoint",
-            parsed.get("step_index", ledger.line_index),
-            parsed.get("created_at", ledger.line_index),
-        )
-        model_str = (
-            str(parsed["model"])
-            if isinstance(parsed.get("model"), str)
-            else ledger.current_model
-        )
-        input_tokens = int_field(parsed, "input_tokens")
-        cache_read = int_field(parsed, "cache_read_tokens")
-        cache_write = int_field(parsed, "cache_write_tokens")
-        output_tokens = int_field(parsed, "output_tokens")
-        if input_tokens + cache_read + cache_write + output_tokens > 0:
-            ledger.upsert_call(
-                checkpoint_key,
-                model_str,
-                input_tokens=input_tokens,
-                cache_read_tokens=cache_read,
-                cache_write_tokens=cache_write,
-                output_tokens=output_tokens,
-                prompt_tokens=0,
-                track_root_model=False,
-            )
-        ledger.prompt_tracker.record_compaction(checkpoint_key)
-        return
-    if (
-        rec_type == "GENERIC"
-        and isinstance(content := parsed.get("content"), str)
-        and "Created the following subagent:" in content
-    ):
-        ids = AGY_SUBAGENT_CREATED_RE.findall(content)
-        if ids:
-            ledger.add_subagent_ids(ids)

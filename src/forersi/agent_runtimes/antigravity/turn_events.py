@@ -13,6 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 __all__ = [
     "ADDRESS_FILE_ENV",
+    "EPHEMERAL_DENY_REASON_ENV",
     "EPHEMERAL_ID_FILE_ENV",
     "main",
     "post_turn_event",
@@ -20,6 +21,7 @@ __all__ = [
 
 ADDRESS_FILE_ENV = "FORERSI_MCP_ADDRESS_FILE"
 EPHEMERAL_ID_FILE_ENV = "FORERSI_AGY_EPHEMERAL_ID_FILE"
+EPHEMERAL_DENY_REASON_ENV = "FORERSI_AGY_EPHEMERAL_DENY_REASON"
 
 
 def main() -> None:
@@ -46,10 +48,14 @@ def main() -> None:
         if isinstance(raw_cid, str) and raw_cid.strip():
             with suppress(OSError):
                 Path(ephemeral_id_path).write_text(raw_cid.strip() + "\n", encoding="utf-8")
+        deny_reason = (
+            os.environ.get(EPHEMERAL_DENY_REASON_ENV, "").strip()
+            or "Tool is disabled in an isolated ephemeral subagent."
+        )
         reply = (
             {
                 "decision": "deny",
-                "reason": "Tool is disabled in an isolated ephemeral subagent.",
+                "reason": deny_reason,
             }
             if event_name == "PreToolUse"
             else {}

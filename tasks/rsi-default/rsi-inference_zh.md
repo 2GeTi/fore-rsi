@@ -24,7 +24,7 @@ forersi --session rsi-inference \
 
 ## Agent 团队
 
-1 个 Supervisor（`high`）与 1 个跨模型家族 Checker（`high`）。
+1 个 Supervisor（`medium`）与 1 个跨模型家族 Checker（`medium`）。
 
 ## 验证方式
 

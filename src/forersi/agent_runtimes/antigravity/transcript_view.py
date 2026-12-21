@@ -16,7 +16,7 @@ from forersi.agent_runtimes.saved_transcript import (
 )
 from forersi.utils.math_text import clean_inline_latex
 
-from .acp import extract_user_request, format_tool_label
+from .acp import decode_transcript_arg, extract_user_request, format_tool_label
 from .usage import find_agy_transcript
 
 __all__ = [
@@ -338,33 +338,6 @@ def compact_transcript_path(raw_path: str) -> str:
     return cleaned if len(cleaned) <= 72 else "…" + cleaned[-71:]
 
 
-def summarize_nested_argument_value(raw_value: object) -> str:
-    """Format one MCP argument value compactly without raw Python dict/list `repr` syntax."""
-    if isinstance(raw_value, dict):
-        scalar_pairs: list[str] = []
-        for sub_key, sub_val in raw_value.items():
-            if sub_val in (None, "", [], {}):
-                continue
-            if isinstance(sub_val, str | int | float | bool):
-                clean_sub = " ".join(str(sub_val).split())
-                if len(clean_sub) > 20:
-                    clean_sub = clean_sub[:19] + "…"
-                scalar_pairs.append(f"{sub_key}={clean_sub}")
-            else:
-                scalar_pairs.append(str(sub_key))
-            if len(scalar_pairs) >= 3:
-                break
-        return ", ".join(scalar_pairs)
-    if isinstance(raw_value, list):
-        if not raw_value:
-            return ""
-        if all(isinstance(item, str | int | float) for item in raw_value[:3]):
-            preview = ", ".join(" ".join(str(item).split())[:18] for item in raw_value[:3])
-            return f"[{preview}{', …' if len(raw_value) > 3 else ''}]"
-        return f"{len(raw_value)} items"
-    return " ".join(str(raw_value).split())
-
-
 def summarize_mcp_arguments(raw_args: object) -> str:
     """Format up to four compact non-empty top-level argument pairs from an MCP call."""
     parsed: object = raw_args
@@ -394,37 +367,28 @@ def summarize_mcp_arguments(raw_args: object) -> str:
     return ", ".join(highlights)
 
 
-def has_unescaped_closing_quote(text: str) -> bool:
-    """Return True when `text` has length `>= 2` and ends with an unescaped `"`."""
-    if len(text) < 2 or text[-1] != '"':
-        return False
-    backslashes = 0
-    idx = len(text) - 2
-    while idx >= 1 and text[idx] == "\\":
-        backslashes += 1
-        idx -= 1
-    return backslashes % 2 == 0
-
-
-def decode_transcript_arg(value: str) -> str:
-    """Unwrap a JSON-encoded (or truncated JSON-quoted) string argument from `tool_calls[].args`."""
-    stripped = value.strip()
-    closed = stripped.startswith('"') and has_unescaped_closing_quote(stripped)
-    if closed:
-        try:
-            decoded = json.loads(stripped)
-            if isinstance(decoded, str):
-                return decoded.strip()
-        except json.JSONDecodeError:
-            pass
-    if stripped.startswith('"'):
-        inner = stripped[1:-1] if closed else stripped[1:]
-        inner = (
-            inner.replace("\\r\\n", "\n")
-            .replace("\\n", "\n")
-            .replace("\\t", " ")
-            .replace('\\"', '"')
-            .replace("\\\\", "\\")
-        )
-        return inner.strip()
-    return stripped
+def summarize_nested_argument_value(raw_value: object) -> str:
+    """Format one MCP argument value compactly without raw Python dict/list `repr` syntax."""
+    if isinstance(raw_value, dict):
+        scalar_pairs: list[str] = []
+        for sub_key, sub_val in raw_value.items():
+            if sub_val in (None, "", [], {}):
+                continue
+            if isinstance(sub_val, str | int | float | bool):
+                clean_sub = " ".join(str(sub_val).split())
+                if len(clean_sub) > 20:
+                    clean_sub = clean_sub[:19] + "…"
+                scalar_pairs.append(f"{sub_key}={clean_sub}")
+            else:
+                scalar_pairs.append(str(sub_key))
+            if len(scalar_pairs) >= 3:
+                break
+        return ", ".join(scalar_pairs)
+    if isinstance(raw_value, list):
+        if not raw_value:
+            return ""
+        if all(isinstance(item, str | int | float) for item in raw_value[:3]):
+            preview = ", ".join(" ".join(str(item).split())[:18] for item in raw_value[:3])
+            return f"[{preview}{', …' if len(raw_value) > 3 else ''}]"
+        return f"{len(raw_value)} items"
+    return " ".join(str(raw_value).split())

@@ -17,7 +17,6 @@ __all__ = [
     "BASELINE_ID",
     "RequiredText",
     "SingleLineText",
-    "normalize_single_line_text",
 ]
 
 # Built-in and custom workflows register the initial unedited configuration as exploration `#0`.

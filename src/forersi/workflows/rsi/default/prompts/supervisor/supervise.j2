@@ -2,12 +2,17 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
+{% if inner_telemetry_header is defined and inner_telemetry_header %}
+{{ inner_telemetry_header }}
 
+{% endif %}
 Supervision bootstrap for task revision {{ revision }} (`{{ task_file }}`).
 - Wake reasons: `{{ (wake_reasons | default([])) | list | tojson }}`
 {% if rsi_stage is defined and rsi_stage %}- Stage (`{{ rsi_stage.stage }}` from `{{ rsi_stage.prior_stage }}`): {{ rsi_stage.focus_objective }} | signals=`{{ rsi_stage | tojson }}`
 {% endif %}- Active inner session: `{{ active_inner_session | default(none) or "none" }}` (managed: `{{ (managed_inner_sessions | default([])) | list | tojson }}`, outer `auto_resume_on_quota_reset={{ (auto_resume_on_quota_reset | default(false)) | tojson }}`)
-{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger (`exists={{ (operator_intent_exists | default(false)) | tojson }}`): `{{ operator_intent_path }}`
+{% if inner_launch_defaults is defined and inner_launch_defaults %}- Host-inherited inner launch defaults: `{{ inner_launch_defaults | tojson }}`
+{% endif %}{% if principle_reanchor_paths is defined and principle_reanchor_paths %}- Primary principles & code-style standards (read in full before acting): {% for p in principle_reanchor_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger (`exists={{ (operator_intent_exists | default(false)) | tojson }}`): `{{ operator_intent_path }}`
 {% endif %}{% if decision_ledger_path is defined and decision_ledger_path %}- Decision rationale ledger: `{{ decision_ledger_path }}`
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: `{{ coordinator_transcript_paths | tojson }}`
 {% endif %}{% if stop_conditions is defined and stop_conditions %}- Whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
@@ -28,8 +33,8 @@ Workflow pool:
 {% include "principles/core_principles.j2" %}
 
 Bootstrap rules:
-1. Read `{{ task_file }}`, any `--reference` primary transcripts, `lineage.sqlite3`, `artifacts/`, `shared/` scripts, and active inner sessions under `{{ output_directory }}`.
+1. Read `{{ task_file }}`, full primary principles (`workflows/principles/` and `docs/code-style.md`), any `--reference` primary `shared/{research_corpus.md,target_profile.md,reference_landmarks.json}`, candidate business source files, `lineage.sqlite3`, raw `artifacts/`, and active sessions under `{{ output_directory }}`.
 2. Register `#0` via `{{ create_tool | default("create_workflow_candidate") }}`:
-   - Existing starting workflow (`task-inference`, `task-default`, etc.): register delta-only `#0` (`source_workflow=...`, `status='mature'`), launch or attach the detached inner session on `#0` when compute is idle (passing `--reference` when compatible, `--auto-resume-on-quota-reset` when outer is `true`, and leaving a `20-30m` outer settlement buffer), and observe `#0` until real inner node evidence settles instead of hot-switching `#1` blind at minute 0.
-   - Cold start: allocate `#0` (`parent_exploration_ids=[]`), author `workflow.py`, `prompts/`, and `knowledge_base/`, verify in Bash, and launch the inner run.
-3. Submit via `{{ tool }}` (`observe` to sleep at 0 tokens until the first inner inflection point, or `promote_candidate` to settle a verified cold-start `#0`).{% block extra_bootstrap_instructions %}{% endblock %}
+   - Existing starting workflow (`task-inference`, `task-default`, or explicit directory): register delta-only `#0` (`source_workflow=...`), launch the detached inner Task-layer session inheriting `inner_launch_defaults` with an explicit Task-layer `--workflow` (`#0` `workspace_path`, `task-default`, or `task-inference`; never omit `--workflow`, as bare CLI runs default to `rsi-default`) plus compatible `--reference` and a `20-30m` outer settlement reserve, bind it via `attach_inner_session(target_inner_session=...)`, and observe `#0` until baseline and first-wave primary evidence settle.
+   - Cold start: allocate `#0` (`parent_exploration_ids=[]`), author `workflow.py`, `prompts/`, and `knowledge_base/`, verify with `forersi check --static-only`, launch the inner run with explicit `--workflow`, and bind via `attach_inner_session(target_inner_session=...)`.
+3. State the governing principles you just read (effectiveness/efficiency/cost, direct raw-content inspection, standing on strongest external floors with full training convergence to target, and code/doc standards) and verified raw files explicitly out loud in your visible response and `analysis_summary`, then submit via `{{ tool }}` (`observe` to sleep at 0 tokens until the first macro inflection wave, or `promote_candidate` to settle a verified cold-start `#0`).{% block extra_bootstrap_instructions %}{% endblock %}

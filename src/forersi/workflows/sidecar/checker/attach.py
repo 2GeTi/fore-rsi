@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -54,31 +55,6 @@ FAST_APPROVAL_SECONDS_THRESHOLD = 45.0
 FAST_APPROVAL_DRIFT_STREAK = 3
 
 
-def build_checker_sidecar_submission(
-    parent: TaskPoolWorkflow,
-    revision: TaskRevision,
-) -> TaskSubmission:
-    """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` from `parent`."""
-    parent_sub = revision.task_submission
-    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
-    checker_allocs = [a for a in effective_roles.get("Checker", ()) if a.quota != 0]
-    if not checker_allocs:
-        for fallback_role in ("Explorer", "Supervisor", "Watchdog"):
-            candidates = [a for a in effective_roles.get(fallback_role, ()) if a.quota != 0]
-            if candidates:
-                checker_allocs = [candidates[0].model_copy(update={"quota": 1})]
-                break
-    sidecar_team = parent_sub.agent_team.model_copy(
-        update={"roles": {CheckerAgent.role_name: checker_allocs}}
-    )
-    sidecar_constraints = parent_sub.constraints.model_copy(
-        update={"time_budget": None, "token_budget": None, "cost_budget": None}
-    )
-    return parent_sub.model_copy(
-        update={"agent_team": sidecar_team, "constraints": sidecar_constraints}
-    )
-
-
 class AttachedCheckerSidecar:
     """Mount and drive concurrent cross-family blind `Checker` turns under `<session>/subworkflows/sidecar-checker/`."""
 
@@ -106,6 +82,116 @@ class AttachedCheckerSidecar:
         self.fast_approval_streak = 0
         self.closing = False
 
+    # ------------------------------------------------------------------
+    # Primary public review and shutdown entry points
+    # ------------------------------------------------------------------
+
+    async def review_publication(
+        self,
+        specs: Sequence[PublicationCandidateSpec],
+        *,
+        author: BaseAgent | None = None,
+    ) -> tuple[PublicationCheck, str, str | None]:
+        """Run fresh blind `Checker` verification with isolated checkouts for `#1+` candidates.
+
+        Called by `ExplorerPoolDriver.execute_blind_check_step`. Always removes temporary read-only
+        verification workspaces on exit and wakes `Watchdog` if repeated `<45s` approvals suggest
+        rubber-stamp drift:
+
+            ensure_started() + sync_with_parent()
+                --> provision isolated verification checkout(s) for #1+
+                --> execute_with_failover(acquire cross-family Checker -> verify_publication_batch)
+                --> record_review_duration() --> remove verification checkout(s) in finally
+        """
+        sub_wf = await self.ensure_started()
+        await self.sync_with_parent(self.parent.task.current_task)
+
+        provisioned_dirs: list[Path] = []
+        enriched_specs: list[PublicationCandidateSpec] = []
+        pool = self.parent.exploration_pool
+        try:
+            for spec in specs:
+                verify_ws: Path | None = None
+                if not spec.is_baseline and spec.exploration_id != BASELINE_ID:
+                    item = pool.get(spec.exploration_id)
+                    if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                        self.verification_seq += 1
+                        verify_ws = await asyncio.to_thread(
+                            provision_verification_workspace,
+                            sub_wf.workspaces_directory,
+                            Path(item.code_workspace_path),
+                            sequence_number=self.verification_seq,
+                            exploration_id=spec.exploration_id,
+                        )
+                        if verify_ws is not None:
+                            provisioned_dirs.append(verify_ws)
+                enriched_specs.append(
+                    PublicationCandidateSpec(
+                        exploration_id=spec.exploration_id,
+                        is_baseline=spec.is_baseline,
+                        publish=spec.publish,
+                        is_finish=spec.is_finish,
+                        requested_adopted_conditions=spec.requested_adopted_conditions,
+                        author_claim_headline=spec.author_claim_headline,
+                        verification_workspace=verify_ws,
+                        knowledge_note=spec.knowledge_note,
+                    )
+                )
+
+            t0 = monotonic()
+            checker, check = await self.execute_with_failover(
+                author=author,
+                run_fn=lambda c: c.verify_publication_batch(
+                    enriched_specs,
+                    validate_conclusion_fn=self.validate_conclusion_fn,
+                ),
+            )
+            elapsed_s = round(monotonic() - t0, 3)
+            self.record_review_duration(checker, enriched_specs, check, elapsed_s)
+            return check, checker.get_full_name(), checker.agent_runtime.agent_config.model
+        finally:
+            for verify_dir in provisioned_dirs:
+                with suppress(OSError, subprocess.SubprocessError):
+                    await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
+
+    async def review_reference_adoption(
+        self,
+        explorer: BaseAgent,
+        plan_summary: str,
+    ) -> tuple[bool, str, str, str | None]:
+        """Run a fresh blind `Checker` verification on a `--reference` frontier adoption plan."""
+        await self.sync_with_parent(self.parent.task.current_task)
+        checker, decision = await self.execute_with_failover(
+            author=explorer,
+            run_fn=lambda c: c.verify_reference_adoption(plan_summary),
+        )
+        return (
+            decision.approved,
+            decision.reason,
+            checker.get_full_name(),
+            checker.agent_runtime.agent_config.model,
+        )
+
+    async def close(self) -> None:
+        """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
+        self.closing = True
+        sub_wf = self.subworkflow
+        if sub_wf is not None:
+            sub_wf.attached_close_event.set()
+            sub_wf.request_operator_stop("Parent session closing")
+        if self.runner_task is not None and not self.runner_task.done():
+            with suppress(TimeoutError, asyncio.CancelledError, OSError, RuntimeError):
+                await asyncio.wait_for(self.runner_task, timeout=10.0)
+            if not self.runner_task.done():
+                self.runner_task.cancel()
+                await asyncio.gather(self.runner_task, return_exceptions=True)
+        self.runner_task = None
+        self.subworkflow = None
+
+    # ------------------------------------------------------------------
+    # Read-only prompt root resolution
+    # ------------------------------------------------------------------
+
     def resolve_parent_prompts(self) -> tuple[Path, ...]:
         """Resolve active parent/overlay prompt roots."""
         raw = (
@@ -114,6 +200,10 @@ class AttachedCheckerSidecar:
             else self.parent.prompts_dirs
         )
         return tuple(Path(p).resolve() for p in raw)
+
+    # ------------------------------------------------------------------
+    # Sidecar startup, parent sync, cross-family leasing, and telemetry
+    # ------------------------------------------------------------------
 
     async def ensure_started(self) -> SidecarCheckerWorkflow:
         """Lazily start `<session>/subworkflows/sidecar-checker/` on first verification demand."""
@@ -156,12 +246,16 @@ class AttachedCheckerSidecar:
                     configure_workflow=configure,
                 )
             )
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 30.0
             while True:
                 if self.subworkflow is not None and self.subworkflow.attached_ready.is_set():
                     break
                 if self.runner_task.done():
                     self.runner_task.result()
                     raise RuntimeError("`sidecar-checker` exited before becoming ready.")
+                if loop.time() >= deadline:
+                    raise TimeoutError("Timed out waiting for `sidecar-checker` startup.")
                 await asyncio.sleep(0.02)
 
             assert self.subworkflow is not None
@@ -313,82 +407,6 @@ class AttachedCheckerSidecar:
             finally:
                 await self.release_checker(checker)
 
-    async def review_reference_adoption(
-        self,
-        explorer: BaseAgent,
-        plan_summary: str,
-    ) -> tuple[bool, str, str, str | None]:
-        """Run a fresh blind `Checker` verification on a `--reference` frontier adoption plan."""
-        await self.sync_with_parent(self.parent.task.current_task)
-        checker, decision = await self.execute_with_failover(
-            author=explorer,
-            run_fn=lambda c: c.verify_reference_adoption(plan_summary),
-        )
-        return (
-            decision.approved,
-            decision.reason,
-            checker.get_full_name(),
-            checker.agent_runtime.agent_config.model,
-        )
-
-    async def review_publication(
-        self,
-        specs: Sequence[PublicationCandidateSpec],
-        *,
-        author: BaseAgent | None = None,
-    ) -> tuple[PublicationCheck, str, str | None]:
-        """Run fresh blind `Checker` verification with isolated checkouts for `#1+` candidates."""
-        sub_wf = await self.ensure_started()
-        await self.sync_with_parent(self.parent.task.current_task)
-
-        provisioned_dirs: list[Path] = []
-        enriched_specs: list[PublicationCandidateSpec] = []
-        pool = self.parent.exploration_pool
-        try:
-            for spec in specs:
-                verify_ws: Path | None = None
-                if not spec.is_baseline and spec.exploration_id != BASELINE_ID:
-                    item = pool.get(spec.exploration_id)
-                    if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                        self.verification_seq += 1
-                        verify_ws = await asyncio.to_thread(
-                            provision_verification_workspace,
-                            sub_wf.workspaces_directory,
-                            Path(item.code_workspace_path),
-                            sequence_number=self.verification_seq,
-                            exploration_id=spec.exploration_id,
-                        )
-                        if verify_ws is not None:
-                            provisioned_dirs.append(verify_ws)
-                enriched_specs.append(
-                    PublicationCandidateSpec(
-                        exploration_id=spec.exploration_id,
-                        is_baseline=spec.is_baseline,
-                        publish=spec.publish,
-                        is_finish=spec.is_finish,
-                        requested_adopted_conditions=spec.requested_adopted_conditions,
-                        author_claim_headline=spec.author_claim_headline,
-                        verification_workspace=verify_ws,
-                        knowledge_note=spec.knowledge_note,
-                    )
-                )
-
-            t0 = monotonic()
-            checker, check = await self.execute_with_failover(
-                author=author,
-                run_fn=lambda c: c.verify_publication_batch(
-                    enriched_specs,
-                    validate_conclusion_fn=self.validate_conclusion_fn,
-                ),
-            )
-            elapsed_s = round(monotonic() - t0, 3)
-            self.record_review_duration(checker, enriched_specs, check, elapsed_s)
-            return check, checker.get_full_name(), checker.agent_runtime.agent_config.model
-        finally:
-            for verify_dir in provisioned_dirs:
-                with suppress(Exception):
-                    await asyncio.to_thread(remove_provisioned_workspace, verify_dir)
-
     def record_review_duration(
         self,
         checker: CheckerAgent,
@@ -430,18 +448,27 @@ class AttachedCheckerSidecar:
             else:
                 self.fast_approval_streak = 0
 
-    async def close(self) -> None:
-        """Shut down the resident `SidecarCheckerWorkflow` cleanly when parent exits."""
-        self.closing = True
-        sub_wf = self.subworkflow
-        if sub_wf is not None:
-            sub_wf.attached_close_event.set()
-            sub_wf.request_operator_stop("Parent session closing")
-        if self.runner_task is not None and not self.runner_task.done():
-            with suppress(Exception):
-                await asyncio.wait_for(self.runner_task, timeout=10.0)
-            if not self.runner_task.done():
-                self.runner_task.cancel()
-                await asyncio.gather(self.runner_task, return_exceptions=True)
-        self.runner_task = None
-        self.subworkflow = None
+
+def build_checker_sidecar_submission(
+    parent: TaskPoolWorkflow,
+    revision: TaskRevision,
+) -> TaskSubmission:
+    """Derive a budget-neutral `TaskSubmission` for `SidecarCheckerWorkflow` from `parent`."""
+    parent_sub = revision.task_submission
+    effective_roles = parent.effective_team_roles(parent_sub.agent_team.roles)
+    checker_allocs = [a for a in effective_roles.get("Checker", ()) if a.quota != 0]
+    if not checker_allocs:
+        for fallback_role in ("Explorer", "Supervisor", "Watchdog"):
+            candidates = [a for a in effective_roles.get(fallback_role, ()) if a.quota != 0]
+            if candidates:
+                checker_allocs = [candidates[0].model_copy(update={"quota": 1})]
+                break
+    sidecar_team = parent_sub.agent_team.model_copy(
+        update={"roles": {CheckerAgent.role_name: checker_allocs}}
+    )
+    sidecar_constraints = parent_sub.constraints.model_copy(
+        update={"time_budget": None, "token_budget": None, "cost_budget": None}
+    )
+    return parent_sub.model_copy(
+        update={"agent_team": sidecar_team, "constraints": sidecar_constraints}
+    )

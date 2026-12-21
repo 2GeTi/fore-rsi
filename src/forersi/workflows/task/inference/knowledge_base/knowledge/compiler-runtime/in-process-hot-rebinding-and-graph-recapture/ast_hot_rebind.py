@@ -172,6 +172,7 @@ class HotRebindTransaction:
             needs_triton_clear = is_triton_jit_function(old_val) or is_triton_jit_function(new_val)
 
             def restore_module_symbol(
+                *,
                 target_mod: ModuleType = mod,
                 attr_name: str = name,
                 previous: Any = old_val,
@@ -216,6 +217,7 @@ class HotRebindTransaction:
             touched = True
 
             def restore_class_attr(
+                *,
                 target_cls: type[Any] = old_cls,
                 key: str = attr_name,
                 existed: bool = had_attr,

@@ -8,19 +8,24 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO
 
 __all__ = [
+    "append_unique_lines",
+    "is_link_or_junction",
+    "link_directory",
     "prune_covered_directories",
+    "read_unique_lines",
     "remove_directory_tree",
     "replace_path",
     "resolve_project_path",
     "stage_runtime_asset",
     "try_lock_file_nonblocking",
+    "unlink_link_or_junction",
     "unlock_file",
     "write_private_bytes",
     "write_private_text",
@@ -141,6 +146,80 @@ def write_private_bytes(path: Path, data: bytes) -> None:
         if temporary_path is not None:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
+
+
+def read_unique_lines(path: Path) -> list[str]:
+    """Return stripped non-empty lines from UTF-8 `path` in first-seen order, or `[]` if absent."""
+    if not path.is_file():
+        return []
+    seen: list[str] = []
+    with suppress(OSError):
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            cleaned = raw_line.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+    return seen
+
+
+def append_unique_lines(path: Path, values: Iterable[str]) -> bool:
+    """Atomically append any new stripped non-empty `values` into `path`, returning `True` if changed."""
+    existing = read_unique_lines(path)
+    changed = False
+    for raw_value in values:
+        cleaned = raw_value.strip()
+        if cleaned and cleaned not in existing:
+            existing.append(cleaned)
+            changed = True
+    if changed:
+        write_private_text(path, "\n".join(existing) + "\n")
+    return changed
+
+
+def is_link_or_junction(path: Path) -> bool:
+    """Return whether `path` is a symbolic link or Windows directory junction."""
+    if path.is_symlink():
+        return True
+    checker = getattr(path, "is_junction", None)
+    return bool(callable(checker) and checker())
+
+
+def unlink_link_or_junction(path: Path) -> None:
+    """Remove a directory symlink or Windows junction `path` without descending into its target."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        with suppress(OSError):
+            os.rmdir(path)
+
+
+def link_directory(
+    link_path: Path,
+    target_dir: Path,
+    *,
+    replace_stale: bool = False,
+) -> None:
+    """Create directory symlink `link_path -> target_dir`, falling back to a Windows junction on `1314`."""
+    resolved_target = target_dir.resolve()
+    if is_link_or_junction(link_path):
+        with suppress(OSError):
+            if link_path.resolve() == resolved_target:
+                return
+        if replace_stale:
+            unlink_link_or_junction(link_path)
+    if replace_stale and link_path.exists():
+        return
+    try:
+        link_path.symlink_to(resolved_target, target_is_directory=True)
+    except FileExistsError:
+        if not is_link_or_junction(link_path) or link_path.resolve() != resolved_target:
+            raise
+    except OSError as error:
+        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+            raise
+        import _winapi
+
+        if not is_link_or_junction(link_path) and not link_path.exists():
+            _winapi.CreateJunction(str(resolved_target), str(link_path))
 
 
 def stage_runtime_asset(source: Path, namespace: str) -> Path:

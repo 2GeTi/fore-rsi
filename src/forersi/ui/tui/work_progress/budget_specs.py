@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, cast
 
@@ -15,6 +15,7 @@ from forersi.agent_runtimes.quota_monitor import AccountQuota
 from forersi.config import AgentHarness, ReasoningEffort
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.exploration_pool import format_seconds
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 from .detail_widgets import display_cell_len
 from .i18n import display_harness_badge
@@ -23,6 +24,10 @@ __all__ = [
     "ALL_HARNESS_KEYS",
     "DEFAULT_HARNESS_MODELS",
     "LEAD_REVIEW_ROLES",
+    "adjust_allocations_concurrency",
+    "append_standby_harness_spec",
+    "build_agy_hybrid_role_spec",
+    "build_backend_preset_role_spec",
     "count_active_role_slots",
     "format_account_quota",
     "format_allocation_spec",
@@ -32,6 +37,8 @@ __all__ = [
     "parse_role_allocations_spec",
     "parse_token_input",
     "parse_usd_input",
+    "prune_zero_quota_allocations",
+    "resolve_migrated_entry_harness_updates",
 ]
 
 ALL_HARNESS_KEYS: tuple[str, ...] = ("antigravity", "codex", "claude", "pi")
@@ -127,6 +134,128 @@ def count_active_role_slots(allocations: Sequence[AgentAllocation]) -> str:
             return "∞"
         total_slots += max(0, int(allocation.quota))
     return str(total_slots)
+
+
+def adjust_allocations_concurrency(
+    allocations: Sequence[AgentAllocation],
+    delta: int,
+) -> list[AgentAllocation] | None:
+    """Increment or decrement total active concurrency across `allocations` (`min = 1`)."""
+    if any(allocation.quota == "unlimited" for allocation in allocations):
+        return None
+    updated = list(allocations)
+    active_indices = [
+        index for index, allocation in enumerate(updated) if int(allocation.quota) > 0
+    ]
+    total_active = sum(int(updated[index].quota) for index in active_indices)
+    if delta < 0 and total_active <= 1:
+        return None
+    target_index = active_indices[-1] if active_indices else 0
+    next_quota = max(0, int(updated[target_index].quota) + delta)
+    if next_quota == 0 and len(active_indices) <= 1:
+        next_quota = 1
+    updated[target_index] = updated[target_index].model_copy(update={"quota": next_quota})
+    return updated
+
+
+def prune_zero_quota_allocations(
+    allocations: Sequence[AgentAllocation],
+) -> list[AgentAllocation]:
+    """Drop `x 0` standby entries from `allocations`, preserving at least one `x 1` active slot."""
+    kept = [allocation for allocation in allocations if allocation.quota != 0]
+    if not kept and allocations:
+        return [allocations[0].model_copy(update={"quota": 1})]
+    return kept
+
+
+def build_agy_hybrid_role_spec(
+    role_name: str,
+    current_allocations: Sequence[AgentAllocation],
+) -> tuple[str, str]:
+    """Build `(spec_text, slot_count_label)` for `1 Carbon@medium + (N-1) Neon@high` hybrid `agy`."""
+    total_slots = max(
+        1,
+        sum(
+            1 if allocation.quota == "unlimited" else max(0, int(allocation.quota))
+            for allocation in current_allocations
+        ),
+    )
+    lowered_role = role_name.strip().lower()
+    if lowered_role == "explorer" and total_slots >= 2:
+        spec = f"agy/gemini-4-carbon@medium x 1, agy/gemini-4-neon@high x {total_slots - 1}"
+    elif lowered_role in ("supervisor", "maintainer"):
+        spec = f"agy/gemini-4-carbon@medium x {total_slots}"
+    else:
+        spec = f"agy/gemini-4-neon@high x {total_slots}"
+    return spec, str(total_slots)
+
+
+def build_backend_preset_role_spec(
+    role_name: str,
+    current_allocations: Sequence[AgentAllocation],
+    *,
+    harness_alias: str,
+    lead_model: str,
+    pool_model: str,
+    lead_effort: str | None = None,
+) -> tuple[str, str]:
+    """Build `(spec_text, slot_count_label)` rebinding `role_name` onto `harness_alias`."""
+    canonical_harness = normalize_budget_harness_key(harness_alias)
+    badge = display_harness_badge(canonical_harness)
+    total_quota: int | str = 0
+    effort = current_allocations[0].effort if current_allocations else "high"
+    for allocation in current_allocations:
+        if allocation.quota == "unlimited":
+            total_quota = "unlimited"
+            break
+        total_quota = int(total_quota) + int(allocation.quota)
+    quota_label = "∞" if total_quota == "unlimited" else str(max(1, int(total_quota)))
+    is_lead = role_name.strip().lower() in LEAD_REVIEW_ROLES
+    chosen_model = lead_model if is_lead else pool_model
+    chosen_effort = lead_effort if (is_lead and lead_effort) else effort
+    return f"{badge}/{chosen_model}@{chosen_effort} x {quota_label}", quota_label
+
+
+def append_standby_harness_spec(raw_spec: str, harness_alias: str) -> str:
+    """Append an `x 0` standby failover slot for `harness_alias` if not already present."""
+    canonical_harness = normalize_budget_harness_key(harness_alias)
+    model_name = DEFAULT_HARNESS_MODELS.get(canonical_harness, "gpt-5.4")
+    badge = display_harness_badge(canonical_harness)
+    if f"{badge}/" in raw_spec:
+        return raw_spec
+    standby_spec = f"{badge}/{model_name}@high x 0"
+    existing = raw_spec.strip()
+    return f"{existing}, {standby_spec}" if existing else standby_spec
+
+
+def resolve_migrated_entry_harness_updates(
+    new_roles: Mapping[str, list[AgentAllocation]],
+    *,
+    default_harness: str,
+    is_running: bool,
+) -> dict[str, object]:
+    """Return `harness`/`entry_model` record updates when a stopped session migrated backends."""
+    if is_running:
+        return {}
+    active_pairs = [
+        (
+            canonical_harness_name(allocation.harness or default_harness),
+            allocation.model,
+        )
+        for allocations in new_roles.values()
+        for allocation in allocations
+        if allocation.quota != 0
+    ]
+    if not active_pairs:
+        return {}
+    current_canonical = canonical_harness_name(default_harness)
+    if any(harness_name == current_canonical for harness_name, _ in active_pairs):
+        return {}
+    next_canonical, next_model = active_pairs[0]
+    return {
+        "harness": "agy" if next_canonical == "antigravity" else next_canonical,
+        "entry_model": next_model,
+    }
 
 
 def parse_duration_input(raw: str) -> float | None:

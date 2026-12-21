@@ -58,7 +58,12 @@ def enrich_animated_svg(
     peak_pt: tuple[float, float] | None,
     callout_delays: Mapping[str, float] | None = None,
 ) -> bytes:
-    """Inject scoped CSS + SMIL frontier animations, photonic comet, and peak radar rings into `raw_svg`."""
+    """Inject scoped CSS + SMIL frontier animations, photonic comet, and peak radar rings into `raw_svg`.
+
+    Called outside `CHART_RENDER_LOCK` by `progress_charts.finalize_kinetic_bundle`. Returns UTF-8
+    SVG bytes with `prefers-reduced-motion: reduce` fallback and scoped `<defs>` IDs so multiple
+    inline SVGs never collide on one page.
+    """
     uid = hashlib.blake2s(scope_key.encode("utf-8"), digest_size=4).hexdigest()
     vb_match = SVG_VIEWBOX_RE.search(raw_svg)
     width_pt = float(vb_match.group(1)) if vb_match else 619.2
@@ -79,12 +84,11 @@ def enrich_animated_svg(
             count=1,
         )
 
-    callout_css_rules: list[str] = []
-    for gid, delay_s in (callout_delays or {}).items():
-        callout_css_rules.append(
-            f"#{gid} {{ opacity: 0; animation: forersiCallout-{uid} 0.52s "
-            f"cubic-bezier(0.22, 1, 0.36, 1) {delay_s:.3f}s forwards; }}"
-        )
+    callout_css_rules = [
+        f"#{gid} {{ opacity: 0; animation: forersiCallout-{uid} 0.52s "
+        f"cubic-bezier(0.22, 1, 0.36, 1) {delay_s:.3f}s forwards; }}"
+        for gid, delay_s in (callout_delays or {}).items()
+    ]
 
     style_and_defs = f"""  <style type="text/css">
     @keyframes forersiDraw-{uid} {{
@@ -193,7 +197,7 @@ def enrich_animated_svg(
         if svg_open_end != -1:
             svg = svg[: svg_open_end + 1] + "\n" + style_and_defs + svg[svg_open_end + 1 :]
 
-    # Clip dynamic data groups cleanly with the animated left-to-right sweep curtain.
+    # Stage: clip dynamic data groups cleanly with the animated left-to-right sweep curtain.
     target_gids = [*DYNAMIC_LAYER_GIDS, *(callout_delays or {}).keys()]
     for gid in target_gids:
         svg = re.sub(
@@ -247,8 +251,9 @@ def encode_animated_apng(
 ) -> bytes:
     """Synthesize a 240-DPI Animated PNG (APNG) with full `IDAT` static fallback and delta frames.
 
-    `rgba_final` is stored as the non-`fcTL` default `IDAT` image (`default_image=True`) so static
-    PNG decoders and terminal Kitty image overlays display the complete final figure immediately,
+    Called outside `CHART_RENDER_LOCK` by `progress_charts.finalize_kinetic_bundle`. Stores
+    `rgba_final` as the non-`fcTL` default `IDAT` image (`default_image=True`) so static PNG
+    decoders and terminal Kitty image overlays display the complete final figure immediately,
     while APNG viewers play the progressive sweep, photonic comet, and peak radar pulse loop.
     """
     poster_im = Image.fromarray(rgba_final, "RGBA")
@@ -261,10 +266,11 @@ def encode_animated_apng(
     ry1 = max(ry0 + 1, min(height, ry1))
 
     arc_pts, cumulative_s, total_len = build_polyline_arclength(frontier_img_pts)
+    arc_xs = [pt[0] for pt in arc_pts]
     frames: list[Image.Image] = []
-    durations_ms: list[int] = [0]  # Duration slot 0 corresponds to `default_image=True` poster.
+    durations_ms: list[int] = [0]
 
-    # Phase 1: Eased left-to-right frontier sweep with feathered edge and leading photonic spark.
+    # Stage 1: eased left-to-right frontier sweep with feathered edge and leading photonic spark.
     sweep_steps = 6
     feather_px = 28
     ramp_u16 = (
@@ -295,13 +301,18 @@ def encode_animated_apng(
             )
             frame_im.paste(Image.fromarray(blended, "RGBA"), (blend_start, ry0))
 
-        comet_pt, trail_pts = sample_frontier_at_x(arc_pts, float(x_cut))
+        comet_pt, trail_pts = sample_polyline_at_progress(
+            arc_pts,
+            arc_xs,
+            float(x_cut),
+            trail_px=64.0,
+        )
         if comet_pt is not None:
             draw_photonic_comet(frame_im, comet_pt, trail_pts=trail_pts, scale=1.0)
         frames.append(frame_im)
         durations_ms.append(105)
 
-    # Phase 2: Complete readable chart with dual expanding radar pulses on Peak & gliding comet.
+    # Stage 2: complete readable chart with dual expanding radar pulses on Peak & gliding comet.
     pulse_steps = 4
     for p_idx in range(pulse_steps):
         u = p_idx / max(1, pulse_steps - 1)
@@ -323,13 +334,18 @@ def encode_animated_apng(
                     )
         if total_len > 4.0:
             comet_s = total_len * (0.12 + 0.88 * u)
-            c_pt, c_trail = sample_frontier_at_arclength(arc_pts, cumulative_s, comet_s)
+            c_pt, c_trail = sample_polyline_at_progress(
+                arc_pts,
+                cumulative_s,
+                comet_s,
+                trail_px=68.0,
+            )
             if c_pt is not None:
                 draw_photonic_comet(frame_im, c_pt, trail_pts=c_trail, scale=0.88)
         frames.append(frame_im)
         durations_ms.append(210)
 
-    # Phase 3: Crisp full-chart showcase hold before looping.
+    # Stage 3: crisp full-chart showcase hold before looping.
     frames.append(poster_im)
     durations_ms.append(1450)
 
@@ -359,9 +375,7 @@ def build_polyline_arclength(
         if not (math.isfinite(fx) and math.isfinite(fy)):
             continue
         if cleaned:
-            dx = fx - cleaned[-1][0]
-            dy = fy - cleaned[-1][1]
-            seg = math.hypot(dx, dy)
+            seg = math.hypot(fx - cleaned[-1][0], fy - cleaned[-1][1])
             if seg < 0.25:
                 continue
             total += seg
@@ -370,64 +384,31 @@ def build_polyline_arclength(
     return cleaned, cum, total
 
 
-def sample_frontier_at_x(
+def sample_polyline_at_progress(
     pts: Sequence[tuple[float, float]],
-    x_target: float,
+    progress_coords: Sequence[float],
+    target: float,
     *,
-    trail_px: float = 64.0,
+    trail_px: float,
 ) -> tuple[tuple[float, float] | None, list[tuple[float, float]]]:
-    """Interpolate the frontier polyline at horizontal scan position `x_target` plus trailing tail."""
+    """Interpolate `(x, y)` and a trailing tail segment where `progress_coords` reaches `target`."""
     if not pts:
         return None, []
-    if len(pts) == 1 or x_target <= pts[0][0]:
+    if len(pts) == 1 or target <= progress_coords[0]:
         return pts[0], [pts[0]]
 
-    head: tuple[float, float] = pts[-1]
-    prefix: list[tuple[float, float]] = [pts[0]]
-    for idx in range(1, len(pts)):
-        x0, y0 = pts[idx - 1]
-        x1, y1 = pts[idx]
-        if x1 < x_target - 1e-6:
-            prefix.append((x1, y1))
-            continue
-        dx = x1 - x0
-        t = ((x_target - x0) / dx) if abs(dx) > 1e-6 else 1.0
-        t = max(0.0, min(1.0, t))
-        head = (x0 + t * dx, y0 + t * (y1 - y0))
-        prefix.append(head)
-        break
-    else:
-        head = pts[-1]
-
-    return head, trim_trailing_polyline(prefix, trail_px)
-
-
-def sample_frontier_at_arclength(
-    pts: Sequence[tuple[float, float]],
-    cumulative_s: Sequence[float],
-    s_target: float,
-    *,
-    trail_px: float = 68.0,
-) -> tuple[tuple[float, float] | None, list[tuple[float, float]]]:
-    """Interpolate `(x, y)` and a trailing tail segment at arc-length `s_target` along `pts`."""
-    if not pts:
-        return None, []
-    if len(pts) == 1 or s_target <= 0.0:
-        return pts[0], [pts[0]]
-
-    prefix: list[tuple[float, float]] = [pts[0]]
     head = pts[-1]
+    prefix: list[tuple[float, float]] = [pts[0]]
     for idx in range(1, len(pts)):
-        s0 = cumulative_s[idx - 1]
-        s1 = cumulative_s[idx]
+        p0 = progress_coords[idx - 1]
+        p1 = progress_coords[idx]
         x0, y0 = pts[idx - 1]
         x1, y1 = pts[idx]
-        if s1 < s_target - 1e-6:
+        if p1 < target - 1e-6:
             prefix.append((x1, y1))
             continue
-        ds = s1 - s0
-        t = ((s_target - s0) / ds) if ds > 1e-6 else 1.0
-        t = max(0.0, min(1.0, t))
+        dp = p1 - p0
+        t = max(0.0, min(1.0, ((target - p0) / dp) if abs(dp) > 1e-6 else 1.0))
         head = (x0 + t * (x1 - x0), y0 + t * (y1 - y0))
         prefix.append(head)
         break

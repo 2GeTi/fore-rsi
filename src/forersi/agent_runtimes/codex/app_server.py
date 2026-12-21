@@ -290,7 +290,12 @@ class CodexAppServer:
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
         if self.writable_roots:
-            overrides["sandbox_workspace_write"] = {"writable_roots": list(self.writable_roots)}
+            native_sandbox_write = native.get("sandbox_workspace_write")
+            workspace_write = (
+                dict(native_sandbox_write) if isinstance(native_sandbox_write, dict) else {}
+            )
+            workspace_write["writable_roots"] = list(self.writable_roots)
+            overrides["sandbox_workspace_write"] = workspace_write
         if effort is not None:
             overrides["model_reasoning_effort"] = effort
         if thread_id is not None:
@@ -865,40 +870,6 @@ class CodexAppServer:
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
 
 
-def resolve_codex_context_window(
-    native: dict[str, Any],
-    codex_home: Path,
-    active_model: str | None,
-    *,
-    target: int,
-) -> int | None:
-    """Resolve `min(target, max_capacity)` for `active_model` across Codex catalogs and defaults."""
-    if catalog_setting := native.get("model_catalog_json"):
-        catalog_path = Path(str(catalog_setting)).expanduser()
-        if not catalog_path.is_absolute():
-            catalog_path = codex_home / catalog_path
-        return catalog_context_window(catalog_path, active_model, target=target)
-
-    providers = native.get("model_providers")
-    provider_name = native.get("model_provider")
-    provider_config = (
-        providers.get(provider_name) if isinstance(providers, dict) and provider_name else None
-    ) or {}
-    uses_openai_catalog = (
-        provider_name in (None, "openai", "openai-http")
-        and isinstance(provider_config, dict)
-        and not provider_config.get("base_url")
-        and not provider_config.get("model_catalog_url")
-    )
-    if uses_openai_catalog:
-        cached = catalog_context_window(
-            codex_home / "models_cache.json", active_model, target=target
-        )
-        if cached is not None:
-            return cached
-    return resolve_model_context_window(active_model, target=target)
-
-
 def resolve_codex_auto_compact_tokens(
     native: dict[str, Any],
     codex_home: Path,
@@ -936,6 +907,40 @@ def resolve_codex_auto_compact_tokens(
         else auto_compact_percent
     )
     return max(1, window * pct // 100)
+
+
+def resolve_codex_context_window(
+    native: dict[str, Any],
+    codex_home: Path,
+    active_model: str | None,
+    *,
+    target: int,
+) -> int | None:
+    """Resolve `min(target, max_capacity)` for `active_model` across Codex catalogs and defaults."""
+    if catalog_setting := native.get("model_catalog_json"):
+        catalog_path = Path(str(catalog_setting)).expanduser()
+        if not catalog_path.is_absolute():
+            catalog_path = codex_home / catalog_path
+        return catalog_context_window(catalog_path, active_model, target=target)
+
+    providers = native.get("model_providers")
+    provider_name = native.get("model_provider")
+    provider_config = (
+        providers.get(provider_name) if isinstance(providers, dict) and provider_name else None
+    ) or {}
+    uses_openai_catalog = (
+        provider_name in (None, "openai", "openai-http")
+        and isinstance(provider_config, dict)
+        and not provider_config.get("base_url")
+        and not provider_config.get("model_catalog_url")
+    )
+    if uses_openai_catalog:
+        cached = catalog_context_window(
+            codex_home / "models_cache.json", active_model, target=target
+        )
+        if cached is not None:
+            return cached
+    return resolve_model_context_window(active_model, target=target)
 
 
 def catalog_context_window(

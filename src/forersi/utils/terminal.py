@@ -35,6 +35,7 @@ __all__ = [
     "terminal_command",
     "terminal_executable",
     "terminal_session_snapshot",
+    "terminal_socket_path",
 ]
 
 MAX_IDLE_RPC_CONNECTIONS = 8
@@ -434,6 +435,11 @@ def terminal_executable() -> Path:
     )
 
 
+def terminal_socket_path(session: str) -> Path:
+    """Return the local JSON control socket path (`herdr.sock`) for `session`."""
+    return user_state_dir() / "sessions" / session / "herdr.sock"
+
+
 async def close_terminal_rpc_session(session: str) -> None:
     """Close and evict any pooled persistent RPC sockets cached for `session`."""
     loop = asyncio.get_running_loop()
@@ -476,11 +482,6 @@ def clip_dormant_text_for_argv(
         used_chars += addition
     selected_tail.reverse()
     return "\n".join([*header_lines, *selected_tail]) + "\n"
-
-
-def terminal_socket_path(session: str) -> Path:
-    """Return the local JSON control socket path (`herdr.sock`) for `session`."""
-    return user_state_dir() / "sessions" / session / "herdr.sock"
 
 
 async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnection:

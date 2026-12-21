@@ -36,73 +36,11 @@ class TurnActiveWorkTracker:
     bound_ids: tuple[str, ...] = ()
     step_unsynced_credited_by_node: dict[str, float] = field(default_factory=dict)
 
-    def has_unbound_segments(self) -> bool:
-        """Return whether this scope currently holds unattributed pre-binding segments."""
-        return bool(self.unbound_segments)
-
-    def record_companion_unbound_segments(
-        self,
-        segments: Sequence[tuple[float, float]],
-    ) -> None:
-        """Adopt pre-binding active turn intervals from a companion challenge turn into this cycle."""
-        for raw_start, raw_end in segments:
-            segment_start = float(raw_start)
-            segment_end = float(raw_end)
-            if segment_end <= segment_start:
-                continue
-            self.unbound_segments.append((segment_start, segment_end))
-            if (
-                self.first_unbound_started_clock is None
-                or segment_start < self.first_unbound_started_clock
-            ):
-                self.first_unbound_started_clock = segment_start
-
     def drain_unsynced_credits(self) -> dict[str, float]:
         """Return and clear accumulated unsynced per-node credits when the outermost scope exits."""
         snapshot = dict(self.step_unsynced_credited_by_node)
         self.step_unsynced_credited_by_node.clear()
         return snapshot
-
-    def inflight_seconds_by_node(self, now_clock: float) -> dict[str, float]:
-        """Return per-node active seconds accumulated or currently open in an active attempt."""
-        if not self.attempt_active:
-            return {}
-        inflight: dict[str, float] = {
-            node_id: float(seconds)
-            for node_id, seconds in self.step_unsynced_credited_by_node.items()
-            if node_id and seconds > 0.0
-        }
-        if len(self.bound_ids) == 1:
-            bound_id = self.bound_ids[0]
-            open_seconds = max(0.0, float(now_clock) - self.span_started_clock)
-            if bound_id and open_seconds > 0.0:
-                inflight[bound_id] = inflight.get(bound_id, 0.0) + open_seconds
-        elif len(self.bound_ids) > 1:
-            share_seconds = max(0.0, float(now_clock) - self.segment_started_clock) / len(
-                self.bound_ids
-            )
-            if share_seconds > 0.0:
-                for bound_id in self.bound_ids:
-                    inflight[bound_id] = inflight.get(bound_id, 0.0) + share_seconds
-        return inflight
-
-    def has_pending_work_for_node(
-        self,
-        candidate_id: str,
-        *,
-        already_deducted: float = 0.0,
-    ) -> bool:
-        """Return whether this scope holds open, unbound, or un-deducted work affecting `candidate_id`."""
-        if self.unbound_segments:
-            return True
-        if not self.attempt_active:
-            return False
-        return (
-            not self.bound_ids
-            or candidate_id in self.bound_ids
-            or (self.step_unsynced_credited_by_node.get(candidate_id, 0.0) - already_deducted)
-            > 1e-6
-        )
 
     def flush_unbound_segments(
         self,
