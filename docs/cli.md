@@ -139,8 +139,8 @@ Non-session management subcommands write diagnostic logs to standard error. Work
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero violations |
-| `1` | Cancelled login, failed `forersi check` verification, or runtime workflow error |
+| `0` | Clean command completion, `--help`, `--version`, or `forersi check` with zero violations and no `BROKEN` trajectory in the Layer 2 walkthrough |
+| `1` | Cancelled login, failed `forersi check` verification (a Layer 1 violation, a `BROKEN` trajectory, or an unreadable Layer 2 verdict table), or runtime workflow error |
 | `2` | Invalid CLI syntax, rejected flag combination, or invalid session target |
 | `128 + signal` | Process terminated by OS signal: `129` (`SIGHUP`), `130` (`SIGINT` / `Ctrl+C`), or `143` (`SIGTERM`) |
 

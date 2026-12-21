@@ -23,12 +23,17 @@ from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationPool,
+    compute_settled_since_primary_advance,
+    is_zero_hardware_local_retirement,
+    measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.quota_recovery import effective_quota_auto_resume_enabled
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_monitor import (
     SessionSnapshot,
     build_monitored_session_context,
+    count_settled_candidates_behind_external_reference,
+    read_active_explorer_slot_count,
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.state_graph import StateGraph, StepSpec
@@ -63,7 +68,7 @@ from forersi.workflow_runtimes.working_register import (
 from forersi.workflows.principles import resolve_principle_paths
 from forersi.workflows.rsi.change_ledger import compute_directory_overlay_ledger
 
-from .checkpoint import FirstLapHypothesis
+from .checkpoint import MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
 from .tools import (
     CheckerAgent,
     EvidenceAndDynamicsReview,
@@ -874,7 +879,7 @@ def read_inner_kick_counts(inner_dir: Path | None) -> dict[str, int]:
 
 
 def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
-    """Return the count of settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
+    """Return the count of hardware-settled (`mature`, `retired`, `rejected`) non-`#0` nodes in `inner_dir`."""
     if (
         inner_dir is None
         or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
@@ -885,7 +890,9 @@ def read_settled_non_baseline_count(inner_dir: Path | None) -> int:
             1
             for item in ExplorationPool(inner_dir, read_only=True).list()
             if item.exploration_id != BASELINE_ID
+            and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
+            and not is_zero_hardware_local_retirement(item)
         )
     return 0
 
@@ -926,71 +933,8 @@ def has_settled_node_on_active_overlay(
     return False
 
 
-def read_normalized_inner_landmarks(inner_dir: Path) -> list[tuple[str, str, str, float]]:
-    """Return `(condition, metric, label, value)` external landmarks from task state or `shared/reference_landmarks.json`."""
-    normalized: list[tuple[str, str, str, float]] = []
-    raw_landmarks: Sequence[object] = read_reference_landmarks(inner_dir)
-    for raw_lm in raw_landmarks:
-        if isinstance(raw_lm, tuple) and len(raw_lm) == 4:
-            raw_cond, raw_metric, raw_label, raw_val = raw_lm
-        else:
-            raw_cond = getattr(raw_lm, "condition", None)
-            raw_metric = getattr(raw_lm, "metric", None)
-            raw_label = getattr(raw_lm, "label", None)
-            raw_val = getattr(raw_lm, "value", None)
-        if (
-            isinstance(raw_cond, str)
-            and raw_cond.strip()
-            and isinstance(raw_metric, str)
-            and raw_metric.strip()
-            and isinstance(raw_label, str)
-            and raw_label.strip()
-            and isinstance(raw_val, int | float)
-            and not isinstance(raw_val, bool)
-        ):
-            normalized.append(
-                (raw_cond.strip(), raw_metric.strip(), raw_label.strip(), float(raw_val))
-            )
-    if normalized:
-        return normalized
-
-    landmarks_file = inner_dir / "shared" / "reference_landmarks.json"
-    if not landmarks_file.is_file():
-        return normalized
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        payload = json.loads(landmarks_file.read_text(encoding="utf-8"))
-        entries: object = payload.get("landmarks") if isinstance(payload, Mapping) else payload
-        if isinstance(entries, list):
-            for item in entries:
-                if not isinstance(item, Mapping):
-                    continue
-                raw_cond = item.get("condition") or "default"
-                raw_metric = item.get("metric")
-                raw_label = item.get("label") or item.get("name")
-                raw_val = item.get("value")
-                if (
-                    isinstance(raw_cond, str)
-                    and raw_cond.strip()
-                    and isinstance(raw_metric, str)
-                    and raw_metric.strip()
-                    and isinstance(raw_label, str)
-                    and raw_label.strip()
-                    and isinstance(raw_val, int | float)
-                    and not isinstance(raw_val, bool)
-                ):
-                    normalized.append(
-                        (
-                            raw_cond.strip(),
-                            raw_metric.strip(),
-                            raw_label.strip(),
-                            float(raw_val),
-                        )
-                    )
-    return normalized
-
-
 def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | None:
-    """Detect `>= 3` consecutive settled inner nodes failing to advance frontier or narrow external floor/target gap."""
+    """Detect inner hardware-evaluated frontier stagnation, sub-floor micro-tweak plateaus, or local self-retire streaks."""
     if (
         inner_dir is None
         or not (inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
@@ -999,53 +943,44 @@ def detect_inner_frontier_or_gap_stagnation(inner_dir: Path | None) -> str | Non
     with suppress(OSError, sqlite3.Error, ValueError):
         pool = ExplorationPool(inner_dir, read_only=True)
         items = pool.list()
-        settled = [
+        hardware_settled = [
             item
             for item in items
             if item.exploration_id != BASELINE_ID
+            and item.reused_from is None
             and item.status in ("mature", "retired", "rejected")
+            and not is_zero_hardware_local_retirement(item)
         ]
-        if len(settled) < 3:
-            return None
-        trailing = settled[-3:]
-        if all(item.status != "mature" or not item.adopted_conditions for item in trailing):
-            return f"inner_frontier_stagnation(last_3_settled_unadopted={[it.exploration_id for it in trailing]})"
-
-        landmarks = read_normalized_inner_landmarks(inner_dir)
-        if not landmarks:
-            return None
-        catalog = pool.comparison_catalog()
-        for entry in catalog:
-            if not isinstance(entry, Mapping):
-                continue
-            cond = str(entry.get("condition") or "default")
-            metric = str(entry.get("metric") or "")
-            direction = str(entry.get("direction") or "higher")
-            best_val = entry.get("best_value")
-            best_id = str(entry.get("best_exploration_id") or "")
-            if not isinstance(best_val, int | float) or isinstance(best_val, bool):
-                continue
-            higher_better = direction != "lower"
-            matching = [
-                (lm_label, lm_val)
-                for lm_cond, lm_metric, lm_label, lm_val in landmarks
-                if lm_cond == cond and lm_metric == metric
-            ]
-            if not matching:
-                continue
-            anchor_label, anchor_val = (
-                max(matching, key=lambda pair: pair[1])
-                if higher_better
-                else min(matching, key=lambda pair: pair[1])
-            )
-            still_behind = (
-                float(best_val) < anchor_val if higher_better else float(best_val) > anchor_val
-            )
-            if still_behind and best_id not in {str(it.exploration_id) for it in trailing}:
+        landmarks = read_reference_landmarks(inner_dir)
+        if len(hardware_settled) >= MIN_OUTER_WAKE_EVENTS:
+            trailing = hardware_settled[-MIN_OUTER_WAKE_EVENTS:]
+            if all(item.status != "mature" or not item.adopted_conditions for item in trailing):
                 return (
-                    f"inner_landmark_gap_stagnation({cond}/{metric}:best=#{best_id}="
-                    f"{best_val}_trails_{anchor_label}={anchor_val})"
+                    f"inner_frontier_stagnation(trailing_hardware_settled_unadopted="
+                    f"{[it.exploration_id for it in trailing]})"
                 )
+            stagnant_since_advance = compute_settled_since_primary_advance(
+                items,
+                landmarks=landmarks,
+            )
+            if stagnant_since_advance >= MIN_OUTER_WAKE_EVENTS:
+                return (
+                    f"inner_landmark_gap_stagnation(settled_since_primary_advance="
+                    f"{stagnant_since_advance},recent={[it.exploration_id for it in trailing]})"
+                )
+            ref_lag = count_settled_candidates_behind_external_reference(inner_dir, items)
+            if ref_lag >= MIN_OUTER_WAKE_EVENTS:
+                return f"inner_landmark_gap_stagnation(settled_behind_reference={ref_lag})"
+
+        active_slots = read_active_explorer_slot_count(inner_dir)
+        self_retire_streak = measure_self_retire_escalation(
+            items, active_explorer_slots=active_slots
+        )
+        if self_retire_streak:
+            return (
+                f"inner_local_self_retire_stagnation(streak={self_retire_streak},"
+                f"slots={active_slots})"
+            )
     return None
 
 
@@ -1093,11 +1028,19 @@ def filter_macro_outer_wake_reasons(
             continue
         macro.append(reason)
 
-    stagnation_wave_step = max(3, wave_target)
+    stagnation_wave_step = max(MIN_OUTER_WAKE_EVENTS, wave_target)
     next_stagnation_count = last_stagnation_settled_count
-    if current_settled >= last_stagnation_settled_count + stagnation_wave_step and (
-        stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)
-    ):
+    stagnation_due = current_settled >= last_stagnation_settled_count + stagnation_wave_step
+    if not stagnation_due and inner_dir is not None:
+        db_file = inner_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
+        if db_file.is_file():
+            with suppress(OSError, sqlite3.Error, ValueError):
+                inner_items = ExplorationPool(inner_dir, read_only=True).list()
+                inner_slots = read_active_explorer_slot_count(inner_dir)
+                stagnation_due = bool(
+                    measure_self_retire_escalation(inner_items, active_explorer_slots=inner_slots)
+                )
+    if stagnation_due and (stagnation := detect_inner_frontier_or_gap_stagnation(inner_dir)):
         next_stagnation_count = current_settled
         if stagnation not in macro:
             macro.append(stagnation)
@@ -1280,7 +1223,7 @@ def append_rsi_working_register(
     principle_reanchor_due: bool,
     feedback: str | None,
 ) -> str:
-    """Append the Workflow-layer Live Working Register closing note to `Supervisor` step prompts."""
+    """Append the Workflow-layer live working register as a plain closing note to `Supervisor` step prompts."""
     active_cand_ws: Path | None = None
     active_cand_touched: list[Path] = []
     cand_id = supervisor.active_candidate_id or workflow.checkpoint.observing_candidate_id

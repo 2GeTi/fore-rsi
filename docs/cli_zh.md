@@ -139,8 +139,8 @@ forersi stop --ssh gpu-box --session sglang-opt
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 命令正常完成、`--help`、`--version` 或 `forersi check` 核验通过 |
-| `1` | 登录取消、`forersi check` 检出契约违规，或工作流运行时异常 |
+| `0` | 命令正常完成、`--help`、`--version`，或 `forersi check` 第 1 层零违规且第 2 层走查没有 `BROKEN` 轨迹 |
+| `1` | 登录取消、`forersi check` 未通过（第 1 层契约违规、第 2 层出现 `BROKEN` 轨迹或裁决表无法读取），或工作流运行时异常 |
 | `2` | 命令语法错误、参数组合冲突或会话目标不合法 |
 | `128 + signal` | 进程收到系统信号终止：`129`（`SIGHUP`）、`130`（`SIGINT` / `Ctrl+C`）或 `143`（`SIGTERM`） |
 

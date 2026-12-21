@@ -414,6 +414,8 @@ class InFlightPulseMonitor:
         self,
         session_key: str,
         pulses: Sequence[MemberInFlightPulse],
+        *,
+        exempt_edit_roles: frozenset[str] | set[str] = frozenset(),
     ) -> list[str]:
         """Return watermark-debounced mid-turn supervisor wakeup reasons for `pulses`."""
         signals: list[str] = []
@@ -421,15 +423,15 @@ class InFlightPulseMonitor:
         with self.lock:
             for pulse in pulses:
                 key = (session_key, pulse.member)
-                wm = self.wake_watermarks.get(key)
-                tx = pulse.transcript_path or ""
-                if wm is None or wm.transcript_path != tx:
-                    wm = MemberWakeWatermark(transcript_path=tx)
-                    self.wake_watermarks[key] = wm
+                watermark = self.wake_watermarks.get(key)
+                transcript_key = pulse.transcript_path or ""
+                if watermark is None or watermark.transcript_path != transcript_key:
+                    watermark = MemberWakeWatermark(transcript_path=transcript_key)
+                    self.wake_watermarks[key] = watermark
 
-                compaction_advanced = pulse.compaction_events > wm.compaction_events
+                compaction_advanced = pulse.compaction_events > watermark.compaction_events
                 if compaction_advanced:
-                    wm.compaction_events = pulse.compaction_events
+                    watermark.compaction_events = pulse.compaction_events
                     signals.append(
                         f"inflight_compaction_detected({pulse.member},compactions={pulse.compaction_events})"
                     )
@@ -438,7 +440,7 @@ class InFlightPulseMonitor:
                     pulse.consecutive_tool_error_streak,
                     pulse.repeated_error_signature_streak,
                 )
-                if pulse.compaction_events > wm.alerted_compaction_count:
+                if pulse.compaction_events > watermark.alerted_compaction_count:
                     window_degraded = (
                         pulse.latest_prompt_tokens >= 136_000
                         if pulse.latest_prompt_tokens > 0
@@ -453,7 +455,7 @@ class InFlightPulseMonitor:
                             or streak >= 2
                         )
                     ):
-                        wm.alerted_compaction_count = pulse.compaction_events
+                        watermark.alerted_compaction_count = pulse.compaction_events
                         signals.append(
                             f"inflight_multi_compaction_degradation({pulse.member},"
                             f"compactions={pulse.compaction_events},calls={pulse.call_count},"
@@ -461,36 +463,38 @@ class InFlightPulseMonitor:
                         )
 
                 if streak == 0:
-                    wm.error_streak_watermark = 0
+                    watermark.error_streak_watermark = 0
                 else:
-                    next_err_target = max(
+                    next_error_target = max(
                         criteria.min_error_streak,
-                        wm.error_streak_watermark * 2,
+                        watermark.error_streak_watermark * 2,
                     )
-                    if streak >= next_err_target:
-                        wm.error_streak_watermark = streak
+                    if streak >= next_error_target:
+                        watermark.error_streak_watermark = streak
                         signals.append(
                             f"inflight_tool_error_streak({pulse.member},streak={streak})"
                         )
 
-                if pulse.writes_since_last_exec == 0:
-                    wm.unprobed_writes_watermark = 0
-                    wm.unprobed_lines_watermark = 0
+                role_name = (pulse.role or "").strip()
+                is_edit_exempt = bool(role_name and role_name in exempt_edit_roles)
+                if pulse.writes_since_last_exec == 0 or is_edit_exempt:
+                    watermark.unprobed_writes_watermark = 0
+                    watermark.unprobed_lines_watermark = 0
                 else:
                     writes_target = max(
                         criteria.min_unprobed_writes,
-                        wm.unprobed_writes_watermark * 2,
+                        watermark.unprobed_writes_watermark * 2,
                     )
                     lines_target = max(
                         criteria.min_unprobed_added_lines,
-                        wm.unprobed_lines_watermark * 2,
+                        watermark.unprobed_lines_watermark * 2,
                     )
                     if (
                         pulse.writes_since_last_exec >= writes_target
                         and pulse.workspace_added_lines >= lines_target
                     ):
-                        wm.unprobed_writes_watermark = pulse.writes_since_last_exec
-                        wm.unprobed_lines_watermark = pulse.workspace_added_lines
+                        watermark.unprobed_writes_watermark = pulse.writes_since_last_exec
+                        watermark.unprobed_lines_watermark = pulse.workspace_added_lines
                         signals.append(
                             f"inflight_unprobed_edits({pulse.member},"
                             f"writes={pulse.writes_since_last_exec},"

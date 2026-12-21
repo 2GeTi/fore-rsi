@@ -23,21 +23,16 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 from typing import TYPE_CHECKING
 
 from forersi.agent_runtimes.usage import (
     SessionUsageSummary,
-    TokenUsage,
-    collect_session_usage,
     format_token_count,
     format_usd,
-    read_saved_session_usage,
 )
 from forersi.config import WorkflowConfig
 from forersi.utils.prompt_renderer import format_human_wake_reasons
@@ -58,6 +53,7 @@ from forersi.workflow_runtimes.exploration_pool import (
     ExplorationPool,
     collect_workspace_code_footprint,
     compute_settled_since_primary_advance,
+    count_trailing_local_self_retirements,
 )
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
@@ -65,15 +61,24 @@ from forersi.workflow_runtimes.metric_comparisons import (
     BASELINE_ID,
     ComparisonKey,
     MeasuredBaseline,
+    build_reference_match_tokens,
     comparable_groups,
     comparison_baseline,
     comparison_key,
+    count_nodes_referencing_token,
     evaluate_landmark_gaps,
     format_improvement_percent,
     format_landmark_number,
     group_measurements,
     improvement_percent,
     relative_improvement_percent,
+)
+from forersi.workflow_runtimes.oversight_spend import (
+    OversightSpendBreakdown,
+    collect_richer_session_usage,
+    compute_oversight_spend_breakdown,
+    format_oversight_split_clause,
+    read_checkpoint_json,
 )
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task_state import (
@@ -85,38 +90,20 @@ from forersi.workflow_runtimes.task_state import (
     read_task_stop,
 )
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
-from forersi.workflow_runtimes.workspace_provisioning import run_git
+from forersi.workflow_runtimes.workspace_change_ledger import (
+    WORKSPACE_PATCH_FILENAME,
+    collect_session_shared_diff_lines,
+    collect_workspace_numstat_lines,
+)
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
 
-OVERSIGHT_ROLE_NAMES: frozenset[str] = frozenset(
-    {"watchdog", "auditor", "checker", "verifier", "supervisor"}
-)
-MAX_SIBLING_OUTER_SESSION_SCAN = 128
-
 __all__ = [
-    "OversightSpendBreakdown",
     "build_global_situation_snapshot",
     "build_zero_prose_telemetry_header",
     "collect_session_telemetry_metrics",
-    "collect_workspace_code_footprint",
-    "collect_workspace_numstat_lines",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class OversightSpendBreakdown:
-    """Worker-slot vs oversight-and-review (`Watchdog` + `Checker` + outer `Supervisor`) spend."""
-
-    outer_session_name: str | None
-    outer_total_usage: TokenUsage
-    worker_usage: TokenUsage
-    oversight_usage: TokenUsage
-    oversight_by_role: tuple[tuple[str, TokenUsage], ...]
-    worker_share_pct: float
-    oversight_share_pct: float
-    share_basis: str
 
 
 # ------------------------------------------------------------------
@@ -134,6 +121,7 @@ def build_zero_prose_telemetry_header(
     first_lap_summary: Mapping[str, object] | None = None,
     network_reachability: str | None = None,
     principle_reanchor_paths: Sequence[str] = (),
+    companion_session_directory: Path | None = None,
 ) -> str:
     """Render an objective, conversational on-disk situational briefing free of author self-praise."""
     resolved = session_directory.expanduser().resolve()
@@ -144,8 +132,12 @@ def build_zero_prose_telemetry_header(
         with suppress(OSError, sqlite3.Error, ValueError):
             pool = ExplorationPool(resolved, read_only=True)
             items = pool.list()
-    usage = collect_session_usage(resolved, items=items)
-    spend_split = compute_oversight_spend_breakdown(resolved, usage)
+    usage = collect_richer_session_usage(resolved, items=items)
+    spend_split = compute_oversight_spend_breakdown(
+        resolved,
+        usage,
+        companion_session_directory=companion_session_directory,
+    )
     landmarks = read_reference_landmarks(resolved)
     metrics = collect_session_telemetry_metrics(
         resolved,
@@ -171,13 +163,14 @@ def build_zero_prose_telemetry_header(
         f"{len(mature_candidates)}/{len(settled_candidates)}" if settled_candidates else "0/0"
     )
 
-    outer_note = ""
-    if spend_split.outer_session_name is not None:
-        combined_usd = usage.total.cost_usd + spend_split.outer_total_usage.cost_usd
-        combined_tok = usage.total.total_tokens + spend_split.outer_total_usage.total_tokens
-        outer_note = (
-            f", plus outer session `{spend_split.outer_session_name}` at "
-            f"{format_usd(spend_split.outer_total_usage.cost_usd)} for "
+    companion_note = ""
+    if spend_split.companion_session_name is not None and spend_split.companion_layer_label:
+        combined_usd = usage.total.cost_usd + spend_split.companion_total_usage.cost_usd
+        combined_tok = usage.total.total_tokens + spend_split.companion_total_usage.total_tokens
+        companion_note = (
+            f", plus {spend_split.companion_layer_label} session "
+            f"`{spend_split.companion_session_name}` at "
+            f"{format_usd(spend_split.companion_total_usage.cost_usd)} for "
             f"{format_token_count(combined_tok)} tokens / {format_usd(combined_usd)} combined"
         )
     split_clause = format_oversight_split_clause(spend_split)
@@ -192,7 +185,7 @@ def build_zero_prose_telemetry_header(
         f"code and `artifacts/` directly before reading any author narrative).{wake_clause}",
         f"- Runtime and spend so far: {int(usage.active_seconds or 0)}s active elapsed, "
         f"{format_token_count(usage.total.total_tokens)} tokens "
-        f"({format_usd(usage.total.cost_usd)}{outer_note}). {split_clause}. "
+        f"({format_usd(usage.total.cost_usd)}{companion_note}). {split_clause}. "
         f"Settled candidate promotions: {promo_rate}.",
     ]
 
@@ -235,6 +228,12 @@ def build_zero_prose_telemetry_header(
     else:
         landmarks_summary = "no external anchors declared yet (open frontier anchored on #0 and target_profile invariants)"
 
+    self_retire_streak = coerce_int(metrics.get("local_self_retire_streak"))
+    self_retire_clause = (
+        f"{self_retire_streak} consecutive unilateral self-retirement(s) without Checker review, "
+        if self_retire_streak > 0
+        else ""
+    )
     lines.extend(
         [
             f"- Pacing and context health: {metrics['elapsed_seconds']}s elapsed ({budget_left_txt}), "
@@ -248,8 +247,8 @@ def build_zero_prose_telemetry_header(
             f"- Exploration diversity and momentum: {metrics['distinct_mechanism_families']} distinct "
             f"mechanism family/families tried, {metrics['mature_non_baseline']} promoted non-baseline "
             f"node(s), {metrics['settled_since_primary_advance']} settled node(s) since the primary "
-            f"metric last advanced, {metrics['untested_corpus_leads']} untested lead(s) still waiting "
-            f"in `shared/research_corpus.md`, recent mechanisms: {recent_mechs}.",
+            f"metric last advanced, {self_retire_clause}{metrics['untested_corpus_leads']} untested "
+            f"lead(s) still waiting in `shared/research_corpus.md`, recent mechanisms: {recent_mechs}.",
         ]
     )
 
@@ -384,8 +383,44 @@ def build_zero_prose_telemetry_header(
                 )
             )
             if item.code_workspace_path:
-                for diff_line in collect_workspace_numstat_lines(Path(item.code_workspace_path)):
+                parent_id = item.provisioned_from_parent_id or (
+                    item.parent_exploration_ids[0] if item.parent_exploration_ids else None
+                )
+                parent_item = (
+                    items_by_id.get(parent_id)
+                    if parent_id
+                    else (items_by_id.get(BASELINE_ID) if eid != BASELINE_ID else None)
+                )
+                baseline_workspace = (
+                    Path(parent_item.code_workspace_path)
+                    if parent_item is not None and parent_item.code_workspace_path
+                    else None
+                )
+                baseline_fingerprint = (
+                    parent_item.verified_workspace_fingerprint if parent_item is not None else None
+                )
+                baseline_tag = (
+                    f"#{parent_item.exploration_id}"
+                    if parent_item is not None and parent_item.exploration_id
+                    else "HEAD"
+                )
+                archived_patch = pool.item_file(
+                    eid,
+                    WORKSPACE_PATCH_FILENAME,
+                    name=item.name,
+                )
+                for diff_line in collect_workspace_numstat_lines(
+                    Path(item.code_workspace_path),
+                    baseline_workspace_path=baseline_workspace,
+                    baseline_fingerprint=baseline_fingerprint,
+                    archived_patch_path=archived_patch if archived_patch.is_file() else None,
+                    baseline_label=baseline_tag,
+                ):
                     lines.append("  " + diff_line)
+    shared_diff_lines = collect_session_shared_diff_lines(resolved)
+    if shared_diff_lines:
+        lines.append("\nShared directory changes since baseline:")
+        lines.extend(shared_diff_lines)
 
     if pulses:
         lines.append("\nLive in-flight worker activity right now:")
@@ -419,7 +454,7 @@ def build_global_situation_snapshot(workflow: TaskPoolWorkflow) -> str:
         or (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file()
         else []
     )
-    usage = workflow.cached_usage_summary or collect_session_usage(session_dir, items=items)
+    usage = workflow.cached_usage_summary or collect_richer_session_usage(session_dir, items=items)
     spend_split = compute_oversight_spend_breakdown(session_dir, usage)
     budgets = read_task_budgets(session_dir)
     stop = read_task_stop(session_dir)
@@ -522,7 +557,7 @@ def collect_session_telemetry_metrics(
                 resolved_items = ExplorationPool(resolved, read_only=True).list()
 
     resolved_usage = (
-        usage if usage is not None else collect_session_usage(resolved, items=resolved_items)
+        usage if usage is not None else collect_richer_session_usage(resolved, items=resolved_items)
     )
     resolved_split = (
         spend_split
@@ -530,7 +565,7 @@ def collect_session_telemetry_metrics(
         else compute_oversight_spend_breakdown(resolved, resolved_usage)
     )
     budgets = read_task_budgets(resolved)
-    ckpt = read_checkpoint_json(resolved)
+    checkpoint_data = read_checkpoint_json(resolved)
 
     elapsed = int(resolved_usage.active_seconds or 0)
     settled = [
@@ -539,7 +574,9 @@ def collect_session_telemetry_metrics(
         if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
     ]
     mature_non_baseline = sum(1 for it in settled if it.status == "mature")
-    stagnant = compute_settled_since_primary_advance(resolved_items)
+    landmarks = read_reference_landmarks(resolved)
+    stagnant = compute_settled_since_primary_advance(resolved_items, landmarks=landmarks)
+    self_retire_streak = count_trailing_local_self_retirements(resolved_items)
     families = {
         it.mechanism_family.strip().lower() for it in resolved_items if it.mechanism_family.strip()
     }
@@ -566,7 +603,7 @@ def collect_session_telemetry_metrics(
     net_state = (
         network_reachability
         or env_net
-        or str(ckpt.get("network_reachability") or "").strip()
+        or str(checkpoint_data.get("network_reachability") or "").strip()
         or "unknown"
     )
     time_left = (
@@ -580,9 +617,10 @@ def collect_session_telemetry_metrics(
         "settled_nodes": len(settled),
         "mature_non_baseline": mature_non_baseline,
         "settled_since_primary_advance": stagnant,
+        "local_self_retire_streak": self_retire_streak,
         "distinct_mechanism_families": len(families),
         "untested_corpus_leads": untested_leads,
-        "study_rounds": coerce_int(ckpt.get("study_rounds")),
+        "study_rounds": coerce_int(checkpoint_data.get("study_rounds")),
         "network_reachability": net_state,
         "cached_fulltext_papers": cached_papers,
         "cached_external_repos": cached_repos,
@@ -599,218 +637,9 @@ def collect_session_telemetry_metrics(
     }
 
 
-def collect_workspace_numstat_lines(workspace_path: Path, *, max_files: int = 16) -> list[str]:
-    """Return raw `git diff --numstat HEAD` and untracked-file lines for `workspace_path`."""
-    if not workspace_path.is_dir():
-        return [f"- checkout `{workspace_path}` is not present on disk"]
-    lines: list[str] = []
-    try:
-        numstat = run_git(workspace_path, ["diff", "--numstat", "HEAD"], timeout=4.0)
-        raw_rows = [row.strip() for row in numstat.stdout.splitlines() if row.strip()]
-        total_added = 0
-        total_deleted = 0
-        file_summaries: list[str] = []
-        for row in raw_rows:
-            parts = row.split("\t", 2)
-            if len(parts) == 3:
-                add_s, del_s, rel_file = parts
-                added = int(add_s) if add_s.isdigit() else 0
-                deleted = int(del_s) if del_s.isdigit() else 0
-                total_added += added
-                total_deleted += deleted
-                if len(file_summaries) < max_files:
-                    file_summaries.append(f"`{rel_file}` (+{added}/-{deleted})")
-        untracked_proc = run_git(
-            workspace_path, ["ls-files", "--others", "--exclude-standard"], timeout=4.0
-        )
-        untracked = [u.strip() for u in untracked_proc.stdout.splitlines() if u.strip()]
-        lines.append(
-            f"- workspace `{workspace_path}` changes vs HEAD (use only to locate files, then read "
-            f"full modules): {len(raw_rows)} tracked file(s) (+{total_added}/-{total_deleted} lines), "
-            f"{len(untracked)} untracked new file(s)"
-        )
-        if file_summaries:
-            suffix = (
-                f" (+{len(raw_rows) - len(file_summaries)} more)"
-                if len(raw_rows) > len(file_summaries)
-                else ""
-            )
-            lines.append("  modified files: " + ", ".join(file_summaries) + suffix)
-        if untracked:
-            shown_u = ", ".join(f"`{u}`" for u in untracked[:8])
-            more_u = f" (+{len(untracked) - 8} more)" if len(untracked) > 8 else ""
-            lines.append(f"  new untracked files: {shown_u}{more_u}")
-    except (OSError, subprocess.SubprocessError):
-        lines.append(f"- workspace `{workspace_path}`: git diff stat unavailable")
-    return lines
-
-
 # ------------------------------------------------------------------
-# Oversight spend breakdown, multi-anchor frontier, and node ledgers
+# Multi-anchor frontier and node evaluation ledgers
 # ------------------------------------------------------------------
-
-
-def compute_oversight_spend_breakdown(
-    session_dir: Path,
-    usage: SessionUsageSummary,
-) -> OversightSpendBreakdown:
-    """Split cumulative session (+ any managing outer RSI session) spend into workers vs oversight."""
-    worker_usage = TokenUsage()
-    oversight_usage = TokenUsage()
-    role_buckets: dict[str, TokenUsage] = {}
-
-    def canonical_oversight_label(role_name: str) -> str:
-        lower = role_name.strip().lower()
-        if lower in ("watchdog", "auditor"):
-            return "Watchdog"
-        if lower in ("checker", "verifier"):
-            return "Checker"
-        if lower == "supervisor":
-            return "Supervisor"
-        return role_name.strip()
-
-    if usage.by_role:
-        for role_name, role_usage in usage.by_role.items():
-            if role_name.strip().lower() in OVERSIGHT_ROLE_NAMES:
-                oversight_usage = oversight_usage.add(role_usage)
-                canon = canonical_oversight_label(role_name)
-                role_buckets[canon] = role_buckets.get(canon, TokenUsage()).add(role_usage)
-            else:
-                worker_usage = worker_usage.add(role_usage)
-    else:
-        worker_usage = usage.total
-
-    outer_name: str | None = None
-    outer_total = TokenUsage()
-    if not any(role_name.strip().lower() == "supervisor" for role_name in usage.by_role):
-        outer_match = find_outer_supervisor_usage(session_dir)
-        if outer_match is not None:
-            outer_name, outer_summary = outer_match
-            outer_total = outer_summary.total
-            if outer_summary.by_role:
-                for role_name, role_usage in outer_summary.by_role.items():
-                    if role_name.strip().lower() in OVERSIGHT_ROLE_NAMES:
-                        oversight_usage = oversight_usage.add(role_usage)
-                        canon = canonical_oversight_label(role_name)
-                        role_buckets[canon] = role_buckets.get(canon, TokenUsage()).add(role_usage)
-                    else:
-                        worker_usage = worker_usage.add(role_usage)
-            else:
-                oversight_usage = oversight_usage.add(outer_summary.total)
-                role_buckets["Supervisor"] = role_buckets.get("Supervisor", TokenUsage()).add(
-                    outer_summary.total
-                )
-
-    total_cost = worker_usage.cost_usd + oversight_usage.cost_usd
-    total_tokens = worker_usage.total_tokens + oversight_usage.total_tokens
-    if total_cost > 0.0:
-        worker_pct = worker_usage.cost_usd / total_cost * 100.0
-        oversight_pct = oversight_usage.cost_usd / total_cost * 100.0
-        basis = "usd"
-    elif total_tokens > 0:
-        worker_pct = worker_usage.total_tokens / total_tokens * 100.0
-        oversight_pct = oversight_usage.total_tokens / total_tokens * 100.0
-        basis = "tokens"
-    else:
-        worker_pct = 0.0
-        oversight_pct = 0.0
-        basis = "usd"
-
-    ordered_roles = tuple(
-        sorted(
-            (
-                (label, bucket)
-                for label, bucket in role_buckets.items()
-                if bucket.total_tokens > 0 or bucket.cost_usd > 0.0
-            ),
-            key=lambda pair: (-pair[1].cost_usd, -pair[1].total_tokens, pair[0]),
-        )
-    )
-    return OversightSpendBreakdown(
-        outer_session_name=outer_name,
-        outer_total_usage=outer_total,
-        worker_usage=worker_usage,
-        oversight_usage=oversight_usage,
-        oversight_by_role=ordered_roles,
-        worker_share_pct=worker_pct,
-        oversight_share_pct=oversight_pct,
-        share_basis=basis,
-    )
-
-
-def find_outer_supervisor_usage(
-    inner_session_dir: Path,
-) -> tuple[str, SessionUsageSummary] | None:
-    """Locate a sibling outer `rsi-default` session managing `inner_session_dir`, if present."""
-    parent_dir = inner_session_dir.parent
-    if not parent_dir.is_dir():
-        return None
-    inner_name = inner_session_dir.name
-    inner_resolved_str = str(inner_session_dir)
-
-    scanned = 0
-    with suppress(OSError):
-        for candidate in sorted(parent_dir.iterdir(), key=lambda p: p.name):
-            if scanned >= MAX_SIBLING_OUTER_SESSION_SCAN:
-                break
-            if candidate == inner_session_dir or not candidate.is_dir():
-                continue
-            scanned += 1
-            ckpt_file = (
-                candidate
-                / WorkflowConfig.RUNTIME_DIR_NAME
-                / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-                / "checkpoint.json"
-            )
-            if not ckpt_file.is_file():
-                continue
-            with suppress(OSError, json.JSONDecodeError):
-                ckpt = json.loads(ckpt_file.read_text(encoding="utf-8"))
-                if not isinstance(ckpt, Mapping):
-                    continue
-                refs: list[str] = []
-                active_ref = ckpt.get("active_inner_session")
-                if isinstance(active_ref, str) and active_ref.strip():
-                    refs.append(active_ref.strip())
-                managed_refs = ckpt.get("managed_inner_sessions")
-                if isinstance(managed_refs, list):
-                    refs.extend(r.strip() for r in managed_refs if isinstance(r, str) and r.strip())
-                matched = any(
-                    ref in (inner_name, inner_resolved_str) or Path(ref).name == inner_name
-                    for ref in refs
-                )
-                if matched:
-                    outer_usage = read_saved_session_usage(candidate) or collect_session_usage(
-                        candidate
-                    )
-                    if outer_usage.total.total_tokens > 0 or outer_usage.total.cost_usd > 0.0:
-                        return candidate.name, outer_usage
-    return None
-
-
-def format_oversight_split_clause(spend_split: OversightSpendBreakdown) -> str:
-    """Format worker vs oversight (`Watchdog` + `Checker` + `Supervisor`) share in plain English."""
-    if (
-        spend_split.share_basis == "tokens"
-        and (spend_split.worker_usage.cost_usd + spend_split.oversight_usage.cost_usd) <= 0.0
-    ):
-        w_val = format_token_count(spend_split.worker_usage.total_tokens)
-        o_val = format_token_count(spend_split.oversight_usage.total_tokens)
-        role_parts = ", ".join(
-            f"{role} {format_token_count(u.total_tokens)}"
-            for role, u in spend_split.oversight_by_role
-        )
-    else:
-        w_val = format_usd(spend_split.worker_usage.cost_usd)
-        o_val = format_usd(spend_split.oversight_usage.cost_usd)
-        role_parts = ", ".join(
-            f"{role} {format_usd(u.cost_usd)}" for role, u in spend_split.oversight_by_role
-        )
-    role_detail = f", broken down into {role_parts}" if role_parts else ""
-    return (
-        f"Work vs oversight spend: workers took {w_val} ({spend_split.worker_share_pct:.1f}%) "
-        f"and oversight took {o_val} ({spend_split.oversight_share_pct:.1f}%{role_detail})"
-    )
 
 
 def summarize_frontier_ledger(
@@ -946,45 +775,6 @@ def summarize_frontier_ledger(
     return rows, best_gain_by_item, baselines_by_key
 
 
-def count_nodes_referencing_token(
-    nodes: Sequence[ExplorationItem],
-    raw_token: str,
-) -> int:
-    """Count how many `nodes` mention `raw_token` (or its `owner/repo` slug) in `external_refs` or notes."""
-    variants = build_repo_match_tokens(raw_token)
-    if not variants:
-        return 0
-    matched = 0
-    for item in nodes:
-        haystack = " ".join(
-            [
-                item.name,
-                item.description,
-                item.analysis_summary or "",
-                *item.external_refs,
-            ]
-        ).lower()
-        if any(token in haystack for token in variants):
-            matched += 1
-    return matched
-
-
-def build_repo_match_tokens(raw_name: str) -> tuple[str, ...]:
-    """Derive case-folded substring tokens (`owner__repo`, `owner/repo`, `repo`) for repo matching."""
-    cleaned = raw_name.strip().strip("/").lower()
-    if not cleaned:
-        return ()
-    base = cleaned.rsplit("/", 1)[-1]
-    tokens: list[str] = [base]
-    if "__" in base:
-        owner, repo = base.split("__", 1)
-        if owner and repo:
-            tokens.append(f"{owner}/{repo}")
-            if len(repo) >= 5:
-                tokens.append(repo)
-    return tuple(dict.fromkeys(t for t in tokens if len(t) >= 4))
-
-
 def detect_untested_session_repos(
     session_directory: Path,
     items: Sequence[ExplorationItem],
@@ -996,7 +786,9 @@ def detect_untested_session_repos(
         return ()
 
     is_session_local_cache = repos_dir.resolve().is_relative_to(session_directory.resolve())
-    session_text_parts: list[str] = [lm.source_ref for lm in landmarks if lm.source_ref]
+    session_text_parts: list[str] = [
+        landmark.source_ref for landmark in landmarks if landmark.source_ref
+    ]
     for doc_name in ("target_profile.md", "research_corpus.md"):
         doc_path = session_directory / SHARED_DIR_NAME / doc_name
         if doc_path.is_file():
@@ -1007,18 +799,18 @@ def detect_untested_session_repos(
         return ()
 
     readonly_env_paths: set[str] = set()
-    latest_rev = read_latest_task_revision(session_directory)
-    if isinstance(latest_rev, Mapping):
-        env_vars = latest_rev.get("environment_variables")
+    latest_revision = read_latest_task_revision(session_directory)
+    if isinstance(latest_revision, Mapping):
+        env_vars = latest_revision.get("environment_variables")
         if isinstance(env_vars, Mapping):
             for env_val in env_vars.values():
                 if isinstance(env_val, str) and env_val.strip():
                     readonly_env_paths.add(Path(env_val.strip()).name.lower())
 
-    settled_all = [it for it in items if it.status in ("mature", "retired")]
+    settled_all = [item for item in items if item.status in ("mature", "retired")]
     untested: list[str] = []
     with suppress(OSError):
-        for entry in sorted(repos_dir.iterdir(), key=lambda p: p.name):
+        for entry in sorted(repos_dir.iterdir(), key=lambda path: path.name):
             if not entry.is_dir() or entry.name.startswith("."):
                 continue
             entry_lower = entry.name.lower()
@@ -1028,7 +820,7 @@ def detect_untested_session_repos(
                 f"{entry_lower}-"
             ):
                 continue
-            tokens = build_repo_match_tokens(entry.name)
+            tokens = build_reference_match_tokens(entry.name)
             if not tokens:
                 continue
             belongs_to_session = (
@@ -1105,7 +897,7 @@ def format_candidate_evaluation_lines(
 
         comp_txt = f" ({'; '.join(comparisons)})" if comparisons else ""
         out.append(
-            f"    * `{m.condition} / {m.metric}` [{m.status}]: `{val_txt}`{comp_txt} "
+            f"    * `{m.condition} / {m.metric}` ({m.status}): `{val_txt}`{comp_txt} "
             f"(raw evidence: {m.evidence})"
         )
     return out
@@ -1245,23 +1037,6 @@ def resolve_cache_subdirs(session_dir: Path) -> tuple[Path, Path]:
         if candidate.is_dir():
             return candidate / "literature", candidate / "repos"
     return project_sibling_cache / "literature", project_sibling_cache / "repos"
-
-
-def read_checkpoint_json(session_dir: Path) -> dict[str, object]:
-    """Read `<session>/runtime/workflow/checkpoint.json` if present without mutating state."""
-    ckpt = (
-        session_dir
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / "checkpoint.json"
-    )
-    if not ckpt.is_file():
-        return {}
-    with suppress(OSError, json.JSONDecodeError):
-        raw = json.loads(ckpt.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return {str(k): v for k, v in raw.items()}
-    return {}
 
 
 def coerce_int(raw: object) -> int:

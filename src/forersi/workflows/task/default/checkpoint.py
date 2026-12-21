@@ -80,6 +80,9 @@ class InterruptedRunCheckpoint(BaseModel):
     units: list[str] = Field(default_factory=list)
     pid: int | None = None
     note: str = ""
+    cleanup_command: str = ""
+    interrupted: bool = False
+    last_cleanup_status: str = ""
     evaluation_mode: EvaluationMode | None = None
     experiment_commands: list[str] = Field(default_factory=list)
     estimated_seconds: int | None = None

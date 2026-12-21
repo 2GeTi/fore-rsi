@@ -216,10 +216,13 @@ async def dispatch_workflow_check(
           +-- `--static-only`          --> print static report (exit 1 on violations, else 0)
           +-- `--detach` or non-TTY    --> exit 1 on violations; else run single-turn read-only
                                            cognitive walkthrough & print report + USD cost
+                                           (exit 1 when any trajectory is BROKEN or the
+                                           verdict matrix is unreadable)
           +-- interactive TTY          --> mount `WorkflowCheckApp` immediately (< 0.4s)
                                            while Layer-2 runs asynchronously in background
                                        --> on `q` / `Ctrl+C`, print static + completed report
-                                           into terminal scrollback and exit 0 / 1
+                                           into terminal scrollback and exit 0 / 1 under the
+                                           same Layer-2 verdict gate
     """
     from forersi.logging import setup_logging
     from forersi.sessions.manager import read_session_bindings
@@ -289,6 +292,8 @@ async def dispatch_workflow_check(
         except (OSError, ValueError, RuntimeError) as error:
             raise SystemExit(f"forersi: {error}") from None
         print(format_walkthrough_terminal_report(cognitive))
+        if cognitive.fails_gate:
+            raise SystemExit(1)
         return
 
     from forersi.ui.tui.workflow_check import WorkflowCheckApp
@@ -307,6 +312,8 @@ async def dispatch_workflow_check(
     print(static_report)
     if inspector_app.cognitive_result is not None:
         print(format_walkthrough_terminal_report(inspector_app.cognitive_result))
+        if inspector_app.cognitive_result.fails_gate:
+            raise SystemExit(1)
     elif inspector_app.cognitive_error:
         print(f"forersi: {inspector_app.cognitive_error}", file=sys.stderr)
         raise SystemExit(1)

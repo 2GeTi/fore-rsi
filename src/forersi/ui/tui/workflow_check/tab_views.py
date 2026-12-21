@@ -258,6 +258,26 @@ def build_walkthrough_renderable(
         )
         blocks.append(OverviewNoteBlock(Group(err_msg, retry_row), rail_text="  │ "))
     elif cognitive_result is not None:
+        if cognitive_result.fails_gate:
+            broken_labels = ", ".join(
+                item.trajectory for item in cognitive_result.broken_trajectories
+            )
+            banner = ProseText()
+            if zh:
+                banner.append("预演未通过：", style=f"bold {COLOR_ROSE}")
+                banner.append(
+                    f"BROKEN 轨迹 {broken_labels}"
+                    if broken_labels
+                    else "报告里没有可读的轨迹裁决表"
+                )
+            else:
+                banner.append(cognitive_result.format_verdict_line(), style=f"bold {COLOR_ROSE}")
+            blocks.append(OverviewNoteBlock(banner, rail_text="  │ "))
+        if cognitive_result.report_path is not None:
+            saved_line = ProseText()
+            saved_line.append("完整报告: " if zh else "Saved report: ", style="dim")
+            saved_line.append(str(cognitive_result.report_path), style=f"{COLOR_BLUE}")
+            blocks.append(OverviewNoteBlock(saved_line, rail_text="  │ "))
         md = CleanMarkdown(
             cognitive_result.output or "(Empty cognitive check output)",
             code_theme=syntax_theme_for_light(light_theme),
@@ -378,9 +398,8 @@ def build_contracts_renderable(
             subs_by_ctrl.setdefault(sub.controller_id, []).append(sub)
 
         for lc in bundle.role_lifecycles:
-            ctrl_key = f"{lc.workflow_name}::{lc.role_name}"
             hdr = ProseText()
-            hdr.append(f"[{lc.layer_label}] {ctrl_key}", style=f"bold {COLOR_BLUE}")
+            hdr.append(lc.controller_id, style=f"bold {COLOR_BLUE}")
             hdr.append("   continuity: " if not zh else "   会话策略: ", style="dim")
             cont_color = (
                 COLOR_ROSE
@@ -414,7 +433,7 @@ def build_contracts_renderable(
                 cad_row.append(f" @ {cad.source_location}", style="dim")
                 detail_rows.append(cad_row)
 
-            for sub in subs_by_ctrl.get(ctrl_key, ()):
+            for sub in subs_by_ctrl.get(lc.controller_id, ()):
                 sub_row = ProseText()
                 sub_row.append(f"wake[{sub.signal_family}] ", style=COLOR_LAVENDER)
                 sub_row.append(sub.signal_detail)

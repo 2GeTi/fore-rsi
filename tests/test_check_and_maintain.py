@@ -19,6 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 import forersi
 from forersi.config import AgentConfig, Config, WorkflowConfig
 from forersi.ui.tui.workflow_check import WorkflowCheckApp
+from forersi.ui.tui.workflow_check.tab_views import build_contracts_renderable
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.loader import discover_builtin_workflows
@@ -89,8 +90,15 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "    assert frame.get('event') == 'user', f'unexpected input frame: {frame}'\n"
         "    prompt = frame['message']['content']\n"
         "assert '--sandbox' in args, f'missing --sandbox in {args}'\n"
-        "assert 'def step_219()' in prompt, 'missing untruncated shared script in prompt'\n"
-        "assert '... [truncated]' not in prompt, 'prompt was unexpectedly truncated'\n"
+        "add_dirs = [pathlib.Path(args[i + 1]) for i, a in enumerate(args[:-1]) if a == '--add-dir']\n"
+        "shard_texts = [\n"
+        "    p.read_text(encoding='utf-8')\n"
+        "    for d in add_dirs if (d / 'bundle').is_dir()\n"
+        "    for p in sorted((d / 'bundle').glob('part_*.md'))\n"
+        "]\n"
+        "combined_payload = prompt + '\\n' + '\\n'.join(shard_texts)\n"
+        "assert 'def step_219() -> int:' in combined_payload, 'missing untruncated shared script in payload'\n"
+        "assert '... [truncated]' not in combined_payload, 'payload was unexpectedly truncated'\n"
         f"log_p = pathlib.Path({json.dumps(str(invocations_log))})\n"
         "records = json.loads(log_p.read_text(encoding='utf-8')) if log_p.is_file() else []\n"
         "records.append('agy')\n"
@@ -98,7 +106,15 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "result_obj = {\n"
         "    'model': 'gemini-4-carbon',\n"
         "    'status': 'SUCCESS',\n"
-        "    'response': '## P0 Findings\\n- Verified clean single-turn walkthrough.',\n"
+        "    'response': (\n"
+        "        '| Trajectory | Verdict | Failure Mode |\\n'\n"
+        "        '| --- | --- | --- |\\n'\n"
+        "        '| Trajectory 1 | PASS | Blind review sees parent diff and shared ledger. |\\n'\n"
+        "        '| Trajectory 2 | PASS | Outer and inner wakeup cadences are separated. |\\n'\n"
+        "        '| Trajectory 3 | AT-RISK | Monitor long-tail convergence pace. |\\n'\n"
+        "        '| Trajectory 4 | PASS | Lease teardown and mature promotion hooks hold. |\\n\\n'\n"
+        "        '## P0 Findings\\n- Verified clean single-turn walkthrough.'\n"
+        "    ),\n"
         "    'usage': {\n"
         "        'input_tokens': 50000,\n"
         "        'cache_read_tokens': 10000,\n"
@@ -148,7 +164,15 @@ def stage_zero_api_check_clis(bin_dir: Path, invocations_log: Path) -> dict[str,
         "        'role': 'assistant',\n"
         "        'provider': 'openai',\n"
         "        'model': 'gpt-5.4',\n"
-        "        'content': '## P0 Findings\\n- Default pi walkthrough verified.',\n"
+        "        'content': (\n"
+        "            '| Trajectory | Verdict | Failure Mode |\\n'\n"
+        "            '| --- | --- | --- |\\n'\n"
+        "            '| Trajectory 1 | PASS | Clean lineage diff. |\\n'\n"
+        "            '| Trajectory 2 | PASS | Prompt cache intact. |\\n'\n"
+        "            '| Trajectory 3 | BROKEN | Floor stall detector bypassed. |\\n'\n"
+        "            '| Trajectory 4 | PASS | Read-only sandbox verified. |\\n\\n'\n"
+        "            '## P0 Findings\\n- Default pi walkthrough verified.'\n"
+        "        ),\n"
         "        'usage': {'input': 40000, 'cacheRead': 0, 'cacheWrite': 0, 'output': 1000},\n"
         "    },\n"
         "}))\n",
@@ -328,12 +352,18 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
         )
         assert agy_res.returncode == 0, agy_res.stderr
         assert json.loads(invocations_log.read_text(encoding="utf-8")) == ["agy"]
+        assert (
+            "Workflow cognitive pre-mortem PASSED with AT-RISK trajectories: Trajectory 3"
+            in agy_res.stdout
+        )
+        assert "Full report:" in agy_res.stdout
         assert "Verified clean single-turn walkthrough." in agy_res.stdout
         assert "$0.24" in agy_res.stdout
         assert snapshot_tree_stats(ref_dir) == before_ref
         assert snapshot_tree_stats(isolated_forersi_sandbox.output_dir) == before_out
 
-        # 2. Without `--task`, omitted `--harness` defaults to `pi` in a `0o500` read-only sandbox.
+        # 2. Without `--task`, omitted `--harness` defaults to `pi` in a `0o500` read-only sandbox,
+        #    and any `BROKEN` trajectory fails `forersi check` with exit code 1 + persisted report.
         pi_res = isolated_forersi_sandbox.run_cli(
             [
                 "check",
@@ -345,13 +375,32 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
             ],
             extra_env=check_env,
         )
-        assert pi_res.returncode == 0, pi_res.stderr
+        assert pi_res.returncode == 1, pi_res.stderr
         assert json.loads(invocations_log.read_text(encoding="utf-8")) == ["agy", "pi"]
+        broken_banner = (
+            "Workflow cognitive pre-mortem FAILED (BROKEN trajectories detected: Trajectory 3)"
+        )
+        assert pi_res.stdout.count(broken_banner) == 2
+        assert "Full report:" in pi_res.stdout
         assert "Default pi walkthrough verified." in pi_res.stdout
         assert snapshot_tree_stats(isolated_forersi_sandbox.output_dir) == before_out
 
-        # 3. Interactive Textual `WorkflowCheckApp` runs the real read-only subprocess walkthrough across viewports.
+        # 3. Interactive Textual `WorkflowCheckApp` runs the real read-only subprocess walkthrough across viewports,
+        #    and Tab 2 projects every `WakeupSubscriptionFact` under its matching `RoleLifecycleSummary.controller_id`.
         bundle = verify_workflow_contracts("task-default")
+        rsi_bundle = verify_workflow_contracts("rsi-default")
+        from rich.console import Console
+
+        for inspected_bundle in (bundle, rsi_bundle):
+            assert inspected_bundle.wakeup_subscriptions
+            lifecycle_ids = {lc.controller_id for lc in inspected_bundle.role_lifecycles}
+            sub_ids = {sub.controller_id for sub in inspected_bundle.wakeup_subscriptions}
+            assert sub_ids <= lifecycle_ids, (sub_ids, lifecycle_ids)
+            console = Console(width=160, record=True)
+            console.print(build_contracts_renderable(bundle=inspected_bundle, language="en"))
+            rendered_tab2 = console.export_text()
+            for sub in inspected_bundle.wakeup_subscriptions:
+                assert f"wake[{sub.signal_family}]" in rendered_tab2
         cfg = Config(session_action="check")
         cfg.workflow.workflow_name = "task-default"
         cfg.workflow.harness = "agy"
@@ -392,6 +441,11 @@ async def test_workflow_check_detach_cli_readonly_sandbox_and_tui_inspector(
                     )
                     await pilot.pause()
                     assert app.cognitive_result is not None
+                    assert app.cognitive_result.fails_gate is False
+                    assert (
+                        app.cognitive_result.report_path is not None
+                        and app.cognitive_result.report_path.is_file()
+                    )
                     assert app.cognitive_result.cost_usd == pytest.approx(0.242)
 
                     await pilot.press("q")

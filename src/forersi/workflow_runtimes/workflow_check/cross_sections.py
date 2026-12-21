@@ -873,8 +873,7 @@ def add_synthetic_pool_node(
     ws_dir.mkdir(parents=True, exist_ok=True)
     write_private_text(
         ws_dir / "solver.py",
-        f'"""Candidate #{eid} ({name}) workspace implementation."""\n\n'
-        f"SCORE = {score:g}\n",
+        f'"""Candidate #{eid} ({name}) workspace implementation."""\n\nSCORE = {score:g}\n',
     )
     pool.update(eid, code_workspace_path=str(ws_dir))
     artifacts_dir = item_dir / "artifacts"

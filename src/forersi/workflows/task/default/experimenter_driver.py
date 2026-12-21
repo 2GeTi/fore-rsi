@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from collections import deque
 from contextlib import suppress
@@ -37,6 +36,7 @@ from .checkpoint import (
     EvaluationMode,
     InterruptedRunCheckpoint,
 )
+from .lease_teardown import is_pid_alive, teardown_owner_experiment_leases
 from .state_machine import (
     EXPERIMENTER_STATE_GRAPH,
     ActiveExperimentLease,
@@ -49,7 +49,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ExperimentLeaseTable",
-    "is_pid_alive",
 ]
 
 ARTIFACTS_DIR_NAME = "artifacts"
@@ -101,11 +100,11 @@ class ExperimentLeaseTable:
             wake_signal = self.queue_wake
             max_exp = self.workflow.authorized_experimenter_slots()
             desired_workers = min(max_exp, max(1, len(self.resource_units)))
-            my_leases = [
-                eid
-                for eid, lease in self.active_leases.items()
-                if agent is not None and lease.owner == agent.agent_name
-            ]
+            my_leases = self.owned_lease_ids_for_worker(
+                worker_index,
+                agent,
+                desired_workers=desired_workers,
+            )
             if (
                 worker_index >= desired_workers
                 and not my_leases
@@ -259,6 +258,13 @@ class ExperimentLeaseTable:
                 continue
 
             agent = await self.ensure_worker_agent(worker_index, workspace_id, agent)
+            for adopted_eid in self.owned_lease_ids_for_worker(
+                worker_index,
+                agent,
+                desired_workers=desired_workers,
+            ):
+                if (adopted_lease := self.active_leases.get(adopted_eid)) is not None:
+                    adopted_lease.owner = agent.agent_name
             rev = self.workflow.task.current_task
             assert rev is not None
             agent.settled_in_turn.clear()
@@ -313,6 +319,7 @@ class ExperimentLeaseTable:
                         "track_tool": "track_experiment",
                         "claim_tool": "claim_experiment",
                         "return_tool": "return_queued_experiment",
+                        "release_tool": "release_interrupted_lease",
                     }
                     if direct_id is not None:
                         run_prompt = self.render_worker_prompt(
@@ -348,15 +355,15 @@ class ExperimentLeaseTable:
                         retry_prompt=(
                             "Please give a brief clear summary reply if needed, then settle or "
                             "track your claimed/queued experiment via `submit_experiment_report`, "
-                            "`track_experiment`, or `return_queued_experiment`."
+                            "`track_experiment`, `return_queued_experiment`, or `release_interrupted_lease`."
                         ),
                     )
                 else:
-                    owned_ids = [
-                        eid
-                        for eid, lease in list(self.active_leases.items())
-                        if lease.owner == agent.agent_name or not lease.owner
-                    ]
+                    owned_ids = self.owned_lease_ids_for_worker(
+                        worker_index,
+                        agent,
+                        desired_workers=desired_workers,
+                    )
                     if not owned_ids:
                         state = ExperimenterStep.AWAIT_QUEUE
                         continue
@@ -432,6 +439,7 @@ class ExperimentLeaseTable:
                             "tool": "submit_experiment_report",
                             "track_tool": "track_experiment",
                             "return_tool": "return_queued_experiment",
+                            "release_tool": "release_interrupted_lease",
                         },
                     )
                     spec = EXPERIMENTER_STATE_GRAPH.get(ExperimenterStep.CHECK_EXPERIMENTS)
@@ -440,8 +448,8 @@ class ExperimentLeaseTable:
                         spec.expected_tool_calls(),
                         retry_prompt=(
                             "Please give a brief clear summary reply if needed, then call "
-                            "`submit_experiment_report`, `track_experiment`, or "
-                            "`return_queued_experiment` for your due run(s)."
+                            "`submit_experiment_report`, `track_experiment`, "
+                            "`return_queued_experiment`, or `release_interrupted_lease` for your due run(s)."
                         ),
                     )
 
@@ -461,12 +469,12 @@ class ExperimentLeaseTable:
                     self.workflow.save_checkpoint()
                 await agent.rotate_conversation_if_needed()
             except AgentKickedTurnError:
-                for eid in [
-                    k
-                    for k, lease in list(self.active_leases.items())
-                    if lease.owner == agent.agent_name
-                ]:
-                    self.release_item_lease(eid, requeue=True)
+                await teardown_owner_experiment_leases(
+                    self,
+                    agent.agent_name,
+                    reason=f"Experimenter {agent.agent_name} kicked and respawned",
+                    requeue=True,
+                )
                 state = ExperimenterStep.AWAIT_QUEUE
             except AgentTransientTurnError:
                 await asyncio.sleep(1.0)
@@ -477,6 +485,45 @@ class ExperimentLeaseTable:
     # ------------------------------------------------------------------
     # Read-only unit, queue, checkpoint, and prompt queries
     # ------------------------------------------------------------------
+
+    def owned_lease_ids_for_worker(
+        self,
+        worker_index: int,
+        agent: ExperimenterAgent | None,
+        *,
+        desired_workers: int,
+    ) -> list[str]:
+        """Return active or interrupted lease IDs belonging to `worker_index` (even before `agent` spawns).
+
+        Matches `agent.agent_name` or `self.saved_agent_names[worker_index]` so `forersi resume`
+        wakes directly into `CHECK_EXPERIMENTS` without waiting on `Coordinator`, while letting
+        `worker_index == 0` adopt unowned or scaled-down orphaned leases.
+        """
+        slot_owner = (
+            agent.agent_name
+            if agent is not None
+            else (
+                self.saved_agent_names[worker_index]
+                if worker_index < len(self.saved_agent_names)
+                else ""
+            )
+        )
+        known_slot_owners: set[str] = set(self.saved_agent_names[: max(1, desired_workers)])
+        group = self.workflow.workgroups.workgroups_by_name.get(EXPERIMENTERS_WORKGROUP_NAME)
+        if group is not None:
+            for member in group.members_of_role(ExperimenterAgent):
+                if member.state not in (AgentState.RETIRED, AgentState.FAILED):
+                    known_slot_owners.add(member.agent_name)
+
+        matched: list[str] = []
+        for eid, lease in self.active_leases.items():
+            is_direct_owner = bool(slot_owner and lease.owner == slot_owner)
+            is_adopted_orphan = worker_index == 0 and (
+                not lease.owner or lease.owner not in known_slot_owners
+            )
+            if is_direct_owner or is_adopted_orphan:
+                matched.append(eid)
+        return matched
 
     def free_units(self) -> list[str]:
         """Return currently unleased unit IDs in deterministic configuration order."""
@@ -518,6 +565,9 @@ class ExperimentLeaseTable:
                 units=list(lease.units),
                 pid=lease.pid,
                 note=lease.note,
+                cleanup_command=lease.cleanup_command,
+                interrupted=lease.interrupted,
+                last_cleanup_status=lease.last_cleanup_status,
                 evaluation_mode=lease.evaluation_mode,
                 experiment_commands=list(lease.experiment_commands),
                 estimated_seconds=lease.estimated_seconds,
@@ -557,8 +607,11 @@ class ExperimentLeaseTable:
             "requested_direction": False,
             "warm_free_units": self.free_units(),
             "coalescing_capacity": False,
-            "resumed_interrupted": bool(lease and lease.note),
-            "interrupted_note": lease.note if lease else "",
+            "resumed_interrupted": bool(lease and lease.interrupted),
+            "interrupted": bool(lease and lease.interrupted),
+            "interrupted_note": lease.note if (lease and lease.interrupted) else "",
+            "cleanup_command": lease.cleanup_command if lease else "",
+            "last_cleanup_status": lease.last_cleanup_status if lease else "",
             "elapsed_seconds": 0,
             "pid": lease.pid if lease else None,
             "pid_running": is_pid_alive(lease.pid) if lease else False,
@@ -593,6 +646,11 @@ class ExperimentLeaseTable:
                             "exploration_id": eid,
                             "name": entry["name"],
                             "leased_units": list(lease.units),
+                            "pid": lease.pid,
+                            "pid_running": entry["pid_running"],
+                            "cleanup_command": lease.cleanup_command,
+                            "interrupted": lease.interrupted,
+                            "last_cleanup_status": lease.last_cleanup_status,
                             "code_workspace_path": str(entry["code_workspace_path"] or ""),
                             "artifacts_directory": str(entry["artifacts_directory"]),
                             "exploration_record_path": str(entry["exploration_record_path"]),
@@ -682,7 +740,7 @@ class ExperimentLeaseTable:
         for eid, saved in self.workflow.checkpoint.interrupted_runs.items():
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
-                if item.status == "experimenting":
+                if item.status == "experimenting" or saved.interrupted:
                     self.active_leases[eid] = ActiveExperimentLease(
                         item_id=eid,
                         owner=saved.owner or "",
@@ -690,6 +748,9 @@ class ExperimentLeaseTable:
                         evaluation_mode=saved.evaluation_mode or "full",
                         pid=saved.pid,
                         note=saved.note,
+                        cleanup_command=saved.cleanup_command,
+                        interrupted=True,
+                        last_cleanup_status=saved.last_cleanup_status,
                         due_at_monotonic=0.0,
                         experiment_commands=tuple(saved.experiment_commands),
                         estimated_seconds=saved.estimated_seconds,
@@ -698,7 +759,11 @@ class ExperimentLeaseTable:
             eid = item.exploration_id
             if not eid:
                 continue
-            if item.status == "queued_for_experiment" and eid not in self.fifo_queue:
+            if (
+                item.status == "queued_for_experiment"
+                and eid not in self.fifo_queue
+                and eid not in self.active_leases
+            ):
                 if eid == BASELINE_ID:
                     self.fifo_queue.appendleft(eid)
                 else:
@@ -1002,31 +1067,16 @@ class ExperimentLeaseTable:
         agent: ExperimenterAgent | None,
         error: AgentQuotaExhaustedError,
     ) -> None:
-        """Fail over an exhausted `ExperimenterAgent`, releasing its in-flight leases for requeue."""
+        """Fail over an exhausted `ExperimenterAgent`, tearing down its in-flight leases for requeue."""
         if agent is not None:
-            for eid in [
-                k
-                for k, lease in list(self.active_leases.items())
-                if lease.owner == agent.agent_name
-            ]:
-                self.release_item_lease(eid, requeue=True)
+            await teardown_owner_experiment_leases(
+                self,
+                agent.agent_name,
+                reason=f"Experimenter {agent.agent_name} quota failover: {error}",
+                requeue=True,
+            )
             await self.workflow.agent_scheduler.report_quota_exhausted(agent, reason=str(error))
             await agent.workgroup.discard_member(agent)
         if not self.workflow.agent_scheduler.has_healthy_quota((ExperimenterAgent,)):
             raise error
         return None
-
-
-def is_pid_alive(pid: int | None) -> bool:
-    """Return `True` when local `pid` exists and has not exited."""
-    if pid is None or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True

@@ -101,6 +101,11 @@ from .checkpoint import (
 )
 from .experimenter_driver import ExperimentLeaseTable
 from .explorer_driver import ExplorerPoolDriver
+from .lease_teardown import (
+    teardown_invalidated_node_lease,
+    teardown_kicked_explorer_slot_lease,
+    teardown_owner_experiment_leases,
+)
 from .overlay import (
     ACTIVE_WORKFLOW_STATE_NAME,
     HOT_SWITCH_INCOMPATIBLE_OVERRIDES,
@@ -113,11 +118,20 @@ from .overlay import (
     normalize_team_role_allocations,
     write_active_workflow_state,
 )
+from .promotion_hooks import (
+    DEFAULT_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS,
+    MATURE_PROMOTION_HOOK_FILENAME,
+    MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR,
+    MAX_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS,
+    MaturePromotionHookRunner,
+    execute_default_mature_promotion_hook,
+)
 from .state_machine import ExplorerStep
 from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
 
 __all__ = [
     "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",
+    "MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR",
     "LandmarkCatalogRow",
     "TaskDefaultWorkflow",
     "WorkflowOverlay",
@@ -155,11 +169,24 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
     RESEARCH_CORPUS_FILENAME: ClassVar[str] = "research_corpus.md"
     REFERENCE_LANDMARKS_FILENAME: ClassVar[str] = "reference_landmarks.json"
     RUNBOOK_FILENAME: ClassVar[str] = "experiment_runbook.md"
+    MATURE_PROMOTION_HOOK_FILENAME: ClassVar[str] = MATURE_PROMOTION_HOOK_FILENAME
+    mature_promotion_hook_default_timeout_seconds: ClassVar[float] = (
+        DEFAULT_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS
+    )
+    mature_promotion_hook_max_timeout_seconds: ClassVar[float] = (
+        MAX_MATURE_PROMOTION_HOOK_TIMEOUT_SECONDS
+    )
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = (KNOWLEDGE_BASE_DIR,)
     explorer_quota_cap: int | None = None
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Checker", "Watchdog"})
     required_team_role_names: ClassVar[tuple[str, ...]] = ("Explorer", "Checker")
+    watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
+        {
+            ExplorerAgent.role_name,
+            ExperimenterAgent.role_name,
+        }
+    )
 
     exploration_roles = (ExplorerAgent,)
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {
@@ -220,6 +247,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.watchdog_wake_reasons: list[str] = []
         self.watchdog_accountability_queue: list[tuple[str, str]] = []
         self.watchdog_sidecar_running = False
+        self.promotion_hooks = MaturePromotionHookRunner(self)
 
         self.checker_sidecar = AttachedCheckerSidecar(
             self,
@@ -410,6 +438,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 if not task_handle.done():
                     task_handle.cancel()
             await asyncio.gather(stop_waiter, *pool_tasks, return_exceptions=True)
+            await self.promotion_hooks.drain()
             await self.checker_sidecar.close()
 
         return self.finalize_run_outcome()
@@ -454,12 +483,13 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         return WorkflowState.STOPPED if task_stop.cause == "operator" else None
 
     async def close_workflow(self) -> None:
-        """Close `Task` submission intake and drain background overlay resync tasks."""
+        """Close `Task` submission intake and drain background overlay and promotion-hook tasks."""
         self.task.close_submissions()
         if self.overlay_resync_task is not None and not self.overlay_resync_task.done():
             self.overlay_resync_task.cancel()
             await asyncio.gather(self.overlay_resync_task, return_exceptions=True)
         self.overlay_resync_task = None
+        await self.promotion_hooks.drain(force_cancel=True)
 
     @classmethod
     def validate_saved_session(cls, session_directory: Path) -> None:
@@ -864,7 +894,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.watchdog_sidecar_running = running
 
     def request_watchdog_review(self, reason: str, *, urgent: bool = False) -> None:
-        """Wake `sidecar-watchdog` on an explicit anomaly signal (`Checker` drift or missed interception)."""
+        """Wake `sidecar-watchdog` on an explicit anomaly signal (`Checker` drift, lease or hook fault)."""
         _ = urgent
         cleaned = reason.strip()
         if cleaned and cleaned not in self.watchdog_wake_reasons:
@@ -917,7 +947,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                     m
                     for m in members
                     if target in (m.get_full_name(), m.agent_name)
-                    and m.role_name not in ("Coordinator", "Checker", "Watchdog")
+                    and m.role_name in self.watchdog_preemptable_role_names
                 ),
                 None,
             )
@@ -939,49 +969,92 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         requires_restudy: bool,
         sender: str,
     ) -> bool:
-        """Execute `<1s` decentralized `kick_and_respawn` on `target_member` without blocking on `Coordinator`."""
-        target = target_member.strip()
+        """Execute `<1s` decentralized `kick_and_respawn` on `target_member` and tear down held leases."""
+        target = target_member.strip().strip("\"'`").strip()
         slot = next(
             (
                 s
                 for s in self.explorers.slots
-                if s.agent is not None and target in (s.agent.get_full_name(), s.agent.agent_name)
+                if s.agent is not None
+                and s.agent.role_name in self.watchdog_preemptable_role_names
+                and target in (s.agent.get_full_name(), s.agent.agent_name)
             ),
             None,
         )
-        if slot is None or slot.agent is None:
+        if slot is not None and slot.agent is not None:
+            reset_ws: str | None = None
+            archive_patch: str | None = None
+            if slot.active_item_id and slot.active_item_id != BASELINE_ID:
+                active_eid = slot.active_item_id
+                with suppress(FileNotFoundError):
+                    item = self.exploration_pool.get(active_eid)
+                    if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
+                        reset_ws = item.code_workspace_path
+                        attempts_dir = (
+                            self.exploration_pool.item_directory(active_eid, item.name) / "attempts"
+                        )
+                        seq = (
+                            len(list(attempts_dir.glob("attempt-*.patch"))) + 1
+                            if attempts_dir.is_dir()
+                            else 1
+                        )
+                        archive_patch = str(attempts_dir / f"attempt-{seq}.patch")
+                await teardown_kicked_explorer_slot_lease(
+                    self.experiments,
+                    active_item_id=active_eid,
+                    explorer_member_name=slot.agent.get_full_name(),
+                    kick_reason=reason,
+                )
+
+            if slot.state != ExplorerStep.AWAIT_EXPERIMENT:
+                slot.kick_reset_target = (
+                    ExplorerStep.STUDY_PRIMARY
+                    if requires_restudy
+                    else ExplorerStep.SELECT_DIRECTION
+                )
+            kicked = await slot.agent.kick_and_respawn(
+                KickDirective(
+                    reason=reason,
+                    sender=sender,
+                    briefing=briefing,
+                    reset_workspace_path=reset_ws,
+                    archive_patch_path=archive_patch,
+                )
+            )
+            self.explorers.wake_all()
+            return kicked
+
+        exp_member = next(
+            (
+                m
+                for m in (
+                    *self.agent_scheduler.active_agents,
+                    *self.agent_scheduler.dormant_agents,
+                )
+                if m.role_name == ExperimenterAgent.role_name
+                and m.role_name in self.watchdog_preemptable_role_names
+                and target in (m.get_full_name(), m.agent_name)
+            ),
+            None,
+        )
+        if exp_member is None:
             return False
 
-        reset_ws: str | None = None
-        archive_patch: str | None = None
-        if slot.active_item_id and slot.active_item_id != BASELINE_ID:
-            with suppress(FileNotFoundError):
-                item = self.exploration_pool.get(slot.active_item_id)
-                if item.code_workspace_path and Path(item.code_workspace_path).is_dir():
-                    reset_ws = item.code_workspace_path
-                    attempts_dir = (
-                        self.exploration_pool.item_directory(slot.active_item_id, item.name)
-                        / "attempts"
-                    )
-                    seq = (
-                        len(list(attempts_dir.glob("attempt-*.patch"))) + 1
-                        if attempts_dir.is_dir()
-                        else 1
-                    )
-                    archive_patch = str(attempts_dir / f"attempt-{seq}.patch")
-
-        slot.kick_reset_target = (
-            ExplorerStep.STUDY_PRIMARY if requires_restudy else ExplorerStep.SELECT_DIRECTION
+        await teardown_owner_experiment_leases(
+            self.experiments,
+            exp_member.agent_name,
+            reason=f"Watchdog kick on {exp_member.get_full_name()}: {reason}",
+            requeue=True,
         )
-        return await slot.agent.kick_and_respawn(
+        kicked = await exp_member.kick_and_respawn(
             KickDirective(
                 reason=reason,
                 sender=sender,
                 briefing=briefing,
-                reset_workspace_path=reset_ws,
-                archive_patch_path=archive_patch,
             )
         )
+        self.experiments.notify_queue()
+        return kicked
 
     async def execute_watchdog_pool_repair(
         self,
@@ -991,7 +1064,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         role_quotas: Mapping[str, int | Literal["unlimited"]],
         reason: str,
     ) -> dict[str, object]:
-        """Apply verified measurement invalidation, `mature` node demotion, or quota repair."""
+        """Apply verified measurement invalidation (with lease teardown), `mature` demotion, or quota repair."""
         invalidated: list[str] = []
         demoted: list[str] = []
         updated_quotas: dict[str, int | Literal["unlimited"]] = {}
@@ -999,6 +1072,12 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             eid = raw_id.strip().lstrip("#")
             if eid and eid != BASELINE_ID:
                 with suppress(FileNotFoundError):
+                    self.exploration_pool.get(eid)
+                    await teardown_invalidated_node_lease(
+                        self.experiments,
+                        eid,
+                        invalidation_reason=reason,
+                    )
                     self.exploration_pool.update(eid, measurements=[])
                     invalidated.append(eid)
         for raw_id in demote_mature_node_ids:
@@ -1657,6 +1736,17 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 publish=publish,
                 conclusion_markdown=conclusion_markdown,
             )
+
+    async def on_mature_promoted(self, item: ExplorationItem) -> Path | None:
+        """Publish verified deliverables after `BLIND_CHECK` commits `item` as `mature` in SQLite.
+
+        Public Custom Workflow SDK hook (`docs/workflows.md`): subclasses may override this async
+        method; the default implementation runs `<session>/shared/on_mature_promoted.py` when
+        present with `--session-dir`, `--exploration-id`, `--workspace` and `FRSI_*` environment
+        variables, capturing stdout/stderr atomically to `<session>/runtime/hooks/on_mature_promoted-<id>.log`
+        without rolling back promotion on non-zero exit.
+        """
+        return await execute_default_mature_promotion_hook(self, item)
 
     def effective_watchdog_interval_seconds(
         self,

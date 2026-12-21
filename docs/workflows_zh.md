@@ -217,7 +217,9 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报还会汇总主干与 `shared/` 的累积代码体量，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
+放在 `PACKAGE_DIR / "prompts"` 下的模板可以通过 `{% extends "task-default/explorer/exploration.j2" %}` 按需覆盖指定模板块。内置现场简报还会汇总主干与 `shared/` 的累积代码体量，支持等价减法梳理分支（`adopted_conditions=[]`）抑制多代膨胀。
+
+如果任务需要在盲审通过之后再更新全局最佳产物，可以在 `<session>/shared/on_mature_promoted.py` 放置发布脚本，或在 `TaskDefaultWorkflow` 子类中覆盖 `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None`。节点通过 `Checker` 盲审并在 `lineage.sqlite3` 中提交为 `mature` 后，默认实现会以会话目录为工作目录执行 `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>`（同时传入环境变量 `FRSI_SESSION_DIR`、`FRSI_EXPLORATION_ID` 与 `FRSI_WORKSPACE`），并将标准输出与错误写入 `<session>/runtime/hooks/on_mature_promoted-<id>.log`。常规中途晋级会在后台串行执行该脚本，不阻塞 `Explorer` 槽位继续探索；带 `finish` 结项的最终晋级则会在会话写入结束状态前同步等待脚本跑完。脚本返回非零退出码时不会回滚 `mature` 状态，而是记录日志并通知 `Watchdog` 与 `Experimenter`。更多可覆盖方法可直接查看 `src/forersi/workflows/task/default/workflow.py` 中的 `TaskDefaultWorkflow` 类定义。
 
 ## 调用子工作流
 
@@ -249,6 +251,8 @@ forersi check --workflow ./my_workflow --task task.md
 forersi check --workflow ./my_workflow --static-only
 forersi check --workflow ./my_workflow --task task.md --detach
 ```
+
+第 2 层报告开头是一张裁决表，给四条轨迹各自标上 `PASS`、`AT-RISK` 或 `BROKEN`。只要有一行是 `BROKEN`，就说明走查发现了真实的闭环故障，比如死锁、盲审被绕过，或者全局产物在盲审前就被覆写。这时即使第 1 层已经通过，命令也会在报告上方和末尾各打印一次 `Workflow cognitive pre-mortem FAILED`，并以退出码 `1` 结束。报告里找不到可读的裁决表时同样按未通过处理，因为没人读得懂的通过不算通过。`AT-RISK` 的轨迹会被点名列出，但退出码仍是 `0`。每份完整报告还会保存到 ForeRSI 状态目录（`$XDG_STATE_HOME/forersi`、`~/.local/state/forersi` 或 `%LOCALAPPDATA%\forersi`）下的 `check-reports/`，终端会打印保存路径，方便人或智能体事后回看。
 
 ## 打包成插件复用
 

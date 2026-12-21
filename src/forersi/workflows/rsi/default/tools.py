@@ -59,7 +59,7 @@ from forersi.workflows.principles import PRINCIPLES_DIR, resolve_principle_paths
 from forersi.workflows.sidecar.watchdog.watchdog_loop import WATCHDOG_CAUSAL_RESET_FILENAME
 from forersi.workflows.task.default.workflow import find_hot_switch_incompatible_overrides
 
-from .checkpoint import FirstLapHypothesis
+from .checkpoint import DEFAULT_OUTER_WAKE_EVENTS, MIN_OUTER_WAKE_EVENTS, FirstLapHypothesis
 
 if TYPE_CHECKING:
     from .workflow import RsiDefaultWorkflow
@@ -151,7 +151,10 @@ class EvidenceAndDynamicsReview(BaseModel):
     target_bottleneck_summary: str | None = None
     superseded_rules_or_shims_to_delete: list[str] = Field(default_factory=list)
     next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(default=3, ge=1)
+    wake_after_inner_events: int = Field(
+        default=DEFAULT_OUTER_WAKE_EVENTS,
+        ge=MIN_OUTER_WAKE_EVENTS,
+    )
 
 
 class SupervisionTurnDecision(BaseModel):
@@ -167,7 +170,10 @@ class SupervisionTurnDecision(BaseModel):
     verification_commands: list[str] = Field(default_factory=list)
     inspected_candidate_modules: list[str] = Field(default_factory=list)
     next_check_after_seconds: int = Field(default=1800, ge=10)
-    wake_after_inner_events: int = Field(default=3, ge=1)
+    wake_after_inner_events: int = Field(
+        default=DEFAULT_OUTER_WAKE_EVENTS,
+        ge=MIN_OUTER_WAKE_EVENTS,
+    )
     first_lap_hypothesis: FirstLapHypothesis | None = None
     active_inner_session: str | None = None
     observing_candidate_id: str | None = None
@@ -699,7 +705,7 @@ class SupervisorAgent(BaseAgent):
         finalize_session: bool = False,
         continue_immediately: bool = False,
         next_check_after_seconds: int = 1800,
-        wake_after_inner_events: int = 3,
+        wake_after_inner_events: int = DEFAULT_OUTER_WAKE_EVENTS,
         first_lap_hypothesis: FirstLapHypothesis | None = None,
     ) -> dict[str, object]:
         """Submit Step-2 workflow supervision decision."""

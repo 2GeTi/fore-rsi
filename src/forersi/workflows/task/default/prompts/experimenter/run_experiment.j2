@@ -6,6 +6,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 {% set is_menu = menu_mode | default(false) %}
 {% set claim_fn = claim_tool | default("claim_experiment") %}
 {% set return_fn = return_tool | default("return_queued_experiment") %}
+{% set release_fn = release_tool | default("release_interrupted_lease") %}
 {% if is_menu %}
 Let's triage, claim, and launch the highest-information experiment(s) from the pending candidate queue ({{ menu_entries | length }} queued item(s), {{ free_units | length }} free unit(s)){% if (wave_size | default(1)) > 1 %} in wave {{ wave_index }}/{{ wave_size }} alongside {{ wave_peers | human_list(code=true) }}{% endif %}.
 {% elif batch_assignments %}
@@ -47,6 +48,8 @@ Let's measure item `#{{ exploration_item.exploration_id }}` ({{ exploration_item
     "node_spend": node_spend,
     "resumed_interrupted": resumed_interrupted,
     "interrupted_note": interrupted_note,
+    "cleanup_command": cleanup_command | default(""),
+    "last_cleanup_status": last_cleanup_status | default(""),
 }] %}
 {% for entry in items %}
 ### Assigned Item `#{{ entry.exploration_item.exploration_id }}` ({{ entry.exploration_item.name }})
@@ -55,7 +58,7 @@ Let's measure item `#{{ exploration_item.exploration_id }}` ({{ exploration_item
 - Parents: {{ entry.exploration_item.parent_exploration_ids | human_list(prefix="#", code=true) }} | Ancestors: {{ entry.ancestor_ids | human_list(prefix="#", code=true) }}
 {% if entry.exploration_item.prior_stage_durations %}- Earlier stage duration(s) (seconds): {{ entry.exploration_item.prior_stage_durations | human_list(conjunction="") }}
 {% endif %}- Units: needs {{ entry.exploration_item.required_units }}, leased {{ entry.leased_units | human_list(empty="none", code=true) }} ({{ entry.resource_grant }})
-{% if entry.resumed_interrupted %}- Resuming after interruption{% if entry.interrupted_note %} (`{{ entry.interrupted_note }}`){% endif %}: inspect leased devices, live processes, and existing logs in `artifacts/` first; resume tracking if healthy, submit report if already done, or clean leftovers before restarting.
+{% if entry.resumed_interrupted %}- Resuming after interruption{% if entry.interrupted_note %} (`{{ entry.interrupted_note }}`){% endif %}{% if entry.cleanup_command %} (registered cleanup: `{{ entry.cleanup_command }}`){% endif %}{% if entry.last_cleanup_status %} (last cleanup: `{{ entry.last_cleanup_status }}`){% endif %}: inspect leased devices, live local/remote processes, and existing logs in `artifacts/` first; resume tracking if healthy, submit report if already done, or verify process cleanup and free the units via `{{ release_fn }}`.
 {% endif %}- Experiment specification:
 {{ entry.exploration_item.experiment_spec }}
 {% endfor %}
@@ -67,10 +70,11 @@ How to triage and run experiments cleanly:
 - Check candidate diffs (`diff -ru` vs parent), `record.md` probe notes, `{{ shared_directory }}/` scripts, and raw `artifacts/` directly rather than trusting summaries or wrapper exit codes.
 - Retire or supersede duplicates and already-falsified variants via `{{ return_fn }}` (`disposition="supersede"` or `"retire"`), park lower-leverage items via `disposition="defer"`, and fast-bounce pre-launch build/startup bugs or unexecuted edits via `disposition="bounce"` (`retire=false`, `resources_released=true`). Fix shared host dependency, toolchain, or harness gaps atomically (temp-file + `mv`) in `{{ shared_directory }}/` across all active hosts without disturbing running jobs and update `{{ runbook_path }}` rather than blaming shared-infra gaps on candidates.
 - Prioritize operator-requested directions, fast `screen` probes, clean external-floor reproductions, stepping stones (`adopted_conditions=[]`), multi-parent syntheses, and warm-unit matches ahead of unverified heavy `full` sweeps; run `full` candidates through progressive fast screening before full `"valid"` runs.
-- Keep isolated free units busy in parallel without waiting idly for shared hosts to empty, run `code_workspace_path` strictly read-only, and verify 100% `#0` workload parity before marking any measurement `"valid"`.
+- Keep isolated free units busy in parallel without waiting idly for shared hosts to empty, run `code_workspace_path` strictly read-only, keep candidate outputs inside each node's `artifacts/` directory without touching global session deliverables before blind review (global deliverables are published after promotion via `{{ shared_directory }}/on_mature_promoted.py`), and verify 100% `#0` workload parity before marking any measurement `"valid"`.
 
 Settle every {% if is_menu %}claimed, returned, or deferred{% else %}assigned{% endif %} item on this turn (and write a clear conversational reply summarizing what you launched, measured, or bounced):
 - To prune, defer, supersede, or fast-bounce a non-`#0` item: call `{{ return_fn }}` with `resources_released=true`.
+- To free a recovered interrupted hardware lease after confirming local and remote processes exited: call `{{ release_fn }}` with a clear `verification_note`.
 - If blocked on occupied multi-unit capacity: call `{{ track_tool }}` with `state="waiting_for_capacity"`{% if is_menu %} (or if `required_units` exceeds total inventory, settle via `{{ tool }}` with empty `measurements` and `resources_released=true`){% endif %}.
 - For a short run (`<= ~2-3 min`, including fast screens/probes, when running inline will not leave other free units idle with queued work): {% if is_menu %}claim units via `{{ claim_fn }}`, {% endif %}run synchronously in this turn, open raw `artifacts/` directly to verify real output behavior and `#0` parity, clean per-item processes while keeping healthy warm services alive, write `experiment_report.md` (leading with 2 plain outcome sentences) and `experiment_report.json`, and call `{{ tool }}`.
-- For a longer multi-minute run or parallel multi-unit launch (launch detached jobs on free units first so hardware never idles behind an inline wait): {% if is_menu %}claim units via `{{ claim_fn }}`, {% endif %}launch a detached wrapper (`nohup`/`setsid` with exit cleanup), confirm the wrapper PID is alive, record it via `{{ track_tool }}` (`state="running"`), and end your turn.
+- For a longer multi-minute run or parallel multi-unit launch (launch detached jobs on free units first so hardware never idles behind an inline wait): {% if is_menu %}claim units via `{{ claim_fn }}`, {% endif %}launch a detached wrapper (`nohup`/`setsid` with exit cleanup), confirm the wrapper PID is alive, record it via `{{ track_tool }}` (`state="running"`, passing `cleanup_command` such as an SSH process-group kill or cloud-session stop command whenever execution runs off-box), and end your turn.

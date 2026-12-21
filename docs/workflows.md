@@ -217,7 +217,9 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
         }
 ```
 
-Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings also summarize cumulative workspace and `shared/` code footprint so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
+Templates in `PACKAGE_DIR / "prompts"` can override named blocks from `task-default` via `{% extends "task-default/explorer/exploration.j2" %}`. Built-in situational briefings also summarize cumulative workspace and `shared/` code footprint so metric-neutral subtractive consolidation branches (`adopted_conditions=[]`) keep multi-generation trees lean.
+
+To publish global deliverables only after blind review approves a candidate, place a script at `<session>/shared/on_mature_promoted.py` or override `async def on_mature_promoted(self, item: ExplorationItem) -> Path | None` on your `TaskDefaultWorkflow` subclass. Once `Checker` approves promotion and `status="mature"` is committed to `lineage.sqlite3`, the default hook runs `python <session>/shared/on_mature_promoted.py --session-dir <session_dir> --exploration-id <id> --workspace <workspace>` with `FRSI_SESSION_DIR`, `FRSI_EXPLORATION_ID`, and `FRSI_WORKSPACE` set, writing combined output to `<session>/runtime/hooks/on_mature_promoted-<id>.log`. Mid-run promotions run this hook serialized in the background so `Explorer` slots keep moving without stalling on long clean-room rebuilds, whereas final `finish` promotions wait for it to finish before recording session completion. Non-zero exits keep the `mature` promotion intact while alerting `Watchdog` and `Experimenter`. See `TaskDefaultWorkflow` in `src/forersi/workflows/task/default/workflow.py` for the full set of overridable hooks.
 
 ## Run a subworkflow
 
@@ -249,6 +251,8 @@ Use `--static-only` in CI hooks or `--detach` for headless plain-text output wit
 forersi check --workflow ./my_workflow --static-only
 forersi check --workflow ./my_workflow --task task.md --detach
 ```
+
+The Layer 2 report opens with a table that gives each of the four trajectories a verdict of `PASS`, `AT-RISK`, or `BROKEN`. A single `BROKEN` row means the walkthrough found a real closed-loop failure, such as a deadlock, a review bypass, or a deliverable overwritten before blind review, so the command prints `Workflow cognitive pre-mortem FAILED` above and below the report and exits with code `1` even though Layer 1 passed. The same happens when the report has no readable verdict table, because a pass nobody can read is not a pass. `AT-RISK` rows still exit `0` but are listed by name. Every full report is also saved under `check-reports/` in the ForeRSI state directory (`$XDG_STATE_HOME/forersi`, `~/.local/state/forersi`, or `%LOCALAPPDATA%\forersi`), and the saved path is printed so you or an agent can reread it later.
 
 ## Package as a plugin
 

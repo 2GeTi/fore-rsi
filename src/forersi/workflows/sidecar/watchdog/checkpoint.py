@@ -36,8 +36,10 @@ class SidecarWatchdogCheckpoint(LeadCheckerCheckpoint):
     seen_settled_candidate_count: int = 0
     seen_retired_streak_watermark: int = 0
     seen_reference_lag_watermark: int = 0
+    seen_self_retire_streak_watermark: int = 0
     seen_inner_retired_streak_watermark: int = 0
     seen_inner_reference_lag_watermark: int = 0
+    seen_inner_self_retire_streak_watermark: int = 0
     initial_checkin_done: bool = False
     next_check_after_seconds: int | None = None
     next_check_at_epoch: float | None = None

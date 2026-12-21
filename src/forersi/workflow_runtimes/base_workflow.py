@@ -197,6 +197,10 @@ class BaseWorkflow(ABC):
     workflow_name: ClassVar[str]
     agent_roles: ClassVar[Mapping[str, type[BaseAgent]]] = {}
     companion_role_names: ClassVar[frozenset[str]] = frozenset()
+    # Role names eligible for inbound `sidecar-watchdog` `preempt_and_steer` and
+    # `kick_and_respawn` actions. Read by `execute_watchdog_steers`, `execute_watchdog_kick`,
+    # `sidecar-watchdog` target validation, and `forersi check` orchestration IR extraction.
+    watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset()
     workflow_package_dir: ClassVar[Path | None] = None
     prompts_dirs: ClassVar[tuple[Path, ...]] = ()
     knowledge_base_dirs: ClassVar[tuple[Path, ...]] = ()
@@ -1333,7 +1337,9 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
+            notice = (
+                f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
+            )
             if await self.deliver_agent_notice(target_agent, notice, sender=sender, steer=urgent):
                 delivered_to.append(resolved_audience)
             return {
@@ -1356,7 +1362,9 @@ class BaseWorkflow(ABC):
                 audience=resolved_audience,
                 message=clean_msg,
             )
-            notice = f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
+            notice = (
+                f"Direct note from teammate {sender_id} (logged at `{channel_path}`):\n{clean_msg}"
+            )
             saved_workgroup.stash_saved_inbox(
                 saved_name, [{"sender": sender_id, "message": notice}]
             )

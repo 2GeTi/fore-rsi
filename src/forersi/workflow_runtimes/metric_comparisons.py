@@ -41,15 +41,20 @@ __all__ = [
     "ComparisonKey",
     "MeasuredBaseline",
     "Observation",
+    "build_reference_match_tokens",
     "comparable_groups",
     "comparison_baseline",
     "comparison_key",
     "compute_ancestors_map",
+    "count_nodes_referencing_token",
     "evaluate_landmark_gaps",
     "format_improvement_percent",
     "format_landmark_number",
     "group_measurements",
     "improvement_percent",
+    "match_landmarks_for_key",
+    "node_references_landmark",
+    "node_references_token",
     "relative_improvement_percent",
 ]
 
@@ -184,6 +189,158 @@ class AnchorGapSummary:
         return bool(self.matched_landmarks)
 
 
+WILDCARD_LANDMARK_CONDITIONS: frozenset[str] = frozenset({"", "default", "*"})
+
+
+def match_landmarks_for_key(
+    key: ComparisonKey,
+    landmarks: Sequence[ReferenceLandmark],
+) -> tuple[ReferenceLandmark, ...]:
+    """Match external landmarks to `(condition, metric, unit, direction)` without substring guessing.
+
+    Matching proceeds across three explicit structural tiers after verifying compatible `direction`
+    and `unit`:
+      1. Exact `(condition, metric)` match (case-folded, trimmed).
+      2. Wildcard/default condition (`""`, `"default"`, `"*"`) paired with an exact `metric` match.
+      3. Explicit composite `<sub_benchmark>_<sub_metric>` or `<sub_benchmark>/<sub_metric>` join
+         when a multi-benchmark suite records per-benchmark metrics under one evaluation condition
+         (for example `condition="kaggle_full", metric="dfthcsos_ratio"` paired with a landmark
+         declaring `condition="dfthcsos", metric="ratio"` or `metric="dfthcsos_ratio"`).
+    """
+    condition, metric, unit, direction = key
+    condition_clean = condition.strip().lower()
+    metric_clean = metric.strip().lower()
+    unit_clean = unit.strip().lower()
+
+    compatible = [
+        landmark
+        for landmark in landmarks
+        if (landmark.direction is None or landmark.direction == direction)
+        and (not landmark.unit or not unit_clean or landmark.unit.strip().lower() == unit_clean)
+    ]
+    if not compatible:
+        return ()
+
+    exact = tuple(
+        landmark
+        for landmark in compatible
+        if landmark.condition.strip().lower() == condition_clean
+        and landmark.metric.strip().lower() == metric_clean
+    )
+    if exact:
+        return exact
+
+    wildcard_condition = tuple(
+        landmark
+        for landmark in compatible
+        if landmark.metric.strip().lower() == metric_clean
+        and (
+            landmark.condition.strip().lower() in WILDCARD_LANDMARK_CONDITIONS
+            or condition_clean in WILDCARD_LANDMARK_CONDITIONS
+        )
+    )
+    if wildcard_condition:
+        return wildcard_condition
+
+    composite_scoped: list[ReferenceLandmark] = []
+    measurement_joined = {
+        f"{condition_clean}_{metric_clean}",
+        f"{condition_clean}/{metric_clean}",
+        f"{condition_clean}.{metric_clean}",
+    }
+    for landmark in compatible:
+        landmark_condition = landmark.condition.strip().lower()
+        landmark_metric = landmark.metric.strip().lower()
+        if not landmark_metric:
+            continue
+        landmark_joined = (
+            {
+                f"{landmark_condition}_{landmark_metric}",
+                f"{landmark_condition}/{landmark_metric}",
+                f"{landmark_condition}.{landmark_metric}",
+            }
+            if landmark_condition and landmark_condition not in WILDCARD_LANDMARK_CONDITIONS
+            else set()
+        )
+        same_condition_scoped_tail = landmark_condition == condition_clean and any(
+            metric_clean == f"{condition_clean}{sep}{landmark_metric}" for sep in ("/", "_", ".")
+        )
+        if (
+            metric_clean in landmark_joined
+            or landmark_metric in measurement_joined
+            or same_condition_scoped_tail
+        ):
+            composite_scoped.append(landmark)
+    return tuple(composite_scoped)
+
+
+def build_reference_match_tokens(raw_reference: str) -> tuple[str, ...]:
+    """Derive case-folded identifier tokens (`owner__repo`, `owner/repo`, `repo`) for citation checks."""
+    cleaned = raw_reference.strip().strip("/").lower()
+    if not cleaned:
+        return ()
+    for prefix in ("https://", "http://"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned.removeprefix(prefix)
+    for host_prefix in ("github.com/", "www.github.com/", "gitlab.com/", "huggingface.co/"):
+        if cleaned.startswith(host_prefix):
+            cleaned = cleaned.removeprefix(host_prefix)
+    cleaned = cleaned.removesuffix(".git").strip("/")
+    if not cleaned:
+        return ()
+
+    tokens: list[str] = [cleaned]
+    parts = [segment for segment in cleaned.split("/") if segment]
+    if len(parts) >= 2:
+        owner_repo = f"{parts[0]}/{parts[1]}"
+        tokens.append(owner_repo)
+        tokens.append(f"{parts[0]}__{parts[1]}")
+        if len(parts[1]) >= 5:
+            tokens.append(parts[1])
+    base = parts[-1]
+    tokens.append(base)
+    if "__" in base:
+        owner, repo = base.split("__", 1)
+        if owner and repo:
+            tokens.append(f"{owner}/{repo}")
+            if len(repo) >= 5:
+                tokens.append(repo)
+    return tuple(dict.fromkeys(token for token in tokens if len(token) >= 4))
+
+
+def node_references_token(item: ExplorationItem, raw_reference: str) -> bool:
+    """Return `True` when `item` cites `raw_reference` in `external_refs` or primary node fields."""
+    variants = build_reference_match_tokens(raw_reference)
+    if not variants:
+        return False
+    haystack = " ".join(
+        [
+            item.name,
+            item.description,
+            item.analysis_summary or "",
+            item.branch_stop_reason or "",
+            *item.external_refs,
+        ]
+    ).lower()
+    return any(token in haystack for token in variants)
+
+
+def count_nodes_referencing_token(
+    nodes: Sequence[ExplorationItem],
+    raw_reference: str,
+) -> int:
+    """Count how many `nodes` cite `raw_reference` (or its normalized `owner/repo` slug)."""
+    return sum(1 for item in nodes if node_references_token(item, raw_reference))
+
+
+def node_references_landmark(item: ExplorationItem, landmark: ReferenceLandmark) -> bool:
+    """Return `True` when `item` explicitly cites, reproduces, or falsifies `landmark`."""
+    if landmark.source_ref and node_references_token(item, landmark.source_ref):
+        return True
+    label_clean = landmark.label.strip()
+    return len(label_clean) >= 4 and node_references_token(item, label_clean)
+
+
 def evaluate_landmark_gaps(
     key: ComparisonKey,
     candidate_value: float | None,
@@ -200,30 +357,26 @@ def evaluate_landmark_gaps(
     if not landmarks:
         return AnchorGapSummary(key=key)
 
-    condition, metric, unit, direction = key
+    _, _, unit, direction = key
     higher_is_better = direction == "higher"
-    matched = tuple(
-        lm
-        for lm in landmarks
-        if lm.condition == condition
-        and lm.metric == metric
-        and (lm.direction is None or lm.direction == direction)
-        and (not lm.unit or not unit or lm.unit.lower() == unit.lower())
-    )
+    matched = match_landmarks_for_key(key, landmarks)
     if not matched:
         return AnchorGapSummary(key=key)
 
     floor_candidates = [
-        lm
-        for lm in matched
-        if lm.kind in ("oss_floor", "official_reference") and lm.reproducible_in_env is not False
+        landmark
+        for landmark in matched
+        if landmark.kind in ("oss_floor", "official_reference")
+        and landmark.reproducible_in_env is not False
     ]
     target_candidates = [
-        lm for lm in matched if lm.kind in ("leaderboard_target", "theoretical_bound")
+        landmark
+        for landmark in matched
+        if landmark.kind in ("leaderboard_target", "theoretical_bound")
     ]
 
-    def orient(lm: ReferenceLandmark) -> float:
-        return lm.value if higher_is_better else -lm.value
+    def orient(landmark: ReferenceLandmark) -> float:
+        return landmark.value if higher_is_better else -landmark.value
 
     strongest_floor = max(floor_candidates, key=orient) if floor_candidates else None
     strongest_target = max(target_candidates, key=orient) if target_candidates else None
@@ -236,12 +389,11 @@ def evaluate_landmark_gaps(
             strongest_target=strongest_target,
         )
 
-    resolved_unit = unit
     vs_floor = (
         compute_single_anchor_delta(
             anchor=strongest_floor,
             role="floor",
-            unit=resolved_unit or strongest_floor.unit,
+            unit=unit or strongest_floor.unit,
             direction=direction,
             candidate_value=float(candidate_value),
         )
@@ -252,7 +404,7 @@ def evaluate_landmark_gaps(
         compute_single_anchor_delta(
             anchor=strongest_target,
             role="target",
-            unit=resolved_unit or strongest_target.unit,
+            unit=unit or strongest_target.unit,
             direction=direction,
             candidate_value=float(candidate_value),
         )

@@ -26,7 +26,7 @@ How to evaluate and settle this node honestly:
 {% else %}- Choosing `action`:
   - Keep iterating inside this node (`publish=false`):{% if exploration_item.experiment_result %} `"retry_experiment"` to fix a concrete bug, clean trial remnants, or complete under-trained convergence;{% endif %} `"advance_experiment"` to scale from a verified probe, warm-start, or floor reproduction to full target-level evaluation.
   - Retire this branch (`publish=false`): `"start_new_round"` after a measured low-asymptote plateau, direct capability-probe disproof, or supersession (use `"continue_exploration"` only when immediately forking a direct child node from this checkout).
-  - Promote (`publish=true`) or wrap up the whole task (`"finish"`): promote verified `"valid"` wins or verified stepping stones (`adopted_conditions=[]`).{% if exploration_item.parent_exploration_ids | length > 1 %} Multi-parent syntheses require full `"valid"` verification before final frontier promotion.{% endif %}
+  - Promote (`publish=true`) or wrap up the whole task (`"finish"`): promote verified `"valid"` wins or verified stepping stones (`adopted_conditions=[]`); once `Checker` approves promotion to `mature`, the runtime triggers `{{ shared_directory }}/on_mature_promoted.py` (when present) to publish global best deliverables.{% if exploration_item.parent_exploration_ids | length > 1 %} Multi-parent syntheses require full `"valid"` verification before final frontier promotion.{% endif %}
 {% endif %}
 
 When you are ready to settle:

@@ -60,6 +60,11 @@ from forersi.workflow_runtimes.workspace_reclamation import resolve_parent_check
 from forersi.workflows.sidecar.checker.checker import KnowledgeNoteProposal
 
 from .checkpoint import EvaluationMode, NextAction, TargetProfileStudyMode
+from .lease_teardown import (
+    InterruptedLeaseDisposition,
+    teardown_experiment_lease,
+    verify_and_release_interrupted_lease,
+)
 from .reference_adoption import (
     ReferenceAdoptionSubmission,
     ReferenceNodeSelection,
@@ -169,7 +174,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
                 self.submit_task,
                 self.request_exploration_direction,
                 self.relay_experiment_result,
-                self.confirm_experiment_cleanup,
                 self.resume_workflow,
                 self.stop_workflow,
             ),
@@ -275,17 +279,6 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         except DOMAIN_TOOL_ERRORS as error:
             raise ToolError(str(error)) from error
         return {"settled_experiment_id": eid}
-
-    async def confirm_experiment_cleanup(
-        self,
-        exploration_id: str,
-        *,
-        workflow: TaskDefaultWorkflow,
-    ) -> dict[str, object]:
-        """Release any interrupted hardware lease held by `exploration_id`."""
-        workflow.experiments.release_item_lease(exploration_id.strip())
-        workflow.save_checkpoint()
-        return {"released_exploration_id": exploration_id.strip()}
 
     async def resume_workflow(self, *, workflow: TaskDefaultWorkflow) -> dict[str, int]:
         """Resume a paused `TaskDefaultWorkflow` session."""
@@ -1125,6 +1118,7 @@ class ExperimenterAgent(BaseAgent):
             register_agent_tool(self.claim_experiment),
             register_agent_tool(self.set_experiment_capacity),
             register_agent_tool(self.track_experiment),
+            register_agent_tool(self.release_interrupted_lease),
             register_agent_tool(self.return_queued_experiment),
             register_agent_tool(self.submit_experiment_report),
             register_agent_tool(self.send_team_message),
@@ -1161,9 +1155,16 @@ class ExperimenterAgent(BaseAgent):
             with suppress(FileNotFoundError):
                 item = self.workflow.exploration_pool.get(eid)
                 item_dir = self.workflow.exploration_pool.item_directory(eid, item.name)
+                extra_flags = ""
+                if lease.interrupted:
+                    extra_flags += ", interrupted=True"
+                if lease.cleanup_command:
+                    extra_flags += f", cleanup_command={lease.cleanup_command!r}"
+                if lease.last_cleanup_status:
+                    extra_flags += f", last_cleanup_status={lease.last_cleanup_status!r}"
                 lines.append(
                     f"- Active lease `#{eid}` (`{item.name}`): units={list(lease.units)}, "
-                    f"mode=`{lease.evaluation_mode}`, pid={lease.pid}, "
+                    f"mode=`{lease.evaluation_mode}`, pid={lease.pid}{extra_flags}, "
                     f"estimated_seconds={lease.estimated_seconds}, note={lease.note!r}, "
                     f"artifacts=`{item_dir / 'artifacts'}`, report_json=`{item_dir / EXPERIMENT_REPORT_FILENAME}`"
                 )
@@ -1272,19 +1273,40 @@ class ExperimenterAgent(BaseAgent):
         estimated_seconds: int | None = None,
         note: str = "",
         pid: int | None = None,
+        cleanup_command: str = "",
         required_units: int | None = None,
         check_after_seconds: float | None = None,
     ) -> dict[str, object]:
-        """Track a detached background run or defer an item awaiting occupied capacity."""
+        """Track a detached background run (with optional remote/cloud `cleanup_command`) or defer awaiting capacity."""
         self.require_tool_submission("track_experiment", allow_multiple=True)
         eid = exploration_id.strip()
         if state == "waiting_for_capacity":
-            self.workflow.experiments.release_item_lease(eid, requeue=True)
+            if eid in self.workflow.experiments.active_leases:
+                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
+                    self.workflow.experiments,
+                    eid,
+                    reason=f"Deferred waiting_for_capacity ({self.agent_name})",
+                    requeue=True,
+                )
+                if not cleaned_ok:
+                    raise ToolError(
+                        f"Could not free active lease on `#{eid}` ({cleanup_detail}); "
+                        "verify process termination and call `release_interrupted_lease`."
+                    )
+            else:
+                self.workflow.experiments.release_item_lease(eid, requeue=True)
             if required_units is not None and required_units >= 1:
                 self.workflow.exploration_pool.update(eid, required_units=int(required_units))
             self.tracked_in_turn.add(eid)
             self.workflow.save_checkpoint()
             return {"exploration_id": eid, "state": "waiting_for_capacity"}
+
+        item = self.workflow.exploration_pool.get(eid)
+        if item.status not in ("queued_for_experiment", "experimenting"):
+            raise ToolError(
+                f"Item `#{eid}` is `{item.status}`, not active; verify host cleanup and call "
+                "`release_interrupted_lease` to free its leased units."
+            )
 
         lease = self.workflow.experiments.active_leases.get(eid)
         if lease is None:
@@ -1298,8 +1320,20 @@ class ExperimenterAgent(BaseAgent):
                 )
             except ValueError as error:
                 raise ToolError(str(error)) from error
+        elif item.status == "queued_for_experiment":
+            self.workflow.exploration_pool.update(
+                eid,
+                status="experimenting",
+                experimenter_name=self.agent_name,
+                experimenter_model=self.agent_runtime.agent_config.model,
+            )
+        lease.owner = self.agent_name
         lease.pid = pid
         lease.note = note.strip()
+        if cleanup_command.strip():
+            lease.cleanup_command = cleanup_command.strip()
+        lease.interrupted = False
+        lease.last_cleanup_status = ""
         if experiment_commands:
             lease.experiment_commands = tuple(experiment_commands)
         if estimated_seconds is not None:
@@ -1308,7 +1342,37 @@ class ExperimenterAgent(BaseAgent):
         lease.due_at_monotonic = time.monotonic() + lease.check_after_seconds
         self.tracked_in_turn.add(eid)
         self.workflow.save_checkpoint()
-        return {"exploration_id": eid, "state": "running", "leased_units": list(lease.units)}
+        return {
+            "exploration_id": eid,
+            "state": "running",
+            "leased_units": list(lease.units),
+            "cleanup_command": lease.cleanup_command,
+        }
+
+    async def release_interrupted_lease(
+        self,
+        exploration_id: str,
+        verification_note: str,
+        *,
+        disposition: InterruptedLeaseDisposition = "requeue",
+        run_cleanup_command: bool = True,
+    ) -> dict[str, object]:
+        """Verify local/remote process termination and release an interrupted hardware lease directly."""
+        self.require_tool_submission("release_interrupted_lease", allow_multiple=True)
+        eid = exploration_id.strip()
+        try:
+            result = await verify_and_release_interrupted_lease(
+                self.workflow.experiments,
+                eid,
+                experimenter_name=self.agent_name,
+                verification_note=verification_note,
+                disposition=disposition,
+                run_cleanup_command=run_cleanup_command,
+            )
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+        self.settled_in_turn.add(eid)
+        return result
 
     async def return_queued_experiment(
         self,
@@ -1329,12 +1393,43 @@ class ExperimenterAgent(BaseAgent):
         if eid == BASELINE_ID and (retire or disposition in ("retire", "supersede")):
             raise ToolError("Baseline `#0` cannot be retired by `return_queued_experiment`.")
         should_retire = retire or disposition in ("retire", "supersede")
+        cleaned_reason = reason.strip()
+        if eid in self.workflow.experiments.active_leases:
+            if disposition == "defer":
+                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
+                    self.workflow.experiments,
+                    eid,
+                    reason=f"Deferred by {self.agent_name}: {cleaned_reason}",
+                    requeue=True,
+                    deferred=True,
+                )
+            else:
+                cleaned_ok, cleanup_detail = await teardown_experiment_lease(
+                    self.workflow.experiments,
+                    eid,
+                    reason=cleaned_reason,
+                    retire_reason=cleaned_reason if should_retire else None,
+                    bounce_reason=(
+                        None if should_retire else f"Bounced before measurement: {cleaned_reason}"
+                    ),
+                )
+            self.settled_in_turn.add(eid)
+            self.workflow.save_checkpoint()
+            self.workflow.explorers.wake_all()
+            if not cleaned_ok:
+                return {
+                    "exploration_id": eid,
+                    "disposition": disposition,
+                    "lease_cleanup_pending": cleanup_detail,
+                }
+            return {"exploration_id": eid, "disposition": disposition}
+
         if disposition == "defer":
             self.workflow.experiments.release_item_lease(eid, requeue=True, deferred=True)
         else:
             self.workflow.experiments.return_queued_item(
                 eid,
-                reason=reason.strip(),
+                reason=cleaned_reason,
                 retire=should_retire,
             )
         self.settled_in_turn.add(eid)

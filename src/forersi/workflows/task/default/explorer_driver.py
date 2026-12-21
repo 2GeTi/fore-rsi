@@ -30,17 +30,20 @@ from forersi.workflow_runtimes.experiment_report import (
 from forersi.workflow_runtimes.exploration_pool import (
     ExplorationItem,
     compute_settled_since_primary_advance,
+    is_zero_hardware_local_retirement,
+    measure_self_retire_escalation,
 )
 from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
 from forersi.workflow_runtimes.session_monitor import (
     count_settled_candidates_behind_external_reference,
+    read_active_explorer_slot_count,
 )
 from forersi.workflow_runtimes.task_pool_workflow import (
     append_decision_ledger_entry,
     decision_ledger_file_path,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.task_state import TaskStop
+from forersi.workflow_runtimes.task_state import TaskStop, read_reference_landmarks
 from forersi.workflow_runtimes.turn1_briefing import (
     DeadEndAutopsy,
     KickDirective,
@@ -420,7 +423,8 @@ class ExplorerPoolDriver:
                         pool_items,
                     )[:8],
                     "settled_since_primary_advance": compute_settled_since_primary_advance(
-                        pool_items
+                        pool_items,
+                        landmarks=read_reference_landmarks(self.workflow.session_directory),
                     ),
                     "tool": "submit_exploration_item",
                     "study_tool": "request_primary_study",
@@ -861,6 +865,7 @@ class ExplorerPoolDriver:
         verdict = check.verdicts[0]
 
         if verdict.approved:
+            prior_status = item.status
             self.workflow.exploration_pool.update(
                 eid,
                 status="mature",
@@ -892,6 +897,13 @@ class ExplorerPoolDriver:
 
             if is_base:
                 self.workflow.checkpoint.baseline_settled = True
+
+            promoted_item = self.workflow.exploration_pool.get(eid)
+            await self.workflow.promotion_hooks.schedule_or_await(
+                promoted_item,
+                prior_status=prior_status,
+                wait=(check.stop_confirmation is not None or is_finish),
+            )
 
             if check.stop_confirmation is not None:
                 rev = self.workflow.task.current_task
@@ -1041,21 +1053,30 @@ class ExplorerPoolDriver:
         settled = [
             it
             for it in items
-            if it.exploration_id != BASELINE_ID and it.status in ("mature", "retired")
+            if it.exploration_id != BASELINE_ID
+            and it.status in ("mature", "retired")
+            and not is_zero_hardware_local_retirement(it)
         ]
+        self_retire_escalation = measure_self_retire_escalation(
+            items,
+            active_explorer_slots=read_active_explorer_slot_count(self.workflow.session_directory),
+        )
         if (
             len(settled) - self.workflow.checkpoint.last_impasse_restudy_settled_count
             < IMPASSE_RESTUDY_STREAK
+            and not self_retire_escalation
         ):
             return False
-        stagnant_streak = compute_settled_since_primary_advance(items)
+        landmarks = read_reference_landmarks(self.workflow.session_directory)
+        stagnant_streak = compute_settled_since_primary_advance(items, landmarks=landmarks)
         ref_lag = count_settled_candidates_behind_external_reference(
             self.workflow.session_directory,
             items,
         )
         tail = settled[-IMPASSE_RESTUDY_STREAK:]
         if (
-            stagnant_streak >= IMPASSE_RESTUDY_STREAK
+            self_retire_escalation
+            or stagnant_streak >= IMPASSE_RESTUDY_STREAK
             or ref_lag >= IMPASSE_RESTUDY_STREAK
             or (len(tail) == IMPASSE_RESTUDY_STREAK and all(it.status == "retired" for it in tail))
         ):

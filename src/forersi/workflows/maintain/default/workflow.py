@@ -50,6 +50,9 @@ class ForersiMaintainWorkflow(
         CheckerAgent.role_name: CheckerAgent,
     }
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog"})
+    watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
+        {MaintainerAgent.role_name}
+    )
     checkpoint_cls = ForersiMaintainCheckpoint
     coordinator_role_cls = CoordinatorAgent
     lead_role_cls = MaintainerAgent
@@ -129,7 +132,8 @@ class ForersiMaintainWorkflow(
                 (
                     m
                     for m in group.members_of_role(MaintainerAgent)
-                    if target in (m.get_full_name(), m.agent_name)
+                    if m.role_name in self.watchdog_preemptable_role_names
+                    and target in (m.get_full_name(), m.agent_name)
                 ),
                 None,
             )
@@ -157,7 +161,8 @@ class ForersiMaintainWorkflow(
             (
                 m
                 for m in group.members_of_role(MaintainerAgent)
-                if target in (m.get_full_name(), m.agent_name)
+                if m.role_name in self.watchdog_preemptable_role_names
+                and target in (m.get_full_name(), m.agent_name)
             ),
             None,
         )

@@ -251,10 +251,6 @@ def format_single_wake_reason(raw_reason: str) -> str:
         prefix, rest = cleaned.split("): ", 1)
         inner_name = prefix[len("inner_session(") :].strip()
         return f"from managed inner session `{inner_name}`, {format_single_wake_reason(rest)}"
-    if cleaned.startswith("[inner:") and "] " in cleaned:
-        prefix, rest = cleaned.split("] ", 1)
-        inner_name = prefix[len("[inner:") :].strip()
-        return f"from managed inner session `{inner_name}`, {format_single_wake_reason(rest)}"
     if cleaned in WAKE_REASON_LABELS:
         return WAKE_REASON_LABELS[cleaned]
     match = PARENTHETICAL_WAKE_RE.match(cleaned)
@@ -278,6 +274,11 @@ def format_single_wake_reason(raw_reason: str) -> str:
             return f"an in-flight worker went through multiple context compactions ({detail})"
         if head == "stagnant_frontier":
             return f"the primary metric has not advanced ({detail})"
+        if head == "local_self_retire_without_promotion_streak":
+            return (
+                "Explorers keep retiring their own candidates without ever asking the blind "
+                f"Checker ({detail})"
+            )
         readable_head = head.replace("_", " ")
         return f"{readable_head} ({detail})" if detail else readable_head
     if cleaned.startswith("<") and cleaned.endswith(">"):

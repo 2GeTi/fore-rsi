@@ -6,6 +6,9 @@
 from forersi.workflow_runtimes.exploration_pool.lineage_queries import (
     collect_workspace_code_footprint,
     compute_settled_since_primary_advance,
+    count_trailing_local_self_retirements,
+    is_zero_hardware_local_retirement,
+    measure_self_retire_escalation,
     validate_and_select_parent_anchors,
 )
 from forersi.workflow_runtimes.exploration_pool.models import (
@@ -40,9 +43,12 @@ __all__ = [
     "SessionProgress",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
+    "count_trailing_local_self_retirements",
     "database_commit_token",
     "format_compact_duration",
     "format_seconds",
+    "is_zero_hardware_local_retirement",
+    "measure_self_retire_escalation",
     "read_submission",
     "validate_and_select_parent_anchors",
 ]

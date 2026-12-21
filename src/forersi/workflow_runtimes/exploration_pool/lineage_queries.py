@@ -28,6 +28,7 @@ from forersi.workflow_runtimes.metric_comparisons import (
     format_improvement_percent,
     group_measurements,
     improvement_percent,
+    node_references_landmark,
 )
 
 if TYPE_CHECKING:
@@ -38,6 +39,9 @@ __all__ = [
     "build_comparison_catalog",
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
+    "count_trailing_local_self_retirements",
+    "is_zero_hardware_local_retirement",
+    "measure_self_retire_escalation",
     "validate_and_select_parent_anchors",
 ]
 
@@ -336,17 +340,101 @@ def build_comparison_catalog(
     return tuple(catalog)
 
 
-def compute_settled_since_primary_advance(items: Sequence[ExplorationItem]) -> int:
-    """Count settled session candidates since the primary frontier last genuinely advanced.
+WATCHDOG_RESPAWN_STOP_PREFIX = "Watchdog circuit-breaker respawn:"
+SUPERSEDED_STOP_PREFIX = "Superseded by #"
 
-    Excludes `adopted_conditions=[]` stepping-stone/foundation nodes and non-advancing secondary
-    commits from resetting the stagnation counter so prolonged primary-metric plateaus trigger
-    fresh cross-disciplinary `STUDY_PRIMARY` restudy reliably.
+
+def is_zero_hardware_local_retirement(item: ExplorationItem) -> bool:
+    """Return `True` when a candidate self-retired or was superseded locally with zero hardware run."""
+    if item.exploration_id == BASELINE_ID or item.status != "retired":
+        return False
+    if item.cleanup_pending:
+        return False
+    stop_reason = (item.branch_stop_reason or "").strip()
+    if stop_reason.startswith(WATCHDOG_RESPAWN_STOP_PREFIX):
+        return False
+    return (
+        item.experiment_result is None
+        and not item.measurements
+        and not item.prior_stage_evaluations
+        and not item.experiment_commands
+        and item.total_experiment_seconds() == 0
+    )
+
+
+def is_unilateral_explorer_self_retirement(item: ExplorationItem) -> bool:
+    """Return `True` when an Explorer retired a node (`publish=False` or local disproof) without Checker audit."""
+    if item.exploration_id == BASELINE_ID or item.status != "retired":
+        return False
+    if item.checker_name is not None:
+        return False
+    stop_reason = (item.branch_stop_reason or "").strip()
+    if stop_reason.startswith(WATCHDOG_RESPAWN_STOP_PREFIX):
+        return False
+    if stop_reason.startswith(SUPERSEDED_STOP_PREFIX):
+        return False
+    return not ("superseded" in stop_reason.lower() and is_zero_hardware_local_retirement(item))
+
+
+def count_trailing_local_self_retirements(items: Sequence[ExplorationItem]) -> int:
+    """Count trailing unilateral `publish=False` self-retirements since the last Checker review or `mature` promotion."""
+    settled = [
+        (index, item)
+        for index, item in enumerate(items)
+        if item.exploration_id != BASELINE_ID
+        and item.reused_from is None
+        and item.status in ("mature", "retired")
+    ]
+    ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
+    streak = 0
+    for _, item in reversed(ordered):
+        stop_reason = (item.branch_stop_reason or "").strip()
+        if item.status == "retired" and (
+            stop_reason.startswith(SUPERSEDED_STOP_PREFIX)
+            or ("superseded" in stop_reason.lower() and is_zero_hardware_local_retirement(item))
+        ):
+            continue
+        if is_unilateral_explorer_self_retirement(item):
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def measure_self_retire_escalation(
+    items: Sequence[ExplorationItem],
+    *,
+    active_explorer_slots: int,
+) -> int:
+    """Return the unilateral self-retire streak once it calls for supervision, otherwise `0`.
+
+    The streak calls for supervision once it exceeds `2 * active_explorer_slots`: by then every
+    active `Explorer` slot has, on average, retired its own work twice in a row without a single
+    Checker review, which is past the point where self-retirement is healthy fast falsification
+    and into avoiding blind review. Every watchdog, supervisor, and `Explorer` restudy gate reads
+    this one rule.
+    """
+    streak = count_trailing_local_self_retirements(items)
+    return streak if streak > 2 * max(1, active_explorer_slots) else 0
+
+
+def compute_settled_since_primary_advance(
+    items: Sequence[ExplorationItem],
+    *,
+    landmarks: Sequence[ReferenceLandmark] = (),
+) -> int:
+    """Count hardware-settled session candidates since the primary frontier last genuinely advanced.
+
+    Excludes `adopted_conditions=[]` stepping-stone/foundation nodes, zero-hardware fast probe
+    self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`), and
+    sub-floor micro-gains on any axis where a stronger reproducible external floor
+    (`untested_stronger_floor`) still stands neither reached nor cited/tested/falsified by any
+    settled candidate.
     """
     item_list = list(items)
     settled_session = [
-        (idx, item)
-        for idx, item in enumerate(item_list)
+        (index, item)
+        for index, item in enumerate(item_list)
         if item.exploration_id != BASELINE_ID
         and item.reused_from is None
         and item.status in ("mature", "retired")
@@ -361,42 +449,87 @@ def compute_settled_since_primary_advance(items: Sequence[ExplorationItem]) -> i
     baseline_index, grouped = group_measurements(item_list, include_stage_history=False)
     comparable = comparable_groups(item_list, grouped)
 
+    strongest_floor_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
+    if landmarks:
+        for key in comparable:
+            gap_summary = evaluate_landmark_gaps(key, None, landmarks)
+            if gap_summary.strongest_floor is not None:
+                floor_landmark = gap_summary.strongest_floor
+                floor_oriented = (
+                    floor_landmark.value if key[3] == "higher" else -floor_landmark.value
+                )
+                strongest_floor_by_key[key] = (floor_landmark, floor_oriented)
+
+    prior_settled_references = [
+        item
+        for item in item_list
+        if item.exploration_id != BASELINE_ID
+        and item.reused_from is not None
+        and item.status in ("mature", "retired")
+    ]
     running_best: dict[ComparisonKey, float] = {}
     for key, observations in comparable.items():
         direction = key[3]
-        base = comparison_baseline(observations, baseline_index)
-        if base is not None:
-            running_best[key] = base.value if direction == "higher" else -base.value
-        for obs in observations:
-            src_item = item_list[obs.index]
+        baseline_measurement = comparison_baseline(observations, baseline_index)
+        if baseline_measurement is not None:
+            running_best[key] = (
+                baseline_measurement.value if direction == "higher" else -baseline_measurement.value
+            )
+        for observation in observations:
+            source_item = item_list[observation.index]
             if (
-                (obs.exploration_id == BASELINE_ID or src_item.reused_from is not None)
-                and obs.measurement.status == "valid"
-                and obs.measurement.value is not None
+                (observation.exploration_id == BASELINE_ID or source_item.reused_from is not None)
+                and observation.measurement.status == "valid"
+                and observation.measurement.value is not None
             ):
                 oriented = (
-                    obs.measurement.value if direction == "higher" else -obs.measurement.value
+                    observation.measurement.value
+                    if direction == "higher"
+                    else -observation.measurement.value
                 )
-                prev = running_best.get(key)
-                if prev is None or oriented > prev:
+                previous = running_best.get(key)
+                if previous is None or oriented > previous:
                     running_best[key] = oriented
 
     has_any_comparable_metrics = bool(comparable)
+    seen_settled_candidates: list[ExplorationItem] = list(prior_settled_references)
     stagnant = 0
     for _, candidate in ordered_settled:
+        seen_settled_candidates.append(candidate)
+        if is_zero_hardware_local_retirement(candidate):
+            continue
         advanced = False
         if has_any_comparable_metrics:
-            for meas in candidate.measurements:
-                if meas.status != "valid" or meas.value is None:
+            adopted_set = set(candidate.adopted_conditions)
+            for measurement in candidate.measurements:
+                if measurement.status != "valid" or measurement.value is None:
                     continue
-                mkey: ComparisonKey = (meas.condition, meas.metric, meas.unit, meas.direction)
-                if mkey not in comparable:
+                metric_key: ComparisonKey = (
+                    measurement.condition,
+                    measurement.metric,
+                    measurement.unit,
+                    measurement.direction,
+                )
+                if metric_key not in comparable:
                     continue
-                oriented_val = meas.value if meas.direction == "higher" else -meas.value
-                prior_best = running_best.get(mkey)
-                if prior_best is None or oriented_val > prior_best + 1e-12:
-                    running_best[mkey] = oriented_val
-                    if candidate.status == "mature" and candidate.adopted_conditions:
+                oriented_value = (
+                    measurement.value if measurement.direction == "higher" else -measurement.value
+                )
+                prior_best = running_best.get(metric_key)
+                if prior_best is None or oriented_value > prior_best + 1e-12:
+                    running_best[metric_key] = oriented_value
+                    if candidate.status == "mature" and measurement.condition in adopted_set:
+                        floor_entry = strongest_floor_by_key.get(metric_key)
+                        if floor_entry is not None:
+                            floor_landmark, floor_oriented = floor_entry
+                            tolerance = max(1e-12, abs(floor_landmark.value) * 1e-9)
+                            still_behind_floor = oriented_value < floor_oriented - tolerance
+                            floor_tested_or_cited = any(
+                                node_references_landmark(settled_node, floor_landmark)
+                                for settled_node in seen_settled_candidates
+                            )
+                            if still_behind_floor and not floor_tested_or_cited:
+                                continue
                         advanced = True
         elif candidate.status == "mature" and candidate.adopted_conditions:
             advanced = True

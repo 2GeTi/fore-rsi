@@ -38,6 +38,7 @@ from forersi.workflow_runtimes.loader import (
     discover_builtin_workflows,
     load_workflow_class,
 )
+from forersi.workflow_runtimes.oversight_spend import OVERSIGHT_ROLE_NAMES
 from forersi.workflow_runtimes.quota_recovery import (
     effective_quota_auto_resume_enabled,
     quota_auto_resume_due_signature,
@@ -54,7 +55,6 @@ from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.task import AgentAllocation
 from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
 from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
-from forersi.workflow_runtimes.telemetry_header import OVERSIGHT_ROLE_NAMES
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 from forersi.workflows.sidecar.watchdog.attach import run_attached_watchdog_sidecar
@@ -63,6 +63,7 @@ from . import KNOWLEDGE_BASE_DIR, PROMPTS_DIR
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
+    MIN_OUTER_WAKE_EVENTS,
     SUPERVISORS_WORKGROUP_NAME,
     RsiCheckpoint,
 )
@@ -90,6 +91,9 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         CheckerAgent.role_name: CheckerAgent,
     }
     companion_role_names: ClassVar[frozenset[str]] = frozenset({"Watchdog"})
+    watchdog_preemptable_role_names: ClassVar[frozenset[str]] = frozenset(
+        {SupervisorAgent.role_name}
+    )
     checkpoint_cls = RsiCheckpoint
     coordinator_role_cls = CoordinatorAgent
     lead_role_cls = SupervisorAgent
@@ -335,7 +339,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                                     quota = alloc.get("quota")
                                     if isinstance(quota, int) and not isinstance(quota, bool):
                                         explorer_slots += max(0, quota)
-        return max(3, explorer_slots)
+        return max(MIN_OUTER_WAKE_EVENTS, explorer_slots)
 
     @classmethod
     def extra_paused_checkpoint_reset(cls) -> dict[str, object]:
@@ -824,7 +828,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
                 (
                     m
                     for m in group.members_of_role(SupervisorAgent)
-                    if target in (m.get_full_name(), m.agent_name)
+                    if m.role_name in self.watchdog_preemptable_role_names
+                    and target in (m.get_full_name(), m.agent_name)
                 ),
                 None,
             )
@@ -856,7 +861,8 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             (
                 m
                 for m in group.members_of_role(SupervisorAgent)
-                if target in (m.get_full_name(), m.agent_name)
+                if m.role_name in self.watchdog_preemptable_role_names
+                and target in (m.get_full_name(), m.agent_name)
             ),
             None,
         )
