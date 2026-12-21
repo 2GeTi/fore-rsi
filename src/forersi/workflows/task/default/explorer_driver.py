@@ -43,7 +43,11 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     decision_ledger_file_path,
     operator_intent_file_path,
 )
-from forersi.workflow_runtimes.task_state import TaskStop, read_reference_landmarks
+from forersi.workflow_runtimes.task_state import (
+    TaskStop,
+    read_reference_landmarks,
+    record_checker_falsified_landmarks,
+)
 from forersi.workflow_runtimes.turn1_briefing import (
     DeadEndAutopsy,
     KickDirective,
@@ -337,7 +341,10 @@ class ExplorerPoolDriver:
             *resolve_principle_paths(("eval", "oversight", "code_style")),
         ]
         pool_items_all = self.workflow.exploration_pool.list()
-        stagnant_now = compute_settled_since_primary_advance(pool_items_all)
+        stagnant_now = compute_settled_since_primary_advance(
+            pool_items_all,
+            landmarks=read_reference_landmarks(self.workflow.session_directory),
+        )
         ctx: dict[str, Any] = {
             "task_file": rev.revision_file_path.resolve(),
             "record_draft_path": record_draft,
@@ -863,6 +870,13 @@ class ExplorerPoolDriver:
             author=agent,
         )
         verdict = check.verdicts[0]
+        if verdict.falsified_landmark_labels:
+            record_checker_falsified_landmarks(
+                self.workflow.session_directory,
+                verdict.falsified_landmark_labels,
+                falsified_by_node_id=eid,
+            )
+            self.workflow.request_report_refresh()
 
         if verdict.approved:
             prior_status = item.status

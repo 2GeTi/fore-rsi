@@ -52,8 +52,12 @@ from forersi.workflow_runtimes.session_monitor import (
     resolve_monitored_session_target,
 )
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
-from forersi.workflow_runtimes.task import AgentAllocation
-from forersi.workflow_runtimes.task_pool_workflow import decision_ledger_file_path
+from forersi.workflow_runtimes.task import AgentAllocation, TaskRevision
+from forersi.workflow_runtimes.task_pool_workflow import (
+    decision_ledger_file_path,
+    operator_intent_file_path,
+    record_operator_intent,
+)
 from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
@@ -516,19 +520,130 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         """Clear `observing_candidate_id` when retiring active candidates."""
         self.checkpoint.observing_candidate_id = None
 
+    def extra_prompt_context(self) -> dict[str, object]:
+        """Expose outer `operator_intent_path` and `decision_ledger_path` across all `rsi-default` prompts."""
+        intent_file = operator_intent_file_path(self.session_directory)
+        return {
+            "operator_intent_path": intent_file,
+            "operator_intent_exists": intent_file.is_file(),
+            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
+        }
+
+    def list_existing_managed_inner_directories(self) -> tuple[Path, ...]:
+        """Return deduplicated on-disk directories for active and managed inner sessions."""
+        output_root = self.session_directory.parent.resolve()
+        outer_resolved = self.session_directory.resolve()
+        found: list[Path] = []
+        for raw_ref in (
+            self.checkpoint.active_inner_session or "",
+            *self.checkpoint.managed_inner_sessions,
+        ):
+            cleaned = raw_ref.strip()
+            if not cleaned:
+                continue
+            with suppress(OSError, ValueError):
+                _, _, inner_dir = resolve_monitored_session_target(output_root, cleaned)
+                resolved_inner = inner_dir.resolve()
+                if (
+                    resolved_inner.is_dir()
+                    and resolved_inner != outer_resolved
+                    and resolved_inner not in found
+                ):
+                    found.append(resolved_inner)
+        return tuple(found)
+
+    def sync_outer_operator_intent_to_inner(self, inner_dir: Path | None = None) -> None:
+        """Atomically mirror outer `shared/operator_intent.md` entries into managed `<inner>/shared/operator_intent.md`."""
+        outer_intent_path = operator_intent_file_path(self.session_directory)
+        if not outer_intent_path.is_file():
+            return
+        try:
+            outer_text = outer_intent_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if not outer_text:
+            return
+
+        targets = (
+            (inner_dir.resolve(),)
+            if inner_dir is not None
+            else self.list_existing_managed_inner_directories()
+        )
+        outer_blocks = [
+            block.strip()
+            for block in re.split(r"(?m)(?=^## \[)", outer_text)
+            if block.strip().startswith("## [")
+        ]
+        for target_inner in targets:
+            if not target_inner.is_dir() or target_inner == self.session_directory.resolve():
+                continue
+            inner_intent_path = operator_intent_file_path(target_inner)
+            with suppress(OSError):
+                if not inner_intent_path.is_file():
+                    inner_intent_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    write_private_text(inner_intent_path, outer_text + "\n")
+                    continue
+                existing_inner = inner_intent_path.read_text(encoding="utf-8")
+                missing_blocks = [blk for blk in outer_blocks if blk not in existing_inner]
+                if missing_blocks:
+                    merged = existing_inner.rstrip() + "\n\n" + "\n\n".join(missing_blocks) + "\n"
+                    write_private_text(inner_intent_path, merged)
+
+    async def deliver_lead_steering(
+        self,
+        note: str,
+        *,
+        interpreted_intent: str | None = None,
+        expanded_checks: Sequence[str] | None = None,
+    ) -> None:
+        """Persist steering to outer `shared/operator_intent.md`, atomically mirror to managed inner sessions, and wake `Supervisor`."""
+        for target_inner in self.list_existing_managed_inner_directories():
+            record_operator_intent(
+                target_inner,
+                source="Outer RSI Coordinator steering",
+                note=note,
+                interpreted_intent=interpreted_intent,
+                expanded_checks=expanded_checks,
+            )
+        await super().deliver_lead_steering(
+            note,
+            interpreted_intent=interpreted_intent,
+            expanded_checks=list(expanded_checks) if expanded_checks is not None else None,
+        )
+        self.sync_outer_operator_intent_to_inner()
+
+    async def notify_task_revision_updated(self, revision: TaskRevision) -> None:
+        """Sync updated outer task charter intent to managed inner sessions and wake `Supervisor`."""
+        self.sync_outer_operator_intent_to_inner()
+        await super().notify_task_revision_updated(revision)
+
     def bind_active_inner_session(self, session_ref: str) -> None:
-        """Set `checkpoint.active_inner_session`."""
+        """Set `checkpoint.active_inner_session` and sync outer `operator_intent.md` if the inner session exists."""
         if (canonical := self.canonical_inner_session_key(session_ref)) is not None:
             self.checkpoint.active_inner_session = canonical
+            with suppress(OSError, ValueError):
+                _, _, inner_dir = resolve_monitored_session_target(
+                    self.session_directory.parent.resolve(),
+                    canonical,
+                )
+                if inner_dir.is_dir():
+                    self.sync_outer_operator_intent_to_inner(inner_dir)
 
     def register_managed_inner_session(self, session_ref: str, *, make_active: bool = True) -> None:
-        """Register `session_ref` in `managed_inner_sessions`."""
+        """Register `session_ref` in `managed_inner_sessions` and sync outer `operator_intent.md`."""
         if (canonical := self.canonical_inner_session_key(session_ref)) is None:
             return
         if canonical not in self.checkpoint.managed_inner_sessions:
             self.checkpoint.managed_inner_sessions.append(canonical)
         if make_active:
             self.checkpoint.active_inner_session = canonical
+        with suppress(OSError, ValueError):
+            _, _, inner_dir = resolve_monitored_session_target(
+                self.session_directory.parent.resolve(),
+                canonical,
+            )
+            if inner_dir.is_dir():
+                self.sync_outer_operator_intent_to_inner(inner_dir)
 
     def record_candidate_inner_session(
         self,

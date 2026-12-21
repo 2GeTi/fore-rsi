@@ -54,6 +54,8 @@ from forersi.workflow_runtimes.exploration_pool import (
     collect_workspace_code_footprint,
     compute_settled_since_primary_advance,
     count_trailing_local_self_retirements,
+    count_trailing_zero_hardware_retirements,
+    is_zero_hardware_local_retirement,
 )
 from forersi.workflow_runtimes.inflight_pulse import MemberInFlightPulse
 from forersi.workflow_runtimes.knowledge_base import KnowledgeBase
@@ -217,6 +219,12 @@ def build_zero_prose_telemetry_header(
         if intent_path.is_file()
         else "`shared/operator_intent.md` missing"
     )
+    runbook_path = resolved / SHARED_DIR_NAME / "experiment_runbook.md"
+    runbook_summary = (
+        f", `shared/experiment_runbook.md` ({runbook_path.stat().st_size / 1024.0:.1f} KB)"
+        if runbook_path.is_file()
+        else ""
+    )
     shared_landmarks_path = resolved / SHARED_DIR_NAME / REFERENCE_LANDMARKS_FILENAME
     if landmarks:
         source_tag = (
@@ -234,6 +242,12 @@ def build_zero_prose_telemetry_header(
         if self_retire_streak > 0
         else ""
     )
+    zero_hw_streak = coerce_int(metrics.get("zero_hardware_retire_streak"))
+    zero_hw_clause = (
+        f"{zero_hw_streak} trailing zero-hardware local self-retirement(s) (`has_experiment=False`), "
+        if zero_hw_streak > 0
+        else ""
+    )
     lines.extend(
         [
             f"- Pacing and context health: {metrics['elapsed_seconds']}s elapsed ({budget_left_txt}), "
@@ -242,12 +256,12 @@ def build_zero_prose_telemetry_header(
             f"- Primary research and shared anchors (network is `{metrics['network_reachability']}`): "
             f"{metrics['study_rounds']} study round(s) completed, {metrics['cached_fulltext_papers']} "
             f"unpacked full-text paper(s) in `cache/literature/`, {metrics['cached_external_repos']} "
-            f"cloned external repo(s) in `cache/repos/`, {intent_summary}, {profile_summary}, and "
+            f"cloned external repo(s) in `cache/repos/`, {intent_summary}, {profile_summary}{runbook_summary}, and "
             f"{landmarks_summary}.",
             f"- Exploration diversity and momentum: {metrics['distinct_mechanism_families']} distinct "
             f"mechanism family/families tried, {metrics['mature_non_baseline']} promoted non-baseline "
             f"node(s), {metrics['settled_since_primary_advance']} settled node(s) since the primary "
-            f"metric last advanced, {self_retire_clause}{metrics['untested_corpus_leads']} untested "
+            f"metric last advanced, {self_retire_clause}{zero_hw_clause}{metrics['untested_corpus_leads']} untested "
             f"lead(s) still waiting in `shared/research_corpus.md`, recent mechanisms: {recent_mechs}.",
         ]
     )
@@ -417,6 +431,30 @@ def build_zero_prose_telemetry_header(
                     baseline_label=baseline_tag,
                 ):
                     lines.append("  " + diff_line)
+                root_baseline = items_by_id.get(BASELINE_ID)
+                if (
+                    eid != BASELINE_ID
+                    and root_baseline is not None
+                    and (parent_item is None or parent_item.exploration_id != BASELINE_ID)
+                    and Path(item.code_workspace_path).is_dir()
+                ):
+                    root_ws = (
+                        Path(root_baseline.code_workspace_path)
+                        if root_baseline.code_workspace_path
+                        else None
+                    )
+                    root_fp = (
+                        root_baseline.verified_workspace_fingerprint
+                        or root_baseline.submitted_workspace_fingerprint
+                    )
+                    if (root_ws is not None and root_ws.is_dir()) or root_fp:
+                        for cum_line in collect_workspace_numstat_lines(
+                            Path(item.code_workspace_path),
+                            baseline_workspace_path=root_ws,
+                            baseline_fingerprint=root_fp,
+                            baseline_label="baseline #0 (cumulative)",
+                        ):
+                            lines.append("  " + cum_line)
     shared_diff_lines = collect_session_shared_diff_lines(resolved)
     if shared_diff_lines:
         lines.append("\nShared directory changes since baseline:")
@@ -577,6 +615,7 @@ def collect_session_telemetry_metrics(
     landmarks = read_reference_landmarks(resolved)
     stagnant = compute_settled_since_primary_advance(resolved_items, landmarks=landmarks)
     self_retire_streak = count_trailing_local_self_retirements(resolved_items)
+    zero_hw_retire_streak = count_trailing_zero_hardware_retirements(resolved_items)
     families = {
         it.mechanism_family.strip().lower() for it in resolved_items if it.mechanism_family.strip()
     }
@@ -618,6 +657,7 @@ def collect_session_telemetry_metrics(
         "mature_non_baseline": mature_non_baseline,
         "settled_since_primary_advance": stagnant,
         "local_self_retire_streak": self_retire_streak,
+        "zero_hardware_retire_streak": zero_hw_retire_streak,
         "distinct_mechanism_families": len(families),
         "untested_corpus_leads": untested_leads,
         "study_rounds": coerce_int(checkpoint_data.get("study_rounds")),
@@ -727,10 +767,17 @@ def summarize_frontier_ledger(
                         settled_non_base,
                         floor_lm.source_ref,
                     )
-                    src_note = (
-                        f", and `{floor_lm.source_ref}` has been cited by "
-                        f"{cited_cnt}/{len(settled_non_base)} settled nodes"
-                    )
+                    if cited_cnt > 0:
+                        src_note = (
+                            f", `{floor_lm.source_ref}` cited by "
+                            f"{cited_cnt}/{len(settled_non_base)} settled nodes without parity or "
+                            "Checker-confirmed physical disproof; stall protection stays active"
+                        )
+                    else:
+                        src_note = (
+                            f", and `{floor_lm.source_ref}` has been cited by "
+                            f"0/{len(settled_non_base)} settled nodes"
+                        )
                 untested_floor_rows.append(
                     f"  - Heads-up (untested_stronger_floor on `{condition} / {metric}`): "
                     f"external floor `{floor_lm.label}` ({format_landmark_number(floor_lm.value)}"
@@ -807,7 +854,11 @@ def detect_untested_session_repos(
                 if isinstance(env_val, str) and env_val.strip():
                     readonly_env_paths.add(Path(env_val.strip()).name.lower())
 
-    settled_all = [item for item in items if item.status in ("mature", "retired")]
+    settled_all = [
+        item
+        for item in items
+        if item.status in ("mature", "retired") and not is_zero_hardware_local_retirement(item)
+    ]
     untested: list[str] = []
     with suppress(OSError):
         for entry in sorted(repos_dir.iterdir(), key=lambda path: path.name):

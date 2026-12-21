@@ -23,9 +23,15 @@ from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 
 __all__ = [
+    "BURST_RATE_LIMIT_RE",
+    "GENERIC_QUOTA_EXCEEDED_RE",
     "GOOGLE_AI_ULTRA_MODELS",
     "GOOGLE_AI_ULTRA_POOL_KEY",
+    "INVALID_API_KEY_RE",
+    "QUOTA_EXHAUSTED_RE",
     "QUOTA_RESET_ETA_RE",
+    "SESSION_AUTH_EXPIRED_RE",
+    "classify_profile_quota_or_auth_fault",
     "clear_profile_quota_exhaustion",
     "compact_reset_eta",
     "extract_quota_reset_hint",
@@ -71,6 +77,68 @@ QUOTA_RESET_CLOCK_RE = re.compile(
 )
 UNIT_SECONDS: dict[str, float] = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
 QUOTA_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
+QUOTA_EXHAUSTED_RE = re.compile(
+    r"insufficient_quota"
+    r"|exceeded your current quota"
+    r"|billing_hard_limit"
+    r"|credit balance is too low"
+    r"|insufficient credits"
+    r"|out of credits"
+    r"|out of extra usage"
+    r"|usage[_ ]limit[_ ]reached"
+    r"|(?:individual|team|account|plan|subscription|billing) quota(?:[_ ]limit)?[_ ](?:reached|exhausted|exceeded)"
+    r"|upgrade your (?:subscription|plan)"
+    r"|does not have an eligible [^\n]{1,60} plan\b"
+    r"|(?:you(?:'ve|\u2019ve| have) )?hit your (?:usage )?limit"
+    r"|(?:you(?:'ve|\u2019ve| have) )?reached (?:your |today(?:'s|\u2019s) )?(?:daily |weekly |monthly )?[^\n]{0,60}\b(?:allowance|limit)\b"
+    r"|\ballowance[_ ](?:reached|exhausted|exceeded)\b"
+    r"|\b(?:tokens|requests|usage|allowance) per (?:month|week|day)\b"
+    r"|exhausted your capacity"
+    r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
+    r"|payment required"
+    r"|\b(?:http|status)[_ =:]*402\b",
+    re.IGNORECASE,
+)
+GENERIC_QUOTA_EXCEEDED_RE = re.compile(
+    r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
+    r"|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
+    re.IGNORECASE,
+)
+BURST_RATE_LIMIT_RE = re.compile(
+    r"per[_ ](?:min(?:ute)?|sec(?:ond)?)\b"
+    r"|(?:requests?|reqs?|tokens?)\s*(?:per|/)\s*(?:min(?:ute)?|sec(?:ond)?|m|s)\b"
+    r"|(?<![.\w/-])(?:rpm|tpm|rps|tps)\b",
+    re.IGNORECASE,
+)
+INVALID_API_KEY_RE = re.compile(
+    r"invalid[_ ]api[_ ]key"
+    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)",
+    re.IGNORECASE,
+)
+SESSION_AUTH_EXPIRED_RE = re.compile(
+    r"authentication[_ ](?:error|failed(?:\s+or\s+timed\s+out)?|required|unavailable)"
+    r"|\bauth\s+timed\s+out\b"
+    r"|token[_ ]expired"
+    r"|not logged in(?:to)?"
+    r"|\b(?:unauthorized|unauthenticated)\b"
+    r"|\b(?:http|status)[_ =:]*401\b"
+    r"|re-authenticate"
+    r"|please sign in"
+    r"|sign in again",
+    re.IGNORECASE,
+)
+
+
+def classify_profile_quota_or_auth_fault(detail: str) -> tuple[bool, bool]:
+    """Return `(is_quota_fault, is_auth_fault)` for a raw CLI/provider failure string."""
+    is_auth_fault = bool(
+        SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail)
+    )
+    is_quota_fault = bool(
+        QUOTA_EXHAUSTED_RE.search(detail)
+        or (GENERIC_QUOTA_EXCEEDED_RE.search(detail) and not BURST_RATE_LIMIT_RE.search(detail))
+    )
+    return is_quota_fault, is_auth_fault
 
 
 def parse_reset_eta_seconds(raw_eta: str) -> float | None:

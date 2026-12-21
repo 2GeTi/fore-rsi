@@ -52,8 +52,8 @@ __all__ = [
     "format_landmark_number",
     "group_measurements",
     "improvement_percent",
+    "match_active_landmarks_for_key",
     "match_landmarks_for_key",
-    "node_references_landmark",
     "node_references_token",
     "relative_improvement_percent",
 ]
@@ -160,6 +160,7 @@ class AnchorDelta:
             "anchor_value": self.anchor.value,
             "source_ref": self.anchor.source_ref,
             "reproducible_in_env": self.anchor.reproducible_in_env,
+            "falsified_by_checker": self.anchor.falsified_by_checker,
             "signed_delta": round(self.signed_delta, 8),
             "relative_vs_anchor_pct": (
                 round(self.relative_vs_anchor_pct, 4)
@@ -274,6 +275,22 @@ def match_landmarks_for_key(
     return tuple(composite_scoped)
 
 
+def match_active_landmarks_for_key(
+    key: ComparisonKey,
+    landmarks: Sequence[ReferenceLandmark],
+) -> tuple[ReferenceLandmark, ...]:
+    """Return unfalsified landmarks matching `key`, requiring floor reproducibility in env."""
+    return tuple(
+        landmark
+        for landmark in match_landmarks_for_key(key, landmarks)
+        if not landmark.falsified_by_checker
+        and (
+            landmark.kind not in ("oss_floor", "official_reference")
+            or landmark.reproducible_in_env is not False
+        )
+    )
+
+
 def build_reference_match_tokens(raw_reference: str) -> tuple[str, ...]:
     """Derive case-folded identifier tokens (`owner__repo`, `owner/repo`, `repo`) for citation checks."""
     cleaned = raw_reference.strip().strip("/").lower()
@@ -333,14 +350,6 @@ def count_nodes_referencing_token(
     return sum(1 for item in nodes if node_references_token(item, raw_reference))
 
 
-def node_references_landmark(item: ExplorationItem, landmark: ReferenceLandmark) -> bool:
-    """Return `True` when `item` explicitly cites, reproduces, or falsifies `landmark`."""
-    if landmark.source_ref and node_references_token(item, landmark.source_ref):
-        return True
-    label_clean = landmark.label.strip()
-    return len(label_clean) >= 4 and node_references_token(item, label_clean)
-
-
 def evaluate_landmark_gaps(
     key: ComparisonKey,
     candidate_value: float | None,
@@ -348,18 +357,19 @@ def evaluate_landmark_gaps(
 ) -> AnchorGapSummary:
     """Select `strongest_floor` and `strongest_target` on `key` and compute anchor-denominator gaps.
 
-    Floor selection picks the best landmark with `kind in ('oss_floor', 'official_reference')` and
-    `reproducible_in_env is not False`. Target selection picks the best landmark with
-    `kind in ('leaderboard_target', 'theoretical_bound')`. Relative percentage gaps divide by
-    `abs(anchor.value)` so trailing a fast anchor (such as `117,952 ms` vs `97,072 ms`) reports an
-    uncompressed deficit (`BEHIND by +20880 ms (-21.51% vs floor)`).
+    Floor selection picks the best landmark with `kind in ('oss_floor', 'official_reference')`,
+    `reproducible_in_env is not False`, and `not falsified_by_checker`. Target selection picks the
+    best landmark with `kind in ('leaderboard_target', 'theoretical_bound')` and
+    `not falsified_by_checker`. Relative percentage gaps divide by `abs(anchor.value)` so trailing
+    a fast anchor (such as `117,952 ms` vs `97,072 ms`) reports an uncompressed deficit
+    (`BEHIND by +20880 ms (-21.51% vs floor)`).
     """
     if not landmarks:
         return AnchorGapSummary(key=key)
 
     _, _, unit, direction = key
     higher_is_better = direction == "higher"
-    matched = match_landmarks_for_key(key, landmarks)
+    matched = match_active_landmarks_for_key(key, landmarks)
     if not matched:
         return AnchorGapSummary(key=key)
 
@@ -367,7 +377,6 @@ def evaluate_landmark_gaps(
         landmark
         for landmark in matched
         if landmark.kind in ("oss_floor", "official_reference")
-        and landmark.reproducible_in_env is not False
     ]
     target_candidates = [
         landmark

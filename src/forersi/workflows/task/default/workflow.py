@@ -25,7 +25,7 @@ import weakref
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, ClassVar, Literal, NotRequired, TypedDict, cast
+from typing import Any, ClassVar, Literal, cast
 
 from jinja2 import TemplateError
 from loguru import logger
@@ -55,6 +55,7 @@ from forersi.workflow_runtimes.loader import (
     archive_prior_session_workflow,
     evict_dynamic_workflow_package,
 )
+from forersi.workflow_runtimes.metric_comparisons import evaluate_landmark_gaps
 from forersi.workflow_runtimes.run_state import WorkflowState
 from forersi.workflow_runtimes.session_location import (
     PORTABLE_ACTIVE_WORKFLOW_DIR_NAME,
@@ -132,7 +133,6 @@ from .tools import CoordinatorAgent, ExperimenterAgent, ExplorerAgent
 __all__ = [
     "HOT_SWITCH_INCOMPATIBLE_OVERRIDES",
     "MATURE_PROMOTION_HOOK_TIMEOUT_ENV_VAR",
-    "LandmarkCatalogRow",
     "TaskDefaultWorkflow",
     "WorkflowOverlay",
     "find_hot_switch_incompatible_overrides",
@@ -147,18 +147,6 @@ OVERLAY_COMPILE_ERRORS = (
     TypeError,
     ValueError,
 )
-
-
-class LandmarkCatalogRow(TypedDict):
-    """Typed external reference anchor entry inside `comparison_catalog_summary()`."""
-
-    condition: str
-    metric: str
-    label: str
-    value: float
-    kind: str
-    source_ref: NotRequired[str]
-    reproducible_in_env: NotRequired[bool]
 
 
 class TaskDefaultWorkflow(TaskPoolWorkflow):
@@ -675,7 +663,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         items = self.exploration_pool.list()
         if not items:
             return []
-        landmarks_by_axis = collect_merged_reference_landmarks(self.session_directory)
+        landmarks = read_reference_landmarks(self.session_directory)
         baseline_idx, groups = group_measurements(items, include_stage_history=False)
         groups = comparable_groups(items, groups)
         catalog: list[dict[str, object]] = []
@@ -704,41 +692,25 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
                 "best_value": best.measurement.value,
                 "best_item_id": best.exploration_id,
             }
-            if axis_landmarks := landmarks_by_axis.get((condition, metric)):
-                row["landmarks"] = axis_landmarks
-                floors = [
-                    lm
-                    for lm in axis_landmarks
-                    if lm.get("kind") in ("oss_floor", "official_reference")
-                    and lm.get("reproducible_in_env") is not False
-                ]
-                targets = [
-                    lm
-                    for lm in axis_landmarks
-                    if lm.get("kind") not in ("oss_floor", "official_reference")
-                ]
-                if floors:
-                    strongest_floor = max(
-                        floors,
-                        key=lambda lm: lm["value"] if higher else -lm["value"],
-                    )
-                    row["strongest_floor"] = strongest_floor
-                    row["best_vs_floor_pct"] = compute_directional_gap_pct(
-                        best_val,
-                        strongest_floor["value"],
-                        higher_is_better=higher,
-                    )
-                if targets:
-                    strongest_target = max(
-                        targets,
-                        key=lambda lm: lm["value"] if higher else -lm["value"],
-                    )
-                    row["strongest_target"] = strongest_target
-                    row["best_vs_target_pct"] = compute_directional_gap_pct(
-                        best_val,
-                        strongest_target["value"],
-                        higher_is_better=higher,
-                    )
+            gaps = evaluate_landmark_gaps(key, best_val, landmarks)
+            if gaps.matched_landmarks:
+                row["landmarks"] = [lm.to_dict() for lm in gaps.matched_landmarks]
+            if gaps.strongest_floor is not None:
+                row["strongest_floor"] = gaps.strongest_floor.to_dict()
+                row["best_vs_floor_pct"] = (
+                    round(gaps.vs_floor.relative_vs_anchor_pct, 2)
+                    if gaps.vs_floor is not None
+                    and gaps.vs_floor.relative_vs_anchor_pct is not None
+                    else None
+                )
+            if gaps.strongest_target is not None:
+                row["strongest_target"] = gaps.strongest_target.to_dict()
+                row["best_vs_target_pct"] = (
+                    round(gaps.vs_target.relative_vs_anchor_pct, 2)
+                    if gaps.vs_target is not None
+                    and gaps.vs_target.relative_vs_anchor_pct is not None
+                    else None
+                )
             catalog.append(row)
         return catalog
 
@@ -1780,6 +1752,7 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
 
     def extra_prompt_context(self) -> dict[str, object]:
         """Return workflow-scoped Jinja2 variables merged into `render_role_prompt`."""
+        intent_file = operator_intent_file_path(self.session_directory)
         return {
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
@@ -1789,6 +1762,9 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             "shared_directory": self.shared_directory,
             "shared_docs": self.shared_docs,
             "shared_cache": self.shared_cache,
+            "operator_intent_path": intent_file,
+            "operator_intent_exists": intent_file.is_file(),
+            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
             "target_profile_path": self.target_profile_path,
             "research_corpus_path": self.research_corpus_path,
             "reference_landmarks_path": self.reference_landmarks_path,
@@ -1860,40 +1836,3 @@ def resolve_saved_overlay_directory(
         if (portable_active / "workflow.py").is_file():
             return portable_active.resolve()
     return resolve_archived_workflow_source(session_directory, raw_target)
-
-
-def compute_directional_gap_pct(
-    candidate_value: float,
-    anchor_value: float,
-    *,
-    higher_is_better: bool,
-) -> float | None:
-    """Return signed directional percentage vs `anchor_value` (`>0` beats anchor, `<0` trails anchor)."""
-    denom = abs(anchor_value)
-    if denom <= 1e-12:
-        return None
-    signed = (
-        (candidate_value - anchor_value) if higher_is_better else (anchor_value - candidate_value)
-    )
-    return round((signed / denom) * 100.0, 2)
-
-
-def collect_merged_reference_landmarks(
-    session_directory: Path,
-) -> dict[tuple[str, str], list[LandmarkCatalogRow]]:
-    """Group merged `ReferenceLandmark` entries from `read_reference_landmarks` by `(condition, metric)`."""
-    grouped: dict[tuple[str, str], list[LandmarkCatalogRow]] = {}
-    for lm in read_reference_landmarks(session_directory):
-        row: LandmarkCatalogRow = {
-            "condition": lm.condition,
-            "metric": lm.metric,
-            "label": lm.label,
-            "value": float(lm.value),
-            "kind": lm.kind,
-        }
-        if lm.source_ref:
-            row["source_ref"] = lm.source_ref
-        if lm.reproducible_in_env is not None:
-            row["reproducible_in_env"] = lm.reproducible_in_env
-        grouped.setdefault((lm.condition, lm.metric), []).append(row)
-    return grouped

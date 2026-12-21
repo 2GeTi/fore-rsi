@@ -64,6 +64,7 @@ from . import (
     format_improvement_percent,
     group_measurements,
     improvement_percent,
+    match_active_landmarks_for_key,
     parse_catalog_entries,
     resolve_catalog_leader_ids,
 )
@@ -404,7 +405,7 @@ def render_comparisons(
     total_explorations: int = 0,
     usage: SessionUsageSummary | None = None,
     baseline_name: str = "",
-    reference_landmarks: Sequence[ReferenceLandmark | tuple[str, str, str, float]] = (),
+    reference_landmarks: Sequence[ReferenceLandmark] = (),
     cache_directory: Path | None = None,
 ) -> list[dict[str, object]]:
     """Generate milestone and search PNG/SVG charts and template context dicts into `staging`.
@@ -443,13 +444,8 @@ def render_comparisons(
         baseline_source = baseline.source.exploration_id if baseline is not None else None
         baseline_value = baseline.value if baseline is not None else None
         matched_refs = tuple(
-            (lm.label, lm.value) if isinstance(lm, ReferenceLandmark) else (lm[2], lm[3])
-            for lm in reference_landmarks
-            if (
-                (lm.condition == condition and lm.metric == metric)
-                if isinstance(lm, ReferenceLandmark)
-                else (lm[0] == condition and lm[1] == metric)
-            )
+            (lm.label, lm.value)
+            for lm in match_active_landmarks_for_key(key, reference_landmarks)
         )
         chart_meta = replace(
             base_meta,

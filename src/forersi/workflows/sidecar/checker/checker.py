@@ -67,6 +67,7 @@ SHARED_REFERENCE_FRAME_SPECS: tuple[tuple[str, str], ...] = (
     ("Target bottleneck & capability-probe profile", "target_profile.md"),
     ("Primary external research & floor corpus", "research_corpus.md"),
     ("Calibrated external reference landmarks", "reference_landmarks.json"),
+    ("Verified execution environment & canonical evaluation runbook", "experiment_runbook.md"),
 )
 
 
@@ -129,6 +130,14 @@ class PublicationVerdict(BaseModel):
     approve_knowledge_note: bool = Field(
         default=True,
         description="Whether to commit the candidate's attached `KnowledgeNoteProposal` (if any) into `<session>/knowledge_base/`.",
+    )
+    falsified_landmark_labels: list[SingleLineText] = Field(
+        default_factory=list,
+        description=(
+            "Optional external reference landmark labels in `shared/reference_landmarks.json` whose "
+            "physical disproof or protocol incompatibility under `#0` was verified firsthand by Checker "
+            "on this candidate's raw code and `artifacts/`."
+        ),
     )
     independent_reconstruction: RequiredText = Field(
         description=(

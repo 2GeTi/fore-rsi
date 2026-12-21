@@ -471,6 +471,14 @@ def load_parsed_module(py_path: Path) -> ParsedModuleRecord | None:
                                     kwargs_repr={},
                                 )
                             )
+                        elif fname == "count_trailing_zero_hardware_retirements":
+                            wakeup_events.append(
+                                IndexedWakeupCall(
+                                    kind="zero_hardware_retire_streak",
+                                    lineno=cur.lineno,
+                                    kwargs_repr={},
+                                )
+                            )
                         elif fname == "detect_inner_frontier_or_gap_stagnation":
                             wakeup_events.append(
                                 IndexedWakeupCall(
@@ -1334,6 +1342,19 @@ def extract_controller_wakeups(
                         source_location=call_loc,
                     )
                 )
+            elif ev.kind == "zero_hardware_retire_streak":
+                facts.append(
+                    WakeupSubscriptionFact(
+                        controller_id=controller_id,
+                        signal_family="frontier_stall_streak",
+                        signal_detail=(
+                            "count_trailing_zero_hardware_retirements: "
+                            f"{describe_counter_rule(lineage_queries.count_trailing_zero_hardware_retirements)}"
+                        ),
+                        effective_gate_expr="streak > 2 * active_explorer_slots + 1",
+                        source_location=call_loc,
+                    )
+                )
             elif ev.kind == "outer_frontier_or_gap_stagnation":
                 outer_stag_gate = (
                     "current_settled >= last_stagnation_settled_count + max(3, wave_target)"
@@ -1356,12 +1377,20 @@ def extract_controller_wakeups(
                 )
             elif ev.kind.startswith("timer_attr:"):
                 attr_name = ev.kind.split(":", 1)[1]
+                timer_gate = (
+                    f"checkpoint.{attr_name} [disabled when inner_has_own_watchdog; wakes solely on "
+                    "outer Supervisor/Checker settlements, 2 * FRONTIER_STALL_THRESHOLD inner escalations, "
+                    "or inner Watchdog abnormal stop]"
+                    if unit.layer_label == "companion"
+                    and "inner_has_own_watchdog" in fn.names_lower
+                    else f"checkpoint.{attr_name}"
+                )
                 facts.append(
                     WakeupSubscriptionFact(
                         controller_id=controller_id,
                         signal_family="periodic_timer",
                         signal_detail=f"adaptive_horizon({attr_name})",
-                        effective_gate_expr=f"checkpoint.{attr_name}",
+                        effective_gate_expr=timer_gate,
                         source_location=call_loc,
                     )
                 )
@@ -1671,7 +1700,7 @@ def extract_artifact_dataflows(
                     ("runbook_path", "experiment_runbook.md"),
                     ("study_environment",),
                     "complete_environment_study",
-                    False,
+                    True,
                     "file_existence_or_hash_only",
                 ),
                 (

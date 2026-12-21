@@ -260,12 +260,14 @@ class CoordinatorAgent(BaseCoordinatorAgent):
         workflow: RsiDefaultWorkflow,
     ) -> dict[str, int]:
         """Submit or revise the outer Workflow-layer evolution task (`constraints.cost_budget`/`token_budget`/`time_budget` govern the combined outer + managed inner total)."""
-        return await submit_lead_checker_task(
+        result = await submit_lead_checker_task(
             task_submission,
             submission_file,
             workflow=workflow,
             role_guidance="Allocate `Supervisor` and cross-family `Checker` quotas >= 1.",
         )
+        workflow.sync_outer_operator_intent_to_inner()
+        return result
 
     async def steer_supervisor(
         self,

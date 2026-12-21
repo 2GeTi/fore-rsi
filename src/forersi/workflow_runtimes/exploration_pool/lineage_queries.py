@@ -28,7 +28,6 @@ from forersi.workflow_runtimes.metric_comparisons import (
     format_improvement_percent,
     group_measurements,
     improvement_percent,
-    node_references_landmark,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +39,7 @@ __all__ = [
     "collect_workspace_code_footprint",
     "compute_settled_since_primary_advance",
     "count_trailing_local_self_retirements",
+    "count_trailing_zero_hardware_retirements",
     "is_zero_hardware_local_retirement",
     "measure_self_retire_escalation",
     "validate_and_select_parent_anchors",
@@ -418,6 +418,25 @@ def measure_self_retire_escalation(
     return streak if streak > 2 * max(1, active_explorer_slots) else 0
 
 
+def count_trailing_zero_hardware_retirements(items: Sequence[ExplorationItem]) -> int:
+    """Count trailing consecutive zero-hardware local retirements (`has_experiment=False` or queue supersedes) since the last hardware-evaluated settlement."""
+    settled = [
+        (index, item)
+        for index, item in enumerate(items)
+        if item.exploration_id != BASELINE_ID
+        and item.reused_from is None
+        and item.status in ("mature", "retired")
+    ]
+    ordered = sorted(settled, key=lambda entry: item_settlement_order_key(entry[0], entry[1]))
+    streak = 0
+    for _, item in reversed(ordered):
+        if is_zero_hardware_local_retirement(item):
+            streak += 1
+        else:
+            break
+    return streak
+
+
 def compute_settled_since_primary_advance(
     items: Sequence[ExplorationItem],
     *,
@@ -428,8 +447,9 @@ def compute_settled_since_primary_advance(
     Excludes `adopted_conditions=[]` stepping-stone/foundation nodes, zero-hardware fast probe
     self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`), and
     sub-floor micro-gains on any axis where a stronger reproducible external floor
-    (`untested_stronger_floor`) still stands neither reached nor cited/tested/falsified by any
-    settled candidate.
+    (`untested_stronger_floor`) has neither been matched/beaten by a valid settled measurement
+    (`oriented_value >= floor_oriented - tolerance`) nor marked `falsified_by_checker` via blind
+    Checker verification (mere URL citation in `external_refs` never clears floor stall protection).
     """
     item_list = list(items)
     settled_session = [
@@ -460,13 +480,6 @@ def compute_settled_since_primary_advance(
                 )
                 strongest_floor_by_key[key] = (floor_landmark, floor_oriented)
 
-    prior_settled_references = [
-        item
-        for item in item_list
-        if item.exploration_id != BASELINE_ID
-        and item.reused_from is not None
-        and item.status in ("mature", "retired")
-    ]
     running_best: dict[ComparisonKey, float] = {}
     for key, observations in comparable.items():
         direction = key[3]
@@ -492,10 +505,8 @@ def compute_settled_since_primary_advance(
                     running_best[key] = oriented
 
     has_any_comparable_metrics = bool(comparable)
-    seen_settled_candidates: list[ExplorationItem] = list(prior_settled_references)
     stagnant = 0
     for _, candidate in ordered_settled:
-        seen_settled_candidates.append(candidate)
         if is_zero_hardware_local_retirement(candidate):
             continue
         advanced = False
@@ -524,11 +535,7 @@ def compute_settled_since_primary_advance(
                             floor_landmark, floor_oriented = floor_entry
                             tolerance = max(1e-12, abs(floor_landmark.value) * 1e-9)
                             still_behind_floor = oriented_value < floor_oriented - tolerance
-                            floor_tested_or_cited = any(
-                                node_references_landmark(settled_node, floor_landmark)
-                                for settled_node in seen_settled_candidates
-                            )
-                            if still_behind_floor and not floor_tested_or_cited:
+                            if still_behind_floor and not floor_landmark.falsified_by_checker:
                                 continue
                         advanced = True
         elif candidate.status == "mature" and candidate.adopted_conditions:

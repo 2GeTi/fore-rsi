@@ -80,6 +80,7 @@ from forersi.workflow_runtimes.task import (
     TaskSubmission,
     check_team_backends_ready,
     find_unpriced_budget_models,
+    write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.turn1_briefing import (
     TURN1_DISK_VERIFICATION_CONTRACT,
@@ -564,6 +565,7 @@ class TaskPoolWorkflow(BaseWorkflow):
     ) -> str:
         """Render `template` from `prompts_dirs` with shared session paths and stores."""
         _ = exploration_id
+        intent_file = operator_intent_file_path(self.session_directory)
         merged: dict[str, Any] = {
             "session_directory": self.session_directory,
             "workspaces_directory": self.workspaces_directory,
@@ -571,6 +573,9 @@ class TaskPoolWorkflow(BaseWorkflow):
             "shared_docs": self.shared_docs,
             "shared_cache": self.shared_cache,
             "knowledge_base": self.knowledge_base,
+            "operator_intent_path": intent_file,
+            "operator_intent_exists": intent_file.is_file(),
+            "decision_ledger_path": decision_ledger_file_path(self.session_directory),
             "overview_report_path": self.overview_report_path,
             "frontier_brief_path": self.frontier_brief_path,
             "reference_sessions": self.reference_sessions,
@@ -1603,6 +1608,12 @@ async def commit_coordinator_task_submission(
         revision,
         task_file=workflow.config.task,
     )
+    if task_submission.reference_benchmarks:
+        with suppress(OSError):
+            write_discovered_landmarks(
+                workflow.session_directory,
+                task_submission.reference_benchmarks,
+            )
     return previous, revision
 
 

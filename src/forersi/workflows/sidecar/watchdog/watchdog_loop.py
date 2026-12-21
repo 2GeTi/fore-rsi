@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -21,12 +22,14 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.reporting import BASELINE_ID
 from forersi.utils.prompt_renderer import merge_prompts
 from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.base_workflow import BaseWorkflow
 from forersi.workflow_runtimes.exploration_pool import (
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
     ExplorationItem,
     ExplorationPool,
     compute_settled_since_primary_advance,
+    count_trailing_zero_hardware_retirements,
     is_zero_hardware_local_retirement,
     measure_self_retire_escalation,
 )
@@ -46,6 +49,7 @@ from forersi.workflow_runtimes.session_monitor import (
     read_active_explorer_slot_count,
 )
 from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
+from forersi.workflow_runtimes.state_graph import discover_workflow_state_graphs
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 from forersi.workflow_runtimes.task_pool_workflow import (
     BaseCoordinatorAgent,
@@ -660,6 +664,11 @@ async def wait_for_watchdog_anomaly(
         )
         pulse_monitor.seed_baseline(inner_key, initial_inner_pulses)
         seeded_inner_keys.add(inner_key)
+    target_reset_origins = (
+        resolve_target_reset_origin_steps(workflow, target_dir)
+        if parent is None
+        else frozenset()
+    )
 
     while (
         not workflow.shutting_down
@@ -757,7 +766,7 @@ async def wait_for_watchdog_anomaly(
                 for it in items
                 if it.exploration_id != BASELINE_ID
                 and it.status in ("mature", "retired", "rejected")
-                and not is_zero_hardware_local_retirement(it)
+                and (inner_dir is not None or not is_zero_hardware_local_retirement(it))
             ]
             if len(hardware_settled_candidates) > workflow.checkpoint.seen_settled_candidate_count:
                 newly_settled = hardware_settled_candidates[
@@ -797,6 +806,15 @@ async def wait_for_watchdog_anomaly(
                     f"streak={self_retire_streak},slots={target_slots})"
                 )
 
+            zero_hw_streak = count_trailing_zero_hardware_retirements(items)
+            if zero_hw_streak <= 2 * target_slots + 1:
+                workflow.checkpoint.seen_zero_hardware_retire_watermark = 0
+            elif zero_hw_streak > workflow.checkpoint.seen_zero_hardware_retire_watermark:
+                workflow.checkpoint.seen_zero_hardware_retire_watermark = zero_hw_streak
+                reasons.append(
+                    f"zero_hardware_local_self_retire_streak(streak={zero_hw_streak},slots={target_slots})"
+                )
+
             ref_lag = count_settled_candidates_behind_external_reference(target_dir, items)
             if ref_lag == 0:
                 workflow.checkpoint.seen_reference_lag_watermark = 0
@@ -809,16 +827,26 @@ async def wait_for_watchdog_anomaly(
                 reasons.append(f"external_reference_lag_streak(settled_behind_reference={ref_lag})")
 
         # 2b. When mounted on Layer 2 (`rsi-default`), also monitor the managed Layer-1 inner session
-        #     for in-flight anomalies and floor/frontier stagnation so Layer-2 Watchdog stays awake
-        #     even if outer Supervisor is asleep or rubber-stamping.
+        #     for `2 * FRONTIER_STALL_THRESHOLD` escalations or inner Watchdog abnormal stop.
+        inner_has_own_watchdog = False
         if inner_dir is not None:
-            inner_watchdog_dir = (
-                inner_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-watchdog"
+            inner_wd_snap = workflow.target_monitor.snapshot(
+                str(inner_dir / WorkflowConfig.SUBWORKFLOWS_DIR_NAME / "sidecar-watchdog")
             )
-            inner_wd_rec = WorkflowRunner.read_workflow_session(inner_watchdog_dir)
-            inner_has_own_watchdog = inner_wd_rec is not None and str(
-                inner_wd_rec.get("state") or ""
-            ).strip().lower() in ("running", "paused")
+            inner_wd_state = inner_wd_snap.state if (inner_wd_snap and inner_wd_snap.exists) else ""
+            inner_has_own_watchdog = inner_wd_state == WorkflowState.RUNNING.value
+            inner_live = (inner_snap := workflow.target_monitor.snapshot(str(inner_dir))) and (
+                inner_snap.state == WorkflowState.RUNNING.value
+            )
+            if (
+                inner_live
+                and inner_wd_state not in ("", WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value)
+                and workflow.checkpoint.seen_inner_watchdog_stopped_state != inner_wd_state
+            ):
+                workflow.checkpoint.seen_inner_watchdog_stopped_state = inner_wd_state
+                reasons.append(f"inner_session({inner_dir.name}): inner_watchdog_{inner_wd_state}")
+            elif inner_has_own_watchdog:
+                workflow.checkpoint.seen_inner_watchdog_stopped_state = ""
             if not inner_has_own_watchdog:
                 inner_key = str(inner_dir.resolve())
                 inner_pulses = await asyncio.to_thread(pulse_monitor.sample_session, inner_dir)
@@ -887,22 +915,41 @@ async def wait_for_watchdog_anomaly(
                             f"settled_behind_reference={inner_ref_lag})"
                         )
 
-        # 3. Dynamic expected check-in point derived from live experiment estimates or node p50 (zero magic constants).
-        if (
-            workflow.checkpoint.initial_checkin_done
-            and workflow.checkpoint.next_check_at_epoch is None
-        ):
-            derived_horizon = derive_watchdog_checkin_horizon_seconds(workflow, target_dir)
-            if derived_horizon is not None and derived_horizon > 0:
-                workflow.checkpoint.next_check_after_seconds = derived_horizon
-                workflow.checkpoint.next_check_at_epoch = time.time() + float(derived_horizon)
-
-        if (
-            workflow.checkpoint.next_check_at_epoch is not None
-            and time.time() >= workflow.checkpoint.next_check_at_epoch
-        ):
-            workflow.checkpoint.next_check_at_epoch = None
-            reasons.append("scheduled_adaptive_checkin")
+        # 3. Dynamic expected check-in point derived from live experiment estimates or node p50
+        #    (disabled when an online inner Watchdog already polls Layer-1 routine turns).
+        ckpt = workflow.checkpoint
+        if inner_has_own_watchdog:
+            ckpt.next_check_at_epoch = None
+            target_snap = (
+                workflow.target_monitor.snapshot(str(target_dir)) if parent is None else None
+            )
+            if target_snap is not None:
+                turn_delta = target_snap.settled_worker_turns - ckpt.seen_target_settled_turns
+                at_cycle_boundary = (
+                    target_snap.live_running_worker_agents == 0
+                    or (
+                        bool(target_reset_origins)
+                        and bool(target_snap.active_worker_steps)
+                        and set(target_snap.active_worker_steps) <= target_reset_origins
+                    )
+                    or (not target_reset_origins and turn_delta >= FRONTIER_STALL_THRESHOLD)
+                )
+                if turn_delta > 0 and at_cycle_boundary:
+                    ckpt.seen_target_settled_turns = target_snap.settled_worker_turns
+                    reasons.append(f"outer_session_turn_settled(turns=+{turn_delta})")
+                elif reasons:
+                    ckpt.seen_target_settled_turns = max(
+                        ckpt.seen_target_settled_turns, target_snap.settled_worker_turns
+                    )
+        else:
+            if ckpt.initial_checkin_done and ckpt.next_check_at_epoch is None:
+                derived_horizon = derive_watchdog_checkin_horizon_seconds(workflow, target_dir)
+                if derived_horizon is not None and derived_horizon > 0:
+                    ckpt.next_check_after_seconds = derived_horizon
+                    ckpt.next_check_at_epoch = time.time() + float(derived_horizon)
+            if ckpt.next_check_at_epoch is not None and time.time() >= ckpt.next_check_at_epoch:
+                ckpt.next_check_at_epoch = None
+                reasons.append("scheduled_adaptive_checkin")
 
         if reasons:
             return reasons, pulses
@@ -1123,6 +1170,35 @@ def resolve_target_workflow_definition(
     with suppress(Exception):
         return load_workflow_class(saved_name)
     return None
+
+
+def resolve_target_reset_origin_steps(
+    workflow: SidecarWatchdogWorkflow,
+    target_dir: Path | None,
+) -> frozenset[str]:
+    """Return cached declared `StateGraph.reset_origins` step names for `target_dir`."""
+    if target_dir is None or not target_dir.is_dir():
+        return frozenset()
+    resolved_target = target_dir.resolve()
+    cached = workflow.cached_target_reset_origins
+    if cached is not None and cached[0] == resolved_target:
+        return cached[1]
+    target_definition = resolve_target_workflow_definition(workflow, resolved_target)
+    origins: frozenset[str] = frozenset()
+    if target_definition is not None:
+        target_cls = (
+            target_definition if isinstance(target_definition, type) else type(target_definition)
+        )
+        if issubclass(target_cls, BaseWorkflow):
+            module_file = inspect.getsourcefile(target_cls)
+            pkg_dir = Path(module_file).resolve().parent if module_file else None
+            origins = frozenset(
+                str(origin)
+                for graph in discover_workflow_state_graphs(target_cls, pkg_dir)
+                for origin in graph.reset_origins
+            )
+    workflow.cached_target_reset_origins = (resolved_target, origins)
+    return origins
 
 
 def resolve_preemptable_target_roles(

@@ -69,9 +69,11 @@ __all__ = [
     "parse_reference_landmarks",
     "parse_task_budgets",
     "read_latest_task_revision",
+    "read_no_external_benchmarks_confirmed",
     "read_reference_landmarks",
     "read_task_budgets",
     "read_task_stop",
+    "record_checker_falsified_landmarks",
     "write_discovered_landmarks",
 ]
 
@@ -89,10 +91,12 @@ class ReferenceLandmark:
     kind: ReferenceLandmarkKind = "leaderboard_target"
     source_ref: str = ""
     reproducible_in_env: bool | None = None
+    falsified_by_checker: bool = False
+    falsified_by_node_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
         """Serialize this landmark into a plain JSON-compatible dictionary."""
-        return {
+        payload: dict[str, object] = {
             "condition": self.condition,
             "metric": self.metric,
             "label": self.label,
@@ -103,6 +107,11 @@ class ReferenceLandmark:
             "source_ref": self.source_ref,
             "reproducible_in_env": self.reproducible_in_env,
         }
+        if self.falsified_by_checker:
+            payload["falsified_by_checker"] = True
+            if self.falsified_by_node_id:
+                payload["falsified_by_node_id"] = self.falsified_by_node_id
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,20 +174,24 @@ class TaskStop:
 
 def write_discovered_landmarks(
     session_directory: Path,
-    discovered: Sequence[ReferenceBenchmark] = (),
+    discovered: Sequence[ReferenceBenchmark | ReferenceLandmark | Mapping[str, object]] = (),
     superseded_labels: Sequence[str] = (),
+    *,
+    no_external_benchmarks: bool | None = None,
 ) -> Path:
     """Atomically update `<session>/shared/reference_landmarks.json` with calibrated primary-study anchors.
 
-    Called by primary-study completion handlers (such as `complete_primary_study`) while holding
-    the session's primary-study write lock. Merges incoming `discovered` entries by
-    `(condition, metric, label)` over any earlier calibrated landmarks in the same session, unions
-    `superseded_labels` so uncalibrated draft labels from `revision_<N>.json` are filtered out, and
-    returns the persisted `<session>/shared/reference_landmarks.json` path.
+    Called by primary-study completion handlers (`complete_primary_study`) and `Coordinator::submit_task`.
+    Merges incoming `discovered` entries by `(condition, metric, label)` over any earlier calibrated
+    landmarks in the same session, preserves prior blind-Checker falsification flags so workers cannot
+    unilaterally clear `falsified_by_checker`, unions `superseded_labels`, and returns the persisted
+    `<session>/shared/reference_landmarks.json` path.
     """
     resolved_session = session_directory.expanduser().resolve()
     landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
-    existing_landmarks, existing_superseded = read_discovered_landmarks_file(landmarks_path)
+    existing_landmarks, existing_superseded, existing_no_benchmarks = (
+        read_discovered_landmarks_state(landmarks_path)
+    )
 
     incoming_landmarks: list[ReferenceLandmark] = []
     for raw_item in discovered:
@@ -203,17 +216,114 @@ def write_discovered_landmarks(
         if not is_landmark_superseded(prior, merged_superseded):
             merged_by_key[(prior.condition, prior.metric, prior.label)] = prior
     for current in incoming_landmarks:
-        merged_by_key[(current.condition, current.metric, current.label)] = current
+        key = (current.condition, current.metric, current.label)
+        prior_match = merged_by_key.get(key)
+        if (
+            prior_match is not None
+            and prior_match.falsified_by_checker
+            and not current.falsified_by_checker
+        ):
+            current = ReferenceLandmark(
+                condition=current.condition,
+                metric=current.metric,
+                label=current.label,
+                value=current.value,
+                unit=current.unit,
+                direction=current.direction,
+                kind=current.kind,
+                source_ref=current.source_ref,
+                reproducible_in_env=current.reproducible_in_env,
+                falsified_by_checker=True,
+                falsified_by_node_id=prior_match.falsified_by_node_id,
+            )
+        merged_by_key[key] = current
 
-    payload = {
+    effective_no_benchmarks = (
+        bool(no_external_benchmarks)
+        if no_external_benchmarks is not None
+        else existing_no_benchmarks
+    ) and not bool(merged_by_key)
+
+    payload: dict[str, object] = {
         "landmarks": [lm.to_dict() for lm in merged_by_key.values()],
         "superseded_labels": sorted(merged_superseded),
+        "no_external_benchmarks": effective_no_benchmarks,
     }
     write_private_text(
         landmarks_path,
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
     )
     return landmarks_path
+
+
+def record_checker_falsified_landmarks(
+    session_directory: Path,
+    landmark_labels: Sequence[str],
+    *,
+    falsified_by_node_id: str,
+) -> int:
+    """Persist blind-Checker-confirmed physical disproofs onto matching `ReferenceLandmark` entries."""
+    targets = {
+        cleaned.lower()
+        for raw in landmark_labels
+        if isinstance(raw, str) and (cleaned := raw.strip())
+    }
+    if not targets:
+        return 0
+    resolved_session = session_directory.expanduser().resolve()
+    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
+    _, existing_superseded, existing_no_benchmarks = read_discovered_landmarks_state(landmarks_path)
+    active_landmarks = read_reference_landmarks(resolved_session)
+    if not active_landmarks:
+        return 0
+
+    clean_node_id = falsified_by_node_id.strip().lstrip("#")
+    updated: list[ReferenceLandmark] = []
+    falsified_count = 0
+    for lm in active_landmarks:
+        matches = (
+            lm.label.strip().lower() in targets
+            or f"{lm.condition.strip().lower()}/{lm.label.strip().lower()}" in targets
+        )
+        if matches:
+            falsified_count += 1
+            updated.append(
+                ReferenceLandmark(
+                    condition=lm.condition,
+                    metric=lm.metric,
+                    label=lm.label,
+                    value=lm.value,
+                    unit=lm.unit,
+                    direction=lm.direction,
+                    kind=lm.kind,
+                    source_ref=lm.source_ref,
+                    reproducible_in_env=lm.reproducible_in_env,
+                    falsified_by_checker=True,
+                    falsified_by_node_id=clean_node_id or lm.falsified_by_node_id,
+                )
+            )
+        else:
+            updated.append(lm)
+
+    if falsified_count > 0:
+        payload: dict[str, object] = {
+            "landmarks": [lm.to_dict() for lm in updated],
+            "superseded_labels": sorted(existing_superseded),
+            "no_external_benchmarks": existing_no_benchmarks and not bool(updated),
+        }
+        write_private_text(
+            landmarks_path,
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        )
+    return falsified_count
+
+
+def read_no_external_benchmarks_confirmed(session_directory: Path) -> bool:
+    """Return `True` when `STUDY_PRIMARY` explicitly confirmed an open problem with zero external benchmarks."""
+    resolved_session = session_directory.expanduser().resolve()
+    landmarks_path = resolved_session / SHARED_SUBDIR_NAME / REFERENCE_LANDMARKS_FILENAME
+    _, _, no_benchmarks = read_discovered_landmarks_state(landmarks_path)
+    return no_benchmarks and not bool(read_reference_landmarks(resolved_session))
 
 
 def read_reference_landmarks(
@@ -263,22 +373,32 @@ def read_discovered_landmarks_file(
     landmarks_path: Path,
 ) -> tuple[tuple[ReferenceLandmark, ...], frozenset[str]]:
     """Read `(landmarks, superseded_labels)` from `shared/reference_landmarks.json` if present."""
+    landmarks, superseded, _ = read_discovered_landmarks_state(landmarks_path)
+    return landmarks, superseded
+
+
+def read_discovered_landmarks_state(
+    landmarks_path: Path,
+) -> tuple[tuple[ReferenceLandmark, ...], frozenset[str], bool]:
+    """Read `(landmarks, superseded_labels, no_external_benchmarks)` from `shared/reference_landmarks.json`."""
     if not landmarks_path.is_file():
-        return (), frozenset()
+        return (), frozenset(), False
     try:
         raw = json.loads(landmarks_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
-        return (), frozenset()
+        return (), frozenset(), False
 
     raw_entries: object
     raw_superseded: object = ()
+    no_external_benchmarks = False
     if isinstance(raw, list):
         raw_entries = raw
     elif isinstance(raw, Mapping):
         raw_entries = raw.get("landmarks", ())
         raw_superseded = raw.get("superseded_labels", ())
+        no_external_benchmarks = raw.get("no_external_benchmarks") is True
     else:
-        return (), frozenset()
+        return (), frozenset(), False
 
     landmarks: list[ReferenceLandmark] = []
     if isinstance(raw_entries, list):
@@ -291,7 +411,7 @@ def read_discovered_landmarks_file(
         for item in raw_superseded:
             if isinstance(item, str) and (cleaned := item.strip()):
                 superseded.add(cleaned)
-    return tuple(landmarks), frozenset(superseded)
+    return tuple(landmarks), frozenset(superseded), (no_external_benchmarks and not landmarks)
 
 
 def coerce_reference_landmark(raw_item: object) -> ReferenceLandmark | None:
@@ -347,6 +467,11 @@ def parse_landmark_mapping(entry: Mapping[str, object]) -> ReferenceLandmark | N
 
     raw_repro = entry.get("reproducible_in_env")
     reproducible_in_env = raw_repro if isinstance(raw_repro, bool) else None
+    falsified_by_checker = entry.get("falsified_by_checker") is True
+    raw_falsified_node = entry.get("falsified_by_node_id")
+    falsified_by_node_id = (
+        raw_falsified_node.strip() if isinstance(raw_falsified_node, str) else ""
+    )
 
     return ReferenceLandmark(
         condition=cond.strip(),
@@ -358,6 +483,8 @@ def parse_landmark_mapping(entry: Mapping[str, object]) -> ReferenceLandmark | N
         kind=kind,
         source_ref=source_ref,
         reproducible_in_env=reproducible_in_env,
+        falsified_by_checker=falsified_by_checker,
+        falsified_by_node_id=falsified_by_node_id,
     )
 
 

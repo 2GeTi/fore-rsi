@@ -430,6 +430,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
                     )
                     state = RsiStep.SLEEP_MONITOR_INNER
                     workflow.save_checkpoint()
+                    if workflow.watchdog_sidecar_running:
+                        workflow.request_watchdog_review("outer_supervisor_turn_settled")
                     await workflow.rotate_lead_if_needed(
                         supervisor,
                         allow_active_worktree_relay=True,
@@ -532,6 +534,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, RsiStep.SLEEP_MONITOR_INNER)
             state = RsiStep.SLEEP_MONITOR_INNER
             workflow.save_checkpoint()
+            if workflow.watchdog_sidecar_running:
+                workflow.request_watchdog_review("outer_supervisor_turn_settled")
             await workflow.rotate_lead_if_needed(
                 supervisor,
                 allow_active_worktree_relay=True,
@@ -559,6 +563,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             RSI_STATE_GRAPH.validate_transition(state, next_s)
             state = next_s
             workflow.save_checkpoint()
+            if workflow.watchdog_sidecar_running:
+                workflow.request_watchdog_review("outer_supervisor_turn_settled")
             await workflow.rotate_lead_if_needed(supervisor)
             continue
 
@@ -566,6 +572,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
         RSI_STATE_GRAPH.validate_transition(state, RsiStep.BLIND_CHECK)
         state = RsiStep.BLIND_CHECK
         checker, verdict = await run_blind_rsi_checker(workflow, workspace_id, decision)
+        if workflow.watchdog_sidecar_running:
+            workflow.request_watchdog_review("outer_checker_turn_settled")
         cid = decision.candidate_id
 
         if verdict.approved:
@@ -831,21 +839,27 @@ def build_inner_launch_defaults(workflow: RsiDefaultWorkflow) -> dict[str, objec
 
 
 def build_inner_primary_paths(inner_dir: Path | None) -> dict[str, object] | None:
-    """Resolve primary inner `shared/{target_profile,research_corpus,reference_landmarks}` and source directories."""
+    """Resolve primary inner `shared/{operator_intent,target_profile,research_corpus,reference_landmarks,experiment_runbook}` and source directories."""
     if inner_dir is None:
         return None
     shared_dir = (inner_dir / "shared").resolve()
+    operator_intent = shared_dir / "operator_intent.md"
     target_profile = shared_dir / "target_profile.md"
     research_corpus = shared_dir / "research_corpus.md"
     reference_landmarks = shared_dir / "reference_landmarks.json"
+    experiment_runbook = shared_dir / "experiment_runbook.md"
     return {
         "session_directory": str(inner_dir.resolve()),
+        "operator_intent_path": str(operator_intent),
+        "operator_intent_exists": operator_intent.is_file(),
         "target_profile_path": str(target_profile),
         "target_profile_exists": target_profile.is_file(),
         "research_corpus_path": str(research_corpus),
         "research_corpus_exists": research_corpus.is_file(),
         "reference_landmarks_path": str(reference_landmarks),
         "reference_landmarks_exists": reference_landmarks.is_file(),
+        "experiment_runbook_path": str(experiment_runbook),
+        "experiment_runbook_exists": experiment_runbook.is_file(),
         "workspaces_directory": str((inner_dir / "workspaces").resolve()),
         "explorations_directory": str((inner_dir / EXPLORATIONS_DIR_NAME).resolve()),
     }

@@ -7,10 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import shutil
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -49,6 +48,12 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     resolve_coordinator_task_submission,
     resume_pool_workflow,
     stop_pool_workflow,
+)
+from forersi.workflow_runtimes.task_state import (
+    ReferenceLandmark,
+    read_no_external_benchmarks_confirmed,
+    read_reference_landmarks,
+    write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.types import RequiredText
 from forersi.workflow_runtimes.workgroup import Workgroup
@@ -431,13 +436,18 @@ class ExplorerAgent(BaseAgent):
         discovered_landmarks: list[DiscoveredReferenceLandmark] | None = None,
         superseded_landmark_labels: list[str] | None = None,
         *,
+        no_external_benchmarks: bool = False,
         continue_study: bool = False,
     ) -> dict[str, object]:
-        """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md`, `target_profile.md`, and optional `reference_landmarks.json`."""
+        """Advance or complete `STUDY_PRIMARY` while persisting `research_corpus.md`, `target_profile.md`, and `reference_landmarks.json`."""
         self.require_tool_submission("complete_primary_study")
         if not continue_study and not self.workflow.target_profile_path.is_file():
             raise ToolError(
                 f"Write `{self.workflow.target_profile_path}` on disk before finishing `complete_primary_study(continue_study=False)`."
+            )
+        if discovered_landmarks and no_external_benchmarks:
+            raise ToolError(
+                "Pass either `discovered_landmarks=[...]` or `no_external_benchmarks=True`, not both."
             )
         cleaned_summary = summary.strip()
         if study_mode == "refresh_reference_ceiling":
@@ -466,16 +476,51 @@ class ExplorerAgent(BaseAgent):
                         raise ToolError(
                             f"Update `{self.workflow.target_profile_path}` on disk with fresh ceiling-gap mechanisms and discriminating probes rather than rubber-stamping the inherited `--reference` profile."
                         )
+        if not continue_study:
+            prospective_landmarks = list(read_reference_landmarks(self.workflow.session_directory))
+            if superseded_landmark_labels:
+                superseded_clean = {
+                    lbl.strip() for lbl in superseded_landmark_labels if str(lbl).strip()
+                }
+                prospective_landmarks = [
+                    lm
+                    for lm in prospective_landmarks
+                    if lm.label not in superseded_clean
+                    and f"{lm.condition}/{lm.label}" not in superseded_clean
+                ]
+            has_landmarks_after = bool(discovered_landmarks) or bool(prospective_landmarks)
+            has_open_problem_confirm = no_external_benchmarks or (
+                not discovered_landmarks
+                and read_no_external_benchmarks_confirmed(self.workflow.session_directory)
+            )
+            if not has_landmarks_after and not has_open_problem_confirm:
+                raise ToolError(
+                    "Calibrate structured external floors and targets via `discovered_landmarks=[...]` "
+                    f"before finishing `complete_primary_study(continue_study=False)` so `{self.workflow.reference_landmarks_path}` "
+                    "is persisted on disk (or pass `no_external_benchmarks=True` only on a genuinely open problem "
+                    "with zero external open-source baselines, official references, or leaderboard benchmarks)."
+                )
         if not self.workflow.checkpoint.network_reachability:
             self.workflow.checkpoint.network_reachability = await asyncio.to_thread(
                 probe_network_reachability
             )
         landmarks_count: int | None = None
-        if discovered_landmarks is not None or superseded_landmark_labels:
+        if (
+            discovered_landmarks is not None
+            or superseded_landmark_labels
+            or no_external_benchmarks
+            or (not continue_study and not self.workflow.reference_landmarks_path.is_file())
+        ):
+            seed_landmarks = (
+                discovered_landmarks
+                if discovered_landmarks is not None
+                else list(read_reference_landmarks(self.workflow.session_directory))
+            )
             _, landmarks_count = persist_discovered_reference_landmarks(
                 self.workflow.session_directory,
-                discovered_landmarks,
+                seed_landmarks,
                 superseded_landmark_labels,
+                no_external_benchmarks=no_external_benchmarks,
             )
             self.workflow.request_report_refresh()
         next_round = self.workflow.checkpoint.study_rounds + 1
@@ -1477,64 +1522,23 @@ def append_working_mode_reflection_block(record_markdown: str, reflection: str) 
 
 def persist_discovered_reference_landmarks(
     session_directory: Path,
-    landmarks: Sequence[DiscoveredReferenceLandmark] | None,
+    landmarks: Sequence[DiscoveredReferenceLandmark | ReferenceLandmark] | None,
     superseded_labels: Sequence[str] | None = None,
+    *,
+    no_external_benchmarks: bool | None = None,
 ) -> tuple[Path, int]:
-    """Atomically merge and persist `STUDY_PRIMARY` landmarks to `<session>/shared/reference_landmarks.json`."""
-    target_path = (session_directory / "shared" / "reference_landmarks.json").resolve()
-    target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    existing_rows: list[dict[str, object]] = []
-    existing_superseded: list[str] = []
-    if target_path.is_file():
-        with suppress(OSError, UnicodeError, json.JSONDecodeError):
-            parsed = json.loads(target_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, Mapping):
-                raw_landmarks = parsed.get("landmarks")
-                if isinstance(raw_landmarks, list):
-                    existing_rows = [
-                        dict(entry) for entry in raw_landmarks if isinstance(entry, Mapping)
-                    ]
-                raw_superseded = parsed.get("superseded_labels")
-                if isinstance(raw_superseded, list):
-                    existing_superseded = [
-                        str(lbl).strip() for lbl in raw_superseded if str(lbl).strip()
-                    ]
-
-    new_superseded = [str(lbl).strip() for lbl in (superseded_labels or ()) if str(lbl).strip()]
-    merged_superseded = list(dict.fromkeys((*existing_superseded, *new_superseded)))
-    superseded_set = set(new_superseded)
-
-    by_key: dict[tuple[str, str, str], dict[str, object]] = {}
-    for row in existing_rows:
-        cond = str(row.get("condition") or "default").strip() or "default"
-        metric = str(row.get("metric") or "").strip()
-        label = str(row.get("label") or "").strip()
-        if metric and label and label not in superseded_set:
-            by_key[(cond, metric, label)] = row
-
-    if landmarks is not None:
-        if not landmarks and not existing_rows:
-            by_key.clear()
-        for item in landmarks:
-            dumped = item.model_dump(mode="json")
-            cond = str(dumped.get("condition") or "default").strip() or "default"
-            metric = str(dumped["metric"]).strip()
-            label = str(dumped["label"]).strip()
-            dumped["condition"] = cond
-            dumped["metric"] = metric
-            dumped["label"] = label
-            by_key[(cond, metric, label)] = dumped
-            if label in merged_superseded:
-                merged_superseded.remove(label)
-
-    final_landmarks = list(by_key.values())
-    payload = {
-        "landmarks": final_landmarks,
-        "superseded_labels": merged_superseded,
-    }
-    write_private_text(target_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-    return target_path, len(final_landmarks)
+    """Atomically merge and persist `STUDY_PRIMARY` landmarks via single-owner `write_discovered_landmarks`."""
+    normalized: list[ReferenceLandmark | dict[str, object]] = [
+        item if isinstance(item, ReferenceLandmark) else item.model_dump(mode="json")
+        for item in (landmarks or ())
+    ]
+    target_path = write_discovered_landmarks(
+        session_directory,
+        normalized,
+        tuple(superseded_labels or ()),
+        no_external_benchmarks=no_external_benchmarks,
+    )
+    return target_path, len(read_reference_landmarks(session_directory))
 
 
 def slugify_workspace_label(name: str) -> str:

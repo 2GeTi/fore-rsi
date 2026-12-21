@@ -17,8 +17,21 @@ from typing import ClassVar, Literal, TypedDict
 from urllib.parse import quote
 
 from loguru import logger
+from mcp.server.mcpserver.exceptions import ToolError
 
-from forersi.agent_runtimes.account_profiles import active_account_profile_stamp
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    activate_account_profile,
+    active_account_profile_id,
+    active_account_profile_stamp,
+    classify_profile_quota_or_auth_fault,
+    extract_quota_reset_timestamp,
+    list_account_profiles,
+    models_match_quota_key,
+    record_profile_quota_exhausted,
+    select_healthy_backup_profile,
+)
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
@@ -1640,6 +1653,29 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
 
     @classmethod
+    async def ensure_ephemeral_standby(cls, *, model: str | None = None) -> bool:
+        """Verify `can_open_standby`, rotating to an authenticated backup profile when eligible."""
+        if await cls.can_open_standby(model=model):
+            return True
+        harness_key = cls.harness_name
+        if harness_key not in ISOLATED_PROFILE_HARNESSES:
+            return False
+        current_id = active_account_profile_id(harness_key)
+        if current_id == SIGNED_OUT_PROFILE_ID:
+            return False
+        for candidate in list_account_profiles(harness_key):
+            if candidate.profile_id == current_id or any(
+                models_match_quota_key(model, key) for key, _ in candidate.exhausted_models
+            ):
+                continue
+            if activate_account_profile(
+                harness_key, candidate.profile_id
+            ) and await cls.can_open_standby(model=model):
+                return True
+        activate_account_profile(harness_key, current_id)
+        return False
+
+    @classmethod
     async def run_ephemeral_subagent(
         cls,
         executable: Path,
@@ -1666,6 +1702,87 @@ class AgentRuntime(ABC):
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )
+
+    @classmethod
+    async def run_ephemeral_subagent_with_failover(
+        cls,
+        executable: Path,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None = None,
+        effort: ReasoningEffort | None = None,
+        timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
+        extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
+    ) -> EphemeralSubagentResult:
+        """Execute `run_ephemeral_subagent`, rotating healthy multi-account profiles on quota/auth faults."""
+        started_at = time.monotonic()
+        tried_profiles: set[str] = set()
+        harness_key = cls.harness_name
+        supports_profiles = harness_key in ISOLATED_PROFILE_HARNESSES
+        while True:
+            current_profile = (
+                active_account_profile_id(harness_key) if supports_profiles else "default"
+            )
+            tried_profiles.add(current_profile)
+            if timeout_seconds is not None:
+                remaining_timeout = timeout_seconds - (time.monotonic() - started_at)
+                if remaining_timeout <= 0.0:
+                    return EphemeralSubagentResult(
+                        harness=harness_key,
+                        model=model,
+                        output="",
+                        timed_out=True,
+                    )
+            else:
+                remaining_timeout = None
+            try:
+                return await cls.run_ephemeral_subagent(
+                    executable,
+                    prompt=prompt,
+                    cwd=cwd,
+                    model=model,
+                    effort=effort,
+                    timeout_seconds=remaining_timeout,
+                    extra_directories=extra_directories,
+                    read_only=read_only,
+                )
+            except ToolError as error:
+                detail = str(error)
+                is_quota_fault, is_auth_fault = classify_profile_quota_or_auth_fault(detail)
+                within_deadline = (
+                    timeout_seconds is None
+                    or (time.monotonic() - started_at) < timeout_seconds
+                )
+                if supports_profiles and within_deadline and (is_quota_fault or is_auth_fault):
+                    now = time.time()
+                    record_profile_quota_exhausted(
+                        harness_key,
+                        current_profile,
+                        model=None if is_auth_fault else model,
+                        runtime_model=model,
+                        reason=detail,
+                        resets_at=(
+                            None
+                            if is_auth_fault
+                            else extract_quota_reset_timestamp(detail, now=now)
+                        ),
+                        now=now,
+                    )
+                    backup = select_healthy_backup_profile(
+                        harness_key,
+                        current_profile_id=current_profile,
+                        model=model,
+                        now=now,
+                    )
+                    if (
+                        backup is not None
+                        and backup.profile_id not in tried_profiles
+                        and activate_account_profile(harness_key, backup.profile_id)
+                    ):
+                        continue
+                raise
 
 
 def member_pane_key(workgroup_name: str, agent_name: str) -> str:

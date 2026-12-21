@@ -22,6 +22,7 @@ from forersi.workflow_runtimes.experiment_report import (
     ExperimentReportSubmission,
 )
 from forersi.workflow_runtimes.metric_comparisons import compute_ancestors_map
+from forersi.workflow_runtimes.task_pool_workflow import operator_intent_file_path
 from forersi.workflow_runtimes.turn_errors import (
     AgentKickedTurnError,
     AgentQuotaExhaustedError,
@@ -681,7 +682,10 @@ class ExperimentLeaseTable:
         enriched.setdefault("compaction_reanchor_due", compacted_now)
         enriched.setdefault(
             "principle_reanchor_paths",
-            [str(p) for p in resolve_principle_paths(("eval", "oversight", "code_style"))],
+            [
+                str(operator_intent_file_path(self.workflow.session_directory)),
+                *(str(p) for p in resolve_principle_paths(("eval", "oversight", "code_style"))),
+            ],
         )
         enriched.setdefault(
             "replenish_full_principles",

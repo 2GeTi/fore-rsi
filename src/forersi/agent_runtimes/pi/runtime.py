@@ -897,30 +897,61 @@ class PiAgentRuntime(AgentRuntime):
             ):
                 provider = status.get("provider")
                 return False, provider if isinstance(provider, str) else None
-            # Bare multi-provider model IDs (`gemini-4-carbon`, `gpt-5.4`, `gpt-6.3-astra`) hit
-            # ambiguity in `pi auth check --no-refresh` because its offline check skips refreshing
-            # `configuredProviders`; verify against `pi --offline --list-models <base_model>`.
-            if (
-                "/" not in model
-                and status.get("status") == "invalid"
-                and status.get("reason") == "invalid_state"
-                and status.get("provider") == model
-            ):
-                base_model = model.rsplit(":", 1)[0] if ":" in model else model
-                list_rc, list_out, list_err = await run_auth_probe(
-                    [str(executable), "--offline", "--list-models", base_model],
-                    environment=environment,
-                )
-                if list_rc != 0:
-                    detail = (
-                        list_err or list_out
-                    ).strip() or f"Pi could not resolve model {model!r}."
-                    raise SystemExit(f"forersi: {detail}")
-                stripped = list_out.lstrip()
-                has_match = bool(stripped) and not stripped.startswith(
-                    ("No models available.", "No models matching ")
-                )
-                return has_match, None
+            # `pi auth check --no-refresh` uses an empty `InMemoryCodingAgentModelsStore` without
+            # loading `~/.pi/agent/models-store.json` or `models.json`, returning `invalid_state`
+            # for bare multi-provider models and on-disk `provider/model` slugs alike.
+            if status.get("status") == "invalid" and status.get("reason") == "invalid_state":
+                if "/" in model:
+                    provider_prefix, raw_model_id = model.split("/", 1)
+                    provider_clean = provider_prefix.strip()
+                    base_model = (
+                        raw_model_id.rsplit(":", 1)[0] if ":" in raw_model_id else raw_model_id
+                    ).strip()
+                    if base_model:
+                        list_rc, list_out, _ = await run_auth_probe(
+                            [str(executable), "--offline", "--list-models", base_model],
+                            environment=environment,
+                        )
+                        if list_rc == 0 and pi_list_models_matches(
+                            list_out,
+                            base_model=base_model,
+                            provider=provider_clean,
+                        ):
+                            return True, None
+                    if provider_clean:
+                        _, prov_out, _ = await run_auth_probe(
+                            [
+                                str(executable),
+                                "auth",
+                                "check",
+                                "--provider",
+                                provider_clean,
+                                "--no-refresh",
+                                "--json",
+                            ],
+                            environment={**environment, "PI_OFFLINE": "1"},
+                        )
+                        with suppress(json.JSONDecodeError):
+                            prov_status = json.loads(prov_out)
+                            if prov_status.get("status") == "ready":
+                                return True, None
+                            if (
+                                prov_status.get("status") == "not_ready"
+                                and prov_status.get("reason") == "credentials_not_configured"
+                            ):
+                                return False, provider_clean
+                else:
+                    base_model = model.rsplit(":", 1)[0] if ":" in model else model
+                    list_rc, list_out, list_err = await run_auth_probe(
+                        [str(executable), "--offline", "--list-models", base_model],
+                        environment=environment,
+                    )
+                    if list_rc != 0:
+                        detail = (
+                            list_err or list_out
+                        ).strip() or f"Pi could not resolve model {model!r}."
+                        raise SystemExit(f"forersi: {detail}")
+                    return pi_list_models_matches(list_out, base_model=base_model), None
             detail = (
                 stderr or stdout
             ).strip() or f"Pi credentials for model {model!r} are invalid."
@@ -964,14 +995,17 @@ class PiAgentRuntime(AgentRuntime):
             "exit_plan_mode",
             "subagent",
         ]
-        if read_only:
-            excluded.extend(["bash", "write", "edit"])
         has_extra_dirs = any(Path(item).exists() for item in extra_directories)
-        tool_flags = (
-            ["--no-tools"]
-            if (read_only and not has_extra_dirs)
-            else ["--exclude-tools", ",".join(excluded)]
-        )
+        isolation_flags: list[str] = []
+        if read_only:
+            isolation_flags.extend(
+                ["--no-skills", "--no-prompt-templates", "--no-context-files"]
+            )
+            tool_flags = (
+                ["--tools", "read,grep,find,ls"] if has_extra_dirs else ["--no-tools"]
+            )
+        else:
+            tool_flags = ["--exclude-tools", ",".join(excluded)]
         cmd = [
             str(executable),
             "-p",
@@ -981,6 +1015,7 @@ class PiAgentRuntime(AgentRuntime):
             "--no-approve",
             "--no-mcp",
             "--no-extensions",
+            *isolation_flags,
             *tool_flags,
         ]
         if model is not None:
@@ -994,13 +1029,36 @@ class PiAgentRuntime(AgentRuntime):
             env=apply_harness_profile_environment("pi"),
             timeout_seconds=timeout_seconds,
         )
-        parsed = parse_pi_ephemeral_jsonl(stdout, fallback_model=model)
+        parsed, error_detail = parse_pi_ephemeral_jsonl_with_error(stdout, fallback_model=model)
         if timed_out:
             return replace(parsed, timed_out=True)
-        if code != 0 and not parsed.output:
-            detail = (stderr or stdout).strip()[-1200:] or f"exit status {code}"
+        if not parsed.output and (code != 0 or error_detail):
+            detail = error_detail or (stderr or stdout).strip()[-1200:] or f"exit status {code}"
             raise ToolError(f"Ephemeral `pi -p` failed: {detail}")
         return parsed
+
+
+def pi_list_models_matches(
+    stdout: str,
+    *,
+    base_model: str,
+    provider: str | None = None,
+) -> bool:
+    """Return whether `pi --offline --list-models` output lists `base_model` (and `provider` when given)."""
+    stripped = stdout.lstrip()
+    if not stripped or stripped.startswith(("No models available.", "No models matching ")):
+        return False
+    if provider is None:
+        return True
+    provider_lower = provider.strip().lower()
+    model_lower = base_model.strip().lower()
+    for line in stripped.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or (parts[0].lower() == "provider" and parts[1].lower() == "model"):
+            continue
+        if parts[0].lower() == provider_lower and parts[1].lower() == model_lower:
+            return True
+    return False
 
 
 def parse_pi_ephemeral_jsonl(
@@ -1009,8 +1067,19 @@ def parse_pi_ephemeral_jsonl(
     fallback_model: str | None = None,
 ) -> EphemeralSubagentResult:
     """Extract assistant output text and usage from `pi -p --mode json` stdout."""
+    result, _ = parse_pi_ephemeral_jsonl_with_error(stdout, fallback_model=fallback_model)
+    return result
+
+
+def parse_pi_ephemeral_jsonl_with_error(
+    stdout: str,
+    *,
+    fallback_model: str | None = None,
+) -> tuple[EphemeralSubagentResult, str]:
+    """Extract `(EphemeralSubagentResult, last_error_message)` from `pi -p --mode json` stdout."""
     detected_model = fallback_model
     texts: list[str] = []
+    last_error = ""
     inp = 0
     cr = 0
     cw = 0
@@ -1039,6 +1108,13 @@ def parse_pi_ephemeral_jsonl(
                 ]
                 if any(chunks):
                     texts.append("\n".join(c for c in chunks if c))
+            if msg.get("stopReason") in ("error", "aborted"):
+                raw_err = msg.get("errorMessage")
+                last_error = (
+                    raw_err.strip()
+                    if isinstance(raw_err, str) and raw_err.strip()
+                    else f"Pi request {msg.get('stopReason')}"
+                )
             if isinstance(usage := msg.get("usage"), dict):
                 inp += max(0, int_field(usage, "input"))
                 cr += max(0, int_field(usage, "cacheRead"))
@@ -1050,13 +1126,16 @@ def parse_pi_ephemeral_jsonl(
                     cost_sum += max(0.0, float(cost_obj["total"]))
 
     final_output = texts[-1] if texts else ("" if saw_json else stdout.strip())
-    return EphemeralSubagentResult(
-        harness="pi",
-        model=detected_model,
-        output=final_output,
-        input_tokens=inp,
-        cache_read_tokens=cr,
-        cache_write_tokens=cw,
-        output_tokens=out,
-        provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
+    return (
+        EphemeralSubagentResult(
+            harness="pi",
+            model=detected_model,
+            output=final_output,
+            input_tokens=inp,
+            cache_read_tokens=cr,
+            cache_write_tokens=cw,
+            output_tokens=out,
+            provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
+        ),
+        last_error,
     )

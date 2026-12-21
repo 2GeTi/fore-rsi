@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
+from forersi.agent_runtimes.account_profiles import classify_profile_quota_or_auth_fault
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
@@ -90,7 +91,7 @@ async def delegate_subagent(
         if effective_effort is None:
             effective_effort = caller_cfg.effort
     short_harness = runtime_class.harness_name
-    if not await runtime_class.can_open_standby(model=clean_model):
+    if not await runtime_class.ensure_ephemeral_standby(model=clean_model):
         if any(
             member.agent_runtime.harness_name == short_harness
             for workgroup in caller.base_workflow.workgroups.values()
@@ -105,7 +106,7 @@ async def delegate_subagent(
 
     try:
         async with caller.acquire_subagent_slot():
-            result = await runtime_class.run_ephemeral_subagent(
+            result = await runtime_class.run_ephemeral_subagent_with_failover(
                 executable,
                 prompt=prompt,
                 cwd=cwd,
@@ -115,13 +116,8 @@ async def delegate_subagent(
                 extra_directories=caller.agent_runtime.accessible_directories(),
             )
     except ToolError as error:
-        from forersi.workflow_runtimes.turn_errors import (
-            INVALID_API_KEY_RE,
-            SESSION_AUTH_EXPIRED_RE,
-        )
-
-        detail = str(error)
-        if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+        _, is_auth_fault = classify_profile_quota_or_auth_fault(str(error))
+        if is_auth_fault:
             caller.base_workflow.set_harness_auth_required(short_harness, True)
         raise
     if not result.timed_out:

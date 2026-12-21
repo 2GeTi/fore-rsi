@@ -17,9 +17,15 @@ stepping-stone decoupling, fast screening probes, or full evaluation as empirica
 
 from __future__ import annotations
 
+import importlib
+import inspect
+import sys
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
+from typing import Any
 
 from forersi.workflow_runtimes.step_tools import ExpectedToolCalls
 
@@ -28,6 +34,7 @@ __all__ = [
     "StateTransitionError",
     "StepSpec",
     "TransitionRecord",
+    "discover_workflow_state_graphs",
 ]
 
 
@@ -141,3 +148,45 @@ class StateGraph[StateT: StrEnum]:
                 f"(allowed outgoing branches: {allowed})."
             )
         return TransitionRecord(previous_state=current, next_state=target, trigger=trigger)
+
+
+def discover_workflow_state_graphs(
+    workflow_cls: type[object],
+    package_dir: Path | None,
+) -> tuple[StateGraph[Any], ...]:
+    """Discover all `StateGraph` instances declared across `workflow_cls` and base packages."""
+    modules = []
+    for base_cls in inspect.getmro(workflow_cls):
+        if base_cls is object:
+            continue
+        module = inspect.getmodule(base_cls)
+        if module is not None:
+            modules.append(module)
+
+    packages = [
+        pkg
+        for mod in modules
+        if (pkg := getattr(mod, "__package__", None) or getattr(mod, "__name__", None))
+    ]
+    if package_dir is not None and packages and "." in packages[0]:
+        for py_file in sorted(package_dir.glob("*.py")):
+            if py_file.stem != "__init__":
+                with suppress(Exception):
+                    importlib.import_module(f"{packages[0]}.{py_file.stem}")
+
+    found_by_id: dict[int, StateGraph[Any]] = {}
+    prefixes = tuple(f"{pkg}." for pkg in packages)
+    for mod_name, module in list(sys.modules.items()):
+        if module is None:
+            continue
+        in_scope = (
+            module in modules
+            or mod_name in packages
+            or (bool(prefixes) and mod_name.startswith(prefixes))
+        )
+        if not in_scope:
+            continue
+        for _, member_val in inspect.getmembers(module):
+            if isinstance(member_val, StateGraph):
+                found_by_id[id(member_val)] = member_val
+    return tuple(found_by_id.values())

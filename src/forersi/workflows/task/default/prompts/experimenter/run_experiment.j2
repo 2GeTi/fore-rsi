@@ -15,7 +15,7 @@ Let's measure {{ batch_assignments | length }} assigned items in parallel across
 Let's measure item `#{{ exploration_item.exploration_id }}` ({{ exploration_item.name }}).
 {% endif %}
 
-- Key session files: task `{{ task_file }}`, frontier brief `{{ frontier_brief_path }}`, overview `{{ overview_report_path }}`, target profile `{{ target_profile_path }}`, shared toolkit `{{ shared_directory }}`, pool `{{ pool_directory }}`, runbook `{{ runbook_path }}`, shared cache `{{ shared_cache.root.resolve() }}`
+- Key session files: task `{{ task_file }}`, operator charter `{{ operator_intent_path }}`, frontier brief `{{ frontier_brief_path }}`, overview `{{ overview_report_path }}`, target profile `{{ target_profile_path }}`, shared toolkit `{{ shared_directory }}`, pool `{{ pool_directory }}`, runbook `{{ runbook_path }}`, shared cache `{{ shared_cache.root.resolve() }}`
 {% block extra_run_context %}{% endblock %}{% if knowledge_base.active_session_index_path("knowledge") %}- Session domain knowledge: `{{ knowledge_base.active_session_index_path("knowledge") }}`
 {% endif %}{% if knowledge_base.active_session_index_path("meta-knowledge") %}- Session meta-knowledge: `{{ knowledge_base.active_session_index_path("meta-knowledge") }}`
 {% endif %}- Hardware units: inventory is {{ inventory | human_kv }}; free right now: {{ free_units | human_list(empty="none", code=true) }}; active team leases: {{ allocations | human_runs }}.

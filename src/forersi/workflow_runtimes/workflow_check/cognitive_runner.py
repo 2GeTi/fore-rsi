@@ -13,6 +13,8 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from forersi.agent_runtimes import canonical_harness_name, get_agent_runtime_class
 from forersi.agent_runtimes.pricing import estimate_call_cost
 from forersi.config import AgentConfig, CanonicalHarness, Config
@@ -43,6 +45,7 @@ TASK_HARNESS_RE = re.compile(
     r"|\b(agy|antigravity)\b",
     re.IGNORECASE,
 )
+VARIANT_TITLE_RE = re.compile(r"^(.*?\S)\s+\[([^\]]+)\]\s+(\(M\d+\))$")
 SANDBOX_PATH_RE = re.compile(r"[^\s`'\"()]+/frsi-wf-check-[^/\s`'\"()]+")
 INHERITS_COMMON_PREFIX = "[Inherits Team :: COMMON_SYSTEM (M0)]"
 DEFAULT_CHECK_HARNESS_ORDER: tuple[CanonicalHarness, ...] = (
@@ -131,7 +134,7 @@ async def run_workflow_cognitive_check(
         extra_dirs: tuple[Path, ...] = (isolated_path,) if payload.shards else ()
         lock_readonly_sandbox_tree(isolated_path)
         try:
-            result = await runtime_cls.run_ephemeral_subagent(
+            result = await runtime_cls.run_ephemeral_subagent_with_failover(
                 binary,
                 prompt=payload.prompt,
                 cwd=isolated_path,
@@ -141,6 +144,8 @@ async def run_workflow_cognitive_check(
                 extra_directories=extra_dirs,
                 read_only=True,
             )
+        except ToolError as error:
+            raise RuntimeError(str(error)) from error
         finally:
             unlock_readonly_sandbox_tree(isolated_path)
 
@@ -192,7 +197,7 @@ async def resolve_check_harness(
 
     if config.workflow.harness is not None:
         harness = canonical_harness_name(config.workflow.harness)
-        if not await get_agent_runtime_class(harness).can_open_standby(model=clean_model):
+        if not await get_agent_runtime_class(harness).ensure_ephemeral_standby(model=clean_model):
             raise RuntimeError(f"Harness {harness!r} is not installed or signed in on this host.")
         return harness
 
@@ -210,9 +215,15 @@ async def resolve_check_harness(
                 append_candidate(token.lower())
 
     if clean_model:
+        lowered_model = clean_model.lower()
+        if lowered_model.startswith(
+            ("google-ai-ultra/", "google-gemini-cli/", "openai-codex/", "github-copilot/")
+        ):
+            append_candidate("pi")
         family = infer_model_family("", clean_model)
         if family == "google":
             append_candidate("antigravity")
+            append_candidate("pi")
         elif family == "anthropic":
             append_candidate("claude")
         elif family == "openai":
@@ -227,7 +238,7 @@ async def resolve_check_harness(
         runtime_cls = get_agent_runtime_class(candidate)
         if not runtime_cls.supports_ephemeral_subagent:
             continue
-        if await runtime_cls.can_open_standby(model=clean_model):
+        if await runtime_cls.ensure_ephemeral_standby(model=clean_model):
             return candidate
 
     raise RuntimeError(
@@ -347,8 +358,8 @@ def build_walkthrough_header_block(
             "prompt cross-sections. Everything else, meaning the remaining rendered prompts "
             "(`M0..M3`), the `S1` and `S2` telemetry snapshots, the `Checker` prompts, and the "
             f"`--reference/shared/` files, sits untruncated in read-only shards under `{shard_directory}`. "
-            "Each shard stays under 40 KB and 740 lines, so a single `read_file` call returns a "
-            "whole file.\n\n"
+            "Each shard stays under 40 KB and 740 lines, so a single file-read tool call "
+            "(`read` / `read_file`) returns a whole file.\n\n"
             "This sandbox is read-only: no shell, edits, web, or subagents. Please start by reading "
             "every shard listed under `## Staged Read-Only Bundle Shards` in one parallel batch, so "
             "you have both layers and `shared/` in full before you write anything."
@@ -574,8 +585,60 @@ def collect_deduplicated_cross_sections(bundle: WorkflowCheckBundle) -> dict[str
                     )
                     continue
 
+        variant_match = VARIANT_TITLE_RE.match(title)
+        if variant_match is not None:
+            base_title = f"{variant_match.group(1)} {variant_match.group(3)}"
+            raw_base_body = principles_deduped.get(base_title)
+            if raw_base_body is not None and utf8_len(raw_base_body) >= MIN_SUBSTRING_DEDUP_BYTES:
+                inserted_summary = summarize_pure_insertion_variant(
+                    base_title=base_title,
+                    base_body=raw_base_body,
+                    variant_body=body,
+                )
+                if inserted_summary is not None:
+                    deduped[title] = inserted_summary
+                    continue
+
         deduped[title] = body
     return deduped
+
+
+def summarize_pure_insertion_variant(
+    *,
+    base_title: str,
+    base_body: str,
+    variant_body: str,
+) -> str | None:
+    """Collapse a boolean variant losslessly when it only inserts one contiguous block into `base_body`."""
+    base_lines = base_body.splitlines()
+    variant_lines = variant_body.splitlines()
+    if len(variant_lines) <= len(base_lines):
+        return None
+    prefix_len = 0
+    max_prefix = len(base_lines)
+    while prefix_len < max_prefix and base_lines[prefix_len] == variant_lines[prefix_len]:
+        prefix_len += 1
+    suffix_len = 0
+    max_suffix = len(base_lines) - prefix_len
+    while (
+        suffix_len < max_suffix
+        and base_lines[len(base_lines) - 1 - suffix_len]
+        == variant_lines[len(variant_lines) - 1 - suffix_len]
+    ):
+        suffix_len += 1
+    if prefix_len + suffix_len != len(base_lines):
+        return None
+    inserted_end = len(variant_lines) - suffix_len
+    inserted_block = "\n".join(variant_lines[prefix_len:inserted_end]).strip()
+    if not inserted_block:
+        return None
+    saved_bytes = utf8_len(variant_body) - utf8_len(inserted_block)
+    if saved_bytes < MIN_SUBSTRING_DEDUP_BYTES:
+        return None
+    return (
+        f"[Verbatim base prompt 100% identical to `[{base_title}]` above, "
+        f"with the following block inserted at line {prefix_len + 1}:]\n\n{inserted_block}"
+    )
 
 
 def normalize_ephemeral_sandbox_tokens(text: str) -> str:

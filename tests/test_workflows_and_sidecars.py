@@ -263,6 +263,7 @@ def stage_zero_api_claude_workflow_driver(bin_dir: Path, sess_dir: Path) -> Path
         "                        'study_mode': 'cold_start',\n"
         "                        'orthogonal_parallel_tracks': 1,\n"
         "                        'summary': 'Cold-start ceiling synthesized.',\n"
+        "                        'no_external_benchmarks': True,\n"
         "                        'continue_study': False,\n"
         "                    })\n"
         "                    assert not tool_err(res), res\n"

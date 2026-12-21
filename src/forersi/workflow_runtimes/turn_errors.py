@@ -13,6 +13,13 @@ from typing import TYPE_CHECKING
 import httpx2
 from websockets.exceptions import WebSocketException
 
+from forersi.agent_runtimes.account_profiles import (
+    BURST_RATE_LIMIT_RE,
+    GENERIC_QUOTA_EXCEEDED_RE,
+    INVALID_API_KEY_RE,
+    QUOTA_EXHAUSTED_RE,
+    SESSION_AUTH_EXPIRED_RE,
+)
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.turn1_briefing import KickDirective
 from forersi.workflow_runtimes.workspace_provisioning import run_git
@@ -51,61 +58,6 @@ TURN_RUNTIME_EXCEPTIONS = (
     TimeoutError,
     httpx2.HTTPError,
     WebSocketException,
-)
-
-QUOTA_EXHAUSTED_RE = re.compile(
-    r"insufficient_quota"
-    r"|exceeded your current quota"
-    r"|billing_hard_limit"
-    r"|credit balance is too low"
-    r"|insufficient credits"
-    r"|out of credits"
-    r"|out of extra usage"
-    r"|usage[_ ]limit[_ ]reached"
-    r"|(?:individual|team|account|plan|subscription|billing) quota(?:[_ ]limit)?[_ ](?:reached|exhausted|exceeded)"
-    r"|upgrade your (?:subscription|plan)"
-    r"|does not have an eligible [^\n]{1,60} plan\b"
-    r"|(?:you(?:'ve|\u2019ve| have) )?hit your (?:usage )?limit"
-    r"|(?:you(?:'ve|\u2019ve| have) )?reached (?:your |today(?:'s|\u2019s) )?(?:daily |weekly |monthly )?[^\n]{0,60}\b(?:allowance|limit)\b"
-    r"|\ballowance[_ ](?:reached|exhausted|exceeded)\b"
-    r"|\b(?:tokens|requests|usage|allowance) per (?:month|week|day)\b"
-    r"|exhausted your capacity"
-    r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
-    r"|payment required"
-    r"|\b(?:http|status)[_ =:]*402\b",
-    re.IGNORECASE,
-)
-
-GENERIC_QUOTA_EXCEEDED_RE = re.compile(
-    r"\bquota(?:[_ ]limit)?[_ ](?:exceeded|reached|exhausted)\b"
-    r"|resource[_ ]exhausted[^\n]{0,120}\bquota\b",
-    re.IGNORECASE,
-)
-
-BURST_RATE_LIMIT_RE = re.compile(
-    r"per[_ ](?:min(?:ute)?|sec(?:ond)?)\b"
-    r"|(?:requests?|reqs?|tokens?)\s*(?:per|/)\s*(?:min(?:ute)?|sec(?:ond)?|m|s)\b"
-    r"|(?<![.\w/-])(?:rpm|tpm|rps|tps)\b",
-    re.IGNORECASE,
-)
-
-INVALID_API_KEY_RE = re.compile(
-    r"invalid[_ ]api[_ ]key"
-    r"|api[_ ]key[_ ](?:not[_ ]valid|invalid)",
-    re.IGNORECASE,
-)
-
-SESSION_AUTH_EXPIRED_RE = re.compile(
-    r"authentication[_ ](?:error|failed(?:\s+or\s+timed\s+out)?|required|unavailable)"
-    r"|\bauth\s+timed\s+out\b"
-    r"|token[_ ]expired"
-    r"|not logged in(?:to)?"
-    r"|\b(?:unauthorized|unauthenticated)\b"
-    r"|\b(?:http|status)[_ =:]*401\b"
-    r"|re-authenticate"
-    r"|please sign in"
-    r"|sign in again",
-    re.IGNORECASE,
 )
 
 UPSTREAM_TRANSIENT_RE = re.compile(

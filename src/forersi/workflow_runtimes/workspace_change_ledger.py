@@ -356,6 +356,13 @@ def format_git_ref_numstat_lines(
             lines.append(
                 "  new untracked files: " + ", ".join(untracked_summaries) + more_untracked
             )
+        if not raw_rows and not untracked_paths:
+            inventory_line = format_core_source_inventory_line(
+                workspace_path,
+                max_files=min(max_files, 10),
+            )
+            if inventory_line:
+                lines.append(inventory_line)
         return lines
     except (OSError, subprocess.SubprocessError):
         return None
@@ -442,7 +449,47 @@ def format_workspace_tree_diff_lines(
             f" (+{new_count - len(new_summaries)} more)" if new_count > len(new_summaries) else ""
         )
         lines.append("  new files: " + ", ".join(new_summaries) + extra_new)
+    if modified_count == 0 and new_count == 0:
+        inventory_line = format_core_source_inventory_line(
+            candidate_workspace_path,
+            max_files=min(max_files, 10),
+        )
+        if inventory_line:
+            lines.append(inventory_line)
     return lines
+
+
+def format_core_source_inventory_line(
+    workspace_path: Path,
+    *,
+    max_files: int = 10,
+) -> str:
+    """List core non-ignored source files in `workspace_path` when direct parent delta is `+0/-0`."""
+    rel_files = list_non_ignored_workspace_files(
+        workspace_path,
+        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        skip_egg_info=True,
+    )
+    if not rel_files:
+        return ""
+    ranked: list[tuple[int, str]] = []
+    total_lines = 0
+    for rel_posix in rel_files:
+        line_count, is_binary = classify_file_text_line_count(workspace_path / rel_posix)
+        if not is_binary:
+            total_lines += line_count
+            ranked.append((line_count, rel_posix))
+    if not ranked:
+        return ""
+    ranked.sort(key=lambda entry: (-entry[0], entry[1]))
+    shown = [f"`{rel_posix}` ({line_count}L)" for line_count, rel_posix in ranked[:max_files]]
+    extra = f" (+{len(ranked) - len(shown)} more)" if len(ranked) > len(shown) else ""
+    return (
+        f"  current workspace source inventory ({len(ranked)} file(s), {total_lines} lines): "
+        + ", ".join(shown)
+        + extra
+    )
 
 
 def format_plain_workspace_inventory_lines(
