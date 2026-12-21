@@ -29,7 +29,7 @@ forersi --help
 | 无子命令 | 是 | 目标不存在时新建并启动（仅限本地）；运行中时直接接入；已保存但未运行时打开待命浏览视图 |
 | `run` | 否 | 要求目标为新会话名或空目录并立即启动运行 |
 | `resume` | 是 | 从最新断点继续已保存的会话，若已在运行则直接接入界面；支持搭配 `--detach` 后台恢复 |
-| `check` | 否 | 不创建会话目录，核验工作流包结构、状态图、MCP 工具签名与完整渲染提示词 |
+| `check` | 否 | 不创建会话目录，核验工作流包结构、状态图、MCP 工具签名与完整渲染提示词（校验 `rsi-default` 时自动联动底层任务工作流） |
 | `list` | 是 | 列出本地或远端已知会话及运行状态（不接受 `--session`） |
 | `stop` | 是 | 安全停止运行中的工作流宿主进程并保存断点（需指定 `--session`） |
 | `delete` | 否 | 停止相关进程，删除会话目录与关联对话日志，保留 `--cache-dir` 共享缓存（需指定 `--session`） |
@@ -56,7 +56,7 @@ forersi list
 
 ```text
 SESSION       WORKFLOW       WORKFLOW_STATE  TERMINAL_SERVER
-sglang-opt    task-default   running         running
+sglang-opt    rsi-default    running         running
 ```
 
 `forersi list` 与 `forersi list --ssh` 各状态列取值说明：
@@ -99,7 +99,7 @@ forersi stop --ssh gpu-box --session sglang-opt
 
 | 参数 | 默认值 | 生效时机 | 说明 |
 | --- | --- | --- | --- |
-| `--workflow TARGET` | `task-default` | 启动 / 恢复 / 预检 | 内置工作流名、已安装插件名、本地目录、Python 脚本路径或 `module:ClassName` |
+| `--workflow TARGET` | `rsi-default` | 启动 / 恢复 / 预检 | 内置工作流名、已安装插件名、本地目录、Python 脚本路径或 `module:ClassName` |
 | `--task PATH` / `NAME` | 无 | 启动 / 预检 | Markdown 任务文件路径或内置示例任务名（`house-prices-cpu`、`house-prices-cpu_zh`） |
 | `--reference SESSION [...]` | 无 | 启动 / 预检 | 以只读方式挂载一个或多个历史会话名或目录，支持空格、逗号或重复传参（详见[用户指南](guide_zh.md#延续历史会话与跨机迁移)） |
 | `--harness {pi,codex,claude,agy}` | `pi` | 启动 / 预检 | 未按角色单独指定后端时的默认 CLI 后端（同时兼容 `antigravity` 全称） |

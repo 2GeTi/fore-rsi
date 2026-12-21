@@ -5,9 +5,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `sidecar-knowledge`
 
-`SidecarKnowledgeWorkflow` (`--workflow sidecar-knowledge`) distills upstream repositories, full-text papers, and empirical findings from prior sessions into clean, deduplicated `knowledge_base/` articles. Baseline `#0` snapshots an existing knowledge tree (or initializes empty indices), `Curator` tackles focused thematic batches in isolated workspaces using built-in primary-source retrieval tools while pruning stale or overlapping notes, and a fresh cross-family blind `Checker` verifies signal-to-noise and evidence before syncing approved batches. Pass `--reference` to consolidate past runs, or omit it for standalone literature and codebase curation.
+`SidecarKnowledgeWorkflow` (`--workflow sidecar-knowledge`) distills upstream repositories, full-text papers, and empirical findings from prior sessions into deduplicated, topic-indexed `knowledge_base/` articles verified by blind review. `Curator` works through focused thematic batches in isolated workspaces while merging overlapping notes and pruning stale entries, and a fresh `Checker` verifies primary-source grounding before syncing approved batches.
 
-## Run it
+Run `sidecar-knowledge` standalone offline (with `--reference` to consolidate past runs, or without `--reference` for literature and repository curation), or invoke it from any workflow via `self.run_subworkflow("sidecar-knowledge", ...)`.
+
+## Launch and subworkflow invocation
+
+Consolidate empirical findings and primary sources from a saved session:
 
 ```bash
 forersi --session inference-kb \
@@ -15,12 +19,25 @@ forersi --session inference-kb \
   --reference sglang-round1
 ```
 
-## Package layout
+Call from a parent workflow to curate a specific node or topic under `<session>/subworkflows/sidecar-knowledge/`:
 
-| Path | Responsibility |
-| --- | --- |
-| `workflow.py` | `SidecarKnowledgeWorkflow` entry point, optional `--reference` auto-binding under `run_subworkflow`, and external sync-directory access |
-| `curation_loop.py` | Continuous `Curator` batch authoring loop, deterministic knowledge-tree validation, and fresh blind `Checker` promotion |
-| `tools.py` | `Coordinator`, `Curator`, and `Checker` agent definitions, batch creation MCP tool, and typed submission validators |
-| `checkpoint.py` | Durable checkpoint model tracking active batch IDs and optional external sync target paths |
-| `prompts/` | Jinja2 templates for primary-source curation, deduplication, and blind knowledge review |
+```python
+result = await self.run_subworkflow(
+    "sidecar-knowledge",
+    task="Distill verified optimization mechanisms from this run into knowledge_base/.",
+    node_id="3",
+)
+```
+
+When invoked via `run_subworkflow`, the parent session binds automatically as the read-only reference target and token spend rolls up into the parent report.
+
+## Inputs and outputs
+
+- Inputs: A curation goal (`--task` or Coordinator chat), optional `--reference` sessions (`explorations/lineage.sqlite3`, candidate workspaces, raw `artifacts/`, and transcripts), an optional `source_knowledge` baseline (`'task-inference'`, `'task-default'`, or directory path), and an optional `sync_target_dir` when authorized to write back to an external workflow or repository tree.
+- Knowledge tree output: Validated `knowledge_base/knowledge/` (domain mechanisms) and `knowledge_base/meta-knowledge/` (research, evaluation, and engineering methodology) articles with synchronized `index.md` links inside the session directory and any approved `sync_target_dir`.
+- Review ledger: Batch progression tracked in `explorations/lineage.sqlite3`, `report.md`, and `Checker` audit notes.
+
+## Operating boundaries
+
+- Offline curation design: `sidecar-knowledge` runs offline or on demand rather than inside the critical exploration loop (breakthrough notes during live task runs are proposed by `Explorer` and co-verified by `Checker` on node promotion).
+- Primary-source grounding: Every article must be verified against unpacked full papers, cloned upstream code, or raw `--reference` `artifacts/` rather than derived `report.md` or `record.md` summaries, and negative findings must stay scoped strictly to tested representations and assumptions.

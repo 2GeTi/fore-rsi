@@ -35,7 +35,7 @@ Observable warning signs appear directly in repository diffs, evaluation logs, a
    - For example, before running a 20-minute serving benchmark on a new fused operator, run one real model-runner forward step through the shared operator probe and confirm the custom operator counter increments once per layer with matching output tensors.
 3. Diagnose prediction misses from counters first: if a full evaluation delivers `+0.5%` when bound math predicted `+12%`, inspect execution counters and stage timings before tuning thresholds or retiring the idea.
 4. Write layered human-friendly proposals and conclusions:
-   - Start `description`, `analysis_summary`, and `record.md` with two to three plain sentences explaining the bottleneck, the change, and the expected or measured effect in everyday terms.
+   - Start `description`, `analysis_summary`, and `record.md` with two to three plain sentences explaining the bottleneck, the change, and the expected or measured effect in everyday terms (what is currently slow or broken, what is changing, and why it helps, explaining specialized terms briefly on first mention).
    - Place exact function signatures, flag names, memory budgets, and reproduction commands in the technical design section underneath, and prune outdated text whenever updating shared documents.
 
 ## Boundaries and Exceptions

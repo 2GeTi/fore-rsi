@@ -5,23 +5,35 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # `rsi-default`
 
-`RsiDefaultWorkflow` (`--workflow rsi-default`, ForeRSI's default CLI entry workflow when `--workflow` is omitted) runs a two-layer RSI loop that treats a task workflow package as live code to diagnose and evolve against real inner task sessions (`task-default`, `task-inference`, or a custom workflow directory). `Supervisor` sleeps at zero idle tokens while the inner session progresses normally, wakes on milestone or anomaly pulses to inspect raw SQLite records and transcripts, authors delta-only candidate workflow directories, and hot-switches them onto the inner run with falsifiable first-lap hypotheses. Every promoted workflow candidate passes a two-pass fresh cross-family blind `Checker` review and produces a standalone workflow directory alongside `shared/upstream_graduation.md`.
+`RsiDefaultWorkflow` (`--workflow rsi-default`) is ForeRSI's default entry workflow when `--workflow` is omitted. It launches or attaches to an inner Task-layer session (`task-default`, `task-inference`, or a custom workflow directory) while an outer `Supervisor` wakes at low frequency on macro milestones or progress anomalies to diagnose raw trajectories, author candidate workflow directories, and test them live on the inner run.
 
-## Run it
+Use `rsi-default` when you want ForeRSI to improve the task workflow itself as well as the target codebase, or when evolving an existing workflow directory from saved `--reference` runs. Pass `--workflow task-default` or `--workflow task-inference` instead when you want a direct single-layer task run with no outer supervisor.
+
+## Launch and lifecycle
+
+Start a new session with default two-layer supervision, or launch explicitly against prior sessions to evolve a specific task workflow:
+
+```bash
+forersi --session house-prices --task house-prices-cpu
+```
 
 ```bash
 forersi --session rsi-inference \
+  --workflow rsi-default \
   --reference sglang-throughput \
   --task tasks/rsi-default/rsi-inference.md
 ```
 
-## Package layout
+Run `forersi check` before a multi-hour run to verify both `rsi-default` and its coupled inner task workflow together, or add `--static-only` for a sub-second 0-token check. Stopping, pausing, or resuming the outer session (`forersi stop`, `forersi resume`, `Ctrl+C` twice) cascades cleanly to managed inner sessions, while `Watchdog` remains optional via team quota allocation.
 
-| Path | Responsibility |
-| --- | --- |
-| `workflow.py` | `RsiDefaultWorkflow` host managing inner-session bindings, optional outer `sidecar-watchdog` attachment (`Watchdog` quota), combined outer and inner budget accounting, and graduation handoff notes |
-| `supervision_loop.py` | Declarative supervision state graph, zero-prose physical telemetry headers, reactive inner-session wakeups, and two-pass blind `Checker` verification |
-| `tools.py` | `Coordinator`, `Supervisor`, and `Checker` roles, mutual self/inner anti-corruption audits, delta-only candidate scaffolding, live `.workflow-switch` staging, and causal inner Watchdog resets |
-| `checkpoint.py` | Durable checkpoint model tracking managed inner sessions, active first-lap hypotheses, and review schedules |
-| `prompts/` | Jinja2 templates for inner-run diagnosis, workflow overlay authoring, and two-pass blind verification |
-| `knowledge_base/` | Built-in Workflow-layer SDK and process-design knowledge articles |
+## Inputs and outputs
+
+- Inputs: A `--task` specification (or interactive Coordinator goal) describing the inner task or workflow evolution target, optional read-only `--reference` sessions (`explorations/lineage.sqlite3`, candidate diffs, `shared/`, and `runtime/harnesses/` transcripts), and combined outer plus inner runtime/token/USD budgets.
+- Candidate workflow directories: Self-contained packages under `workspaces/<id>-<slug>/` (storing only modified delta files, Jinja2 block overrides, and `knowledge_base/` articles) runnable standalone via `forersi --workflow <dir>`.
+- Live switch state: `<inner>/runtime/.workflow-switch` and `<inner>/runtime/active_workflow.json`, archiving prior snapshots under `<inner>/runtime/workflow_archive/` and rolling back unhandled hook or template faults in under 1 ms.
+- Upstream handoff and reports: `shared/upstream_graduation.md` listing blind-verified mature workflow files and immutable host gaps for core promotion, alongside `report.md` and `explorations/frontier_brief.md`.
+
+## Operating boundaries
+
+- Live hot-switch scope: Writing a candidate directory to `<inner>/runtime/.workflow-switch` swaps delegated `TaskDefaultWorkflow` policy hooks, `prompts/`, `knowledge_base/`, and team quotas while keeping active experiments and SQLite stores intact. Changing `agent_roles`, `run_workflow`, or custom subflow loops requires `forersi stop` followed by `forersi resume --workflow <dir>` or a fresh inner session.
+- Isolation guarantees: Outer supervision treats `--reference` sessions as read-only and never edits active inner candidate checkouts or `shared/` scripts directly, keeping every promoted workflow reproducible via standalone `forersi --workflow <dir>`.

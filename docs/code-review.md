@@ -17,7 +17,7 @@ Before reading line-by-line diffs, answer three questions from primary code and 
 
 1. Problem existence and layer: Check real code and run records rather than taking a draft or PR summary for granted, and verify whether the change physically blocks the primary failure mode without creating maintenance liability. If the root cause sits upstream in a workflow prompt, external protocol, or environment setup, or no longer reproduces on `main`, stop there and keep zero added code.
 2. Simplest state ownership: Compare three options before accepting new plumbing: simplifying upstream state ownership so extra wrappers vanish, giving agents primary context and tools to judge directly instead of adding hardcoded thresholds, or writing deterministic code strictly for locks, persistence, auth, and exact syntax. For major structural changes, study external primary specs/open-source references, evaluate bidirectional drawbacks and hedging per candidate route, and check two steps ahead across long unattended runs and unrelated task domains.
-3. Scope and frozen slices before line review: During self-review, delete over-built layers and rebuild around the minimal design before writing tests or docs, freezing per-module slices with `<3s` probes. When reviewing a pull request whose scope or ownership is off, explain the simpler direction calmly upfront rather than leaving dozens of minor style nitpicks.
+3. Blank-slate structure and scope before line review: Before polishing details, judge from a blank sheet whether the existing document skeleton, module boundary, or baseline approach is itself the bottleneck. Reject minimal-resistance in-place patching that cleans up surface lint tokens, renames private helpers, or tweaks local parameters while leaving an outdated doc structure, broken cross-page reader path, or split-ownership monolith intact. During self-review, delete over-built layers and rebuild around the minimal design before writing tests or docs, freezing per-module slices with `<3s` probes. When reviewing a pull request whose structure, scope, or ownership is off, explain the simpler blank-slate direction calmly upfront rather than leaving dozens of minor style nitpicks, and avoid proposing rigid mechanical rules or regex bans in place of causal reasoning.
 
 ## Four focused review passes
 
@@ -40,11 +40,11 @@ Once Pass 0 holds, inspect the change in four separate passes, setting aside ear
 
 - Check top-down module ordering, clear unabbreviated names, function docstrings, and ASCII flow diagrams against [docs/code-style.md](code-style.md).
 - Confirm terminal panes, modals, and status messages read cleanly at a glance without duplicate banners or defensive micro-print.
-- Read updated docs outside `git diff` from a newcomer's perspective ([docs/doc-style.md](doc-style.md) for English, [docs/doc-style_zh.md](doc-style_zh.md) for Chinese), verifying every flag, default, and command against source code.
+- Read updated docs outside `git diff` from a newcomer's perspective ([docs/doc-style.md](doc-style.md) for English, [docs/doc-style_zh.md](doc-style_zh.md) for Chinese), walking the complete cross-page journey from entry `README` through guides, CLI reference, component READMEs, and task examples while verifying every flag, default, and command against source code. Treat component READMEs that still list internal source files or conflicting defaults left across pages as blocking defects even when lint checks pass.
 
 ### Pass 4: local verification and single blind review
 
-- Run `uv run --no-sync python scripts/verify_local.py` (see [docs/ci-cd.md](ci-cd.md)), read the raw output, and confirm no temporary build folders remain.
+- Run `uv run --no-sync python scripts/verify_local.py` (see [docs/ci-cd.md](ci-cd.md)), read the raw output, and confirm no temporary build folders remain. Never treat clean lint or verify exit codes alone as sufficient completion without walking the full structural design and end-to-end reader or runtime journey directly.
 - When submitting a pull request that an independent reviewer or standing PR maintainer will review, Pass 0 through Pass 4 self-review plus `verify_local.py` is enough, so do not spawn a duplicate blind-review subagent beforehand. Run one fresh read-only blind reviewer (passing only the verbatim user request, workspace path, base Git ref, and principle file paths) only when delivering a major cross-module refactor directly without independent PR review.
 
 ## Pull request workflow

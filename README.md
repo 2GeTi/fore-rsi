@@ -195,10 +195,10 @@ ForeRSI separates improvement across three connected layers and measures every a
 
 ### Task execution loop and roles
 
-For a concrete task, the default team cycles through three stages:
+Inside each task session, the team cycles through three stages:
 
-1. Explore: Compare `#0`, permissible external open-source floors, and target ceilings, read complete upstream code and papers, and propose one focused change (reproducing stronger external floors before inventing from scratch).
-2. Execute: Implement the change in an isolated workspace, test its capability ceiling and intermediate observables with a fast local probe beyond basic smoke checks, and define full benchmark conditions.
+1. Explore: Compare `#0`, permissible strong open-source implementations, and target expectations, read complete upstream code and papers, and propose one focused change (reproducing stronger external implementations before inventing from scratch).
+2. Execute: Implement the change in an isolated workspace, test its capability headroom and intermediate observables with a fast local probe beyond basic smoke checks, and define full benchmark conditions.
 3. Experiment: Train and run full evaluations on shared hardware slots to the expected target level, dissect raw output behavior and loss breakdowns across stages or sample buckets, and promote only after blind review.
 
 Five built-in roles divide that work:

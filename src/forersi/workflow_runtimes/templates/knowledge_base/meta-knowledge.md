@@ -10,7 +10,7 @@ Write 2-3 plain sentences summarizing the recurring research, evaluation, or col
 ## Motivation
 
 Describe the real-world research or team pitfall and its early warning signs in detail:
-- Reconstruct what happens in practice when researchers or agents follow naive intuition—how effort drifts into noisy micro-tuning, misleading proxy wins, duplicated baseline forks, or repeated cold-start evaluations, and what concrete cost that incurs.
+- Reconstruct what happens in practice when researchers or agents follow naive intuition: how effort drifts into noisy micro-tuning, misleading proxy wins, duplicated baseline forks, or repeated cold-start evaluations, and what concrete cost that incurs.
 - Name the observable signals in measurements, run durations, or team transcripts that indicate this situation is happening right now.
 
 ## Principles and Judgment
@@ -19,7 +19,7 @@ Explain why this workflow order, experimental design, or coordination habit yiel
 
 ## Practice
 
-Give concrete, ordered steps that a researcher or role can execute directly—what to inspect first, how to structure the smallest decisive check or handoff, and how to branch on the observed outcome—illustrated with a brief example rather than vague exhortations.
+Give concrete, ordered steps that a researcher or role can execute directly (what to inspect first, how to structure the smallest decisive check or handoff, and how to branch on the observed outcome), illustrated with a brief example rather than vague exhortations.
 
 ## Boundaries and Exceptions
 
@@ -27,4 +27,4 @@ State when not to apply this heuristic (for instance, scale phase transitions, d
 
 ## Examples and References
 
-Ground the practice in concrete positive or negative cases—linking session Watchdog reviews or exploration items during a run, or representative scientific and engineering cases in built-in baselines.
+Ground the practice in concrete positive or negative cases, linking session Watchdog reviews or exploration items during a run, or representative scientific and engineering cases in built-in baselines.

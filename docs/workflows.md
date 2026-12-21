@@ -185,11 +185,11 @@ Keyword-only parameters bound in `register_agent_tool` (`author=self`) stay in P
 - `self.workflow_runtime_directory`: Internal workflow checkpoints under `<session>/runtime/workflow/`.
 - `self.shared_cache`: Cloned repositories (`SharedCache.repos_dir`), unpacked full-text papers (`SharedCache.literature_dir`), weights, and build caches shared across sessions. Running `forersi delete` removes the session directory while keeping `self.shared_cache`.
 
-When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. Workflows doing external research expose built-in zero-key tools (`research_search` and `research_fetch_fulltext`) for primary literature and repository pulls. Calling `complete_primary_study` persists multi-round findings into `shared/research_corpus.md` and calibrates external open-source floors and target anchors in `shared/reference_landmarks.json`. Pair fast capability probes in `shared/` (testing mechanism headroom and raw `artifacts/` behavior beyond basic smoke checks) with written reflections at direction and conclusion steps, and call `await author.rotate_conversation_if_needed()` once a unit of work settles.
+When passing large artifacts or evaluations between workgroups, write them to files on disk and pass the file path in the next prompt rather than pasting long transcripts into chat history. Once a unit of work settles, call `await author.rotate_conversation_if_needed()` to hand off cleanly before context compactions accumulate.
 
 ## Extend `TaskDefaultWorkflow`
 
-If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of writing worker pools from scratch. You can layer domain Jinja2 prompt blocks, built-in knowledge articles, and submission checks in a small package:
+If your domain fits parallel exploration, benchmark evaluation, and blind promotion, subclass `TaskDefaultWorkflow` instead of writing worker pools from scratch. Subclasses inherit built-in zero-key primary-research tools (`research_search` and `research_fetch_fulltext`), `complete_primary_study` persistence into `shared/research_corpus.md` and `shared/reference_landmarks.json`, `shared/` capability-probe conventions, and reflection hooks, and can layer domain Jinja2 prompt blocks, built-in knowledge articles, and submission checks in a small package:
 
 ```python
 from pathlib import Path
@@ -235,7 +235,7 @@ Token usage and cost roll up into the parent session automatically, and the chil
 
 ## Check workflow contracts
 
-Before starting a multi-hour session, verify your workflow package and task setup with `forersi check`. Layer 1 runs in under half a second with zero LLM tokens, checking package hygiene, Jinja2 template inheritance and conditional branches, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), and FastMCP tool parameter parity. Layer 2 runs a single-turn physically read-only cognitive walkthrough against the full untruncated rendered prompts and any `--reference` shared evaluation scripts without writing to `outputs/` or modifying referenced directories.
+Before starting a multi-hour session, verify your workflow package and task setup with `forersi check`. Layer 1 runs in under half a second with zero LLM tokens, checking package hygiene, Jinja2 template inheritance and conditional branches, `StateGraph` reachability and liveness, companion supervisory sidecars (`Checker` and `Watchdog`), and FastMCP tool parameter parity. Layer 2 extracts Python orchestration control-loop IR and Def-Use edges (pairing `rsi-default` automatically with its coupled inner task workflow) and runs a single-turn physically read-only cognitive walkthrough against the full untruncated rendered prompts and any `--reference` shared evaluation scripts without writing to `outputs/` or modifying referenced directories.
 
 Open the interactive TUI inspector to browse the walkthrough report, `StateGraph` and MCP signatures, and full rendered prompts while Layer 2 runs in the background:
 

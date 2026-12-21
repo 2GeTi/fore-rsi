@@ -15,18 +15,19 @@ Use this guide to choose a workflow, author task files, sign in to all four CLI 
 
 ## Choose a workflow
 
-ForeRSI separates autonomous improvement across three layers alongside reusable sidecar workflows that run either attached or standalone:
+Omitting `--workflow` starts `rsi-default`, which launches an inner task session (`task-default` by default, or `task-inference` when chosen for LLM serving) paired with an outer supervisor that monitors raw trajectories and updates workflow code and prompts when recurring bottlenecks appear. Pass `--workflow task-default` or `--workflow task-inference` explicitly whenever you want a direct single-layer task run with no outer workflow evolution.
 
 | Goal | Built-in workflow | Typical use |
 | --- | --- | --- |
-| Solve a concrete task | `task-default`, `task-inference` | Optimize codebases, ML models, benchmarks, or LLM serving throughput |
-| Improve a workflow package | `rsi-default` | Diagnose bottlenecks in workflow code or prompts across real task runs |
+| Solve a task with live workflow evolution (default) | `rsi-default` (omitting `--workflow`) | Run multi-hour coding, research, or serving optimization while evolving the inner workflow live |
+| Solve a task directly in one layer | `task-default`, `task-inference` | Run short tasks, tight token budgets, or already-tuned workflows without outer workflow evolution |
+| Evolve a workflow package from saved runs | `rsi-default` with `--reference` | Inspect prior sessions and deliver a standalone `--workflow <dir>` package |
 | Maintain ForeRSI itself | `forersi-maintain` | Evolve ForeRSI runtimes, CLI, TUI, terminal, built-in workflows, or docs in Git worktrees |
 | Review, repair, or curate | `sidecar-checker`, `sidecar-watchdog`, `sidecar-knowledge` | Blind-check candidate nodes, diagnose and repair a session, or curate knowledge |
 
-Start with `task-default` for general software engineering, algorithm competitions, and benchmark tuning. Pick `task-inference` when optimizing LLM serving latency, concurrency, or GPU memory where model and hardware roofline profiling comes first.
+Choose `task-default` when running software engineering, tabular modeling, algorithm competitions, or general research directly in one layer. Choose `task-inference` when optimizing LLM serving latency, concurrency, or GPU memory where model and hardware roofline profiling comes first.
 
-Launch the built-in inference workflow against a task file:
+Launch the built-in inference workflow directly in a single layer:
 
 ```bash
 forersi --session vllm-opt \
@@ -36,11 +37,12 @@ forersi --session vllm-opt \
 
 This creates a session named `vllm-opt`, profiles the target model and cluster topology first, and writes deliverables to `outputs/vllm-opt/`.
 
-Run `rsi-default` to evolve an existing workflow package:
+Run `rsi-default` against prior sessions or a workflow-evolution task to produce a standalone workflow directory:
 
 ```bash
 forersi --session refine-task-flow \
   --workflow rsi-default \
+  --reference vllm-opt \
   --task tasks/rsi-default/rsi-inference.md
 ```
 
@@ -82,13 +84,11 @@ Four habits keep long runs focused and easy to verify:
 - Separate stop conditions from budgets: Put scientific or engineering target scores in stop conditions, and keep time, token, USD, and per-backend caps in budgets so extending a budget later never alters the goal.
 - Isolate evaluation outputs: Write predictions, logs, and temporary build artifacts into `$ARTIFACTS_DIR` so candidate Git checkouts under `workspaces/` stay clean.
 
-Before starting a full run, inspect the rendered prompts, state graphs, and single-turn read-only walkthrough with `forersi check` (or add `--static-only` for a sub-second 0-token check):
+Before starting a full run, inspect the rendered prompts, state graphs, and single-turn read-only walkthrough for the default `rsi-default` pair with `forersi check` (or add `--static-only` for a sub-second 0-token check, or `--workflow task-default` to check or run a single layer directly):
 
 ```bash
-forersi check --workflow task-default --task house-prices-cpu
-forersi --session house-prices \
-  --workflow task-default \
-  --task house-prices-cpu
+forersi check --task house-prices-cpu
+forersi --session house-prices --task house-prices-cpu
 ```
 
 ## Configure agent backends

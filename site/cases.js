@@ -135,7 +135,7 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run from any directory with the bundled MIT Ames Housing dataset (no clone, GPU, or signup):",
+        summary: "Run the bundled CPU dataset directly with task-default (omit --workflow for default rsi-default supervision):",
         code:
 `# Built-in CPU dataset (no GPU/signup)
 forersi --session house-prices \\
@@ -305,7 +305,7 @@ forersi stop --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "在任意目录直接用内置 MIT 许可 Ames 数据集启动（免克隆、免 GPU、免注册）：",
+        summary: "用 task-default 单层直跑内置 Ames 数据集（省略 --workflow 则启用默认 rsi-default 外层监督）：",
         code:
 `# 内置 CPU 数据集，免 GPU 与注册
 forersi --session house-prices \\

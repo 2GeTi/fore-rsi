@@ -6,12 +6,10 @@
 
 ## 启动会话
 
-在任意目录启动内置示例任务（如需指定 CLI 后端，可附加 `--harness` 参数）：
+在任意目录启动内置示例任务（省略 `--workflow` 时默认使用 `rsi-default` 双层监督，传入 `--workflow task-default` 可单层直接运行；如需指定 CLI 后端，可附加 `--harness` 参数）：
 
 ```bash
-forersi --session house-prices \
-  --workflow task-default \
-  --task house-prices-cpu_zh
+forersi --session house-prices --task house-prices-cpu_zh
 ```
 
 ForeRSI 会自动在独立的会话工作目录中运行内置任务，并将任务文件与随附的 `data/` 数据目录快照到会话内。你也可以直接传入本地任务文件副本的路径启动。

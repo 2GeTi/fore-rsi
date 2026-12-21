@@ -11,11 +11,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 修改中文文档直接参照本文即可；同步修改英文页面时再核对 [docs/doc-style.md](doc-style.md)。Python、Rust 与 `.j2` 提示词规范见 [docs/code-style_zh.md](code-style_zh.md)。
 
-## 先核对源码，再整句重写
+## 按读者任务与一手源码重新设计，不在旧骨架上打补丁
 
-动笔前先打开 `src/forersi/` 或 `terminal/` 下的实现文件，核准命令参数、默认值、快捷键、超时时间与文件路径，并通读目标小节的完整上下文，不要只看几行 `git diff` 往老句子里塞补丁。
+动笔前先打开 `src/forersi/` 或 `terminal/` 下的实现文件，核准命令参数、默认值、快捷键、超时时间与文件路径。动笔改存量文档前，先从白纸视角审视当前骨架：如果整篇还按功能罗列堆砌、沿用已经过时的默认行为，或者在组件 `README.md` 里列内部源码文件名清单，就直接围绕读者的真实操作路径和选型需求重排结构，不要保留旧骨架只在原地删粗体、替几个禁词或往老段落里塞补丁。
 
-如果旧句子已经挂着多层括号补充，或者装不下新行为，直接删掉整句按当前逻辑重新写成两三句短话。中英文页面保证技术事实与命令参数一致，各自按母语习惯独立成文，避免逐字硬译。
+如果旧句子已经挂着多层括号补充，或者装不下新行为，直接删掉整句按当前逻辑重新写成两三句短话；修改默认参数或入口命令后，顺手从头走完 `README*.md`、`docs/guide*.md`、`docs/cli*.md`、`docs/workflows*.md`、各工作流 `README.md` 与 `tasks/` 的整条阅读路径，保证跨页命令与概念前后一致。中英文页面保证技术事实与命令参数一致，各自按母语习惯独立成文，避免逐字硬译。
 
 ## 按读者当下目的划分页面
 
@@ -137,7 +137,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ## 提交前检查
 
-脱离 `git diff` 从头通读修改后的章节，随后运行仓库卫生检查与整站构建：
+脱离 `git diff` 从头通读修改后的全文，并按新读者顺序走完跨页路径，确认不是拿清零表面格式告警代替结构重做；随后运行仓库卫生检查与整站构建：
 
 ```bash
 uv run --no-sync python scripts/verify_local.py --hygiene-only

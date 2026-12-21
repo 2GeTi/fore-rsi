@@ -17,7 +17,7 @@ Explain in detail why this problem matters and where prior approaches hit a wall
 
 Trace the causal mechanism behind the phenomenon or method (mathematical or physical relationships, algorithmic properties, training dynamics, or system resource breakdowns):
 - Use concrete calculations, equations, call paths, or controlled comparisons to show what work or bottleneck changes and why the effect varies with scale, distribution, or hardware.
-- For a falsified hypothesis (negative result), pinpoint why an idea that sounded plausible failed in practice—whether from a low theoretical ceiling, a violated assumption, or secondary overhead.
+- For a falsified hypothesis (negative result), pinpoint why an idea that sounded plausible failed in practice (whether from a low theoretical ceiling, a violated assumption, or secondary overhead).
 
 ## Method
 

@@ -185,11 +185,11 @@ super().__init__(
 - `self.workflow_runtime_directory`：工作流内部断点文件，位于 `<session>/runtime/workflow/`。
 - `self.shared_cache`：跨会话复用的仓库镜像（`SharedCache.repos_dir`）、论文全文缓存（`SharedCache.literature_dir`）、权重与编译缓存。运行 `forersi delete` 只删除会话目录，保留 `self.shared_cache`。
 
-跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。支持外部研究的工作流内置零密钥检索与全文拉取工具 `research_search` 与 `research_fetch_fulltext`。调用 `complete_primary_study` 会将多轮调研记入 `shared/research_corpus.md`，同时把外部开源地板与目标锚点校准至 `shared/reference_landmarks.json`。长跑循环中可配合 `shared/` 下的瓶颈能力探针（检验真实收益上限与 `artifacts/` 原始输出行为，区分于基础连通自检）以及选方向与结项拐点的文字反思，并在工作单元结清后调用 `await author.rotate_conversation_if_needed()` 平滑轮换会话。
+跨工作组传递长篇评测结果或代码改动时，把内容写进磁盘文件并在下一轮提示词里传文件路径，不要把整段聊天记录塞进另一个角色的上下文。一个工作单元稳定结清后，调用 `await author.rotate_conversation_if_needed()` 在压缩累积前平滑轮换会话。
 
 ## 基于 `TaskDefaultWorkflow` 定制领域工作流
 
-如果任务符合“多路并行探索 + 实验评测 + 盲审晋级”的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池，只需几行代码即可叠加领域提示词模板、内置知识库和提交校验：
+如果任务符合“多路并行探索 + 实验评测 + 盲审晋级”的模式，直接继承 `TaskDefaultWorkflow` 就能复用整套工作池。子类自带零密钥文献与代码检索工具（`research_search` 与 `research_fetch_fulltext`）、写入 `shared/research_corpus.md` 与 `shared/reference_landmarks.json` 的 `complete_primary_study` 流程、基于 `shared/` 的能力探针约定和节点反思机制，只需几行代码即可叠加领域提示词模板、内置知识库和提交校验：
 
 ```python
 from pathlib import Path
@@ -235,7 +235,7 @@ result = await self.run_subworkflow(
 
 ## 预检工作流契约
 
-正式启动长时会话前，先用 `forersi check` 核验自定义工作流包与任务配置。第 1 层在半秒内完成零 Token 静态检查，覆盖包结构规范、Jinja2 模板继承与条件分支、`StateGraph` 可达性与活性、配套监督角色（`Checker` 与 `Watchdog`）以及 FastMCP 工具参数一致性。第 2 层在物理只读沙盒中执行单回合认知走查，一次性读取完整未截断的各阶段渲染提示词与 `--reference` 下的 `shared/` 脚本，不会在 `outputs/` 创建会话目录，也不会改动历史会话文件。
+正式启动长时会话前，先用 `forersi check` 核验自定义工作流包与任务配置。第 1 层在半秒内完成零 Token 静态检查，覆盖包结构规范、Jinja2 模板继承与条件分支、`StateGraph` 可达性与活性、配套监督角色（`Checker` 与 `Watchdog`）以及 FastMCP 工具参数一致性。第 2 层提取 Python 控制循环中间表示与读写数据流（校验 `rsi-default` 时自动耦合挂载对应的内层任务工作流），并在物理只读沙盒中执行单回合认知走查，一次性读取完整未截断的各阶段渲染提示词与 `--reference` 下的 `shared/` 脚本，不会在 `outputs/` 创建会话目录，也不会改动历史会话文件。
 
 在交互终端运行 `forersi check` 会立即打开可视化页面，方便一边翻看状态图、MCP 工具表与各阶段渲染提示词全文，一边等待后台认知走查出报告：
 

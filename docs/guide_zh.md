@@ -15,18 +15,19 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 ## 选择工作流
 
-ForeRSI 将自主改进拆为三个层次，并提供既可自动内嵌挂载、也可单独启动的通用子工作流：
+命令行省略 `--workflow` 时默认启动 `rsi-default`，它会自动拉起内层任务会话（默认 `task-default`，推理优化任务可选 `task-inference`），并配备外层 `Supervisor` 复盘原始轨迹，在流程自身造成瓶颈时在线修改工作流代码与提示词。如果只需要直接运行单层任务、不需要外层工作流演进，启动时显式传入 `--workflow task-default` 或 `--workflow task-inference` 即可。
 
 | 目标 | 内置工作流 | 典型场景 |
 | --- | --- | --- |
-| 解决具体工程或研究任务 | `task-default`、`task-inference` | 优化代码、算法模型、评测基准或大模型推理吞吐 |
-| 改进工作流包自身 | `rsi-default` | 基于真实任务运行记录定位并修改工作流代码与提示词瓶颈 |
+| 边解题边在线优化工作流（默认） | `rsi-default`（省略 `--workflow`） | 运行数小时以上的工程重构、科研或推理优化任务，由外层监督在线改进工作流 |
+| 单层直接运行具体任务 | `task-default`、`task-inference` | 短周期试跑、预算紧凑或工作流已调优时，直接跑通代码、模型或推理优化 |
+| 基于历史记录改进现有工作流包 | `rsi-default` 搭配 `--reference` | 复盘已有会话轨迹与代码，交付可独立复用的 `--workflow <dir>` 目录 |
 | 维护 ForeRSI 本身 | `forersi-maintain` | 在隔离 Git 工作树中演进 ForeRSI 运行时、CLI、TUI、内置终端、工作流或文档 |
 | 独立盲审、巡检或整理知识 | `sidecar-checker`、`sidecar-watchdog`、`sidecar-knowledge` | 盲审候选节点、诊断并修复运行中会话或整理知识库 |
 
-大多数代码重构、算法竞赛与基准调优任务直接选用 `task-default`。若目标围绕大模型推理延迟、并发吞吐或显存利用率展开，选用 `task-inference` 先摸底模型架构与集群拓扑再进入迭代。
+单层直接运行代码重构、算法竞赛与基准调优任务时选用 `--workflow task-default`。目标围绕大模型推理延迟、并发吞吐或显存利用率展开时选用 `--workflow task-inference`，先摸底模型架构与集群拓扑再进入迭代。
 
-启动内置推理优化工作流运行任务文件：
+启动单层推理优化工作流运行任务文件：
 
 ```bash
 forersi --session vllm-opt \
@@ -36,11 +37,12 @@ forersi --session vllm-opt \
 
 命令会创建名为 `vllm-opt` 的会话，先建立模型与硬件画像再展开多分支优化，所有产物保存在 `outputs/vllm-opt/`。
 
-使用 `rsi-default` 改进现有工作流包：
+基于历史会话改进现有工作流包，交付可独立复用的工作流目录：
 
 ```bash
 forersi --session refine-task-flow \
   --workflow rsi-default \
+  --reference vllm-opt \
   --task tasks/rsi-default/rsi-inference_zh.md
 ```
 
@@ -81,13 +83,11 @@ python eval.py --output-dir "$ARTIFACTS_DIR"
 - 区分停机条件与资源预算：只有代表最终达标的科学或工程指标才写进停止条件；时间、Token 和费用上限写在预算里，后续追加预算时不会改动任务目标。
 - 隔离评测产物：将预测文件、日志与临时构建目录统一写进 `$ARTIFACTS_DIR`，保持节点代码工作区干净。
 
-正式开跑前，可先运行 `forersi check` 在交互式检查页面里翻看完整渲染提示词、状态图与单轮只读走查报告；若只想跑半秒内的零开销静态检查，加上 `--static-only` 即可：
+正式开跑前，可先运行 `forersi check` 预检默认 `rsi-default` 及其联动的底层任务工作流，在交互式页面里翻看完整渲染提示词、状态图与单轮只读走查报告；加上 `--static-only` 可跑半秒内的零开销静态检查，加上 `--workflow task-default` 则只校验或单层运行任务本身：
 
 ```bash
-forersi check --workflow task-default --task house-prices-cpu_zh
-forersi --session house-prices \
-  --workflow task-default \
-  --task house-prices-cpu_zh
+forersi check --task house-prices-cpu_zh
+forersi --session house-prices --task house-prices-cpu_zh
 ```
 
 ## 配置 Agent 后端

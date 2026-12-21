@@ -11,11 +11,11 @@ This guide covers English documentation and website copy across ForeRSI, includi
 
 Read this page before editing English documentation. When syncing a Chinese counterpart, check [docs/doc-style_zh.md](doc-style_zh.md) for Chinese rhythm and typography. For Python, Rust, and `.j2` prompt rules, see [docs/code-style.md](code-style.md).
 
-## Edit from code truth, not from diffs
+## Design from reader tasks and code truth, not from diffs
 
-Check the owning Python or Rust module under `src/forersi/` or `terminal/` before writing so flags, defaults, keybindings, timeouts, and paths match the code on disk. Read the whole surrounding section rather than patching a single line from a pull request description.
+Check the owning Python or Rust module under `src/forersi/` or `terminal/` before writing so flags, defaults, keybindings, timeouts, and paths match the code on disk. Before editing an existing doc, judge its structure from a blank sheet: if the page is organized around an old feature inventory, an outdated default, or a source-file tour table (such as component READMEs listing internal `.py` filenames), redesign it around what the reader needs to decide and run from start to finish rather than clearing bold markers or patching one paragraph in place.
 
-When an existing sentence has accumulated parenthetical caveats or no longer matches current behavior, delete the old sentence and write two or three plain sentences from scratch.
+When an existing sentence has accumulated parenthetical caveats or no longer matches current behavior, delete the old sentence and write two or three plain sentences from scratch, then trace every linked sibling page (`README*.md`, `docs/guide*.md`, `docs/cli*.md`, `docs/workflows*.md`, component READMEs, and `tasks/`) so examples and defaults never contradict each other across pages.
 
 ## Give each page one job
 
@@ -142,7 +142,7 @@ class KernelTaskWorkflow(TaskDefaultWorkflow):
 
 ## Verify before committing
 
-Read the modified page from top to bottom outside `git diff`, then run both hygiene and static-site checks:
+Read every modified page from top to bottom outside `git diff` and walk through the full newcomer path across linked pages so nothing relies on clearing surface style checks over a still-broken structure. Then run both hygiene and static-site checks:
 
 ```bash
 uv run --no-sync python scripts/verify_local.py --hygiene-only

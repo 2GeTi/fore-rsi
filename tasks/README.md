@@ -6,23 +6,21 @@ Ready-to-run task specifications for `--task`. Launch the bundled CPU House Pric
 
 ## Launch a starter task
 
-Start the bundled CPU tabular modeling task:
+Start the bundled CPU tabular modeling task with the default `rsi-default` workflow (add `--workflow task-default` when you want a direct 10-minute single-layer run without the outer workflow supervisor):
 
 ```bash
-forersi --session house-prices \
-  --workflow task-default \
-  --task house-prices-cpu
+forersi --session house-prices --task house-prices-cpu
 ```
 
 Pass `--harness` (to select your CLI backend) and `--model` as needed. Edit a local copy of any task file before launch or steer the Coordinator in chat to adjust hardware limits, paths, or budgets. To write your own task specification, see [Write a task](../docs/guide.md#write-a-task).
 
-## Tabular modeling (`--workflow task-default`)
+## Tabular modeling (inner workflow: `task-default`)
 
 | Task | Goal and hardware | Team and budget |
 | --- | --- | --- |
 | [House Prices Regression (Local CPU)](kaggle/house-prices-cpu.md) | Minimize 5-fold and locked-holdout log-RMSE on the bundled MIT-licensed `tidymodels/modeldata` Ames Housing dataset (`--task house-prices-cpu`) on a 4-thread laptop CPU, with optional Kaggle `submission.csv` output | 2 Explorers, 1 Experimenter, 1 Checker, 1 Watchdog, 10 min |
 
-## Inference optimization (`--workflow task-inference`)
+## Inference optimization (inner workflow: `task-inference`)
 
 | Task | Goal and hardware | Team and budget |
 | --- | --- | --- |

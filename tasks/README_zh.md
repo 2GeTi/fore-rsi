@@ -6,23 +6,21 @@
 
 ## 启动示例任务
 
-运行内置本地 CPU 房价回归示例：
+运行内置本地 CPU 房价回归示例（默认启用 `rsi-default` 外层工作流演进；若只想单层直接运行 10 分钟建模任务，加上 `--workflow task-default`）：
 
 ```bash
-forersi --session house-prices \
-  --workflow task-default \
-  --task house-prices-cpu_zh
+forersi --session house-prices --task house-prices-cpu_zh
 ```
 
 可按需加上 `--harness`（指定 CLI 后端）与 `--model`。硬件配额、权重路径与时间预算可在启动前编辑任务文件副本，也可在启动后直接在 Coordinator 窗格调整。编写自定义任务见[编写任务说明](../docs/guide_zh.md#编写任务说明)。
 
-## 表格数据建模（`--workflow task-default`）
+## 表格数据建模（内层工作流：`task-default`）
 
 | 任务 | 目标与硬件 | 团队与预算 |
 | --- | --- | --- |
 | [房价回归预测（本地 CPU）](kaggle/house-prices-cpu_zh.md) | 在本机 4 线程 CPU 上基于随包内置的 MIT 许可 `tidymodels/modeldata` Ames 房价数据集（`--task house-prices-cpu_zh`）降低 5 折与留出集对数均方根误差，支持可选导出 Kaggle 提交文件 | 2 Explorer、1 Experimenter、1 Checker、1 Watchdog，10 分钟 |
 
-## 推理优化（`--workflow task-inference`）
+## 推理优化（内层工作流：`task-inference`）
 
 | 任务 | 目标与硬件 | 团队与预算 |
 | --- | --- | --- |

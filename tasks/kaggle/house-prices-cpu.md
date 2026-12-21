@@ -6,12 +6,10 @@ Optimize feature engineering and tabular regression on a laptop CPU in 10 minute
 
 ## Launch
 
-Start the built-in task from any directory (pass `--harness` if you want to choose a specific CLI backend):
+Start the built-in task from any directory (omit `--workflow` for default `rsi-default` supervision, or pass `--workflow task-default` for a direct single-layer run; pass `--harness` if you want to choose a specific CLI backend):
 
 ```bash
-forersi --session house-prices \
-  --workflow task-default \
-  --task house-prices-cpu
+forersi --session house-prices --task house-prices-cpu
 ```
 
 ForeRSI runs built-in starter tasks inside an isolated per-session working directory and snapshots the task file and bundled `data/` folder into the session automatically. You can also pass an explicit path to a local copy of this file.

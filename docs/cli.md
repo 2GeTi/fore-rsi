@@ -29,7 +29,7 @@ When you omit the subcommand, `forersi` branches on the target session state: it
 | Default (omitted) | Yes | Starts a new session if absent (local only), attaches live if running, or opens in standby viewer mode if saved and inactive |
 | `run` | No | Requires a new session name or empty target directory and starts running immediately |
 | `resume` | Yes | Continues a saved session from its latest checkpoint, or attaches if already running; accepts `--detach` |
-| `check` | No | Verifies workflow package structure, state graphs, MCP schemas, and rendered prompts without creating a session |
+| `check` | No | Verifies workflow package structure, state graphs, MCP schemas, and rendered prompts (coupling inner task workflows when checking `rsi-default`) without creating a session |
 | `list` | Yes | Prints known local or remote sessions and status columns (rejects `--session`) |
 | `stop` | Yes | Stops a running workflow host cleanly and saves checkpoints (requires `--session`) |
 | `delete` | No | Stops any active host, deletes the session folder and transcripts, and preserves `--cache-dir` (requires `--session`) |
@@ -56,7 +56,7 @@ Output columns:
 
 ```text
 SESSION       WORKFLOW       WORKFLOW_STATE  TERMINAL_SERVER
-sglang-opt    task-default   running         running
+sglang-opt    rsi-default    running         running
 ```
 
 Status values printed by `forersi list` and `forersi list --ssh`:
@@ -99,7 +99,7 @@ The Scope column below shows whether each option applies on initial launch, `res
 
 | Option | Default | Scope | Description |
 | --- | --- | --- | --- |
-| `--workflow TARGET` | `task-default` | Run / Resume / Check | Built-in workflow name, installed plugin, local directory, Python script path, or `module:ClassName` |
+| `--workflow TARGET` | `rsi-default` | Run / Resume / Check | Built-in workflow name, installed plugin, local directory, Python script path, or `module:ClassName` |
 | `--task PATH` / `NAME` | None | Run / Check | Markdown task file path or built-in starter name (`house-prices-cpu`, `house-prices-cpu_zh`) |
 | `--reference SESSION [...]` | None | Run / Check | Mount one or more prior session names or directories read-only; accepts space-separated, comma-separated, or repeated flags (see [User Guide](guide.md#continue-or-migrate-sessions)) |
 | `--harness {pi,codex,claude,agy}` | `pi` | Run / Check | Default CLI backend for roles without a per-role assignment (`antigravity` accepted as alias) |
