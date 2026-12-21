@@ -45,6 +45,8 @@ from .provisioning import (
     run_claude_isolated_logout,
 )
 from .quota_state import (
+    GOOGLE_AI_ULTRA_MODELS,
+    GOOGLE_AI_ULTRA_POOL_KEY,
     QUOTA_RESET_ETA_RE,
     clear_profile_quota_exhaustion,
     compact_reset_eta,
@@ -56,11 +58,14 @@ from .quota_state import (
     parse_reset_eta_seconds,
     profile_exhausted_models,
     record_profile_quota_exhausted,
+    resolve_quota_exhaustion_key,
 )
 
 __all__ = [
     "AUTH_PROBE_CACHE_FILENAME",
     "CLAUDE_SECRET_ENV_KEYS",
+    "GOOGLE_AI_ULTRA_MODELS",
+    "GOOGLE_AI_ULTRA_POOL_KEY",
     "HARNESS_DIR_ENV_VAR",
     "ISOLATED_PROFILE_HARNESSES",
     "PI_AMBIENT_KEY_ENV_VARS",
@@ -100,6 +105,7 @@ __all__ = [
     "read_json_dict",
     "record_profile_quota_exhausted",
     "resolve_profile_config_dir",
+    "resolve_quota_exhaustion_key",
     "run_claude_isolated_logout",
     "select_healthy_backup_profile",
     "sign_out_active_profile",

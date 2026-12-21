@@ -101,10 +101,12 @@ Launch `forersi` interactively once to follow guided terminal sign-in for any un
 
 | `--harness` | Interactive sign-in | Headless API or token variables | Profile directory override |
 | --- | --- | --- | --- |
-| `pi` | Built-in provider selector | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `pi` | Built-in provider selector (subscription OAuth such as Google AI Ultra or ChatGPT Codex, plus API keys) | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `MOONSHOT_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
 | `codex` | Browser login, device code, or API key | `OPENAI_API_KEY`, or run `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude subscription or Console OAuth | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity sign-in or Gemini API key | `GEMINI_API_KEY`, or set `AGY_ADC_AUTH=true` with `gcloud` ADC | Default user config |
+
+When a model name exists on both a Pi subscription plan and an API-key catalog, prefix it with the provider ID, such as `google-ai-ultra/gemini-4-carbon` or `openai-codex/gpt-5.4`. Passing `provider/model` on `pi` routes pre-launch authentication directly to that subscription provider without ambiguity.
 
 Launch a mixed-backend session with Codex as the entry default and per-role Claude or Pi assignments inside the task file:
 
@@ -172,7 +174,7 @@ While attached to a workspace, the left sidebar footer provides session lifecycl
 | `[Sign in / Switch]` | Re-authenticate or switch to another saved account when sign-in expires or hits a cap |
 | `[○ Auto-resume]` | Wait for a provider-reported quota reset timestamp and resume automatically (matches `--auto-resume-on-quota-reset`) |
 
-When Codex, Claude Code, or Pi hits a quota limit, ForeRSI rotates to the next available saved account on that backend before shifting slots to fallback models. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
+When Codex, Claude Code, or Pi hits a quota allowance or an expired OAuth grant on an isolated profile, ForeRSI rotates to the next healthy saved account on that backend before shifting slots to fallback models. Auto-resume defaults to off; when enabled via `--auto-resume-on-quota-reset` or the panel toggle, ForeRSI also recovers active members automatically after unexpected host process kills, while respecting manual pauses and `forersi stop`.
 
 When launched interactively on a desktop terminal without inline Kitty PNG support, ForeRSI hands off automatically to Ghostty, Kitty, or WezTerm if installed (WezTerm on Windows) for smooth mouse support and inline charts. Export `FORERSI_HOST_TERMINAL=current` to stay in your current terminal.
 

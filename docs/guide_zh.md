@@ -100,10 +100,12 @@ ForeRSI 原生调度 Pi、OpenAI Codex、Claude Code 与 Google Antigravity 四�
 
 | 后端参数 | 前景交互登录方式 | 无头环境常用凭据变量 | 配置目录覆盖变量 |
 | --- | --- | --- | --- |
-| `pi` | 内置供应商选择界面 | `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
+| `pi` | 内置供应商选择界面（支持 Google AI Ultra、ChatGPT Codex 等订阅 OAuth 与各家 API Key） | `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`MOONSHOT_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY`、`XAI_API_KEY`、`MISTRAL_API_KEY`、`GROQ_API_KEY` | `PI_CODING_AGENT_DIR` |
 | `codex` | 浏览器登录、设备码或 API Key | `OPENAI_API_KEY` 或先执行 `codex login --with-api-key` | `CODEX_HOME` |
 | `claude` | Claude 订阅账号或 Console OAuth | `ANTHROPIC_API_KEY` 或 `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CONFIG_DIR` |
 | `agy` | Antigravity 登录或 Gemini Key | `GEMINI_API_KEY`，或设 `AGY_ADC_AUTH=true` 使用 `gcloud` ADC | 默认用户配置目录 |
+
+在 `pi` 后端下，若订阅计划与按量 API 同时提供同名模型，建议写成 `google-ai-ultra/gemini-4-carbon` 或 `openai-codex/gpt-5.4` 这类带供应商前缀的标识。启动前核验凭据时会直接定位到对应订阅通道，避免多供应商同名模型产生歧义。
 
 以 Codex 作为入口默认后端启动混合团队任务，各角色混用 Claude 或 Pi 的明细写在任务文件或首条消息里：
 
@@ -171,7 +173,7 @@ ForeRSI 将单场会话的账单消耗与账号剩余额度分开记录，支持
 | `[去登录 / 换号]` | 登录态失效或单账号限流时，直接打开账号面板完成登录或切换备选账号 |
 | `[○ 自动续跑]` | 开启后在服务商返回的确定性额度重置时刻到期后自动恢复，与命令行 `--auto-resume-on-quota-reset` 对应 |
 
-当 Codex、Claude Code 或 Pi 触发额度上限时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号耗尽后再递补同角色的后备模型。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
+当 Codex、Claude Code 或 Pi 的隔离账号触发额度上限或短期 OAuth 授权到期时，ForeRSI 会优先切换到同一后端仍有余量的备选账号，全部备选账号不可用后再递补同角色的后备模型。自动续跑默认关闭；开启 `--auto-resume-on-quota-reset` 或面板开关后，若宿主进程遭遇意外强杀也会从最新断点自动拉起，但不会误重启你手动暂停或用 `forersi stop` 停下的会话。
 
 在本机桌面从不支持 Kitty 内联 PNG 图表的终端启动交互会话时，若系统装有 Ghostty、Kitty 或 WezTerm（Windows 下为 WezTerm），ForeRSI 会自动切到该图形终端以支持顺滑鼠标操作与内联图表；希望留在当前终端时，启动前设置 `FORERSI_HOST_TERMINAL=current`。
 

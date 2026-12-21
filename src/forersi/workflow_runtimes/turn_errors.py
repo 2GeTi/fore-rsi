@@ -64,7 +64,11 @@ QUOTA_EXHAUSTED_RE = re.compile(
     r"|usage[_ ]limit[_ ]reached"
     r"|(?:individual|team|account|plan|subscription|billing) quota(?:[_ ]limit)?[_ ](?:reached|exhausted|exceeded)"
     r"|upgrade your (?:subscription|plan)"
+    r"|does not have an eligible [^\n]{1,60} plan\b"
     r"|(?:you(?:'ve|\u2019ve| have) )?hit your (?:usage )?limit"
+    r"|(?:you(?:'ve|\u2019ve| have) )?reached (?:your |today(?:'s|\u2019s) )?(?:daily |weekly |monthly )?[^\n]{0,60}\b(?:allowance|limit)\b"
+    r"|\ballowance[_ ](?:reached|exhausted|exceeded)\b"
+    r"|\b(?:tokens|requests|usage|allowance) per (?:month|week|day)\b"
     r"|exhausted your capacity"
     r"|(?:daily|weekly|monthly) (?:spend |usage )?limit"
     r"|payment required"
@@ -121,7 +125,8 @@ INVALID_MODEL_RE = re.compile(
     r"|\bmodel\s+['\"]?[^\s'\"]+['\"]?\s+(?:does not exist|is not found|not found)\b"
     r"|\b(?:unknown|unrecognized)\s+model\b"
     r"|not recognized as a known model"
-    r"|do not have access to (?:the )?model\b",
+    r"|do not have access to (?:the )?model\b"
+    r"|\bis not available on the [^\n]{1,60} plan\b",
     re.IGNORECASE,
 )
 

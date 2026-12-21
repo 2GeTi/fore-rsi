@@ -13,8 +13,11 @@ export default function registerToolMcp(pi: ExtensionAPI): void {
   const reportSelection = (_event: unknown, context: ExtensionContext) => {
     const url = modelUrl;
     if (!url || !context.model) return;
+    const qualifiedModel = context.model.provider && !context.model.id.includes("/")
+      ? `${context.model.provider}/${context.model.id}`
+      : context.model.id;
     const selection = JSON.stringify({
-      model: context.model.id,
+      model: qualifiedModel,
       effort: pi.getThinkingLevel(),
       contextWindow: context.model.contextWindow,
     });

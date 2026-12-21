@@ -183,8 +183,40 @@ class PiAgentRuntime(AgentRuntime):
         environment: dict[str, str],
         model: str | None = None,
         provider: str | None = None,
+        direct_provider_login: bool = False,
     ) -> bool:
-        """Open Pi's `login.ts` provider picker and run `pi auth login` inside `environment`."""
+        """Open Pi's `login.ts` provider picker (or direct `pi auth login`) inside `environment`."""
+        if direct_provider_login and provider is not None:
+            if (
+                await run_interactive_login(
+                    [str(executable), "auth", "login", provider],
+                    environment=environment,
+                )
+                != 0
+            ):
+                return False
+            check_target = f"{provider}/{model}" if model and "/" not in model else model
+            if check_target is not None:
+                ready, _ = await cls.check_credentials(
+                    executable, model=check_target, environment=environment
+                )
+                return ready
+            _, stdout, _ = await run_auth_probe(
+                [
+                    str(executable),
+                    "auth",
+                    "check",
+                    "--provider",
+                    provider,
+                    "--no-refresh",
+                    "--json",
+                ],
+                environment={**environment, "PI_OFFLINE": "1"},
+            )
+            with suppress(json.JSONDecodeError):
+                return json.loads(stdout).get("status") == "ready"
+            return False
+
         with TemporaryDirectory(prefix="forersi-pi-login-") as directory:
             choice_file = Path(directory) / "choice.json"
             selector_command = [
@@ -865,6 +897,30 @@ class PiAgentRuntime(AgentRuntime):
             ):
                 provider = status.get("provider")
                 return False, provider if isinstance(provider, str) else None
+            # Bare multi-provider model IDs (`gemini-4-carbon`, `gpt-5.4`, `gpt-6.3-astra`) hit
+            # ambiguity in `pi auth check --no-refresh` because its offline check skips refreshing
+            # `configuredProviders`; verify against `pi --offline --list-models <base_model>`.
+            if (
+                "/" not in model
+                and status.get("status") == "invalid"
+                and status.get("reason") == "invalid_state"
+                and status.get("provider") == model
+            ):
+                base_model = model.rsplit(":", 1)[0] if ":" in model else model
+                list_rc, list_out, list_err = await run_auth_probe(
+                    [str(executable), "--offline", "--list-models", base_model],
+                    environment=environment,
+                )
+                if list_rc != 0:
+                    detail = (
+                        list_err or list_out
+                    ).strip() or f"Pi could not resolve model {model!r}."
+                    raise SystemExit(f"forersi: {detail}")
+                stripped = list_out.lstrip()
+                has_match = bool(stripped) and not stripped.startswith(
+                    ("No models available.", "No models matching ")
+                )
+                return has_match, None
             detail = (
                 stderr or stdout
             ).strip() or f"Pi credentials for model {model!r} are invalid."

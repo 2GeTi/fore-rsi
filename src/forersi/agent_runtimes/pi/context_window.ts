@@ -9,13 +9,15 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 // OpenAI API models publishing 1,050,000 tokens where Pi's catalog records the 272K pricing-tier boundary.
 const longContextOpenAIModels = new Set([
   "gpt-5.4", "gpt-5.5", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
-  "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol",
+  "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+  "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
 ]);
 
 // ChatGPT Codex subscription models publishing 872,000 max input context on chatgpt.com/backend-api.
 const longContextCodexModels = new Set([
   "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
-  "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol",
+  "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+  "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
 ]);
 
 type ModelSettings = {

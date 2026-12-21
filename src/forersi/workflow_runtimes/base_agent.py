@@ -19,6 +19,16 @@ from loguru import logger
 from pydantic import BaseModel
 
 from forersi.agent_runtimes import AgentTool, create_agent_runtime
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    activate_account_profile,
+    active_account_profile_id,
+    list_account_profiles,
+    models_match_quota_key,
+    record_profile_quota_exhausted,
+    select_healthy_backup_profile,
+)
 from forersi.agent_runtimes.base_runtime import MessageDeliveryMode, PromptStartTimeout
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
@@ -38,6 +48,7 @@ from forersi.workflow_runtimes.step_tools import (
     send_team_message,
     step_model_tool_name,
 )
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
 from forersi.workflow_runtimes.turn1_briefing import (
     KickDirective,
     build_agent_compaction_note,
@@ -1122,7 +1133,11 @@ class BaseAgent:
             ):
                 raise error
             detail = str(error).strip() or type(error).__name__
-            if SESSION_AUTH_EXPIRED_RE.search(detail) or INVALID_API_KEY_RE.search(detail):
+            if SESSION_AUTH_EXPIRED_RE.search(detail):
+                if await self.try_rotate_expired_auth_profile(detail):
+                    return max(0, attempt - 1), False
+                self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
+            elif INVALID_API_KEY_RE.search(detail):
                 self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, True)
             typed_error, base_delay = classify_turn_error(
                 label, error, model_verified=self.model_verified
@@ -1185,6 +1200,80 @@ class BaseAgent:
             self.compaction_detected_since_last_step = True
             self.state = AgentState.READY
             return attempt, False
+
+    async def try_rotate_expired_auth_profile(self, detail: str) -> bool:
+        """Fail over onto a healthy saved account profile when an isolated profile's login expires.
+
+        Handles 7-day OAuth grant expirations (such as Pi `google-ai-ultra` reporting
+        `Your Google AI Ultra plan sign-in is no longer valid. Run /login to sign in again.`)
+        without wasting 75 seconds retrying the expired directory when healthy backup profiles
+        exist in the pool. Only records the expired profile in `quota_state.json` when a backup
+        profile takes over; re-authenticating the expired profile clears that marker automatically.
+        """
+        normalized = normalize_budget_harness_key(self.agent_runtime.harness_name)
+        if normalized not in ISOLATED_PROFILE_HARNESSES:
+            return False
+        launched = self.agent_runtime.launched_profile_stamp
+        current_id = (
+            launched[0]
+            if launched is not None and launched[0] and launched[0] != SIGNED_OUT_PROFILE_ID
+            else active_account_profile_id(normalized)
+        )
+        if current_id == SIGNED_OUT_PROFILE_ID:
+            return False
+        runtime_model = self.agent_runtime.model_selection()[0]
+        target_model = runtime_model or self.agent_runtime.agent_config.model
+        now = time.time()
+        live_active = active_account_profile_id(normalized)
+        already_switched = (
+            live_active != current_id
+            and live_active != SIGNED_OUT_PROFILE_ID
+            and any(
+                profile.profile_id == live_active
+                and not any(
+                    models_match_quota_key(target_model, key) for key, _ in profile.exhausted_models
+                )
+                for profile in list_account_profiles(normalized, now=now)
+            )
+        )
+        target_profile_id: str | None = live_active if already_switched else None
+        if target_profile_id is None:
+            backup = select_healthy_backup_profile(
+                normalized,
+                current_profile_id=current_id,
+                model=target_model,
+                now=now,
+            )
+            if backup is None or not activate_account_profile(normalized, backup.profile_id):
+                return False
+            target_profile_id = backup.profile_id
+        record_profile_quota_exhausted(
+            normalized,
+            current_id,
+            model=None,
+            runtime_model=runtime_model,
+            reason=detail,
+            resets_at=None,
+            now=now,
+        )
+        self.agent_runtime.sync_profile_reload_if_needed()
+        try:
+            reconnected = await self.agent_runtime.reconnect(initial_state=AgentState.READY.value)
+        except TURN_RUNTIME_EXCEPTIONS:
+            return False
+        if not reconnected:
+            return False
+        self.base_workflow.set_harness_auth_required(self.agent_runtime.harness_name, False)
+        self.compaction_detected_since_last_step = True
+        self.state = AgentState.READY
+        logger.info(
+            "Rotated {} account from {} to {} after session sign-in expired on {}",
+            normalized,
+            current_id,
+            target_profile_id,
+            self.get_full_name(),
+        )
+        return True
 
     async def try_recover_context_overflow(
         self,
