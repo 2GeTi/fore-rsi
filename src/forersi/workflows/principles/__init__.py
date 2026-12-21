@@ -12,12 +12,14 @@ the standards relevant to their current task without inflating prompts.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import cache
 from pathlib import Path
 from typing import Literal
 
 __all__ = [
     "PRINCIPLES_DIR",
     "PrincipleTopic",
+    "read_core_principles_text",
     "resolve_principle_paths",
 ]
 
@@ -47,6 +49,12 @@ REPO_DOC_OVERRIDES: dict[PrincipleTopic, str] = {
     "doc_style": "docs/doc-style.md",
     "code_review": "docs/code-review.md",
 }
+
+
+@cache
+def read_core_principles_text() -> str:
+    """Return the canonical Tier-1 `core_principles.j2` text from disk."""
+    return (PRINCIPLES_DIR / WHEEL_TOPIC_FILENAMES["core"]).read_text(encoding="utf-8").strip()
 
 
 def resolve_principle_paths(

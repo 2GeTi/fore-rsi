@@ -175,11 +175,3 @@ class ForersiMaintainWorkflow(
                 briefing=briefing,
             )
         )
-
-    def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
-        """Forward a non-blocking charter ambiguity note from `Watchdog` to `Coordinator`."""
-        if self.coordinator is not None:
-            self.coordinator.deliver_inbox_message(
-                f"Heads-up from `{source}` about a possible ambiguity in the task charter: {note}",
-                sender=source,
-            )

@@ -324,13 +324,7 @@ class ExplorerPoolDriver:
             },
             exploration_id=slot.active_item_id,
         )
-        compaction_reanchor_due = bool(
-            slot.agent is not None
-            and (
-                slot.agent.observed_compaction_events > 0
-                or slot.agent.compaction_detected_since_last_step
-            )
-        )
+        compaction_reanchor_due = bool(slot.agent is not None and slot.agent.reanchor_due)
         reanchor_paths = [
             operator_intent_file_path(self.workflow.session_directory),
             *(

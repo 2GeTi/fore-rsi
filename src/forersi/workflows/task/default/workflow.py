@@ -603,6 +603,29 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             paused.add((EXPERIMENTERS_WORKGROUP_NAME, exp_name))
         return paused
 
+    def saved_workgroup_member_names(self, workgroup_name: str) -> tuple[str, ...]:
+        """Return saved slot/worker member names awaiting lazy instantiation in `workgroup_name`."""
+        names: list[str] = list(super().saved_workgroup_member_names(workgroup_name))
+        if workgroup_name == EXPLORERS_WORKGROUP_NAME:
+            if self.explorers.slots:
+                names.extend(
+                    slot.saved_agent_name
+                    for slot in self.explorers.slots
+                    if slot.saved_agent_name
+                )
+            else:
+                names.extend(
+                    slot.explorer_name
+                    for slot in self.checkpoint.explorer_pool_slots
+                    if slot.explorer_name
+                )
+        elif workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and self.has_team_experimenter():
+            if self.experiments.saved_agent_names:
+                names.extend(self.experiments.saved_agent_names)
+            else:
+                names.extend(self.checkpoint.experimenter_pool_agents)
+        return tuple(dict.fromkeys(name for name in names if name))
+
     def team_graph_metadata(self) -> dict[str, object]:
         """Publish live topology, slot scaling, and hardware queues for `Work progress -> Agent team`."""
         items = self.exploration_pool.list()
@@ -833,11 +856,83 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
         self.restore_pinned_node_overlays()
         self.experiments.restore_from_checkpoint()
         self.explorers.restore_from_checkpoint()
+        if any(slot.saved_agent_name for slot in self.explorers.slots):
+            self.workgroups.ensure(EXPLORERS_WORKGROUP_NAME)
+        if self.experiments.saved_agent_names:
+            self.workgroups.ensure(EXPERIMENTERS_WORKGROUP_NAME)
 
     def request_report_refresh(self) -> None:
         """Prune settled node workflow pins and wake the background `report.md` publisher."""
         self.prune_settled_node_overlays()
         super().request_report_refresh()
+
+    async def relay_operator_intent_update(
+        self,
+        notice: str,
+        *,
+        sender: str = "coordinator",
+    ) -> list[str]:
+        """Relay an `operator_intent.md` or direction update to active, dormant, and saved workers, `Checker`, and `Watchdog`."""
+        cleaned = notice.strip()
+        if not cleaned or self.shutting_down:
+            return []
+        sender_label = BaseAgent.sender_label(sender)
+        relayed: list[str] = []
+        seen_members: set[str] = set()
+        for member in (
+            *self.agent_scheduler.active_agents,
+            *self.agent_scheduler.dormant_agents,
+        ):
+            is_dormant = member in self.agent_scheduler.dormant_agents
+            if (
+                member.agent_runtime.closed
+                or member.state == AgentState.FAILED
+                or (member.state == AgentState.RETIRED and not is_dormant)
+                or member.role_name not in (ExplorerAgent.role_name, ExperimenterAgent.role_name)
+            ):
+                continue
+            full_name = member.get_full_name()
+            if full_name in seen_members:
+                continue
+            seen_members.add(full_name)
+            if is_dormant:
+                member.add_to_inbox(cleaned, sender=sender_label)
+            else:
+                await member.preempt_and_steer(cleaned, sender=sender_label)
+            relayed.append(full_name)
+        for workgroup_name in (EXPLORERS_WORKGROUP_NAME, EXPERIMENTERS_WORKGROUP_NAME):
+            if workgroup_name == EXPERIMENTERS_WORKGROUP_NAME and not self.has_team_experimenter():
+                continue
+            existing_group = self.workgroups.workgroups_by_name.get(workgroup_name)
+            pending_names = dict.fromkeys(
+                (
+                    *self.saved_workgroup_member_names(workgroup_name),
+                    *(existing_group.saved_inboxes.keys() if existing_group is not None else ()),
+                )
+            )
+            for saved_name in pending_names:
+                if existing_group is not None and saved_name in existing_group.agents:
+                    continue
+                full_name = f"{workgroup_name}/{saved_name}"
+                if full_name in seen_members:
+                    continue
+                target_group = self.workgroups.ensure(workgroup_name)
+                target_group.stash_saved_inbox(
+                    saved_name,
+                    [{"sender": sender_label, "message": cleaned}],
+                )
+                seen_members.add(full_name)
+                relayed.append(full_name)
+        for checker in tuple(self.checker_sidecar.busy_checkers):
+            if not checker.agent_runtime.closed and checker.state == AgentState.RUNNING:
+                await checker.preempt_and_steer(cleaned, sender=sender_label)
+                relayed.append(checker.get_full_name())
+        if self.watchdog_sidecar_running:
+            self.request_watchdog_review("operator_intent_updated")
+        self.explorers.wake_all()
+        self.experiments.notify_queue()
+        self.save_checkpoint()
+        return relayed
 
     async def on_coordinator_task_revised(
         self,
@@ -853,11 +948,10 @@ class TaskDefaultWorkflow(TaskPoolWorkflow):
             intent_path = operator_intent_file_path(self.session_directory)
             notice = (
                 f"Task charter updated to revision #{current.revision_number}; "
-                f"re-read `{current.revision_file_path.resolve()}` and `{intent_path}`."
+                f"re-read `{current.revision_file_path.resolve()}` and `{intent_path}` in full."
             )
-            for slot in self.explorers.slots:
-                if slot.agent is not None and slot.agent.state == AgentState.RUNNING:
-                    await slot.agent.preempt_and_steer(notice, sender="coordinator")
+            await self.relay_operator_intent_update(notice, sender="coordinator")
+            return
         self.explorers.wake_all()
         self.experiments.notify_queue()
 

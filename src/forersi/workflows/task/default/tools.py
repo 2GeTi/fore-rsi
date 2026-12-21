@@ -248,11 +248,16 @@ class CoordinatorAgent(BaseCoordinatorAgent):
             source="Operator direction request (`Coordinator`)",
             note=cleaned,
         )
-        workflow.save_checkpoint()
-        workflow.explorers.wake_all()
+        intent_path = (workflow.session_directory / "shared" / "operator_intent.md").resolve()
+        relayed = await workflow.relay_operator_intent_update(
+            f"New operator direction recorded in `{intent_path}`: {cleaned}\n"
+            f"Re-read `{intent_path}` in full and align active work with the updated charter.",
+            sender=self.get_full_name(),
+        )
         return {
             "queued_direction": cleaned,
             "pending_count": len(workflow.checkpoint.requested_directions),
+            "relayed_to": relayed,
         }
 
     async def relay_experiment_result(

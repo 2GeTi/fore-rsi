@@ -632,11 +632,25 @@ def format_human_inner_context(value: object) -> str:
                 nid = n.get("exploration_id", n.get("id", "?"))
                 st = n.get("status", "?")
                 nm = n.get("name", "")
-                mech = n.get("mechanism_family", "")
-                ws = n.get("code_workspace_path", "")
-                mech_s = f", mechanism={mech}" if mech else ""
+                ws = n.get("code_workspace_path") or n.get("workspace_or_patch_path", "")
+                node_dur = n.get("node_duration_seconds")
+                exp_dur = n.get("experiment_seconds")
+                dur_parts: list[str] = []
+                if (
+                    isinstance(node_dur, int | float)
+                    and not isinstance(node_dur, bool)
+                    and node_dur > 0
+                ):
+                    dur_parts.append(f"{round(node_dur)}s total")
+                if (
+                    isinstance(exp_dur, int | float)
+                    and not isinstance(exp_dur, bool)
+                    and exp_dur > 0
+                ):
+                    dur_parts.append(f"{round(exp_dur)}s eval")
+                dur_s = f", {' / '.join(dur_parts)}" if dur_parts else ""
                 ws_s = f", workspace=`{ws}`" if ws else ""
-                node_bits.append(f"`#{nid}` ({nm or 'unnamed'}, {st}{mech_s}{ws_s})")
+                node_bits.append(f"`#{nid}` ({nm or 'unnamed'}, {st}{dur_s}{ws_s})")
             else:
                 node_bits.append(format_human_scalar(n))
         lines.append(

@@ -287,7 +287,7 @@ class CuratorAgent(BaseAgent):
         await self.workflow.ensure_fresh_report()
         pool_items: list[ExplorationItem] = self.workflow.exploration_pool.list()
         latest_mature = self.workflow.latest_mature_item()
-        compacted_now = self.observed_compaction_events > 0
+        compacted_now = self.reanchor_due
         principle_paths = resolve_principle_paths(("doc_style", "ui_copy"))
         context = {
             "revision": revision.revision_number,
@@ -335,7 +335,7 @@ class CuratorAgent(BaseAgent):
             active_step="curate_knowledge",
             active_member=self.get_full_name(),
             compaction_events=self.observed_compaction_events,
-            compaction_reanchor_due=self.observed_compaction_events > 0,
+            compaction_reanchor_due=self.reanchor_due,
             latest_steers=[feedback] if feedback else (),
             dynamic_sections=(
                 (

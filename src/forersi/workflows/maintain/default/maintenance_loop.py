@@ -277,7 +277,7 @@ async def run_maintainer_graph_cycle(
 
     s1_spec = MAINTAIN_STATE_GRAPH.get(MaintainStep.SCOPE_AND_DESIGN)
     assert s1_spec.template is not None
-    compacted_stage1 = maintainer.observed_compaction_events > 0
+    compacted_stage1 = maintainer.reanchor_due
     stage1_ctx: dict[str, object] = {
         "revision": revision.revision_number,
         "task_file": revision.revision_file_path.resolve(),
@@ -384,7 +384,7 @@ async def run_maintainer_graph_cycle(
                         if maintainer.current_execution is not None
                         else ()
                     )
-                    compacted_exec = maintainer.observed_compaction_events > 0
+                    compacted_exec = maintainer.reanchor_due
                     execution = await cycle.run_step(
                         "execution",
                         SliceExecutionReport,
@@ -519,7 +519,7 @@ async def run_maintainer_graph_cycle(
             latest_exec = maintainer.current_execution
             final_defects = latest_exec.unresolved_defects if latest_exec is not None else []
             final_touched = latest_exec.touched_or_reviewed_files if latest_exec is not None else []
-            compacted_settle = maintainer.observed_compaction_events > 0
+            compacted_settle = maintainer.reanchor_due
             decision = await cycle.run_step(
                 None,
                 MaintenanceTurnDecision,
@@ -1015,7 +1015,7 @@ def attach_maintain_register_tail(
         active_member=maintainer.get_full_name(),
         compaction_events=maintainer.observed_compaction_events,
         compaction_reanchor_due=(
-            maintainer.observed_compaction_events > 0 or step_name == MaintainStep.SETTLE_TURN.value
+            maintainer.reanchor_due or step_name == MaintainStep.SETTLE_TURN.value
         ),
         latest_steers=steers,
         dynamic_sections=build_maintain_register_sections(

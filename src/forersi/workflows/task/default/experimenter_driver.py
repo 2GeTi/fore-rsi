@@ -675,9 +675,7 @@ class ExperimentLeaseTable:
         exploration_id: str | None = None,
     ) -> str:
         """Render `common/user.j2` + `template` for `agent`."""
-        compacted_now = (
-            agent.observed_compaction_events > 0 or agent.compaction_detected_since_last_step
-        )
+        compacted_now = agent.reanchor_due
         enriched = dict(context)
         enriched.setdefault("compaction_reanchor_due", compacted_now)
         enriched.setdefault(

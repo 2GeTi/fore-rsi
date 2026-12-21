@@ -95,6 +95,7 @@ from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workspace_change_ledger import (
     WORKSPACE_PATCH_FILENAME,
     collect_session_shared_diff_lines,
+    collect_workspace_file_deltas,
     collect_workspace_numstat_lines,
 )
 
@@ -105,6 +106,7 @@ __all__ = [
     "build_global_situation_snapshot",
     "build_zero_prose_telemetry_header",
     "collect_session_telemetry_metrics",
+    "summarize_full_evaluation_durations",
 ]
 
 
@@ -200,28 +202,42 @@ def build_zero_prose_telemetry_header(
         ", ".join(f"{p.member} ({p.compaction_events}x)" for p in pulses if p.compaction_events > 0)
         or "none"
     )
-    recent_mechs = (
-        ", ".join(
-            f"#{it.exploration_id} ({it.mechanism_family.strip() or 'unspecified'})"
-            for it in settled_candidates[-5:]
-        )
-        or "none yet"
+    _, full_eval_durations_clause = summarize_full_evaluation_durations(
+        items,
+        active_seconds=usage.active_seconds,
+    )
+    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
+    distinct_touched_files, recent_file_touches_txt = summarize_settled_file_touches(
+        pool,
+        settled_candidates,
+        items_by_id=items_by_id,
+    )
+    recent_promotions_txt = summarize_recent_promotion_gains(
+        mature_candidates,
+        items_by_id=items_by_id,
+        baselines_by_key=baselines_by_key,
     )
     profile_path = resolved / SHARED_DIR_NAME / "target_profile.md"
     profile_summary = (
-        f"`shared/target_profile.md` ({profile_path.stat().st_size / 1024.0:.1f} KB on disk)"
+        format_shared_file_footprint(profile_path, "shared/target_profile.md")
         if profile_path.is_file()
         else "`shared/target_profile.md` not written yet"
     )
     intent_path = resolved / SHARED_DIR_NAME / "operator_intent.md"
     intent_summary = (
-        f"`shared/operator_intent.md` ({intent_path.stat().st_size / 1024.0:.1f} KB)"
+        format_shared_file_footprint(intent_path, "shared/operator_intent.md")
         if intent_path.is_file()
         else "`shared/operator_intent.md` missing"
     )
+    corpus_path = resolved / SHARED_DIR_NAME / "research_corpus.md"
+    corpus_summary = (
+        f", {format_shared_file_footprint(corpus_path, 'shared/research_corpus.md')}"
+        if corpus_path.is_file()
+        else ""
+    )
     runbook_path = resolved / SHARED_DIR_NAME / "experiment_runbook.md"
     runbook_summary = (
-        f", `shared/experiment_runbook.md` ({runbook_path.stat().st_size / 1024.0:.1f} KB)"
+        f", {format_shared_file_footprint(runbook_path, 'shared/experiment_runbook.md')}"
         if runbook_path.is_file()
         else ""
     )
@@ -248,21 +264,30 @@ def build_zero_prose_telemetry_header(
         if zero_hw_streak > 0
         else ""
     )
+    has_unbeaten_milestone = has_unmet_floor_or_leaderboard_target(items, landmarks)
+    advance_label = (
+        "settled node(s) without crossing an unbeaten floor/leaderboard target"
+        if has_unbeaten_milestone
+        else "settled node(s) since last primary frontier advance"
+    )
     lines.extend(
         [
             f"- Pacing and context health: {metrics['elapsed_seconds']}s elapsed ({budget_left_txt}), "
             f"settling {metrics['pace_settled_per_min']} node(s)/min with median node duration "
-            f"{metrics['node_duration_p50_sec']}s; in-flight context compactions: {slot_comp}.",
+            f"{metrics['node_duration_p50_sec']}s ({full_eval_durations_clause}); "
+            f"in-flight context compactions: {slot_comp}.",
             f"- Primary research and shared anchors (network is `{metrics['network_reachability']}`): "
             f"{metrics['study_rounds']} study round(s) completed, {metrics['cached_fulltext_papers']} "
             f"unpacked full-text paper(s) in `cache/literature/`, {metrics['cached_external_repos']} "
-            f"cloned external repo(s) in `cache/repos/`, {intent_summary}, {profile_summary}{runbook_summary}, and "
-            f"{landmarks_summary}.",
-            f"- Exploration diversity and momentum: {metrics['distinct_mechanism_families']} distinct "
-            f"mechanism family/families tried, {metrics['mature_non_baseline']} promoted non-baseline "
-            f"node(s), {metrics['settled_since_primary_advance']} settled node(s) since the primary "
-            f"metric last advanced, {self_retire_clause}{zero_hw_clause}{metrics['untested_corpus_leads']} untested "
-            f"lead(s) still waiting in `shared/research_corpus.md`, recent mechanisms: {recent_mechs}.",
+            f"cloned external repo(s) in `cache/repos/`, {intent_summary}, {profile_summary}"
+            f"{corpus_summary}{runbook_summary}, and {landmarks_summary}.",
+            f"- Exploration file-touch diversity and promotion momentum: {distinct_touched_files} "
+            f"distinct workspace file(s) modified across {len(settled_candidates)} settled candidate(s), "
+            f"{metrics['mature_non_baseline']} promoted non-baseline node(s) ({recent_promotions_txt}), "
+            f"{metrics['settled_since_primary_advance']} {advance_label}, "
+            f"{self_retire_clause}{zero_hw_clause}{metrics['untested_corpus_leads']} untested "
+            f"lead(s) still waiting in `shared/research_corpus.md`; "
+            f"recent settled file touches: {recent_file_touches_txt}.",
         ]
     )
 
@@ -333,12 +358,19 @@ def build_zero_prose_telemetry_header(
             f"{paths_txt}."
         )
     if first_lap_summary:
+        raw_horizon = first_lap_summary.get("verification_horizon_sec")
+        horizon_clause = (
+            f"within {int(raw_horizon)}s"
+            if isinstance(raw_horizon, int | float)
+            and not isinstance(raw_horizon, bool)
+            and int(raw_horizon) > 0
+            else "on the next settled post-switch wave"
+        )
         lines.append(
             "- Active workflow-switch first-lap hypothesis: "
             f"mounted `{first_lap_summary.get('switched_workflow_dir', '')}` targeting "
             f"{first_lap_summary.get('target_mechanism', '')}; we expect "
-            f"{first_lap_summary.get('expected_observable_delta', '')} within "
-            f"{first_lap_summary.get('verification_horizon_sec', 0)}s (falsified if "
+            f"{first_lap_summary.get('expected_observable_delta', '')} {horizon_clause} (falsified if "
             f"{first_lap_summary.get('falsification_signal', '')}); "
             f"{first_lap_summary.get('slots_on_active_workflow', 0)} slot(s) currently run the new "
             f"workflow and {first_lap_summary.get('slots_pinned_to_legacy_workflow', 0)} legacy "
@@ -358,7 +390,6 @@ def build_zero_prose_telemetry_header(
         if target_set
         else [it for it in items if it.status in ACTIVE_EXPLORATION_STATUSES or it in items[-4:]]
     )
-    items_by_id = {it.exploration_id: it for it in items if it.exploration_id is not None}
     if inspected_items and pool is not None:
         lines.append(
             "\nNodes to inspect directly on disk (spend, measurements, and raw file changes):"
@@ -616,9 +647,10 @@ def collect_session_telemetry_metrics(
     stagnant = compute_settled_since_primary_advance(resolved_items, landmarks=landmarks)
     self_retire_streak = count_trailing_local_self_retirements(resolved_items)
     zero_hw_retire_streak = count_trailing_zero_hardware_retirements(resolved_items)
-    families = {
-        it.mechanism_family.strip().lower() for it in resolved_items if it.mechanism_family.strip()
-    }
+    full_eval_p50, _ = summarize_full_evaluation_durations(
+        resolved_items,
+        active_seconds=resolved_usage.active_seconds,
+    )
 
     corpus_path = resolved / SHARED_DIR_NAME / "research_corpus.md"
     untested_leads = len(extract_session_untested_leads(corpus_path, resolved_items))
@@ -658,7 +690,6 @@ def collect_session_telemetry_metrics(
         "settled_since_primary_advance": stagnant,
         "local_self_retire_streak": self_retire_streak,
         "zero_hardware_retire_streak": zero_hw_retire_streak,
-        "distinct_mechanism_families": len(families),
         "untested_corpus_leads": untested_leads,
         "study_rounds": coerce_int(checkpoint_data.get("study_rounds")),
         "network_reachability": net_state,
@@ -666,6 +697,7 @@ def collect_session_telemetry_metrics(
         "cached_external_repos": cached_repos,
         "compactions": compactions,
         "node_duration_p50_sec": node_p50,
+        "full_eval_node_duration_p50_sec": full_eval_p50 if full_eval_p50 is not None else 0.0,
         "pace_settled_per_min": pace_per_min,
         "total_tokens": resolved_usage.total.total_tokens,
         "total_cost_usd": round(resolved_usage.total.cost_usd, 4),
@@ -750,50 +782,67 @@ def summarize_frontier_ledger(
 
         clauses = [f"#0 baseline is {base_str}", f"current best is {best_str}"]
         gaps = evaluate_landmark_gaps(key, best_val, landmarks)
-        if gaps.vs_floor is not None:
-            clauses.append(
+        for delta in gaps.all_deltas:
+            role_prefix = (
                 "vs external floor "
-                + gaps.vs_floor.format_clause(
-                    include_label=True,
-                    include_source=True,
-                    is_zh=False,
+                if delta.role == "floor"
+                else (
+                    "vs theoretical bound "
+                    if delta.anchor.kind == "theoretical_bound"
+                    else "vs leaderboard target "
                 )
             )
-            if gaps.vs_floor.is_behind:
-                floor_lm = gaps.vs_floor.anchor
-                src_note = ""
-                if floor_lm.source_ref:
-                    cited_cnt = count_nodes_referencing_token(
-                        settled_non_base,
-                        floor_lm.source_ref,
-                    )
-                    if cited_cnt > 0:
-                        src_note = (
-                            f", `{floor_lm.source_ref}` cited by "
-                            f"{cited_cnt}/{len(settled_non_base)} settled nodes without parity or "
-                            "Checker-confirmed physical disproof; stall protection stays active"
-                        )
-                    else:
-                        src_note = (
-                            f", and `{floor_lm.source_ref}` has been cited by "
-                            f"0/{len(settled_non_base)} settled nodes"
-                        )
-                untested_floor_rows.append(
-                    f"  - Heads-up (untested_stronger_floor on `{condition} / {metric}`): "
-                    f"external floor `{floor_lm.label}` ({format_landmark_number(floor_lm.value)}"
-                    f"{unit_suffix}) is still ahead of our best node #{best_obs.exploration_id} "
-                    f"({gaps.vs_floor.format_delta_only()}; 0/{len(settled_non_base)} settled "
-                    f"nodes have reached parity with this floor{src_note})."
-                )
-        if gaps.vs_target is not None:
             clauses.append(
-                "vs target "
-                + gaps.vs_target.format_clause(
+                role_prefix
+                + delta.format_clause(
                     include_label=True,
-                    include_source=False,
+                    include_source=(delta.role == "floor"),
                     is_zh=False,
                 )
             )
+        if gaps.vs_floor is not None and gaps.vs_floor.is_behind:
+            floor_lm = gaps.vs_floor.anchor
+            src_note = ""
+            if floor_lm.source_ref:
+                cited_cnt = count_nodes_referencing_token(
+                    settled_non_base,
+                    floor_lm.source_ref,
+                )
+                if cited_cnt > 0:
+                    src_note = (
+                        f", `{floor_lm.source_ref}` cited by "
+                        f"{cited_cnt}/{len(settled_non_base)} settled nodes without parity or "
+                        "Checker-confirmed physical disproof; stall protection stays active"
+                    )
+                else:
+                    src_note = (
+                        f", and `{floor_lm.source_ref}` has been cited by "
+                        f"0/{len(settled_non_base)} settled nodes"
+                    )
+            untested_floor_rows.append(
+                f"  - Heads-up (untested_stronger_floor on `{condition} / {metric}`): "
+                f"external floor `{floor_lm.label}` ({format_landmark_number(floor_lm.value)}"
+                f"{unit_suffix}) is still ahead of our best node #{best_obs.exploration_id} "
+                f"({gaps.vs_floor.format_delta_only()}; 0/{len(settled_non_base)} settled "
+                f"nodes have reached parity with this floor{src_note})."
+            )
+        else:
+            unmet_targets = [
+                delta
+                for delta in gaps.all_deltas
+                if delta.anchor.kind == "leaderboard_target" and delta.is_behind
+            ]
+            if unmet_targets:
+                target_clauses = ", ".join(
+                    delta.format_clause(include_label=True, include_source=False, is_zh=False)
+                    for delta in unmet_targets
+                )
+                untested_floor_rows.append(
+                    f"  - Heads-up (unmet_leaderboard_target on `{condition} / {metric}`): "
+                    f"best node #{best_obs.exploration_id} ({format_landmark_number(best_val)}"
+                    f"{unit_suffix}) still trails {len(unmet_targets)} declared leaderboard "
+                    f"target(s): {target_clauses}."
+                )
 
         rows.append(
             f"- `{condition}` / `{metric}` ({direction} is better): " + "; ".join(clauses) + "."
@@ -936,15 +985,17 @@ def format_candidate_evaluation_lines(
                 comparisons.append(parent_clause)
 
             m_gaps = evaluate_landmark_gaps(m_key, m.value, landmarks)
-            if m_gaps.vs_floor is not None:
-                comparisons.append(
+            for delta in m_gaps.all_deltas:
+                prefix = (
                     "vs external floor "
-                    + m_gaps.vs_floor.format_clause(include_label=True, is_zh=False)
+                    if delta.role == "floor"
+                    else (
+                        "vs theoretical bound "
+                        if delta.anchor.kind == "theoretical_bound"
+                        else "vs leaderboard target "
+                    )
                 )
-            if m_gaps.vs_target is not None:
-                comparisons.append(
-                    "vs target " + m_gaps.vs_target.format_clause(include_label=True, is_zh=False)
-                )
+                comparisons.append(prefix + delta.format_clause(include_label=True, is_zh=False))
 
         comp_txt = f" ({'; '.join(comparisons)})" if comparisons else ""
         out.append(
@@ -1003,6 +1054,224 @@ def resolve_parent_delta_clauses(
         if len(clauses) >= 3:
             break
     return clauses
+
+
+def summarize_full_evaluation_durations(
+    items: Sequence[ExplorationItem],
+    *,
+    active_seconds: float | None = None,
+    limit: int = 5,
+) -> tuple[float | None, str]:
+    """Return `(median_full_node_seconds, prose_summary)` for settled nodes with valid full evaluations."""
+    full_nodes = [
+        item
+        for item in items
+        if item.exploration_id != BASELINE_ID
+        and item.reused_from is None
+        and item.status in ("mature", "retired")
+        and any(m.status == "valid" and m.value is not None for m in item.measurements)
+    ]
+    if not full_nodes:
+        return None, "no settled full evaluations yet"
+
+    node_durations: list[float] = []
+    eval_durations: list[float] = []
+    recent_clauses: list[str] = []
+    for item in full_nodes:
+        total_dur = item.node_duration_seconds(active_seconds)
+        exp_dur = float(item.total_experiment_seconds())
+        effective_node_dur = (
+            float(total_dur) if total_dur is not None and total_dur > 0 else exp_dur
+        )
+        if effective_node_dur > 0:
+            node_durations.append(effective_node_dur)
+        if exp_dur > 0:
+            eval_durations.append(exp_dur)
+    for item in full_nodes[-limit:]:
+        eid = item.exploration_id or "?"
+        total_dur = item.node_duration_seconds(active_seconds)
+        exp_dur = item.total_experiment_seconds()
+        if total_dur is not None and total_dur > 0 and exp_dur > 0:
+            recent_clauses.append(f"#{eid} {round(total_dur)}s total ({int(exp_dur)}s eval)")
+        elif total_dur is not None and total_dur > 0:
+            recent_clauses.append(f"#{eid} {round(total_dur)}s total")
+        elif exp_dur > 0:
+            recent_clauses.append(f"#{eid} {int(exp_dur)}s eval")
+
+    p50_node = round(float(median(node_durations)), 1) if node_durations else None
+    p50_eval = round(float(median(eval_durations)), 1) if eval_durations else None
+    if p50_node is None:
+        return None, "no measured full-evaluation durations yet"
+    eval_p50_txt = f", eval p50 {p50_eval}s" if p50_eval is not None else ""
+    recent_txt = f": {', '.join(recent_clauses)}" if recent_clauses else ""
+    return (
+        p50_node,
+        f"full-eval node p50 {p50_node}s{eval_p50_txt}; recent full evaluations{recent_txt}",
+    )
+
+
+def has_unmet_floor_or_leaderboard_target(
+    items: Sequence[ExplorationItem],
+    landmarks: Sequence[ReferenceLandmark],
+) -> bool:
+    """Return `True` when any comparable axis still trails an unfalsified floor or `leaderboard_target`."""
+    if not landmarks or not items:
+        return False
+    item_list = list(items)
+    _, groups = group_measurements(item_list, include_stage_history=False)
+    for key, observations in comparable_groups(item_list, groups).items():
+        valid_vals = [
+            float(obs.measurement.value)
+            for obs in observations
+            if obs.measurement.status == "valid" and obs.measurement.value is not None
+        ]
+        cand_vals = valid_vals or [
+            float(obs.measurement.value)
+            for obs in observations
+            if obs.measurement.value is not None
+        ]
+        best_val = (max(cand_vals) if key[3] == "higher" else min(cand_vals)) if cand_vals else None
+        gap_summary = evaluate_landmark_gaps(key, best_val, landmarks)
+        if best_val is None:
+            if gap_summary.strongest_floor is not None or any(
+                lm.kind == "leaderboard_target" for lm in gap_summary.matched_landmarks
+            ):
+                return True
+            continue
+        if any(
+            delta.is_behind
+            and delta.anchor.kind in ("oss_floor", "official_reference", "leaderboard_target")
+            for delta in gap_summary.all_deltas
+        ):
+            return True
+    return False
+
+
+def summarize_recent_promotion_gains(
+    mature_candidates: Sequence[ExplorationItem],
+    *,
+    items_by_id: Mapping[str, ExplorationItem],
+    baselines_by_key: Mapping[ComparisonKey, MeasuredBaseline],
+    limit: int = 5,
+) -> str:
+    """Summarize each recent `mature` candidate's signed physical gain and percentage delta vs its parent."""
+    if not mature_candidates:
+        return "none yet"
+    entries: list[str] = []
+    for item in mature_candidates[-limit:]:
+        eid = item.exploration_id or "?"
+        adopted_set = set(item.adopted_conditions)
+        if not adopted_set:
+            entries.append(f"#{eid} stepping-stone")
+            continue
+        valid_adopted = [
+            m
+            for m in item.measurements
+            if m.status == "valid" and m.value is not None and m.condition in adopted_set
+        ]
+        if not valid_adopted:
+            entries.append(f"#{eid} (unmeasured)")
+            continue
+        primary = valid_adopted[0]
+        assert primary.value is not None
+        m_key = comparison_key(primary)
+        unit_suffix = f" {primary.unit}" if primary.unit else ""
+        ref_id = item.provisioned_from_parent_id or (
+            item.parent_exploration_ids[0] if item.parent_exploration_ids else BASELINE_ID
+        )
+        ref_val: float | None = next(
+            (ctrl.value for ctrl in primary.parents if ctrl.exploration_id == ref_id),
+            None,
+        )
+        if ref_val is None:
+            if ref_id == BASELINE_ID and (base := baselines_by_key.get(m_key)) is not None:
+                ref_val = base.value
+            elif (parent_item := items_by_id.get(ref_id)) is not None:
+                ref_val = next(
+                    (
+                        pm.value
+                        for pm in parent_item.measurements
+                        if comparison_key(pm) == m_key
+                        and pm.status == "valid"
+                        and pm.value is not None
+                    ),
+                    None,
+                )
+        if ref_val is None and (base := baselines_by_key.get(m_key)) is not None:
+            ref_id = base.source.exploration_id
+            ref_val = base.value
+        val_txt = f"{format_landmark_number(primary.value)}{unit_suffix}"
+        if ref_val is not None:
+            signed_delta = primary.value - ref_val
+            pct = relative_improvement_percent(primary, ref_val)
+            pct_txt = f" / {format_improvement_percent(pct)}" if pct is not None else ""
+            entries.append(
+                f"#{eid} {val_txt} ({format_landmark_number(signed_delta, signed=True)}"
+                f"{unit_suffix}{pct_txt} vs #{ref_id})"
+            )
+        else:
+            entries.append(f"#{eid} {val_txt}")
+    return ", ".join(entries)
+
+
+def summarize_settled_file_touches(
+    pool: ExplorationPool | None,
+    settled_candidates: Sequence[ExplorationItem],
+    *,
+    items_by_id: Mapping[str, ExplorationItem],
+    limit: int = 5,
+) -> tuple[int, str]:
+    """Return `(distinct_touched_file_count, recent_settled_touches_summary)` from raw workspace diffs."""
+    if pool is None or not settled_candidates:
+        return 0, "none yet"
+    distinct_files: set[str] = set()
+    recent_summaries: list[str] = []
+    recent_ids = {
+        it.exploration_id for it in settled_candidates[-limit:] if it.exploration_id is not None
+    }
+    for item in settled_candidates:
+        eid = item.exploration_id
+        if not eid:
+            continue
+        parent_id = item.provisioned_from_parent_id or (
+            item.parent_exploration_ids[0] if item.parent_exploration_ids else BASELINE_ID
+        )
+        parent_item = items_by_id.get(parent_id) or items_by_id.get(BASELINE_ID)
+        base_ws = (
+            Path(parent_item.code_workspace_path)
+            if parent_item is not None and parent_item.code_workspace_path
+            else None
+        )
+        base_fp = parent_item.verified_workspace_fingerprint if parent_item is not None else None
+        patch_path = pool.item_file(eid, WORKSPACE_PATCH_FILENAME, name=item.name)
+        ws_path = Path(item.code_workspace_path) if item.code_workspace_path else None
+        deltas = collect_workspace_file_deltas(
+            ws_path,
+            baseline_workspace_path=base_ws,
+            baseline_fingerprint=base_fp,
+            archived_patch_path=patch_path if patch_path.is_file() else None,
+        )
+        for rel_file, _, _ in deltas:
+            distinct_files.add(rel_file)
+        if eid in recent_ids:
+            if deltas:
+                shown = ", ".join(f"`{rel}` (+{add}/-{rem})" for rel, add, rem in deltas[:3])
+                extra = f" (+{len(deltas) - 3} more)" if len(deltas) > 3 else ""
+                recent_summaries.append(f"#{eid} [{item.status}]: {shown}{extra}")
+            else:
+                recent_summaries.append(f"#{eid} [{item.status}]: 0 files (+0/-0)")
+    return len(distinct_files), ("; ".join(recent_summaries) if recent_summaries else "none yet")
+
+
+def format_shared_file_footprint(file_path: Path, display_label: str) -> str:
+    """Format exact line count and KB size for a shared reference document on disk."""
+    try:
+        raw_bytes = file_path.read_bytes()
+    except OSError:
+        return f"`{display_label}` unreadable"
+    line_count = len(raw_bytes.decode("utf-8", errors="replace").splitlines())
+    kb_size = len(raw_bytes) / 1024.0
+    return f"`{display_label}` ({line_count} lines, {kb_size:.1f} KB on disk)"
 
 
 def format_checkin_reconciliation_lines(

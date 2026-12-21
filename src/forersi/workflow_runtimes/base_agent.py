@@ -54,6 +54,7 @@ from forersi.workflow_runtimes.turn1_briefing import (
     build_agent_compaction_note,
     clear_pending_turn1_briefing,
     consume_pending_turn1_briefing,
+    has_pending_turn1_briefing,
     observe_agent_prompt_tokens,
     rotate_agent_conversation,
     should_rotate_conversation,
@@ -73,6 +74,7 @@ from forersi.workflow_runtimes.turn_errors import (
     classify_turn_error,
 )
 from forersi.workflow_runtimes.working_register import append_working_register_reminder
+from forersi.workflows.principles import read_core_principles_text
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow
@@ -153,6 +155,7 @@ class BaseAgent:
         self.inbox: list[InboxMessage] = workgroup.pop_saved_inbox(
             agent_name,
             role_prefix=self.role_name.lower(),
+            extra_reserved_names=workflow.saved_workgroup_member_names(workgroup.workgroup_name),
         )
         self.last_dispatched_inbox: list[InboxMessage] = []
         self.step_tool_calls: StepToolCalls | None = None
@@ -266,6 +269,15 @@ class BaseAgent:
     def resolved_active_work_node_ids(self) -> Sequence[str]:
         """Return active work node IDs including any temporary companion-challenge binding."""
         return self.active_work_node_ids() or self.temporary_bound_node_ids
+
+    @property
+    def reanchor_due(self) -> bool:
+        """Return `True` when compaction, reconnect, or a pending `Turn1Briefing` requires full principle & `operator_intent.md` re-anchoring."""
+        return (
+            self.observed_compaction_events > 0
+            or self.compaction_detected_since_last_step
+            or has_pending_turn1_briefing(self)
+        )
 
     def compaction_reanchor_paths(self) -> tuple[Path, ...]:
         """Return workflow reference files this role may re-read after compaction or rotation.
@@ -831,7 +843,10 @@ class BaseAgent:
         if mode == "queue":
             self.last_dispatched_inbox = pending
             self.agent_runtime.last_prompt_accepted = False
-            pending_handoff = consume_pending_turn1_briefing(self)
+            pending_handoff = consume_pending_turn1_briefing(
+                self,
+                include_core_principles=(read_core_principles_text() not in message),
+            )
             if not self.agent_runtime.operator_chat_owned:
                 reanchor_triggered = self.consume_compaction_notice()
             self.last_dispatched_compaction_reanchor = (
@@ -990,16 +1005,22 @@ class BaseAgent:
 
         Never acquires `self.foreground_turn_lock`. Preserves the active session/thread ID so the
         suspended `wait_for_settle()` continues seamlessly until the steered turn completes. If the
-        agent is currently idle or already finished its step, buffers `message` in `self.inbox`.
+        agent is currently idle, already finished its step, or settles its turn in a race with
+        preemption, buffers `message` in `self.inbox` and returns `False`.
         """
         cleaned = message.strip()
         if not cleaned:
             raise ValueError("preempt_and_steer requires a non-empty factual message.")
         async with self.preempt_lock:
+            is_retired = (
+                self.state == AgentState.RETIRED
+                and self not in self.agent_scheduler.dormant_agents
+            )
             if (
                 self.base_workflow.shutting_down
                 or self.agent_runtime.closed
-                or self.state in (AgentState.RETIRED, AgentState.FAILED)
+                or self.state == AgentState.FAILED
+                or is_retired
             ):
                 return False
             sender_label = self.sender_label(sender)
@@ -1024,12 +1045,42 @@ class BaseAgent:
                     compaction_events=self.observed_compaction_events,
                     latest_steers=(cleaned,),
                 )
-            steered = await self.agent_runtime.preempt_and_steer(notice, sender=sender_label)
-            self.base_workflow.record_member_turn_usage(
-                self,
-                node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+            steered = False
+            steer_error: BaseException | None = None
+            try:
+                steered = await self.agent_runtime.preempt_and_steer(notice, sender=sender_label)
+            except (TimeoutError, *TURN_RUNTIME_EXCEPTIONS) as error:
+                steer_error = error
+            with suppress(OSError, ValueError, sqlite3.Error):
+                self.base_workflow.record_member_turn_usage(
+                    self,
+                    node_ids=self.active_usage_node_ids() or self.temporary_bound_node_ids,
+                )
+            if steered:
+                return True
+            if steer_error is not None:
+                logger.warning(
+                    "Could not preempt and steer {} immediately; queued notice for next turn: {}",
+                    self.get_full_name(),
+                    steer_error,
+                )
+            else:
+                logger.warning(
+                    "Could not preempt and steer {} immediately; queued notice for next turn.",
+                    self.get_full_name(),
+                )
+            can_queue = (
+                not self.base_workflow.shutting_down
+                and self.state != AgentState.FAILED
+                and not self.agent_runtime.closed
+                and (
+                    self.state != AgentState.RETIRED
+                    or self in self.agent_scheduler.dormant_agents
+                )
             )
-            return steered
+            if can_queue:
+                self.add_to_inbox(cleaned, sender=sender_label)
+            return False
 
     async def kick_and_respawn(self, directive: KickDirective) -> bool:
         """Kill a poisoned turn out-of-band, archive its transcript, reset dirty files, and arm Turn 1.

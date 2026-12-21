@@ -75,6 +75,8 @@ from .tools import (
     SupervisionTurnDecision,
     SupervisorAgent,
     WorkflowCheckDecision,
+    derive_inner_verification_horizon_seconds,
+    read_inner_full_evaluation_summary,
     supervisor_principle_file_paths,
 )
 
@@ -300,7 +302,8 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             else {}
         )
         intent_path = operator_intent_file_path(workflow.session_directory)
-        compacted_now = supervisor.observed_compaction_events > 0
+        _, inner_full_eval_durations = read_inner_full_evaluation_summary(inner_dir)
+        compacted_now = supervisor.reanchor_due
         replenish_principles = should_replenish_full_principles(
             turn_index=workflow.checkpoint.supervisor_review_number + 1,
             compacted=compacted_now,
@@ -318,6 +321,7 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             ),
             "inner_launch_defaults": build_inner_launch_defaults(workflow),
             "inner_primary_paths": build_inner_primary_paths(inner_dir),
+            "inner_full_eval_durations": inner_full_eval_durations,
             "observing_candidate_id": workflow.checkpoint.observing_candidate_id,
             "first_lap_hypothesis": first_lap_summary,
             "compaction_reanchor_due": compacted_now,
@@ -518,10 +522,16 @@ async def run_supervision_subflow(workflow: RsiDefaultWorkflow, workspace_id: st
             workflow.checkpoint.first_lap_hypothesis = decision.first_lap_hypothesis
         active_hyp = workflow.checkpoint.first_lap_hypothesis
         if active_hyp is not None and decision.action == "observe":
-            workflow.checkpoint.next_check_after_seconds = min(
-                workflow.checkpoint.next_check_after_seconds,
-                active_hyp.verification_horizon_sec,
+            effective_horizon = (
+                active_hyp.verification_horizon_sec
+                if active_hyp.verification_horizon_sec is not None
+                else derive_inner_verification_horizon_seconds(workflow, inner_dir)
             )
+            if effective_horizon is not None:
+                workflow.checkpoint.next_check_after_seconds = min(
+                    workflow.checkpoint.next_check_after_seconds,
+                    effective_horizon,
+                )
         elif decision.action in ("retire_candidate", "promote_candidate", "finish"):
             workflow.checkpoint.first_lap_hypothesis = None
             if decision.observing_candidate_id is None:

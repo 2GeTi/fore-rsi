@@ -921,6 +921,27 @@ class LeadCheckerPoolWorkflow[
             review_path=review_path,
         )
 
+    async def relay_operator_intent_update(
+        self,
+        notice: str,
+        *,
+        sender: str = "coordinator",
+    ) -> list[str]:
+        """Relay an `operator_intent.md` update to the lead role and any running `Checker`."""
+        relayed: list[str] = []
+        await self.wake_lead_member("operator_steering", notice, steer=True)
+        lead_group = self.workgroups.workgroups_by_name.get(self.lead_workgroup_name)
+        if lead_group is not None:
+            for lead in lead_group.members_of_role(self.lead_role_cls):
+                relayed.append(lead.get_full_name())
+        checker_group = self.workgroups.workgroups_by_name.get(self.checker_workgroup_name)
+        if checker_group is not None:
+            for checker in checker_group.members_of_role(self.checker_role_cls):
+                if checker.state == AgentState.RUNNING:
+                    await checker.preempt_and_steer(notice, sender=sender)
+                    relayed.append(checker.get_full_name())
+        return relayed
+
     async def deliver_lead_steering(
         self,
         note: str,

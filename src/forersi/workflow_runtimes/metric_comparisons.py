@@ -175,7 +175,7 @@ class AnchorDelta:
 
 @dataclass(frozen=True, slots=True)
 class AnchorGapSummary:
-    """Strongest reproducible floor, strongest target/bound, and candidate gap deltas on `key`."""
+    """Strongest reproducible floor, strongest target/bound, and all landmark gap deltas on `key`."""
 
     key: ComparisonKey
     matched_landmarks: tuple[ReferenceLandmark, ...] = ()
@@ -183,6 +183,7 @@ class AnchorGapSummary:
     strongest_target: ReferenceLandmark | None = None
     vs_floor: AnchorDelta | None = None
     vs_target: AnchorDelta | None = None
+    all_deltas: tuple[AnchorDelta, ...] = ()
 
     @property
     def has_landmarks(self) -> bool:
@@ -374,9 +375,7 @@ def evaluate_landmark_gaps(
         return AnchorGapSummary(key=key)
 
     floor_candidates = [
-        landmark
-        for landmark in matched
-        if landmark.kind in ("oss_floor", "official_reference")
+        landmark for landmark in matched if landmark.kind in ("oss_floor", "official_reference")
     ]
     target_candidates = [
         landmark
@@ -420,6 +419,17 @@ def evaluate_landmark_gaps(
         if strongest_target is not None
         else None
     )
+    ordered_landmarks = sorted(matched, key=orient)
+    all_deltas = tuple(
+        compute_single_anchor_delta(
+            anchor=landmark,
+            role=("floor" if landmark.kind in ("oss_floor", "official_reference") else "target"),
+            unit=unit or landmark.unit,
+            direction=direction,
+            candidate_value=float(candidate_value),
+        )
+        for landmark in ordered_landmarks
+    )
     return AnchorGapSummary(
         key=key,
         matched_landmarks=matched,
@@ -427,6 +437,7 @@ def evaluate_landmark_gaps(
         strongest_target=strongest_target,
         vs_floor=vs_floor,
         vs_target=vs_target,
+        all_deltas=all_deltas,
     )
 
 

@@ -42,7 +42,14 @@ class FirstLapHypothesis(BaseModel):
     target_mechanism: str = ""
     expected_observable_delta: str = ""
     falsification_signal: str = ""
-    verification_horizon_sec: int = Field(default=480, ge=30)
+    verification_horizon_sec: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Re-check horizon in seconds chosen from measured inner full-evaluation durations "
+            "(when omitted, derived from observed inner full-evaluation or active-lease durations)."
+        ),
+    )
     switched_at_elapsed: float | None = None
 
 

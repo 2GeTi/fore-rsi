@@ -11,7 +11,7 @@ Let's choose our next exploration direction (`SELECT_DIRECTION`) for `{{ task_fi
 {% endif %}{% if comparison_catalog %}- Current scores against `#0` and external floors/targets: {{ comparison_catalog | human_catalog }}.
 {% endif %}{% if pace_telemetry is defined and pace_telemetry %}- Session runtime and budget so far: {{ pace_telemetry | human_pace }}.
 {% endif %}- Key session files on disk: operator charter `{{ operator_intent_path }}`, frontier brief `{{ frontier_brief_path }}`, target profile `{{ target_profile_path }}`, external landmarks `{{ reference_landmarks_path }}`, research corpus `{{ research_corpus_path }}`, runbook `{{ runbook_path }}`.
-{% if untested_corpus_leads is defined and untested_corpus_leads %}- Untested primary leads waiting in `shared/research_corpus.md` ({{ settled_since_primary_advance | default(0) }} settled node(s) since the primary metric last advanced): {{ untested_corpus_leads | human_list(code=true) }}.
+{% if untested_corpus_leads is defined and untested_corpus_leads %}- Untested primary leads waiting in `shared/research_corpus.md` ({{ settled_since_primary_advance | default(0) }} settled node(s) since last floor/target landmark or frontier advance): {{ untested_corpus_leads | human_list(code=true) }}.
 {% endif %}
 {% include "principles/periodic_principles_refresh.j2" %}
 How to pick a genuinely high-leverage next step:

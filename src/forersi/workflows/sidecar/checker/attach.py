@@ -10,6 +10,7 @@ import json
 import subprocess
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
@@ -124,18 +125,7 @@ class AttachedCheckerSidecar:
                         )
                         if verify_ws is not None:
                             provisioned_dirs.append(verify_ws)
-                enriched_specs.append(
-                    PublicationCandidateSpec(
-                        exploration_id=spec.exploration_id,
-                        is_baseline=spec.is_baseline,
-                        publish=spec.publish,
-                        is_finish=spec.is_finish,
-                        requested_adopted_conditions=spec.requested_adopted_conditions,
-                        author_claim_headline=spec.author_claim_headline,
-                        verification_workspace=verify_ws,
-                        knowledge_note=spec.knowledge_note,
-                    )
-                )
+                enriched_specs.append(replace(spec, verification_workspace=verify_ws))
 
             t0 = monotonic()
             checker, check = await self.execute_with_failover(

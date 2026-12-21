@@ -442,14 +442,17 @@ def compute_settled_since_primary_advance(
     *,
     landmarks: Sequence[ReferenceLandmark] = (),
 ) -> int:
-    """Count hardware-settled session candidates since the primary frontier last genuinely advanced.
+    """Count hardware-settled session candidates since the frontier last crossed an active floor/target milestone (or advanced an open frontier).
 
     Excludes `adopted_conditions=[]` stepping-stone/foundation nodes, zero-hardware fast probe
-    self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`), and
+    self-retirements (`has_experiment=False`) or queue dedupes (`disposition="supersede"`),
     sub-floor micro-gains on any axis where a stronger reproducible external floor
-    (`untested_stronger_floor`) has neither been matched/beaten by a valid settled measurement
-    (`oriented_value >= floor_oriented - tolerance`) nor marked `falsified_by_checker` via blind
-    Checker verification (mere URL citation in `external_refs` never clears floor stall protection).
+    (`oss_floor` / `official_reference`) has neither been matched/beaten nor marked
+    `falsified_by_checker`, and sub-target micro-promotions while an unfalsified
+    `leaderboard_target` milestone remains unbeaten on that axis (resetting to `0` only when a
+    `mature` node clears `strongest_floor` and reaches at least one previously unbeaten
+    `leaderboard_target`, or advances the frontier when no unbeaten floor or `leaderboard_target`
+    remains).
     """
     item_list = list(items)
     settled_session = [
@@ -470,15 +473,29 @@ def compute_settled_since_primary_advance(
     comparable = comparable_groups(item_list, grouped)
 
     strongest_floor_by_key: dict[ComparisonKey, tuple[ReferenceLandmark, float]] = {}
+    milestones_by_key: dict[ComparisonKey, tuple[tuple[ReferenceLandmark, float], ...]] = {}
     if landmarks:
         for key in comparable:
+            higher = key[3] == "higher"
             gap_summary = evaluate_landmark_gaps(key, None, landmarks)
+            milestones: list[tuple[ReferenceLandmark, float]] = []
+            floor_oriented_bound: float | None = None
             if gap_summary.strongest_floor is not None:
                 floor_landmark = gap_summary.strongest_floor
-                floor_oriented = (
-                    floor_landmark.value if key[3] == "higher" else -floor_landmark.value
-                )
+                floor_oriented = floor_landmark.value if higher else -floor_landmark.value
                 strongest_floor_by_key[key] = (floor_landmark, floor_oriented)
+                milestones.append((floor_landmark, floor_oriented))
+                floor_oriented_bound = floor_oriented
+            for target_landmark in gap_summary.matched_landmarks:
+                if target_landmark.kind != "leaderboard_target":
+                    continue
+                target_oriented = target_landmark.value if higher else -target_landmark.value
+                if floor_oriented_bound is not None and target_oriented < floor_oriented_bound:
+                    continue
+                milestones.append((target_landmark, target_oriented))
+            if milestones:
+                milestones.sort(key=lambda pair: pair[1])
+                milestones_by_key[key] = tuple(milestones)
 
     running_best: dict[ComparisonKey, float] = {}
     for key, observations in comparable.items():
@@ -534,9 +551,27 @@ def compute_settled_since_primary_advance(
                         if floor_entry is not None:
                             floor_landmark, floor_oriented = floor_entry
                             tolerance = max(1e-12, abs(floor_landmark.value) * 1e-9)
-                            still_behind_floor = oriented_value < floor_oriented - tolerance
-                            if still_behind_floor and not floor_landmark.falsified_by_checker:
+                            if (
+                                oriented_value < floor_oriented - tolerance
+                                and not floor_landmark.falsified_by_checker
+                            ):
                                 continue
+                        unbeaten_milestones = [
+                            (landmark, landmark_oriented)
+                            for landmark, landmark_oriented in milestones_by_key.get(metric_key, ())
+                            if not landmark.falsified_by_checker
+                            and (
+                                prior_best is None
+                                or prior_best
+                                < landmark_oriented - max(1e-12, abs(landmark.value) * 1e-9)
+                            )
+                        ]
+                        if unbeaten_milestones and not any(
+                            oriented_value
+                            >= landmark_oriented - max(1e-12, abs(landmark.value) * 1e-9)
+                            for landmark, landmark_oriented in unbeaten_milestones
+                        ):
+                            continue
                         advanced = True
         elif candidate.status == "mature" and candidate.adopted_conditions:
             advanced = True

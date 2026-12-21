@@ -41,8 +41,61 @@ WORKSPACE_PATCH_FILENAME = "workspace.patch"
 __all__ = [
     "WORKSPACE_PATCH_FILENAME",
     "collect_session_shared_diff_lines",
+    "collect_workspace_file_deltas",
     "collect_workspace_numstat_lines",
 ]
+
+
+def collect_workspace_file_deltas(
+    workspace_path: Path | None,
+    *,
+    baseline_workspace_path: Path | None = None,
+    baseline_fingerprint: str | None = None,
+    archived_patch_path: Path | None = None,
+) -> tuple[tuple[str, int, int], ...]:
+    """Return exact `(relative_path, added_lines, deleted_lines)` file deltas against the physical parent baseline."""
+    if workspace_path is None or not workspace_path.is_dir():
+        if archived_patch_path is not None and archived_patch_path.is_file():
+            return parse_archived_patch_file_deltas(archived_patch_path) or ()
+        return ()
+
+    has_git_checkout = (workspace_path / ".git").exists()
+    clean_parent_commit = resolve_clean_parent_git_commit(
+        workspace_path,
+        baseline_workspace_path=baseline_workspace_path,
+        baseline_fingerprint=baseline_fingerprint,
+    )
+    if clean_parent_commit is not None:
+        git_deltas = collect_git_ref_file_deltas(workspace_path, diff_ref=clean_parent_commit)
+        if git_deltas is not None:
+            tracked, untracked = git_deltas
+            return (*tracked, *untracked)
+
+    if (
+        baseline_workspace_path is not None
+        and baseline_workspace_path.is_dir()
+        and baseline_workspace_path.resolve() != workspace_path.resolve()
+    ):
+        modified, deleted_files, created = collect_workspace_tree_file_deltas(
+            baseline_workspace_path,
+            workspace_path,
+        )
+        return (
+            *modified,
+            *((rel, 0, del_lines) for rel, del_lines in deleted_files),
+            *((rel, add_lines, 0) for rel, add_lines in created),
+        )
+
+    if archived_patch_path is not None and archived_patch_path.is_file():
+        return parse_archived_patch_file_deltas(archived_patch_path) or ()
+
+    if has_git_checkout and resolve_git_head(workspace_path) is not None:
+        git_deltas = collect_git_ref_file_deltas(workspace_path, diff_ref="HEAD")
+        if git_deltas is not None:
+            tracked, untracked = git_deltas
+            return (*tracked, *untracked)
+
+    return ()
 
 
 def collect_workspace_numstat_lines(
@@ -293,79 +346,48 @@ def format_git_ref_numstat_lines(
     max_files: int,
 ) -> list[str] | None:
     """Run `git diff --numstat <diff_ref>` + untracked file line counts, returning `None` on Git failure."""
-    try:
-        numstat = run_git(workspace_path, ["diff", "--numstat", diff_ref], timeout=4.0)
-        if numstat.returncode != 0:
-            return None
-        raw_rows = [row.strip() for row in numstat.stdout.splitlines() if row.strip()]
-        tracked_added = 0
-        tracked_deleted = 0
-        tracked_summaries: list[str] = []
-        for row in raw_rows:
-            parts = row.split("\t", 2)
-            if len(parts) == 3:
-                added_str, deleted_str, relative_file = parts
-                added = int(added_str) if added_str.isdigit() else 0
-                deleted = int(deleted_str) if deleted_str.isdigit() else 0
-                tracked_added += added
-                tracked_deleted += deleted
-                if len(tracked_summaries) < max_files:
-                    tracked_summaries.append(f"`{relative_file}` (+{added}/-{deleted})")
-
-        untracked_proc = run_git(
-            workspace_path,
-            ["ls-files", "--others", "--exclude-standard"],
-            timeout=4.0,
-        )
-        untracked_paths = (
-            [entry.strip() for entry in untracked_proc.stdout.splitlines() if entry.strip()]
-            if untracked_proc.returncode == 0
-            else []
-        )
-        untracked_added = 0
-        untracked_summaries: list[str] = []
-        for relative_untracked in untracked_paths:
-            line_count = read_file_text_line_count(workspace_path / relative_untracked)
-            untracked_added += line_count
-            if len(untracked_summaries) < 8:
-                untracked_summaries.append(f"`{relative_untracked}` (+{line_count}L)")
-
-        untracked_clause = (
-            f"{len(untracked_paths)} untracked new file(s) (+{untracked_added} lines)"
-            if untracked_paths
-            else "0 untracked new file(s)"
-        )
-        lines = [
-            f"- workspace `{workspace_path}` changes vs {diff_label} (use only to locate files, "
-            f"then read full modules): {len(raw_rows)} tracked file(s) "
-            f"(+{tracked_added}/-{tracked_deleted} lines), {untracked_clause}"
-        ]
-        if tracked_summaries:
-            suffix = (
-                f" (+{len(raw_rows) - len(tracked_summaries)} more)"
-                if len(raw_rows) > len(tracked_summaries)
-                else ""
-            )
-            lines.append("  modified files: " + ", ".join(tracked_summaries) + suffix)
-        if untracked_summaries:
-            more_untracked = (
-                f" (+{len(untracked_paths) - len(untracked_summaries)} more)"
-                if len(untracked_paths) > len(untracked_summaries)
-                else ""
-            )
-            lines.append(
-                "  new untracked files: " + ", ".join(untracked_summaries) + more_untracked
-            )
-        if not raw_rows and not untracked_paths:
-            inventory_line = format_core_source_inventory_line(
-                workspace_path,
-                max_files=min(max_files, 10),
-            )
-            if inventory_line:
-                lines.append(inventory_line)
-        return lines
-    except (OSError, subprocess.SubprocessError):
+    collected = collect_git_ref_file_deltas(workspace_path, diff_ref=diff_ref)
+    if collected is None:
         return None
+    tracked, untracked = collected
+    tracked_added = sum(add for _, add, _ in tracked)
+    tracked_deleted = sum(rem for _, _, rem in tracked)
+    tracked_summaries = [f"`{rel}` (+{add}/-{rem})" for rel, add, rem in tracked[:max_files]]
+    untracked_added = sum(add for _, add, _ in untracked)
+    untracked_summaries = [f"`{rel}` (+{add}L)" for rel, add, _ in untracked[:8]]
+
+    untracked_clause = (
+        f"{len(untracked)} untracked new file(s) (+{untracked_added} lines)"
+        if untracked
+        else "0 untracked new file(s)"
+    )
+    lines = [
+        f"- workspace `{workspace_path}` changes vs {diff_label} (use only to locate files, "
+        f"then read full modules): {len(tracked)} tracked file(s) "
+        f"(+{tracked_added}/-{tracked_deleted} lines), {untracked_clause}"
+    ]
+    if tracked_summaries:
+        suffix = (
+            f" (+{len(tracked) - len(tracked_summaries)} more)"
+            if len(tracked) > len(tracked_summaries)
+            else ""
+        )
+        lines.append("  modified files: " + ", ".join(tracked_summaries) + suffix)
+    if untracked_summaries:
+        more_untracked = (
+            f" (+{len(untracked) - len(untracked_summaries)} more)"
+            if len(untracked) > len(untracked_summaries)
+            else ""
+        )
+        lines.append("  new untracked files: " + ", ".join(untracked_summaries) + more_untracked)
+    if not tracked and not untracked:
+        inventory_line = format_core_source_inventory_line(
+            workspace_path,
+            max_files=min(max_files, 10),
+        )
+        if inventory_line:
+            lines.append(inventory_line)
+    return lines
 
 
 def format_workspace_tree_diff_lines(
@@ -376,58 +398,27 @@ def format_workspace_tree_diff_lines(
     max_files: int,
 ) -> list[str]:
     """Compute exact `+added/-deleted` line deltas across non-ignored files between two directories."""
-    baseline_rel_files = list_non_ignored_workspace_files(
+    modified, deleted_files, created = collect_workspace_tree_file_deltas(
         baseline_workspace_path,
-        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-        skip_egg_info=True,
-    )
-    candidate_rel_files = list_non_ignored_workspace_files(
         candidate_workspace_path,
-        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
-        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
-        skip_egg_info=True,
     )
-    baseline_map = {
-        rel_posix: baseline_workspace_path / rel_posix for rel_posix in baseline_rel_files
-    }
-    candidate_map = {
-        rel_posix: candidate_workspace_path / rel_posix for rel_posix in candidate_rel_files
-    }
+    modified_count = len(modified) + len(deleted_files)
+    modified_added = sum(add for _, add, _ in modified)
+    modified_deleted = sum(rem for _, _, rem in modified) + sum(
+        del_lines for _, del_lines in deleted_files
+    )
+    all_mod_entries = sorted(
+        [
+            *((rel, f"`{rel}` (+{add}/-{rem})") for rel, add, rem in modified),
+            *((rel, f"`{rel}` (deleted -{del_lines}L)") for rel, del_lines in deleted_files),
+        ],
+        key=lambda item: item[0],
+    )
+    modified_summaries = [summary for _, summary in all_mod_entries[:max_files]]
 
-    modified_count = 0
-    modified_added = 0
-    modified_deleted = 0
-    modified_summaries: list[str] = []
-
-    new_count = 0
-    new_added = 0
-    new_summaries: list[str] = []
-
-    for rel_posix in sorted(set(baseline_map) | set(candidate_map)):
-        base_file = baseline_map.get(rel_posix)
-        cand_file = candidate_map.get(rel_posix)
-        if base_file is not None and cand_file is not None:
-            added, deleted, changed = diff_two_files_line_counts(base_file, cand_file)
-            if not changed:
-                continue
-            modified_count += 1
-            modified_added += added
-            modified_deleted += deleted
-            if len(modified_summaries) < max_files:
-                modified_summaries.append(f"`{rel_posix}` (+{added}/-{deleted})")
-        elif base_file is not None:
-            deleted = read_file_text_line_count(base_file)
-            modified_count += 1
-            modified_deleted += deleted
-            if len(modified_summaries) < max_files:
-                modified_summaries.append(f"`{rel_posix}` (deleted -{deleted}L)")
-        elif cand_file is not None:
-            added = read_file_text_line_count(cand_file)
-            new_count += 1
-            new_added += added
-            if len(new_summaries) < 8:
-                new_summaries.append(f"`{rel_posix}` (+{added}L)")
+    new_count = len(created)
+    new_added = sum(add for _, add in created)
+    new_summaries = [f"`{rel}` (+{add}L)" for rel, add in created[:8]]
 
     new_clause = (
         f"{new_count} new file(s) (+{new_added} lines)" if new_count > 0 else "0 new file(s)"
@@ -521,13 +512,94 @@ def format_plain_workspace_inventory_lines(
     return lines
 
 
-def format_archived_patch_numstat_lines(
-    patch_path: Path,
+def collect_git_ref_file_deltas(
+    workspace_path: Path,
     *,
-    baseline_label: str,
-    max_files: int,
-) -> list[str]:
-    """Parse per-file `+added/-deleted` line counts from an archived `workspace.patch`."""
+    diff_ref: str,
+) -> tuple[tuple[tuple[str, int, int], ...], tuple[tuple[str, int, int], ...]] | None:
+    """Return `(tracked_deltas, untracked_deltas)` from `git diff --numstat <diff_ref>` + untracked files."""
+    try:
+        numstat = run_git(workspace_path, ["diff", "--numstat", diff_ref], timeout=4.0)
+        if numstat.returncode != 0:
+            return None
+        tracked: list[tuple[str, int, int]] = []
+        for row in numstat.stdout.splitlines():
+            parts = row.strip().split("\t", 2)
+            if len(parts) == 3:
+                added_str, deleted_str, relative_file = parts
+                added = int(added_str) if added_str.isdigit() else 0
+                deleted = int(deleted_str) if deleted_str.isdigit() else 0
+                tracked.append((relative_file, added, deleted))
+        untracked: list[tuple[str, int, int]] = []
+        untracked_proc = run_git(
+            workspace_path,
+            ["ls-files", "--others", "--exclude-standard"],
+            timeout=4.0,
+        )
+        if untracked_proc.returncode == 0:
+            for entry in untracked_proc.stdout.splitlines():
+                rel_untracked = entry.strip()
+                if rel_untracked:
+                    untracked.append(
+                        (
+                            rel_untracked,
+                            read_file_text_line_count(workspace_path / rel_untracked),
+                            0,
+                        )
+                    )
+        return tuple(tracked), tuple(untracked)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def collect_workspace_tree_file_deltas(
+    baseline_workspace_path: Path,
+    candidate_workspace_path: Path,
+) -> tuple[
+    tuple[tuple[str, int, int], ...],
+    tuple[tuple[str, int], ...],
+    tuple[tuple[str, int], ...],
+]:
+    """Return `(modified_deltas, deleted_files, created_files)` across non-ignored directory trees."""
+    baseline_rel_files = list_non_ignored_workspace_files(
+        baseline_workspace_path,
+        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        skip_egg_info=True,
+    )
+    candidate_rel_files = list_non_ignored_workspace_files(
+        candidate_workspace_path,
+        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        skip_egg_info=True,
+    )
+    baseline_map = {
+        rel_posix: baseline_workspace_path / rel_posix for rel_posix in baseline_rel_files
+    }
+    candidate_map = {
+        rel_posix: candidate_workspace_path / rel_posix for rel_posix in candidate_rel_files
+    }
+    modified: list[tuple[str, int, int]] = []
+    deleted_files: list[tuple[str, int]] = []
+    created_files: list[tuple[str, int]] = []
+    for rel_posix in sorted(set(baseline_map) | set(candidate_map)):
+        base_file = baseline_map.get(rel_posix)
+        cand_file = candidate_map.get(rel_posix)
+        if base_file is not None and cand_file is not None:
+            added, deleted, changed = diff_two_files_line_counts(base_file, cand_file)
+            if changed:
+                modified.append((rel_posix, added, deleted))
+        elif base_file is not None:
+            deleted_files.append((rel_posix, read_file_text_line_count(base_file)))
+        elif cand_file is not None:
+            created_files.append((rel_posix, read_file_text_line_count(cand_file)))
+    return tuple(modified), tuple(deleted_files), tuple(created_files)
+
+
+def parse_archived_patch_file_deltas(
+    patch_path: Path,
+) -> tuple[tuple[str, int, int], ...] | None:
+    """Parse `(relative_path, added_lines, deleted_lines)` tuples from an archived `workspace.patch`."""
     entries: list[tuple[str, int, int]] = []
     current_file: str | None = None
     added = 0
@@ -535,7 +607,7 @@ def format_archived_patch_numstat_lines(
     try:
         patch_text = patch_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return [f"- archived diff (`{patch_path.name}`): (unreadable)"]
+        return None
 
     for raw_line in patch_text.splitlines():
         if raw_line.startswith("diff --git "):
@@ -562,7 +634,20 @@ def format_archived_patch_numstat_lines(
                 deleted += 1
     if current_file is not None:
         entries.append((current_file, added, deleted))
+    return tuple(entries)
 
+
+def format_archived_patch_numstat_lines(
+    patch_path: Path,
+    *,
+    baseline_label: str,
+    max_files: int,
+) -> list[str]:
+    """Render per-file `+added/-deleted` summary lines from an archived `workspace.patch`."""
+    parsed = parse_archived_patch_file_deltas(patch_path)
+    if parsed is None:
+        return [f"- archived diff (`{patch_path.name}`): (unreadable)"]
+    entries = list(parsed)
     total_added = sum(entry[1] for entry in entries)
     total_deleted = sum(entry[2] for entry in entries)
     lines = [

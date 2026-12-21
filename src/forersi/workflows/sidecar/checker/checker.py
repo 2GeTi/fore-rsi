@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from forersi.agent_runtimes.tool_mcp import register_agent_tool
 from forersi.config import AgentConfig
 from forersi.reporting import BASELINE_ID
+from forersi.utils.paths import write_private_text
 from forersi.utils.prompt_renderer import format_human_list, merge_prompts
 from forersi.utils.research_fetch import build_research_mcp_tools
 from forersi.workflow_runtimes.base_agent import BaseAgent, ExpectedToolCalls
@@ -40,7 +41,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
 )
-from forersi.workflows.principles import resolve_principle_paths
+from forersi.workflows.principles import read_core_principles_text, resolve_principle_paths
 
 if TYPE_CHECKING:
     from .workflow import SidecarCheckerWorkflow
@@ -298,7 +299,7 @@ class CheckerAgent(BaseAgent):
         self,
         specs: Sequence[PublicationCandidateSpec],
     ) -> str:
-        """Assemble the zero-prose blind-check prompt including shared reference-frame paths and raw artifact bindings."""
+        """Assemble the de-primed blind-check prompt: principles -> raw evidence -> on-disk claim to falsify -> restated principles."""
         target_dir = self.workflow.resolve_target_session_dir()
         pool = self.workflow.effective_target_pool() or ExplorationPool(target_dir, read_only=True)
         rev = (
@@ -313,31 +314,39 @@ class CheckerAgent(BaseAgent):
             f"`{p}`"
             for p in resolve_principle_paths(("code_review", "eval", "code_style", "ui_copy"))
         )
-
-        header = build_zero_prose_telemetry_header(
-            target_dir,
-            candidate_ids=[s.exploration_id for s in specs],
-        )
         task_file_line = (
             f"The task revision file is `{rev.revision_file_path.resolve()}`"
             if rev is not None
             else "No task revision file is persisted yet"
         )
         stops_txt = format_human_list(stop_conditions, empty="none declared", code=True)
+
+        # 1. Governing principles and verification charter first (before any metrics or claims).
         blocks = [
-            header,
-            f"\nPlease run a fresh, zero-context blind verification on session `{target_dir}`. "
+            f"Please run a fresh, zero-context blind verification on session `{target_dir}`. "
             f"{task_file_line}, the operator charter is at `{operator_intent_file_path(target_dir)}`, "
             f"declared whole-task stop conditions are {stops_txt}, and our verification standards on "
-            f"disk are {standards}.",
+            f"disk are {standards}.\n",
+            read_core_principles_text(),
         ]
+
+        # 2. Objective on-disk telemetry, shared reference frame, raw source checkouts, and artifacts/.
+        header = build_zero_prose_telemetry_header(
+            target_dir,
+            candidate_ids=[s.exploration_id for s in specs],
+        )
+        blocks.append(f"\n### Raw On-Disk Evidence & Source Checkouts (Inspect First)\n\n{header}")
         ref_frame_items = collect_shared_reference_frame_paths(target_dir)
         if ref_frame_items:
             blocks.append(
-                "Shared reference-frame files to open and check before reading author claims:"
+                "\nShared reference-frame files on disk (open and verify before touching author prose):"
             )
             for ref_label, ref_path in ref_frame_items:
                 blocks.append(f"- {ref_label}: `{ref_path}`")
+
+        falsification_entries: list[str] = []
+        claims_dir = self.workflow.workflow_runtime_directory / "author_claims"
+        claims_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         for spec in specs:
             item = pool.get(spec.exploration_id)
             item_dir = pool.item_directory(spec.exploration_id, item.name)
@@ -360,49 +369,69 @@ class CheckerAgent(BaseAgent):
                 empty="none (stepping-stone / infrastructure / external-floor parity candidate)",
                 code=True,
             )
-            reflection_line = (
-                f"\n- Author's reflection to cross-check against raw files AFTER your own inspection: "
-                f"{spec.working_mode_reflection}"
-                if spec.working_mode_reflection.strip()
+            blocks.append(
+                f"\n### Candidate `#{spec.exploration_id}`: `{item.name}` — Raw Evidence Paths\n"
+                f"- Review scope: {mode_txt}; requested `adopted_conditions`: {req_conds}\n"
+                f"- Isolated source checkout to read in full (with upstream callers and downstream consumers): `{checkout}`\n"
+                f"- Raw `artifacts/` directory (ground truth for `#0` parity, convergence, and output distributions): `{artifacts_dir}`\n"
+                f"- Experiment report JSON: `{item_dir / 'experiment_report.json'}`"
+            )
+
+            claim_file = write_candidate_author_claim_file(claims_dir, spec=spec, item=item)
+            note_clause = (
+                f"; includes attached `{spec.knowledge_note.kind}` knowledge note proposal "
+                f"`{spec.knowledge_note.relative_path}` to verify for primary-artifact grounding "
+                "before setting `approve_knowledge_note`"
+                if spec.knowledge_note is not None
                 else ""
             )
-            blocks.append(
-                f"\n### Candidate `#{spec.exploration_id}`: `{item.name}`\n"
-                f"- Review scope: {mode_txt}; requested `adopted_conditions`: {req_conds}\n"
-                f"- Isolated checkout to inspect first: `{checkout}`\n"
-                f"- Raw `artifacts/` directory (ground truth for parity, convergence, and output behavior): `{artifacts_dir}`\n"
-                f"- Experiment report JSON: `{item_dir / 'experiment_report.json'}`\n"
-                f"- Author working record (open only AFTER reading raw code and `artifacts/`): `{item_dir / item.exploration_record_path}`\n"
-                f"- Author's claim to test and falsify AFTER your raw inspection: {spec.author_claim_headline}"
-                f"{reflection_line}"
+            falsification_entries.append(
+                f"- Candidate `#{spec.exploration_id}` (`{item.name}`): author claim & reflection "
+                f"stored on disk at `{claim_file}`{note_clause}; author working record at "
+                f"`{item_dir / item.exploration_record_path}`."
             )
-            if spec.knowledge_note is not None:
-                blocks.append(
-                    f"- Attached knowledge note proposal (`{spec.knowledge_note.kind}` -> "
-                    f"`{spec.knowledge_note.relative_path}`), verify primary-artifact grounding and "
-                    "signal-to-noise before setting `approve_knowledge_note`:\n"
-                    f"{spec.knowledge_note.body_markdown}"
-                )
 
+        # 3. Untrusted author claim on disk last, framed explicitly as hypotheses to test and falsify.
         blocks.append(
-            "\nHow to run this check: use `git diff` strictly to locate which files changed, and "
-            "never judge from diff hunks alone. Read the complete post-edit source modules on disk "
-            "together with their upstream callers and downstream consumers (checking single-owner "
-            "state, call-chain wiring, and dead code), read full rendered prompts or doc chapters "
-            "outside the diff when touched, verify 100% `#0` workload parity and shared reference-frame "
-            "anchors, and open raw `artifacts/` logs and step-by-step/sample-by-sample output "
-            "distributions BEFORE weighing the author's claim or reflection. Write a clear, candid "
-            "reply and record in `independent_reconstruction` and `reason`: (1) the governing "
-            "principles you applied, (2) what you verified firsthand across complete modules and "
-            "raw `artifacts/`, and (3) how the result stands against `#0`, external floors, and "
-            "target ceilings. Approve clean external-floor reproductions, verified evaluation "
-            "infrastructure, or verified dead-path decomposition stepping stones with "
-            "`adopted_conditions=[]`. Reject with `'premise_or_bloat'` (never `'prose_only'`) any "
-            "candidate that ignores a known stronger permissible external floor to reinvent a weak "
-            "wheel, cuts training short far below target, leaves trial remnants or wrapper/unit-test "
-            "bloat, or hides degenerate output behavior or silent fallback behind a scalar delta over "
-            "`#0`. Reserve `'prose_only'` strictly for clean, valid implementations whose conclusion "
-            "wording overstated a minor detail. When ready, call `submit_publication_check`."
+            "\n### Untrusted Author Claims on Disk to Falsify (Open Only After Raw Inspection)\n"
+            "Author prose is deliberately kept on disk rather than inlined above so it cannot "
+            "prime your reading of the code or raw measurements. Only after you have inspected "
+            "`shared/operator_intent.md`, the shared reference-frame files, complete post-edit "
+            "source modules (and their callers/consumers), and raw `artifacts/` (and run any "
+            "independent probes, unseen salts, or holdout checks required by `shared/operator_intent.md`), "
+            "open the author files below and treat every claim as a hypothesis to test and falsify:\n"
+            + "\n".join(falsification_entries)
+        )
+
+        # 4. Restate the core blind-verification principles at the end before verdict submission.
+        blocks.append(
+            "\n### Closing Verification Principles & Verdict Contract (Restated)\n"
+            "Keep these blind-review principles front of mind as you decide and call "
+            "`submit_publication_check`:\n"
+            "1. Never judge from `git diff` hunks or summary scalars alone: use `git diff` only "
+            "to locate touched files, read complete post-edit modules plus upstream callers and "
+            "downstream consumers (checking single-owner state, call-chain wiring, and zero `_foo` "
+            "helpers or unit-test/trial-remnant bloat), read full rendered prompts or doc chapters "
+            "outside the diff when touched, and unpack raw `artifacts/` behavior distributions and "
+            "logs alongside independent boundary/holdout probes mandated by `shared/operator_intent.md`.\n"
+            "2. Anchor on real user value (`Effectiveness × Efficiency ÷ Cost`) against the full "
+            "external reference frame: verify 100% `#0` workload parity and judge distance to `#0`, "
+            "permissible external floors, and declared leaderboard/target ceilings. Approve clean "
+            "external-floor reproductions, verified evaluation infrastructure, or clean dead-path "
+            "decomposition stepping stones with `adopted_conditions=[]`.\n"
+            "3. Classify rejections honestly: reject with `rejection_kind='premise_or_bloat'` "
+            "(never `'prose_only'`) any candidate that bypasses a known stronger permissible "
+            "external floor to reinvent a weak wheel, cuts training or optimization short far below "
+            "target, leaves wrapper/unit-test/dead-code bloat, drops charter requirements on "
+            "`publish=true` / `is_finish=true`, or hides degenerate output behavior or silent "
+            "fallbacks behind a scalar gain over `#0`. Reserve `'prose_only'` strictly for valid, "
+            "clean implementations whose conclusion wording overstated a minor detail.\n"
+            "4. Speak everything aloud in plain human prose: write a clear conversational reply "
+            "and record in `independent_reconstruction` and `reason` (a) the governing principles "
+            "applied, (b) what you verified firsthand across full modules, probes, and raw "
+            "`artifacts/`, and (c) how the candidate stands against `#0`, external floors, and "
+            "target ceilings (plus whether each author claim held up or was falsified), then call "
+            "`submit_publication_check`."
         )
         return "\n".join(blocks)
 
@@ -599,6 +628,47 @@ class CheckerAgent(BaseAgent):
             stop_confirmation=check.stop_confirmation,
         )
         return {"recorded": True, "count": len(normalized_verdicts)}
+
+
+def write_candidate_author_claim_file(
+    claims_dir: Path,
+    *,
+    spec: PublicationCandidateSpec,
+    item: ExplorationItem,
+) -> Path:
+    """Persist untrusted author claim, reflection, and knowledge-note prose to disk outside Turn 1."""
+    safe_id = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in spec.exploration_id)
+    claim_path = (claims_dir / f"candidate-{safe_id or 'item'}.md").resolve()
+    sections = [
+        f"# Untrusted Author Submission to Falsify — Candidate `#{spec.exploration_id}` (`{item.name}`)",
+        "",
+        "Treat every statement below as an author hypothesis to test against complete source modules, "
+        "raw `artifacts/`, and independent probe/holdout runs.",
+        "",
+        "## Author Claim Headline",
+        spec.author_claim_headline.strip() or "(none supplied)",
+    ]
+    if spec.working_mode_reflection.strip():
+        sections.extend(
+            [
+                "",
+                "## Author Reference-Frame & Working-Mode Reflection",
+                spec.working_mode_reflection.strip(),
+            ]
+        )
+    if spec.knowledge_note is not None:
+        sections.extend(
+            [
+                "",
+                f"## Attached Knowledge Note Proposal (`{spec.knowledge_note.kind}` -> `{spec.knowledge_note.relative_path}`)",
+                f"- Title: {spec.knowledge_note.title}",
+                f"- Index summary: {spec.knowledge_note.summary}",
+                "",
+                spec.knowledge_note.body_markdown.strip(),
+            ]
+        )
+    write_private_text(claim_path, "\n".join(sections).rstrip() + "\n")
+    return claim_path
 
 
 def collect_shared_reference_frame_paths(target_dir: Path) -> list[tuple[str, Path]]:

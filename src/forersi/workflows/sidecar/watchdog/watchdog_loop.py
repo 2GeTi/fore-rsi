@@ -546,7 +546,7 @@ async def run_watchdog_loop(workflow: SidecarWatchdogWorkflow, workspace_id: str
         standards = ", ".join(
             f"`{p}`" for p in resolve_principle_paths(("oversight", "eval", "code_style"))
         )
-        compacted_now = auditor.observed_compaction_events > 0
+        compacted_now = auditor.reanchor_due
         inflection_wake = any(
             token in reason
             for reason in wake_reasons
@@ -665,9 +665,7 @@ async def wait_for_watchdog_anomaly(
         pulse_monitor.seed_baseline(inner_key, initial_inner_pulses)
         seeded_inner_keys.add(inner_key)
     target_reset_origins = (
-        resolve_target_reset_origin_steps(workflow, target_dir)
-        if parent is None
-        else frozenset()
+        resolve_target_reset_origin_steps(workflow, target_dir) if parent is None else frozenset()
     )
 
     while (
@@ -840,7 +838,8 @@ async def wait_for_watchdog_anomaly(
             )
             if (
                 inner_live
-                and inner_wd_state not in ("", WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value)
+                and inner_wd_state
+                not in ("", WorkflowState.RUNNING.value, WorkflowState.COMPLETED.value)
                 and workflow.checkpoint.seen_inner_watchdog_stopped_state != inner_wd_state
             ):
                 workflow.checkpoint.seen_inner_watchdog_stopped_state = inner_wd_state

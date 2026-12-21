@@ -54,9 +54,10 @@ from forersi.workflow_runtimes.session_monitor import (
 from forersi.workflow_runtimes.subworkflows import discover_session_subworkflows
 from forersi.workflow_runtimes.task import AgentAllocation, TaskRevision
 from forersi.workflow_runtimes.task_pool_workflow import (
+    bump_operator_intent_revision,
     decision_ledger_file_path,
+    enqueue_coordinator_inbox_notice,
     operator_intent_file_path,
-    record_operator_intent,
 )
 from forersi.workflow_runtimes.task_state import read_latest_task_revision, read_task_stop
 from forersi.workflow_runtimes.turn1_briefing import KickDirective, Turn1Briefing
@@ -553,7 +554,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         return tuple(found)
 
     def sync_outer_operator_intent_to_inner(self, inner_dir: Path | None = None) -> None:
-        """Atomically mirror outer `shared/operator_intent.md` entries into managed `<inner>/shared/operator_intent.md`."""
+        """Atomically mirror outer `shared/operator_intent.md` entries into `<inner>/shared/operator_intent.md` and notify inner `Coordinator`."""
         outer_intent_path = operator_intent_file_path(self.session_directory)
         if not outer_intent_path.is_file():
             return
@@ -578,16 +579,48 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             if not target_inner.is_dir() or target_inner == self.session_directory.resolve():
                 continue
             inner_intent_path = operator_intent_file_path(target_inner)
+            inner_record_exists = (
+                WorkflowRunner.runtime_directory(target_inner) / WorkflowConfig.SESSION_RECORD_NAME
+            ).is_file()
             with suppress(OSError):
                 if not inner_intent_path.is_file():
                     inner_intent_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     write_private_text(inner_intent_path, outer_text + "\n")
+                    bump_operator_intent_revision(target_inner)
+                    if inner_record_exists:
+                        latest_preview = (
+                            outer_blocks[-1][:600] if outer_blocks else outer_text[:600]
+                        )
+                        enqueue_coordinator_inbox_notice(
+                            target_inner,
+                            sender="outer-rsi/coordinator",
+                            message=(
+                                f"Outer operator charter synced into `{inner_intent_path.resolve()}`. "
+                                f"Re-read `{inner_intent_path.resolve()}` in full and align running work:\n"
+                                f"{latest_preview}"
+                            ),
+                            coalesce_key="outer_operator_intent_sync",
+                            relay_to_team=True,
+                        )
                     continue
                 existing_inner = inner_intent_path.read_text(encoding="utf-8")
                 missing_blocks = [blk for blk in outer_blocks if blk not in existing_inner]
                 if missing_blocks:
                     merged = existing_inner.rstrip() + "\n\n" + "\n\n".join(missing_blocks) + "\n"
                     write_private_text(inner_intent_path, merged)
+                    bump_operator_intent_revision(target_inner)
+                    latest_preview = "\n\n".join(missing_blocks)[-900:]
+                    enqueue_coordinator_inbox_notice(
+                        target_inner,
+                        sender="outer-rsi/coordinator",
+                        message=(
+                            f"Outer operator intent updated in `{inner_intent_path.resolve()}`. "
+                            f"Re-read `{inner_intent_path.resolve()}` in full and align running work "
+                            f"and active verification checks:\n{latest_preview}"
+                        ),
+                        coalesce_key="outer_operator_intent_sync",
+                        relay_to_team=True,
+                    )
 
     async def deliver_lead_steering(
         self,
@@ -596,15 +629,7 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
         interpreted_intent: str | None = None,
         expanded_checks: Sequence[str] | None = None,
     ) -> None:
-        """Persist steering to outer `shared/operator_intent.md`, atomically mirror to managed inner sessions, and wake `Supervisor`."""
-        for target_inner in self.list_existing_managed_inner_directories():
-            record_operator_intent(
-                target_inner,
-                source="Outer RSI Coordinator steering",
-                note=note,
-                interpreted_intent=interpreted_intent,
-                expanded_checks=expanded_checks,
-            )
+        """Persist steering to outer `shared/operator_intent.md`, mirror + notify inner `Coordinator`, and wake `Supervisor`."""
         await super().deliver_lead_steering(
             note,
             interpreted_intent=interpreted_intent,
@@ -1077,11 +1102,3 @@ class RsiDefaultWorkflow(LeadCheckerPoolWorkflow[RsiCheckpoint, SupervisorAgent,
             "demoted_mature_node_ids": demoted,
             "updated_role_quotas": updated_quotas,
         }
-
-    def notify_intent_ambiguity(self, note: str, *, source: str = "sidecar-watchdog") -> None:
-        """Forward a non-blocking charter ambiguity note from outer `Watchdog` to `Coordinator`."""
-        if self.coordinator is not None:
-            self.coordinator.deliver_inbox_message(
-                f"Heads-up from `{source}` about a possible ambiguity in the task charter: {note}",
-                sender=source,
-            )
