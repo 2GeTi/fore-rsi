@@ -11,7 +11,7 @@ Running cross-GPU collective transfers concurrently with matrix multiplications 
 
 Scaling large dense or mixture-of-experts (MoE) models across multiple accelerators with tensor parallelism (TP) or expert parallelism (EP) shifts a growing share of step time from general matrix multiplications (GEMMs) into cross-device collectives (`all-reduce`, `reduce-scatter`, `all-gather`, and `all-to-all`). A natural reaction is to benchmark the collective in isolation, pick the highest-bandwidth ring or tree setting, and place it on a secondary GPU stream alongside compute.
 
-In live serving, that isolated optimum frequently backfires. Collective kernels on NVIDIA CUDA, AMD ROCm, and MetaX Compute Architecture (MACA)—implemented respectively by NCCL, RCCL, and MCCL—execute GPU-resident communication threads on streaming multiprocessors (SMs) or compute units (CUs) and read/write high-bandwidth memory (HBM). An aggressive collective that claims dozens of SMs/CUs can starve a concurrent GEMM of wave slots and HBM bandwidth, making the overlapped pair slower than running them back to back. Moreover, although NCCL, RCCL, and MCCL share similar C APIs, they differ substantially in low-latency protocols, custom low-precision reduction paths (such as AMD Quick Reduce), process-group routing, and graph-capture rules.
+In live serving, that isolated optimum frequently backfires. Collective kernels on NVIDIA CUDA, AMD ROCm, and MetaX Compute Architecture (MACA) (implemented respectively by NCCL, RCCL, and MCCL) execute GPU-resident communication threads on streaming multiprocessors (SMs) or compute units (CUs) and read/write high-bandwidth memory (HBM). An aggressive collective that claims dozens of SMs/CUs can starve a concurrent GEMM of wave slots and HBM bandwidth, making the overlapped pair slower than running them back to back. Moreover, although NCCL, RCCL, and MCCL share similar C APIs, they differ substantially in low-latency protocols, custom low-precision reduction paths (such as AMD Quick Reduce), process-group routing, and graph-capture rules.
 
 ## Principles and Analysis
 
@@ -21,7 +21,7 @@ Point-to-point and collective completion time follows a first-order latency-plus
 T_comm ≈ alpha * steps + payload_bytes / beta
 ```
 
-where `alpha` captures per-hop startup and synchronization latency and `beta` represents effective link bandwidth. Across `p` ranks, a ring `all-reduce` transmits `2 * (p - 1) / p` times the tensor byte size per rank across `2 * (p - 1)` hops. Small decode payloads sit in the `alpha * steps` latency regime, whereas multi-thousand-token prefill tensors sit in the `payload_bytes / beta` bandwidth regime. For concrete scale, a BF16 activation of hidden width `4096` occupies `8,192` bytes (`8 KiB`) for a single decode token, versus `8 MiB` for a `1,024`-token batch—spanning three orders of magnitude in message size across normal serving traffic.
+where `alpha` captures per-hop startup and synchronization latency and `beta` represents effective link bandwidth. Across `p` ranks, a ring `all-reduce` transmits `2 * (p - 1) / p` times the tensor byte size per rank across `2 * (p - 1)` hops. Small decode payloads sit in the `alpha * steps` latency regime, whereas multi-thousand-token prefill tensors sit in the `payload_bytes / beta` bandwidth regime. For concrete scale, a BF16 activation of hidden width `4096` occupies `8,192` bytes (`8 KiB`) for a single decode token, versus `8 MiB` for a `1,024`-token batch, spanning three orders of magnitude in message size across normal serving traffic.
 
 When genuinely independent compute (`T_compute`) overlaps with a collective (`T_comm`), ideal wall-clock time approaches `max(T_compute, T_comm) + T_unoverlapped`. Three effects degrade this bound in practice:
 
@@ -33,7 +33,7 @@ When genuinely independent compute (`T_compute`) overlaps with a collective (`T_
 
 ### Design
 
-Keep all distributed collectives anchored inside the engine's communicator owner so every rank enqueues collectives in identical sequence per communicator. Overlap strictly independent computation—such as a parallel shared-expert branch, a non-dependent projection, or a chunked microbatch—and synchronize consumer kernels using device-side events rather than host CPU enqueue order.
+Keep all distributed collectives anchored inside the engine's communicator owner so every rank enqueues collectives in identical sequence per communicator. Overlap strictly independent computation (such as a parallel shared-expert branch, a non-dependent projection, or a chunked microbatch) and synchronize consumer kernels using device-side events rather than host CPU enqueue order.
 
 Select transport protocols and channel counts according to payload bytes and vendor interconnect capabilities:
 
@@ -56,7 +56,7 @@ main stream waits on collective_done before merging (A_reduced, B)
 release or reuse A's workspace only after final consumer kernel completes
 ```
 
-For EP `dispatch -> expert GEMM -> combine` pipelines, all ranks—including ranks receiving zero local routed tokens—must preserve identical collective ordering, expert token counts, padding metadata, and inverse-routing indices. When low-bit collective compression (such as INT8/FP8 Quick Reduce) is enabled, the sender packs quantized payloads and block scales prior to transmission and dequantizes the reduced sum before residual accumulation. Always pair CUDA with NCCL, ROCm with RCCL (`rocm-systems/projects/rccl`), and MACA with `vLLM-metax`'s matched MCCL/process-group stack without copying environment flags blindly across vendors.
+For EP `dispatch -> expert GEMM -> combine` pipelines, all ranks (including ranks receiving zero local routed tokens) must preserve identical collective ordering, expert token counts, padding metadata, and inverse-routing indices. When low-bit collective compression (such as INT8/FP8 Quick Reduce) is enabled, the sender packs quantized payloads and block scales prior to transmission and dequantizes the reduced sum before residual accumulation. Always pair CUDA with NCCL, ROCm with RCCL (`rocm-systems/projects/rccl`), and MACA with `vLLM-metax`'s matched MCCL/process-group stack without copying environment flags blindly across vendors.
 
 ## Results and Boundaries
 

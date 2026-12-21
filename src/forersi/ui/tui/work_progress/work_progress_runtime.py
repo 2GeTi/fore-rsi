@@ -16,7 +16,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlparse
 from urllib.request import url2pathname
-from zipfile import ZipFile
 
 import forersi
 from forersi.utils.paths import replace_path, write_private_text
@@ -25,7 +24,6 @@ from forersi.utils.terminal import run_terminal
 __all__ = [
     "PROGRESS_RUNTIME_DIR_NAME",
     "PROGRESS_RUNTIME_STAMP_NAME",
-    "bridge_legacy_pyz_if_present",
     "collect_package_sources",
     "consume_staged_runtime_pythonpath",
     "installed_ui_package_mtime_ns",
@@ -40,8 +38,6 @@ __all__ = [
 
 PROGRESS_RUNTIME_DIR_NAME = "work-progress-runtime"
 PROGRESS_RUNTIME_STAMP_NAME = ".stamp.json"
-LEGACY_PYZ_NAME = "work-progress-pane.pyz"
-LEGACY_PYZ_STAMP_NAME = "work-progress-pane.stamp.json"
 SKIPPED_DIR_NAMES = frozenset({"__pycache__"})
 SKIPPED_FILE_NAMES = frozenset({".DS_Store"})
 SKIPPED_FILE_SUFFIXES = (".pyc", ".pyo", ".pyd")
@@ -94,7 +90,6 @@ async def prepare_progress_runtime(
     if not editable:
         pkg_mtime_ns = installed_ui_package_mtime_ns()
         if running and non_editable_runtime_matches(target, stamp_path, pkg_mtime_ns):
-            bridge_legacy_pyz_if_present(session_dir, target)
             return target
         target.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_private_text(
@@ -112,10 +107,6 @@ async def prepare_progress_runtime(
             stamp_path,
             {"editable": False, "ui_mtime_ns": pkg_mtime_ns},
         )
-        if running:
-            bridge_legacy_pyz_if_present(session_dir, target)
-        else:
-            cleanup_legacy_pyz_files(session_dir)
         return target
 
     package = Path(forersi.__file__).resolve().parent
@@ -132,8 +123,6 @@ async def prepare_progress_runtime(
         editable_roots=editable_roots,
         stamp_path=stamp_path,
     ):
-        if running:
-            bridge_legacy_pyz_if_present(session_dir, target)
         return target
 
     target.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -169,15 +158,11 @@ async def prepare_progress_runtime(
             "editable_roots": list(editable_roots),
         },
     )
-    if running:
-        bridge_legacy_pyz_if_present(session_dir, target)
-    else:
-        cleanup_legacy_pyz_files(session_dir)
     return target
 
 
 def resolve_active_progress_runtime() -> Path | None:
-    """Return the active staged macOS runtime directory (or legacy `.pyz`) serving `forersi`."""
+    """Return the active staged macOS `work-progress-runtime` directory serving `forersi`."""
     candidates: list[Path] = []
     if sys.argv and sys.argv[0]:
         candidates.append(Path(sys.argv[0]).expanduser())
@@ -192,8 +177,6 @@ def resolve_active_progress_runtime() -> Path | None:
                 and ancestor.is_dir()
                 and (ancestor / "__main__.py").is_file()
             ):
-                return ancestor.resolve()
-            if ancestor.suffix == ".pyz" and ancestor.is_file():
                 return ancestor.resolve()
     return None
 
@@ -214,10 +197,8 @@ def consume_staged_runtime_pythonpath() -> None:
         if not raw_entry:
             continue
         candidate = Path(raw_entry).expanduser()
-        if (
-            candidate.name == PROGRESS_RUNTIME_DIR_NAME
-            or candidate.suffix == ".pyz"
-            or (active_runtime is not None and candidate == active_runtime)
+        if candidate.name == PROGRESS_RUNTIME_DIR_NAME or (
+            active_runtime is not None and candidate == active_runtime
         ):
             continue
         kept_entries.append(raw_entry)
@@ -301,7 +282,7 @@ def resolve_editable_source_roots(
 
 
 def progress_runtime_stamp_path(entry_path: Path | None) -> Path | None:
-    """Return the reload-signature file for an active `work-progress-runtime` directory or `.pyz`."""
+    """Return the reload-signature file for an active `work-progress-runtime` directory."""
     if entry_path is None:
         return None
     if entry_path.is_dir():
@@ -456,72 +437,3 @@ def write_runtime_stamp(stamp_path: Path, payload: dict[str, object]) -> None:
             stamp_path,
             json.dumps(payload, separators=(",", ":")) + "\n",
         )
-
-
-def bridge_legacy_pyz_if_present(session_dir: Path, target: Path) -> None:
-    """Replace a live legacy `work-progress-pane.pyz` once with an `os.execv` handoff to `target`."""
-    legacy_pyz = session_dir / LEGACY_PYZ_NAME
-    if not legacy_pyz.is_file():
-        return
-    legacy_stamp = session_dir / LEGACY_PYZ_STAMP_NAME
-    target_str = str(target.resolve())
-    prior_mtime_ns = 0
-    with suppress(OSError, ValueError):
-        pyz_stat = legacy_pyz.stat()
-        prior_mtime_ns = pyz_stat.st_mtime_ns
-        if legacy_stamp.is_file():
-            parsed = json.loads(legacy_stamp.read_text(encoding="utf-8"))
-            if (
-                isinstance(parsed, dict)
-                and parsed.get("bridged_to") == target_str
-                and parsed.get("pyz_mtime_ns") == pyz_stat.st_mtime_ns
-                and parsed.get("pyz_size") == pyz_stat.st_size
-            ):
-                return
-    staged_path: Path | None = None
-    try:
-        with NamedTemporaryFile(dir=session_dir, delete=False) as staged:
-            staged_path = Path(staged.name)
-            with ZipFile(staged, "w") as archive:
-                archive.writestr(
-                    "__main__.py",
-                    (
-                        "import os, sys\n"
-                        f"target = {target_str!r}\n"
-                        "existing = [\n"
-                        "    p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep)\n"
-                        "    if p and p != target and not p.endswith('.pyz')\n"
-                        "]\n"
-                        "os.environ['PYTHONPATH'] = os.pathsep.join([target, *existing])\n"
-                        "os.execv(sys.executable, [sys.executable, '-P', target, *sys.argv[1:]])\n"
-                    ),
-                )
-        replace_path(staged_path, legacy_pyz)
-        bridged_stat = legacy_pyz.stat()
-        if bridged_stat.st_mtime_ns == prior_mtime_ns:
-            os.utime(
-                legacy_pyz,
-                ns=(bridged_stat.st_atime_ns, prior_mtime_ns + 1),
-            )
-            bridged_stat = legacy_pyz.stat()
-        write_runtime_stamp(
-            legacy_stamp,
-            {
-                "bridged_to": target_str,
-                "pyz_mtime_ns": bridged_stat.st_mtime_ns,
-                "pyz_size": bridged_stat.st_size,
-            },
-        )
-    except OSError:
-        pass
-    finally:
-        if staged_path is not None:
-            with suppress(OSError):
-                staged_path.unlink(missing_ok=True)
-
-
-def cleanup_legacy_pyz_files(session_dir: Path) -> None:
-    """Remove superseded `work-progress-pane.pyz` artifacts once no live server is running."""
-    for legacy_name in (LEGACY_PYZ_NAME, LEGACY_PYZ_STAMP_NAME):
-        with suppress(OSError):
-            (session_dir / legacy_name).unlink(missing_ok=True)

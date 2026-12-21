@@ -14,10 +14,13 @@ from typing import Annotated
 from pydantic import BeforeValidator, StringConstraints
 
 __all__ = [
+    "BASELINE_ID",
     "RequiredText",
     "SingleLineText",
-    "normalize_single_line_text",
 ]
+
+# Built-in and custom workflows register the initial unedited configuration as exploration `#0`.
+BASELINE_ID = "0"
 
 LINE_BREAK_WHITESPACE_RE = re.compile(r"\s*[\r\n\t\u2028\u2029]+\s*")
 

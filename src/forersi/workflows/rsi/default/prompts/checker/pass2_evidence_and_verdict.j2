@@ -2,33 +2,36 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
+{% if inner_telemetry_header is defined and inner_telemetry_header %}
+{{ inner_telemetry_header }}
 
+{% endif %}
 Blind RSI Checker Pass 2/2 (Inner Primary Evidence, Parity, Velocity & Final Verdict) for task revision {{ revision }} (`{{ task_file }}`).
 - Audit target: `{{ "session finish" if (is_finish is defined and is_finish) else (("candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
 {% if pass1 is defined and pass1 %}- Pass-1 summary: `blank_slate_clean={{ (pass1.blank_slate_and_three_way_split_clean | default(true)) | tojson }}`, `task_agnostic_clean={{ (pass1.optimization_task_agnostic_and_craft_clean | default(true)) | tojson }}`, `defects={{ (pass1.code_and_prompt_defects | default([])) | tojson }}`
 {% endif %}- Active inner session: `{{ (active_inner_session | default(none)) or "none" }}`{% if output_directory is defined and output_directory %} (output root: `{{ output_directory }}`){% endif %}
 {% if managed_inner_sessions is defined and managed_inner_sessions %}- Managed inner sessions: `{{ managed_inner_sessions | list | tojson }}`
-{% endif %}{% if candidate_inner_sessions is defined and candidate_inner_sessions %}- Candidate inner-session bindings (`#id -> [sessions]`): `{{ candidate_inner_sessions | tojson }}`
-{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Outer + inner spend telemetry: `{{ spend_telemetry | tojson }}`
-{% endif %}{% if proposed_measurements is defined and proposed_measurements %}- Proposed workflow measurements (verify directly against raw inner `artifacts/`): `{{ proposed_measurements | tojson }}`
-{% endif %}{% if stop_conditions is defined and stop_conditions %}- Declared whole-task `stop_conditions`: `{{ stop_conditions | list | tojson }}`
-{% endif %}{% if confirmed_stop_condition is defined and confirmed_stop_condition %}- Candidate claimed stop condition: `{{ confirmed_stop_condition }}`
+{% endif %}{% if candidate_inner_sessions is defined and candidate_inner_sessions %}- Candidate inner-session bindings: `{{ candidate_inner_sessions | tojson }}`
+{% endif %}{% if spend_telemetry is defined and spend_telemetry %}- Spend telemetry: `{{ spend_telemetry | tojson }}`
+{% endif %}{% if proposed_measurements is defined and proposed_measurements %}- Proposed measurements (verify against raw `artifacts/`): `{{ proposed_measurements | tojson }}`
+{% endif %}{% if stop_conditions is defined and stop_conditions %}- Declared `stop_conditions`: `{{ stop_conditions | list | tojson }}`
+{% endif %}{% if confirmed_stop_condition is defined and confirmed_stop_condition %}- Claimed stop condition: `{{ confirmed_stop_condition }}`
 {% endif %}{% if inner_snapshot is defined and inner_snapshot %}
 Inner session snapshot: `{{ inner_snapshot | tojson }}`
 {% endif %}{% if inner_context is defined and inner_context %}{% set resolved_snapshot_path = inner_context_snapshot_path if (inner_context_snapshot_path is defined and inner_context_snapshot_path) else (inner_context.snapshot_path if inner_context.snapshot_path is defined else none) %}{% if resolved_snapshot_path %}
-Full inner session context snapshot on disk: `{{ resolved_snapshot_path }}`
-{% endif %}{% if inner_context.nodes_summary is defined %}
-Inner session compact summary (`O(1)`, inspect full files/DB directly on disk):
+Full inner context snapshot on disk: `{{ resolved_snapshot_path }}`
+{% endif %}{% set compact_nodes = inner_context.active_or_recent_nodes if inner_context.active_or_recent_nodes is defined else (inner_context.nodes_summary if inner_context.nodes_summary is defined else none) %}{% if compact_nodes is not none %}{% set total_node_count = inner_context.counts.total_nodes if (inner_context.counts is defined and inner_context.counts.total_nodes is defined) else (compact_nodes | length) %}{% set wd_reports = inner_context.recent_watchdog_reports if inner_context.recent_watchdog_reports is defined else (inner_context.watchdog_report_paths | default([])) %}
+Inner compact summary (`O(1)`, inspect full files/DB directly on disk):
 - Paths: `session_directory={{ inner_context.session_directory | default("") }}`, `database_path={{ inner_context.database_path | default("") }}`, `shared_directory={{ inner_context.shared_directory | default("") }}`, `operator_intent_path={{ inner_context.operator_intent_path | default(none) }}`, `disk_free_gib={{ inner_context.disk_free_gib | default(none) }}`
-- Counts & usage: `total_nodes={{ inner_context.nodes_summary | length }}`, `stateful_role_resets={{ (inner_context.stateful_role_resets | default({})) | tojson }}`, `usage={{ (inner_context.usage | default({})) | tojson }}`
-- Recent nodes (last 12): `{{ inner_context.nodes_summary[-12:] | tojson }}`
-- Recent transcripts (last 8) & Watchdog reports (last 5): `transcripts={{ (inner_context.all_transcript_paths | default([]))[-8:] | tojson }}`, `watchdog_reports={{ (inner_context.watchdog_report_paths | default([]))[-5:] | tojson }}`
+- Counts & usage: `total_nodes={{ total_node_count }}`, `planned_context_rotations={{ (inner_context.planned_context_rotations | default({})) | tojson }}`, `stateful_role_resets={{ (inner_context.stateful_role_resets | default({})) | tojson }}`, `usage={{ (inner_context.usage | default({})) | tojson }}`
+- Active or recent nodes: `{{ compact_nodes[-12:] | tojson }}`
+- Recent transcripts & Watchdog reports: `transcripts={{ (inner_context.all_transcript_paths | default([]))[-8:] | tojson }}`, `watchdog_reports={{ wd_reports[-5:] | tojson }}`
 {% else %}
-Inner session compact summary (`O(1)`): `{{ inner_context | tojson }}`
+Inner compact summary (`O(1)`): `{{ inner_context | tojson }}`
 {% endif %}{% endif %}
 
-Zero-poisoning Pass-2 rules (`Supervisor`'s narrative summaries are deliberately withheld):
-1. Open raw inner `all_transcript_paths` (including `subworkflows/` transcripts), `lineage.sqlite3`, `stateful_role_resets`, `usage`, `disk_free_gib`, `shared/` scripts, inner workspaces/patches, and raw `artifacts/` directly (`inspected_inner_records`, never derived reports alone).
-2. Verify 100% `#0` workload or deliverable parity without timeout truncation or leakage (`evaluation_workload_parity_verified`; leave `true` for a cold-start `#0` workflow before an inner run has executed).
-3. Verify real frontier, deliverable, or behavioral progress rather than busy-slot micro-tweaks, unmerged `mature` leaders, abandoned fixable failures, `stateful_role_resets > 0`, or resource/disk leaks (`substantive_velocity_and_synthesis_verified`), listing any concrete defects in `evidence_and_dynamics_defects`.
-4. Submit your final verdict via `{{ tool }}(approved=..., reason=..., ...)`: approve (`approved=true`) only when Pass 1 and Pass 2 both passed with zero defects; otherwise set `approved=false` with actionable rework instructions for `Supervisor`.
+Zero-poisoning Pass-2 rules (`Supervisor` narratives are withheld):
+1. Open raw inner `all_transcript_paths` (including `subworkflows/`), `lineage.sqlite3`, `runtime/active_workflow.json` (and `workflow_archive/history.jsonl` switch timestamps), `stateful_role_resets`, `usage`, `disk_free_gib`, `shared/` harnesses, and raw `artifacts/` directly (`inspected_inner_records`, never derived reports alone).
+2. Verify 100% `#0` workload or deliverable parity without truncation (`evaluation_workload_parity_verified`; leave `true` for a cold-start `#0` before an inner run executes).
+3. Verify independently validated net frontier, deliverable, or behavioral progress attributable to nodes running on the candidate workflow after switch adoption (never misattributing pre-switch `--reference` inheritance or legacy-slot completions) and reduced compute waste (rather than unverified inner dev-split fluctuations, zero-sample switches, role starvation with `Experimenter` at 0 turns, unmerged `mature` leaves, or unexpected stateful worker resets in `stateful_role_resets`; per-review blind `Checker` resets, context-watermark rotations, and causal `Watchdog` accountability/replacement resets are intentional and not defects) in `substantive_velocity_and_synthesis_verified`, listing defects in `evidence_and_dynamics_defects`.
+4. Submit `{{ tool | default(step_tool) }}(approved=..., rejection_kind=..., reason=...)`: approve (`approved=true`) only when Pass 1 and Pass 2 both passed with zero defects and (on `is_finish=true`) every requirement in `{{ task_file }}` and `operator_intent.md` is genuinely delivered without silent scope shrinkage or "future work" deferrals; when `approved=false`, set `rejection_kind='premise_or_bloat'` if the candidate chose the wrong causal direction, dropped required charter scope, bloated lines/files/prompts, or stacked shims (triggering hard branch/switch reset and clean conversation rotation), or `rejection_kind='local_defect'` for narrow in-place fixes on a sound minimal diff.

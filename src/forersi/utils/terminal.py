@@ -35,6 +35,7 @@ __all__ = [
     "terminal_command",
     "terminal_executable",
     "terminal_session_snapshot",
+    "terminal_socket_path",
 ]
 
 MAX_IDLE_RPC_CONNECTIONS = 8
@@ -308,7 +309,7 @@ async def ensure_terminal_pane(
     workspace_id: str | None = None,
     command: Sequence[str] = (),
     tokens: Mapping[str, str] | None = None,
-    environment: Mapping[str, str] | None = None,
+    environment: Mapping[str, str | None] | None = None,
     dormant: bool = False,
     dormant_text: str | None = None,
 ) -> PaneLocation:
@@ -326,8 +327,18 @@ async def ensure_terminal_pane(
     }
     if workspace_id is not None:
         rpc_params["workspace_id"] = workspace_id
-    if environment:
-        rpc_params["env"] = {name: value for name, value in sorted(environment.items())}
+    set_env = (
+        {name: value for name, value in sorted(environment.items()) if value is not None}
+        if environment
+        else {}
+    )
+    unset_env = (
+        sorted(name for name, value in environment.items() if value is None) if environment else []
+    )
+    if set_env:
+        rpc_params["env"] = set_env
+    if unset_env:
+        rpc_params["unset_env"] = unset_env
     if command:
         rpc_params["argv"] = list(command)
     if dormant:
@@ -357,9 +368,10 @@ async def ensure_terminal_pane(
             # Clamp CLI argv fallback below Windows CreateProcess 32 KiB cap on whole-line boundaries.
             clipped = clip_dormant_text_for_argv(dormant_text, ARGV_DORMANT_TEXT_CHAR_CAP)
             arguments.extend(["--dormant-text", clipped])
-        if environment:
-            for name, value in sorted(environment.items()):
-                arguments.extend(["--env", f"{name}={value}"])
+        for name, value in set_env.items():
+            arguments.extend(["--env", f"{name}={value}"])
+        for name in unset_env:
+            arguments.extend(["--unset-env", name])
         if command:
             arguments.extend(["--", *command])
         result = await run_terminal(arguments, terminal_session_name, capture_output=True)
@@ -423,6 +435,11 @@ def terminal_executable() -> Path:
     )
 
 
+def terminal_socket_path(session: str) -> Path:
+    """Return the local JSON control socket path (`herdr.sock`) for `session`."""
+    return user_state_dir() / "sessions" / session / "herdr.sock"
+
+
 async def close_terminal_rpc_session(session: str) -> None:
     """Close and evict any pooled persistent RPC sockets cached for `session`."""
     loop = asyncio.get_running_loop()
@@ -465,11 +482,6 @@ def clip_dormant_text_for_argv(
         used_chars += addition
     selected_tail.reverse()
     return "\n".join([*header_lines, *selected_tail]) + "\n"
-
-
-def terminal_socket_path(session: str) -> Path:
-    """Return the local JSON control socket path (`herdr.sock`) for `session`."""
-    return user_state_dir() / "sessions" / session / "herdr.sock"
 
 
 async def open_keepalive_rpc_connection(socket_path: Path) -> TerminalRpcConnection:

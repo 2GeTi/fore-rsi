@@ -13,13 +13,13 @@ Resolves API-equivalent USD rates across four priority tiers:
 from __future__ import annotations
 
 import json
-import os
 import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from forersi.agent_runtimes.account_profiles import resolve_profile_config_dir
 from forersi.agent_runtimes.context_window import normalize_model_slug
 from forersi.config import user_pricing_path
 
@@ -195,11 +195,7 @@ def load_pricing_overrides() -> dict[str, ModelPricing]:
 
 def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
     """Read model pricing from local Pi `models.json` and `models-store.json` if present (mtime-cached)."""
-    pi_dir = (
-        Path(override).expanduser()
-        if (override := os.environ.get("PI_CODING_AGENT_DIR"))
-        else Path.home() / ".pi" / "agent"
-    )
+    pi_dir = resolve_profile_config_dir("pi")
     merged: dict[str, ModelPricing] = {}
     # Load `models-store.json` first so explicit user overrides in `models.json` take precedence.
     for filename in ("models-store.json", "models.json"):
@@ -251,6 +247,36 @@ def load_pi_catalog_pricing() -> dict[str, ModelPricing]:
     return merged
 
 
+def pricing_slug_candidates(model: str) -> tuple[str, ...]:
+    """Return normalized slug candidates for `model`, including effort-stripped and CLI aliases."""
+    base = normalize_model_slug(model)
+    if not base:
+        return ()
+    stripped = EFFORT_SUFFIX_RE.sub("", base)
+    ordered: list[str] = [base]
+    if stripped and stripped != base:
+        ordered.append(stripped)
+    if alias := SHORTHAND_MODEL_ALIASES.get(stripped or base):
+        ordered.append(alias)
+    return tuple(dict.fromkeys(ordered))
+
+
+def int_field(mapping: Mapping[str, object], key: str, default: int = 0) -> int:
+    """Read an integer value from `mapping[key]`, returning `default` on missing or boolean types."""
+    val = mapping.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    return int(val)
+
+
+def float_field(mapping: Mapping[str, object], key: str, default: float = 0.0) -> float:
+    """Read a float value from `mapping[key]`, returning `default` on missing or boolean types."""
+    val = mapping.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return default
+    return float(val)
+
+
 def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
     """Parse a TOML or Pi JSON pricing mapping into `ModelPricing`, or `None` if missing input/output."""
     if not isinstance(entry.get("input"), (int, float)) or not isinstance(
@@ -291,36 +317,6 @@ def parse_pricing_entry(entry: Mapping[str, object]) -> ModelPricing | None:
         cache_write=cache_write,
         tiers=tuple(tiers),
     )
-
-
-def pricing_slug_candidates(model: str) -> tuple[str, ...]:
-    """Return normalized slug candidates for `model`, including effort-stripped and CLI aliases."""
-    base = normalize_model_slug(model)
-    if not base:
-        return ()
-    stripped = EFFORT_SUFFIX_RE.sub("", base)
-    ordered: list[str] = [base]
-    if stripped and stripped != base:
-        ordered.append(stripped)
-    if alias := SHORTHAND_MODEL_ALIASES.get(stripped or base):
-        ordered.append(alias)
-    return tuple(dict.fromkeys(ordered))
-
-
-def int_field(mapping: Mapping[str, object], key: str, default: int = 0) -> int:
-    """Read an integer value from `mapping[key]`, returning `default` on missing or boolean types."""
-    val = mapping.get(key)
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return default
-    return int(val)
-
-
-def float_field(mapping: Mapping[str, object], key: str, default: float = 0.0) -> float:
-    """Read a float value from `mapping[key]`, returning `default` on missing or boolean types."""
-    val = mapping.get(key)
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return default
-    return float(val)
 
 
 # ------------------------------------------------------------------

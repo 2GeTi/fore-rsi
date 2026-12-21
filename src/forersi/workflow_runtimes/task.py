@@ -38,18 +38,24 @@ from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.workflow_runtimes.agent_scheduler import AgentAllocation
 from forersi.workflow_runtimes.task_state import (
+    REFERENCE_LANDMARKS_FILENAME,
     TASK_DIR_NAME,
     TASK_ELAPSED_FILENAME,
     TASK_STOP_FILENAME,
     HarnessBudgetSpec,
+    MetricDirection,
+    ReferenceLandmark,
+    ReferenceLandmarkKind,
     TaskBudgets,
     TaskStop,
     compute_cost_budget_remaining,
     merge_harness_budget_spec,
     normalize_budget_harness_key,
     parse_task_budgets,
+    read_reference_landmarks,
     read_task_budgets,
     read_task_stop,
+    write_discovered_landmarks,
 )
 from forersi.workflow_runtimes.types import RequiredText
 
@@ -59,6 +65,7 @@ if TYPE_CHECKING:
 DEFAULT_WATCHDOG_INTERVAL_SECONDS = 1800
 
 __all__ = [
+    "REFERENCE_LANDMARKS_FILENAME",
     "TASK_DIR_NAME",
     "TASK_ELAPSED_FILENAME",
     "TASK_STOP_FILENAME",
@@ -66,7 +73,10 @@ __all__ = [
     "ExperimentResources",
     "HarnessBudget",
     "HarnessBudgetSpec",
+    "MetricDirection",
     "ReferenceBenchmark",
+    "ReferenceLandmark",
+    "ReferenceLandmarkKind",
     "Resource",
     "Task",
     "TaskBudgets",
@@ -77,8 +87,10 @@ __all__ = [
     "check_team_backends_ready",
     "find_unpriced_budget_models",
     "parse_task_budgets",
+    "read_reference_landmarks",
     "read_task_budgets",
     "read_task_stop",
+    "write_discovered_landmarks",
 ]
 
 
@@ -241,12 +253,13 @@ class AgentTeam(BaseModel):
 
 
 class ReferenceBenchmark(BaseModel):
-    """External reference system, competing baseline, or leaderboard landmark for chart comparison."""
+    """External reference system, competing baseline, leaderboard target, or theoretical bound."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     condition: RequiredText = Field(
-        description="Evaluation condition matching `ExperimentMetricResult.condition` (e.g., 'kaggle_full', 'c16')."
+        default="default",
+        description="Evaluation condition matching `ExperimentMetricResult.condition` (e.g., 'kaggle_full', 'c16').",
     )
     metric: RequiredText = Field(
         description="Metric name matching `ExperimentMetricResult.metric` (e.g., 'overall_score', 'throughput')."
@@ -256,6 +269,30 @@ class ReferenceBenchmark(BaseModel):
     )
     value: FiniteFloat = Field(
         description="Published or measured external reference value in the same unit as `#0` (never a stop cap)."
+    )
+    unit: str = Field(
+        default="",
+        description="Optional measurement unit matching `ExperimentMetricResult.unit`.",
+    )
+    direction: MetricDirection | None = Field(
+        default=None,
+        description="Optional optimization direction ('higher' or 'lower') when known.",
+    )
+    kind: ReferenceLandmarkKind = Field(
+        default="leaderboard_target",
+        description=(
+            "Reference anchor tier: 'oss_floor' (reproducible or adaptable open-source baseline), "
+            "'official_reference' (official starter or golden reference), 'leaderboard_target' "
+            "(external record, SOTA, or delivery target), or 'theoretical_bound' (physical/math bound)."
+        ),
+    )
+    source_ref: str = Field(
+        default="",
+        description="Optional primary source path, cloned repo directory (e.g. 'cache/repos/...'), or citation.",
+    )
+    reproducible_in_env: bool | None = Field(
+        default=None,
+        description="Whether this anchor is directly reproducible or adaptable in the current session environment.",
     )
 
 
@@ -654,13 +691,6 @@ class Task:
     def current_task(self) -> TaskRevision | None:
         """Return the latest accepted `TaskRevision`, or `None` before the first submission."""
         return self.task_revisions[-1] if self.task_revisions else None
-
-    @property
-    def current_revision_file(self) -> Path:
-        """Return the resolved path of the latest `runtime/task/revision_<N>.json` for agent prompts."""
-        revision = self.current_task
-        assert revision is not None  # Team prompts are rendered only after revision 1 is published.
-        return revision.revision_file_path.resolve()
 
     @property
     def deadline(self) -> float | None:

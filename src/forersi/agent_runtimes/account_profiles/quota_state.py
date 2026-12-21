@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""Deterministic quota-reset parsing and mtime-cached per-profile exhaustion ledger (`0o600`).
+
+Stores only primary deterministic `resets_at` timestamps parsed from provider error text or queried
+from `quota_monitor`; never invents heuristic cooldown timers when a provider reports no reset time.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from collections.abc import Mapping
+from contextlib import suppress
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from forersi.config import user_state_dir
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.task_state import normalize_budget_harness_key
+
+__all__ = [
+    "QUOTA_RESET_ETA_RE",
+    "clear_profile_quota_exhaustion",
+    "compact_reset_eta",
+    "extract_quota_reset_hint",
+    "extract_quota_reset_timestamp",
+    "format_compact_eta_seconds",
+    "is_profile_model_exhausted",
+    "merge_exhausted_models",
+    "models_match_quota_key",
+    "parse_reset_eta_seconds",
+    "profile_exhausted_models",
+    "record_profile_quota_exhausted",
+]
+
+PROFILE_QUOTA_STATE_FILENAME = "quota_state.json"
+WILD_MODEL_KEY = "*"
+ETA_UNIT = r"(?:days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])"
+QUOTA_RESET_ETA_RE = re.compile(
+    rf"(?:resets?\s+in|try\s+again\s+in|retry\s+(?:after|in))\s+(\d+\s*{ETA_UNIT}(?:[\s,]*\d+\s*{ETA_UNIT})*)",
+    flags=re.IGNORECASE,
+)
+ETA_CHUNK_RE = re.compile(rf"(\d+)\s*({ETA_UNIT})", flags=re.IGNORECASE)
+QUOTA_RESET_ISO_RE = re.compile(
+    r"resets?\s+(?:at|on)\s+(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+    flags=re.IGNORECASE,
+)
+QUOTA_RESET_CLOCK_RE = re.compile(
+    r"resets?\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(?(utc|gmt)\)?)?",
+    flags=re.IGNORECASE,
+)
+UNIT_SECONDS: dict[str, float] = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
+QUOTA_STATE_CACHE: dict[Path, tuple[int, int, dict[str, object]]] = {}
+
+
+def parse_reset_eta_seconds(raw_eta: str) -> float | None:
+    """Parse multi-day or sub-day duration strings (`2d 4h`, `1h47m39s`, `45m`, `30s`) into seconds."""
+    matches = ETA_CHUNK_RE.findall(raw_eta.lower())
+    total = sum(int(amount) * UNIT_SECONDS[unit[0]] for amount, unit in matches)
+    return total if matches and total > 0.0 else None
+
+
+def compact_reset_eta(raw_eta: str) -> str:
+    """Normalize and trim trailing fine units from long countdowns (`2 days 4 hours 15m` -> `2d4h`)."""
+    seconds = parse_reset_eta_seconds(raw_eta)
+    return format_compact_eta_seconds(seconds) if seconds is not None else "".join(raw_eta.split())
+
+
+def format_compact_eta_seconds(seconds: float) -> str:
+    """Format remaining positive countdown seconds into compact labels (`6d3h`, `1h47m`, `12m`, `30s`)."""
+    total = max(1, round(seconds))
+    if total >= 86400:
+        days, remainder = divmod(total, 86400)
+        return f"{days}d{remainder // 3600}h" if remainder >= 3600 else f"{days}d"
+    if total >= 3600:
+        hours, remainder = divmod(total, 3600)
+        return f"{hours}h{remainder // 60}m" if remainder >= 60 else f"{hours}h"
+    return f"{total // 60}m" if total >= 60 else f"{total}s"
+
+
+def extract_quota_reset_timestamp(reason: str, *, now: float | None = None) -> float | None:
+    """Extract a deterministic future Unix epoch timestamp from `reason`, or `None` when absent."""
+    if not reason:
+        return None
+    base_now = time.time() if now is None else now
+    if (eta_match := QUOTA_RESET_ETA_RE.search(reason)) and (
+        delta := parse_reset_eta_seconds(eta_match.group(1))
+    ) is not None:
+        return base_now + delta
+    if iso_match := QUOTA_RESET_ISO_RE.search(reason):
+        raw_iso = iso_match.group(1).strip()
+        raw_iso = f"{raw_iso[:-1]}+00:00" if raw_iso.endswith(("Z", "z")) else raw_iso
+        with suppress(ValueError, OSError, OverflowError):
+            parsed = datetime.fromisoformat(raw_iso)
+            if (epoch := (parsed if parsed.tzinfo else parsed.astimezone()).timestamp()) > base_now:
+                return epoch
+    if clock_match := QUOTA_RESET_CLOCK_RE.search(reason):
+        hour_raw, minute_raw, meridiem_raw, zone_raw = clock_match.groups()
+        if minute_raw is not None or meridiem_raw is not None:
+            hour, minute = int(hour_raw), int(minute_raw or "0")
+            meridiem = (meridiem_raw or "").lower()
+            if meridiem in ("am", "pm"):
+                if not (1 <= hour <= 12 and 0 <= minute < 60):
+                    return None
+                hour = (0 if hour == 12 else hour) + (12 if meridiem == "pm" else 0)
+            elif not (0 <= hour < 24 and 0 <= minute < 60):
+                return None
+            timezone_info = (
+                UTC
+                if (zone_raw or "").lower() in ("utc", "gmt")
+                else datetime.now().astimezone().tzinfo
+            )
+            scheduled = datetime.fromtimestamp(base_now, tz=timezone_info).replace(
+                hour=hour, minute=minute, second=0, microsecond=0
+            )
+            if scheduled.timestamp() <= base_now:
+                scheduled += timedelta(days=1)
+            return scheduled.timestamp()
+    return None
+
+
+def extract_quota_reset_hint(reason: str, *, now: float | None = None) -> str | None:
+    """Return a concise human reset hint (`1h47m`) when `reason` carries an explicit reset time."""
+    base_now = time.time() if now is None else now
+    epoch = extract_quota_reset_timestamp(reason, now=base_now)
+    return format_compact_eta_seconds(epoch - base_now) if epoch and epoch > base_now else None
+
+
+def models_match_quota_key(configured_model: str | None, recorded_key: str) -> bool:
+    """Return whether `recorded_key` blocks `configured_model` (`*` blocks all; `None` matches only `*`)."""
+    recorded_normalized = normalize_quota_model_key(recorded_key)
+    configured_normalized = normalize_quota_model_key(configured_model)
+    return (
+        recorded_normalized == WILD_MODEL_KEY
+        or configured_normalized == recorded_normalized
+        or (
+            configured_normalized != WILD_MODEL_KEY
+            and (
+                configured_normalized.endswith(f"/{recorded_normalized}")
+                or recorded_normalized.endswith(f"/{configured_normalized}")
+            )
+        )
+    )
+
+
+def record_profile_quota_exhausted(
+    harness_key: str,
+    profile_id: str,
+    *,
+    model: str | None,
+    reason: str,
+    resets_at: float | None,
+    now: float | None = None,
+) -> float | None:
+    """Record exhaustion for `(harness_key, profile_id, model)` with deterministic `resets_at` or `None`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    base_now = time.time() if now is None else now
+    state, _ = load_pruned_quota_state(normalized, now=base_now)
+    bucket = state.setdefault(profile_id.strip() or "default", {})
+    model_key = normalize_quota_model_key(model)
+    prior_reset = (bucket.get(model_key) or {}).get("resets_at")
+    valid_reset = valid_epoch(resets_at, after=base_now) or valid_epoch(prior_reset, after=base_now)
+    bucket[model_key] = {
+        "exhausted_at": base_now,
+        "resets_at": valid_reset,
+        "reason": reason.strip()[:500],
+    }
+    persist_quota_state(normalized, state)
+    return valid_reset
+
+
+def clear_profile_quota_exhaustion(
+    harness_key: str,
+    profile_id: str,
+    *,
+    model: str | None = None,
+    only_unknown_reset: bool = False,
+    only_expired_reset: bool = False,
+    max_exhausted_at: float | None = None,
+    now: float | None = None,
+) -> None:
+    """Clear recorded exhaustion on `(harness_key, profile_id)` (all models or matching `model`)."""
+    normalized = normalize_budget_harness_key(harness_key)
+    clean_profile = profile_id.strip() or "default"
+    base_now = time.time() if now is None else now
+    state, mutated = load_pruned_quota_state(normalized, now=base_now)
+    if bucket := state.get(clean_profile):
+        for key in list(bucket):
+            raw_reset = bucket[key].get("resets_at")
+            exhausted_epoch = valid_epoch(bucket[key].get("exhausted_at"))
+            if (
+                (model is not None and not models_match_quota_key(model, key))
+                or (only_unknown_reset and raw_reset is not None)
+                or (
+                    only_expired_reset
+                    and (raw_reset is None or valid_epoch(raw_reset, after=base_now) is not None)
+                )
+                or (
+                    max_exhausted_at is not None
+                    and (
+                        (exhausted_epoch is not None and exhausted_epoch > max_exhausted_at)
+                        or (
+                            raw_reset is not None and valid_epoch(raw_reset, after=base_now) is None
+                        )
+                    )
+                )
+            ):
+                continue
+            bucket.pop(key, None)
+            mutated = True
+        if not bucket:
+            state.pop(clean_profile, None)
+            mutated = True
+    if mutated:
+        persist_quota_state(normalized, state)
+
+
+def profile_exhausted_models(
+    harness_key: str, profile_id: str, *, now: float | None = None
+) -> tuple[tuple[str, float | None], ...]:
+    """Return active `(model_key, resets_at)` entries (`resets_at is None` or `> now`) for `profile_id`."""
+    normalized = normalize_budget_harness_key(harness_key)
+    base_now = time.time() if now is None else now
+    state, mutated = load_pruned_quota_state(normalized, now=base_now)
+    if mutated:
+        persist_quota_state(normalized, state)
+    bucket = state.get(profile_id.strip() or "default", {})
+    return tuple(
+        (key, None if raw_reset is None else reset_epoch)
+        for key in sorted(bucket)
+        if (raw_reset := bucket[key].get("resets_at")) is None
+        or (reset_epoch := valid_epoch(raw_reset, after=base_now)) is not None
+    )
+
+
+def merge_exhausted_models(
+    *groups: tuple[tuple[str, float | None], ...],
+) -> tuple[tuple[str, float | None], ...]:
+    """Merge active `(model_key, resets_at)` tuples across same-fingerprint profiles."""
+    merged: dict[str, float | None] = {}
+    for group in groups:
+        for key, reset in group:
+            if key in merged:
+                prior = merged[key]
+                merged[key] = None if prior is None or reset is None else max(prior, reset)
+            else:
+                merged[key] = reset
+    return tuple((key, merged[key]) for key in sorted(merged))
+
+
+def is_profile_model_exhausted(
+    harness_key: str, profile_id: str, model: str | None, *, now: float | None = None
+) -> bool:
+    """Return whether `(harness_key, profile_id)` currently has an unexpired exhaustion blocking `model`."""
+    return any(
+        models_match_quota_key(model, key)
+        for key, _ in profile_exhausted_models(harness_key, profile_id, now=now)
+    )
+
+
+def read_raw_quota_file(normalized_harness: str) -> dict[str, object]:
+    """Read `quota_state.json` in `<0.05ms` via `(st_mtime_ns, st_size)` cache."""
+    path = quota_state_path(normalized_harness)
+    try:
+        file_stat = path.stat()
+    except OSError:
+        QUOTA_STATE_CACHE.pop(path, None)
+        return {}
+    signature = (file_stat.st_mtime_ns, file_stat.st_size)
+    if (cached := QUOTA_STATE_CACHE.get(path)) and cached[:2] == signature:
+        return cached[2]
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        if isinstance(parsed := json.loads(path.read_text(encoding="utf-8")), dict):
+            QUOTA_STATE_CACHE[path] = (*signature, parsed)
+            return parsed
+    return {}
+
+
+def load_pruned_quota_state(
+    normalized_harness: str, *, now: float
+) -> tuple[dict[str, dict[str, dict[str, object]]], bool]:
+    """Load `quota_state.json`, garbage-collecting entries expired for over 24 hours."""
+    profiles = read_raw_quota_file(normalized_harness).get("profiles")
+    if not isinstance(profiles, Mapping):
+        return {}, False
+    cleaned: dict[str, dict[str, dict[str, object]]] = {}
+    mutated = False
+    for profile_id, bucket in profiles.items():
+        if not isinstance(profile_id, str) or not isinstance(bucket, Mapping):
+            mutated = True
+            continue
+        kept = {
+            model_key: dict(entry)
+            for model_key, entry in bucket.items()
+            if isinstance(model_key, str)
+            and isinstance(entry, Mapping)
+            and not (
+                (reset_epoch := valid_epoch(entry.get("resets_at"), after=-1.0)) is not None
+                and reset_epoch + 86400.0 <= now
+            )
+        }
+        if len(kept) != len(bucket):
+            mutated = True
+        if kept:
+            cleaned[profile_id] = kept
+    return cleaned, mutated
+
+
+def persist_quota_state(
+    normalized_harness: str,
+    profiles_map: Mapping[str, Mapping[str, Mapping[str, object]]],
+) -> None:
+    """Persist `profiles_map` atomically (`0o600`) or unlink `quota_state.json` when empty."""
+    path = quota_state_path(normalized_harness)
+    QUOTA_STATE_CACHE.pop(path, None)
+    with suppress(OSError):
+        if not profiles_map:
+            path.unlink(missing_ok=True)
+            return
+        payload: dict[str, object] = {
+            "profiles": {pid: dict(bucket) for pid, bucket in profiles_map.items()}
+        }
+        write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        file_stat = path.stat()
+        QUOTA_STATE_CACHE[path] = (file_stat.st_mtime_ns, file_stat.st_size, payload)
+
+
+def valid_epoch(value: object, *, after: float = 0.0) -> float | None:
+    """Return finite `float(value)` when strictly greater than `after`, else `None`."""
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        numeric = float(value)
+        if math.isfinite(numeric) and numeric > after:
+            return numeric
+    return None
+
+
+def normalize_quota_model_key(model: str | None) -> str:
+    """Normalize a model name into a comparable key, stripping `[1m]` suffixes."""
+    return (model or "").strip().lower().removesuffix("[1m]").strip() or WILD_MODEL_KEY
+
+
+def quota_state_path(harness_key: str) -> Path:
+    """Return `<user_state_dir>/account_profiles/<harness>/quota_state.json`."""
+    return (
+        user_state_dir()
+        / "account_profiles"
+        / normalize_budget_harness_key(harness_key)
+        / PROFILE_QUOTA_STATE_FILENAME
+    )

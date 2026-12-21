@@ -1,0 +1,33 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+-->
+
+# `sidecar-watchdog`
+
+`SidecarWatchdogWorkflow` (`--workflow sidecar-watchdog`) is ForeRSI's anomaly-triggered oversight circuit breaker for live or saved sessions. During healthy runs, `Watchdog` sleeps at zero idle tokens and wakes on foundation file commits, hard in-flight anomalies, node settlements, or adaptive check-in horizons to catch wrong-direction work, hollow smoke probes, surface-only patchwork, and corrupted measurements early.
+
+Parent workflows (`task-default`, `task-inference`, `rsi-default`, `forersi-maintain`) attach `sidecar-watchdog` automatically under `<session>/subworkflows/sidecar-watchdog/` whenever `Watchdog` quota is allocated. Run `--workflow sidecar-watchdog` standalone with `--reference` to inspect or repair any live or saved session externally.
+
+## Launch and embedding
+
+Inspect a live or saved session externally:
+
+```bash
+forersi --session watchdog-forensics \
+  --workflow sidecar-watchdog \
+  --reference sglang-round1
+```
+
+When attached in-process, `sidecar-watchdog` inherits the parent's `Watchdog` role quota, prompt overlays, and exhaustion state automatically. `Watchdog` keeps one continuous KV-cached conversation across wakeups and rotates only on causal missed-interception resets, outer replacements, or context-watermark handoffs.
+
+## Inputs, visibility, and actions
+
+- Inputs: Target session directory (attached parent or `--reference`), `shared/operator_intent.md`, `explorations/lineage.sqlite3`, candidate workspaces, `shared/` harnesses, raw `artifacts/`, and agent transcripts.
+- Hierarchical layer visibility: Inside a single-layer task session (`task-default`, `task-inference`, `forersi-maintain`), `Watchdog` oversees task workers and cross-checks `Checker`-approved `mature` nodes against full source modules and raw `artifacts/` without seeing any outer Workflow layer. Inside `rsi-default`, an outer `Watchdog` oversees both the outer `Supervisor`/`Checker` and the managed inner task session.
+- Outputs and interventions: Published audit reports under `watchdog/` (`published.json`), objective `preempt_and_steer` factual updates to healthy in-flight roles, `<1s` `kick_and_respawn` clean Turn-1 handoff resets for drifted slots, and pool repairs (`invalidate_node_ids`, `demote_mature_node_ids`, or `role_quotas` rebalancing).
+
+## Operating boundaries
+
+- Oversight without ghostwriting: `Watchdog` never modifies workflow `.py`/`.j2` source files, never writes `shared/` runbooks or `knowledge_base/` articles, and never prescribes line-by-line code patch recipes inside steer or kick briefings.
+- Causal accountability: If `Watchdog` passes a flawed node via `observe` that `Checker` subsequently rejects on `premise_or_bloat`, the host triggers a causal accountability reset so a fresh zero-corruption `Watchdog` takes over.

@@ -9,7 +9,7 @@ Routing incoming requests to the replica with the fewest active requests ignores
 
 ## Motivation
 
-Traditional microservice load balancers rely on "least active requests" or round-robin selection under the assumption that individual requests perform comparable work. In large language model serving, however, a replica holding three uncached 16,384-token document prompts faces far more prefill computation than a replica holding ten 128-token chat turns—and a third replica with five queued requests might still finish earliest if it already holds a 95% prefix-cache hit for the new arrival. Request-count routing routinely sends short interactive queries behind multi-second prefill walls.
+Traditional microservice load balancers rely on "least active requests" or round-robin selection under the assumption that individual requests perform comparable work. In large language model serving, however, a replica holding three uncached 16,384-token document prompts faces far more prefill computation than a replica holding ten 128-token chat turns, and a third replica with five queued requests might still finish earliest if it already holds a 95% prefix-cache hit for the new arrival. Request-count routing routinely sends short interactive queries behind multi-second prefill walls.
 
 Periodic metrics scraping introduces a second failure mode even when token counts are tracked. If replicas publish queue telemetry every 500 ms to 2 seconds, any replica reporting zero queued tokens looks completely free for the entire interval, causing a concurrent traffic burst to dump dozens of heavy requests onto that single GPU before its next heartbeat arrives. Eliminating both length blindness and herd pileups requires predicting token-calibrated wait-plus-service time and recording newly dispatched work inside the router at the exact instant of selection.
 
@@ -39,7 +39,7 @@ A complete reservation-backed predictive routing pass follows five steps:
 4. Atomically record the winning worker's incremental token reservation in the gateway ledger before any concurrent routing thread reads worker load.
 5. Clear the temporary dispatch delta once a newer engine observation includes the request, and release full in-flight accounting on stream completion, upstream error, or client cancellation.
 
-Pay close attention to partial-data and training-label edge cases during calibration: in the cited `llm-d` scorer, an endpoint with partially missing predictions can remain in the nonnegative bucket with zero headroom (behaving differently from the all-missing fallback), and training data collected from non-streaming requests records end-of-sequence (EOS) total latency under the TTFT label with TPOT neutralized—mixing non-streaming and streaming labels corrupts first-token predictions.
+Pay close attention to partial-data and training-label edge cases during calibration: in the cited `llm-d` scorer, an endpoint with partially missing predictions can remain in the nonnegative bucket with zero headroom (behaving differently from the all-missing fallback), and training data collected from non-streaming requests records end-of-sequence (EOS) total latency under the TTFT label with TPOT neutralized, mixing non-streaming and streaming labels corrupts first-token predictions.
 
 ## Results and Boundaries
 

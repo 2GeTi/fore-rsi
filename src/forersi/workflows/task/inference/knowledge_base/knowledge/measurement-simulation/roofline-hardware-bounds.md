@@ -39,7 +39,7 @@ Rank candidate kernel optimizations by comparing actual measured operator latenc
 ## Results and Boundaries
 
 - Measured outcome: Empirical GPU Roofline calibration (as standardized in NERSC's HBM and Tensor Core Roofline methodology) consistently predicts within 10–15% which inference operators have multi-fold fusion or quantization headroom versus which kernels already achieve 80–90% of achievable HBM/Tensor Core silicon ceilings and cannot be accelerated further without changing algorithmic byte or FLOP counts.
-- Trade-offs and boundaries: Single-stage Roofline floors apply strictly to device kernels, fused subgraphs, KV/state HBM traffic, and collective transfers sitting on the exposed execution path. They do not model asynchronous multi-stream overlap (pair with [causal critical-path reconstruction](latency-critical-paths.md)), open-loop arrival queueing, chunked-prefill head-of-line blocking, cache eviction hit rates, or stochastic speculative acceptance probabilities—combine Roofline step-cost bounds with queueing or probabilistic models whenever an optimization spans both kernel execution and scheduler policy.
+- Trade-offs and boundaries: Single-stage Roofline floors apply strictly to device kernels, fused subgraphs, KV/state HBM traffic, and collective transfers sitting on the exposed execution path. They do not model asynchronous multi-stream overlap (pair with [causal critical-path reconstruction](latency-critical-paths.md)), open-loop arrival queueing, chunked-prefill head-of-line blocking, cache eviction hit rates, or stochastic speculative acceptance probabilities, combine Roofline step-cost bounds with queueing or probabilistic models whenever an optimization spans both kernel execution and scheduler policy.
 
 ## References
 

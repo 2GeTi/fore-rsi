@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,13 +32,19 @@ from uuid import uuid4
 from loguru import logger
 
 from forersi.config import WorkflowConfig
-from forersi.reporting import BASELINE_ID
-from forersi.utils.paths import remove_directory_tree, replace_path, write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.utils.paths import (
+    remove_directory_tree,
+    replace_path,
+    write_private_bytes,
+    write_private_text,
+)
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.workspace_provisioning import (
     acquire_git_worktree_lock,
+    clean_git_subprocess_env,
     compute_workspace_fingerprint,
     has_nested_git_marker,
+    init_standalone_git_from_fetch,
     inside_directory,
     is_git_working_tree_dirty,
     is_ignored_fingerprint_rel_path,
@@ -46,6 +52,7 @@ from forersi.workflow_runtimes.workspace_provisioning import (
     prune_git_common_dir,
     resolve_git_common_dir,
     resolve_git_head,
+    run_git,
     safe_checkout_entry,
     same_directory,
 )
@@ -54,24 +61,20 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 
 __all__ = [
-    "GIT_LINEAGE_DIR_NAME",
-    "LINEAGE_BUNDLE_FILENAME",
-    "MAX_SNAPSHOT_UNTRACKED_FILE_BYTES",
-    "SESSION_NAMESPACE_FILENAME",
-    "SNAPSHOT_CACHE_FILENAME",
     "NodeSnapshotRef",
     "acquire_session_lineage_lock",
     "cleanup_deleted_session_git_refs",
     "clone_git_workspace_from_bundle",
+    "collect_existing_checkouts",
     "commit_workspace_snapshot_ref",
     "compute_refs_digest",
     "ensure_session_snapshot_namespace",
     "extract_namespace_from_snapshot_ref",
     "fetch_git_snapshot_bundle_refs",
     "hydrate_relocated_git_lineage_refs",
+    "iter_lineage_ancestor_ids",
     "iter_pool_git_repositories",
     "iter_session_lineage_bundles",
-    "list_git_bundle_node_refs",
     "list_git_node_snapshot_refs",
     "load_snapshot_cache",
     "materialize_snapshot_ref_readonly",
@@ -126,6 +129,737 @@ class SnapshotWorktreeInspection:
 
     extra_paths: tuple[str, ...]
     rejection_reason: str | None = None
+
+
+# ------------------------------------------------------------------
+# Primary Git snapshot commit, materialization, and resolution APIs
+# ------------------------------------------------------------------
+
+
+def commit_workspace_snapshot_ref(
+    workspace: Path,
+    *,
+    ref_name: str,
+    parent_ref: str | None = None,
+    message: str,
+    max_untracked_file_bytes: int = MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
+    max_untracked_total_bytes: int = MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
+) -> str | None:
+    """Snapshot `workspace`'s working tree onto `ref_name` without mutating `HEAD` or `.git/index`.
+
+    Refuses checkouts containing nested `.git` directories / submodules, absolute or escaping
+    symlinks, `AD` / force-staged `.gitignore`-matched entries, or untracked/staged files
+    exceeding the configured byte caps. Embeds `Forersi-Base-Head: <head_rev>` in the commit
+    message so materialized checkouts restore exact `verified_workspace_fingerprint` parity.
+    """
+    cleaned_ref = ref_name.strip()
+    if (
+        not cleaned_ref.startswith("refs/")
+        or ".." in cleaned_ref
+        or any(ch.isspace() for ch in cleaned_ref)
+        or cleaned_ref.endswith(("/", ".", ".lock"))
+    ):
+        return None
+    if workspace.is_symlink() or not workspace.is_dir():
+        return None
+    resolved = workspace.resolve()
+    if not (resolved / ".git").exists():
+        return None
+    if has_nested_git_marker(resolved):
+        logger.warning(
+            "Skipping Git snapshot for {}: checkout contains nested `.git` repository or submodule.",
+            resolved,
+        )
+        return None
+    common_dir = resolve_git_common_dir(resolved)
+    if common_dir is None:
+        return None
+
+    head_rev = resolve_git_head(resolved)
+    base_env = clean_git_subprocess_env()
+    inspection = inspect_snapshot_working_tree(
+        resolved,
+        has_head=head_rev is not None,
+        base_env=base_env,
+        max_untracked_file_bytes=max_untracked_file_bytes,
+        max_untracked_total_bytes=max_untracked_total_bytes,
+    )
+    if inspection.rejection_reason is not None:
+        logger.warning("Skipping Git snapshot for {}: {}", resolved, inspection.rejection_reason)
+        return None
+
+    with acquire_git_worktree_lock(common_dir):
+        resolved_parent = resolve_git_ref_commit(common_dir, parent_ref) if parent_ref else None
+        if resolved_parent is None and head_rev is not None:
+            resolved_parent = head_rev
+
+        commit_parents: list[str] = [resolved_parent] if resolved_parent is not None else []
+        if (
+            head_rev is not None
+            and head_rev not in commit_parents
+            and (
+                resolved_parent is None
+                or not is_git_commit_ancestor_of(common_dir, head_rev, resolved_parent)
+            )
+        ):
+            commit_parents.append(head_rev)
+
+        try:
+            tree_sha = (
+                git_commit_tree_sha(common_dir, head_rev, base_env=base_env)
+                if head_rev is not None and not is_git_working_tree_dirty(resolved)
+                else None
+            )
+            if tree_sha is None:
+                tree_sha = write_temp_index_tree(
+                    resolved,
+                    head_rev=head_rev,
+                    extra_paths=inspection.extra_paths,
+                    base_env=base_env,
+                )
+            if not tree_sha:
+                return None
+
+            existing_sha = resolve_git_ref_commit(common_dir, cleaned_ref)
+            if (
+                existing_sha is not None
+                and parent_ref is None
+                and head_rev is not None
+                and existing_sha == head_rev
+                and git_commit_tree_sha(common_dir, existing_sha, base_env=base_env) == tree_sha
+            ):
+                return existing_sha
+            if existing_sha is not None and git_commit_matches_snapshot(
+                common_dir,
+                existing_sha,
+                tree_sha=tree_sha,
+                expected_parents=commit_parents,
+                expected_base_head=head_rev,
+                base_env=base_env,
+            ):
+                return existing_sha
+
+            if (
+                parent_ref is None
+                and head_rev is not None
+                and git_commit_tree_sha(common_dir, head_rev, base_env=base_env) == tree_sha
+            ):
+                commit_sha = head_rev
+            else:
+                commit_env = {
+                    **base_env,
+                    "GIT_AUTHOR_NAME": "ForeRSI",
+                    "GIT_AUTHOR_EMAIL": "forersi@local",
+                    "GIT_COMMITTER_NAME": "ForeRSI",
+                    "GIT_COMMITTER_EMAIL": "forersi@local",
+                }
+                commit_args = ["commit-tree", tree_sha]
+                for parent_sha in commit_parents:
+                    commit_args.extend(["-p", parent_sha])
+                commit_proc = run_git(
+                    common_dir,
+                    commit_args,
+                    input_text=format_snapshot_commit_message(message, base_head=head_rev),
+                    env=commit_env,
+                    timeout=30,
+                    check=True,
+                )
+                commit_sha = commit_proc.stdout.strip()
+                if not commit_sha:
+                    return None
+
+            run_git(
+                common_dir,
+                ["update-ref", cleaned_ref, commit_sha],
+                env=base_env,
+                timeout=15,
+                check=True,
+            )
+            return commit_sha
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+
+def provision_workspace_from_git_ref(
+    common_dir: Path,
+    commit_or_ref: str,
+    dest_workspace: Path,
+    *,
+    overwrite_non_empty: bool = False,
+) -> bool:
+    """Materialize a detached linked Git worktree at `dest_workspace` from `commit_or_ref` with fingerprint parity."""
+    if dest_workspace.is_symlink() or common_dir.is_symlink() or not common_dir.is_dir():
+        return False
+    resolved_common = common_dir.resolve()
+    dest = dest_workspace.resolve()
+    if (
+        dest == resolved_common
+        or dest.is_relative_to(resolved_common)
+        or resolved_common.is_relative_to(dest)
+    ):
+        return False
+    if dest.exists() and (not dest.is_dir() or (not overwrite_non_empty and any(dest.iterdir()))):
+        return False
+
+    commit_sha = resolve_git_ref_commit(resolved_common, commit_or_ref)
+    if commit_sha is None:
+        return False
+
+    try:
+        with acquire_git_worktree_lock(resolved_common):
+            if dest.exists():
+                remove_directory_tree(dest, ignore_errors=True)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            run_git(resolved_common, ["worktree", "prune"], timeout=15)
+            run_git(
+                resolved_common,
+                ["worktree", "add", "--detach", str(dest), commit_sha],
+                timeout=60,
+                check=True,
+            )
+        restore_snapshot_base_head(dest, commit_sha)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
+        prune_git_common_dir(resolved_common)
+        return False
+
+
+def materialize_snapshot_ref_readonly(
+    snapshot: NodeSnapshotRef,
+    dest_workspace: Path,
+    *,
+    overwrite_non_empty: bool = False,
+) -> bool:
+    """Materialize `snapshot` as a standalone Git checkout at `dest_workspace` without mutating the source repo."""
+    if snapshot.bundle_path is not None:
+        return clone_git_workspace_from_bundle(
+            snapshot.bundle_path,
+            snapshot.commit_sha,
+            dest_workspace,
+            overwrite_non_empty=overwrite_non_empty,
+        )
+    if (
+        snapshot.common_dir is None
+        or snapshot.common_dir.is_symlink()
+        or not snapshot.common_dir.is_dir()
+        or dest_workspace.is_symlink()
+    ):
+        return False
+    resolved_common = snapshot.common_dir.resolve()
+    dest = dest_workspace.resolve()
+    if (
+        dest == resolved_common
+        or dest.is_relative_to(resolved_common)
+        or resolved_common.is_relative_to(dest)
+    ):
+        return False
+    resolved_sha = init_standalone_git_from_fetch(
+        dest,
+        resolved_common,
+        snapshot.ref_name,
+        target_ref=snapshot.commit_sha,
+        fallback_fetch_head=True,
+        overwrite_non_empty=overwrite_non_empty,
+    )
+    if resolved_sha is None:
+        return False
+    try:
+        restore_snapshot_base_head(dest, resolved_sha)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
+        return False
+
+
+def clone_git_workspace_from_bundle(
+    bundle_path: Path,
+    commit_or_ref: str,
+    dest_workspace: Path,
+    *,
+    overwrite_non_empty: bool = False,
+) -> bool:
+    """Materialize a standalone detached checkout at `dest_workspace` directly from `bundle_path`."""
+    if bundle_path.is_symlink() or not bundle_path.is_file() or dest_workspace.is_symlink():
+        return False
+    resolved_bundle = bundle_path.resolve()
+    dest = dest_workspace.resolve()
+    if dest == resolved_bundle or resolved_bundle.is_relative_to(dest):
+        return False
+    resolved_sha = init_standalone_git_from_fetch(
+        dest,
+        resolved_bundle,
+        f"+{SESSION_SNAPSHOT_REF_PREFIX}*:{SESSION_SNAPSHOT_REF_PREFIX}*",
+        target_ref=commit_or_ref,
+        overwrite_non_empty=overwrite_non_empty,
+    )
+    if resolved_sha is None:
+        return False
+    try:
+        restore_snapshot_base_head(dest, resolved_sha)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
+        return False
+
+
+def resolve_node_snapshot_ref(
+    pool: ExplorationPool,
+    item_id: str,
+    *,
+    exclude_workspace: Path | None = None,
+) -> NodeSnapshotRef | None:
+    """Resolve `item_id`'s session-scoped Git snapshot ref from live repos or portable bundles."""
+    clean_id = item_id.strip().lstrip("#").strip()
+    if not clean_id:
+        return None
+    try:
+        item = pool.get(clean_id)
+    except (FileNotFoundError, KeyError):
+        return None
+    patch_file = pool.item_directory(clean_id, item.name) / "workspace.patch"
+    has_patch = patch_file.is_file() and not patch_file.is_symlink()
+    if not item.code_workspace_path and not has_patch:
+        return None
+    patch_snapshot_ref = read_patch_snapshot_ref(patch_file) if has_patch else None
+
+    session_ns = read_session_snapshot_namespace(pool, fallback_item_id=clean_id)
+    candidate_refs: list[str] = []
+    if session_ns is not None:
+        with suppress(ValueError):
+            candidate_refs.append(node_snapshot_ref_name(clean_id, namespace=session_ns))
+    if (
+        patch_snapshot_ref
+        and patch_snapshot_ref.startswith(SESSION_SNAPSHOT_REF_PREFIX)
+        and patch_snapshot_ref not in candidate_refs
+    ):
+        candidate_refs.append(patch_snapshot_ref)
+
+    repos = iter_pool_git_repositories(
+        pool,
+        preferred_item_id=clean_id,
+        exclude_workspace=exclude_workspace,
+    )
+    if candidate_refs:
+        for common_dir, repo_checkout in repos:
+            for ref_name in candidate_refs:
+                commit_sha = resolve_git_ref_commit(common_dir, ref_name)
+                if commit_sha is not None:
+                    return NodeSnapshotRef(
+                        common_dir=common_dir,
+                        ref_name=ref_name,
+                        commit_sha=commit_sha,
+                        repo_checkout=repo_checkout,
+                        bundle_path=None,
+                    )
+
+    for bundle_path in iter_session_lineage_bundles(pool.workspace):
+        bundle_refs = list_git_bundle_node_refs(bundle_path, namespace=session_ns)
+        bundle_hit = bundle_refs.get(clean_id)
+        if bundle_hit is not None:
+            ref_name, commit_sha = bundle_hit
+            first_common, first_checkout = repos[0] if repos else (None, None)
+            return NodeSnapshotRef(
+                common_dir=first_common,
+                ref_name=ref_name,
+                commit_sha=commit_sha,
+                repo_checkout=first_checkout,
+                bundle_path=bundle_path.resolve(),
+            )
+    return None
+
+
+def snapshot_git_lineage_nodes(
+    session_root: Path,
+    items: Sequence[ExplorationItem],
+    *,
+    items_by_id: Mapping[str, ExplorationItem],
+    existing_checkout_by_id: Mapping[str, Path],
+    durable_git_common_by_id: Mapping[str, Path],
+    existing_refs_by_common: Mapping[Path, dict[str, str]],
+    session_namespace: str,
+    cache: dict[str, Any],
+) -> tuple[dict[str, tuple[Path, str, str, str | None, str | None]], bool]:
+    """Incrementally snapshot settled Git nodes using `snapshot-cache.json` to skip unchanged trees."""
+    known_refs_by_common: dict[Path, dict[str, str]] = {
+        common_dir: dict(ref_map) for common_dir, ref_map in existing_refs_by_common.items()
+    }
+    committed: dict[str, tuple[Path, str, str, str | None, str | None]] = {}
+    cached_nodes: dict[str, Any] = cache.setdefault("nodes", {})
+    skipped_nodes: dict[str, Any] = cache.setdefault("skipped_nodes", {})
+    cache_dirty = cache.get("namespace") != session_namespace
+    if cache_dirty:
+        cache["namespace"] = session_namespace
+
+    for item in sort_items_topologically(items, items_by_id):
+        item_id = item.exploration_id
+        if (
+            item_id is None
+            or item.cleanup_pending
+            or item.status not in ("mature", "retired", "rejected")
+            or item_id not in durable_git_common_by_id
+            or item_id not in existing_checkout_by_id
+        ):
+            continue
+        common_dir = durable_git_common_by_id[item_id]
+        checkout = existing_checkout_by_id[item_id]
+        try:
+            ref_name = node_snapshot_ref_name(item_id, namespace=session_namespace)
+        except ValueError:
+            continue
+
+        refs_map = known_refs_by_common.setdefault(common_dir, {})
+        parent_ref_name, parent_id_used, parent_sha = resolve_parent_snapshot_for_item(
+            item,
+            items_by_id=items_by_id,
+            refs_map=refs_map,
+            session_namespace=session_namespace,
+        )
+        existing_ref_sha = refs_map.get(item_id)
+        current_fp = compute_workspace_fingerprint(checkout)
+        cached_entry = cached_nodes.get(item_id)
+        if (
+            current_fp is not None
+            and isinstance(cached_entry, dict)
+            and existing_ref_sha is not None
+            and cached_entry.get("fingerprint") == current_fp
+            and cached_entry.get("common_dir") == str(common_dir)
+            and cached_entry.get("parent_sha") == parent_sha
+            and cached_entry.get("commit_sha") == existing_ref_sha
+            and cached_entry.get("ref_name") == ref_name
+        ):
+            committed[item_id] = (
+                common_dir,
+                ref_name,
+                existing_ref_sha,
+                parent_ref_name,
+                parent_id_used,
+            )
+            continue
+
+        nested_git = has_nested_git_marker(checkout)
+        skipped_entry = skipped_nodes.get(item_id)
+        if (
+            existing_ref_sha is None
+            and current_fp is not None
+            and isinstance(skipped_entry, dict)
+            and skipped_entry.get("fingerprint") == current_fp
+            and skipped_entry.get("common_dir") == str(common_dir)
+            and skipped_entry.get("has_nested_git") == nested_git
+        ):
+            continue
+
+        snapshot_sha = commit_workspace_snapshot_ref(
+            checkout,
+            ref_name=ref_name,
+            parent_ref=parent_ref_name,
+            message=f"ForeRSI node #{item_id}: {item.name}",
+        )
+        if snapshot_sha is not None:
+            refs_map[item_id] = snapshot_sha
+            committed[item_id] = (
+                common_dir,
+                ref_name,
+                snapshot_sha,
+                parent_ref_name,
+                parent_id_used,
+            )
+            if item_id in skipped_nodes:
+                skipped_nodes.pop(item_id, None)
+                cache_dirty = True
+            if current_fp is not None:
+                cached_nodes[item_id] = {
+                    "fingerprint": current_fp,
+                    "parent_sha": parent_sha,
+                    "common_dir": str(common_dir),
+                    "ref_name": ref_name,
+                    "commit_sha": snapshot_sha,
+                }
+                cache_dirty = True
+        elif current_fp is not None:
+            skipped_nodes[item_id] = {
+                "fingerprint": current_fp,
+                "common_dir": str(common_dir),
+                "has_nested_git": nested_git,
+            }
+            cache_dirty = True
+
+    external_recorded = set(cache.get("external_common_dirs", ()))
+    for common_dir in dict.fromkeys(durable_git_common_by_id.values()):
+        if not inside_directory(common_dir, session_root):
+            common_str = str(common_dir.resolve())
+            if common_str not in external_recorded:
+                external_recorded.add(common_str)
+                cache["external_common_dirs"] = sorted(external_recorded)
+                cache_dirty = True
+    return committed, cache_dirty
+
+
+def sync_external_lineage_bundles(
+    session_root: Path,
+    *,
+    external_common_dirs: Collection[Path],
+    session_namespace: str,
+    cache: dict[str, Any],
+) -> tuple[set[Path], bool]:
+    """Export portable `.bundle` files for external repos only when snapshot SHAs changed.
+
+    Persists `primary_common_dir` in `snapshot-cache.json` once `lineage.bundle` is assigned so
+    adding an alphabetically earlier external repository never flips bundle filenames across repos.
+    """
+    resolved_externals = sorted(
+        {path.resolve() for path in external_common_dirs if path.is_dir()},
+        key=str,
+    )
+    if not resolved_externals:
+        return set(), False
+
+    bundles_meta: dict[str, Any] = cache.setdefault("bundles", {})
+    failed_meta: dict[str, Any] = cache.setdefault("failed_bundles", {})
+    cache_dirty = False
+    raw_primary = cache.get("primary_common_dir")
+    if isinstance(raw_primary, str) and raw_primary.strip():
+        primary_common = Path(raw_primary).resolve()
+    else:
+        primary_common = resolved_externals[0]
+        cache["primary_common_dir"] = str(primary_common)
+        cache_dirty = True
+
+    failed_dirs: set[Path] = set()
+    for common_dir in resolved_externals:
+        common_key = str(common_dir)
+        bundle_path = session_lineage_bundle_path(
+            session_root,
+            common_dir=common_dir,
+            primary_common_dir=primary_common,
+        )
+        refs_map = list_git_node_snapshot_refs(common_dir, namespace=session_namespace)
+        if bundle_path.is_file() and not bundle_path.is_symlink():
+            bundle_refs = list_git_bundle_node_refs(bundle_path, namespace=session_namespace)
+            if any(node_id not in refs_map for node_id in bundle_refs):
+                if fetch_git_snapshot_bundle_refs(
+                    common_dir, bundle_path, namespace=session_namespace
+                ):
+                    refs_map = list_git_node_snapshot_refs(common_dir, namespace=session_namespace)
+                else:
+                    failed_dirs.add(common_dir)
+                    continue
+        if not refs_map:
+            continue
+        refs_digest = compute_refs_digest(refs_map)
+        saved_entry = bundles_meta.get(common_key)
+        if (
+            bundle_path.is_file()
+            and not bundle_path.is_symlink()
+            and isinstance(saved_entry, dict)
+            and saved_entry.get("refs_digest") == refs_digest
+            and saved_entry.get("bundle_path") == str(bundle_path)
+        ):
+            if common_key in failed_meta:
+                failed_meta.pop(common_key, None)
+                cache_dirty = True
+            continue
+
+        if failed_meta.get(common_key) == refs_digest:
+            failed_dirs.add(common_dir)
+            continue
+
+        if export_git_snapshot_bundle(common_dir, bundle_path, namespace=session_namespace):
+            bundles_meta[common_key] = {
+                "refs_digest": refs_digest,
+                "bundle_path": str(bundle_path),
+            }
+            failed_meta.pop(common_key, None)
+            cache_dirty = True
+        else:
+            failed_meta[common_key] = refs_digest
+            failed_dirs.add(common_dir)
+            cache_dirty = True
+    return failed_dirs, cache_dirty
+
+
+def snapshot_portable_git_lineage(session_root: Path) -> None:
+    """Refresh Git snapshot refs and `<session>/runtime/git_lineage/lineage.bundle` for portability."""
+    resolved_session = session_root.resolve()
+    database_path = resolved_session / "explorations" / "lineage.sqlite3"
+    if not database_path.is_file():
+        return
+
+    from forersi.workflow_runtimes.exploration_pool import ExplorationPool
+
+    with acquire_session_lineage_lock(resolved_session), suppress(OSError, ValueError):
+        pool = ExplorationPool(resolved_session, read_only=True)
+        items = pool.list()
+        if not items:
+            return
+        existing_checkout_by_id, git_common_by_id = collect_existing_checkouts(items)
+        if not any(item_id != BASELINE_ID for item_id in git_common_by_id):
+            return
+        items_by_id = {
+            item.exploration_id: item for item in items if item.exploration_id is not None
+        }
+        session_ns = ensure_session_snapshot_namespace(pool)
+        existing_refs_by_common = {
+            common_dir: list_git_node_snapshot_refs(common_dir, namespace=session_ns)
+            for common_dir in dict.fromkeys(git_common_by_id.values())
+        }
+        cache = load_snapshot_cache(resolved_session)
+        _, snap_dirty = snapshot_git_lineage_nodes(
+            resolved_session,
+            items,
+            items_by_id=items_by_id,
+            existing_checkout_by_id=existing_checkout_by_id,
+            durable_git_common_by_id=git_common_by_id,
+            existing_refs_by_common=existing_refs_by_common,
+            session_namespace=session_ns,
+            cache=cache,
+        )
+        external_commons = {
+            common_dir
+            for common_dir in git_common_by_id.values()
+            if not inside_directory(common_dir, resolved_session)
+        }
+        _, bundle_dirty = sync_external_lineage_bundles(
+            resolved_session,
+            external_common_dirs=external_commons,
+            session_namespace=session_ns,
+            cache=cache,
+        )
+        if snap_dirty or bundle_dirty:
+            save_snapshot_cache(resolved_session, cache)
+
+
+def hydrate_relocated_git_lineage_refs(
+    session_root: Path,
+    target_common_dirs: Sequence[Path],
+) -> None:
+    """Import missing portable bundle refs into the primary standalone repo inside `session_root`."""
+    resolved_session = session_root.resolve()
+    bundles = iter_session_lineage_bundles(resolved_session)
+    if not bundles or not target_common_dirs:
+        return
+    session_ns = read_session_snapshot_namespace_from_dir(resolved_session)
+    if session_ns is None:
+        return
+    for raw_common in target_common_dirs:
+        if not raw_common.is_dir() or raw_common.is_symlink():
+            continue
+        common_dir = raw_common.resolve()
+        if not inside_directory(common_dir, resolved_session):
+            continue
+        for bundle_path in bundles:
+            fetch_git_snapshot_bundle_refs(common_dir, bundle_path, namespace=session_ns)
+        return
+
+
+def rotate_isolated_session_lineage_namespace(
+    session_root: Path,
+    *,
+    local_common_dirs: Sequence[Path] = (),
+) -> str | None:
+    """Rotate `session_root`'s Git lineage namespace and clear external cache entries on isolation.
+
+    Called by `session_git_repair.repair_relocated_git_workspaces(..., isolate_external_worktrees=True)`
+    so forked copies (`outputs/sessA -> outputs/sessB`) never share `<nsA>` or delete `sessA`'s
+    external repository refs when `sessB` is later deleted.
+    """
+    resolved_session = session_root.resolve()
+    lineage_dir = session_lineage_directory(resolved_session)
+    old_ns = read_session_snapshot_namespace_from_dir(resolved_session)
+    bundles = iter_session_lineage_bundles(resolved_session)
+    if old_ns is None and not lineage_dir.is_dir() and not bundles:
+        return None
+
+    with acquire_session_lineage_lock(resolved_session):
+        new_ns = uuid4().hex[:16]
+        lineage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(lineage_dir / SESSION_NAMESPACE_FILENAME, f"{new_ns}\n")
+
+        if old_ns is not None and old_ns != new_ns:
+            primary_local: Path | None = None
+            for raw_common in local_common_dirs:
+                if raw_common.is_dir() and not raw_common.is_symlink():
+                    resolved_common = raw_common.resolve()
+                    if inside_directory(resolved_common, resolved_session):
+                        remap_repo_snapshot_namespace(
+                            resolved_common, old_namespace=old_ns, new_namespace=new_ns
+                        )
+                        if primary_local is None:
+                            primary_local = resolved_common
+
+            if bundles:
+                rewrite_session_bundles_namespace(
+                    resolved_session,
+                    bundles=bundles,
+                    primary_local_common=primary_local,
+                    old_namespace=old_ns,
+                    new_namespace=new_ns,
+                )
+            rewrite_session_patch_namespaces(
+                resolved_session, old_namespace=old_ns, new_namespace=new_ns
+            )
+
+        save_snapshot_cache(resolved_session, default_snapshot_cache(namespace=new_ns))
+        return new_ns
+
+
+def cleanup_deleted_session_git_refs(
+    session_dirs: Sequence[Path],
+    *,
+    external_common_dirs: Collection[Path],
+    cache_root: Path | None = None,
+) -> int:
+    """Remove session-scoped `refs/forersi/sessions/<ns>/*` from external and cache repos on delete."""
+    namespaces: set[str] = set()
+    candidate_commons: set[Path] = {
+        path.resolve() for path in external_common_dirs if path.is_dir()
+    }
+
+    for target_dir in session_dirs:
+        if not target_dir.is_dir():
+            continue
+        if (ns := read_session_snapshot_namespace_from_dir(target_dir)) is not None:
+            namespaces.add(ns)
+        cache = load_snapshot_cache(target_dir)
+        cached_ns = cache.get("namespace")
+        if isinstance(cached_ns, str) and cached_ns.strip():
+            with suppress(ValueError):
+                namespaces.add(validate_snapshot_ref_token(cached_ns, label="namespace"))
+        for raw_common in cache.get("external_common_dirs", ()):
+            common_path = Path(raw_common)
+            if common_path.is_dir():
+                candidate_commons.add(common_path.resolve())
+        for node_entry in cache.get("nodes", {}).values():
+            if isinstance(node_entry, dict) and isinstance(node_entry.get("common_dir"), str):
+                common_path = Path(node_entry["common_dir"])
+                if common_path.is_dir():
+                    candidate_commons.add(common_path.resolve())
+
+    if cache_root is not None:
+        repos_root = cache_root / "repos"
+        if repos_root.is_dir():
+            with suppress(OSError):
+                for repo_dir in repos_root.iterdir():
+                    if not repo_dir.is_dir() or repo_dir.is_symlink():
+                        continue
+                    common = resolve_git_common_dir(repo_dir)
+                    if common is not None and common.is_dir():
+                        candidate_commons.add(common.resolve())
+
+    if not namespaces or not candidate_commons:
+        return 0
+
+    resolved_session_roots = [path.resolve() for path in session_dirs if path.exists()]
+    deleted_total = 0
+    for common_dir in sorted(candidate_commons, key=str):
+        if any(
+            same_directory(common_dir, root) or inside_directory(common_dir, root)
+            for root in resolved_session_roots
+        ):
+            continue
+        for ns in sorted(namespaces):
+            deleted_total += delete_session_snapshot_refs(common_dir, namespace=ns)
+    return deleted_total
 
 
 # ------------------------------------------------------------------
@@ -387,379 +1121,60 @@ def save_snapshot_cache(session_root: Path, cache: Mapping[str, Any]) -> None:
 
 
 # ------------------------------------------------------------------
-# Primary Git snapshot commit, materialization, and resolution APIs
+# Shared lineage topology, checkout discovery, and ancestor BFS helpers
 # ------------------------------------------------------------------
 
 
-def commit_workspace_snapshot_ref(
-    workspace: Path,
-    *,
-    ref_name: str,
-    parent_ref: str | None = None,
-    message: str,
-    max_untracked_file_bytes: int = MAX_SNAPSHOT_UNTRACKED_FILE_BYTES,
-    max_untracked_total_bytes: int = MAX_SNAPSHOT_UNTRACKED_TOTAL_BYTES,
-) -> str | None:
-    """Snapshot `workspace`'s working tree onto `ref_name` without mutating `HEAD` or `.git/index`.
-
-    Refuses checkouts containing nested `.git` directories / submodules, absolute or escaping
-    symlinks, `AD` / force-staged `.gitignore`-matched entries, or untracked/staged files
-    exceeding the configured byte caps. Embeds `Forersi-Base-Head: <head_rev>` in the commit
-    message so materialized checkouts restore exact `verified_workspace_fingerprint` parity.
-    """
-    cleaned_ref = ref_name.strip()
-    if (
-        not cleaned_ref.startswith("refs/")
-        or ".." in cleaned_ref
-        or any(ch.isspace() for ch in cleaned_ref)
-        or cleaned_ref.endswith(("/", ".", ".lock"))
-    ):
-        return None
-    if workspace.is_symlink() or not workspace.is_dir():
-        return None
-    resolved = workspace.resolve()
-    if not (resolved / ".git").exists():
-        return None
-    if has_nested_git_marker(resolved):
-        logger.warning(
-            "Skipping Git snapshot for {}: checkout contains nested `.git` repository or submodule.",
-            resolved,
-        )
-        return None
-    common_dir = resolve_git_common_dir(resolved)
-    if common_dir is None:
-        return None
-
-    head_rev = resolve_git_head(resolved)
-    base_env = clean_git_subprocess_env()
-    inspection = inspect_snapshot_working_tree(
-        resolved,
-        has_head=head_rev is not None,
-        base_env=base_env,
-        max_untracked_file_bytes=max_untracked_file_bytes,
-        max_untracked_total_bytes=max_untracked_total_bytes,
-    )
-    if inspection.rejection_reason is not None:
-        logger.warning("Skipping Git snapshot for {}: {}", resolved, inspection.rejection_reason)
-        return None
-
-    with acquire_git_worktree_lock(common_dir):
-        resolved_parent = resolve_git_ref_commit(common_dir, parent_ref) if parent_ref else None
-        if resolved_parent is None and head_rev is not None:
-            resolved_parent = head_rev
-
-        commit_parents: list[str] = [resolved_parent] if resolved_parent is not None else []
-        if (
-            head_rev is not None
-            and head_rev not in commit_parents
-            and (
-                resolved_parent is None
-                or not is_git_commit_ancestor_of(common_dir, head_rev, resolved_parent)
-            )
-        ):
-            commit_parents.append(head_rev)
-
-        try:
-            tree_sha = (
-                git_commit_tree_sha(common_dir, head_rev, base_env=base_env)
-                if head_rev is not None and not is_git_working_tree_dirty(resolved)
-                else None
-            )
-            if tree_sha is None:
-                tree_sha = write_temp_index_tree(
-                    resolved,
-                    head_rev=head_rev,
-                    extra_paths=inspection.extra_paths,
-                    base_env=base_env,
+def collect_existing_checkouts(
+    items: Sequence[ExplorationItem],
+) -> tuple[dict[str, Path], dict[str, Path]]:
+    """Map live on-disk `exploration_id`s to resolved directories and durable Git `common_dir`s."""
+    existing_checkout_by_id: dict[str, Path] = {}
+    git_common_by_id: dict[str, Path] = {}
+    for item in items:
+        if item.exploration_id is None or not item.code_workspace_path:
+            continue
+        raw_path = Path(item.code_workspace_path)
+        if raw_path.is_symlink() or not raw_path.is_dir():
+            continue
+        resolved = raw_path.resolve()
+        existing_checkout_by_id[item.exploration_id] = resolved
+        if (resolved / ".git").exists():
+            common_dir = resolve_git_common_dir(resolved)
+            if common_dir is not None and (
+                item.exploration_id == BASELINE_ID
+                or (
+                    not same_directory(common_dir, resolved)
+                    and not inside_directory(common_dir, resolved)
                 )
-            if not tree_sha:
-                return None
-
-            existing_sha = resolve_git_ref_commit(common_dir, cleaned_ref)
-            if (
-                existing_sha is not None
-                and parent_ref is None
-                and head_rev is not None
-                and existing_sha == head_rev
-                and git_commit_tree_sha(common_dir, existing_sha, base_env=base_env) == tree_sha
             ):
-                return existing_sha
-            if existing_sha is not None and git_commit_matches_snapshot(
-                common_dir,
-                existing_sha,
-                tree_sha=tree_sha,
-                expected_parents=commit_parents,
-                expected_base_head=head_rev,
-                base_env=base_env,
-            ):
-                return existing_sha
-
-            if (
-                parent_ref is None
-                and head_rev is not None
-                and git_commit_tree_sha(common_dir, head_rev, base_env=base_env) == tree_sha
-            ):
-                commit_sha = head_rev
-            else:
-                commit_env = {
-                    **base_env,
-                    "GIT_AUTHOR_NAME": "ForeRSI",
-                    "GIT_AUTHOR_EMAIL": "forersi@local",
-                    "GIT_COMMITTER_NAME": "ForeRSI",
-                    "GIT_COMMITTER_EMAIL": "forersi@local",
-                }
-                commit_args = ["commit-tree", tree_sha]
-                for parent_sha in commit_parents:
-                    commit_args.extend(["-p", parent_sha])
-                commit_proc = run_git(
-                    common_dir,
-                    commit_args,
-                    input_text=format_snapshot_commit_message(message, base_head=head_rev),
-                    env=commit_env,
-                    timeout=30,
-                    check=True,
-                )
-                commit_sha = commit_proc.stdout.strip()
-                if not commit_sha:
-                    return None
-
-            run_git(
-                common_dir,
-                ["update-ref", cleaned_ref, commit_sha],
-                env=base_env,
-                timeout=15,
-                check=True,
-            )
-            return commit_sha
-        except (OSError, subprocess.SubprocessError):
-            return None
+                git_common_by_id[item.exploration_id] = common_dir
+    return existing_checkout_by_id, git_common_by_id
 
 
-def provision_workspace_from_git_ref(
-    common_dir: Path,
-    commit_or_ref: str,
-    dest_workspace: Path,
+def iter_lineage_ancestor_ids(
+    start_id: str | None,
+    initial_parent_ids: Sequence[str],
+    get_parents: Callable[[str], Sequence[str]],
     *,
-    overwrite_non_empty: bool = False,
-) -> bool:
-    """Materialize a detached linked Git worktree at `dest_workspace` from `commit_or_ref` with fingerprint parity."""
-    if dest_workspace.is_symlink() or common_dir.is_symlink() or not common_dir.is_dir():
-        return False
-    resolved_common = common_dir.resolve()
-    dest = dest_workspace.resolve()
-    if (
-        dest == resolved_common
-        or dest.is_relative_to(resolved_common)
-        or resolved_common.is_relative_to(dest)
-    ):
-        return False
-    if dest.exists() and (not dest.is_dir() or (not overwrite_non_empty and any(dest.iterdir()))):
-        return False
-
-    commit_sha = resolve_git_ref_commit(resolved_common, commit_or_ref)
-    if commit_sha is None:
-        return False
-
-    try:
-        with acquire_git_worktree_lock(resolved_common):
-            if dest.exists():
-                remove_directory_tree(dest, ignore_errors=True)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            run_git(resolved_common, ["worktree", "prune"], timeout=15)
-            run_git(
-                resolved_common,
-                ["worktree", "add", "--detach", str(dest), commit_sha],
-                timeout=60,
-                check=True,
-            )
-        restore_snapshot_base_head(dest, commit_sha)
-        return True
-    except (OSError, subprocess.SubprocessError):
-        remove_directory_tree(dest, ignore_errors=True)
-        prune_git_common_dir(resolved_common)
-        return False
-
-
-def prepare_clean_destination(dest: Path, *, overwrite_non_empty: bool) -> bool:
-    """Validate `dest` for standalone materialization, clearing it first only when `overwrite_non_empty` is set."""
-    if not dest.exists():
-        return True
-    if not dest.is_dir() or (not overwrite_non_empty and any(dest.iterdir())):
-        return False
-    remove_directory_tree(dest, ignore_errors=True)
-    return not dest.exists()
-
-
-def materialize_snapshot_ref_readonly(
-    snapshot: NodeSnapshotRef,
-    dest_workspace: Path,
-    *,
-    overwrite_non_empty: bool = False,
-) -> bool:
-    """Materialize `snapshot` as a standalone Git checkout at `dest_workspace` without mutating the source repo."""
-    if snapshot.bundle_path is not None:
-        return clone_git_workspace_from_bundle(
-            snapshot.bundle_path,
-            snapshot.commit_sha,
-            dest_workspace,
-            overwrite_non_empty=overwrite_non_empty,
-        )
-    if (
-        snapshot.common_dir is None
-        or snapshot.common_dir.is_symlink()
-        or not snapshot.common_dir.is_dir()
-        or dest_workspace.is_symlink()
-    ):
-        return False
-    resolved_common = snapshot.common_dir.resolve()
-    dest = dest_workspace.resolve()
-    if (
-        dest == resolved_common
-        or dest.is_relative_to(resolved_common)
-        or resolved_common.is_relative_to(dest)
-    ):
-        return False
-    if not prepare_clean_destination(dest, overwrite_non_empty=overwrite_non_empty):
-        return False
-    dest.mkdir(parents=True, exist_ok=True)
-    try:
-        run_git(dest, ["init", "--quiet"], timeout=30, check=True)
-        run_git(
-            dest,
-            ["fetch", "--no-tags", "--quiet", str(resolved_common), snapshot.ref_name],
-            timeout=60,
-            check=True,
-        )
-        resolved_sha = resolve_git_ref_commit(dest, snapshot.commit_sha) or resolve_git_ref_commit(
-            dest, "FETCH_HEAD"
-        )
-        if resolved_sha is None:
-            remove_directory_tree(dest, ignore_errors=True)
-            return False
-        run_git(
-            dest, ["checkout", "--detach", "--force", "-q", resolved_sha], timeout=60, check=True
-        )
-        restore_snapshot_base_head(dest, resolved_sha)
-        return True
-    except (OSError, subprocess.SubprocessError):
-        remove_directory_tree(dest, ignore_errors=True)
-        return False
-
-
-def clone_git_workspace_from_bundle(
-    bundle_path: Path,
-    commit_or_ref: str,
-    dest_workspace: Path,
-    *,
-    overwrite_non_empty: bool = False,
-) -> bool:
-    """Materialize a standalone detached checkout at `dest_workspace` directly from `bundle_path`."""
-    if bundle_path.is_symlink() or not bundle_path.is_file() or dest_workspace.is_symlink():
-        return False
-    resolved_bundle = bundle_path.resolve()
-    dest = dest_workspace.resolve()
-    if dest == resolved_bundle or resolved_bundle.is_relative_to(dest):
-        return False
-    if not prepare_clean_destination(dest, overwrite_non_empty=overwrite_non_empty):
-        return False
-    dest.mkdir(parents=True, exist_ok=True)
-    try:
-        run_git(dest, ["init", "--quiet"], timeout=30, check=True)
-        run_git(
-            dest,
-            [
-                "fetch",
-                "--no-tags",
-                "--quiet",
-                str(resolved_bundle),
-                f"+{SESSION_SNAPSHOT_REF_PREFIX}*:{SESSION_SNAPSHOT_REF_PREFIX}*",
-            ],
-            timeout=60,
-            check=True,
-        )
-        resolved_sha = resolve_git_ref_commit(dest, commit_or_ref)
-        if resolved_sha is None:
-            remove_directory_tree(dest, ignore_errors=True)
-            return False
-        run_git(
-            dest, ["checkout", "--detach", "--force", "-q", resolved_sha], timeout=60, check=True
-        )
-        restore_snapshot_base_head(dest, resolved_sha)
-        return True
-    except (OSError, subprocess.SubprocessError):
-        remove_directory_tree(dest, ignore_errors=True)
-        return False
-
-
-def resolve_node_snapshot_ref(
-    pool: ExplorationPool,
-    item_id: str,
-    *,
-    exclude_workspace: Path | None = None,
-) -> NodeSnapshotRef | None:
-    """Resolve `item_id`'s session-scoped Git snapshot ref from live repos or portable bundles."""
-    clean_id = item_id.strip().lstrip("#").strip()
-    if not clean_id:
-        return None
-    try:
-        item = pool.get(clean_id)
-    except (FileNotFoundError, KeyError):
-        return None
-    patch_file = pool.item_directory(clean_id, item.name) / "workspace.patch"
-    has_patch = patch_file.is_file() and not patch_file.is_symlink()
-    if not item.code_workspace_path and not has_patch:
-        return None
-    patch_snapshot_ref = read_patch_snapshot_ref(patch_file) if has_patch else None
-
-    session_ns = read_session_snapshot_namespace(pool, fallback_item_id=clean_id)
-    candidate_refs: list[str] = []
-    if session_ns is not None:
-        with suppress(ValueError):
-            candidate_refs.append(node_snapshot_ref_name(clean_id, namespace=session_ns))
-    if (
-        patch_snapshot_ref
-        and patch_snapshot_ref.startswith(SESSION_SNAPSHOT_REF_PREFIX)
-        and patch_snapshot_ref not in candidate_refs
-    ):
-        candidate_refs.append(patch_snapshot_ref)
-
-    repos = iter_pool_git_repositories(
-        pool,
-        preferred_item_id=clean_id,
-        exclude_workspace=exclude_workspace,
-    )
-    if candidate_refs:
-        for common_dir, repo_checkout in repos:
-            for ref_name in candidate_refs:
-                commit_sha = resolve_git_ref_commit(common_dir, ref_name)
-                if commit_sha is not None:
-                    return NodeSnapshotRef(
-                        common_dir=common_dir,
-                        ref_name=ref_name,
-                        commit_sha=commit_sha,
-                        repo_checkout=repo_checkout,
-                        bundle_path=None,
-                    )
-
-    for bundle_path in iter_session_lineage_bundles(pool.workspace):
-        bundle_refs = list_git_bundle_node_refs(bundle_path, namespace=session_ns)
-        bundle_hit = bundle_refs.get(clean_id)
-        if bundle_hit is not None:
-            ref_name, commit_sha = bundle_hit
-            first_common, first_checkout = repos[0] if repos else (None, None)
-            return NodeSnapshotRef(
-                common_dir=first_common,
-                ref_name=ref_name,
-                commit_sha=commit_sha,
-                repo_checkout=first_checkout,
-                bundle_path=bundle_path.resolve(),
-            )
-    return None
-
-
-# ------------------------------------------------------------------
-# Incremental topological snapshotting, bundle sync, portability, and delete cleanup
-# ------------------------------------------------------------------
+    include_baseline_fallback: bool = True,
+) -> list[str]:
+    """Return deduplicated breadth-first lineage ancestor IDs followed by optional `#0` fallback."""
+    queue: deque[str] = deque(pid for pid in dict.fromkeys(initial_parent_ids) if pid)
+    visited: set[str] = {start_id} if start_id is not None else set()
+    ordered: list[str] = []
+    while queue:
+        ancestor_id = queue.popleft()
+        if ancestor_id in visited:
+            continue
+        visited.add(ancestor_id)
+        ordered.append(ancestor_id)
+        for next_parent in get_parents(ancestor_id):
+            if next_parent and next_parent not in visited:
+                queue.append(next_parent)
+    if include_baseline_fallback and BASELINE_ID not in visited:
+        ordered.append(BASELINE_ID)
+    return ordered
 
 
 def resolve_parent_snapshot_for_item(
@@ -772,392 +1187,151 @@ def resolve_parent_snapshot_for_item(
     """Return `(parent_ref_name, parent_id, parent_sha)` for the nearest snapshotted ancestor."""
     if item.exploration_id == BASELINE_ID:
         return None, None, None
-    queue: deque[str] = deque(
-        dict.fromkeys(
-            [
-                *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else []),
-                *item.parent_exploration_ids,
-            ]
-        )
-    )
-    visited: set[str] = {item.exploration_id} if item.exploration_id is not None else set()
-    while queue:
-        ancestor_id = queue.popleft()
-        if ancestor_id in visited:
-            continue
-        visited.add(ancestor_id)
+
+    def item_parents(node: ExplorationItem) -> list[str]:
+        return [
+            *([node.provisioned_from_parent_id] if node.provisioned_from_parent_id else []),
+            *node.parent_exploration_ids,
+        ]
+
+    for ancestor_id in iter_lineage_ancestor_ids(
+        item.exploration_id,
+        item_parents(item),
+        lambda aid: item_parents(anc) if (anc := items_by_id.get(aid)) is not None else (),
+    ):
         if ancestor_id in refs_map:
             return (
                 node_snapshot_ref_name(ancestor_id, namespace=session_namespace),
                 ancestor_id,
                 refs_map[ancestor_id],
             )
-        ancestor_item = items_by_id.get(ancestor_id)
-        if ancestor_item is not None:
-            if ancestor_item.provisioned_from_parent_id:
-                queue.append(ancestor_item.provisioned_from_parent_id)
-            queue.extend(ancestor_item.parent_exploration_ids)
-    if BASELINE_ID not in visited and BASELINE_ID in refs_map:
-        return (
-            node_snapshot_ref_name(BASELINE_ID, namespace=session_namespace),
-            BASELINE_ID,
-            refs_map[BASELINE_ID],
-        )
     return None, None, None
 
 
-def snapshot_git_lineage_nodes(
-    session_root: Path,
-    items: Sequence[ExplorationItem],
+def standalone_repo_holds_surviving_refs(
+    repo_root: Path,
     *,
+    owner_item_id: str,
     items_by_id: Mapping[str, ExplorationItem],
     existing_checkout_by_id: Mapping[str, Path],
-    durable_git_common_by_id: Mapping[str, Path],
-    existing_refs_by_common: Mapping[Path, dict[str, str]],
-    session_namespace: str,
-    cache: dict[str, Any],
-) -> tuple[dict[str, tuple[Path, str, str, str | None, str | None]], bool]:
-    """Incrementally snapshot settled Git nodes using `snapshot-cache.json` to skip unchanged trees."""
-    known_refs_by_common: dict[Path, dict[str, str]] = {
-        common_dir: dict(ref_map) for common_dir, ref_map in existing_refs_by_common.items()
-    }
-    committed: dict[str, tuple[Path, str, str, str | None, str | None]] = {}
-    cached_nodes: dict[str, Any] = cache.setdefault("nodes", {})
-    skipped_nodes: dict[str, Any] = cache.setdefault("skipped_nodes", {})
-    cache_dirty = cache.get("namespace") != session_namespace
-    if cache_dirty:
-        cache["namespace"] = session_namespace
-
-    for item in sort_items_topologically(items, items_by_id):
-        item_id = item.exploration_id
-        if (
-            item_id is None
-            or item.cleanup_pending
-            or item.status not in ("mature", "retired", "rejected")
-            or item_id not in durable_git_common_by_id
-            or item_id not in existing_checkout_by_id
-        ):
+    session_namespace: str | None,
+    bundle_paths: Sequence[Path],
+) -> bool:
+    """Return True if standalone `repo_root/.git` holds snapshot refs still needed by other items."""
+    if session_namespace is None:
+        return False
+    common_dir = resolve_git_common_dir(repo_root)
+    if common_dir is None:
+        return False
+    refs_in_repo = list_git_node_snapshot_refs(common_dir, namespace=session_namespace)
+    if not refs_in_repo:
+        return False
+    bundle_refs: dict[str, tuple[str, str]] = {}
+    for bundle_path in bundle_paths:
+        bundle_refs.update(list_git_bundle_node_refs(bundle_path, namespace=session_namespace))
+    for node_id in refs_in_repo:
+        if node_id == owner_item_id:
             continue
-        common_dir = durable_git_common_by_id[item_id]
-        checkout = existing_checkout_by_id[item_id]
-        try:
-            ref_name = node_snapshot_ref_name(item_id, namespace=session_namespace)
-        except ValueError:
+        other_item = items_by_id.get(node_id)
+        if other_item is None:
             continue
-
-        refs_map = known_refs_by_common.setdefault(common_dir, {})
-        parent_ref_name, parent_id_used, parent_sha = resolve_parent_snapshot_for_item(
-            item,
-            items_by_id=items_by_id,
-            refs_map=refs_map,
-            session_namespace=session_namespace,
-        )
-        existing_ref_sha = refs_map.get(item_id)
-        current_fp = compute_workspace_fingerprint(checkout)
-        cached_entry = cached_nodes.get(item_id)
-        if (
-            current_fp is not None
-            and isinstance(cached_entry, dict)
-            and existing_ref_sha is not None
-            and cached_entry.get("fingerprint") == current_fp
-            and cached_entry.get("common_dir") == str(common_dir)
-            and cached_entry.get("parent_sha") == parent_sha
-            and cached_entry.get("commit_sha") == existing_ref_sha
-            and cached_entry.get("ref_name") == ref_name
-        ):
-            committed[item_id] = (
-                common_dir,
-                ref_name,
-                existing_ref_sha,
-                parent_ref_name,
-                parent_id_used,
-            )
-            continue
-
-        nested_git = has_nested_git_marker(checkout)
-        skipped_entry = skipped_nodes.get(item_id)
-        if (
-            existing_ref_sha is None
-            and current_fp is not None
-            and isinstance(skipped_entry, dict)
-            and skipped_entry.get("fingerprint") == current_fp
-            and skipped_entry.get("common_dir") == str(common_dir)
-            and skipped_entry.get("has_nested_git") == nested_git
-        ):
-            continue
-
-        snapshot_sha = commit_workspace_snapshot_ref(
-            checkout,
-            ref_name=ref_name,
-            parent_ref=parent_ref_name,
-            message=f"ForeRSI node #{item_id}: {item.name}",
-        )
-        if snapshot_sha is not None:
-            refs_map[item_id] = snapshot_sha
-            committed[item_id] = (
-                common_dir,
-                ref_name,
-                snapshot_sha,
-                parent_ref_name,
-                parent_id_used,
-            )
-            if item_id in skipped_nodes:
-                skipped_nodes.pop(item_id, None)
-                cache_dirty = True
-            if current_fp is not None:
-                cached_nodes[item_id] = {
-                    "fingerprint": current_fp,
-                    "parent_sha": parent_sha,
-                    "common_dir": str(common_dir),
-                    "ref_name": ref_name,
-                    "commit_sha": snapshot_sha,
-                }
-                cache_dirty = True
-        elif current_fp is not None:
-            skipped_nodes[item_id] = {
-                "fingerprint": current_fp,
-                "common_dir": str(common_dir),
-                "has_nested_git": nested_git,
-            }
-            cache_dirty = True
-
-    external_recorded = set(cache.get("external_common_dirs", ()))
-    for common_dir in dict.fromkeys(durable_git_common_by_id.values()):
-        if not inside_directory(common_dir, session_root):
-            common_str = str(common_dir.resolve())
-            if common_str not in external_recorded:
-                external_recorded.add(common_str)
-                cache["external_common_dirs"] = sorted(external_recorded)
-                cache_dirty = True
-    return committed, cache_dirty
+        if other_item.status == "mature":
+            return True
+        if node_id not in existing_checkout_by_id and node_id not in bundle_refs:
+            return True
+    return False
 
 
-def sync_external_lineage_bundles(
-    session_root: Path,
+def iter_pool_git_repositories(
+    pool: ExplorationPool,
     *,
-    external_common_dirs: Collection[Path],
-    session_namespace: str,
-    cache: dict[str, Any],
-) -> tuple[set[Path], bool]:
-    """Export portable `.bundle` files for external repos only when snapshot SHAs changed.
+    preferred_item_id: str | None = None,
+    exclude_workspace: Path | None = None,
+) -> list[tuple[Path, Path]]:
+    """Return deduplicated `(common_dir, repo_checkout)` pairs reachable from `pool`."""
+    items = pool.list()
+    ordered_ids: list[str] = []
+    if preferred_item_id is not None:
+        ordered_ids.append(preferred_item_id)
+    if BASELINE_ID not in ordered_ids:
+        ordered_ids.append(BASELINE_ID)
+    for item in reversed(items):
+        if item.exploration_id is not None and item.exploration_id not in ordered_ids:
+            ordered_ids.append(item.exploration_id)
 
-    Persists `primary_common_dir` in `snapshot-cache.json` once `lineage.bundle` is assigned so
-    adding an alphabetically earlier external repository never flips bundle filenames across repos.
-    """
-    resolved_externals = sorted(
-        {path.resolve() for path in external_common_dirs if path.is_dir()},
-        key=str,
-    )
-    if not resolved_externals:
-        return set(), False
-
-    bundles_meta: dict[str, Any] = cache.setdefault("bundles", {})
-    failed_meta: dict[str, Any] = cache.setdefault("failed_bundles", {})
-    cache_dirty = False
-    raw_primary = cache.get("primary_common_dir")
-    if isinstance(raw_primary, str) and raw_primary.strip():
-        primary_common = Path(raw_primary).resolve()
-    else:
-        primary_common = resolved_externals[0]
-        cache["primary_common_dir"] = str(primary_common)
-        cache_dirty = True
-
-    failed_dirs: set[Path] = set()
-    for common_dir in resolved_externals:
-        common_key = str(common_dir)
-        bundle_path = session_lineage_bundle_path(
-            session_root,
-            common_dir=common_dir,
-            primary_common_dir=primary_common,
-        )
-        refs_map = list_git_node_snapshot_refs(common_dir, namespace=session_namespace)
-        if bundle_path.is_file() and not bundle_path.is_symlink():
-            bundle_refs = list_git_bundle_node_refs(bundle_path, namespace=session_namespace)
-            if any(node_id not in refs_map for node_id in bundle_refs):
-                if fetch_git_snapshot_bundle_refs(
-                    common_dir, bundle_path, namespace=session_namespace
-                ):
-                    refs_map = list_git_node_snapshot_refs(common_dir, namespace=session_namespace)
-                else:
-                    failed_dirs.add(common_dir)
-                    continue
-        if not refs_map:
+    items_by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
+    seen_commons: set[Path] = set()
+    repositories: list[tuple[Path, Path]] = []
+    for item_id in ordered_ids:
+        item = items_by_id.get(item_id)
+        if item is None or not is_populated_checkout_directory(item.code_workspace_path):
             continue
-        refs_digest = compute_refs_digest(refs_map)
-        saved_entry = bundles_meta.get(common_key)
-        if (
-            bundle_path.is_file()
-            and not bundle_path.is_symlink()
-            and isinstance(saved_entry, dict)
-            and saved_entry.get("refs_digest") == refs_digest
-            and saved_entry.get("bundle_path") == str(bundle_path)
-        ):
-            if common_key in failed_meta:
-                failed_meta.pop(common_key, None)
-                cache_dirty = True
+        assert item.code_workspace_path is not None
+        checkout = Path(item.code_workspace_path).resolve()
+        if exclude_workspace is not None and same_directory(checkout, exclude_workspace):
             continue
-
-        if failed_meta.get(common_key) == refs_digest:
-            failed_dirs.add(common_dir)
+        if not (checkout / ".git").exists():
             continue
-
-        if export_git_snapshot_bundle(common_dir, bundle_path, namespace=session_namespace):
-            bundles_meta[common_key] = {
-                "refs_digest": refs_digest,
-                "bundle_path": str(bundle_path),
-            }
-            failed_meta.pop(common_key, None)
-            cache_dirty = True
-        else:
-            failed_meta[common_key] = refs_digest
-            failed_dirs.add(common_dir)
-            cache_dirty = True
-    return failed_dirs, cache_dirty
-
-
-def snapshot_portable_git_lineage(session_root: Path) -> None:
-    """Refresh Git snapshot refs and `<session>/runtime/git_lineage/lineage.bundle` for portability."""
-    resolved_session = session_root.resolve()
-    database_path = resolved_session / "explorations" / "lineage.sqlite3"
-    if not database_path.is_file():
-        return
-
-    from forersi.workflow_runtimes.exploration_pool import ExplorationPool
-
-    with acquire_session_lineage_lock(resolved_session), suppress(OSError, ValueError):
-        pool = ExplorationPool(resolved_session, read_only=True)
-        items = pool.list()
-        if not items:
-            return
-        existing_checkout_by_id: dict[str, Path] = {}
-        git_common_by_id: dict[str, Path] = {}
-        for item in items:
-            if item.exploration_id is None or not item.code_workspace_path:
-                continue
-            raw_path = Path(item.code_workspace_path)
-            if raw_path.is_symlink() or not raw_path.is_dir():
-                continue
-            resolved_ws = raw_path.resolve()
-            existing_checkout_by_id[item.exploration_id] = resolved_ws
-            if (resolved_ws / ".git").exists():
-                common_dir = resolve_git_common_dir(resolved_ws)
-                if common_dir is not None and (
-                    item.exploration_id == BASELINE_ID
-                    or (
-                        not same_directory(common_dir, resolved_ws)
-                        and not inside_directory(common_dir, resolved_ws)
-                    )
-                ):
-                    git_common_by_id[item.exploration_id] = common_dir
-
-        if not any(item_id != BASELINE_ID for item_id in git_common_by_id):
-            return
-        items_by_id = {
-            item.exploration_id: item for item in items if item.exploration_id is not None
-        }
-        session_ns = ensure_session_snapshot_namespace(pool)
-        existing_refs_by_common = {
-            common_dir: list_git_node_snapshot_refs(common_dir, namespace=session_ns)
-            for common_dir in dict.fromkeys(git_common_by_id.values())
-        }
-        cache = load_snapshot_cache(resolved_session)
-        _, snap_dirty = snapshot_git_lineage_nodes(
-            resolved_session,
-            items,
-            items_by_id=items_by_id,
-            existing_checkout_by_id=existing_checkout_by_id,
-            durable_git_common_by_id=git_common_by_id,
-            existing_refs_by_common=existing_refs_by_common,
-            session_namespace=session_ns,
-            cache=cache,
-        )
-        external_commons = {
-            common_dir
-            for common_dir in git_common_by_id.values()
-            if not inside_directory(common_dir, resolved_session)
-        }
-        _, bundle_dirty = sync_external_lineage_bundles(
-            resolved_session,
-            external_common_dirs=external_commons,
-            session_namespace=session_ns,
-            cache=cache,
-        )
-        if snap_dirty or bundle_dirty:
-            save_snapshot_cache(resolved_session, cache)
-
-
-def hydrate_relocated_git_lineage_refs(
-    session_root: Path,
-    target_common_dirs: Sequence[Path],
-) -> None:
-    """Import missing portable bundle refs into the primary standalone repo inside `session_root`."""
-    resolved_session = session_root.resolve()
-    bundles = iter_session_lineage_bundles(resolved_session)
-    if not bundles or not target_common_dirs:
-        return
-    session_ns = read_session_snapshot_namespace_from_dir(resolved_session)
-    if session_ns is None:
-        return
-    for raw_common in target_common_dirs:
-        if not raw_common.is_dir() or raw_common.is_symlink():
+        common_dir = resolve_git_common_dir(checkout)
+        if common_dir is None or common_dir in seen_commons:
             continue
-        common_dir = raw_common.resolve()
-        if not inside_directory(common_dir, resolved_session):
-            continue
-        for bundle_path in bundles:
-            fetch_git_snapshot_bundle_refs(common_dir, bundle_path, namespace=session_ns)
-        return
+        seen_commons.add(common_dir)
+        repositories.append((common_dir, checkout))
+    return repositories
 
 
-def rotate_isolated_session_lineage_namespace(
-    session_root: Path,
-    *,
-    local_common_dirs: Sequence[Path] = (),
-) -> str | None:
-    """Rotate `session_root`'s Git lineage namespace and clear external cache entries on isolation.
+def sort_items_topologically(
+    items: Sequence[ExplorationItem],
+    items_by_id: Mapping[str, ExplorationItem],
+) -> list[ExplorationItem]:
+    """Return `items` ordered parents-before-children (`#0` first) while tolerating cycles."""
+    depth_cache: dict[str, int] = {}
 
-    Called by `session_git_repair.repair_relocated_git_workspaces(..., isolate_external_worktrees=True)`
-    so forked copies (`outputs/sessA -> outputs/sessB`) never share `<nsA>` or delete `sessA`'s
-    external repository refs when `sessB` is later deleted.
-    """
-    resolved_session = session_root.resolve()
-    lineage_dir = session_lineage_directory(resolved_session)
-    old_ns = read_session_snapshot_namespace_from_dir(resolved_session)
-    bundles = iter_session_lineage_bundles(resolved_session)
-    if old_ns is None and not lineage_dir.is_dir() and not bundles:
-        return None
+    def lineage_depth(node_id: str, visiting: set[str]) -> int:
+        if node_id in depth_cache:
+            return depth_cache[node_id]
+        if node_id == BASELINE_ID:
+            depth_cache[node_id] = 0
+            return 0
+        if node_id in visiting:
+            return 1
+        item = items_by_id.get(node_id)
+        if item is None:
+            return 0
+        next_visiting = visiting | {node_id}
+        parent_ids = [
+            *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else []),
+            *item.parent_exploration_ids,
+        ]
+        parent_depths = [
+            lineage_depth(pid, next_visiting)
+            for pid in dict.fromkeys(parent_ids)
+            if pid and pid != node_id and pid in items_by_id
+        ]
+        depth = (max(parent_depths) + 1) if parent_depths else 1
+        depth_cache[node_id] = depth
+        return depth
 
-    with acquire_session_lineage_lock(resolved_session):
-        new_ns = uuid4().hex[:16]
-        lineage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private_text(lineage_dir / SESSION_NAMESPACE_FILENAME, f"{new_ns}\n")
+    indexed = [
+        (lineage_depth(item.exploration_id, set()), idx, item)
+        for idx, item in enumerate(items)
+        if item.exploration_id is not None
+    ]
+    indexed.sort(key=lambda entry: (entry[0], entry[1]))
+    return [entry[2] for entry in indexed]
 
-        if old_ns is not None and old_ns != new_ns:
-            primary_local: Path | None = None
-            for raw_common in local_common_dirs:
-                if raw_common.is_dir() and not raw_common.is_symlink():
-                    resolved_common = raw_common.resolve()
-                    if inside_directory(resolved_common, resolved_session):
-                        remap_repo_snapshot_namespace(
-                            resolved_common, old_namespace=old_ns, new_namespace=new_ns
-                        )
-                        if primary_local is None:
-                            primary_local = resolved_common
 
-            if bundles:
-                rewrite_session_bundles_namespace(
-                    resolved_session,
-                    bundles=bundles,
-                    primary_local_common=primary_local,
-                    old_namespace=old_ns,
-                    new_namespace=new_ns,
-                )
-            rewrite_session_patch_namespaces(
-                resolved_session, old_namespace=old_ns, new_namespace=new_ns
-            )
+# ------------------------------------------------------------------
+# Low-level Git ref, bundle, trailer, and working-tree safety helpers
+# ------------------------------------------------------------------
 
-        save_snapshot_cache(resolved_session, default_snapshot_cache(namespace=new_ns))
-        return new_ns
+
+def update_snapshot_refs(common_dir: Path, commands: Sequence[str]) -> bool:
+    """Execute one atomic LF-delimited `git update-ref --stdin` transaction in `common_dir`."""
+    if not commands:
+        return True
+    payload = "".join(f"{command}\n" for command in commands)
+    return run_git(common_dir, ["update-ref", "--stdin"], input_text=payload).returncode == 0
 
 
 def delete_session_snapshot_refs(common_dir: Path, *, namespace: str) -> int:
@@ -1182,128 +1356,6 @@ def delete_session_snapshot_refs(common_dir: Path, *, namespace: str) -> int:
         commands = [f"delete {ref_name}" for ref_name in ref_names]
         return len(ref_names) if update_snapshot_refs(resolved_common, commands) else 0
     return 0
-
-
-def cleanup_deleted_session_git_refs(
-    session_dirs: Sequence[Path],
-    *,
-    external_common_dirs: Collection[Path],
-    cache_root: Path | None = None,
-) -> int:
-    """Remove session-scoped `refs/forersi/sessions/<ns>/*` from external and cache repos on delete."""
-    namespaces: set[str] = set()
-    candidate_commons: set[Path] = {
-        path.resolve() for path in external_common_dirs if path.is_dir()
-    }
-
-    for target_dir in session_dirs:
-        if not target_dir.is_dir():
-            continue
-        if (ns := read_session_snapshot_namespace_from_dir(target_dir)) is not None:
-            namespaces.add(ns)
-        cache = load_snapshot_cache(target_dir)
-        cached_ns = cache.get("namespace")
-        if isinstance(cached_ns, str) and cached_ns.strip():
-            with suppress(ValueError):
-                namespaces.add(validate_snapshot_ref_token(cached_ns, label="namespace"))
-        for raw_common in cache.get("external_common_dirs", ()):
-            common_path = Path(raw_common)
-            if common_path.is_dir():
-                candidate_commons.add(common_path.resolve())
-        for node_entry in cache.get("nodes", {}).values():
-            if isinstance(node_entry, dict) and isinstance(node_entry.get("common_dir"), str):
-                common_path = Path(node_entry["common_dir"])
-                if common_path.is_dir():
-                    candidate_commons.add(common_path.resolve())
-
-    if cache_root is not None:
-        repos_root = cache_root / "repos"
-        if repos_root.is_dir():
-            with suppress(OSError):
-                for repo_dir in repos_root.iterdir():
-                    if not repo_dir.is_dir() or repo_dir.is_symlink():
-                        continue
-                    common = resolve_git_common_dir(repo_dir)
-                    if common is not None and common.is_dir():
-                        candidate_commons.add(common.resolve())
-
-    if not namespaces or not candidate_commons:
-        return 0
-
-    resolved_session_roots = [path.resolve() for path in session_dirs if path.exists()]
-    deleted_total = 0
-    for common_dir in sorted(candidate_commons, key=str):
-        if any(
-            same_directory(common_dir, root) or inside_directory(common_dir, root)
-            for root in resolved_session_roots
-        ):
-            continue
-        for ns in sorted(namespaces):
-            deleted_total += delete_session_snapshot_refs(common_dir, namespace=ns)
-    return deleted_total
-
-
-# ------------------------------------------------------------------
-# Low-level Git ref, bundle, trailer, safety, and topology helpers
-# ------------------------------------------------------------------
-
-
-def clean_git_subprocess_env() -> dict[str, str]:
-    """Return a copy of `os.environ` stripped of ambient `GIT_*` index/dir overrides."""
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE"}
-    }
-
-
-def run_git(
-    cwd: Path | None,
-    args: Sequence[str],
-    *,
-    input_text: str | None = None,
-    input_bytes: bytes | None = None,
-    env: Mapping[str, str] | None = None,
-    timeout: int = 30,
-    check: bool = False,
-    binary: bool = False,
-) -> subprocess.CompletedProcess[Any]:
-    """Run one non-interactive `git` subprocess without Windows text-mode CRLF `stdin` translation."""
-    if input_text is not None and input_bytes is not None:
-        raise ValueError("Pass at most one of `input_text` or `input_bytes` to `run_git`.")
-    cmd = ["git", *(["-C", str(cwd)] if cwd is not None else []), *args]
-    stdin_bytes = input_text.encode("utf-8") if input_text is not None else input_bytes
-    proc = subprocess.run(
-        cmd,
-        stdin=None if stdin_bytes is not None else subprocess.DEVNULL,
-        input=stdin_bytes,
-        capture_output=True,
-        env=dict(env) if env is not None else None,
-        timeout=timeout,
-        check=False,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
-    )
-    if binary:
-        if check and proc.returncode != 0:
-            raise subprocess.CalledProcessError(
-                proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
-            )
-        return proc
-    stdout_text = proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    stderr_text = proc.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    if check and proc.returncode != 0:
-        raise subprocess.CalledProcessError(
-            proc.returncode, cmd, output=stdout_text, stderr=stderr_text
-        )
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout_text, stderr_text)
-
-
-def update_snapshot_refs(common_dir: Path, commands: Sequence[str]) -> bool:
-    """Execute one atomic LF-delimited `git update-ref --stdin` transaction in `common_dir`."""
-    if not commands:
-        return True
-    payload = "".join(f"{command}\n" for command in commands)
-    return run_git(common_dir, ["update-ref", "--stdin"], input_text=payload).returncode == 0
 
 
 def validate_snapshot_ref_token(raw_token: str, *, label: str) -> str:
@@ -1594,8 +1646,6 @@ def rewrite_session_patch_namespaces(
     new_namespace: str,
 ) -> None:
     """Update `# git-snapshot-ref:` / `# git-parent-ref:` namespace prefixes inside `explorations/*/workspace.patch`."""
-    from forersi.utils.paths import write_private_bytes
-
     explorations_root = session_root / "explorations"
     if not explorations_root.is_dir():
         return
@@ -1620,119 +1670,6 @@ def rewrite_session_patch_namespaces(
                     changed = True
             if changed:
                 write_private_bytes(patch_file, b"".join(lines))
-
-
-def standalone_repo_holds_surviving_refs(
-    repo_root: Path,
-    *,
-    owner_item_id: str,
-    items_by_id: Mapping[str, ExplorationItem],
-    existing_checkout_by_id: Mapping[str, Path],
-    session_namespace: str | None,
-    bundle_paths: Sequence[Path],
-) -> bool:
-    """Return True if standalone `repo_root/.git` holds snapshot refs still needed by other items."""
-    if session_namespace is None:
-        return False
-    common_dir = resolve_git_common_dir(repo_root)
-    if common_dir is None:
-        return False
-    refs_in_repo = list_git_node_snapshot_refs(common_dir, namespace=session_namespace)
-    if not refs_in_repo:
-        return False
-    bundle_refs: dict[str, tuple[str, str]] = {}
-    for bundle_path in bundle_paths:
-        bundle_refs.update(list_git_bundle_node_refs(bundle_path, namespace=session_namespace))
-    for node_id in refs_in_repo:
-        if node_id == owner_item_id:
-            continue
-        other_item = items_by_id.get(node_id)
-        if other_item is None:
-            continue
-        if other_item.status == "mature":
-            return True
-        if node_id not in existing_checkout_by_id and node_id not in bundle_refs:
-            return True
-    return False
-
-
-def iter_pool_git_repositories(
-    pool: ExplorationPool,
-    *,
-    preferred_item_id: str | None = None,
-    exclude_workspace: Path | None = None,
-) -> list[tuple[Path, Path]]:
-    """Return deduplicated `(common_dir, repo_checkout)` pairs reachable from `pool`."""
-    items = pool.list()
-    ordered_ids: list[str] = []
-    if preferred_item_id is not None:
-        ordered_ids.append(preferred_item_id)
-    if BASELINE_ID not in ordered_ids:
-        ordered_ids.append(BASELINE_ID)
-    for item in reversed(items):
-        if item.exploration_id is not None and item.exploration_id not in ordered_ids:
-            ordered_ids.append(item.exploration_id)
-
-    items_by_id = {item.exploration_id: item for item in items if item.exploration_id is not None}
-    seen_commons: set[Path] = set()
-    repositories: list[tuple[Path, Path]] = []
-    for item_id in ordered_ids:
-        item = items_by_id.get(item_id)
-        if item is None or not is_populated_checkout_directory(item.code_workspace_path):
-            continue
-        assert item.code_workspace_path is not None
-        checkout = Path(item.code_workspace_path).resolve()
-        if exclude_workspace is not None and same_directory(checkout, exclude_workspace):
-            continue
-        if not (checkout / ".git").exists():
-            continue
-        common_dir = resolve_git_common_dir(checkout)
-        if common_dir is None or common_dir in seen_commons:
-            continue
-        seen_commons.add(common_dir)
-        repositories.append((common_dir, checkout))
-    return repositories
-
-
-def sort_items_topologically(
-    items: Sequence[ExplorationItem],
-    items_by_id: Mapping[str, ExplorationItem],
-) -> list[ExplorationItem]:
-    """Return `items` ordered parents-before-children (`#0` first) while tolerating cycles."""
-    depth_cache: dict[str, int] = {}
-
-    def lineage_depth(node_id: str, visiting: set[str]) -> int:
-        if node_id in depth_cache:
-            return depth_cache[node_id]
-        if node_id == BASELINE_ID:
-            depth_cache[node_id] = 0
-            return 0
-        if node_id in visiting:
-            return 1
-        item = items_by_id.get(node_id)
-        if item is None:
-            return 0
-        next_visiting = visiting | {node_id}
-        parent_ids = [
-            *([item.provisioned_from_parent_id] if item.provisioned_from_parent_id else []),
-            *item.parent_exploration_ids,
-        ]
-        parent_depths = [
-            lineage_depth(pid, next_visiting)
-            for pid in dict.fromkeys(parent_ids)
-            if pid and pid != node_id and pid in items_by_id
-        ]
-        depth = (max(parent_depths) + 1) if parent_depths else 1
-        depth_cache[node_id] = depth
-        return depth
-
-    indexed = [
-        (lineage_depth(item.exploration_id, set()), idx, item)
-        for idx, item in enumerate(items)
-        if item.exploration_id is not None
-    ]
-    indexed.sort(key=lambda entry: (entry[0], entry[1]))
-    return [entry[2] for entry in indexed]
 
 
 def compute_refs_digest(refs_map: Mapping[str, str]) -> str:
@@ -1796,23 +1733,15 @@ def write_temp_index_tree(
             encoded_paths = b"\x00".join(
                 rel_path.encode("utf-8", errors="surrogateescape") for rel_path in extra_paths
             )
-            subprocess.run(
-                [
-                    "git",
-                    "--literal-pathspecs",
-                    "-C",
-                    str(resolved),
-                    "add",
-                    "-f",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ],
-                input=encoded_paths,
-                capture_output=True,
+            run_git(
+                resolved,
+                ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                git_flags=("--literal-pathspecs",),
+                input_bytes=encoded_paths,
                 env=index_env,
                 timeout=60,
                 check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
+                binary=True,
             )
         tree_proc = run_git(resolved, ["write-tree"], env=index_env, timeout=30, check=True)
         return tree_proc.stdout.strip() or None

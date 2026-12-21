@@ -49,7 +49,7 @@ Mainline DeepEP V2.5 on NVIDIA hardware requires Hopper or newer GPUs, CUDA 13.1
 ## Results and Boundaries
 
 - Structural outcomes: DBO hides cross-rank `dispatch` and `combine` transfers behind independent attention and expert compute when batch concurrency supports two balanced microbatches, while SBO trims exposed `combine` latency on single batches by streaming completed tiles early.
-- Trade-offs and boundaries: Both techniques pay synchronization and device-signaling overhead. If communication kernels steal enough SMs to cause GEMM wave quantization, overlapping a larger region can increase total layer time instead of reducing it. In addition, DeepEP V2.5 `main` actively uses GPU SMs for EP dispatch/combine rather than zero-SM background RDMA, SBO PR #483 lives on the `antgroup-opt` branch rather than V2 `main`, and PR #453 remains unmerged at the referenced snapshot—so operators must verify exact branch and batch-size eligibility before assuming overlap is active.
+- Trade-offs and boundaries: Both techniques pay synchronization and device-signaling overhead. If communication kernels steal enough SMs to cause GEMM wave quantization, overlapping a larger region can increase total layer time instead of reducing it. In addition, DeepEP V2.5 `main` actively uses GPU SMs for EP dispatch/combine rather than zero-SM background RDMA, SBO PR #483 lives on the `antgroup-opt` branch rather than V2 `main`, and PR #453 remains unmerged at the referenced snapshot, so operators must verify exact branch and batch-size eligibility before assuming overlap is active.
 
 ## References
 

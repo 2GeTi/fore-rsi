@@ -49,6 +49,24 @@ __all__ = [
 ]
 
 
+@dataclass
+class ToolServerEndpoint:
+    """Capability URL, `tools/list` readiness flag, and shutdown events for one mounted `MCPServer`."""
+
+    url: str
+    stop_event: anyio.Event
+    closed_event: anyio.Event
+    tools_listed: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class LoopbackListener(Protocol):
+    """Protocol implemented by `LocalMcpServer` for `anyio.TaskGroup.start(...)`."""
+
+    async def listen(self, *, task_status: TaskStatus[str]) -> None:
+        """Bind an ephemeral loopback socket and report its origin URL via `task_status`."""
+        ...
+
+
 class ToolMcpHost:
     """Serve per-agent MCP tool sets over one shared `127.0.0.1` HTTP listener per workflow.
 
@@ -218,14 +236,14 @@ def register_agent_tool(
             continue
         ann = parameter.annotation
         if isinstance(ann, str) and isinstance(tool_globals, dict):
-            with suppress(Exception):
+            with suppress(NameError, SyntaxError, TypeError, AttributeError):
                 ann = eval(ann, tool_globals)
         exposed_parameters.append(parameter.replace(annotation=ann))
         if ann is not public.empty:
             resolved_annotations[parameter.name] = ann
     return_ann = public.return_annotation
     if isinstance(return_ann, str) and isinstance(tool_globals, dict):
-        with suppress(Exception):
+        with suppress(NameError, SyntaxError, TypeError, AttributeError):
             return_ann = eval(return_ann, tool_globals)
     if return_ann is not public.empty:
         resolved_annotations["return"] = return_ann
@@ -249,16 +267,6 @@ def create_tool_mcp(tools: Sequence[AgentTool]) -> MCPServer:
     for tool in tools:
         server.add_tool(tool, structured_output=True)
     return server
-
-
-@dataclass
-class ToolServerEndpoint:
-    """Capability URL, `tools/list` readiness flag, and shutdown events for one mounted `MCPServer`."""
-
-    url: str
-    stop_event: anyio.Event
-    closed_event: anyio.Event
-    tools_listed: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 def observe_mcp_tools_list(app: ASGIApp, endpoint: ToolServerEndpoint) -> ASGIApp:
@@ -382,14 +390,6 @@ def local_mcp_server_class() -> type:
             yield
 
     return LocalMcpServer
-
-
-class LoopbackListener(Protocol):
-    """Protocol implemented by `LocalMcpServer` for `anyio.TaskGroup.start(...)`."""
-
-    async def listen(self, *, task_status: TaskStatus[str]) -> None:
-        """Bind an ephemeral loopback socket and report its origin URL via `task_status`."""
-        ...
 
 
 def create_local_mcp_server(router: Router) -> LoopbackListener:

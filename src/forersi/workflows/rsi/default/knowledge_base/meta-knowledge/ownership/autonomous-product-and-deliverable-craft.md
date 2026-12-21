@@ -21,7 +21,7 @@ Observable warning signs appear whenever primary product ownership is missing:
 
 1. Firsthand end-user audit alongside primary-record diagnosis: use raw transcripts, code, and artifacts to diagnose *why* behavior happened, and open rendered deliverables (`report.md`, `report_assets/`, `frontier_brief.md`, `knowledge_base/`, live UI/CLI/web surfaces) directly to judge *what the user actually experiences*.
 2. Subtractive copy and kinetic visual craft: strip redundant chrome, internal enum/ID noise, and defensive boilerplate so status, breakthroughs, and next actions read naturally in seconds. Where figures, charts, or system views communicate progression or multi-stage flow, favor direct-output vector and animated formats (with clean static fallback frames) that highlight key inflections cleanly.
-3. Full-symmetry global sweeps over incremental patches: whenever resolving a bug or upgrading a flow, step back to zero, trace the owning abstraction, and update every symmetric state (`run`, `attach`, `standby`, `resume`; active and dormant views; horizontal and vertical controls; all producers, consumers, and docs) in one clean cut—re-auditing globally until zero inconsistencies remain.
+3. Full-symmetry global sweeps over incremental patches: whenever resolving a bug or upgrading a flow, step back to zero, trace the owning abstraction, and update every symmetric state (`run`, `attach`, `standby`, `resume`; active and dormant views; horizontal and vertical controls; all producers, consumers, and docs) in one clean cut, re-auditing globally until zero inconsistencies remain.
 4. Zero-deadlock failure recovery and joint resource economy: ensure adverse boundaries (quota exhaustion, expired credentials, budget caps, input jitter, scarce disk) surface plain human diagnostics and zero-LLM recovery paths, while guarding tokens, compute hours, and local SSD headroom (`disk_free_gib`) via event-driven wakeups, fast pre-screens, and copy-on-write / deduplicated storage.
 
 ## Practice
@@ -36,7 +36,7 @@ Observable warning signs appear whenever primary product ownership is missing:
 
 ## Boundaries and Exceptions
 
-Pure headless kernel or mathematical sub-problems without custom UI surfaces still produce human-read `report.md` narratives, node titles, `record.md` analyses, `shared/` CLIs, and `knowledge_base/` entries—apply subtractive readability, honest attribution, and clean disk hygiene to those deliverables without inventing unrelated UI scaffolding outside the task's scope.
+Pure headless kernel or mathematical sub-problems without custom UI surfaces still produce human-read `report.md` narratives, node titles, `record.md` analyses, `shared/` CLIs, and `knowledge_base/` entries; apply subtractive readability, honest attribution, and clean disk hygiene to those deliverables without inventing unrelated UI scaffolding outside the task's scope.
 
 ## Examples and References
 

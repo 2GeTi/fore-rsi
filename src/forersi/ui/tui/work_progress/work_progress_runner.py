@@ -6,7 +6,6 @@
 import os
 import sys
 import time
-import zipfile
 from pathlib import Path
 
 from loguru import logger
@@ -120,12 +119,8 @@ def run_embedded_page() -> None:
 
 
 def is_valid_runtime_entry(entry_path: Path | None) -> bool:
-    """Return `True` when `entry_path` is a runnable `work-progress-runtime` directory or `.pyz`."""
-    if entry_path is None:
-        return False
-    if entry_path.is_dir():
-        return (entry_path / "__main__.py").is_file()
-    return entry_path.is_file() and zipfile.is_zipfile(entry_path)
+    """Return `True` when `entry_path` is a runnable `work-progress-runtime` directory."""
+    return entry_path is not None and entry_path.is_dir() and (entry_path / "__main__.py").is_file()
 
 
 def ensure_runtime_entry_pythonpath(entry_path: Path | None) -> None:
@@ -136,7 +131,7 @@ def ensure_runtime_entry_pythonpath(entry_path: Path | None) -> None:
     existing = [
         item
         for item in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-        if item and item != entry_str and not item.endswith(".pyz")
+        if item and item != entry_str
     ]
     os.environ["PYTHONPATH"] = os.pathsep.join([entry_str, *existing])
 

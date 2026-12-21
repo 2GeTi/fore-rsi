@@ -51,7 +51,7 @@ on client_disconnect or error:
     propagate abort across stages; drain in-flight kernels before freeing buffers
 ```
 
-Chunked decoding requires no model retraining and uses standard released text, codec, vocoder, and VAE checkpoints—unlike [few-step causal distillation](few-step-distillation.md), which alters diffusion student weights. However, the underlying model architecture and pipeline implementation must genuinely support causal or windowed incremental decoding; flipping a transport streaming flag cannot stream an architecture whose bidirectional attention or monolithic 3D VAE requires the complete sequence upfront. In addition, vocoder and VAE stages often carry distinct FP32/BF16 numerical precision requirements and custom CUDA kernel dependencies separate from the BF16/FP16 transformer backbone.
+Chunked decoding requires no model retraining and uses standard released text, codec, vocoder, and VAE checkpoints, unlike [few-step causal distillation](few-step-distillation.md), which alters diffusion student weights. However, the underlying model architecture and pipeline implementation must genuinely support causal or windowed incremental decoding; flipping a transport streaming flag cannot stream an architecture whose bidirectional attention or monolithic 3D VAE requires the complete sequence upfront. In addition, vocoder and VAE stages often carry distinct FP32/BF16 numerical precision requirements and custom CUDA kernel dependencies separate from the BF16/FP16 transformer backbone.
 
 ## Results and Boundaries
 

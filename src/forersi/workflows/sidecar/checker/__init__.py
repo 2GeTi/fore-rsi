@@ -1,20 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-checker` workflow for isolated blind candidate verification and audit sign-off."""
+"""Built-in `sidecar-checker` workflow for fresh-context cross-family blind verification."""
 
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .agents.checker.tools import (
+    from .attach import ATTACHED_SIDECAR_NAME, AttachedCheckerSidecar
+    from .checker import (
+        KnowledgeNoteProposal,
         PublicationCandidateSpec,
         PublicationCheck,
         PublicationVerdict,
         ReferenceCheckDecision,
+        RejectionKind,
         TaskStopConfirmation,
     )
-    from .attach import ATTACHED_SIDECAR_NAME, AttachedCheckerSidecar
     from .workflow import SidecarCheckerWorkflow
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -25,17 +27,19 @@ __all__ = [
     "PACKAGE_DIR",
     "PROMPTS_DIR",
     "AttachedCheckerSidecar",
+    "KnowledgeNoteProposal",
     "PublicationCandidateSpec",
     "PublicationCheck",
     "PublicationVerdict",
     "ReferenceCheckDecision",
+    "RejectionKind",
     "SidecarCheckerWorkflow",
     "TaskStopConfirmation",
 ]
 
 
 def __getattr__(name: str) -> object:
-    """Lazily resolve `SidecarCheckerWorkflow`, `AttachedCheckerSidecar`, and schema types."""
+    """Lazily resolve `SidecarCheckerWorkflow`, `AttachedCheckerSidecar`, and verdict schemas."""
     if name == "SidecarCheckerWorkflow":
         from .workflow import SidecarCheckerWorkflow
 
@@ -45,13 +49,15 @@ def __getattr__(name: str) -> object:
 
         return getattr(attach, name)
     if name in (
+        "KnowledgeNoteProposal",
         "PublicationCandidateSpec",
         "PublicationCheck",
         "PublicationVerdict",
         "ReferenceCheckDecision",
+        "RejectionKind",
         "TaskStopConfirmation",
     ):
-        from .agents.checker import tools as checker_tools
+        from . import checker
 
-        return getattr(checker_tools, name)
+        return getattr(checker, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

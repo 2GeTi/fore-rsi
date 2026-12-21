@@ -13,44 +13,46 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- Zero-ceremony cross-machine session migration: live sessions continuously snapshot external task files, directory workflows, active overlays, external `#0` workspaces (`workspaces/0-portable`), and harness transcripts, and both `--session` and `--reference` natively accept bare session names or local directory paths without separate export or import commands.
-- Unbounded multi-day autonomy: live rolling quota reset countdowns, opt-in detached auto-resume and crash-recovery guardian (`--auto-resume-on-quota-reset`), automatic cross-harness standby failover, and `64 MB` log rotation (`retention=5`) on `workflow.log`.
-- Streamlined 2 to 3 step `sidecar-watchdog` oversight with isolated staging (`staging/review-<N>/{shared,knowledge_base}/`) as the session's sole `<session>/knowledge_base/` writer, direct teammate nudges and front-prioritized `requested_directions`, transactional `demote_mature_nodes` / `invalidate_measurements`, and blind `Checker` sign-off followed by SHA-256 conflict-safe atomic commits (keeping `.workflow-switch` exclusive to Layer-2 `rsi-default`).
-- Incremental `--ssh` remote session data-delta streaming rendered locally in the TUI, eliminating remote SSH terminal freezes.
-- Built-in Layer-3 repository maintenance workflow (`--workflow forersi-maintain`, paired with `.agents/skills/forersi-maintain/SKILL.md`) backed by workflow-neutral mechanical hygiene checks (`workflow_runtimes.hygiene`) and single-command local verification (`scripts/verify_local.py`).
-- Subworkflow execution engine, standalone `sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge` workflows, opt-in `--elastic-slots`, multi-parent provenance tracking, intentional primary-parent switching, deliverable workspace fingerprint parity checks, and `shared/operator_intent.md` ledger.
-- Three-OS `ty` static type checking (`darwin`, `linux`, `win32`) in pre-commit and CI alongside existing `ruff`, `rustfmt`, cross-target `cargo clippy`, and clean-room wheel end-to-end verification.
-- Community infrastructure: GitHub Discussions, structured YAML Issue Forms (bug report, feature/workflow proposal, and benchmark showcase), `CHANGELOG.md`, `SECURITY.md`, and `CODE_OF_CONDUCT.md`.
+- Pre-flight workflow check (`forersi check`): runs sub-second 0-token static checks over package structure, Jinja2 templates, declarative state graphs, and FastMCP tool schemas. Includes an interactive Textual inspector and a single-turn read-only cognitive walkthrough (`--static-only` and `--detach` supported).
+- Mid-turn control and Turn-1 handoffs: added sub-second out-of-band `preempt_and_steer` and `kick_and_respawn` runtime primitives, live transcript pulse monitoring, four-section Turn-1 briefings, clean-boundary context rotation, and per-session live working registers.
+- Multi-account profiles and quota failover: manage directory-isolated Codex, Claude Code, and Pi accounts from Accounts & Budgets without overwriting host credentials, rotate accounts on deterministic provider reset timestamps, and opt into detached quota-reset and crash recovery via `--auto-resume-on-quota-reset`.
+- Open-network primary research loop: built-in zero-key search and full-text paper/repository retrieval tools with multi-round study persistence in `shared/research_corpus.md` and read-only web search parity across CLI backends.
+- Session portability and SSH delta streaming: sessions snapshot external task files, active workflow overlays, baseline workspaces, and transcripts automatically so `--session` and `--reference` accept bare names or copied directory paths. Remote `--ssh` attachments stream incremental state deltas locally without terminal freezes.
+- Built-in Layer-3 repository maintenance workflow (`forersi-maintain`) paired with `.agents/skills/forersi-maintain/SKILL.md` and `scripts/verify_local.py` (supporting parallel remote SSH verification offload alongside local resource guards).
+- Subworkflow engine and standalone sidecars: run `sidecar-checker`, `sidecar-watchdog`, and `sidecar-knowledge` standalone or attached. Added opt-in `--elastic-slots`, multi-parent provenance tracking, workspace code-footprint telemetry, and `shared/operator_intent.md`.
+- Clean-room wheel and CI verification: replaced the legacy verification script with isolated wheel builds, `twine` metadata checks, and real end-to-end lifecycle verification in `scripts/verify_local.py`, alongside three-OS `ty` static type checking, Ruff, Rust formatting, and cross-target Clippy.
+- Community templates and project policies: GitHub Discussions, YAML Issue Forms, `CHANGELOG.md`, `SECURITY.md`, and `CODE_OF_CONDUCT.md`.
 
 ### Changed
 
-- Unified built-in workflow entry points under `task-default`, `task-inference`, `rsi-default`, `forersi-maintain`, and `sidecar-*` namespaces (superseding the earlier `default` and `inference` names).
-- Removed static continuation ceiling `--max-rounds-without-progress` and fixed calendar quota wait limits so agents decide when to pivot, synthesize, or wait based on measured evidence.
-- Updated `Experimenter` workflows to keep evolving `shared/` probes, fast screens, and warm harnesses across later waves rather than treating infrastructure setup as minute-0 only.
-- Improved TUI performance and ergonomics with balanced `#0` DAG spine layout, lag-free drag/scroll, cross-page quota alerts with 1-click recovery, editorial progress charts, and live headless Antigravity (`agy`) steering.
-- Upgraded package development status metadata in `pyproject.toml` from `3 - Alpha` to `4 - Beta` (package version remains `0.1.0` until the next tagged release).
+- Rewrote built-in task, RSI, maintenance, and sidecar workflows on centralized declarative `StateGraph` definitions, zero-prose physical telemetry headers, and on-disk Stigmergy coordination while preserving the public custom workflow SDK.
+- Refocused `sidecar-watchdog` into a zero-idle-token anomaly-triggered Priority-0 circuit breaker that steers healthy slots, kicks and respawns drifted turns, repairs invalid pool records, and resets to thin conversations between adaptive check-ins (breakthrough knowledge notes are co-verified by `Checker` during node promotion rather than staged by Watchdog).
+- Unified the Textual `Work progress` viewer onto a virtualized canvas with bracketed action pills, dark/light ANSI contrast themes, native interactive Coordinator attachment across child and SSH sessions, automatic desktop GPU terminal handoff (`FORERSI_HOST_TERMINAL`), and faster report chart rendering.
+- Removed hardcoded continuation round ceilings, fixed calendar quota-wait caps, and rigid pre-edit triage gates so agents pivot, restudy, or synthesize from primary measured evidence.
+- Decoupled per-workflow documentation into sibling `README.md` files next to each `workflow.py` and added standalone bilingual documentation style guides (`docs/doc-style.md` and `docs/doc-style_zh.md`).
+- Upgraded package development status in `pyproject.toml` from Alpha to Beta (package version remains `0.1.0` until the next tagged release).
 
 ### Fixed
 
-- Hardened Windows atomic file replacements against transient `WinError 5` / `WinError 32` lock contention and preserved drift-free PID timestamps across sleep and NTP shifts.
-- Deduplicated idle Explorer wakeups, recovered orphaned experiment leases, and prevented stale local fallback resolution on isolated `stop` and `delete` commands.
-- Hardened Antigravity (`agy`) headless stream stall recovery, MCP warmup retries, and expired CLI sign-in surfacing on Coordinator panes.
+- Hardened Windows atomic file replacements against transient lock contention and preserved monotonic PID timestamps across system sleep and clock shifts.
+- Deduplicated idle Explorer wakeups, recovered orphaned experiment hardware leases, and prevented stale local fallback resolution on `stop` and `delete`.
+- Hardened Antigravity (`agy`) headless stream stall recovery, loopback MCP warmup retries, and expired CLI sign-in alerts on Coordinator panes.
 
 ## [0.1.0] - 2026-12-13
 
 ### Added
 
-- Unified three-layer RSI architecture (`default`, `inference`, `rsi-default`) with continuous role lifecycles, live `.workflow-switch` hot-swapping with `<1ms` fault rollback, and prior workflow archival.
-- Bilingual documentation portal, interactive website, animated README demo, and runnable example tasks covering Kaggle House Prices (CPU), SGLang GPU inference optimization, and RSI workflow evolution.
+- Three-layer RSI architecture with continuous role lifecycles, live `.workflow-switch` hot-swapping with sub-millisecond fault rollback, and prior workflow archival.
+- Bilingual documentation portal, interactive website, animated README walkthrough, and runnable example tasks for CPU House Prices, SGLang GPU inference, and RSI workflow evolution.
 - Built-in Rust terminal workspace and Textual `Work progress` viewer with exploration DAG, progress charts, team topology, cost breakdown, and knowledge base views across macOS, Linux, and Windows wheels.
-- Multi-harness native CLI adapters for `pi`, `codex`, `claude`, and `agy` with unified context-window compaction, cross-harness pricing/usage tracking, and loopback MCP workflow tools.
-- Cross-platform `ruff` lint, `rustfmt`, three-OS `cargo clippy`, and clean-room wheel end-to-end verification in CI and pre-commit.
+- Native CLI adapters for Pi, Codex, Claude Code, and Antigravity with context-window compaction, cross-backend usage and cost tracking, and loopback MCP workflow tools.
+- Cross-platform Ruff, Rust formatting, three-OS `cargo clippy`, and clean-room wheel verification in CI and pre-commit.
 
 ## [0.0.1] - 2026-12-06
 
 ### Added
 
-- Initial public release of ForeRSI with core multi-agent workflow runtime, isolated workspace provisioning, SQLite exploration pool, built-in terminal multiplexer, and CLI entry points (`forersi`, `fore-rsi`, `frsi`).
+- Initial public release of ForeRSI with multi-agent workflow runtime, isolated workspace provisioning, SQLite exploration pool, built-in terminal multiplexer, and CLI entry points (`forersi`, `fore-rsi`, `frsi`).
 
 [Unreleased]: https://github.com/shiweijiezero/fore-rsi/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/shiweijiezero/fore-rsi/compare/v0.0.1...v0.1.0

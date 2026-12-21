@@ -42,7 +42,7 @@ Offline `Local-Hessian` calibration and export execute in four steps:
 ## Results and Boundaries
 
 - Quality recovery at zero serving cost: activation-aware `Local-Hessian` scoring and `4/6` endpoint selection improve `NVFP4` output fidelity without adding runtime dequantization math, extra scale bytes, or non-standard checkpoint schemas (note that `126` describes the discrete `FP8` scale search space rather than a throughput measurement, and runtime GEMM latency matches `amax`-scaled `NVFP4` identically).
-- Statistical and structural boundaries: because `Local-Hessian` scores each `16`-element block independently, error accumulation across distinct blocks within a wide `4,096`-channel dot product remains unmodeled. Furthermore, data-driven scale selection is only as representative as its calibration set: rarely routed MoE experts that receive almost no calibration tokens—or production workloads whose activation directions shift far away from calibration text—fall back to noisy `H_b` estimates.
+- Statistical and structural boundaries: because `Local-Hessian` scores each `16`-element block independently, error accumulation across distinct blocks within a wide `4,096`-channel dot product remains unmodeled. Furthermore, data-driven scale selection is only as representative as its calibration set: rarely routed MoE experts that receive almost no calibration tokens (or production workloads whose activation directions shift far away from calibration text) fall back to noisy `H_b` estimates.
 
 ## References
 

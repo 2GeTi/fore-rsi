@@ -34,9 +34,12 @@ __all__ = [
     "is_foreign_os_path",
     "is_inside",
     "is_relocated_session_directory",
+    "is_remote_ssh_mirror_directory",
     "is_valid_terminal_session_name",
+    "looks_like_workflow_path_spec",
     "match_session_workspace_node_id",
     "owns_native_harness_storage",
+    "read_session_workflow_record",
     "rebase_session_internal_path",
     "rebase_task_file_path",
     "rebase_workflow_spec",
@@ -520,13 +523,7 @@ def rebase_workflow_spec(
             if class_suffix:
                 return f"{(resolved_internal_dir / 'workflow.py').resolve()}{class_suffix}"
             return str(resolved_internal_dir)
-    looks_like_path = (
-        "/" in spec_path_text
-        or "\\" in spec_path_text
-        or spec_path_text.endswith(".py")
-        or (len(spec_path_text) >= 2 and spec_path_text[0].isalpha() and spec_path_text[1] == ":")
-    )
-    if not looks_like_path:
+    if not looks_like_workflow_path_spec(spec_path_text):
         return cleaned_spec
 
     portable_directory = session_root / WorkflowConfig.RUNTIME_DIR_NAME / PORTABLE_WORKFLOW_DIR_NAME
@@ -710,18 +707,20 @@ def detect_unmarked_session_relocation(
         return True
     return bool(
         saved_spec
-        and (
-            "/" in spec_path_text
-            or "\\" in spec_path_text
-            or spec_path_text.endswith(".py")
-            or (
-                len(spec_path_text) >= 2
-                and spec_path_text[0].isalpha()
-                and spec_path_text[1] == ":"
-            )
-        )
+        and looks_like_workflow_path_spec(spec_path_text)
         and resolve_local_workflow_spec_dir(spec_path_text) is None
         and not Path(spec_path_text).expanduser().exists()
+    )
+
+
+def looks_like_workflow_path_spec(spec_path_text: str) -> bool:
+    """Return True when `spec_path_text` uses filesystem path separators, `.py`, `~`/`.`, or a Windows drive."""
+    return (
+        "/" in spec_path_text
+        or "\\" in spec_path_text
+        or spec_path_text.endswith(".py")
+        or spec_path_text.startswith((".", "~"))
+        or (len(spec_path_text) >= 2 and spec_path_text[0].isalpha() and spec_path_text[1] == ":")
     )
 
 
@@ -763,13 +762,18 @@ def is_remote_ssh_mirror_directory(
     record: Mapping[str, object] | None = None,
 ) -> bool:
     """Return whether `session_directory` is a local `--ssh` mirror record (`remote_ssh_target` set)."""
+    resolved = session_directory.expanduser().resolve()
     effective_record = (
-        record
-        if record is not None
-        else (read_session_workflow_record(session_directory.expanduser().resolve()) or {})
+        record if record is not None else (read_session_workflow_record(resolved) or {})
     )
     raw_target = effective_record.get("remote_ssh_target")
-    return isinstance(raw_target, str) and bool(raw_target.strip())
+    if isinstance(raw_target, str) and bool(raw_target.strip()):
+        return True
+    if resolved.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        parent_record = read_session_workflow_record(resolved.parent.parent) or {}
+        parent_target = parent_record.get("remote_ssh_target")
+        return isinstance(parent_target, str) and bool(parent_target.strip())
+    return False
 
 
 def detect_unmarked_subworkflows_relocation(runtime_dir: Path, session_root: Path) -> bool:

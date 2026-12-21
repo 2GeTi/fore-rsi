@@ -150,6 +150,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_ZIG_SYSTEM_DIR");
     println!("cargo:rerun-if-env-changed=ZIG");
     println!("cargo:rerun-if-env-changed=ZIG_GLOBAL_CACHE_DIR");
+    println!("cargo:rerun-if-env-changed=ZIG_LOCAL_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=PYTHON_SYS_EXECUTABLE");
     println!("cargo:rerun-if-changed=../../scripts/ensure_zig.py");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_WINDOWS_LIBC");
@@ -171,10 +172,16 @@ fn main() {
 
     let host = env::var("HOST").expect("HOST");
     let (zig, zig_global_cache) = resolve_zig(&manifest_dir, &vendor_dir, &host, &out_dir);
+    let zig_local_cache = env::var_os("ZIG_LOCAL_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_dir.join("zig-cache"));
     let mut command = Command::new(&zig);
     command.env("ZIG_GLOBAL_CACHE_DIR", zig_global_cache);
+    command.env("ZIG_LOCAL_CACHE_DIR", &zig_local_cache);
     command
         .arg("build")
+        .arg("--cache-dir")
+        .arg(&zig_local_cache)
         .arg("--prefix")
         .arg(&zig_prefix)
         .arg("-Demit-lib-vt")

@@ -115,7 +115,7 @@ async def delegate_subagent(
                 extra_directories=caller.agent_runtime.accessible_directories(),
             )
     except ToolError as error:
-        from forersi.workflow_runtimes.base_agent import (
+        from forersi.workflow_runtimes.turn_errors import (
             INVALID_API_KEY_RE,
             SESSION_AUTH_EXPIRED_RE,
         )

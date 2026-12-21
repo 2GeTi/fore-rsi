@@ -30,32 +30,55 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 
 import psutil
 
-from forersi.config import WorkflowConfig
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    activate_account_profile,
+    active_account_profile_id,
+    active_account_profile_stamp,
+    clear_profile_quota_exhaustion,
+    earliest_profile_quota_reset,
+    extract_quota_reset_timestamp,
+    format_compact_eta_seconds,
+    infer_harnesses_from_quota_text,
+    inspect_local_harness_account,
+    list_account_profiles,
+    models_match_quota_key,
+    profile_exhausted_models,
+    select_healthy_backup_profile,
+)
+from forersi.config import AgentConfig, WorkflowConfig
 from forersi.utils.paths import write_private_text
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, process_create_time
 from forersi.workflow_runtimes.run_state import WorkflowState
-from forersi.workflow_runtimes.session_location import current_host_name
-from forersi.workflow_runtimes.task_state import read_task_stop
+from forersi.workflow_runtimes.session_location import (
+    current_host_name,
+    is_remote_ssh_mirror_directory,
+    read_session_workflow_record,
+)
+from forersi.workflow_runtimes.task_state import (
+    normalize_budget_harness_key,
+    read_latest_task_revision,
+    read_task_stop,
+)
 
 __all__ = [
     "AUTH_STOP_KEYWORDS",
-    "DEFAULT_QUOTA_FALLBACK_RESET_SECONDS",
     "QUOTA_AUTO_RESUME_GRACE_SECONDS",
-    "QUOTA_RESET_ETA_RE",
     "ROLLING_QUOTA_KEYWORDS",
-    "compact_reset_eta",
+    "activate_due_quota_profile",
     "detached_recovery_process_env",
     "effective_quota_auto_resume_enabled",
     "format_compact_eta_seconds",
-    "is_quota_auto_resume_enabled",
+    "infer_paused_session_harnesses",
+    "inspect_paused_session_quota_state",
     "parse_quota_stop_actor_and_model",
-    "parse_reset_eta_seconds",
     "quota_auto_resume_due_signature",
     "quota_auto_resume_preference",
     "read_saved_paused_at_epoch",
@@ -67,16 +90,12 @@ __all__ = [
 ]
 
 QUOTA_MEMBER_MODEL_RE = re.compile(
-    r"(?:Model quota or billing limit reached on\s+([^\s(]+)\s*\(([^)]+)\)|Per-harness budget reached\s*\(([^)]+)\))",
-    flags=re.IGNORECASE,
-)
-ETA_UNIT_TOKEN_PATTERN = r"(?:days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])"
-QUOTA_RESET_ETA_RE = re.compile(
-    rf"Resets?\s+in\s+(\d+\s*{ETA_UNIT_TOKEN_PATTERN}(?:[\s,]*\d+\s*{ETA_UNIT_TOKEN_PATTERN})*)",
+    r"(?:Model quota or billing limit reached on\s+([^\s(:.,]+)(?:\s*\(([^)]+)\))?"
+    r"|Model quota or billing limit reached for all configured\s+([A-Za-z0-9_-]+)\s+models"
+    r"|Per-harness budget reached\s*\(([^)]+)\))",
     flags=re.IGNORECASE,
 )
 QUOTA_AUTO_RESUME_GRACE_SECONDS = 15.0
-DEFAULT_QUOTA_FALLBACK_RESET_SECONDS = 1800.0
 QUOTA_AUTO_RESUME_LOCK_NAME = ".quota-auto-resume.json"
 HOST_GUARDIAN_LOCK_NAME = ".host-guardian.json"
 HOST_CRASH_RECOVERY_RECORD_NAME = ".host-crash-recovery.json"
@@ -106,7 +125,7 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
 
     Watcher launch flow:
         verify standalone session (not sandbox test & not `<parent>/subworkflows/<name>`)
-          --> verify `is_quota_auto_resume_enabled` & bounded `quota_reset_remaining_seconds`
+          --> verify `effective_quota_auto_resume_enabled` & bounded `quota_reset_remaining_seconds`
           --> deduplicate against `.quota-auto-resume.json` matching `workflow.json` signature
           --> spawn detached `python -m forersi.workflow_runtimes.quota_recovery` & write lock file
     """
@@ -116,15 +135,9 @@ def spawn_detached_quota_resume_watcher(session_name: str, session_directory: Pa
     # and local `--ssh` mirror directories delegate quota recovery to the remote host.
     if session_directory.resolve().parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         return False
-    record_path = (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    with suppress(OSError, UnicodeError, json.JSONDecodeError):
-        if record_path.is_file():
-            raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-            if isinstance(raw_record, dict) and raw_record.get("remote_ssh_target"):
-                return False
-    if not is_quota_auto_resume_enabled(session_directory):
+    if is_remote_ssh_mirror_directory(session_directory):
+        return False
+    if not effective_quota_auto_resume_enabled(session_directory):
         return False
     countdown = quota_reset_remaining_seconds(session_directory)
     if countdown is None:
@@ -185,19 +198,13 @@ def spawn_detached_host_guardian(session_name: str, session_directory: Path) -> 
     resolved_directory = session_directory.resolve()
     if resolved_directory.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
         return False
-    record_path = (
-        resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    try:
-        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return False
-    if not isinstance(raw_record, dict) or raw_record.get("remote_ssh_target"):
+    raw_record = read_session_workflow_record(resolved_directory)
+    if raw_record is None or raw_record.get("remote_ssh_target"):
         return False
     if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
         return False
     if not (
-        is_quota_auto_resume_enabled(resolved_directory)
+        effective_quota_auto_resume_enabled(resolved_directory)
         or bool(raw_record.get("auto_resume_on_quota_reset"))
     ):
         return False
@@ -353,11 +360,6 @@ def effective_quota_auto_resume_enabled(
     return preference if preference is not None else fallback_enabled
 
 
-def is_quota_auto_resume_enabled(session_directory: Path) -> bool:
-    """Return whether `session_directory` opted into automatic resume after a quota reset window."""
-    return effective_quota_auto_resume_enabled(session_directory, fallback_enabled=False)
-
-
 def quota_auto_resume_preference(session_directory: Path) -> bool | None:
     """Return explicit `auto_resume_on_quota_reset` boolean for `session_directory`, or `None` when unset.
 
@@ -443,67 +445,9 @@ def parse_quota_stop_actor_and_model(raw_reason: str) -> tuple[str, str]:
     match = QUOTA_MEMBER_MODEL_RE.search(raw_reason)
     if match is None:
         return ("", "")
-    member = (match.group(1) or "").strip()
-    model = (match.group(2) or match.group(3) or "").strip()
+    member = (match.group(1) or match.group(3) or "").strip()
+    model = (match.group(2) or match.group(4) or "").strip()
     return (member, model)
-
-
-def parse_reset_eta_seconds(raw_eta: str) -> float | None:
-    """Parse multi-day or sub-day duration strings (`2d 4h`, `1h47m39s`, `45m`, `30s`) into seconds."""
-    matches = re.findall(
-        r"(\d+)\s*(days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])",
-        raw_eta.lower(),
-    )
-    if not matches:
-        return None
-    total_seconds = 0.0
-    for amount_text, raw_unit in matches:
-        amount = int(amount_text)
-        unit = raw_unit[0]
-        if unit == "d":
-            total_seconds += amount * 86400.0
-        elif unit == "h":
-            total_seconds += amount * 3600.0
-        elif unit == "m":
-            total_seconds += amount * 60.0
-        elif unit == "s":
-            total_seconds += float(amount)
-    return total_seconds if total_seconds > 0.0 else None
-
-
-def compact_reset_eta(raw_eta: str) -> str:
-    """Normalize and trim trailing fine units from long countdowns (`2 days 4 hours 15m` -> `2d4h`)."""
-    matches = re.findall(
-        r"(\d+)\s*(days?|hrs?|hours?|mins?|minutes?|secs?|seconds?|[dhms])",
-        raw_eta.lower(),
-    )
-    if not matches:
-        return "".join(raw_eta.split())
-    parts = [(int(amount_text), raw_unit[0]) for amount_text, raw_unit in matches]
-    units_present = {unit for _, unit in parts}
-    if "d" in units_present:
-        kept = [(amount, unit) for amount, unit in parts if unit in ("d", "h")][:2]
-        return "".join(f"{amount}{unit}" for amount, unit in kept)
-    if "h" in units_present and "m" in units_present:
-        kept = [(amount, unit) for amount, unit in parts if unit in ("h", "m")][:2]
-        return "".join(f"{amount}{unit}" for amount, unit in kept)
-    return "".join(f"{amount}{unit}" for amount, unit in parts)
-
-
-def format_compact_eta_seconds(seconds: float) -> str:
-    """Format remaining positive countdown seconds into compact multi-day or sub-day labels (`6d3h`, `1h47m`, `12m`, `30s`)."""
-    total_seconds = max(1, round(seconds))
-    if total_seconds >= 86400:
-        days = total_seconds // 86400
-        hours = (total_seconds % 86400) // 3600
-        return f"{days}d{hours}h" if hours else f"{days}d"
-    if total_seconds >= 3600:
-        hours = total_seconds // 3600
-        minutes = (total_seconds % 3600) // 60
-        return f"{hours}h{minutes}m" if minutes else f"{hours}h"
-    if total_seconds >= 60:
-        return f"{total_seconds // 60}m"
-    return f"{total_seconds}s"
 
 
 def set_quota_auto_resume_enabled(
@@ -518,33 +462,16 @@ def set_quota_auto_resume_enabled(
     are not reset when the user toggles auto-resume while paused, and spawns the background watcher
     immediately when `enabled` is `True`.
     """
-    # Break import cycle with workflow_runtimes.task.
     from forersi.workflow_runtimes.task import Task
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
     resolved_directory = session_directory.resolve()
     task_store = Task(resolved_directory, auto_start_clock=False)
     task_store.update_runtime_preferences(auto_resume_on_quota_reset=enabled)
-
-    record_path = (
-        resolved_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
+    WorkflowRunner.update_session_record_fields(
+        resolved_directory,
+        {"auto_resume_on_quota_reset": enabled, "auto_resume_configured": True},
     )
-    if record_path.is_file():
-        with suppress(OSError, ValueError):
-            original_stat = record_path.stat()
-            raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-            if isinstance(raw_record, dict) and (
-                raw_record.get("auto_resume_on_quota_reset") != enabled
-                or not raw_record.get("auto_resume_configured")
-            ):
-                preserve_mtime = str(raw_record.get("state") or "") != WorkflowState.RUNNING.value
-                raw_record["auto_resume_on_quota_reset"] = enabled
-                raw_record["auto_resume_configured"] = True
-                write_private_text(
-                    record_path,
-                    json.dumps(raw_record, indent=2, ensure_ascii=False) + "\n",
-                )
-                if preserve_mtime:
-                    os.utime(record_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
 
     if enabled:
         resolved_name = session_name or resolved_directory.name
@@ -565,7 +492,7 @@ def should_recover_unexpected_host_death(
     # Break import cycle with workflow_runtimes.workflow_runner.
     from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
-    if not is_quota_auto_resume_enabled(session_directory):
+    if not effective_quota_auto_resume_enabled(session_directory):
         return False
     if WorkflowRunner.stop_request_path(session_directory).is_file():
         return False
@@ -573,14 +500,8 @@ def should_recover_unexpected_host_death(
         return False
     if read_task_stop(session_directory) is not None:
         return False
-    record_path = (
-        session_directory / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
-    )
-    try:
-        raw_record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return False
-    if not isinstance(raw_record, dict) or raw_record.get("remote_ssh_target"):
+    raw_record = read_session_workflow_record(session_directory)
+    if raw_record is None or raw_record.get("remote_ssh_target"):
         return False
     if str(raw_record.get("state") or "") != WorkflowState.RUNNING.value:
         return False
@@ -711,6 +632,380 @@ def hash_semantic_usage_progress(usage_path: Path) -> str | None:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def infer_paused_session_harnesses(
+    session_directory: Path | None = None,
+    *,
+    stop_reason: str = "",
+    model_hint: str | None = None,
+    default_harness: str | None = None,
+    revision_payload: Mapping[str, object] | None = None,
+    skip_if_zeroed: bool = False,
+) -> tuple[str, ...]:
+    """Resolve normalized backend harnesses implicated by a quota-paused session."""
+    raw_record = (
+        (read_session_workflow_record(session_directory) or {})
+        if (session_directory is not None and default_harness is None)
+        else {}
+    )
+    raw_entry = str(default_harness or raw_record.get("harness") or AgentConfig.harness).strip()
+    fallback_harness = normalize_budget_harness_key(raw_entry)
+    parsed_member, parsed_model = parse_quota_stop_actor_and_model(stop_reason)
+    effective_model = (model_hint if model_hint is not None else parsed_model).strip()
+    revision = (
+        revision_payload
+        if revision_payload is not None
+        else (
+            read_latest_task_revision(session_directory) if session_directory is not None else None
+        )
+    )
+
+    allocation_matches: list[str] = []
+    unhinted_active: list[str] = []
+    saw_zeroed = False
+    if isinstance(revision, Mapping):
+        submission = revision.get("task_submission", revision)
+        roles = (
+            submission.get("agent_team", {}).get("roles", {})
+            if isinstance(submission, Mapping) and isinstance(submission.get("agent_team"), Mapping)
+            else {}
+        )
+        if isinstance(roles, Mapping):
+            target_role = next(
+                (
+                    str(role_name)
+                    for role_name in roles
+                    if parsed_member and str(role_name).lower() == parsed_member.lower()
+                ),
+                None,
+            )
+            scoped_roles = (
+                {target_role: roles[target_role]}
+                if target_role is not None and not effective_model
+                else roles
+            )
+            for raw_allocations in scoped_roles.values():
+                for allocation in raw_allocations if isinstance(raw_allocations, list) else ():
+                    if not isinstance(allocation, Mapping):
+                        continue
+                    normalized_harness = normalize_budget_harness_key(
+                        str(allocation.get("harness") or fallback_harness)
+                    )
+                    allocation_model = str(allocation.get("model") or "").strip()
+                    zeroed = allocation.get("quota") in (0, False)
+                    if (
+                        effective_model
+                        and allocation_model
+                        and models_match_quota_key(allocation_model, effective_model)
+                    ):
+                        if zeroed:
+                            saw_zeroed = True
+                        elif normalized_harness not in allocation_matches:
+                            allocation_matches.append(normalized_harness)
+                    elif (
+                        not effective_model
+                        and not zeroed
+                        and normalized_harness not in unhinted_active
+                    ):
+                        unhinted_active.append(normalized_harness)
+    if skip_if_zeroed and saw_zeroed and not allocation_matches:
+        return ()
+    return infer_harnesses_from_quota_text(
+        f"{stop_reason} {effective_model}",
+        fallback_harness=fallback_harness,
+        matched_harnesses=allocation_matches,
+        unhinted_active_harnesses=unhinted_active,
+    )
+
+
+def infer_paused_session_candidate_models(
+    session_directory: Path | None = None,
+    harness: str = "",
+    *,
+    stop_reason: str = "",
+    default_harness: str | None = None,
+    revision_payload: Mapping[str, object] | None = None,
+) -> tuple[str | None, ...]:
+    """Return active candidate models configured on `harness` for the quota-paused role (`(model_hint,)` fallback)."""
+    from forersi.agent_runtimes.usage_store import infer_role_name
+
+    member, raw_model = parse_quota_stop_actor_and_model(stop_reason)
+    model_hint: str | None = raw_model or None
+    if session_directory is None and revision_payload is None:
+        return (model_hint,)
+    raw_record = (
+        (read_session_workflow_record(session_directory) or {})
+        if (session_directory is not None and default_harness is None)
+        else {}
+    )
+    fallback_harness = normalize_budget_harness_key(
+        str(default_harness or raw_record.get("harness") or AgentConfig.harness).strip()
+    )
+    target_harness = normalize_budget_harness_key(harness or fallback_harness)
+    revision = (
+        revision_payload
+        if revision_payload is not None
+        else (
+            read_latest_task_revision(session_directory) if session_directory is not None else None
+        )
+    )
+    candidates: list[str | None] = []
+    matched_roles: list[str] = []
+    if isinstance(revision, Mapping):
+        submission = revision.get("task_submission", revision)
+        roles = (
+            submission.get("agent_team", {}).get("roles", {})
+            if isinstance(submission, Mapping) and isinstance(submission.get("agent_team"), Mapping)
+            else {}
+        )
+        if isinstance(roles, Mapping) and roles:
+            role_lookup = {str(role_name).lower(): str(role_name) for role_name in roles}
+            if member:
+                agent_part = member.rsplit("/", 1)[-1].strip()
+                inferred = infer_role_name(agent_part, role_lookup) if agent_part else ""
+                for candidate_role in (inferred.lower(), member.lower()):
+                    if (
+                        resolved := role_lookup.get(candidate_role)
+                    ) and resolved not in matched_roles:
+                        matched_roles.append(resolved)
+            if not matched_roles and model_hint is not None:
+                for role_name, raw_allocations in roles.items():
+                    for allocation in raw_allocations if isinstance(raw_allocations, list) else ():
+                        if not isinstance(allocation, Mapping) or allocation.get("quota") in (
+                            0,
+                            False,
+                        ):
+                            continue
+                        allocation_harness = normalize_budget_harness_key(
+                            str(allocation.get("harness") or fallback_harness)
+                        )
+                        allocation_model = str(allocation.get("model") or "").strip() or None
+                        if allocation_harness == target_harness and models_match_quota_key(
+                            allocation_model, model_hint
+                        ):
+                            matched_roles.append(str(role_name))
+                            break
+            for role_name in matched_roles:
+                raw_allocations = roles.get(role_name)
+                for allocation in raw_allocations if isinstance(raw_allocations, list) else ():
+                    if not isinstance(allocation, Mapping) or allocation.get("quota") in (0, False):
+                        continue
+                    allocation_harness = normalize_budget_harness_key(
+                        str(allocation.get("harness") or fallback_harness)
+                    )
+                    if allocation_harness == target_harness:
+                        allocation_model = str(allocation.get("model") or "").strip() or None
+                        if allocation_model not in candidates:
+                            candidates.append(allocation_model)
+    if matched_roles and not candidates:
+        return ()
+    if candidates:
+        if model_hint is not None and not any(
+            candidate is not None and models_match_quota_key(candidate, model_hint)
+            for candidate in candidates
+        ):
+            candidates.append(model_hint)
+        return tuple(candidates)
+    return (model_hint,)
+
+
+def is_active_profile_healthy_after_pause(
+    harness: str,
+    candidate_models: Sequence[str | None],
+    *,
+    paused_at: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return whether `harness` switched onto a healthy active profile after `paused_at`."""
+    if not candidate_models or paused_at is None or paused_at <= 0.0:
+        return False
+    active_id, _, stamp_nanoseconds = active_account_profile_stamp(harness)
+    if active_id == SIGNED_OUT_PROFILE_ID or (stamp_nanoseconds / 1_000_000_000.0) <= paused_at:
+        return False
+    if harness not in ISOLATED_PROFILE_HARNESSES:
+        if not inspect_local_harness_account(harness).signed_in:
+            return False
+        exhausted = profile_exhausted_models(harness, "default", now=now)
+    else:
+        profiles = list_account_profiles(harness, now=now)
+        active_profile = next(
+            (profile for profile in profiles if profile.profile_id == active_id), None
+        )
+        if active_profile is None:
+            return False
+        exhausted = active_profile.exhausted_models
+    return any(
+        not any(models_match_quota_key(target, key) for key, _ in exhausted)
+        for target in candidate_models
+    )
+
+
+def inspect_paused_session_quota_state(
+    session_directory: Path | None = None,
+    *,
+    stop_reason: str = "",
+    paused_at: float | None = None,
+    now_epoch: float | None = None,
+    default_harness: str | None = None,
+    revision_payload: Mapping[str, object] | None = None,
+    skip_if_zeroed: bool = False,
+) -> tuple[tuple[str, ...], float | None, bool]:
+    """Return `(still_blocked_harnesses, earliest_reset_epoch, account_switched_ready)`."""
+    now = time.time() if now_epoch is None else now_epoch
+    remote_mirror = session_directory is not None and is_remote_ssh_mirror_directory(
+        session_directory
+    )
+    effective_paused_at = (
+        paused_at
+        if paused_at is not None
+        else (
+            read_saved_paused_at_epoch(session_directory) if session_directory is not None else None
+        )
+    )
+    implicated = infer_paused_session_harnesses(
+        session_directory,
+        stop_reason=stop_reason,
+        default_harness=default_harness,
+        revision_payload=revision_payload,
+        skip_if_zeroed=skip_if_zeroed,
+    )
+    blocked: list[str] = []
+    earliest_reset: float | None = None
+    saw_healthy_switch = False
+    saw_signed_out = False
+    for harness in implicated:
+        candidate_models = infer_paused_session_candidate_models(
+            session_directory,
+            harness,
+            stop_reason=stop_reason,
+            default_harness=default_harness,
+            revision_payload=revision_payload,
+        )
+        if not candidate_models:
+            continue
+        if (
+            not remote_mirror
+            and harness in ISOLATED_PROFILE_HARNESSES
+            and active_account_profile_id(harness) == SIGNED_OUT_PROFILE_ID
+        ):
+            saw_signed_out = True
+            blocked.append(harness)
+            continue
+        if not remote_mirror and is_active_profile_healthy_after_pause(
+            harness, candidate_models, paused_at=effective_paused_at, now=now
+        ):
+            saw_healthy_switch = True
+            continue
+        blocked.append(harness)
+        if not remote_mirror and effective_paused_at is not None and effective_paused_at > 0.0:
+            found = earliest_profile_quota_reset(
+                harness, candidate_models=candidate_models, max_exhausted_at=effective_paused_at
+            )
+            if found is not None and (earliest_reset is None or found[1] < earliest_reset):
+                earliest_reset = found[1]
+    if saw_healthy_switch:
+        return ((), None, True)
+    if saw_signed_out and earliest_reset is None:
+        return (tuple(blocked), None, False)
+    if (
+        earliest_reset is None
+        and blocked
+        and effective_paused_at is not None
+        and effective_paused_at > 0.0
+    ):
+        earliest_reset = extract_quota_reset_timestamp(stop_reason, now=effective_paused_at)
+    return (tuple(blocked), earliest_reset, False)
+
+
+def activate_due_quota_profile(session_directory: Path, *, now_epoch: float | None = None) -> bool:
+    """Switch onto a recovered saved account profile when resuming a quota-paused session."""
+    raw_record = read_session_workflow_record(session_directory)
+    if raw_record is None or is_remote_ssh_mirror_directory(session_directory, raw_record):
+        return False
+    stop_reason = str(raw_record.get("stop_reason") or "").strip()
+    if not is_rolling_quota_stop_reason(stop_reason):
+        return False
+    paused_at = read_saved_paused_at_epoch(session_directory)
+    if paused_at is None:
+        return False
+    now = time.time() if now_epoch is None else now_epoch
+    switched = False
+    for harness in infer_paused_session_harnesses(session_directory, stop_reason=stop_reason):
+        candidate_models = infer_paused_session_candidate_models(
+            session_directory, harness, stop_reason=stop_reason
+        )
+        if not candidate_models:
+            continue
+        due = earliest_profile_quota_reset(
+            harness, candidate_models=candidate_models, max_exhausted_at=paused_at
+        )
+        due_profile_id = due[0] if due is not None and due[1] <= now else None
+        if due_profile_id is not None:
+            for target_model in candidate_models:
+                clear_profile_quota_exhaustion(
+                    harness,
+                    due_profile_id,
+                    model=target_model,
+                    only_expired_reset=True,
+                    now=now,
+                )
+        if harness not in ISOLATED_PROFILE_HARNESSES:
+            if due_profile_id is not None:
+                switched = True
+            else:
+                for target_model in candidate_models:
+                    clear_profile_quota_exhaustion(
+                        harness,
+                        "default",
+                        model=target_model,
+                        only_unknown_reset=True,
+                        now=now,
+                    )
+            continue
+        current_id = active_account_profile_id(harness)
+        if current_id == SIGNED_OUT_PROFILE_ID:
+            continue
+        current_profile = next(
+            (
+                profile
+                for profile in list_account_profiles(harness, now=now)
+                if profile.profile_id == current_id
+            ),
+            None,
+        )
+        current_healthy = current_profile is not None and any(
+            not any(
+                models_match_quota_key(target_model, key)
+                for key, _ in current_profile.exhausted_models
+            )
+            for target_model in candidate_models
+        )
+        if current_healthy:
+            if due_profile_id == current_id:
+                switched = True
+            continue
+        if due_profile_id is not None and activate_account_profile(harness, due_profile_id):
+            switched = True
+            continue
+        backup = select_healthy_backup_profile(
+            harness,
+            current_profile_id=current_id,
+            candidate_models=candidate_models,
+            now=now,
+        )
+        if backup is not None and activate_account_profile(harness, backup.profile_id):
+            switched = True
+        elif due_profile_id is None:
+            for target_model in candidate_models:
+                clear_profile_quota_exhaustion(
+                    harness,
+                    current_id,
+                    model=target_model,
+                    only_unknown_reset=True,
+                    now=now,
+                )
+    return switched
+
+
 def quota_reset_remaining_seconds(
     session_directory: Path,
     *,
@@ -725,7 +1020,9 @@ def quota_reset_remaining_seconds(
         raw_record = json.loads(record_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    if not isinstance(raw_record, dict):
+    if not isinstance(raw_record, dict) or is_remote_ssh_mirror_directory(
+        session_directory, raw_record
+    ):
         return None
     if str(raw_record.get("state") or "") != WorkflowState.STOPPED.value:
         return None
@@ -737,23 +1034,22 @@ def quota_reset_remaining_seconds(
     if not is_rolling_quota_stop_reason(stop_reason):
         return None
 
-    eta_match = QUOTA_RESET_ETA_RE.search(stop_reason)
-    parsed_eta = parse_reset_eta_seconds(eta_match.group(1)) if eta_match else None
-    wait_window = (
-        parsed_eta if parsed_eta is not None else DEFAULT_QUOTA_FALLBACK_RESET_SECONDS
-    ) + QUOTA_AUTO_RESUME_GRACE_SECONDS
-    saved_paused_at = raw_record.get("paused_at")
-    if (
-        isinstance(saved_paused_at, int | float)
-        and not isinstance(saved_paused_at, bool)
-        and math.isfinite(float(saved_paused_at))
-        and float(saved_paused_at) > 0.0
-    ):
-        paused_at = float(saved_paused_at)
-    else:
+    paused_at = read_saved_paused_at_epoch(session_directory)
+    if paused_at is None:
         paused_at = record_stat.st_mtime_ns / 1_000_000_000.0
     current_epoch = time.time() if now_epoch is None else now_epoch
-    remaining_seconds = wait_window - max(0.0, current_epoch - paused_at)
+
+    _, earliest_profile_reset, switched_ready = inspect_paused_session_quota_state(
+        session_directory,
+        stop_reason=stop_reason,
+        paused_at=paused_at,
+        now_epoch=current_epoch,
+    )
+    if switched_ready:
+        return 0.0, (record_stat.st_mtime_ns, record_stat.st_size)
+    if earliest_profile_reset is None:
+        return None
+    remaining_seconds = (earliest_profile_reset + QUOTA_AUTO_RESUME_GRACE_SECONDS) - current_epoch
     return remaining_seconds, (record_stat.st_mtime_ns, record_stat.st_size)
 
 
@@ -801,7 +1097,7 @@ def run_host_guardian_loop(
     )
     try:
         while record_path.is_file():
-            if not is_quota_auto_resume_enabled(session_directory):
+            if not effective_quota_auto_resume_enabled(session_directory):
                 return 0
             live_process = WorkflowRunner.matching_workflow_process(
                 expected_pid, expected_created_at
@@ -879,14 +1175,13 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
 
         target_directory = Path(argv[1]).resolve()
         saved_record = WorkflowRunner.read_workflow_session(target_directory)
-        workflow_spec = str(
-            (saved_record or {}).get("workflow_spec")
-            or (saved_record or {}).get("workflow_name")
-            or WorkflowConfig.DEFAULT_WORKFLOW_NAME
+        inferred_workflow_name = WorkflowRunner.infer_saved_workflow_name(
+            target_directory, saved_record
         )
+        workflow_spec = str((saved_record or {}).get("workflow_spec") or inferred_workflow_name)
         try:
             workflow_class: type[BaseWorkflow] = load_workflow_class(workflow_spec)
-        except Exception:
+        except (ImportError, AttributeError, OSError, ValueError, RuntimeError, SyntaxError):
             workflow_class = BaseWorkflow
         workflow_class.finalize_paused_session_stop(target_directory, "Stopped from UI")
         WorkflowRunner.stop_request_path(target_directory).unlink(missing_ok=True)
@@ -899,7 +1194,7 @@ def run_quota_resume_watcher_cli(argv: list[str]) -> int:
     lock_path = session_directory / WorkflowConfig.RUNTIME_DIR_NAME / QUOTA_AUTO_RESUME_LOCK_NAME
     try:
         while True:
-            if not is_quota_auto_resume_enabled(session_directory):
+            if not effective_quota_auto_resume_enabled(session_directory):
                 return 0
             countdown = quota_reset_remaining_seconds(session_directory)
             if countdown is None:

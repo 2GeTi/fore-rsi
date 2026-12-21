@@ -9,11 +9,10 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -49,14 +48,13 @@ from forersi.agent_runtimes.installation import (
 if TYPE_CHECKING:
     from forersi.agent_runtimes.windows_job import WindowsProcessJob
 from forersi.agent_runtimes.tool_mcp import AgentTool, ToolMcpHost
-from forersi.config import AgentConfig, ReasoningEffort, WorkflowConfig
-from forersi.utils.paths import write_private_text
+from forersi.config import AgentConfig, ReasoningEffort
+from forersi.utils.paths import append_unique_lines, write_private_text
 from forersi.utils.terminal import run_terminal
-from forersi.workflow_runtimes.session_location import owns_native_harness_storage
 
 from .acp import check_auth_method
 from .auth_gate import is_agy_models_table_output, write_agy_auth_stamp
-from .ephemeral import delete_agy_conversations, run_agy_ephemeral_subagent
+from .ephemeral import run_agy_ephemeral_subagent
 from .headless import run_agy_headless_turn_loop, stop_agy_headless_turn
 from .native_status import (
     agy_python_command,
@@ -65,21 +63,17 @@ from .native_status import (
     status_line_settings,
 )
 from .record_file import (
-    AGY_BRAIN_STORES,
     agy_member_conversations_dir,
     bind_agy_member_conversations,
-    is_link_or_junction,
-    link_directory,
-    read_agy_foreign_host_ids,
-    remove_agy_brain_entry,
+    reconcile_agy_relocated_storage,
+    remove_agy_workflow_storage,
     snapshot_agy_active_conversation,
-    snapshot_agy_member_conversations,
+    snapshot_agy_portable_storage,
 )
-from .transcript_view import decode_transcript_arg
 from .usage import (
-    AGY_SUBAGENT_CREATED_RE,
-    discover_agy_descendant_ids,
+    AgySubagentCursor,
     find_agy_transcript,
+    record_agy_conversation_cost,
 )
 
 __all__ = [
@@ -96,9 +90,17 @@ PLACEHOLDER_PREFIXES = (
     "Type a message",
 )
 ANSI_DIM_COMPOSER_RE = re.compile(r">\s*(?:\x1b\[[0-9;]*[2m]|\x1b\[90m|\x1b\[38;5;24\dm)")
-AGY_MESSAGE_SENT_RE = re.compile(r'Message sent to "([0-9a-fA-F-]{36})"')
-AGY_SYSTEM_SENDER_RE = re.compile(r"\bsender=([0-9a-fA-F-]{36})\b")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+ACTIVE_TURN_STATES = frozenset({"working", "tool_use", "reviewing"})
 SETTLED_COMPOSER_STATES = frozenset({"idle", "error"})
+AGY_SUFFIXED_EFFORT_FAMILIES: dict[str, frozenset[str]] = {
+    "gemini-4-neon": frozenset({"low", "medium", "high", "xhigh"}),
+    "gemini-4-hydrogen": frozenset({"low", "medium", "high", "xhigh"}),
+    "gemini-4-carbon": frozenset({"low", "medium", "high"}),
+    "claude-opus-5-5": frozenset({"low", "medium", "high"}),
+    "claude-sonnet-5-5": frozenset({"low", "medium", "high"}),
+}
+AGY_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
 
 
 class AntigravityAgentRuntime(AgentRuntime):
@@ -182,17 +184,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.background_wait_deadline: float | None = None
         self.background_wait_started_wall = 0.0
         self.background_wait_started_mono = 0.0
-        self.subagent_cursor_path: Path | None = None
-        self.subagent_cursor_ino = 0
-        self.subagent_cursor_offset = 0
-        self.session_spawned_subagents = 0
-        self.known_subagent_ids: set[str] = set()
-        self.running_subagent_ids: set[str] = set()
-        self.latest_planner_step_index = -1
-        self.pending_step_spawns = 0
-        self.pending_step_anchor = -1
-        self.last_child_mtime_check_mono = 0.0
-        self.cached_child_mtime = 0.0
+        self.subagents = AgySubagentCursor()
         self.completed_step_cancelled = False
         self.last_recorded_cost_usd: float | None = None
         self.cost_by_conversation: dict[str, float] | None = None
@@ -206,6 +198,9 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.headless_stop_error: str | None = None
         self.headless_awaiting_background = False
         self.headless_steer_preempted = False
+        self.kick_in_progress = False
+        self.tui_preempt_steer_pending = False
+        self.tui_preempt_cancelled = False
 
     # -------------------------------------------------------------------------
     # Pre-session CLI installation, authentication, and workspace trust
@@ -306,6 +301,29 @@ class AntigravityAgentRuntime(AgentRuntime):
                     ):
                         raise SystemExit(CANCELLED_SIGN_IN)
 
+    @classmethod
+    async def interactive_sign_in(
+        cls,
+        executable: Path,
+        *,
+        environment: dict[str, str],
+        model: str | None = None,
+    ) -> bool:
+        """Run single-instance `agy acp --login` on the foreground TTY and warm `agy models`."""
+        _ = model
+        if (
+            await run_interactive_login(
+                [str(executable), "acp", "--login"], environment=environment
+            )
+            != 0
+        ):
+            return False
+        with suppress(OSError, TimeoutError, RuntimeError):
+            await run_auth_probe(
+                [str(executable), "models"], environment=environment, timeout_seconds=8.0
+            )
+        return True
+
     # -------------------------------------------------------------------------
     # Core member lifecycle (workspace preparation, dispatch, teardown)
     # -------------------------------------------------------------------------
@@ -329,6 +347,13 @@ class AntigravityAgentRuntime(AgentRuntime):
         environment.setdefault("AGY_CLI_AUTO_COMPACT_OVERRIDE", str(compact_tokens))
         return environment
 
+    def effective_auto_compact_tokens(self) -> int:
+        """Return `AGY_CLI_AUTO_COMPACT_OVERRIDE` when set, else the model-clamped compact budget."""
+        raw_override = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "").strip()
+        if raw_override.isdigit() and int(raw_override) > 0:
+            return int(raw_override)
+        return super().effective_auto_compact_tokens()
+
     async def open_conversation(self) -> None:
         """Prepare member-scoped `.agents` customizations, reset turn state, and start dispatcher."""
         if not self.server_name:
@@ -340,7 +365,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         self.expected_launch_id = self.conversation_id
         self.status_file.unlink(missing_ok=True)
         self.prepare_member_customizations(system_prompt=self.system_prompt_text)
-        self.reset_subagent_session_watermark()
+        self.subagents.reset_watermark(self.conversation_files())
 
         async with self.changed:
             self.status_ready = False
@@ -359,7 +384,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.pending_step_spawns = 0
+            self.subagents.pending_step_spawns = 0
             self.completed_step_cancelled = False
             self.failure = None
             self.changed.notify_all()
@@ -589,7 +614,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Prepare PTY-less `agy --print --output-format stream-json` execution for background turns."""
         self.headless_executable = await self.ensure_installed()
         self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
-        self.reset_subagent_session_watermark()
+        self.subagents.reset_watermark(self.conversation_files())
         self.failure = None
         return True
 
@@ -599,38 +624,134 @@ class AntigravityAgentRuntime(AgentRuntime):
 
     def record_history_id(self, conversation_id: str) -> None:
         """Append `conversation_id` into `.history-ids` once so usage stays monotonic."""
-        history_file = self.get_agent_file_path(".history-ids")
-        existing_lines: list[str] = []
-        if history_file.is_file():
-            with suppress(OSError):
-                existing_lines = [
-                    line.strip()
-                    for line in history_file.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                ]
-        if conversation_id not in existing_lines:
-            existing_lines.append(conversation_id)
-            write_private_text(history_file, "\n".join(existing_lines) + "\n")
+        append_unique_lines(self.get_agent_file_path(".history-ids"), (conversation_id,))
 
-    async def reset_conversation(self) -> bool:
+    async def archive_active_conversation(self) -> bool:
         """Archive the active `.id` into `.history-ids` so the next turn opens a clean session."""
-        async with self.lifecycle, self.message_lock:
+        return self.archive_active_id_file(self.native_session_id())
+
+    def archive_active_id_file(self, current_id: str | None = None) -> bool:
+        """Sync owned conversations, append `current_id` to `.history-ids`, and unlink `.id`."""
+        resolved_id = current_id if current_id is not None else self.native_session_id()
+        self.sync_owned_conversations(resolved_id)
+        with suppress(OSError):
+            self.snapshot_active_conversation()
+        archived = False
+        if resolved_id is not None:
+            self.record_history_id(resolved_id)
+            archived = True
+        self.id_file.unlink(missing_ok=True)
+        self.status_file.unlink(missing_ok=True)
+        self.conversation_id = None
+        self.transcript_published = False
+        self.expected_launch_id = None
+        self.subagents.reset_watermark(self.conversation_files())
+        return archived
+
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: str = "workflow",
+    ) -> bool:
+        """Preempt active `agy` foreground tools/subagents (headless or TUI) and inject `message`."""
+        if not message.strip():
+            raise ValueError("Antigravity preempt_and_steer requires a non-empty message.")
+        async with self.preempt_lock:
+            preempt_proc: asyncio.subprocess.Process | None = None
+            preempt_job: WindowsProcessJob | None = None
+            async with self.changed:
+                if self.closed or self.dormant or self.step_completed or self.failure is not None:
+                    raise RuntimeError("Antigravity member has no active workflow turn to preempt.")
+                if self.headless_active:
+                    if not self.workflow_turn_active and not self.awaiting_turn_start:
+                        raise RuntimeError(
+                            "Antigravity member has no active headless workflow turn to preempt."
+                        )
+                    self.enqueue_prompt(message, "steer", sender)
+                    if (
+                        self.headless_process is not None
+                        and self.headless_process.returncode is None
+                    ):
+                        self.headless_awaiting_background = False
+                        self.headless_steer_preempted = True
+                        preempt_proc = self.headless_process
+                        preempt_job = self.headless_job
+                    elif self.headless_runner_task is None or self.headless_runner_task.done():
+                        self.awaiting_turn_start = True
+                        self.awaiting_start_deadline = (
+                            time.monotonic() + self.START_ACK_TIMEOUT_SECONDS
+                        )
+                        self.headless_runner_task = asyncio.create_task(
+                            run_agy_headless_turn_loop(self)
+                        )
+                else:
+                    if (
+                        self.terminal_id is None
+                        or not self.status_ready
+                        or not self.mcp_ready
+                        or not self.workflow_turn_active
+                    ):
+                        raise RuntimeError(
+                            "Antigravity member has no active TUI workflow turn to preempt."
+                        )
+                    self.tui_preempt_steer_pending = True
+                    self.enqueue_prompt(message, "steer", sender)
+                self.changed.notify_all()
+            if preempt_proc is not None and preempt_proc.returncode is None:
+                await terminate_ephemeral_tree(preempt_proc, preempt_job)
+            return True
+
+    async def kick_and_archive_conversation(self) -> bool:
+        """Kill any active `agy` process tree out-of-band, archive `.id`, and reset pane/permits atomically."""
+        async with self.preempt_lock:
+            had_in_flight_turn = (
+                self.turn_in_progress
+                or self.active_turn
+                or self.workflow_turn_active
+                or self.awaiting_turn_start
+                or self.has_pending_prompt
+            )
             current_id = self.native_session_id()
-            await self.prepare_for_conversation_reset()
-            self.sync_owned_conversations(current_id)
-            archived = False
-            if current_id is not None:
-                self.record_history_id(current_id)
-                archived = True
-            self.id_file.unlink(missing_ok=True)
-            self.status_file.unlink(missing_ok=True)
-            self.conversation_id = None
-            self.transcript_published = False
-            self.expected_launch_id = None
-            self.reset_subagent_session_watermark()
-            if self.workspace_id is not None and (archived or not self.dormant):
-                await self.suspend_to_dormant_pane()
-            return archived
+            finalized = False
+            async with self.changed:
+                self.kick_in_progress = True
+            try:
+                if (
+                    self.headless_active
+                    or self.headless_process is not None
+                    or (
+                        self.headless_runner_task is not None
+                        and not self.headless_runner_task.done()
+                    )
+                ):
+                    await stop_agy_headless_turn(self)
+                elif not self.dormant:
+                    with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
+                        await self.stop_agent_runtime(fast=True)
+                archived = self.archive_active_id_file(current_id)
+                await self.finalize_kicked_pane_and_permits()
+                finalized = True
+                return archived
+            finally:
+                if not finalized:
+                    await self.finalize_kicked_pane_and_permits()
+                async with self.changed:
+                    self.kick_in_progress = False
+                    self.failure = (
+                        "Antigravity workflow turn terminated by kick_and_respawn."
+                        if had_in_flight_turn
+                        else None
+                    )
+                    self.active_turn = False
+                    self.workflow_turn_active = False
+                    self.awaiting_turn_start = False
+                    self.awaiting_start_deadline = None
+                    self.awaiting_background_tasks = False
+                    self.background_wait_deadline = None
+                    self.tui_preempt_steer_pending = False
+                    self.tui_preempt_cancelled = False
+                    self.changed.notify_all()
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any running manual operator turn to settle before arming workflow step tools."""
@@ -644,11 +765,21 @@ class AntigravityAgentRuntime(AgentRuntime):
                 and (
                     self.active_turn
                     or self.awaiting_background_tasks
-                    or self.agent_state in {"working", "tool_use", "reviewing"}
+                    or self.agent_state in ACTIVE_TURN_STATES
                     or self.pending_input_count > 0
                 )
             ):
                 await self.changed.wait()
+
+    def is_operator_turn_busy(self) -> bool:
+        """Return whether Antigravity is currently executing a workflow or interactive operator turn."""
+        return (
+            super().is_operator_turn_busy()
+            or self.active_turn
+            or self.awaiting_background_tasks
+            or self.agent_state in ACTIVE_TURN_STATES
+            or self.pending_input_count > 0
+        )
 
     async def send_message(
         self,
@@ -683,6 +814,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if (
                     mode == "steer"
                     and self.headless_process is not None
+                    and self.headless_process.returncode is None
                     and self.headless_awaiting_background
                     and not self.headless_in_flight_steps
                     and self.native_active_subagents() == 0
@@ -713,7 +845,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     self.failure = None
                 self.enqueue_prompt(message, mode, sender)
                 self.changed.notify_all()
-        if preempt_proc is not None:
+        if preempt_proc is not None and preempt_proc.returncode is None:
             await terminate_ephemeral_tree(preempt_proc, preempt_job)
 
     def pop_headless_stop_error(self) -> str | None:
@@ -736,6 +868,9 @@ class AntigravityAgentRuntime(AgentRuntime):
                 if not self.headless_active:
                     self.sync_status_from_disk()
                 async with self.changed:
+                    if self.kick_in_progress:
+                        await self.changed.wait()
+                        continue
                     if self.failure is not None:
                         if self.pending_delivery == "queue":
                             self.pending_delivery = None
@@ -782,8 +917,10 @@ class AntigravityAgentRuntime(AgentRuntime):
                             self.changed.notify_all()
                         else:
                             if self.background_wait_deadline is not None:
-                                _, _, child_mtime = self.inspect_subagent_state(
-                                    include_child_mtime=True
+                                _, _, child_mtime = self.subagents.inspect(
+                                    self.conversation_files(),
+                                    id_file=self.id_file,
+                                    include_child_mtime=True,
                                 )
                                 if (
                                     child_mtime > 0.0
@@ -812,10 +949,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                                     f"{self.BACKGROUND_TASK_WAIT_TIMEOUT_SECONDS:.0f}s."
                                 )
                     if (
-                        not self.has_pending_prompt
+                        not self.has_ready_steers
+                        and not self.has_pending_prompt
                         and not self.awaiting_turn_start
                         and not self.workflow_turn_active
                         and not self.active_turn
+                        and not self.tui_preempt_cancelled
                         and self.agent_state in SETTLED_COMPOSER_STATES
                         and self.pending_input_count == 0
                     ):
@@ -858,7 +997,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         return (
             self.active_turn
             or self.pending_input_count > 0
-            or self.agent_state in {"working", "tool_use", "reviewing"}
+            or self.agent_state in ACTIVE_TURN_STATES
         )
 
     async def interrupt_completed_turn(self) -> None:
@@ -874,11 +1013,18 @@ class AntigravityAgentRuntime(AgentRuntime):
                     and not self.headless_in_flight_steps
                     and self.native_active_subagents() == 0
                 ):
-                    self.completed_step_cancelled = True
-                    process = self.headless_process
-                    job = self.headless_job
+                    live_proc = self.headless_process
+                    if live_proc is not None and live_proc.returncode is None:
+                        self.completed_step_cancelled = True
+                        process = live_proc
+                        job = self.headless_job
+                    elif self.headless_runner_task is None or self.headless_runner_task.done():
+                        self.active_turn = False
+                        self.workflow_turn_active = False
+                        self.headless_awaiting_background = False
+                        self.completed_step_cancelled = False
                     self.changed.notify_all()
-            if process is not None:
+            if process is not None and process.returncode is None:
                 await terminate_ephemeral_tree(process, job)
             return
 
@@ -891,7 +1037,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 or self.has_pending_prompt
                 or self.active_turn
                 or self.pending_input_count > 0
-                or self.agent_state in {"working", "tool_use", "reviewing"}
+                or self.agent_state in ACTIVE_TURN_STATES
             ):
                 return
             if self.agent_state in SETTLED_COMPOSER_STATES:
@@ -930,7 +1076,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.pending_step_spawns = 0
+            self.subagents.pending_step_spawns = 0
             self.active_turn = False
             self.workflow_turn_active = False
             self.failure = None
@@ -1013,8 +1159,12 @@ class AntigravityAgentRuntime(AgentRuntime):
         """Return the number of active native `agy` subagents tracked in `transcript.jsonl`."""
         if self.closed or self.dormant:
             return 0
-        _, active_on_disk, _ = self.inspect_subagent_state(include_child_mtime=False)
-        return active_on_disk + self.pending_step_spawns
+        _, active_on_disk, _ = self.subagents.inspect(
+            self.conversation_files(),
+            id_file=self.id_file,
+            include_child_mtime=False,
+        )
+        return active_on_disk + self.subagents.pending_step_spawns
 
     def sync_owned_conversations(
         self,
@@ -1073,278 +1223,17 @@ class AntigravityAgentRuntime(AgentRuntime):
     @classmethod
     async def remove_workflow_storage(cls, workflow_directory: Path) -> None:
         """Delete `.db`/`.pb` conversation stores, `brain/<uuid>` trees, summaries, and `frsi_*` MCP caches."""
-        if not owns_native_harness_storage(workflow_directory):
-            return
-        agy_directory = cls.harness_dir(workflow_directory)
-        native_root = Path.home() / ".gemini"
-        session_ids: set[str] = set()
-        for record in agy_directory.glob("member-*.id"):
-            try:
-                session_ids.add(str(UUID(record.read_text(encoding="utf-8").strip())))
-            except (OSError, ValueError):
-                continue
-        for history_record in agy_directory.glob("member-*.history-ids"):
-            with suppress(OSError):
-                for raw_line in history_record.read_text(encoding="utf-8").splitlines():
-                    with suppress(ValueError):
-                        session_ids.add(str(UUID(raw_line.strip())))
-        conv_root = agy_directory / "conversations"
-        if conv_root.is_dir():
-            for owned_entry in conv_root.glob("*/*"):
-                with suppress(ValueError):
-                    session_ids.add(str(UUID(owned_entry.name)))
-
-        checkpoint_path = (
-            workflow_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / "checkpoint.json"
-        )
-        if checkpoint_path.is_file():
-            with suppress(OSError, ValueError):
-                raw_ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-                retired = raw_ckpt.get("retired_records") if isinstance(raw_ckpt, dict) else None
-                if isinstance(retired, dict):
-                    for paths in retired.values():
-                        if not isinstance(paths, list):
-                            continue
-                        for raw_path in paths:
-                            if not isinstance(raw_path, str):
-                                continue
-                            parts = Path(raw_path).parts
-                            if "brain" in parts:
-                                idx = parts.index("brain")
-                                if idx + 1 < len(parts):
-                                    with suppress(ValueError):
-                                        session_ids.add(str(UUID(parts[idx + 1])))
-                            if "conversations" in parts:
-                                idx = parts.index("conversations")
-                                if idx + 2 < len(parts):
-                                    with suppress(ValueError):
-                                        session_ids.add(str(UUID(parts[idx + 2])))
-
-        resolved_workflow = workflow_directory.resolve()
-        foreign_ids = cls.read_foreign_host_ids(agy_directory)
-        owned_session_ids = {
-            conversation_id
-            for conversation_id in session_ids
-            if not cls.is_brain_owned_outside_workflow(
-                conversation_id,
-                resolved_workflow,
-                native_root,
-                foreign_host_ids=foreign_ids,
-            )
-        }
-        delete_agy_conversations(owned_session_ids, agy_dir=agy_directory)
-
-        name_file = agy_directory / "mcp-name"
-        if name_file.is_file():
-            try:
-                mcp_name = name_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                mcp_name = ""
-            if mcp_name.startswith("frsi_") and "/" not in mcp_name and "\\" not in mcp_name:
-                for store in ("antigravity-cli", "antigravity"):
-                    shutil.rmtree(native_root / store / "mcp" / mcp_name, ignore_errors=True)
-
-    @staticmethod
-    def read_foreign_host_ids(agy_directory: Path) -> set[str]:
-        """Read host-owned `conversation_id`s recorded during same-machine session relocation."""
-        return read_agy_foreign_host_ids(agy_directory)
-
-    @staticmethod
-    def is_brain_owned_outside_workflow(
-        conversation_id: str,
-        resolved_workflow: Path,
-        native_root: Path,
-        *,
-        foreign_host_ids: Collection[str] = (),
-    ) -> bool:
-        """Return whether `~/.gemini/*/brain/<conversation_id>` belongs to another live workflow."""
-        if conversation_id in foreign_host_ids:
-            return True
-        for store_name in AGY_BRAIN_STORES:
-            native_brain = native_root / store_name / "brain" / conversation_id
-            if not (is_link_or_junction(native_brain) and native_brain.exists()):
-                continue
-            try:
-                resolved_target = native_brain.resolve(strict=True)
-            except OSError:
-                continue
-            if not resolved_target.is_relative_to(resolved_workflow):
-                return True
-        return False
+        remove_agy_workflow_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     @classmethod
     def snapshot_portable_storage(cls, workflow_directory: Path) -> None:
         """Mirror unlinked `~/.gemini/*/brain/<uuid>` root and subagent logs into `<session>/runtime/harnesses/agy/`."""
-        # Break import cycle with `usage_store` -> `agent_runtimes`.
-        from forersi.agent_runtimes.usage_store import decode_member_entry, encode_member_stem
-
-        agy_directory = cls.harness_dir(workflow_directory)
-        if not agy_directory.is_dir():
-            return
-        member_stems: set[str] = set()
-        with suppress(OSError):
-            for entry in agy_directory.iterdir():
-                if not entry.is_file():
-                    continue
-                parsed = decode_member_entry(entry.name)
-                if parsed is None or parsed[2] is None:
-                    continue
-                if parsed[2] in ("id", "history-ids") or parsed[2].endswith(".id"):
-                    member_stems.add(encode_member_stem(parsed[0], parsed[1]))
-        for stem in sorted(member_stems):
-            snapshot_agy_member_conversations(agy_directory / f"{stem}.id")
+        snapshot_agy_portable_storage(cls.harness_dir(workflow_directory))
 
     @classmethod
     def reconcile_relocated_storage(cls, workflow_directory: Path) -> None:
         """Link relocated `conversations/<member>/<uuid>` trees and archive missing or foreign IDs."""
-        agy_directory = cls.harness_dir(workflow_directory)
-        if not agy_directory.is_dir():
-            return
-        resolved_workflow = workflow_directory.resolve()
-        native_root = Path.home() / ".gemini"
-        foreign_ids = cls.read_foreign_host_ids(agy_directory)
-        with suppress(OSError):
-            (agy_directory / "mcp-name").unlink(missing_ok=True)
-
-        def mark_if_foreign_live_brain(conversation_id: str) -> None:
-            for store_name in AGY_BRAIN_STORES:
-                native_brain = native_root / store_name / "brain" / conversation_id
-                if not native_brain.exists():
-                    continue
-                try:
-                    resolved_target = native_brain.resolve(strict=True)
-                except OSError:
-                    continue
-                if not resolved_target.is_relative_to(resolved_workflow):
-                    foreign_ids.add(conversation_id)
-
-        owned_conversations: list[tuple[str, Path]] = []
-        conversations_root = agy_directory / "conversations"
-        if conversations_root.is_dir():
-            for owned_conversation in sorted(conversations_root.glob("member-*/*")):
-                if not owned_conversation.is_dir():
-                    continue
-                with suppress(ValueError):
-                    valid_uuid = str(UUID(owned_conversation.name))
-                    mark_if_foreign_live_brain(valid_uuid)
-                    owned_conversations.append((valid_uuid, owned_conversation))
-
-        conversation_stores = [
-            native_root / store_name / "conversations" for store_name in AGY_BRAIN_STORES
-        ]
-        for id_file in sorted(agy_directory.glob("member-*.id")):
-            try:
-                conversation_id = id_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                continue
-            if not conversation_id:
-                continue
-            mark_if_foreign_live_brain(conversation_id)
-            has_local_database = any(
-                (store_path / f"{conversation_id}{suffix}").is_file()
-                for store_path in conversation_stores
-                for suffix in (".db", ".pb")
-            )
-            owned_by_other = cls.is_brain_owned_outside_workflow(
-                conversation_id,
-                resolved_workflow,
-                native_root,
-                foreign_host_ids=foreign_ids,
-            )
-            if has_local_database and not owned_by_other:
-                continue
-            member_stem = id_file.name.split(".scope-", 1)[0].removesuffix(".id")
-            history_file = agy_directory / f"{member_stem}.history-ids"
-            existing_history: list[str] = []
-            if history_file.is_file():
-                with suppress(OSError):
-                    existing_history = [
-                        line.strip()
-                        for line in history_file.read_text(encoding="utf-8").splitlines()
-                        if line.strip()
-                    ]
-            if conversation_id not in existing_history:
-                existing_history.append(conversation_id)
-            with suppress(OSError):
-                write_private_text(history_file, "\n".join(existing_history) + "\n")
-                id_file.unlink(missing_ok=True)
-
-        for history_record in sorted(agy_directory.glob("member-*.history-ids")):
-            with suppress(OSError):
-                for raw_line in history_record.read_text(encoding="utf-8").splitlines():
-                    with suppress(ValueError):
-                        mark_if_foreign_live_brain(str(UUID(raw_line.strip())))
-
-        checkpoint_path = (
-            workflow_directory
-            / WorkflowConfig.RUNTIME_DIR_NAME
-            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-            / "checkpoint.json"
-        )
-        if checkpoint_path.is_file():
-            with suppress(OSError, ValueError):
-                raw_checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-                retired = (
-                    raw_checkpoint.get("retired_records")
-                    if isinstance(raw_checkpoint, dict)
-                    else None
-                )
-                if isinstance(retired, dict):
-                    for paths in retired.values():
-                        if not isinstance(paths, list):
-                            continue
-                        for raw_path in paths:
-                            if not isinstance(raw_path, str):
-                                continue
-                            parts = Path(raw_path).parts
-                            for marker, offset in (("brain", 1), ("conversations", 2)):
-                                if marker in parts:
-                                    marker_index = parts.index(marker)
-                                    if marker_index + offset < len(parts):
-                                        with suppress(ValueError):
-                                            mark_if_foreign_live_brain(
-                                                str(UUID(parts[marker_index + offset]))
-                                            )
-
-        seed_roots: list[str] = []
-        for id_entry in sorted(agy_directory.glob("member-*.id")):
-            with suppress(OSError, ValueError):
-                seed_roots.append(str(UUID(id_entry.read_text(encoding="utf-8").strip())))
-        for history_entry in sorted(agy_directory.glob("member-*.history-ids")):
-            with suppress(OSError):
-                for raw_line in history_entry.read_text(encoding="utf-8").splitlines():
-                    with suppress(ValueError):
-                        seed_roots.append(str(UUID(raw_line.strip())))
-        for subagent_id in discover_agy_descendant_ids(seed_roots, agy_dir=agy_directory):
-            with suppress(ValueError):
-                mark_if_foreign_live_brain(str(UUID(subagent_id)))
-
-        if foreign_ids:
-            with suppress(OSError):
-                write_private_text(
-                    agy_directory / ".foreign-host-ids",
-                    "\n".join(sorted(foreign_ids)) + "\n",
-                )
-
-        # Link relocated non-foreign `conversations/<member>/<uuid>` trees only after all foreign
-        # IDs are discovered so a same-host copy never creates cross-store symlinks for Session A.
-        for valid_uuid, owned_conversation in owned_conversations:
-            if valid_uuid in foreign_ids:
-                continue
-            for store_name in AGY_BRAIN_STORES:
-                if store_name != "antigravity-cli" and not (native_root / store_name).is_dir():
-                    continue
-                native_brain = native_root / store_name / "brain" / valid_uuid
-                if is_link_or_junction(native_brain) and not native_brain.exists():
-                    remove_agy_brain_entry(native_brain)
-                if native_brain.exists() or is_link_or_junction(native_brain):
-                    continue
-                with suppress(OSError):
-                    native_brain.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    link_directory(native_brain, owned_conversation)
+        reconcile_agy_relocated_storage(workflow_directory, cls.harness_dir(workflow_directory))
 
     # -------------------------------------------------------------------------
     # Private prompt dispatcher, `/status` & `/turn` routes, and config helpers
@@ -1402,7 +1291,12 @@ class AntigravityAgentRuntime(AgentRuntime):
                     return
                 target = self.terminal_id
                 steering = self.workflow_turn_active
+                preempt_esc = False
                 if steering:
+                    preempt_esc = self.tui_preempt_steer_pending
+                    self.tui_preempt_steer_pending = False
+                    if preempt_esc:
+                        self.tui_preempt_cancelled = True
                     raw_message = claim("steer")
 
             if not steering:
@@ -1413,6 +1307,20 @@ class AntigravityAgentRuntime(AgentRuntime):
                     if self.closed or self.awaiting_turn_start or not queue_ready():
                         continue
                     raw_message = claim("queue")
+
+            if steering and preempt_esc:
+                with suppress(OSError, subprocess.CalledProcessError):
+                    await run_terminal(
+                        ["agent", "send-keys", target, "esc"],
+                        self.terminal_session_name,
+                        capture_output=True,
+                    )
+                esc_deadline = time.monotonic() + 1.0
+                while time.monotonic() < esc_deadline and not self.closed:
+                    self.sync_status_from_disk()
+                    if not self.active_turn and self.agent_state in SETTLED_COMPOSER_STATES:
+                        break
+                    await asyncio.sleep(0.05)
 
             # The PTY can synchronously call back into a hook that needs self.changed.
             args = ["agent", "prompt", target, sanitize_composer_prompt(raw_message)]
@@ -1426,6 +1334,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                     detail = f"{error.stdout or ''}\n{error.stderr or ''}".strip() or detail
                 busy = not steering and "agent_busy" in detail
                 async with self.changed:
+                    self.tui_preempt_cancelled = False
                     self.pending_delivery = None
                     self.awaiting_turn_start = False
                     self.awaiting_start_deadline = None
@@ -1440,6 +1349,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 continue
             if steering:
                 async with self.changed:
+                    self.tui_preempt_cancelled = False
                     self.accept_prompt()
                     # If Stop won the race, the submitted steer starts the next invocation.
                     self.awaiting_turn_start = self.workflow_turn_active and not self.active_turn
@@ -1470,8 +1380,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         except (OSError, subprocess.CalledProcessError):
             return False
         raw_lines = (result.stdout or "").splitlines()
-        ansi_strip = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-        plain_lines = [ansi_strip.sub("", line).strip() for line in raw_lines]
+        plain_lines = [ANSI_ESCAPE_RE.sub("", line).strip() for line in raw_lines]
         for idx in range(len(plain_lines) - 1, 1, -1):
             if plain_lines[idx] and set(plain_lines[idx]) == {"─"}:
                 if set(plain_lines[idx - 2]) != {"─"} or not plain_lines[idx - 1].startswith(">"):
@@ -1532,7 +1441,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         ):
             self.status_ready = True
 
-        if new_state in {"working", "tool_use", "reviewing"}:
+        if new_state in ACTIVE_TURN_STATES:
             self.idle_since = None
             self.error_since = None
             if self.awaiting_background_tasks and prior_state == "idle":
@@ -1545,7 +1454,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         elif new_state == "idle":
             self.error_since = None
             now = time.monotonic()
-            if prior_state in {"working", "tool_use", "reviewing"} and self.idle_since is None:
+            if prior_state in ACTIVE_TURN_STATES and self.idle_since is None:
                 self.idle_since = now
             # Prefer `Stop` hook when `PreInvocation` fired so `terminationReason` errors and
             # `fullyIdle: false` background-task waits are never swallowed; fall back to `idle`
@@ -1557,7 +1466,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                 not self.awaiting_turn_start
                 and not self.awaiting_background_tasks
                 and self.pending_input_count == 0
-                and (prior_state in {"working", "tool_use", "reviewing"} or self.active_turn)
+                and (prior_state in ACTIVE_TURN_STATES or self.active_turn)
                 and grace_elapsed
             ):
                 self.active_turn = False
@@ -1601,7 +1510,7 @@ class AntigravityAgentRuntime(AgentRuntime):
             self.background_wait_deadline = None
             self.background_wait_started_wall = 0.0
             self.background_wait_started_mono = 0.0
-            self.pending_step_spawns = 0
+            self.subagents.pending_step_spawns = 0
             self.active_turn = False
             self.workflow_turn_active = False
             self.sync_owned_conversations()
@@ -1628,7 +1537,7 @@ class AntigravityAgentRuntime(AgentRuntime):
 
             if event_name == "PreInvocation":
                 self.acknowledge_turn_start()
-                self.pending_step_spawns = 0
+                self.subagents.pending_step_spawns = 0
                 self.record_stream_activity(assistant_output=False)
                 if self.headless_active:
                     self.headless_awaiting_background = False
@@ -1682,16 +1591,27 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 ),
                             }
                         )
-                    _, active_on_disk, _ = self.inspect_subagent_state(include_child_mtime=False)
-                    if self.latest_planner_step_index != self.pending_step_anchor:
-                        self.pending_step_spawns = 0
-                        self.pending_step_anchor = self.latest_planner_step_index
+                    _, active_on_disk, _ = self.subagents.inspect(
+                        self.conversation_files(),
+                        id_file=self.id_file,
+                        include_child_mtime=False,
+                    )
+                    if (
+                        self.subagents.latest_planner_step_index
+                        != self.subagents.pending_step_anchor
+                    ):
+                        self.subagents.pending_step_spawns = 0
+                        self.subagents.pending_step_anchor = (
+                            self.subagents.latest_planner_step_index
+                        )
                     ephemeral_active = (
                         self.ephemeral_subagent_count()
                         if self.ephemeral_subagent_count is not None
                         else 0
                     )
-                    active_total = active_on_disk + self.pending_step_spawns + ephemeral_active
+                    active_total = (
+                        active_on_disk + self.subagents.pending_step_spawns + ephemeral_active
+                    )
                     if active_total >= max_sub:
                         return JSONResponse(
                             {
@@ -1703,7 +1623,7 @@ class AntigravityAgentRuntime(AgentRuntime):
                                 ),
                             }
                         )
-                    self.pending_step_spawns += 1
+                    self.subagents.pending_step_spawns += 1
                     if self.on_model_selection_changed is not None:
                         self.on_model_selection_changed()
                     return JSONResponse({"decision": "allow"})
@@ -1734,8 +1654,11 @@ class AntigravityAgentRuntime(AgentRuntime):
                     "NO_TOOL_CALL",
                     "INJECTED_RESPONSE",
                     "MAX_INVOCATIONS",
-                } or (self.completed_step_cancelled and reason == "USER_CANCELED")
-                self.pending_step_spawns = 0
+                } or (
+                    (self.completed_step_cancelled or self.tui_preempt_cancelled)
+                    and reason == "USER_CANCELED"
+                )
+                self.subagents.pending_step_spawns = 0
                 self.record_stream_activity(assistant_output=True)
                 if self.headless_active:
                     # Stage: `Stop` marks the end of the foreground model invocation (any remaining
@@ -1791,6 +1714,8 @@ class AntigravityAgentRuntime(AgentRuntime):
                     elif (
                         self.awaiting_turn_start
                         or self.has_ready_steers
+                        or self.tui_preempt_cancelled
+                        or self.pending_delivery == "steer"
                         or self.pending_input_count > 0
                     ):
                         self.awaiting_background_tasks = False
@@ -1907,215 +1832,14 @@ class AntigravityAgentRuntime(AgentRuntime):
         else:
             rule_path.unlink(missing_ok=True)
 
-    def reset_subagent_session_watermark(self) -> None:
-        """Advance the live subagent cursor past pre-restart transcript history on launch/resume."""
-        self.session_spawned_subagents = 0
-        self.known_subagent_ids.clear()
-        self.running_subagent_ids.clear()
-        self.latest_planner_step_index = -1
-        self.pending_step_spawns = 0
-        self.pending_step_anchor = -1
-        self.last_child_mtime_check_mono = 0.0
-        self.cached_child_mtime = 0.0
-        files = self.conversation_files()
-        if not files:
-            self.subagent_cursor_path = None
-            self.subagent_cursor_ino = 0
-            self.subagent_cursor_offset = 0
-            return
-        primary = files[0]
-        try:
-            st = primary.stat()
-        except OSError:
-            self.subagent_cursor_path = None
-            self.subagent_cursor_ino = 0
-            self.subagent_cursor_offset = 0
-            return
-        self.subagent_cursor_path = primary
-        self.subagent_cursor_ino = st.st_ino
-        self.subagent_cursor_offset = st.st_size
-
-    def inspect_subagent_state(
-        self, *, include_child_mtime: bool = False
-    ) -> tuple[int, int, float]:
-        """Incrementally scan newly appended `transcript.jsonl` bytes for active subagent state."""
-        files = self.conversation_files()
-        if files:
-            primary = files[0]
-            try:
-                st = primary.stat()
-            except OSError:
-                st = None
-            if st is not None:
-                same_migrated_transcript = (
-                    self.subagent_cursor_path is not None
-                    and len(self.subagent_cursor_path.parents) > 2
-                    and len(primary.parents) > 2
-                    and self.subagent_cursor_path.parents[2].name == primary.parents[2].name
-                    and st.st_size >= self.subagent_cursor_offset
-                )
-                if same_migrated_transcript:
-                    self.subagent_cursor_path = primary
-                    self.subagent_cursor_ino = st.st_ino
-                elif (
-                    self.subagent_cursor_path != primary
-                    or self.subagent_cursor_ino != st.st_ino
-                    or st.st_size < self.subagent_cursor_offset
-                ):
-                    self.subagent_cursor_path = primary
-                    self.subagent_cursor_ino = st.st_ino
-                    self.subagent_cursor_offset = 0
-                    self.session_spawned_subagents = 0
-                    self.known_subagent_ids.clear()
-                    self.running_subagent_ids.clear()
-                    self.latest_planner_step_index = -1
-                    self.pending_step_spawns = 0
-                    self.pending_step_anchor = -1
-                if st.st_size > self.subagent_cursor_offset:
-                    try:
-                        with primary.open("rb") as stream:
-                            stream.seek(self.subagent_cursor_offset)
-                            chunk = stream.read()
-                    except OSError:
-                        chunk = b""
-                    last_nl = chunk.rfind(b"\n")
-                    if last_nl != -1:
-                        complete = chunk[: last_nl + 1]
-                        self.subagent_cursor_offset += len(complete)
-                        for raw_line in complete.decode("utf-8", errors="replace").splitlines():
-                            stripped = raw_line.strip()
-                            if not stripped:
-                                continue
-                            try:
-                                entry = json.loads(stripped)
-                            except json.JSONDecodeError:
-                                continue
-                            if not isinstance(entry, dict):
-                                continue
-                            self.apply_subagent_transcript_entry(entry)
-
-        if not include_child_mtime or not self.known_subagent_ids:
-            return (self.session_spawned_subagents, len(self.running_subagent_ids), 0.0)
-
-        now_mono = time.monotonic()
-        if (now_mono - self.last_child_mtime_check_mono) >= 2.0:
-            self.last_child_mtime_check_mono = now_mono
-            latest_mtime = 0.0
-            agy_dir = self.id_file.parent
-            all_children = dict.fromkeys(
-                (
-                    *self.known_subagent_ids,
-                    *discover_agy_descendant_ids(self.known_subagent_ids, agy_dir=agy_dir),
-                )
-            )
-            for cid in all_children:
-                if (
-                    child_tp := find_agy_transcript(
-                        cid, agy_dir=agy_dir, member_stem=self.id_file.stem
-                    )
-                ) is not None:
-                    try:
-                        latest_mtime = max(latest_mtime, child_tp.stat().st_mtime)
-                    except OSError:
-                        continue
-            self.cached_child_mtime = latest_mtime
-        return (
-            self.session_spawned_subagents,
-            len(self.running_subagent_ids),
-            self.cached_child_mtime,
-        )
-
-    def apply_subagent_transcript_entry(self, entry: dict[str, object]) -> None:
-        """Update live subagent tracking counters from one newly appended `transcript.jsonl` row."""
-        entry_type = entry.get("type")
-        content = entry.get("content")
-        if entry_type == "GENERIC" and isinstance(content, str):
-            if "Created the following subagent:" in content:
-                for raw_cid in AGY_SUBAGENT_CREATED_RE.findall(content):
-                    cid = raw_cid.lower()
-                    self.session_spawned_subagents += 1
-                    self.known_subagent_ids.add(cid)
-                    self.running_subagent_ids.add(cid)
-                    self.pending_step_spawns = max(0, self.pending_step_spawns - 1)
-            elif 'Message sent to "' in content:
-                for raw_cid in AGY_MESSAGE_SENT_RE.findall(content):
-                    cid = raw_cid.lower()
-                    if cid in self.known_subagent_ids:
-                        self.running_subagent_ids.add(cid)
-        elif entry_type == "SYSTEM_MESSAGE" and isinstance(content, str):
-            for raw_cid in AGY_SYSTEM_SENDER_RE.findall(content):
-                self.running_subagent_ids.discard(raw_cid.lower())
-        elif entry_type == "PLANNER_RESPONSE":
-            raw_step = entry.get("step_index")
-            if isinstance(raw_step, int):
-                self.latest_planner_step_index = raw_step
-            tool_calls = entry.get("tool_calls")
-            if not isinstance(tool_calls, list):
-                return
-            for call in tool_calls:
-                if not isinstance(call, dict) or call.get("name") != "manage_subagents":
-                    continue
-                args = call.get("args")
-                if not isinstance(args, dict):
-                    continue
-                action_raw = args.get("Action")
-                action = decode_transcript_arg(action_raw) if isinstance(action_raw, str) else ""
-                if action == "kill_all":
-                    self.running_subagent_ids.clear()
-                elif action == "kill":
-                    ids_raw = args.get("ConversationIds")
-                    if isinstance(ids_raw, str):
-                        try:
-                            ids_raw = json.loads(ids_raw)
-                        except json.JSONDecodeError:
-                            ids_raw = []
-                    if isinstance(ids_raw, list):
-                        for killed in ids_raw:
-                            if isinstance(killed, str):
-                                self.running_subagent_ids.discard(
-                                    decode_transcript_arg(killed).lower()
-                                )
-
     def record_status_cost(self, total_usd: float) -> None:
         """Persist cumulative USD cost across active and rotated `agy` conversations to `<member>.cost.json`."""
-        amount = round(max(0.0, total_usd), 6)
-        if amount <= 0:
-            return
-        cost_path = self.get_agent_file_path(".cost.json")
-        if self.cost_by_conversation is None:
-            loaded: dict[str, float] = {}
-            if cost_path.is_file():
-                with suppress(OSError, ValueError):
-                    raw = json.loads(cost_path.read_text(encoding="utf-8"))
-                    if isinstance(raw, dict):
-                        by_conv = raw.get("by_conversation")
-                        if isinstance(by_conv, dict):
-                            for k, v in by_conv.items():
-                                if isinstance(k, str) and isinstance(v, (int, float)) and v > 0:
-                                    loaded[k] = round(float(v), 6)
-                        elif isinstance(raw.get("amount"), (int, float)) and raw["amount"] > 0:
-                            seed_key = self.conversation_id or "_prior"
-                            loaded[seed_key] = round(float(raw["amount"]), 6)
-            self.cost_by_conversation = loaded
-        conv_key = (self.native_session_id() or self.conversation_id or "_active").lower()
-        prior = self.cost_by_conversation.get(conv_key, 0.0)
-        if amount <= prior and self.last_recorded_cost_usd is not None:
-            return
-        self.cost_by_conversation[conv_key] = max(prior, amount)
-        total_amount = round(sum(self.cost_by_conversation.values()), 6)
-        if total_amount == self.last_recorded_cost_usd:
-            return
-        self.last_recorded_cost_usd = total_amount
-        write_private_text(
-            cost_path,
-            json.dumps(
-                {
-                    "amount": total_amount,
-                    "currency": "USD",
-                    "by_conversation": self.cost_by_conversation,
-                }
-            )
-            + "\n",
+        self.cost_by_conversation, self.last_recorded_cost_usd = record_agy_conversation_cost(
+            self.get_agent_file_path(".cost.json"),
+            conversation_key=(self.native_session_id() or self.conversation_id or "_active"),
+            total_usd=total_usd,
+            cost_by_conversation=self.cost_by_conversation,
+            last_recorded_cost_usd=self.last_recorded_cost_usd,
         )
 
     def ensure_mcp_server_name(self) -> str:
@@ -2192,6 +1916,7 @@ class AntigravityAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute `agy --print --output-format json` and clean up transient host conversations."""
         model_args = resolve_agy_model_args(model, effort)
@@ -2207,17 +1932,8 @@ class AntigravityAgentRuntime(AgentRuntime):
             environment=cls.agy_environment(),
             timeout_seconds=timeout_seconds,
             extra_directories=extra_directories,
+            read_only=read_only,
         )
-
-
-AGY_SUFFIXED_EFFORT_FAMILIES: dict[str, frozenset[str]] = {
-    "gemini-4-neon": frozenset({"low", "medium", "high", "xhigh"}),
-    "gemini-4-hydrogen": frozenset({"low", "medium", "high", "xhigh"}),
-    "gemini-4-carbon": frozenset({"low", "medium", "high"}),
-    "claude-opus-5-5": frozenset({"low", "medium", "high"}),
-    "claude-sonnet-5-5": frozenset({"low", "medium", "high"}),
-}
-AGY_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
 
 
 def resolve_agy_model_args(model: str | None, effort: str | None) -> list[str]:

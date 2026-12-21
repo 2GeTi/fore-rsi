@@ -33,14 +33,7 @@ from forersi.workflow_runtimes.agent_scheduler import (
     AgentAllocation,
     infer_model_family,
 )
-from forersi.workflow_runtimes.base_agent import (
-    AgentQuotaExhaustedError,
-    AgentState,
-    AgentTransientTurnError,
-    AgentTurnError,
-    BaseAgent,
-    first_recoverable_fault,
-)
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
 from forersi.workflow_runtimes.exploration_pool import (
     ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
@@ -56,10 +49,25 @@ from forersi.workflow_runtimes.task_pool_workflow import (
     TaskPoolWorkflow,
     commit_coordinator_task_submission,
     record_operator_intent,
+    resolve_coordinator_task_submission,
 )
+from forersi.workflow_runtimes.turn1_briefing import (
+    HandoffSection,
+    Turn1Briefing,
+    should_rotate_conversation,
+    write_pending_turn1_briefing,
+)
+from forersi.workflow_runtimes.turn_errors import (
+    TURN_RUNTIME_EXCEPTIONS,
+    AgentQuotaExhaustedError,
+    AgentTransientTurnError,
+    AgentTurnError,
+    first_recoverable_fault,
+)
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workgroup import InboxNoticeCheckpoint
-from forersi.workflow_runtimes.workspace_patches import reclaim_retired_workspaces
+from forersi.workflow_runtimes.workspace_reclamation import reclaim_retired_workspaces
 
 CHECKERS_WORKGROUP_NAME = "checkers"
 CHECKPOINT_FILENAME = "checkpoint.json"
@@ -94,7 +102,11 @@ class LeadCheckerCheckpoint(BaseModel):
     pending_cycle_state: dict[str, object] = Field(default_factory=dict)
 
 
-class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkflow):
+class LeadCheckerPoolWorkflow[
+    CheckpointT: LeadCheckerCheckpoint,
+    LeadT: BaseAgent = Any,
+    CheckerT: BaseAgent = Any,
+](TaskPoolWorkflow):
     """Shared lifecycle for 3-role `Coordinator` + continuous `Lead` + blind `Checker` workflows.
 
     Execution lifecycle:
@@ -569,7 +581,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             preferred_exclude_family=peer_family,
         )
 
-    async def ensure_lead_member(self, workspace_id: str) -> BaseAgent:
+    async def ensure_lead_member(self, workspace_id: str) -> LeadT:
         """Ensure one live quota-eligible `lead_role_cls` member in `lead_workgroup_name`."""
         lead = await self.ensure_role_member(
             workspace_id,
@@ -580,9 +592,9 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             saved_name=self.saved_lead_agent_name,
         )
         self.set_saved_lead_agent_name(lead.agent_name)
-        return lead
+        return cast("LeadT", lead)
 
-    async def ensure_checker_member(self, workspace_id: str) -> BaseAgent:
+    async def ensure_checker_member(self, workspace_id: str) -> CheckerT:
         """Ensure one live quota-eligible `checker_role_cls` member in `checker_workgroup_name`."""
         checker = await self.ensure_role_member(
             workspace_id,
@@ -593,7 +605,7 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
             saved_name=self.checkpoint.checker_name,
         )
         self.checkpoint.checker_name = checker.agent_name
-        return checker
+        return cast("CheckerT", checker)
 
     async def failover_exhausted_agent(
         self,
@@ -614,11 +626,11 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
     async def run_resilient_checker_turn[VerdictT](
         self,
         workspace_id: str,
-        invoke: Callable[[Any], Awaitable[VerdictT]],
+        invoke: Callable[[CheckerT], Awaitable[VerdictT]],
         *,
-        explicit_checker: BaseAgent | None = None,
+        explicit_checker: CheckerT | None = None,
         retry_delay_seconds: float = 30.0,
-    ) -> tuple[Any, VerdictT]:
+    ) -> tuple[CheckerT, VerdictT]:
         """Execute `invoke(checker)` with in-place transient backoff and quota failover."""
         transient_failures = 0
         lead_label = self.lead_role_cls.role_name
@@ -664,6 +676,109 @@ class LeadCheckerPoolWorkflow[CheckpointT: LeadCheckerCheckpoint](TaskPoolWorkfl
         if self.checkpoint.checker_name:
             paused.add((self.checker_workgroup_name, self.checkpoint.checker_name))
         return paused
+
+    def compaction_reanchor_paths(self, agent: BaseAgent) -> tuple[Path, ...]:
+        """Prioritize `runtime/workflow/cycle_state_card.md` ahead of generic session files."""
+        if agent.role_name == "Checker":
+            return ()
+        state_card = self.workflow_runtime_directory / "cycle_state_card.md"
+        priority = [state_card] if state_card.is_file() else []
+        for extra in super().compaction_reanchor_paths(agent):
+            if extra not in priority:
+                priority.append(extra)
+        return tuple(priority)
+
+    def handoff_sections(self, agent: BaseAgent) -> tuple[HandoffSection, ...]:
+        """Include `cycle_state_card.md` active state and carryover open items for lead handoffs."""
+        if agent.role_name == "Checker":
+            return ()
+        sections = list(super().handoff_sections(agent))
+        state_card = self.workflow_runtime_directory / "cycle_state_card.md"
+        if state_card.is_file():
+            with suppress(OSError):
+                card_lines = [
+                    line.rstrip()
+                    for line in state_card.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and line.strip() != "# Active Cycle State Card"
+                ]
+                if card_lines:
+                    sections.append(
+                        ("Previous Cycle State & Carryover Open Items", tuple(card_lines))
+                    )
+        return tuple(sections)
+
+    async def rotate_lead_if_needed(
+        self,
+        agent: BaseAgent | None,
+        *,
+        next_reasons: Sequence[str] = (),
+        allow_active_worktree_relay: bool = False,
+        force_relay: bool = False,
+        relay_reason: str = "",
+        relay_briefing: Turn1Briefing | None = None,
+    ) -> bool:
+        """Rotate `agent` at a settled cycle boundary or clean active-worktree slice relay."""
+        if (
+            agent is None
+            or self.shutting_down
+            or bool(self.checkpoint.pending_feedback)
+            or any(reason.startswith("checker_") for reason in next_reasons)
+        ):
+            return False
+        if not allow_active_worktree_relay:
+            if (
+                self.checkpoint.pending_cycle_state
+                or any(reason.startswith("continue_") for reason in next_reasons)
+                or any(nid != BASELINE_ID for nid in agent.active_usage_node_ids() if nid)
+            ):
+                return False
+            if self.has_owned_exploration_pool():
+                with suppress(OSError, ValueError):
+                    if any(
+                        item.exploration_id
+                        and item.exploration_id != BASELINE_ID
+                        and item.status in ACTIVE_EXPLORATION_STATUSES
+                        for item in self.exploration_pool.list()
+                    ):
+                        return False
+        effective_reason = relay_reason
+        if not force_relay:
+            if (
+                agent.last_observed_prompt_tokens == 0
+                and agent.observed_compaction_events == 0
+                and agent.observed_call_count == 0
+                and agent.agent_runtime.has_saved_conversation()
+            ):
+                self.hydrate_member_prompt_trace(agent)
+            detected_reason = should_rotate_conversation(
+                compaction_events=agent.observed_compaction_events,
+                latest_prompt_tokens=agent.last_observed_prompt_tokens,
+                auto_compact_tokens=agent.agent_runtime.effective_auto_compact_tokens(),
+                call_count=agent.observed_call_count,
+            )
+            if detected_reason is None:
+                return False
+            effective_reason = effective_reason or detected_reason
+            if relay_briefing is None:
+                return await agent.rotate_conversation_if_needed()
+
+        reset_ok = False
+        with suppress(*TURN_RUNTIME_EXCEPTIONS):
+            reset_ok = await agent.reset_conversation()
+        if not reset_ok and (force_relay and not agent.agent_runtime.has_saved_conversation()):
+            reset_ok = True
+        if not reset_ok:
+            return False
+        write_pending_turn1_briefing(
+            self.workflow_runtime_directory,
+            agent.get_full_name(),
+            kind="boundary",
+            reason=effective_reason or f"compactions={agent.observed_compaction_events}",
+            role=agent.role_name,
+            planned=True,
+            briefing=relay_briefing,
+        )
+        return True
 
     async def activate_from_coordinator(self) -> None:
         """Transition out of `standby` (when needed), restore quotas, and wake `wait_until_active`."""
@@ -1048,6 +1163,7 @@ class ResumableCycleSession:
         retry_prompt: str,
         validate: Callable[[ModelT], ModelT] | None = None,
         on_restored: Callable[[ModelT], ModelT | None] | None = None,
+        prompt_tail_builder: Callable[[str], str] | None = None,
     ) -> ModelT:
         """Restore `cache_key` from `saved_cycle` if valid, or execute `agent.ask` and checkpoint it."""
         if cache_key is not None:
@@ -1073,17 +1189,9 @@ class ResumableCycleSession:
                         expected_steering_revision=self.started_steering_revision,
                     )
         rendered_step = self.workflow.render_role_prompt(template, dict(context))
-        if self.agent.consume_compaction_notice() and self.state_card_path.is_file():
-            with suppress(OSError):
-                card_text = self.state_card_path.read_text(encoding="utf-8").strip()
-                if card_text:
-                    rendered_step = merge_prompts(
-                        [
-                            f"[Context compacted or reconnected — active cycle state card (`{self.state_card_path}`)]\n{card_text}",
-                            rendered_step,
-                        ]
-                    )
         prompt = self.prefix_user_header_once(rendered_step)
+        if prompt_tail_builder is not None:
+            prompt = prompt_tail_builder(prompt)
         result = await self.agent.ask(
             prompt,
             model_cls,
@@ -1105,6 +1213,131 @@ class ResumableCycleSession:
             return rendered_step
         self.header_emitted = True
         return merge_prompts([self.user_header, rendered_step])
+
+
+def pool_checkpoint_path(session_directory: Path) -> Path:
+    """Return `<session>/runtime/workflow/checkpoint.json`."""
+    return (
+        session_directory.resolve()
+        / WorkflowConfig.RUNTIME_DIR_NAME
+        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        / CHECKPOINT_FILENAME
+    )
+
+
+def load_pool_checkpoint[CheckpointT: LeadCheckerCheckpoint](
+    session_directory: Path,
+    checkpoint_cls: type[CheckpointT],
+) -> CheckpointT:
+    """Read `checkpoint_cls` from `<session>/runtime/workflow/checkpoint.json` (or default if absent)."""
+    path = pool_checkpoint_path(session_directory)
+    if not path.is_file():
+        return checkpoint_cls()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return checkpoint_cls.model_validate(raw)
+
+
+def save_pool_checkpoint(session_directory: Path, checkpoint: BaseModel) -> None:
+    """Atomically write `checkpoint` to `<session>/runtime/workflow/checkpoint.json`."""
+    path = pool_checkpoint_path(session_directory)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_private_text(
+        path,
+        json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
+    )
+
+
+async def submit_lead_checker_task(
+    task_submission: TaskSubmission | None,
+    submission_file: str | None = None,
+    *,
+    workflow: LeadCheckerPoolWorkflow[Any],
+    role_guidance: str,
+) -> dict[str, int]:
+    """Validate 3-role `Coordinator` + `Lead` + `Checker` allocations and publish `task_submission`."""
+    resolved_submission = resolve_coordinator_task_submission(
+        task_submission,
+        submission_file,
+        session_directory=workflow.session_directory,
+    )
+    roles = resolved_submission.agent_team.roles
+    coordinator_role = workflow.coordinator_role_cls.role_name
+    lead_role = workflow.lead_role_cls.role_name
+    checker_role = workflow.checker_role_cls.role_name
+    if coordinator_role in roles:
+        raise ToolError(
+            f"Task declaration was not accepted: omit {coordinator_role} from agent_team.roles "
+            f"({coordinator_role} uses the session's entry --harness / --model / --effort)."
+        )
+    allowed_roles = {
+        *workflow.agent_scheduler.role_classes,
+        *workflow.agent_scheduler.companion_role_names,
+    }
+    for role_name in roles:
+        if role_name not in allowed_roles:
+            available = ", ".join(sorted(allowed_roles))
+            raise ToolError(
+                f"Task declaration was not accepted: Unknown agent role {role_name!r}. "
+                f"Available roles in `{workflow.workflow_name}`: {available} {role_guidance}"
+            )
+
+    has_any_lead = any(
+        any(item.quota != 0 for item in roles.get(role_name, ()))
+        for role_name in (lead_role, checker_role)
+    )
+    if not has_any_lead:
+        role_label = (
+            f"`{checker_role}`"
+            if lead_role == checker_role
+            else f"`{lead_role}` and `{checker_role}`"
+        )
+        raise ToolError(
+            "Task declaration was not accepted: allocate at least one non-zero quota for "
+            f"{role_label} in `agent_team.roles`."
+        )
+
+    effective_roles = workflow.effective_team_roles(roles)
+    for required_role in (lead_role, checker_role):
+        if not any(item.quota != 0 for item in effective_roles.get(required_role, ())):
+            raise ToolError(
+                f"Task declaration was not accepted: agent_team.roles.{required_role} "
+                "must contain at least one non-zero allocation."
+            )
+
+    had_prior_task = workflow.task.current_task is not None
+    _, revision = await commit_coordinator_task_submission(
+        workflow,
+        resolved_submission,
+        effective_roles,
+    )
+    await workflow.activate_from_coordinator()
+    if had_prior_task:
+        await workflow.notify_task_revision_updated(revision)
+    else:
+        workflow.notify_operator_interrupt()
+    return {"revision_number": revision.revision_number}
+
+
+async def steer_lead_member_tool(
+    note: str,
+    *,
+    interpreted_intent: str | None = None,
+    expanded_checks: list[str] | None = None,
+    workflow: LeadCheckerPoolWorkflow[Any],
+) -> dict[str, str]:
+    """Validate active task state and deliver an operator steering note to `workflow.lead_role_cls`."""
+    lead_role = workflow.lead_role_cls.role_name
+    if (stop_reason := workflow.task.stop_reason) is not None:
+        raise ToolError(stop_reason)
+    if workflow.task.current_task is None or workflow.task.submissions_closed:
+        raise ToolError(f"Submit a task with `submit_task` before steering {lead_role}.")
+    await workflow.activate_from_coordinator()
+    await workflow.deliver_lead_steering(
+        note,
+        interpreted_intent=interpreted_intent,
+        expanded_checks=expanded_checks,
+    )
+    return {"steered": note}
 
 
 def truncate_utf8_text(text: str, max_bytes: int) -> str:
@@ -1197,122 +1430,3 @@ def format_bounded_state_card(
     if len(result.encode("utf-8")) > max_bytes:
         result = truncate_utf8_text(result.rstrip(), max_bytes - 1) + "\n"
     return result
-
-
-def pool_checkpoint_path(session_directory: Path) -> Path:
-    """Return `<session>/runtime/workflow/checkpoint.json`."""
-    return (
-        session_directory.resolve()
-        / WorkflowConfig.RUNTIME_DIR_NAME
-        / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
-        / CHECKPOINT_FILENAME
-    )
-
-
-def load_pool_checkpoint[CheckpointT: LeadCheckerCheckpoint](
-    session_directory: Path,
-    checkpoint_cls: type[CheckpointT],
-) -> CheckpointT:
-    """Read `checkpoint_cls` from `<session>/runtime/workflow/checkpoint.json` (or default if absent)."""
-    path = pool_checkpoint_path(session_directory)
-    if not path.is_file():
-        return checkpoint_cls()
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return checkpoint_cls.model_validate(raw)
-
-
-def save_pool_checkpoint(session_directory: Path, checkpoint: BaseModel) -> None:
-    """Atomically write `checkpoint` to `<session>/runtime/workflow/checkpoint.json`."""
-    path = pool_checkpoint_path(session_directory)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(
-        path,
-        json.dumps(checkpoint.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
-    )
-
-
-async def submit_lead_checker_task(
-    task_submission: TaskSubmission,
-    *,
-    workflow: LeadCheckerPoolWorkflow[Any],
-    role_guidance: str,
-) -> dict[str, int]:
-    """Validate 3-role `Coordinator` + `Lead` + `Checker` allocations and publish `task_submission`."""
-    roles = task_submission.agent_team.roles
-    coordinator_role = workflow.coordinator_role_cls.role_name
-    lead_role = workflow.lead_role_cls.role_name
-    checker_role = workflow.checker_role_cls.role_name
-    if coordinator_role in roles:
-        raise ToolError(
-            f"Task declaration was not accepted: omit {coordinator_role} from agent_team.roles "
-            f"({coordinator_role} uses the session's entry --harness / --model / --effort)."
-        )
-    allowed_roles = {
-        *workflow.agent_scheduler.role_classes,
-        *workflow.agent_scheduler.companion_role_names,
-    }
-    for role_name in roles:
-        if role_name not in allowed_roles:
-            available = ", ".join(sorted(allowed_roles))
-            raise ToolError(
-                f"Task declaration was not accepted: Unknown agent role {role_name!r}. "
-                f"Available roles in `{workflow.workflow_name}`: {available} {role_guidance}"
-            )
-
-    has_any_lead = any(
-        any(item.quota != 0 for item in roles.get(role_name, ()))
-        for role_name in (lead_role, checker_role)
-    )
-    if not has_any_lead:
-        role_label = (
-            f"`{checker_role}`"
-            if lead_role == checker_role
-            else f"`{lead_role}` and `{checker_role}`"
-        )
-        raise ToolError(
-            "Task declaration was not accepted: allocate at least one non-zero quota for "
-            f"{role_label} in `agent_team.roles`."
-        )
-
-    effective_roles = workflow.effective_team_roles(roles)
-    for required_role in (lead_role, checker_role):
-        if not any(item.quota != 0 for item in effective_roles.get(required_role, ())):
-            raise ToolError(
-                f"Task declaration was not accepted: agent_team.roles.{required_role} "
-                "must contain at least one non-zero allocation."
-            )
-
-    had_prior_task = workflow.task.current_task is not None
-    _, revision = await commit_coordinator_task_submission(
-        workflow,
-        task_submission,
-        effective_roles,
-    )
-    await workflow.activate_from_coordinator()
-    if had_prior_task:
-        await workflow.notify_task_revision_updated(revision)
-    else:
-        workflow.notify_operator_interrupt()
-    return {"revision_number": revision.revision_number}
-
-
-async def steer_lead_member_tool(
-    note: str,
-    *,
-    interpreted_intent: str | None = None,
-    expanded_checks: list[str] | None = None,
-    workflow: LeadCheckerPoolWorkflow[Any],
-) -> dict[str, str]:
-    """Validate active task state and deliver an operator steering note to `workflow.lead_role_cls`."""
-    lead_role = workflow.lead_role_cls.role_name
-    if (stop_reason := workflow.task.stop_reason) is not None:
-        raise ToolError(stop_reason)
-    if workflow.task.current_task is None or workflow.task.submissions_closed:
-        raise ToolError(f"Submit a task with `submit_task` before steering {lead_role}.")
-    await workflow.activate_from_coordinator()
-    await workflow.deliver_lead_steering(
-        note,
-        interpreted_intent=interpreted_intent,
-        expanded_checks=expanded_checks,
-    )
-    return {"steered": note}

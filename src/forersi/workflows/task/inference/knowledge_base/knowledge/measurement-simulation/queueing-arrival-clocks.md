@@ -5,13 +5,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Diagnose Hidden Queueing Through Arrival-Relative Latency Measurement
 
-Client-side concurrency caps and throttled benchmark generators hold excess requests in local client queues before opening HTTP requests, making server-observed request latency look deceptively flat even when the system is severely overloaded relative to target arrival rates. Measuring latency from scheduled trace arrival timestamps—while accounting for every planned, failed, and unfinished request—exposes hidden upstream queueing (coordinated omission). Classical queueing analysis alongside Azure production LLM trace schemas and NVIDIA AIPerf benchmark metrics specifications ground this measurement contract.
+Client-side concurrency caps and throttled benchmark generators hold excess requests in local client queues before opening HTTP requests, making server-observed request latency look deceptively flat even when the system is severely overloaded relative to target arrival rates. Measuring latency from scheduled trace arrival timestamps (while accounting for every planned, failed, and unfinished request) exposes hidden upstream queueing (coordinated omission). Classical queueing analysis alongside Azure production LLM trace schemas and NVIDIA AIPerf benchmark metrics specifications ground this measurement contract.
 
 ## Motivation
 
 During load testing, engineers frequently replay a `50 QPS` production trace through a benchmark client configured with `--max-concurrency 64` (or a bounded async semaphore) and observe a reassuringly flat `400 ms` server P99 time to first token (TTFT). Behind the scenes, however, whenever the server temporarily slows down to `30 completions/s`, all 64 client slots fill up and newly scheduled arrivals wait tens of seconds inside the load generator's unmeasured local buffer before an HTTP request is ever transmitted.
 
-Recording only "active" wire time (`response_received - http_request_sent`) silently omits every second spent waiting for client admission—a classic measurement trap known as coordinated omission. Replacing bursty real-world traces with synthetic constant-length prompts creates a second blind spot: uniform mean prompt and output lengths erase arrival micro-bursts, length correlations, and multi-thousand-token outlier generations that lock key-value (KV) cache blocks and stall concurrent decode batches.
+Recording only "active" wire time (`response_received - http_request_sent`) silently omits every second spent waiting for client admission, a classic measurement trap known as coordinated omission. Replacing bursty real-world traces with synthetic constant-length prompts creates a second blind spot: uniform mean prompt and output lengths erase arrival micro-bursts, length correlations, and multi-thousand-token outlier generations that lock key-value (KV) cache blocks and stall concurrent decode batches.
 
 ## Principles and Analysis
 
@@ -48,12 +48,12 @@ report counts of planned, sent, completed, failed, and still-pending requests
 compute percentile distributions over explicitly declared populations
 ```
 
-Inspect `send_delay` alongside `request_latency` to pinpoint where queues sit: rising `send_delay` paired with flat `request_latency` proves client-side credit throttling (or load-generator CPU event-loop saturation) hid overload before traffic reached the server, whereas simultaneous climbs in both metrics indicate queueing on both sides of the wire. When cross-checking telemetry via Little's Law (`L = λ * W`), match system boundaries strictly—pair sent-only active concurrency `L_active` with `request_latency`, and pair total arrived-minus-completed backlog `L_effective` with `arrival_latency` (matching AIPerf's distinction between active and credit-relative effective latency).
+Inspect `send_delay` alongside `request_latency` to pinpoint where queues sit: rising `send_delay` paired with flat `request_latency` proves client-side credit throttling (or load-generator CPU event-loop saturation) hid overload before traffic reached the server, whereas simultaneous climbs in both metrics indicate queueing on both sides of the wire. When cross-checking telemetry via Little's Law (`L = λ * W`), match system boundaries strictly, pair sent-only active concurrency `L_active` with `request_latency`, and pair total arrived-minus-completed backlog `L_effective` with `arrival_latency` (matching AIPerf's distinction between active and credit-relative effective latency).
 
 ## Results and Boundaries
 
 - Measured outcome: Upstream AIPerf metric validation and open-loop trace-replay analyses on the 2024 Azure LLM Inference Dataset confirm that arrival-relative timing (`t_f - t_a` and `first_event - t_a`) immediately exposes multi-second overload tails hidden behind concurrency-capped `t_f - t_s` curves, while retaining trace burstiness and `(input, output)` length pairs reveals KV-exhaustion spikes absent from uniform synthetic averages.
-- Trade-offs and boundaries: Uncapped open-loop replay above `λ >= μ` intentionally drives unbounded queue growth and connection exhaustion—always verify that the Python/Go/Rust benchmark client itself is not CPU- or socket-starved on `send_delay` when the server still has spare capacity, and never discard incomplete/timed-out requests to report an artificially clean "completed-only" P99.
+- Trade-offs and boundaries: Uncapped open-loop replay above `λ >= μ` intentionally drives unbounded queue growth and connection exhaustion; always verify that the Python/Go/Rust benchmark client itself is not CPU- or socket-starved on `send_delay` when the server still has spare capacity, and never discard incomplete/timed-out requests to report an artificially clean "completed-only" P99.
 
 ## References
 

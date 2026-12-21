@@ -20,8 +20,8 @@ from forersi.agent_runtimes.usage import (
     resolve_model_pricing,
     session_overhead_usage,
 )
-from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import format_seconds
+from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .detail_widgets import (
     PROSE_MAX_WIDTH,
@@ -55,7 +55,9 @@ def render_cost_view(details: ProgressDetails, summary: SessionUsageSummary) -> 
     """Render a clean KPI strip, 6-column role/model tables, and collapsible member drill-down."""
     app = details.app
     budgets = app.task_budgets
-    resources = read_resource_telemetry(app.session_directory, app.items)
+    resources = getattr(app, "resource_telemetry", None) or read_resource_telemetry(
+        app.session_directory, app.items
+    )
     if (
         summary.is_empty
         and not budgets.has_any

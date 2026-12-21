@@ -3,12 +3,13 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
 
-Stage 1: Archaeology, scope classification, and blank-slate design (Revision {{ revision }}).
+Stage 1 (`SCOPE_AND_DESIGN`): Causal audit, external primary study, bidirectional tradeoffs, and frozen slice checklist (Revision {{ revision }}).
 - Task file: `{{ task_file }}`
 {% if operator_intent_exists is defined and operator_intent_exists %}- Operator intent ledger: `{{ operator_intent_path }}`
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Coordinator transcript(s): {% for p in coordinator_transcript_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}- Repository root: `{{ repository_root }}` | `allow_remote_pr_actions`: `{{ allow_remote_pr_actions | default(false) }}`
-- Wake reasons: `{{ (wake_reasons | default([])) | join(", ") }}`
+{% if shared_directory is defined and shared_directory %}- Session shared scratch (optional `<100`-line read-only prototype): `{{ shared_directory }}`
+{% endif %}- Wake reasons: `{{ (wake_reasons | default([])) | join(", ") }}`
 {% if feedback is defined and feedback %}- Feedback / rework context:
 {{ feedback }}
 {% endif %}{% if graduation_paths is defined and graduation_paths %}- Upstream graduation handoffs from `--reference` sessions (read directly):
@@ -20,10 +21,10 @@ Stage 1: Archaeology, scope classification, and blank-slate design (Revision {{ 
 {% endfor %}{% endif %}
 
 Actions:
-- Inspect primary files directly (`git log -S/-L`, complete target modules, callers/readers, and any `--reference` raw transcripts or `upstream_graduation.md`).
-- If feedback or inspection uncovers any defect, run repo-wide `rg` to sweep sibling occurrences and initial drafts as a canary before designing.
-- Classify scope accurately (`small_local` for <=2 isolated files outside runtime/workflows/prompts/terminal/packaging; otherwise `major_structural`).
-- Compare Route A (upstream dissolution), Route B (causal autonomy), and Route C (deterministic boundary), list superseded paths to delete, and list concrete local verification commands.
+- Read complete target modules (`<=800` lines in parallel, never micro-slicing), upstream callers and downstream consumers, `git log -S/-L`, matched topic standards in full, and any `--reference` transcripts or `upstream_graduation.md`. Run repo-wide `rg` to sweep sibling occurrences before designing. When continuing a `--reference` worktree or evolving a large multi-responsibility module, inspect the whole module rather than just the single-step delta, scheduling structural splits and removal of inherited dead branches instead of appending patches to a crowded file.
+- Fill `causal_and_asset_audit` (explicitly stating in `rationale`: (1) complete original user intent, motivation, and unmet acceptance targets from `{{ task_file }}` / `shared/operator_intent.md` without simplifying into surface rules; (2) verified technical facts alongside any still-unresolved gaps; and (3) the governing principles re-read and applied alongside firsthand full-module/raw-artifact findings): verify the change blocks the primary failure mode at its natural owner without becoming a maintenance liability; prefer upstream dissolution or zero-code closure when primary evidence disproves the premise, and weigh unintended drawbacks across diverse environments, resource/concurrency constraints, and external user defaults rather than patching single-case assumptions.
+- Classify scope (`small_local` vs `major_structural`). For `major_structural` changes in `evolve` mode, read complete external authoritative specs, papers, or flagship open-source implementations (`external_primary_references`, standing on proven upstream designs rather than reinventing ad-hoc wheels from memory), compare >= 2 routes in `route_tradeoffs` (benefits, inherent drawbacks, failure boundary, hedging design), and optionally run a `<100`-line read-only prototype in `{{ shared_directory | default("shared/") }}` (`readonly_prototype_path`).
+- Freeze `planned_slices` (`PlannedMaintenanceSlice`: `slice_id`, `target_modules`, `<3s` `fast_probe_command`, `expected_net_direction`), `superseded_paths_to_delete`, and `verification_plan`: ensure every `<3s` `fast_probe_command` feeds real on-disk session stores, transcripts, or subprocesses and dissects actual rendered/persisted output behavior rather than empty `import` smoke checks, without planning or adding isolated unit tests to `tests/`.
 
 {% include "principles/core_principles.j2" %}
 

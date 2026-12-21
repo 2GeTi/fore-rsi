@@ -27,14 +27,15 @@ import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any
 
 __all__ = [
     "REMOTE_PROTOCOL_PREFIX",
     "resolve_workflow_record_python",
+    "run_remote_stdio_responder",
 ]
 
 WINDOWS_KERNEL32: Any = None
@@ -247,7 +248,7 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
     command_queue: queue.Queue[bytes | None] = queue.Queue()
 
     def read_stdin_lines() -> None:
-        with suppress(Exception):
+        with suppress(OSError, ValueError):
             for raw_line in sys.stdin.buffer:
                 command_queue.put(raw_line)
         command_queue.put(None)
@@ -272,7 +273,7 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
                 continue
             try:
                 command_message = json.loads(decoded_line)
-            except Exception:
+            except json.JSONDecodeError:
                 continue
             if not isinstance(command_message, dict):
                 continue
@@ -298,6 +299,55 @@ def run_remote_stdio_responder(encoded_argument: str | None = None) -> None:
         elif time.monotonic() - last_heartbeat_at >= HEARTBEAT_INTERVAL_SECONDS:
             emit_protocol_frame({"type": "keepalive"})
             last_heartbeat_at = time.monotonic()
+
+
+def resolve_workflow_record_python(
+    record: Mapping[str, object],
+    *,
+    session_directory: Path,
+) -> str:
+    """Resolve the remote Python executable owning `record` without dereferencing venv symlinks."""
+    raw_recorded_python = record.get("python_executable")
+    if isinstance(raw_recorded_python, str) and raw_recorded_python.strip():
+        recorded_path = Path(raw_recorded_python.strip())
+        with suppress(OSError):
+            if recorded_path.is_file():
+                return str(recorded_path)
+
+    pid_value = record.get("pid")
+    if (
+        os.name != "nt"
+        and isinstance(pid_value, int)
+        and not isinstance(pid_value, bool)
+        and pid_value > 0
+    ):
+        proc_cmdline = Path(f"/proc/{pid_value}/cmdline")
+        with suppress(OSError):
+            if proc_cmdline.is_file():
+                raw_cmdline = proc_cmdline.read_bytes()
+                first_arg = (
+                    raw_cmdline.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+                )
+                if first_arg:
+                    arg0_path = Path(first_arg)
+                    if arg0_path.is_file() and "python" in arg0_path.name.lower():
+                        return str(arg0_path)
+
+    bin_subdir = Path("Scripts") if os.name == "nt" else Path("bin")
+    python_name = "python.exe" if os.name == "nt" else "python"
+    cli_name = "forersi.exe" if os.name == "nt" else "forersi"
+    search_roots: list[Path] = []
+    raw_workdir = record.get("working_directory")
+    if isinstance(raw_workdir, str) and raw_workdir.strip():
+        search_roots.append(Path(raw_workdir.strip()))
+    search_roots.append(session_directory.parent.parent)
+    for root_dir in search_roots:
+        with suppress(OSError):
+            venv_bin = root_dir / ".venv" / bin_subdir
+            venv_python = venv_bin / python_name
+            if venv_python.is_file() and (venv_bin / cli_name).is_file():
+                return str(venv_python)
+    return discover_remote_forersi_python()
 
 
 def emit_delta_frames(
@@ -499,71 +549,54 @@ def collect_codex_virtual_entries(
         active_id_file_threads: set[str] = set()
         discovered_thread_ids: list[str] = []
 
-        if codex_directory.is_dir():
-            on_disk_history_files: list[Path] = []
-            on_disk_subagent_files: list[Path] = []
-            on_disk_id_files: list[Path] = []
+        def iter_file_thread_ids(file_path: Path) -> Iterator[str]:
             with suppress(OSError):
-                on_disk_history_files = sorted(codex_directory.glob("*.history-ids"))
-                on_disk_subagent_files = sorted(codex_directory.glob("*.subagent-ids"))
-                on_disk_id_files = sorted(codex_directory.glob("*.id"))
-            for history_file in on_disk_history_files:
-                stem = history_file.name.split(".", 1)[0]
-                if not stem.startswith("member-"):
-                    continue
-                bucket = matched_member_threads.setdefault(stem, [])
-                with suppress(OSError):
-                    for raw_line in history_file.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines():
-                        thread_id = raw_line.strip()
-                        if thread_id and "/" not in thread_id and "\\" not in thread_id:
-                            if thread_id not in bucket:
-                                bucket.append(thread_id)
-                            if thread_id not in discovered_thread_ids:
-                                discovered_thread_ids.append(thread_id)
-            for subagent_file in on_disk_subagent_files:
-                stem = subagent_file.name.split(".", 1)[0]
-                if not stem.startswith("member-"):
-                    continue
-                bucket = matched_subagent_threads.setdefault(stem, [])
-                with suppress(OSError):
-                    for raw_line in subagent_file.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines():
-                        thread_id = raw_line.strip()
-                        if thread_id and "/" not in thread_id and "\\" not in thread_id:
-                            if thread_id not in bucket:
-                                bucket.append(thread_id)
-                            if thread_id not in discovered_thread_ids:
-                                discovered_thread_ids.append(thread_id)
-            for id_file in on_disk_id_files:
-                with suppress(OSError):
-                    for raw_line in id_file.read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines():
-                        thread_id = raw_line.strip()
-                        if thread_id and "/" not in thread_id and "\\" not in thread_id:
-                            active_id_file_threads.add(thread_id)
-                            if thread_id not in discovered_thread_ids:
-                                discovered_thread_ids.append(thread_id)
+                for raw_line in file_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines():
+                    candidate_id = raw_line.strip()
+                    if candidate_id and "/" not in candidate_id and "\\" not in candidate_id:
+                        yield candidate_id
 
-        for (indexed_workflow, member_name), thread_list in indexed_workflow_members.items():
-            if indexed_workflow in workflow_keys and member_name.startswith("member-"):
-                stem = member_name.split(".", 1)[0]
-                bucket = matched_member_threads.setdefault(stem, [])
-                for item_id in thread_list:
-                    owned_indexed_threads.add(item_id)
-                    if item_id not in bucket:
-                        bucket.append(item_id)
-        for (indexed_workflow, member_name), thread_list in indexed_workflow_subagents.items():
-            if indexed_workflow in workflow_keys and member_name.startswith("member-"):
-                stem = member_name.split(".", 1)[0]
-                bucket = matched_subagent_threads.setdefault(stem, [])
-                for item_id in thread_list:
-                    owned_indexed_threads.add(item_id)
-                    if item_id not in bucket:
-                        bucket.append(item_id)
+        if codex_directory.is_dir():
+            for pattern, target_threads in (
+                ("*.history-ids", matched_member_threads),
+                ("*.subagent-ids", matched_subagent_threads),
+            ):
+                files: list[Path] = []
+                with suppress(OSError):
+                    files = sorted(codex_directory.glob(pattern))
+                for record_path in files:
+                    stem = record_path.name.split(".", 1)[0]
+                    if not stem.startswith("member-"):
+                        continue
+                    bucket = target_threads.setdefault(stem, [])
+                    for thread_id in iter_file_thread_ids(record_path):
+                        if thread_id not in bucket:
+                            bucket.append(thread_id)
+                        if thread_id not in discovered_thread_ids:
+                            discovered_thread_ids.append(thread_id)
+            id_files: list[Path] = []
+            with suppress(OSError):
+                id_files = sorted(codex_directory.glob("*.id"))
+            for id_file in id_files:
+                for thread_id in iter_file_thread_ids(id_file):
+                    active_id_file_threads.add(thread_id)
+                    if thread_id not in discovered_thread_ids:
+                        discovered_thread_ids.append(thread_id)
+
+        for indexed_source, target_threads in (
+            (indexed_workflow_members, matched_member_threads),
+            (indexed_workflow_subagents, matched_subagent_threads),
+        ):
+            for (indexed_workflow, member_name), thread_list in indexed_source.items():
+                if indexed_workflow in workflow_keys and member_name.startswith("member-"):
+                    stem = member_name.split(".", 1)[0]
+                    bucket = target_threads.setdefault(stem, [])
+                    for item_id in thread_list:
+                        owned_indexed_threads.add(item_id)
+                        if item_id not in bucket:
+                            bucket.append(item_id)
 
         if (
             not codex_directory.is_dir()
@@ -578,21 +611,18 @@ def collect_codex_virtual_entries(
             else Path("runtime/harnesses/codex")
         ).as_posix()
 
-        for stem, thread_list in sorted(matched_member_threads.items()):
-            if thread_list:
-                history_posix = f"{relative_codex_posix}/{stem}.history-ids"
-                history_entries[history_posix] = ("\n".join(thread_list) + "\n").encode("utf-8")
-                for item_id in thread_list:
-                    if item_id not in discovered_thread_ids:
-                        discovered_thread_ids.append(item_id)
-
-        for stem, thread_list in sorted(matched_subagent_threads.items()):
-            if thread_list:
-                subagent_posix = f"{relative_codex_posix}/{stem}.subagent-ids"
-                history_entries[subagent_posix] = ("\n".join(thread_list) + "\n").encode("utf-8")
-                for item_id in thread_list:
-                    if item_id not in discovered_thread_ids:
-                        discovered_thread_ids.append(item_id)
+        for suffix, target_threads in (
+            (".history-ids", matched_member_threads),
+            (".subagent-ids", matched_subagent_threads),
+        ):
+            for stem, thread_list in sorted(target_threads.items()):
+                if thread_list:
+                    history_entries[f"{relative_codex_posix}/{stem}{suffix}"] = (
+                        "\n".join(thread_list) + "\n"
+                    ).encode("utf-8")
+                    for item_id in thread_list:
+                        if item_id not in discovered_thread_ids:
+                            discovered_thread_ids.append(item_id)
 
         for thread_id in discovered_thread_ids:
             if "/" in thread_id or "\\" in thread_id:
@@ -672,46 +702,29 @@ def read_remote_codex_index() -> tuple[
     thread_owners: dict[str, set[str]] = {}
     workflow_members: dict[tuple[str, str], list[str]] = {}
     workflow_subagents: dict[tuple[str, str], list[str]] = {}
-    with suppress(Exception):
-        connection = sqlite3.connect(read_only_sqlite_uri(session_index_file), uri=True)
-        try:
-            for table_name in ("codex_thread_history", "codex_threads"):
-                with suppress(sqlite3.Error):
-                    for workflow_path, member_name, thread_id, codex_home in connection.execute(
+    with (
+        suppress(OSError, sqlite3.Error, ValueError),
+        closing(
+            sqlite3.connect(read_only_sqlite_uri(session_index_file), uri=True, timeout=5.0)
+        ) as connection,
+    ):
+        for table_name, target_map in (
+            ("codex_thread_history", workflow_members),
+            ("codex_threads", workflow_members),
+            ("codex_subagent_threads", workflow_subagents),
+        ):
+            with (
+                suppress(sqlite3.Error),
+                closing(
+                    connection.execute(
                         f"SELECT workflow, member, thread_id, codex_home FROM {table_name} ORDER BY rowid ASC"
-                    ):
-                        clean_workflow = str(workflow_path or "")
-                        clean_id = str(thread_id or "")
-                        resolved_owner: str | None = None
-                        if clean_workflow and clean_id:
-                            canonical_owner = clean_workflow
-                            with suppress(OSError):
-                                resolved_owner = str(Path(clean_workflow).resolve())
-                                canonical_owner = resolved_owner
-                                if codex_home:
-                                    owned_homes[(resolved_owner, clean_id)] = Path(str(codex_home))
-                            thread_owners.setdefault(clean_id, set()).add(canonical_owner)
-                            if codex_home:
-                                owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
-                        if clean_workflow and member_name and clean_id:
-                            for workflow_key in (
-                                (clean_workflow, resolved_owner)
-                                if resolved_owner and resolved_owner != clean_workflow
-                                else (clean_workflow,)
-                            ):
-                                bucket = workflow_members.setdefault(
-                                    (workflow_key, str(member_name)), []
-                                )
-                                if clean_id not in bucket:
-                                    bucket.append(clean_id)
-            with suppress(sqlite3.Error):
-                for workflow_path, member_name, thread_id, codex_home in connection.execute(
-                    "SELECT workflow, member, thread_id, codex_home "
-                    "FROM codex_subagent_threads ORDER BY rowid ASC"
-                ):
+                    )
+                ) as cursor,
+            ):
+                for workflow_path, member_name, thread_id, codex_home in cursor.fetchall():
                     clean_workflow = str(workflow_path or "")
                     clean_id = str(thread_id or "")
-                    resolved_owner = None
+                    resolved_owner: str | None = None
                     if clean_workflow and clean_id:
                         canonical_owner = clean_workflow
                         with suppress(OSError):
@@ -723,18 +736,15 @@ def read_remote_codex_index() -> tuple[
                         if codex_home:
                             owned_homes[(clean_workflow, clean_id)] = Path(str(codex_home))
                     if clean_workflow and member_name and clean_id:
-                        for workflow_key in (
+                        workflow_keys = (
                             (clean_workflow, resolved_owner)
                             if resolved_owner and resolved_owner != clean_workflow
                             else (clean_workflow,)
-                        ):
-                            bucket = workflow_subagents.setdefault(
-                                (workflow_key, str(member_name)), []
-                            )
+                        )
+                        for workflow_key in workflow_keys:
+                            bucket = target_map.setdefault((workflow_key, str(member_name)), [])
                             if clean_id not in bucket:
                                 bucket.append(clean_id)
-        finally:
-            connection.close()
     return owned_homes, thread_owners, workflow_members, workflow_subagents
 
 
@@ -862,7 +872,7 @@ def read_syncable_file_bytes(
             return tail_chunk[newline_offset + 1 :] if newline_offset != -1 else tail_chunk
         if file_size <= MAX_SYNCED_FILE_BYTES:
             return full_path.read_bytes()
-    except Exception:
+    except (OSError, sqlite3.Error, UnicodeError, ValueError):
         return None
     return None
 
@@ -1111,7 +1121,7 @@ def apply_remote_workflow_preferences(
             parsed_record,
             session_directory=session_directory,
         )
-        with suppress(Exception):
+        with suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 [
                     remote_python,
@@ -1190,15 +1200,19 @@ def detect_remote_unmarked_relocation(
     database_path = session_root / "explorations" / "lineage.sqlite3"
     if database_path.is_file():
         rows: list[tuple[object, object]] = []
-        with suppress(Exception):
-            connection = sqlite3.connect(read_only_sqlite_uri(database_path), uri=True)
-            try:
-                rows = connection.execute(
+        with (
+            suppress(OSError, sqlite3.Error, ValueError),
+            closing(
+                sqlite3.connect(read_only_sqlite_uri(database_path), uri=True, timeout=5.0)
+            ) as connection,
+            closing(
+                connection.execute(
                     "SELECT exploration_id, code_workspace_path FROM explorations "
                     "WHERE code_workspace_path IS NOT NULL AND code_workspace_path != ''"
-                ).fetchall()
-            finally:
-                connection.close()
+                )
+            ) as cursor,
+        ):
+            rows = cursor.fetchall()
         for exploration_id, raw_workspace_path in rows:
             workspace_path_text = str(raw_workspace_path).strip()
             if not workspace_path_text:
@@ -1617,123 +1631,53 @@ def read_remote_session_bindings() -> dict[str, Path]:
     if not session_index_file.is_file():
         return {}
     bindings: dict[str, Path] = {}
-    with suppress(Exception):
-        connection = sqlite3.connect(read_only_sqlite_uri(session_index_file), uri=True)
-        try:
-            for name, directory in connection.execute(
-                "SELECT session_name, output_dir FROM sessions"
-            ):
-                bindings[str(name)] = Path(str(directory))
-        finally:
-            connection.close()
+    with (
+        suppress(OSError, sqlite3.Error, ValueError),
+        closing(
+            sqlite3.connect(read_only_sqlite_uri(session_index_file), uri=True, timeout=5.0)
+        ) as connection,
+        closing(connection.execute("SELECT session_name, output_dir FROM sessions")) as cursor,
+    ):
+        for name, directory in cursor.fetchall():
+            bindings[str(name)] = Path(str(directory))
     return bindings
+
+
+def remote_uv_forersi_bin_dirs() -> list[Path]:
+    """Return candidate `uv/tools/forersi/<bin|Scripts>` directories on this remote host."""
+    tool_bin_subdir = "Scripts" if os.name == "nt" else "bin"
+    directories: list[Path] = []
+    if uv_tool_dir := os.environ.get("UV_TOOL_DIR"):
+        directories.append(Path(uv_tool_dir) / "forersi" / tool_bin_subdir)
+    if os.name == "nt":
+        if appdata := os.environ.get("APPDATA"):
+            directories.append(Path(appdata) / "uv" / "tools" / "forersi" / "Scripts")
+        directories.append(
+            Path.home() / "AppData" / "Roaming" / "uv" / "tools" / "forersi" / "Scripts"
+        )
+    else:
+        if xdg_data_home := os.environ.get("XDG_DATA_HOME"):
+            directories.append(Path(xdg_data_home) / "uv" / "tools" / "forersi" / "bin")
+        directories.append(Path.home() / ".local" / "share" / "uv" / "tools" / "forersi" / "bin")
+    return directories
 
 
 def discover_remote_forersi_executable() -> Path | None:
     """Return the installed `forersi` CLI executable path on the remote host when present."""
     executable_name = "forersi.exe" if os.name == "nt" else "forersi"
-    tool_bin_subdir = "Scripts" if os.name == "nt" else "bin"
-    candidates: list[str | None] = [shutil.which("forersi")]
-    uv_tool_bin_dir = os.environ.get("UV_TOOL_BIN_DIR")
-    if uv_tool_bin_dir:
-        candidates.append(str(Path(uv_tool_bin_dir) / executable_name))
-    uv_tool_dir = os.environ.get("UV_TOOL_DIR")
-    if uv_tool_dir:
-        candidates.append(str(Path(uv_tool_dir) / "forersi" / tool_bin_subdir / executable_name))
-    xdg_bin_home = os.environ.get("XDG_BIN_HOME")
-    if xdg_bin_home:
-        candidates.append(str(Path(xdg_bin_home) / executable_name))
-    xdg_data_home = os.environ.get("XDG_DATA_HOME")
-    if xdg_data_home:
-        candidates.append(
-            str(
-                Path(xdg_data_home) / "uv" / "tools" / "forersi" / tool_bin_subdir / executable_name
-            )
-        )
-    candidates.append(str(Path.home() / ".local" / "bin" / executable_name))
-    candidates.append(
-        str(
-            Path.home()
-            / ".local"
-            / "share"
-            / "uv"
-            / "tools"
-            / "forersi"
-            / tool_bin_subdir
-            / executable_name
-        )
-    )
-    if os.name == "nt":
-        appdata = os.environ.get("APPDATA")
-        if appdata:
-            candidates.append(
-                str(Path(appdata) / "uv" / "tools" / "forersi" / "Scripts" / executable_name)
-            )
-        candidates.append(
-            str(
-                Path.home()
-                / "AppData"
-                / "Roaming"
-                / "uv"
-                / "tools"
-                / "forersi"
-                / "Scripts"
-                / executable_name
-            )
-        )
+    candidates: list[Path] = []
+    if which_path := shutil.which("forersi"):
+        candidates.append(Path(which_path))
+    if uv_tool_bin_dir := os.environ.get("UV_TOOL_BIN_DIR"):
+        candidates.append(Path(uv_tool_bin_dir) / executable_name)
+    if xdg_bin_home := os.environ.get("XDG_BIN_HOME"):
+        candidates.append(Path(xdg_bin_home) / executable_name)
+    candidates.append(Path.home() / ".local" / "bin" / executable_name)
+    candidates.extend(bin_dir / executable_name for bin_dir in remote_uv_forersi_bin_dirs())
     for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return Path(candidate)
+        if candidate.is_file():
+            return candidate
     return None
-
-
-def resolve_workflow_record_python(
-    record: Mapping[str, object],
-    *,
-    session_directory: Path,
-) -> str:
-    """Resolve the remote Python executable owning `record` without dereferencing venv symlinks."""
-    raw_recorded_python = record.get("python_executable")
-    if isinstance(raw_recorded_python, str) and raw_recorded_python.strip():
-        recorded_path = Path(raw_recorded_python.strip())
-        with suppress(OSError):
-            if recorded_path.is_file():
-                return str(recorded_path)
-
-    pid_value = record.get("pid")
-    if (
-        os.name != "nt"
-        and isinstance(pid_value, int)
-        and not isinstance(pid_value, bool)
-        and pid_value > 0
-    ):
-        proc_cmdline = Path(f"/proc/{pid_value}/cmdline")
-        with suppress(OSError):
-            if proc_cmdline.is_file():
-                raw_cmdline = proc_cmdline.read_bytes()
-                first_arg = (
-                    raw_cmdline.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
-                )
-                if first_arg:
-                    arg0_path = Path(first_arg)
-                    if arg0_path.is_file() and "python" in arg0_path.name.lower():
-                        return str(arg0_path)
-
-    bin_subdir = Path("Scripts") if os.name == "nt" else Path("bin")
-    python_name = "python.exe" if os.name == "nt" else "python"
-    cli_name = "forersi.exe" if os.name == "nt" else "forersi"
-    search_roots: list[Path] = []
-    raw_workdir = record.get("working_directory")
-    if isinstance(raw_workdir, str) and raw_workdir.strip():
-        search_roots.append(Path(raw_workdir.strip()))
-    search_roots.append(session_directory.parent.parent)
-    for root_dir in search_roots:
-        with suppress(OSError):
-            venv_bin = root_dir / ".venv" / bin_subdir
-            venv_python = venv_bin / python_name
-            if venv_python.is_file() and (venv_bin / cli_name).is_file():
-                return str(venv_python)
-    return discover_remote_forersi_python()
 
 
 def discover_remote_forersi_python() -> str:
@@ -1750,29 +1694,13 @@ def discover_remote_forersi_python() -> str:
 def discover_remote_forersi_python_uncached() -> str:
     """Locate the Python interpreter for remote `forersi` across `uv` tool dirs and `$PATH`."""
     cli_path = discover_remote_forersi_executable()
-    uv_tool_dir = os.environ.get("UV_TOOL_DIR")
+    python_name = "python.exe" if os.name == "nt" else "python"
     if os.name == "nt":
         windows_candidates: list[Path] = []
         if cli_path is not None:
-            windows_candidates.append(cli_path.with_name("python.exe"))
-            windows_candidates.append(cli_path.parent.parent / "Scripts" / "python.exe")
-        if uv_tool_dir:
-            windows_candidates.append(Path(uv_tool_dir) / "forersi" / "Scripts" / "python.exe")
-        appdata = os.environ.get("APPDATA")
-        if appdata:
-            windows_candidates.append(
-                Path(appdata) / "uv" / "tools" / "forersi" / "Scripts" / "python.exe"
-            )
-        windows_candidates.append(
-            Path.home()
-            / "AppData"
-            / "Roaming"
-            / "uv"
-            / "tools"
-            / "forersi"
-            / "Scripts"
-            / "python.exe"
-        )
+            windows_candidates.append(cli_path.with_name(python_name))
+            windows_candidates.append(cli_path.parent.parent / "Scripts" / python_name)
+        windows_candidates.extend(bin_dir / python_name for bin_dir in remote_uv_forersi_bin_dirs())
         for candidate in windows_candidates:
             if candidate.is_file():
                 return str(candidate)
@@ -1789,16 +1717,8 @@ def discover_remote_forersi_python_uncached() -> str:
             sibling_python = cli_path.with_name(sibling_name)
             if sibling_python.is_file():
                 return str(sibling_python)
-    posix_candidates: list[Path] = []
-    if uv_tool_dir:
-        posix_candidates.append(Path(uv_tool_dir) / "forersi" / "bin" / "python")
-    xdg_data_home = os.environ.get("XDG_DATA_HOME")
-    if xdg_data_home:
-        posix_candidates.append(Path(xdg_data_home) / "uv" / "tools" / "forersi" / "bin" / "python")
-    posix_candidates.append(
-        Path.home() / ".local" / "share" / "uv" / "tools" / "forersi" / "bin" / "python"
-    )
-    for candidate in posix_candidates:
+    for bin_dir in remote_uv_forersi_bin_dirs():
+        candidate = bin_dir / python_name
         if candidate.is_file():
             return str(candidate)
     return sys.executable
@@ -1878,17 +1798,13 @@ def snapshot_sqlite_database_bytes(database_path: Path) -> bytes:
     with tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False) as temp_handle:
         temp_database_path = Path(temp_handle.name)
     try:
-        source_connection = sqlite3.connect(
-            read_only_sqlite_uri(database_path), uri=True, timeout=10.0
-        )
-        try:
-            destination_connection = sqlite3.connect(temp_database_path)
-            try:
-                source_connection.backup(destination_connection)
-            finally:
-                destination_connection.close()
-        finally:
-            source_connection.close()
+        with (
+            closing(
+                sqlite3.connect(read_only_sqlite_uri(database_path), uri=True, timeout=10.0)
+            ) as source_connection,
+            closing(sqlite3.connect(temp_database_path)) as destination_connection,
+        ):
+            source_connection.backup(destination_connection)
         return temp_database_path.read_bytes()
     finally:
         with suppress(OSError):
@@ -1897,7 +1813,7 @@ def snapshot_sqlite_database_bytes(database_path: Path) -> bytes:
 
 def read_json_dictionary(json_path: Path) -> dict[str, object]:
     """Read `json_path` as a JSON object dictionary, returning `{}` on missing or corrupt data."""
-    with suppress(Exception):
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
         if json_path.is_file():
             parsed = json.loads(json_path.read_text(encoding="utf-8"))
             if isinstance(parsed, dict):

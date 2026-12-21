@@ -37,7 +37,7 @@ o = sum_i exp(L_i - L) * o_i
 Cache writer packing must be co-selected with the target model architecture, FlashMLA version, and GPU instruction set because each format fixes exact byte offsets for values, RoPE features, and block scales:
 
 - FlashMLA V3.2 sparse format: packs `512` `E4M3` FP8 latent bytes, `4` `FP32` block scales (`16` bytes, each scaling `128` latent elements), and `64` unquantized `BF16` RoPE values (`128` bytes), totaling `656` bytes per token.
-- FlashMLA V4.1 main format: packs `512` `FP8` values (with the `64` RoPE dimensions quantized inside those `512` elements) plus `16` `E8M0` power-of-two block scales, totaling `528` bytes per token. Its optional `FP4` `extra_k_cache` packs `512` `E2M1` 4-bit values into `256` bytes alongside `32` `E4M3` scales (`288` bytes total) as an auxiliary cache paired with—not replacing—the `528`-byte FP8 main cache.
+- FlashMLA V4.1 main format: packs `512` `FP8` values (with the `64` RoPE dimensions quantized inside those `512` elements) plus `16` `E8M0` power-of-two block scales, totaling `528` bytes per token. Its optional `FP4` `extra_k_cache` packs `512` `E2M1` 4-bit values into `256` bytes alongside `32` `E4M3` scales (`288` bytes total) as an auxiliary cache paired with (not replacing) the `528`-byte FP8 main cache.
 - FlashMLA V4.0 format: uses its own distinct dimension split and page-level scale placement incompatible with both V3.2 and V4.1.
 
 End-to-end quantized MLA decode executes in four steps:
@@ -47,7 +47,7 @@ End-to-end quantized MLA decode executes in four steps:
 3. Run `flash_mla_with_kvcache` to gather selected cache rows, decode their block scales, evaluate `q_latent · c_t + q_position · r_t`, and accumulate latent-weighted partial outputs per split (preserving exact alignment between reordered physical indices, latent bytes, and RoPE features).
 4. Merge split-KV partial outputs using their `L_i` log-normalizers and apply the absorbed output projection.
 
-Upstream FlashMLA introduced a breaking repository split on September 30, 2026: deployments serving V3, V3.2, or V4.0 models—or running on NVIDIA Hopper (`SM90`)—must pin the earlier revision (`ba89a3466e9470ad08ab39738d4e7bb66989e1e7`, whose sparse decode path supports `SM90` and `SM100`), whereas current V4.1 (`2e5429fc5653bab6e081f09477126f731882a6a9`) targets NVIDIA Blackwell (`SM100`/`SM103`) and Huawei `Ascend 950` exclusively with quantized-only decode and newer toolkit dependencies. When sparse token selection itself dominates latency ahead of MLA decode, pair layout matching with [indexer head routing](indexer-head-routing.md).
+Upstream FlashMLA introduced a breaking repository split on September 30, 2026: deployments serving V3, V3.2, or V4.0 models, or running on NVIDIA Hopper (`SM90`), must pin the earlier revision (`ba89a3466e9470ad08ab39738d4e7bb66989e1e7`, whose sparse decode path supports `SM90` and `SM100`), whereas current V4.1 (`2e5429fc5653bab6e081f09477126f731882a6a9`) targets NVIDIA Blackwell (`SM100`/`SM103`) and Huawei `Ascend 950` exclusively with quantized-only decode and newer toolkit dependencies. When sparse token selection itself dominates latency ahead of MLA decode, pair layout matching with [indexer head routing](indexer-head-routing.md).
 
 ## Results and Boundaries
 

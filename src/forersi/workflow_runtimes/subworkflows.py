@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,7 +36,6 @@ __all__ = [
     "discover_session_subworkflows",
     "materialize_subworkflow_task",
     "read_persisted_session_references",
-    "read_subworkflow_bindings",
     "resolve_enclosing_parent_session_dir",
     "resolve_resumable_subworkflow_name",
     "resolve_session_sibling_root",
@@ -103,7 +103,7 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
                 if isinstance(parsed, dict):
                     raw_record = parsed
             observed_info: dict[str, object] | None = None
-            with suppress(Exception):
+            with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
                 observed_info = WorkflowRunner.read_workflow_session(child)
             live_state = (
                 str(
@@ -131,7 +131,11 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
             by_name[child.name] = SubworkflowBinding(
                 name=child.name,
                 workflow_name=wf_name
-                or (prior.workflow_name if prior else WorkflowConfig.DEFAULT_WORKFLOW_NAME),
+                or (
+                    prior.workflow_name
+                    if prior and prior.workflow_name
+                    else WorkflowRunner.infer_saved_workflow_name(child, raw_record)
+                ),
                 directory=child.resolve(),
                 node_id=prior.node_id if (prior and prior.node_id is not None) else inferred_nid,
                 state=live_state,
@@ -142,6 +146,8 @@ def discover_session_subworkflows(session_directory: Path) -> tuple[SubworkflowB
 
 def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBinding, ...]:
     """Read persisted `SubworkflowBinding` entries from `<session>/runtime/subworkflows.json`."""
+    from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
+
     record_file = subworkflows_record_path(session_directory)
     if not record_file.is_file():
         return ()
@@ -176,9 +182,9 @@ def read_subworkflow_bindings(session_directory: Path) -> tuple[SubworkflowBindi
             resolved_dir = Path(raw_dir).expanduser().resolve()
         if resolved_dir == session_root:
             continue
-        wf_name = (
-            str(entry.get("workflow_name") or "").strip() or WorkflowConfig.DEFAULT_WORKFLOW_NAME
-        )
+        wf_name = str(
+            entry.get("workflow_name") or ""
+        ).strip() or WorkflowRunner.infer_saved_workflow_name(resolved_dir, entry)
         raw_nid = entry.get("node_id")
         node_id = str(raw_nid).strip() if raw_nid is not None and str(raw_nid).strip() else None
         state = str(entry.get("state") or WorkflowState.UNKNOWN.value).strip().lower()
@@ -328,7 +334,7 @@ def resolve_resumable_subworkflow_name(
         )
         if wf_json.is_file():
             observed: dict[str, object] | None = None
-            with suppress(Exception):
+            with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
                 observed = WorkflowRunner.read_workflow_session(candidate_dir)
             saved_state = str((observed or {}).get("state") or "").strip().lower()
             if resume is True or saved_state != WorkflowState.COMPLETED.value:
@@ -389,7 +395,7 @@ def build_subworkflow_result(
 
     mature_items: tuple[ExplorationItem, ...] = ()
     if (subworkflow_directory / "explorations" / "lineage.sqlite3").is_file():
-        with suppress(Exception):
+        with suppress(OSError, sqlite3.Error, ValueError):
             mature_items = tuple(
                 it
                 for it in ExplorationPool(subworkflow_directory, read_only=True).list()
@@ -424,7 +430,7 @@ def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str 
     mature_count = 0
     db_file = session_directory / "explorations" / "lineage.sqlite3"
     if db_file.is_file():
-        with suppress(Exception):
+        with suppress(OSError, sqlite3.Error, ValueError):
             items = ExplorationPool(session_directory, read_only=True).list()
             mature_items = [it for it in items if it.status == "mature"]
             mature_count = len(mature_items)
@@ -437,7 +443,7 @@ def summarize_subworkflow_outcome(session_directory: Path, fallback_reason: str 
     kb_total = 0
     kb_root = session_directory / "knowledge_base"
     if kb_root.is_dir():
-        with suppress(Exception):
+        with suppress(OSError, UnicodeError, ValueError):
             kb = KnowledgeBase(session_directory)
             kb_total = len(kb.list_session(KNOWLEDGE_KIND)) + len(
                 kb.list_session(META_KNOWLEDGE_KIND)

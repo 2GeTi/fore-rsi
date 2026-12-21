@@ -2,19 +2,19 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
-
-Blind RSI Checker Pass 1/2 (Candidate Workflow Code, Prompt Volume & Task-Agnostic Craft) for task revision {{ revision }} (`{{ task_file }}`).
+{{ change_ledger_headline | default("Objective change ledger: unavailable") }}
+Blind RSI Checker Pass 1/2 (Diff Ledger, Delta-Only Layout & Task-Agnostic Craft) for task revision {{ revision }} (`{{ task_file }}`).
 - Audit target: `{{ "session finish" if (is_finish is defined and is_finish) else (("candidate #" ~ candidate.exploration_id ~ " (" ~ candidate.name ~ ")") if (candidate is defined and candidate) else "workflow candidate") }}`
-{% if baseline_path is defined and baseline_path %}- Baseline `#0` workflow directory: `{{ baseline_path }}`
-{% endif %}{% if inherited_prompt_directories is defined and inherited_prompt_directories %}- Inherited built-in parent prompt directories: `{{ inherited_prompt_directories | list | tojson }}`
+{% if baseline_path is defined and baseline_path %}- Baseline `#0` directory: `{{ baseline_path }}`
+{% endif %}{% if inherited_prompt_directories is defined and inherited_prompt_directories %}- Inherited parent prompt directories: `{{ inherited_prompt_directories | list | tojson }}`
 {% endif %}{% if operator_intent_path is defined and operator_intent_path %}- Operator intent ledger: `{{ operator_intent_path }}`
-{% endif %}{% if decision_ledger_path is defined and decision_ledger_path %}- Historical decision rationale ledger (check WHY prior changes happened): `{{ decision_ledger_path }}`
-{% endif %}{% if principle_paths is defined and principle_paths %}- Relevant principle files: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
+{% endif %}{% if decision_ledger_path is defined and decision_ledger_path %}- Decision rationale ledger: `{{ decision_ledger_path }}`
+{% endif %}{% if principle_paths is defined and principle_paths %}- Principle files: {% for p in principle_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% endfor %}
 {% endif %}{% if coordinator_transcript_paths is defined and coordinator_transcript_paths %}- Outer `Coordinator` transcripts: `{{ coordinator_transcript_paths | tojson }}`
-{% endif %}{% if prompt_volume is defined and prompt_volume %}- Prompt volume check (`.j2` bytes & >900-char walls): `{{ prompt_volume | tojson }}`
+{% endif %}{% if prompt_volume is defined and prompt_volume %}- Prompt volume (`.j2` bytes & >900-char lines): `{{ prompt_volume | tojson }}`
 {% endif %}{% if candidate is defined and candidate %}
 Candidate `#{{ candidate.exploration_id }}` (`{{ candidate.name }}`, status=`{{ candidate.status }}`, parents={{ candidate.parent_exploration_ids }}):
-- Directory (primary audit target): `{{ candidate.code_workspace_path }}`
+- Directory: `{{ candidate.code_workspace_path }}`
 {% endif %}{% if pool_items is defined and pool_items %}
 Workflow pool:
 {% for item in pool_items %}- `#{{ item.exploration_id }}` `{{ item.name }}` (`{{ item.status }}`, parents={{ item.parent_exploration_ids }}, dir=`{{ item.code_workspace_path }}`)
@@ -22,8 +22,8 @@ Workflow pool:
 
 {% include "principles/core_principles.j2" %}
 
-Zero-poisoning Pass-1 rules (`Supervisor`'s summary and `record.md` are withheld):
-1. Read `{{ task_file }}`, full candidate `.py`, `.j2`, and `knowledge_base/` files (plus `inherited_prompt_directories`), and `diff -ru` vs `{{ baseline_path if (baseline_path is defined and baseline_path) else "parent" }}` (`inspected_candidate_files`).
-2. In Bash (`verification_commands_run`), verify standalone load, `.j2` template rendering without undefined variables, and syntax/lint checks; check any altered step template directly against `ExpectedToolCalls`, `is_step_complete`, `retry_prompt`, tool guards, and turn-start inbox delivery in `base_agent.py` from the naive worker's perspective.
-3. Check historical invariants (`git log`, `decision_ledger.md`, `workflow_archive/`), prompt volume (avoid bloated copies or >900-char walls), single-owner craft and dead-code removal (zero `_foo`, top-down order, ASCII docstrings), minimal MCP surface, and task-agnosticism (`inference`, `design`, `Kaggle`).
-4. Record concrete defects in `code_and_prompt_defects` and submit `{{ step_tool }}`.
+Zero-poisoning Pass-1 rules (`Supervisor` narratives and `record.md` are withheld):
+1. Scrutinize Line 1's objective change ledger against causal problem size (flagging unmotivated code bloat, sharded micro-files, append-only prompt patch walls that fail to subtract superseded rules, or weakened inner `Experimenter`/`Checker`/`Watchdog` verification duties), then read `{{ task_file }}` and complete candidate `.py`, `.j2`, and `knowledge_base/` files (`inspected_candidate_files`).
+2. Run zero-GPU synchronous Bash verification (`verification_commands_run`), including 0-token `forersi check --static-only --workflow <candidate_dir>` (plus synchronous headless `forersi check --detach --workflow <candidate_dir> --task <inner_task>`, reading its full stdout report, when structural prompt/graph edits warrant auditing opportunistic shortcut paths and cross-role contracts), standalone load, `.j2` rendering across heterogeneous task archetypes (catching single-task assumptions, rigid thresholds, or idle-wait rituals leaked into general templates), syntax/lints, and step/tool loop invariants (`ExpectedToolCalls`, `retry_prompt`, turn-start inbox delivery) from a naive worker's perspective.
+3. Verify delta-only packaging (zero unchanged inherited copies), historical invariants (`git log`, `decision_ledger.md`, `workflow_archive/`), single-owner subtraction (zero `_foo`, top-down order), and task-agnosticism across diverse domains and shared/parallel execution environments.
+4. List every defect in `code_and_prompt_defects` and submit `{{ step_tool | default("submit_workflow_code_and_craft_audit") }}`.

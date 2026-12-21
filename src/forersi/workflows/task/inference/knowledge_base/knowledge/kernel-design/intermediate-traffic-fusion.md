@@ -15,7 +15,7 @@ Executed eagerly as separate PyTorch operators, however, every boundary between 
 
 ## Principles and Analysis
 
-Eliminating an intermediate materialization boundary between a producer and consumer over an `N`-element tensor stored at `s` bytes per element removes `N * s` bytes of logical writes plus `N * s` bytes of logical reads—roughly `2 * N * s` bytes of logical memory traffic, along with one kernel-launch boundary. How much physical HBM bandwidth that saves depends on working-set size relative to L2 cache: large prefill tensors spill to HBM and recover full DRAM bandwidth savings, whereas tiny single-token decode tensors often hit in L2 cache and benefit primarily from eliminating kernel-launch latency and L2 read/write port traffic.
+Eliminating an intermediate materialization boundary between a producer and consumer over an `N`-element tensor stored at `s` bytes per element removes `N * s` bytes of logical writes plus `N * s` bytes of logical reads, roughly `2 * N * s` bytes of logical memory traffic, along with one kernel-launch boundary. How much physical HBM bandwidth that saves depends on working-set size relative to L2 cache: large prefill tensors spill to HBM and recover full DRAM bandwidth savings, whereas tiny single-token decode tensors often hit in L2 cache and benefit primarily from eliminating kernel-launch latency and L2 read/write port traffic.
 
 Profitable kernel fusion must also satisfy layout compatibility and resource bounds across the boundary:
 
@@ -28,7 +28,7 @@ Effective operator fusion pairs layout-matched native kernels with compiler grap
 
 ### Design
 
-Rather than invoking opaque custom kernels eagerly in Python—which prevents `torch.compile` from inspecting or normalizing view/reshape sequences around them—upstream vLLM v0.31.0 applies pattern-matched post-tracing graph passes. A concrete production example is fused per-head Q/K RMSNorm plus RoPE operating directly on a packed `QKV` projection tensor (used in architectures such as Qwen3 and Gemma-family variants with QK-norm): queries `Q` and keys `K` undergo per-head RMSNorm and positional rotation in a single kernel launch over the packed buffer while leaving value slices `V` untouched in place.
+Rather than invoking opaque custom kernels eagerly in Python, which prevents `torch.compile` from inspecting or normalizing view/reshape sequences around them, upstream vLLM v0.31.0 applies pattern-matched post-tracing graph passes. A concrete production example is fused per-head Q/K RMSNorm plus RoPE operating directly on a packed `QKV` projection tensor (used in architectures such as Qwen3 and Gemma-family variants with QK-norm): queries `Q` and keys `K` undergo per-head RMSNorm and positional rotation in a single kernel launch over the packed buffer while leaving value slices `V` untouched in place.
 
 To preserve sound graph semantics when substituting an in-place mutating CUDA kernel into a functional FX compiler graph, the fusion pass wraps the native custom operator via PyTorch's `auto_functionalized` higher-order operator. That wrapper presents a pure functional tensor return value to downstream Inductor passes while letting the underlying runtime reuse the physical packed `QKV` buffer safely whenever alias and consumer liveness checks permit.
 
@@ -55,7 +55,7 @@ Before replacing a candidate subgraph, vLLM's pattern matcher canonicalizes equi
 ## Results and Boundaries
 
 - Measured outcome: Replacing split-reshape-RMSNorm-RoPE subgraphs with a single layout-matched packed-QKV kernel eliminates intermediate Q/K norm activation writes/reads (`2 * (N_Q + N_K) * s` logical bytes) and collapses multi-kernel launch chains into one fused call across supported FP16/BF16 head widths (64, 128, 256) in vLLM v0.31.0.
-- Trade-offs and boundaries: Fusion pays off only when intermediate memory traffic or launch latency actually bottlenecks the sequence—and only when TorchInductor does not already fuse the exact same elementwise chain automatically. Over-fusing heavy multi-pass reductions into an adjacent dense GEMM epilogue can inflate register counts and degrade Tensor Core tile throughput, and optimal fusion boundaries differ between latency-bound small-batch decode (where launch elimination dominates) and bandwidth/compute-bound large-batch prefill (where DRAM traffic and SM occupancy dominate). Any unsupported head dimension, custom epsilon, or unaligned stride falls back cleanly to the unfused compiled path.
+- Trade-offs and boundaries: Fusion pays off only when intermediate memory traffic or launch latency actually bottlenecks the sequence, and only when TorchInductor does not already fuse the exact same elementwise chain automatically. Over-fusing heavy multi-pass reductions into an adjacent dense GEMM epilogue can inflate register counts and degrade Tensor Core tile throughput, and optimal fusion boundaries differ between latency-bound small-batch decode (where launch elimination dominates) and bandwidth/compute-bound large-batch prefill (where DRAM traffic and SM occupancy dominate). Any unsupported head dimension, custom epsilon, or unaligned stride falls back cleanly to the unfused compiled path.
 
 ## References
 

@@ -9,7 +9,7 @@ Running channel-gated linear attention step by step across thousands of prompt t
 
 ## Motivation
 
-Linear and recurrent attention layers replace a growing per-token key-value (`KV`) cache with a fixed-size state matrix `S` per sequence and head. During single-token decode, updating `S` once per generated token keeps memory footprint independent of context length. During a 16K- or 64K-token prompt prefill, however, executing that same recurrence literally—reading `S`, applying decay, computing a prediction residual, and writing `S'` back one token after another—creates a serial dependency chain of tens of thousands of tiny vector-matrix operations.
+Linear and recurrent attention layers replace a growing per-token key-value (`KV`) cache with a fixed-size state matrix `S` per sequence and head. During single-token decode, updating `S` once per generated token keeps memory footprint independent of context length. During a 16K- or 64K-token prompt prefill, however, executing that same recurrence literally (reading `S`, applying decay, computing a prediction residual, and writing `S'` back one token after another) creates a serial dependency chain of tens of thousands of tiny vector-matrix operations.
 
 On modern GPUs built around wide matrix multiply-accumulate (`MMA`) Tensor Cores, sequential token-by-token recurrence leaves arithmetic units nearly idle and makes prefill far slower than standard FlashAttention. Simply dropping the state-dependent residual term to parallelize prefill like basic additive linear attention ruins language modeling quality because repeated keys pile up unchecked, whereas scalar-decay delta networks (`GDN`) apply one uniform forget gate across an entire head and cannot retain long-term channels alongside rapidly updated local channels. Kimi Delta Attention (`KDA`) solves both problems by pairing per-channel forget gates with an algebraically exact chunked matrix decomposition for prefill.
 
@@ -25,7 +25,7 @@ S' = Sd + beta * k * transpose(r)
 o  = transpose(S') * q
 ```
 
-Substituting `r` yields the compact transition `S' = (I - beta * k * k^T) * A * S + beta * k * v^T`. Subtracting the predicted value `transpose(Sd) * k` implements the delta rule: writing an existing key updates its associated value toward `v` instead of accumulating unbounded additive memory. Meanwhile, channel-wise decay `A = diag(alpha)` allows heterogeneous timescales inside a single head—for example, `alpha = [0.99, 0.10]` preserves row 0 across long spans while rapidly resetting row 1, which scalar-decay Gated DeltaNet (`GDN`) cannot express within one head. Crucially, diagonal decay `A` must be applied before computing the residual `r` because `diag(alpha)` generally does not commute with the rank-1 projector `k * k^T`.
+Substituting `r` yields the compact transition `S' = (I - beta * k * k^T) * A * S + beta * k * v^T`. Subtracting the predicted value `transpose(Sd) * k` implements the delta rule: writing an existing key updates its associated value toward `v` instead of accumulating unbounded additive memory. Meanwhile, channel-wise decay `A = diag(alpha)` allows heterogeneous timescales inside a single head: for example, `alpha = [0.99, 0.10]` preserves row 0 across long spans while rapidly resetting row 1, which scalar-decay Gated DeltaNet (`GDN`) cannot express within one head. Crucially, diagonal decay `A` must be applied before computing the residual `r` because `diag(alpha)` generally does not commute with the rank-1 projector `k * k^T`.
 
 ## Method
 

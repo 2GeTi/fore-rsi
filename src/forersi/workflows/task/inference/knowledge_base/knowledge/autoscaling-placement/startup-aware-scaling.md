@@ -5,13 +5,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Anticipate Capacity Demand Through Startup-Aware Token Forecasting
 
-Reactive Kubernetes autoscalers that add GPUs only after request queues build respond minutes too late whenever pod scheduling, multi-gigabyte checkpoint loading, and CUDA Graph capture take 60 to 300 seconds. Projecting smoothed demand forward across measured replica startup lead times—while crediting already-booting workers as committed future capacity—prevents both cold-start timeout spikes and duplicate scale-up overshoot. Controlled hardware experiments on A100 GPUs and upstream source analysis of NVIDIA Dynamo and AIBrix establish the latency reduction and lifecycle-accounting invariants.
+Reactive Kubernetes autoscalers that add GPUs only after request queues build respond minutes too late whenever pod scheduling, multi-gigabyte checkpoint loading, and CUDA Graph capture take 60 to 300 seconds. Projecting smoothed demand forward across measured replica startup lead times (while crediting already-booting workers as committed future capacity) prevents both cold-start timeout spikes and duplicate scale-up overshoot. Controlled hardware experiments on A100 GPUs and upstream source analysis of NVIDIA Dynamo and AIBrix establish the latency reduction and lifecycle-accounting invariants.
 
 ## Motivation
 
 Unlike stateless web containers that boot in two seconds, bringing a large language model replica from a scale-up decision to serving its first token traverses metrics scraping, smoothing windows, Kubernetes pod placement, container image and checkpoint reads, weight deserialization/quantization, CUDA Graph warmup, and gateway route registration. Across 7B to 70B+ models, this end-to-end readiness lead time routinely spans `60` to `300 seconds`.
 
-When a reactive autoscaler waits for current queue depth or latency to breach a threshold—or uses a time-series predictor that forecasts only the next `15-second` scrape interval—a `180-second` replica boot guarantees three full minutes of severe queueing before fresh GPUs arrive. Conversely, if the controller keeps re-evaluating high forecasted demand every 15 seconds without distinguishing booting replicas from active routable ones, it repeatedly triggers redundant scale-ups and overshoots cluster capacity wildly once all pending pods come online together.
+When a reactive autoscaler waits for current queue depth or latency to breach a threshold (or uses a time-series predictor that forecasts only the next `15-second` scrape interval) a `180-second` replica boot guarantees three full minutes of severe queueing before fresh GPUs arrive. Conversely, if the controller keeps re-evaluating high forecasted demand every 15 seconds without distinguishing booting replicas from active routable ones, it repeatedly triggers redundant scale-ups and overshoots cluster capacity wildly once all pending pods come online together.
 
 ## Principles and Analysis
 
@@ -29,7 +29,7 @@ Keep physical forecasting limits clear: trend projection anticipates observable 
 
 ## Method
 
-Maintain explicit, disjoint replica lifecycle buckets inside the autoscaling controller: `requested`, `starting`, `ready`, `routable`, and `draining`. For example, a pool with `2` routable replicas and `2` starting replicas currently delivers `2` units of live serving throughput while already holding `4` units of committed `t + Δ` capacity. Counting `starting` pods toward committed target counts suppresses duplicate provisioning waves during the `Δ` boot window without falsely crediting unready pods as current serving capacity—provided stuck, image-pull-failed, or unschedulable pods exceeding expected boot timeouts are excluded from healthy pending credit.
+Maintain explicit, disjoint replica lifecycle buckets inside the autoscaling controller: `requested`, `starting`, `ready`, `routable`, and `draining`. For example, a pool with `2` routable replicas and `2` starting replicas currently delivers `2` units of live serving throughput while already holding `4` units of committed `t + Δ` capacity. Counting `starting` pods toward committed target counts suppresses duplicate provisioning waves during the `Δ` boot window without falsely crediting unready pods as current serving capacity, provided stuck, image-pull-failed, or unschedulable pods exceeding expected boot timeouts are excluded from healthy pending credit.
 
 Keep forecasting modular behind a pure recommendation interface while the cluster controller owns state collection, cooldown stabilization windows, min/max quota bounds, and pod actuation:
 
@@ -44,7 +44,7 @@ Check upstream code carefully rather than trusting configuration field names alo
 ## Results and Boundaries
 
 - Measured outcome: In controlled hardware experiments from "Decomposing Predictive Kubernetes Autoscaling" serving Qwen2.5-7B-Instruct on vLLM 0.11 (one 40 GB NVIDIA A100 per replica, unspecified weight dtype) under a 5-minute `5 -> 15 -> 5 QPS` traffic ramp with 256-to-4,096-token Pareto prompts, 256-token max outputs, an injected `60-second` replica startup delay, and a `2.0-second` TTFT target, standard reactive KEDA suffers `63.5%` TTFT SLO violations and `24.0 s` P95 TTFT across completed requests. Startup-horizon EWMA lookahead with bounded uncertainty reduces TTFT violations to `3.7%` and P95 TTFT to `1.6 s` on the same physical trace (forecasting running-plus-waiting request load in that hardware run rather than split token streams).
-- Trade-offs and boundaries: Startup-aware lookahead trades earlier GPU allocation (higher committed replica-minutes during ramps and false-positive slope noise) for dramatic tail-latency protection—it provisions GPUs on time rather than accelerating single-GPU execution. Coupling faster weight-loading or sleep-wake recovery directly shrinks `Δ`, narrowing the forecast horizon and reducing uncertainty buffer `σ` proportionally.
+- Trade-offs and boundaries: Startup-aware lookahead trades earlier GPU allocation (higher committed replica-minutes during ramps and false-positive slope noise) for dramatic tail-latency protection; it provisions GPUs on time rather than accelerating single-GPU execution. Coupling faster weight-loading or sleep-wake recovery directly shrinks `Δ`, narrowing the forecast horizon and reducing uncertainty buffer `σ` proportionally.
 
 ## References
 

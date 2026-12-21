@@ -42,7 +42,7 @@ Within each sparse layer and head, decode execution proceeds in four steps:
 3. Select the top-`K` page indices per head within the token budget and gather their valid token slots.
 4. Load full K and V vectors exclusively for those `K` pages, compute exact causal dot-product attention and softmax normalization over the selected subset, and accumulate weighted values.
 
-Architecturally, query-time page scoring lives inside the attention kernel execution path (as in Quest's custom FlashInfer-based kernels). General serving cache layers—including vLLM's paged block tables and NIXL connectors, LMCache's multiprocess sparse segment retrieval, NVIDIA Dynamo's KV Block Manager (KVBM), and Mooncake's Transfer Engine—provide block storage and data-movement plumbing rather than per-step query bounding-box selection.
+Architecturally, query-time page scoring lives inside the attention kernel execution path (as in Quest's custom FlashInfer-based kernels). General serving cache layers, including vLLM's paged block tables and NIXL connectors, LMCache's multiprocess sparse segment retrieval, NVIDIA Dynamo's KV Block Manager (KVBM), and Mooncake's Transfer Engine, provide block storage and data-movement plumbing rather than per-step query bounding-box selection.
 
 ## Results and Boundaries
 

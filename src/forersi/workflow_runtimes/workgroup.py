@@ -12,12 +12,8 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict
 
-from forersi.workflow_runtimes.base_agent import (
-    AgentState,
-    BaseAgent,
-    InboxMessage,
-    coalesce_inbox_messages,
-)
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.step_tools import InboxMessage, coalesce_inbox_messages
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -190,17 +186,6 @@ class Workgroup:
             agent.state not in (AgentState.RETIRED, AgentState.FAILED)
             for agent in self.agents.values()
         )
-
-    async def park_members(self) -> None:
-        """Park all live members into `RETIRED` dormancy without closing their terminal panes."""
-        live = [
-            agent
-            for agent in self.agents.values()
-            if agent.state not in (AgentState.RETIRED, AgentState.FAILED)
-        ]
-        if not live:
-            return
-        await asyncio.gather(*(agent.park_in_place() for agent in live))
 
     async def reactivate_members(self, workflow: BaseWorkflow) -> bool:
         """Reactivate dormant `RETIRED` members in place, discarding only failed or quota-ineligible ones."""

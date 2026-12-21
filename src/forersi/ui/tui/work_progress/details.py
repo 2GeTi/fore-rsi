@@ -23,9 +23,9 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import ContentSwitcher, Tab, Tabs
 
-from forersi.reporting import BASELINE_ID
 from forersi.workflow_runtimes.exploration_pool import ExplorationItem
 from forersi.workflow_runtimes.knowledge_base import HTML_COMMENT_RE
+from forersi.workflow_runtimes.types import BASELINE_ID
 
 from .cost_tab import render_cost_view
 from .detail_widgets import (
@@ -72,6 +72,57 @@ TAB_PANES: dict[str, tuple[str, str]] = {
     "experiment": ("experiment-pane", "experiment-body"),
     "watchdog-tab": ("watchdog-pane", "watchdog-body"),
 }
+CHANNEL_MESSAGE_HEADING_RE = re.compile(
+    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
+    flags=re.MULTILINE,
+)
+SHARED_FILE_KIND_LABELS: dict[str, str] = {
+    ".md": "Doc",
+    ".markdown": "Doc",
+    ".py": "Python",
+    ".c": "C",
+    ".cc": "C++",
+    ".cpp": "C++",
+    ".cxx": "C++",
+    ".h": "C/C++",
+    ".hpp": "C++",
+    ".cu": "CUDA",
+    ".cuh": "CUDA",
+    ".rs": "Rust",
+    ".sh": "Shell",
+    ".bash": "Shell",
+    ".zsh": "Shell",
+    ".sql": "SQL",
+    ".lua": "Lua",
+    ".json": "Config",
+    ".toml": "Config",
+    ".yaml": "Config",
+    ".yml": "Config",
+    ".csv": "Data",
+}
+SYNTAX_LEXERS_BY_SUFFIX: dict[str, str] = {
+    ".py": "python",
+    ".j2": "jinja",
+    ".jinja": "jinja",
+    ".jinja2": "jinja",
+    ".sh": "bash",
+    ".bash": "bash",
+    ".cu": "cpp",
+    ".cuh": "cpp",
+    ".cpp": "cpp",
+    ".cc": "cpp",
+    ".c": "c",
+    ".h": "c",
+    ".hpp": "cpp",
+    ".rs": "rust",
+    ".sql": "sql",
+    ".patch": "diff",
+    ".diff": "diff",
+    ".json": "json",
+    ".toml": "toml",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+}
 
 
 class ProgressDetails(Vertical):
@@ -88,12 +139,6 @@ class ProgressDetails(Vertical):
         self.tab = "overview-tab"
         self.node_tab = "proposal-tab"
         self.pinned_session_tab = True
-        self.goal_expanded = False
-        self.record_expanded = False
-        self.spec_expanded = False
-        self.commands_expanded = False
-        self.controls_expanded = False
-        self.result_expanded = False
         self.section_states: dict[str, bool] = {}
         self.expanded_knowledge_keys: set[str] = set()
         self.expanded_shared_keys: set[str] = set()
@@ -138,24 +183,9 @@ class ProgressDetails(Vertical):
 
     def reset_node_state(self) -> None:
         """Collapse node-scoped disclosures and clear file errors when switching graph nodes."""
-        self.record_expanded = False
-        self.spec_expanded = False
-        self.commands_expanded = False
-        self.controls_expanded = False
-        self.result_expanded = False
         for key in [k for k in self.section_states if k.startswith("node:")]:
             self.section_states.pop(key, None)
         self.read_error = ""
-
-    @property
-    def members_expanded(self) -> bool:
-        """Return whether the `Cost & usage -> Members` table is expanded."""
-        return self.section_states.get("cost:by_member", False)
-
-    @members_expanded.setter
-    def members_expanded(self, value: bool) -> None:
-        """Update the unified `cost:by_member` section expansion flag."""
-        self.section_states["cost:by_member"] = bool(value)
 
     def is_section_expanded(self, section_key: str, *, default: bool = True) -> bool:
         """Return whether `section_key` is currently expanded (`default` when untouched)."""
@@ -291,7 +321,6 @@ class ProgressDetails(Vertical):
                 lang,
                 avail_width,
                 self.app.task_goal,
-                self.goal_expanded,
                 self.app.workflow_state,
                 self.app.stop_reason,
                 self.app.task_stop,
@@ -301,6 +330,7 @@ class ProgressDetails(Vertical):
                 self.app.team_snapshot.members,
                 tuple(self.app.items),
                 self.app.root_inner_sessions,
+                getattr(self.app, "inner_experiment_pulse", None),
                 baseline_sig,
                 active_chart_kind,
                 section_sig,
@@ -331,7 +361,7 @@ class ProgressDetails(Vertical):
                 tuple(usage.by_node.items()),
                 usage.unpriced_models,
                 self.app.task_budgets,
-                self.members_expanded,
+                getattr(self.app, "resource_telemetry", None),
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -455,10 +485,6 @@ class ProgressDetails(Vertical):
                 if item.exploration_id is not None
                 else None,
                 self.app.node_inner_sessions.get(item.exploration_id or "", ()),
-                self.spec_expanded,
-                self.commands_expanded,
-                self.controls_expanded,
-                self.result_expanded,
                 section_sig,
             )
             if self.pane_signatures.get(pane_id) != sig:
@@ -479,9 +505,6 @@ class ProgressDetails(Vertical):
             if item.exploration_id is not None
             else None,
             self.app.node_inner_sessions.get(item.exploration_id or "", ()),
-            self.record_expanded,
-            self.spec_expanded,
-            self.commands_expanded,
             record_cached[:2] if record_cached else None,
             section_sig,
         )
@@ -781,12 +804,6 @@ class ProgressDetails(Vertical):
         """Format an expanded message channel newest-first with localized `sender → target · time` headers."""
         cached = self.file_cache.get(path)
         raw_source = cached[2] if (cached is not None and cached[3] is not None) else ""
-        if not raw_source:
-            try:
-                if path.is_file() and path.stat().st_size <= 256 * 1024:
-                    raw_source = read_document(path, path.parent)
-            except (OSError, UnicodeError):
-                raw_source = ""
         if not raw_source.strip():
             return Text(fallback, style="dim")
         source = raw_source.lstrip("\ufeff").strip()
@@ -1006,29 +1023,7 @@ class ProgressDetails(Vertical):
             elif path.suffix.lower() in (".md", ".markdown"):
                 rendered_doc = CleanMarkdown(stripped)
             else:
-                lexer = {
-                    ".py": "python",
-                    ".j2": "jinja",
-                    ".jinja": "jinja",
-                    ".jinja2": "jinja",
-                    ".sh": "bash",
-                    ".bash": "bash",
-                    ".cu": "cpp",
-                    ".cuh": "cpp",
-                    ".cpp": "cpp",
-                    ".cc": "cpp",
-                    ".c": "c",
-                    ".h": "c",
-                    ".hpp": "cpp",
-                    ".rs": "rust",
-                    ".sql": "sql",
-                    ".patch": "diff",
-                    ".diff": "diff",
-                    ".json": "json",
-                    ".toml": "toml",
-                    ".yaml": "yaml",
-                    ".yml": "yaml",
-                }.get(path.suffix.lower(), "text")
+                lexer = SYNTAX_LEXERS_BY_SUFFIX.get(path.suffix.lower(), "text")
                 code_lines = stripped.splitlines()
                 max_preview_lines = 240
                 if len(code_lines) > max_preview_lines:
@@ -1060,10 +1055,15 @@ class ProgressDetails(Vertical):
         if self.tab == "knowledge-tab":
             await self.refresh_expanded_knowledge_files()
             return
+        for entry in self.app.shared_entries:
+            if self.is_shared_entry_expanded(entry) and entry.path not in self.file_cache:
+                await self.cache_markdown_file(entry.path, entry.root)
         selected = self.app.selected
-        if self.tab == "proposal-tab" and isinstance(selected, ExplorationItem):
+        if isinstance(selected, ExplorationItem):
             record_path = self.item_record_path(selected)
-            if record_path is not None:
+            if record_path is not None and (
+                self.tab == "proposal-tab" or record_path not in self.file_cache
+            ):
                 changed, _ = await self.cache_markdown_file(
                     record_path, self.app.pool.directory.resolve()
                 )
@@ -1123,37 +1123,6 @@ class DetailScroll(VerticalScroll):
     def on_mouse_scroll_right(self, event: events.MouseScrollRight) -> None:
         """Absorb diagonal horizontal trackpad ticks inside `#details` so `#graphs` never jitters."""
         event.stop()
-
-
-CHANNEL_MESSAGE_HEADING_RE = re.compile(
-    r"^###\s+\[([0-9]{4}-([0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2})(?::[0-9]{2})?)\]\s+`?([^`\n]+?)`?\s*->\s*`?([^`\n]+?)`?\s*$",
-    flags=re.MULTILINE,
-)
-
-SHARED_FILE_KIND_LABELS: dict[str, str] = {
-    ".md": "Doc",
-    ".markdown": "Doc",
-    ".py": "Python",
-    ".c": "C",
-    ".cc": "C++",
-    ".cpp": "C++",
-    ".cxx": "C++",
-    ".h": "C/C++",
-    ".hpp": "C++",
-    ".cu": "CUDA",
-    ".cuh": "CUDA",
-    ".rs": "Rust",
-    ".sh": "Shell",
-    ".bash": "Shell",
-    ".zsh": "Shell",
-    ".sql": "SQL",
-    ".lua": "Lua",
-    ".json": "Config",
-    ".toml": "Config",
-    ".yaml": "Config",
-    ".yml": "Config",
-    ".csv": "Data",
-}
 
 
 def format_message_endpoint(raw: str, language: str, tr: object) -> str:

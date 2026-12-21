@@ -51,7 +51,6 @@ __all__ = [
     "invalidate_agy_headless_auth",
     "is_agy_models_table_output",
     "is_agy_session_auth_error",
-    "probe_agy_account_models",
     "write_agy_auth_stamp",
 ]
 
@@ -209,6 +208,43 @@ def agy_probe_environment(environment: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+def has_fresh_agy_auth_stamp(
+    executable: Path,
+    *,
+    ttl_seconds: float = AGY_AUTH_STAMP_TTL_SECONDS,
+) -> bool:
+    """Return whether `agy_headless_auth.json` has a verified `status == 'ok'` within `ttl_seconds`."""
+    state = read_agy_auth_state()
+    entry = state.get(agy_auth_key(executable))
+    if not isinstance(entry, dict) or entry.get("status") != "ok":
+        return False
+    verified_at = entry.get("verified_at")
+    if not isinstance(verified_at, (int, float)):
+        return False
+    age = time.time() - float(verified_at)
+    return 0.0 <= age <= ttl_seconds
+
+
+def has_unauthenticated_agy_auth_stamp(executable: Path) -> bool:
+    """Return whether `agy_headless_auth.json` currently records `executable` as unauthenticated."""
+    entry = read_agy_auth_state().get(agy_auth_key(executable))
+    return isinstance(entry, dict) and entry.get("status") == "unauthenticated"
+
+
+def write_agy_auth_stamp(executable: Path, *, status: str) -> None:
+    """Persist `status` (`'ok'` or `'unauthenticated'`) for `executable` in `agy_headless_auth.json`."""
+    state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
+    state = read_agy_auth_state()
+    now = time.time()
+    state[agy_auth_key(executable)] = (
+        {"status": "ok", "verified_at": now}
+        if status == "ok"
+        else {"status": status, "checked_at": now}
+    )
+    with suppress(OSError):
+        write_private_text(state_file, json.dumps(state, separators=(",", ":")) + "\n")
+
+
 async def probe_agy_account_status(
     executable: Path,
     environment: Mapping[str, str],
@@ -225,14 +261,6 @@ async def probe_agy_account_status(
     except OSError:
         return "unauthenticated"
     return "ok" if is_agy_models_table_output(returncode, stdout, stderr) else "unauthenticated"
-
-
-async def probe_agy_account_models(
-    executable: Path,
-    environment: Mapping[str, str],
-) -> bool:
-    """Run `agy models` non-interactively (zero browser popups) and return whether signed in."""
-    return await probe_agy_account_status(executable, environment) == "ok"
 
 
 @asynccontextmanager
@@ -308,43 +336,6 @@ async def sleep_until_next_poll(
         if remaining <= 0:
             return
         await asyncio.sleep(min(0.25, remaining))
-
-
-def has_fresh_agy_auth_stamp(
-    executable: Path,
-    *,
-    ttl_seconds: float = AGY_AUTH_STAMP_TTL_SECONDS,
-) -> bool:
-    """Return whether `agy_headless_auth.json` has a verified `status == 'ok'` within `ttl_seconds`."""
-    state = read_agy_auth_state()
-    entry = state.get(agy_auth_key(executable))
-    if not isinstance(entry, dict) or entry.get("status") != "ok":
-        return False
-    verified_at = entry.get("verified_at")
-    if not isinstance(verified_at, (int, float)):
-        return False
-    age = time.time() - float(verified_at)
-    return 0.0 <= age <= ttl_seconds
-
-
-def has_unauthenticated_agy_auth_stamp(executable: Path) -> bool:
-    """Return whether `agy_headless_auth.json` currently records `executable` as unauthenticated."""
-    entry = read_agy_auth_state().get(agy_auth_key(executable))
-    return isinstance(entry, dict) and entry.get("status") == "unauthenticated"
-
-
-def write_agy_auth_stamp(executable: Path, *, status: str) -> None:
-    """Persist `status` (`'ok'` or `'unauthenticated'`) for `executable` in `agy_headless_auth.json`."""
-    state_file = user_state_dir() / AGY_HEADLESS_AUTH_STATE_FILENAME
-    state = read_agy_auth_state()
-    now = time.time()
-    state[agy_auth_key(executable)] = (
-        {"status": "ok", "verified_at": now}
-        if status == "ok"
-        else {"status": status, "checked_at": now}
-    )
-    with suppress(OSError):
-        write_private_text(state_file, json.dumps(state, separators=(",", ":")) + "\n")
 
 
 def read_agy_auth_state() -> dict[str, object]:

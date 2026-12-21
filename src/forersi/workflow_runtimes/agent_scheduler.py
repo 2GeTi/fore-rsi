@@ -4,22 +4,40 @@
 """Role, backend harness, model, and reasoning-effort slot scheduler for workflow agents."""
 
 import asyncio
+import time
 from collections import Counter, deque
 from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Literal
 
+from loguru import logger
 from pydantic import BaseModel, Field, NonNegativeInt
 
 from forersi.agent_runtimes import canonical_harness_name, find_saved_member_harnesses
+from forersi.agent_runtimes.account_profiles import (
+    ISOLATED_PROFILE_HARNESSES,
+    SIGNED_OUT_PROFILE_ID,
+    activate_account_profile,
+    active_account_profile_id,
+    clear_profile_quota_exhaustion,
+    extract_quota_reset_hint,
+    extract_quota_reset_timestamp,
+    inspect_local_harness_account,
+    is_profile_model_exhausted,
+    list_account_profiles,
+    models_match_quota_key,
+    profile_exhausted_models,
+    record_profile_quota_exhausted,
+    select_healthy_backup_profile,
+)
+from forersi.agent_runtimes.quota_monitor import query_depleted_profile_reset_at
 from forersi.config import AgentConfig, AgentHarness, CanonicalHarness, ReasoningEffort
-from forersi.workflow_runtimes.base_agent import (
+from forersi.workflow_runtimes.base_agent import AgentState, BaseAgent
+from forersi.workflow_runtimes.turn_errors import (
     TURN_RUNTIME_EXCEPTIONS,
     AgentQuotaExhaustedError,
-    AgentState,
     AgentTurnError,
-    BaseAgent,
     classify_turn_error,
 )
 from forersi.workflow_runtimes.types import RequiredText
@@ -30,9 +48,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AgentAllocation",
-    "AgentCreationRequest",
     "AgentScheduler",
-    "ModelSettings",
     "Quota",
     "Slot",
     "infer_model_family",
@@ -126,6 +142,7 @@ class AgentScheduler:
         self.context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS
         self.auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT
         self.exhausted_models: set[tuple[CanonicalHarness, str | None]] = set()
+        self.quota_tracked_pairs: set[tuple[CanonicalHarness, str | None]] = set()
         self.exhausted_reasons: dict[tuple[CanonicalHarness, str | None], str] = {}
         self.exhausted_harnesses: dict[CanonicalHarness, str] = {}
         self.quota_changed = asyncio.Event()
@@ -346,18 +363,6 @@ class AgentScheduler:
 
         return agent
 
-    async def park_agent(self, agent: BaseAgent) -> bool:
-        """Move `agent` from `active_agents` to `dormant_agents`, freeing its quota slot without closing its pane."""
-        async with self.scheduler_condition:
-            slot = self.active_agents.pop(agent, None)
-            if slot is None:
-                return False
-            self.dormant_agents[agent] = slot
-            self.scheduler_condition.notify_all()
-            if self.on_capacity_change is not None:
-                self.on_capacity_change()
-            return True
-
     async def reactivate_agent(
         self,
         agent: BaseAgent,
@@ -496,6 +501,7 @@ class AgentScheduler:
                 if pair in refreshed_models or pair not in configured_models
             }
             self.exhausted_models -= stale_models
+            self.quota_tracked_pairs -= stale_models
             for rh, rm in stale_models:
                 self.exhausted_reasons.pop((rh, rm), None)
             for rh in list(self.exhausted_harnesses):
@@ -560,25 +566,65 @@ class AgentScheduler:
             if self.on_capacity_change is not None:
                 self.on_capacity_change()
 
-    def companion_role_quota(self, role_name: str) -> Quota:
-        """Return healthy total quota configured for attached sidecar role `role_name`."""
-        total = 0
-        for alloc in self.companion_allocations.get(role_name, ()):
-            norm_harness = (
-                canonical_harness_name(alloc.harness)
-                if alloc.harness is not None
-                else self.default_harness
+    def notify_quota_state_changed(self, *, quota_mutated: bool = True) -> None:
+        """Pulse `quota_changed`, wake `scheduler_condition` waiters, and fire `on_capacity_change`."""
+        if quota_mutated:
+            self.quota_changed.set()
+            self.quota_changed = asyncio.Event()
+        self.scheduler_condition.notify_all()
+        if self.on_capacity_change is not None:
+            self.on_capacity_change()
+
+    def record_turn_quota_healthy(
+        self,
+        agent: BaseAgent,
+        *,
+        turn_started_at: float | None = None,
+        profile_id: str | None = None,
+    ) -> None:
+        """Clear pre-turn quota exhaustion on `agent`'s launched profile without erasing newer blocks."""
+        runtime = agent.agent_runtime
+        agent_config = runtime.agent_config
+        harness = canonical_harness_name(agent_config.harness)
+        if harness not in ISOLATED_PROFILE_HARNESSES:
+            resolved_profile = "default"
+        elif profile_id:
+            resolved_profile = profile_id
+        elif runtime.launched_profile_stamp is not None:
+            resolved_profile = runtime.launched_profile_stamp[0]
+        else:
+            resolved_profile = active_account_profile_id(harness)
+        if resolved_profile != SIGNED_OUT_PROFILE_ID:
+            clear_profile_quota_exhaustion(
+                harness,
+                resolved_profile,
+                model=agent_config.model,
+                max_exhausted_at=turn_started_at,
             )
-            if self.is_pair_exhausted(norm_harness, alloc.model):
-                continue
-            if alloc.quota == "unlimited":
-                return "unlimited"
-            total += max(0, int(alloc.quota))
-        return total
 
     def is_pair_exhausted(self, harness: CanonicalHarness, model: str | None) -> bool:
-        """Return whether `harness` as a whole or `(harness, model)` is depleted."""
-        return harness in self.exhausted_harnesses or (harness, model) in self.exhausted_models
+        """Return whether `harness` as a whole or `(harness, model)` across active/saved accounts is depleted."""
+        if harness in self.exhausted_harnesses:
+            return True
+        pair = (harness, model)
+        if pair not in self.exhausted_models:
+            return False
+        if pair in self.quota_tracked_pairs:
+            active_id = (
+                active_account_profile_id(harness)
+                if harness in ISOLATED_PROFILE_HARNESSES
+                else "default"
+            )
+            if (
+                active_id != SIGNED_OUT_PROFILE_ID
+                and not is_profile_model_exhausted(harness, active_id, model)
+                and inspect_local_harness_account(harness, profile_id=active_id).signed_in
+            ):
+                self.exhausted_models.discard(pair)
+                self.quota_tracked_pairs.discard(pair)
+                self.exhausted_reasons.pop(pair, None)
+                return False
+        return True
 
     def transfer_depleted_role_quotas(self) -> bool:
         """Shift nonzero non-entry role quotas off any depleted `(harness, model)` onto healthy slots."""
@@ -621,11 +667,7 @@ class AgentScheduler:
             self.exhausted_harnesses[norm_harness] = reason
             quotas_mutated = self.transfer_depleted_role_quotas()
             if newly_exhausted or quotas_mutated:
-                self.quota_changed.set()
-                self.quota_changed = asyncio.Event()
-                self.scheduler_condition.notify_all()
-                if self.on_capacity_change is not None:
-                    self.on_capacity_change()
+                self.notify_quota_state_changed()
             return all(
                 self.has_healthy_role_quota(role)
                 for role, rq in self.quotas.items()
@@ -638,34 +680,124 @@ class AgentScheduler:
         *,
         reason: str | None = None,
     ) -> bool:
-        """Mark `agent`'s `(harness, model)` depleted and shift its role quotas to healthy models.
+        """Rotate `agent`'s harness onto a healthy saved profile first, or shift role slots to fallback models.
 
-        Transfers nonzero quotas from the exhausted `(harness, model)` onto the first remaining
-        non-exhausted `ModelSettings` configured on each non-entry role (preferring active
-        `quota > 0` slots ahead of `quota == 0` standby fallback allocations) so total working
-        agent concurrency stays intact. Returns `True` if `agent`'s role retains at least one
-        non-exhausted model with nonzero capacity, or `False` when no healthy fallback exists.
+        Rotation and failover flow:
+            resolve `(harness, current_profile_id, model)`
+              --> parse deterministic `resets_at` from `reason`; if absent, actively query
+                  `quota_monitor` (`query_depleted_profile_reset_at`) before switching
+              --> record `(harness, current_profile_id, model, resets_at)` in `quota_state.json`
+              --> healthy backup profile available on `harness`?
+                  +-- Yes --> `activate_account_profile(harness, backup.profile_id)` (same model & conversation)
+                  +-- No  --> mark `(harness, model)` exhausted & `transfer_depleted_role_quotas`
         """
+        slot = self.active_agents.get(agent)
+        if slot is not None:
+            exhausted_harness, exhausted_model = slot[1][0], slot[1][1]
+        else:
+            cfg = agent.agent_runtime.agent_config
+            exhausted_harness, exhausted_model = canonical_harness_name(cfg.harness), cfg.model
+        exhausted_pair = (exhausted_harness, exhausted_model)
+        raw_reason = (reason or "").strip()
+        now = time.time()
+        deterministic_reset = extract_quota_reset_timestamp(raw_reason, now=now)
+        launched_stamp = agent.agent_runtime.launched_profile_stamp
+        if exhausted_harness in ISOLATED_PROFILE_HARNESSES:
+            current_profile_id = (
+                launched_stamp[0]
+                if (
+                    launched_stamp is not None
+                    and launched_stamp[0]
+                    and launched_stamp[0] != SIGNED_OUT_PROFILE_ID
+                )
+                else active_account_profile_id(exhausted_harness)
+            )
+        else:
+            current_profile_id = "default"
+        if deterministic_reset is None and current_profile_id != SIGNED_OUT_PROFILE_ID:
+            deterministic_reset = next(
+                (
+                    recorded_reset
+                    for recorded_key, recorded_reset in profile_exhausted_models(
+                        exhausted_harness, current_profile_id, now=now
+                    )
+                    if recorded_reset is not None
+                    and models_match_quota_key(exhausted_model, recorded_key)
+                ),
+                None,
+            )
+        if deterministic_reset is None and current_profile_id != SIGNED_OUT_PROFILE_ID:
+            deterministic_reset = await query_depleted_profile_reset_at(
+                agent.agent_runtime.workflow_directory,
+                exhausted_harness,
+                current_profile_id,
+                model=exhausted_model,
+            )
+
         async with self.scheduler_condition:
-            slot = self.active_agents.get(agent)
-            if slot is not None:
-                exhausted_pair = (slot[1][0], slot[1][1])
-            else:
-                cfg = agent.agent_runtime.agent_config
-                exhausted_pair = (canonical_harness_name(cfg.harness), cfg.model)
+            now = time.time()
+            if current_profile_id != SIGNED_OUT_PROFILE_ID:
+                record_profile_quota_exhausted(
+                    exhausted_harness,
+                    current_profile_id,
+                    model=exhausted_model,
+                    reason=raw_reason,
+                    resets_at=deterministic_reset,
+                    now=now,
+                )
+            if (
+                exhausted_harness in ISOLATED_PROFILE_HARNESSES
+                and current_profile_id != SIGNED_OUT_PROFILE_ID
+            ):
+                live_active = active_account_profile_id(exhausted_harness)
+                if (
+                    live_active != current_profile_id
+                    and live_active != SIGNED_OUT_PROFILE_ID
+                    and any(
+                        p.profile_id == live_active
+                        and not any(
+                            models_match_quota_key(exhausted_model, key)
+                            for key, _ in p.exhausted_models
+                        )
+                        for p in list_account_profiles(exhausted_harness, now=now)
+                    )
+                ):
+                    self.exhausted_models.discard(exhausted_pair)
+                    self.quota_tracked_pairs.discard(exhausted_pair)
+                    agent.agent_runtime.sync_profile_reload_if_needed()
+                    self.notify_quota_state_changed()
+                    return self.has_healthy_role_quota(type(agent))
+                backup = select_healthy_backup_profile(
+                    exhausted_harness,
+                    current_profile_id=current_profile_id,
+                    model=exhausted_model,
+                    now=now,
+                )
+                if backup is not None and activate_account_profile(
+                    exhausted_harness, backup.profile_id
+                ):
+                    self.exhausted_models.discard(exhausted_pair)
+                    self.quota_tracked_pairs.discard(exhausted_pair)
+                    if raw_reason:
+                        self.exhausted_reasons[exhausted_pair] = raw_reason
+                    logger.info(
+                        "Rotated {} account from {} to {} after quota exhaustion on {}",
+                        exhausted_harness,
+                        current_profile_id,
+                        backup.profile_id,
+                        exhausted_model or exhausted_harness,
+                    )
+                    self.notify_quota_state_changed()
+                    return self.has_healthy_role_quota(type(agent))
 
             newly_exhausted = exhausted_pair not in self.exhausted_models
             self.exhausted_models.add(exhausted_pair)
-            if reason:
-                self.exhausted_reasons[exhausted_pair] = reason
+            if current_profile_id != SIGNED_OUT_PROFILE_ID:
+                self.quota_tracked_pairs.add(exhausted_pair)
+            if raw_reason:
+                self.exhausted_reasons[exhausted_pair] = raw_reason
             quotas_mutated = self.transfer_depleted_role_quotas()
-
-            if newly_exhausted or quotas_mutated:
-                self.quota_changed.set()
-                self.quota_changed = asyncio.Event()
-            self.scheduler_condition.notify_all()
-            if self.on_capacity_change is not None:
-                self.on_capacity_change()
+            self.notify_quota_state_changed(quota_mutated=(newly_exhausted or quotas_mutated))
             return self.has_healthy_role_quota(type(agent))
 
     async def sync_exhaustion_from(
@@ -682,12 +814,16 @@ class AgentScheduler:
         Returns True when any exhaustion set, reason, or role quota changed.
         """
         src_models = set(source.exhausted_models)
+        src_tracked = set(source.quota_tracked_pairs)
         src_harnesses = dict(source.exhausted_harnesses)
         src_reasons = dict(source.exhausted_reasons)
         if extra_agent is not None:
             cfg = extra_agent.agent_runtime.agent_config
             extra_pair = (canonical_harness_name(cfg.harness), cfg.model)
-            src_models.add(extra_pair)
+            if source.is_pair_exhausted(extra_pair[0], extra_pair[1]):
+                src_models.add(extra_pair)
+                if extra_pair in source.quota_tracked_pairs:
+                    src_tracked.add(extra_pair)
             if extra_reason and extra_reason.strip():
                 src_reasons[extra_pair] = extra_reason.strip()
         if not src_models and not src_harnesses and not src_reasons:
@@ -697,6 +833,7 @@ class AgentScheduler:
             prior_models = set(self.exhausted_models)
             prior_harnesses = dict(self.exhausted_harnesses)
             prior_reasons = dict(self.exhausted_reasons)
+            self.quota_tracked_pairs.update(src_tracked)
             self.exhausted_models.update(src_models)
             self.exhausted_harnesses.update(src_harnesses)
             self.exhausted_reasons.update(src_reasons)
@@ -708,33 +845,15 @@ class AgentScheduler:
                 or quotas_mutated
             )
             if changed:
-                self.quota_changed.set()
-                self.quota_changed = asyncio.Event()
-            self.scheduler_condition.notify_all()
-            if changed and self.on_capacity_change is not None:
-                self.on_capacity_change()
+                self.notify_quota_state_changed()
+            else:
+                self.scheduler_condition.notify_all()
             return changed
-
-    def latest_quota_exhaustion_detail(self) -> str:
-        """Return the latest recorded quota exhaustion detail (including `Resets in ...` when present)."""
-        for detail in reversed(list(self.exhausted_reasons.values())):
-            if detail.strip():
-                return detail.strip()
-        for detail in reversed(list(self.exhausted_harnesses.values())):
-            if detail.strip():
-                return detail.strip()
-        return ""
 
     def quota_notices_snapshot(self) -> list[dict[str, object]]:
         """Summarize partial or full harness/model quota depletion and active failover targets."""
         if not self.exhausted_harnesses and not self.exhausted_models:
             return []
-        import re
-
-        reset_re = re.compile(
-            r"resets?\s+in\s+([0-9a-zA-Z\s.:]+?)(?:[.)]|$)",
-            flags=re.IGNORECASE,
-        )
         healthy_active: list[str] = []
         seen_healthy: set[str] = set()
         for role, rq in self.quotas.items():
@@ -769,8 +888,8 @@ class AgentScheduler:
             ]
             reset_hint: str | None = None
             for r_txt in reasons:
-                if (m_res := reset_re.search(r_txt)) is not None:
-                    reset_hint = m_res.group(1).strip()
+                if (parsed_hint := extract_quota_reset_hint(r_txt)) is not None:
+                    reset_hint = parsed_hint
                     break
             notices.append(
                 {
@@ -795,48 +914,6 @@ class AgentScheduler:
             and (limit == "unlimited" or limit > 0)
             for settings, limit in self.quotas.get(role, {}).items()
         )
-
-    def can_keep_slot_agent(
-        self,
-        agent: BaseAgent,
-        *,
-        allow_over_quota: bool = False,
-    ) -> bool:
-        """Return whether `agent` (active or dormant) can keep its warm conversation without replacement.
-
-        Preserves warm conversations across dormant wakeups and quota downscales unless `agent` is
-        `FAILED`/closed, its `(harness, model)` is exhausted, or (when `not allow_over_quota`) its
-        `ModelSettings` exceeds its configured limit while an alternative healthy `ModelSettings`
-        on the same role currently has free quota capacity to replace it.
-        """
-        if agent.state == AgentState.FAILED or agent.agent_runtime.closed:
-            return False
-        slot = self.active_agents.get(agent) or self.dormant_agents.get(agent)
-        if slot is None:
-            return False
-        role, settings = slot
-        if self.is_pair_exhausted(settings[0], settings[1]):
-            return False
-        if not self.has_healthy_role_quota(role):
-            return False
-        if allow_over_quota:
-            return True
-        role_quotas = self.quotas.get(role, {})
-        limit = role_quotas.get(settings, 0)
-        if limit == "unlimited":
-            return True
-        occupied = Counter(self.active_agents.values())
-        cur = occupied[slot]
-        fits_own_slot = cur <= limit if agent in self.active_agents else cur < limit
-        if fits_own_slot:
-            return True
-        has_free_alternative = any(
-            other_settings != settings
-            and not self.is_pair_exhausted(other_settings[0], other_settings[1])
-            and (other_limit == "unlimited" or occupied[role, other_settings] < other_limit)
-            for other_settings, other_limit in role_quotas.items()
-        )
-        return not has_free_alternative
 
     def has_healthy_quota(self, roles: Sequence[type[BaseAgent]]) -> bool:
         """Return whether every role in `roles` retains non-exhausted nonzero quota."""
@@ -920,47 +997,6 @@ class AgentScheduler:
             if excess > most_released:
                 retiring, most_released = group, excess
         return retiring
-
-    def select_agent_to_retire[AgentT: BaseAgent](
-        self,
-        idle_agents: Sequence[AgentT],
-        *,
-        capacity: int | None = None,
-    ) -> AgentT | None:
-        """Choose one idle member from a shared-workgroup pool when failed, over quota, or above `capacity`."""
-        occupied = Counter(self.active_agents.values())
-        over_quota: set[Slot] = set()
-        for slot, count in occupied.items():
-            role, settings = slot
-            limit: Quota = (
-                0
-                if self.is_pair_exhausted(settings[0], settings[1])
-                else self.quotas.get(role, {}).get(settings, 0)
-            )
-            if limit != "unlimited" and count > limit:
-                over_quota.add(slot)
-
-        for member in reversed(idle_agents):
-            if member.state == AgentState.FAILED:
-                return member
-        for member in reversed(idle_agents):
-            slot = self.active_agents.get(member)
-            if slot is None or slot in over_quota:
-                return member
-        if capacity is not None and len(idle_agents) > capacity:
-
-            def retire_score(candidate: AgentT) -> tuple[float, int]:
-                slot = self.active_agents.get(candidate)
-                if slot is None:
-                    return (float("inf"), 0)
-                role, settings = slot
-                count = occupied[slot]
-                limit = self.quotas.get(role, {}).get(settings, 1)
-                ratio = float(count) if limit == "unlimited" else (count / max(1, int(limit)))
-                return (ratio, count)
-
-            return max(reversed(idle_agents), key=retire_score)
-        return None
 
     def select_next_agent_to_start(self) -> tuple[AgentCreationRequest, ModelSettings] | None:
         """Return the earliest waiting request whose role/harness/model/effort slot has capacity.

@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Capture Multi-Step Speculative Cycles on Device by Reusing Single-Row Draft Graphs Across Ragged Batches
 
-Multi-step speculative decoding loses substantial low-batch speedup when every draft step synchronizes with the CPU or forces concurrent requests with different confidence levels to draft the same fixed depth. Full-task multi-concurrency evaluations and in-graph kernel benchmarks show that capturing the entire draft-verify-commit cycle on device with in-register confidence gating—and staging continuing high-confidence rows into a single-row static buffer so ragged batches reuse `B=1` draft subgraphs—improves both concurrent throughput and single-stream tail interactivity with negligible VRAM overhead.
+Multi-step speculative decoding loses substantial low-batch speedup when every draft step synchronizes with the CPU or forces concurrent requests with different confidence levels to draft the same fixed depth. Full-task multi-concurrency evaluations and in-graph kernel benchmarks show that capturing the entire draft-verify-commit cycle on device with in-register confidence gating (and staging continuing high-confidence rows into a single-row static buffer so ragged batches reuse `B=1` draft subgraphs) improves both concurrent throughput and single-stream tail interactivity with negligible VRAM overhead.
 
 ## Motivation
 

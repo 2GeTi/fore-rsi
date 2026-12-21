@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-from pathlib import Path
 import os
 import re
 import shutil
@@ -16,24 +15,35 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from urllib.error import URLError
 import urllib.request
 import zipfile
+from pathlib import Path
+from urllib.error import URLError
 
 
 def main() -> None:
     """Print the compiler and Zig global-cache paths for the Cargo build script."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True, help="Cargo host triple")
-    parser.add_argument("--version", required=True, help="Compiler version selected by the build script")
-    parser.add_argument("--vendor-dir", required=True, type=Path, help="Vendored libghostty-vt directory")
-    parser.add_argument("--zig", type=Path, help="Use an existing compiler instead of the cached one")
+    parser.add_argument(
+        "--version", required=True, help="Compiler version selected by the build script"
+    )
+    parser.add_argument(
+        "--vendor-dir", required=True, type=Path, help="Vendored libghostty-vt directory"
+    )
+    parser.add_argument(
+        "--zig", type=Path, help="Use an existing compiler instead of the cached one"
+    )
     args = parser.parse_args()
 
     architecture, system = host_platform(args.host)
     directory = f"zig-{architecture}-{system}-{args.version}"
     destination = cache_directory() / directory
-    executable = args.zig or destination / ("zig.exe" if system == "windows" else "zig")
+    resolved_arg_zig: Path | None = None
+    if args.zig is not None:
+        found_zig = shutil.which(str(args.zig)) if not args.zig.is_file() else str(args.zig)
+        resolved_arg_zig = Path(found_zig).absolute() if found_zig else args.zig
+    executable = resolved_arg_zig or destination / ("zig.exe" if system == "windows" else "zig")
     if args.zig is None and not executable.is_file():
         archive_suffix = "zip" if system == "windows" else "tar.xz"
         url = f"https://ziglang.org/download/{args.version}/{directory}.{archive_suffix}"
@@ -83,7 +93,10 @@ def download_file(url: str, destination: Path) -> None:
                 url,
                 headers={"User-Agent": "ForeRSI terminal dependency bootstrap"},
             )
-            with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as output:
+            with (
+                urllib.request.urlopen(request, timeout=120) as response,
+                temporary.open("wb") as output,
+            ):
                 shutil.copyfileobj(response, output)
             temporary.replace(destination)
             return
@@ -113,7 +126,9 @@ def install_compiler(url: str, destination: Path) -> None:
                     with tarfile.open(archive, "r:xz") as handle:
                         for member in handle.getmembers():
                             target = (extracted / member.name).resolve()
-                            if not (member.isfile() or member.isdir()) or not target.is_relative_to(extracted):
+                            if not (member.isfile() or member.isdir()) or not target.is_relative_to(
+                                extracted
+                            ):
                                 raise ValueError(f"Unsupported path in Zig archive: {member.name}")
                         handle.extractall(extracted)
                 installation = extracted / destination.name
@@ -123,14 +138,19 @@ def install_compiler(url: str, destination: Path) -> None:
                 try:
                     installation.rename(destination)
                 except OSError as error:
-                    if error.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not (destination / executable.name).is_file():
+                    if (
+                        error.errno not in {errno.EEXIST, errno.ENOTEMPTY}
+                        or not (destination / executable.name).is_file()
+                    ):
                         raise
                 return
         except (OSError, EOFError, tarfile.TarError, URLError, ValueError) as error:
             last_error = error
             if attempt == 2:
                 raise
-            print(f"Zig extraction attempt {attempt + 1} failed; retrying: {error}", file=sys.stderr)
+            print(
+                f"Zig extraction attempt {attempt + 1} failed; retrying: {error}", file=sys.stderr
+            )
     raise RuntimeError(f"Zig installation failed: {last_error}")
 
 
@@ -140,18 +160,23 @@ def archive_url(url: str) -> tuple[str, str]:
         repository, commit = url[len("git+https://github.com/") :].rsplit("#", 1)
         repository = repository.removesuffix(".git")
         name = repository.rsplit("/", 1)[-1]
-        return f"https://codeload.github.com/{repository}/tar.gz/{commit}", f"{name}-{commit}.tar.gz"
+        return (
+            f"https://codeload.github.com/{repository}/tar.gz/{commit}",
+            f"{name}-{commit}.tar.gz",
+        )
     return url, url.rsplit("/", 1)[-1].split("?", 1)[0]
 
 
 def dependency_urls(vendor_dir: Path) -> list[str]:
     """Collect URLs from the top-level and already materialized nested packages."""
     manifests = sorted(vendor_dir.rglob("build.zig.zon"))
-    return sorted({
-        url
-        for manifest in manifests
-        for url in re.findall(r'(?m)^(?!\s*//)\s*\.url\s*=\s*"([^"]+)"', manifest.read_text())
-    })
+    return sorted(
+        {
+            url
+            for manifest in manifests
+            for url in re.findall(r'(?m)^(?!\s*//)\s*\.url\s*=\s*"([^"]+)"', manifest.read_text())
+        }
+    )
 
 
 def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> None:
@@ -167,7 +192,11 @@ def prepare_dependencies(zig: Path, vendor_dir: Path, global_cache: Path) -> Non
         urls = dependency_urls(vendor_dir)
         pending = [url for url in urls if url not in processed]
         if not pending:
-            manifest.write_text("\n".join(urls) + "\n")
+            expected_manifest = "\n".join(urls) + "\n"
+            if not manifest.is_file() or manifest.read_text(encoding="utf-8") != expected_manifest:
+                temp_manifest = manifest.with_name(f".{manifest.name}.{os.getpid()}.tmp")
+                temp_manifest.write_text(expected_manifest, encoding="utf-8")
+                temp_manifest.replace(manifest)
             return
         for url in pending:
             download, filename = archive_url(url)

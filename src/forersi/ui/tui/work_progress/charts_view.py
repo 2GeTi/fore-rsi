@@ -28,6 +28,7 @@ from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
 from textual import events
+from textual.css.query import NoMatches, WrongType
 from textual.geometry import Region
 from textual.widgets import Static
 
@@ -190,7 +191,11 @@ class ProgressChartsView(Static):
                 None,
             )
         if getattr(app, "is_root_view", True):
-            pulse = read_inner_experiment_pulse(app.session_directory)
+            pulse = (
+                app.inner_experiment_pulse
+                if getattr(app, "inner_experiment_pulse_polled", False)
+                else read_inner_experiment_pulse(app.session_directory)
+            )
             if pulse is not None and any(
                 pulse.baselines.get(key) is not None
                 or any(obs.measurement.value is not None for obs in observations)
@@ -272,16 +277,15 @@ class ProgressChartsView(Static):
         base_item = next((item for item in items_list if item.exploration_id == BASELINE_ID), None)
         landmarks = read_reference_landmarks(source_dir)
         matched_refs = tuple(
-            (lbl, val)
-            for ref_cond, ref_metric, lbl, val in landmarks
-            if ref_cond == condition and ref_metric == metric
+            (lm.label, lm.value)
+            for lm in landmarks
+            if lm.condition == condition and lm.metric == metric
         )
         return build_chart_session_meta(
             condition=condition,
             metric=metric,
             unit=resolved_unit,
             is_zh=app.language == "zh",
-            is_evolving=app.show_live_progress,
             items=items_list,
             usage=None if delegated_inner else app.usage_summary,
             baseline_name=base_item.name if base_item is not None else "",
@@ -626,7 +630,7 @@ class ProgressChartsView(Static):
         current_region = self.region
         if current_region.width > 0 and current_region.height > 0:
             return current_region
-        with suppress(Exception):
+        with suppress(NoMatches, WrongType):
             graphs_content = self.progress_app.query_one("#graphs").content_region
             if graphs_content.width > 0 and graphs_content.height > 0:
                 return graphs_content
@@ -648,7 +652,7 @@ class ProgressChartsView(Static):
         origin_y = clip_rect.y
         clip_left, clip_top = clip_rect.x, clip_rect.y
         clip_right, clip_bottom = clip_rect.right, clip_rect.bottom
-        with suppress(Exception):
+        with suppress(NoMatches, WrongType):
             graphs_rect = app.query_one("#graphs").region
             if graphs_rect.width > 0 and graphs_rect.height > 0:
                 clip_left = max(clip_left, graphs_rect.x)
@@ -845,7 +849,7 @@ class ProgressChartsView(Static):
                 ),
                 None,
             )
-            scale = build_chart_scale(direction, observations, baseline, meta)
+            scale = build_chart_scale(direction, baseline, meta)
             stops = select_milestone_chain(
                 observations,
                 baseline,

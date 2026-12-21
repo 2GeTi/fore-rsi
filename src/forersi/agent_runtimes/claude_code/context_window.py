@@ -8,6 +8,10 @@ import os
 from pathlib import Path
 from typing import Any
 
+from forersi.agent_runtimes.account_profiles import (
+    CLAUDE_SECRET_ENV_KEYS,
+    default_harness_config_dir,
+)
 from forersi.agent_runtimes.context_window import (
     infer_model_context_capacity,
     normalize_model_slug,
@@ -22,11 +26,14 @@ __all__ = [
     "is_recognized_claude_model",
     "load_claude_context_settings",
     "resolve_claude_context_capacity",
+    "resolve_claude_effective_compact_tokens",
     "resolve_claude_launch_context",
+    "same_claude_model_family",
     "upgrade_claude_1m_variant",
 ]
 
 CLAUDE_ALIASES = frozenset({"default", "best", "fable", "sonnet", "opus", "haiku", "opusplan"})
+CLAUDE_META_ALIASES = frozenset({"default", "best", "opusplan"})
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 SUBSCRIPTION_OPUS_1M_ORGS = frozenset(
     {"claude_max", "claude_ultra", "claude_team", "claude_enterprise"}
@@ -140,10 +147,16 @@ def load_claude_context_settings(
                 if isinstance(key, str) and value is not None:
                     effective_env[key] = str(value)
         merged_settings.update(data)
-    effective_env.update(os.environ)
+    is_default = profile.expanduser().resolve() == default_harness_config_dir("claude").resolve()
+    for key, value in os.environ.items():
+        if is_default or key not in CLAUDE_SECRET_ENV_KEYS:
+            effective_env[key] = value
 
     oauth_account: dict[str, Any] = {}
-    for state_file in (profile / ".claude.json", Path.home() / ".claude.json"):
+    state_candidates: tuple[Path, ...] = (profile / ".claude.json",)
+    if is_default:
+        state_candidates = (profile / ".claude.json", Path.home() / ".claude.json")
+    for state_file in state_candidates:
         if not state_file.is_file():
             continue
         try:
@@ -173,21 +186,10 @@ def upgrade_claude_1m_variant(
     if effective_env.get("CLAUDE_CODE_DISABLE_1M_CONTEXT", "").strip().lower() in TRUTHY_VALUES:
         return stripped
 
-    full_1m_access = bool(
-        effective_env.get("ANTHROPIC_API_KEY")
-        or effective_env.get("ANTHROPIC_AUTH_TOKEN")
-        or effective_env.get("ANTHROPIC_BASE_URL")
-        or effective_env.get("CLAUDE_CODE_USE_BEDROCK", "").strip().lower() in TRUTHY_VALUES
-        or effective_env.get("CLAUDE_CODE_USE_VERTEX", "").strip().lower() in TRUTHY_VALUES
-        or effective_env.get("CLAUDE_CODE_USE_FOUNDRY", "").strip().lower() in TRUTHY_VALUES
-        or oauth_account.get("hasExtraUsageEnabled") is True
-        or oauth_account.get("organizationType") == "anthropic_api"
-    )
-    opus_4_6_included = full_1m_access or (
-        oauth_account.get("organizationType") in SUBSCRIPTION_OPUS_1M_ORGS
-    )
-
-    if lowered in {"opus", "sonnet"}:
+    full_1m_access, opus_4_6_included = claude_1m_entitlements(effective_env, oauth_account)
+    if lowered == "opus":
+        return f"{stripped}[1m]" if opus_4_6_included else stripped
+    if lowered == "sonnet":
         return f"{stripped}[1m]" if full_1m_access else stripped
     slug = normalize_model_slug(stripped)
     if slug == "claude-opus-4-6" and opus_4_6_included:
@@ -204,6 +206,8 @@ def resolve_claude_context_capacity(model: str | None) -> int | None:
     lowered = model.strip().lower()
     if "[1m]" in lowered:
         return 1_000_000
+    if lowered in {"opus", "sonnet", "haiku"}:
+        return 200_000
     if normalize_model_slug(lowered) in {
         "claude-opus-4-6",
         "claude-sonnet-4-6",
@@ -221,25 +225,162 @@ def is_recognized_claude_model(model: str) -> bool:
     return normalize_model_slug(lowered).startswith("claude-")
 
 
+def same_claude_model_family(model_a: str, model_b: str) -> bool:
+    """Return whether two Claude model identifiers or aliases refer to the same model family."""
+    base_a = model_a.strip().lower().removesuffix("[1m]").strip()
+    base_b = model_b.strip().lower().removesuffix("[1m]").strip()
+    if not base_a or not base_b:
+        return False
+    slug_a, slug_b = normalize_model_slug(base_a), normalize_model_slug(base_b)
+    if slug_a == slug_b:
+        return True
+    return any(
+        (base_a == alias and f"-{alias}-" in f"-{slug_b}-")
+        or (base_b == alias and f"-{alias}-" in f"-{slug_a}-")
+        for alias in ("opus", "sonnet", "haiku")
+    )
+
+
+def resolve_claude_effective_compact_tokens(
+    profile: Path,
+    working_directory: Path,
+    *,
+    requested_model: str | None,
+    live_model: str | None = None,
+    context_window_tokens: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
+    auto_compact_percent: int = AgentConfig.AUTO_COMPACT_PERCENT,
+) -> int:
+    """Resolve Claude Code's effective auto-compaction token budget matching `resolve_claude_launch_context`."""
+    settings, effective_env, oauth_account = load_claude_context_settings(
+        profile, working_directory
+    )
+    clean_req = requested_model.strip() if requested_model and requested_model.strip() else None
+    clean_live = live_model.strip() if live_model and live_model.strip() else None
+    selected_model, launch_autocompact_window, context_env = resolve_claude_launch_context(
+        profile,
+        working_directory,
+        requested_model=clean_req,
+        resuming_in_place=False,
+        context_window_tokens=context_window_tokens,
+        auto_compact_percent=auto_compact_percent,
+    )
+    raw_default = (
+        effective_env.get("ANTHROPIC_MODEL")
+        or settings.get("model")
+        or effective_env.get("ANTHROPIC_DEFAULT_MODEL")
+    )
+    fallback_default = (
+        raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else None
+    )
+    launch_model = selected_model or clean_req or fallback_default
+    disable_1m = (
+        effective_env.get("CLAUDE_CODE_DISABLE_1M_CONTEXT", "").strip().lower() in TRUTHY_VALUES
+    )
+    is_sub_1m_default = (
+        not disable_1m and oauth_account.get("organizationType") in SUBSCRIPTION_OPUS_1M_ORGS
+    )
+    if clean_live:
+        inherits_launch_1m = (
+            "[1m]" not in clean_live.lower()
+            and bool(launch_model and "[1m]" in launch_model.lower())
+            and same_claude_model_family(clean_live, launch_model or "")
+        )
+        inherits_sub_default_1m = (
+            "[1m]" not in clean_live.lower()
+            and is_sub_1m_default
+            and (launch_model is None or launch_model.lower() in CLAUDE_META_ALIASES)
+            and normalize_model_slug(clean_live) == "claude-opus-4-6"
+        )
+        active_model: str | None = (
+            f"{clean_live}[1m]" if inherits_launch_1m or inherits_sub_default_1m else clean_live
+        )
+    else:
+        active_model = launch_model
+
+    explicit_window = configured_autocompact_window(active_model, settings, effective_env)
+    if explicit_window is not None:
+        window = explicit_window
+    else:
+        capacity = resolve_claude_context_capacity(active_model)
+        if capacity is None:
+            capacity = 1_000_000 if is_sub_1m_default else 200_000
+        if launch_autocompact_window is not None:
+            window = min(launch_autocompact_window, capacity)
+        elif (
+            max_ctx := parse_positive_int(
+                effective_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+                or context_env.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS")
+            )
+        ) is not None:
+            window = min(max_ctx, capacity)
+        else:
+            window = capacity
+    pct = parse_positive_int(effective_env.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"))
+    effective_pct = pct if pct is not None and 1 <= pct <= 100 else auto_compact_percent
+    return max(1, window * effective_pct // 100)
+
+
 def has_configured_autocompact_window(
     active_model: str | None,
     settings: dict[str, Any],
     effective_env: dict[str, str],
 ) -> bool:
     """Return whether the operator already set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow`."""
-    if effective_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"):
-        return True
-    if settings.get("autoCompactWindow") is not None:
-        return True
+    return (
+        bool(effective_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+        or settings.get("autoCompactWindow") is not None
+        or configured_autocompact_window(active_model, settings, effective_env) is not None
+    )
+
+
+def claude_1m_entitlements(
+    effective_env: dict[str, str],
+    oauth_account: dict[str, Any],
+) -> tuple[bool, bool]:
+    """Return `(full_1m_access, opus_4_6_included)` for active Claude Code credentials."""
+    full_1m_access = bool(
+        effective_env.get("ANTHROPIC_API_KEY")
+        or effective_env.get("ANTHROPIC_AUTH_TOKEN")
+        or effective_env.get("ANTHROPIC_BASE_URL")
+        or effective_env.get("CLAUDE_CODE_USE_BEDROCK", "").strip().lower() in TRUTHY_VALUES
+        or effective_env.get("CLAUDE_CODE_USE_VERTEX", "").strip().lower() in TRUTHY_VALUES
+        or effective_env.get("CLAUDE_CODE_USE_FOUNDRY", "").strip().lower() in TRUTHY_VALUES
+        or oauth_account.get("hasExtraUsageEnabled") is True
+        or oauth_account.get("organizationType") == "anthropic_api"
+    )
+    opus_4_6_included = full_1m_access or (
+        oauth_account.get("organizationType") in SUBSCRIPTION_OPUS_1M_ORGS
+    )
+    return full_1m_access, opus_4_6_included
+
+
+def parse_positive_int(raw: object) -> int | None:
+    """Parse a positive integer from JSON `int` or decimal string `raw`, ignoring booleans."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit() and int(raw.strip()) > 0:
+        return int(raw.strip())
+    return None
+
+
+def configured_autocompact_window(
+    active_model: str | None,
+    settings: dict[str, Any],
+    effective_env: dict[str, str],
+) -> int | None:
+    """Return an explicit operator `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` value."""
+    if (
+        env_win := parse_positive_int(effective_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+    ) is not None:
+        return env_win
     model_settings = settings.get("modelSettings")
-    if not isinstance(model_settings, dict) or active_model is None:
-        return False
-    slug = normalize_model_slug(active_model)
-    for key, entry in model_settings.items():
-        if (
-            isinstance(entry, dict)
-            and entry.get("autoCompactWindow") is not None
-            and (key == active_model or normalize_model_slug(str(key)) == slug)
-        ):
-            return True
-    return False
+    if isinstance(model_settings, dict) and active_model is not None:
+        slug = normalize_model_slug(active_model)
+        for key, entry in model_settings.items():
+            if (
+                isinstance(entry, dict)
+                and (key == active_model or normalize_model_slug(str(key)) == slug)
+                and (model_win := parse_positive_int(entry.get("autoCompactWindow"))) is not None
+            ):
+                return model_win
+    return parse_positive_int(settings.get("autoCompactWindow"))

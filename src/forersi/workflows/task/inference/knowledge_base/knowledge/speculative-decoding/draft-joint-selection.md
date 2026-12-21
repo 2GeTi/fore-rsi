@@ -9,7 +9,7 @@ Parallel block drafters predict an entire window of future tokens in a single fo
 
 ## Motivation
 
-One-pass parallel drafters (such as `DFlash`) eliminate serial drafting latency by predicting `15` future token slots simultaneously from target hidden features. Because all `15` output heads fire in parallel during one forward pass, however, slot `j + 1` does not observe which concrete token was just picked at slot `j`. Whenever the prompt admits two equally natural phrasings—such as `"in contrast to"` versus `"compared with"`, or naming a local variable `client_idx` versus `user_idx`—taking the highest marginal probability token independently at each slot frequently splices incompatible halves together (such as `"in"` followed by `"with"`, or declaring `client_idx` and referencing `user_idx` two tokens later).
+One-pass parallel drafters (such as `DFlash`) eliminate serial drafting latency by predicting `15` future token slots simultaneously from target hidden features. Because all `15` output heads fire in parallel during one forward pass, however, slot `j + 1` does not observe which concrete token was just picked at slot `j`. Whenever the prompt admits two equally natural phrasings (such as `"in contrast to"` versus `"compared with"`, or naming a local variable `client_idx` versus `user_idx`) taking the highest marginal probability token independently at each slot frequently splices incompatible halves together (such as `"in"` followed by `"with"`, or declaring `client_idx` and referencing `user_idx` two tokens later).
 
 When that spliced chain reaches the causal target verifier, the target immediately rejects at the seam even though every individual token had high marginal accuracy under the drafter. Raising backbone size improves per-slot recall slowly without fixing this cross-slot independence problem; adding a lightweight joint candidate selector over each slot's top-`k` shortlist resolves multi-token agreement before spending a full target verification pass.
 
@@ -25,14 +25,14 @@ Joint selection places a lightweight correlator head between a trained parallel-
 
 Two critical invariants govern correctness and checkpoint compatibility:
 
-- Proposal distribution reporting: deterministic (`argmax`) path selection yields a `1.0` point-mass proposal distribution `q`; stochastic path sampling must pass the exact normalized conditional step probabilities along the realized walk to the target's rejection sampler—substituting the backbone's raw unary marginals would violate lossless rejection sampling.
+- Proposal distribution reporting: deterministic (`argmax`) path selection yields a `1.0` point-mass proposal distribution `q`; stochastic path sampling must pass the exact normalized conditional step probabilities along the realized walk to the target's rejection sampler, substituting the backbone's raw unary marginals would violate lossless rejection sampling.
 - Architecture separation (`LiLiCorr` vs `DFlash2`): whereas `LiLiCorr` uses bidirectional lattice attention and incoming/outgoing compatibility projections, `DFlash2` models local token transitions using learned predecessor/successor token embeddings and local convolution. Their correlator head weights, training losses, and slot geometries are not interchangeable.
 
 At serving time, joint block selection and verification run in five steps:
 
 1. Run the parallel block backbone from the committed prefix and latest verified anchor token to extract top-`k` candidate IDs and unary scores for each of the `m` draft slots.
 2. Encode the `[m, k]` candidate lattice jointly and compute incoming/outgoing vectors plus batched `(m - 1) * k^2` adjacent pair compatibility scores.
-3. Walk left to right across the `m` slots—either greedily or via normalized conditional sampling—combining unary scores with transition compatibility against the token selected at the preceding slot.
+3. Walk left to right across the `m` slots (either greedily or via normalized conditional sampling) combining unary scores with transition compatibility against the token selected at the preceding slot.
 4. Run standard causal target verification on the chosen linear chain, apply exact rejection/residual correction sampling, and commit only the accepted prefix plus correction or bonus token.
 5. Discard unchosen lattice candidates and rejected chain tails before the next step.
 
@@ -40,7 +40,7 @@ During offline training, `LiLiCorr` co-trains the draft backbone and correlator 
 
 - The pinned SGLang speculative guide (`e9400c5a8f3a0d0312a37aecef694f5edfd69341`) notes that no public `LiLiCorr` checkpoints are released yet (deployers must train compatible weights) and dispatches correlator architectures automatically from checkpoint config under `--speculative-algorithm DFLASH`.
 - The pinned vLLM guide (`docs/features/speculative_decoding/lilicorr.md` at commit `6849ca696ac9fbecec29a8a8c47f6ee18aea1ee9`) requires `LiLiCorrDraftModel`, complete correlator geometry/head tensors, and `Model Runner V2`. A checkpoint trained at block size `16` consumes `1` verified anchor slot plus `15` speculative slots; configuring fewer speculative tokens slices a prefix of those learned slot embeddings, whereas lengths beyond `15` cannot run because learned slot embeddings do not exist past the trained block width.
-- SpecForge (`docs/sections/basic_usage/training.md` at commit `fdcc2eddf1b56b5b24a5a15d3abcb366adfeb5aa`) provides `DFlash2` selector training recipes and logs offline `oracle top-k` (lattice coverage ceiling) alongside `covered accuracy` (selector ranking quality)—metrics that diagnose recorded-block training bottlenecks rather than measuring live stochastic serving acceptance.
+- SpecForge (`docs/sections/basic_usage/training.md` at commit `fdcc2eddf1b56b5b24a5a15d3abcb366adfeb5aa`) provides `DFlash2` selector training recipes and logs offline `oracle top-k` (lattice coverage ceiling) alongside `covered accuracy` (selector ranking quality), metrics that diagnose recorded-block training bottlenecks rather than measuring live stochastic serving acceptance.
 
 ## Results and Boundaries
 

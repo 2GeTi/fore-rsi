@@ -20,12 +20,10 @@ from pathlib import Path
 
 from forersi.config import WorkflowConfig
 from forersi.utils.paths import write_private_text
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.session_location import STARTER_CWD_DIR_NAME
+from forersi.workflow_runtimes.workspace_provisioning import run_git
 
 __all__ = [
-    "BUILTIN_STARTER_DATA_FILES",
-    "BUILTIN_STARTER_TASKS",
     "available_builtin_task_names",
     "builtin_task_data_dir",
     "builtin_task_data_files",
@@ -206,15 +204,7 @@ def prepare_builtin_starter_working_directory(session_directory: Path) -> Path:
     if not git_marker.exists():
         initialized = False
         with suppress(OSError, subprocess.SubprocessError):
-            result = subprocess.run(
-                ["git", "init", "-q"],
-                cwd=str(starter_cwd),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=10,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
+            result = run_git(starter_cwd, ["init", "-q"], timeout=10)
             initialized = result.returncode == 0 and git_marker.exists()
         if not initialized and not git_marker.exists():
             (git_marker / "objects").mkdir(mode=0o700, parents=True, exist_ok=True)

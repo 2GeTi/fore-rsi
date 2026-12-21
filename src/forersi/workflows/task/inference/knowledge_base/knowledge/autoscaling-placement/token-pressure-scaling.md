@@ -5,7 +5,7 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Size Replicas Through Uncached-Token and KV Pressure
 
-Autoscaling signals based on request counts or coarse GPU SM utilization blind controllers to prompt-length shifts, prefix-cache reuse, and single-rank key-value (KV) memory exhaustion hidden behind comfortable cluster averages. Driving scale-up from per-engine uncached prefill backlog and worst-rank KV residency pressure—paired with post-redistribution feasibility checks before scale-down—aligns replica counts with actual compute and memory bottlenecks. Upstream `llm-d` token-aware KEDA source analysis and Token-service-share Rebalancing Engine (TRE) multi-model evaluations ground these token- and KV-level signals.
+Autoscaling signals based on request counts or coarse GPU SM utilization blind controllers to prompt-length shifts, prefix-cache reuse, and single-rank key-value (KV) memory exhaustion hidden behind comfortable cluster averages. Driving scale-up from per-engine uncached prefill backlog and worst-rank KV residency pressure (paired with post-redistribution feasibility checks before scale-down) aligns replica counts with actual compute and memory bottlenecks. Upstream `llm-d` token-aware KEDA source analysis and Token-service-share Rebalancing Engine (TRE) multi-model evaluations ground these token- and KV-level signals.
 
 ## Motivation
 
@@ -33,7 +33,7 @@ Here `r_prefill` and `r_decode` are realized prefill and decode `tokens/s`, `act
 
 Preserve per-engine (and per-DP-rank) maxima rather than collapsing telemetry prematurely into a single pool mean: trigger expansion as soon as hot engines breach scale-up thresholds, and permit contraction only when all engines sit below scale-down thresholds and surviving replicas can absorb the retired engine's active plus queued KV load without immediately crossing the scale-up threshold again. Remember that adding replicas relieves a single-rank hotspot only if the gateway router steers subsequent arrivals away from the saturated rank.
 
-Account accurately for modern cache layouts: full dense attention, compressed multi-head latent attention (MLA), sliding-window layers, hybrid attention/recurrent cache groups, and prefill/decode context parallelism (`PCP/DCP > 1`) partition physical KV slots differently—single-pool uniform token-capacity formulas must be adapted per cache group so the tightest pool governs pressure. Keep ownership boundaries clean: the gateway maintains its immediate in-flight token ledger, engines publish authoritative scheduled batch and KV pool telemetry, and the autoscaler computes side-effect-free replica targets.
+Account accurately for modern cache layouts: full dense attention, compressed multi-head latent attention (MLA), sliding-window layers, hybrid attention/recurrent cache groups, and prefill/decode context parallelism (`PCP/DCP > 1`) partition physical KV slots differently, single-pool uniform token-capacity formulas must be adapted per cache group so the tightest pool governs pressure. Keep ownership boundaries clean: the gateway maintains its immediate in-flight token ledger, engines publish authoritative scheduled batch and KV pool telemetry, and the autoscaler computes side-effect-free replica targets.
 
 A per-engine token- and KV-pressure scaling loop executes in four steps:
 

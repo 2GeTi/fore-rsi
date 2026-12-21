@@ -5,13 +5,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reduce Quantization Outliers Through Coordinate Rotation
 
-Systematic high-magnitude outlier channels in Transformer activations stretch 4-bit block quantization scales so wide that ordinary channels collapse onto one or two coarse levels near zero. Orthogonal Hadamard or learned coordinate rotations (`SpinQuant`, `QuIP`, and `TORQ`) spread outlier energy evenly across dimensions—recovering 4-bit accuracy at zero runtime cost wherever rotations fold offline into adjacent weights, and trading online transform overhead against low-bit GEMM speed across non-commuting nonlinearities. These trade-offs are backed by `SpinQuant` and `llm-compressor` implementation analysis alongside `TORQ` `MXFP4` evaluations.
+Systematic high-magnitude outlier channels in Transformer activations stretch 4-bit block quantization scales so wide that ordinary channels collapse onto one or two coarse levels near zero. Orthogonal Hadamard or learned coordinate rotations (`SpinQuant`, `QuIP`, and `TORQ`) spread outlier energy evenly across dimensions, recovering 4-bit accuracy at zero runtime cost wherever rotations fold offline into adjacent weights, and trading online transform overhead against low-bit GEMM speed across non-commuting nonlinearities. These trade-offs are backed by `SpinQuant` and `llm-compressor` implementation analysis alongside `TORQ` `MXFP4` evaluations.
 
 ## Motivation
 
 When quantizing both weights and activations to 4 bits (`W4A4`) or aggressive 4-bit/8-bit grids, pretrained LLMs exhibit persistent activation outliers: a handful of fixed feature dimensions routinely spike `20x` to `100x` higher than neighboring channels across almost every token. Even under fine-grained `16`-element (`NVFP4`) or `32`-element (`MXFP4`) block scaling, a single `50.0` outlier sitting inside a `32`-element block forces the shared block scale to cover `[-50, 50]`, crushing the other `31` normal `[-1, 1]` activations into quantization noise and severely degrading perplexity and reasoning accuracy.
 
-Simply clipping activation outliers destroys critical residual-stream features, whereas per-channel activation scaling breaks standard Tensor Core dot-product reductions because inner-dimension scale factors cannot factor out of `X * W^T`. Rotating the activation vector `X` and weight rows `W` by the exact same orthogonal matrix `R` before quantization smears concentrated channel spikes uniformly across coordinates without altering the underlying unquantized linear transformation—turning the practical engineering question into which rotations vanish offline into static weights and which ones must still run live on the GPU at every forward step.
+Simply clipping activation outliers destroys critical residual-stream features, whereas per-channel activation scaling breaks standard Tensor Core dot-product reductions because inner-dimension scale factors cannot factor out of `X * W^T`. Rotating the activation vector `X` and weight rows `W` by the exact same orthogonal matrix `R` before quantization smears concentrated channel spikes uniformly across coordinates without altering the underlying unquantized linear transformation, turning the practical engineering question into which rotations vanish offline into static weights and which ones must still run live on the GPU at every forward step.
 
 ## Principles and Analysis
 
@@ -25,12 +25,12 @@ Although the unquantized product is identical, block quantizers applied to `X'` 
 
 Two structural constraints govern how rotations interact with modern Transformer blocks and `16`/`32`-element block scales:
 
-- Non-commutativity across nonlinearities: after absorbing `RMSNorm` channel scale vectors into the following linear weights, a global residual-stream rotation `R_res` can pass cleanly through `RMSNorm` and residual additions so `R_res` folds completely offline into embedding tables, attention/MLP input weights, output weights, and the `LM head`. Elementwise nonlinearities (`SiLU`, the `gate * up` product inside `SwiGLU`, and attention `softmax`), however, do not commute with orthogonal rotations—requiring an explicit online rotation kernel (such as a fast Walsh-Hadamard transform `FWHT`) on the intermediate activation tensor right before quantizing inputs to `MLP down_proj` (paired with offline `R^T` folded into `down_proj` weights).
+- Non-commutativity across nonlinearities: after absorbing `RMSNorm` channel scale vectors into the following linear weights, a global residual-stream rotation `R_res` can pass cleanly through `RMSNorm` and residual additions so `R_res` folds completely offline into embedding tables, attention/MLP input weights, output weights, and the `LM head`. Elementwise nonlinearities (`SiLU`, the `gate * up` product inside `SwiGLU`, and attention `softmax`), however, do not commute with orthogonal rotations, requiring an explicit online rotation kernel (such as a fast Walsh-Hadamard transform `FWHT`) on the intermediate activation tensor right before quantizing inputs to `MLP down_proj` (paired with offline `R^T` folded into `down_proj` weights).
 - Inter-block vs intra-block scope: under `16`- or `32`-element block scaling, pure within-block rotations smooth peaks inside each `32`-element slice without equalizing energy across unbalanced blocks, whereas channel permutations or cross-block rotations redistribute outlier channels evenly across blocks first.
 
 ## Method
 
-Deploying coordinate rotation safely requires transforming every producer-consumer weight pair in lockstep—accounting for residual connections, linear biases, `RMSNorm` scale absorption, shared MoE experts, and tied input/output embeddings—and running post-rotation quantization calibration only after all offline weight transforms and online transform nodes are in place.
+Deploying coordinate rotation safely requires transforming every producer-consumer weight pair in lockstep (accounting for residual connections, linear biases, `RMSNorm` scale absorption, shared MoE experts, and tied input/output embeddings) and running post-rotation quantization calibration only after all offline weight transforms and online transform nodes are in place.
 
 Offline preparation and export follow four sequential stages:
 
@@ -46,7 +46,7 @@ Current open-source ecosystems and research designs cover distinct points on the
 
 ## Results and Boundaries
 
-- Accuracy vs online transform latency: purely offline-folded residual rotations recover 4-bit quality with zero runtime overhead, whereas online activation rotations (`down_proj` Hadamard or `TORQ` online transforms) add extra memory passes and transform kernels on every step. At tiny batch-size-1 decode shapes, online transform kernel latency and lost activation-quantization epilogue fusion can outweigh the speedup of a 4-bit GEMM—even though recovering 4-bit accuracy still cuts total HBM weight footprint in half relative to `FP8`.
+- Accuracy vs online transform latency: purely offline-folded residual rotations recover 4-bit quality with zero runtime overhead, whereas online activation rotations (`down_proj` Hadamard or `TORQ` online transforms) add extra memory passes and transform kernels on every step. At tiny batch-size-1 decode shapes, online transform kernel latency and lost activation-quantization epilogue fusion can outweigh the speedup of a 4-bit GEMM, even though recovering 4-bit accuracy still cuts total HBM weight footprint in half relative to `FP8`.
 - Secondary weight side effects: folding dense orthogonal rotations into clean pretrained weights mixes smooth weight channels too, which can slightly raise raw weight-only quantization error if weights are not paired with activation-aware calibration or [rounding and scale learning](quality-rounding-scales.md) afterward.
 
 ## References

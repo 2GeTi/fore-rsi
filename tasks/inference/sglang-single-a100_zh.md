@@ -6,8 +6,8 @@
 
 ## 任务要求
 
-- 模型与引擎：`Qwen/Qwen3.5-35B-A3B`（保持原始 BF16 权重），基于 SGLang `v0.5.23`（`297e54fd105e974cdf401e5b4d20253a22c16f90`），单实例 `TP=1`，上下文窗口 `262,144`。
-- 负载与有效规则：使用 `agentx-harness==1.0.12` 回放 `semianalysis_cc_traces_weka_062126_256k`，测试并发 `1` 与 `16`（每档正式计时 `300` 秒，零错误请求且无宽限期截断）。
+- 模型与引擎：`Qwen/Qwen3.5-35B-A3B`（保持原始 BF16 权重），基于 SGLang v0.5.23（`297e54fd105e974cdf401e5b4d20253a22c16f90`），单实例 `TP=1`，上下文窗口 262,144。
+- 负载与有效规则：使用 `agentx-harness==1.0.12` 回放 `semianalysis_cc_traces_weka_062126_256k`，测试并发 1 与 16（每档正式计时 300 秒，零错误请求且无宽限期截断）。
 - 优化指标：提高输出吞吐（`output_token_throughput`，tokens/s）与 P95 交互速度（tok/s，由 `full_response_inter_token_latency` 换算），降低平均及 P95 首 token 延迟（TTFT，ms）与 token 间延迟（ITL，ms/token），两档并发分别报告。
 - 硬件预算：单服务使用 1 张 NVIDIA A100 80GB GPU；在共享集群上最多并行动态借用 4 张空闲 A100 80GB，不绑定固定卡号，不干扰外部任务。
 - 可改范围：单卡 80GB 容量内的执行图架构、调度策略、分层缓存与循环状态管理、CUDA/Triton/CUTLASS 算子、投机机制及启动参数。
@@ -15,7 +15,7 @@
 
 ## Agent 团队
 
-4 个 Explorer、最多 4 个 Experimenter、1 个 Checker 与 1 个 Watchdog（`agy` · `gemini-4-neon` `high`）。
+4 个 Explorer、最多 4 个 Experimenter、1 个 Checker 与 1 个 Watchdog（`agy`，`gemini-4-carbon` `medium`）。
 
 ## 启动候选服务
 
@@ -23,7 +23,7 @@
 
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
-export ARTIFACTS_DIR="${ARTIFACTS_DIR:?请设为当前探索条目的 artifacts/ 目录}"
+export ARTIFACTS_DIR="${ARTIFACTS_DIR:?设为当前探索节点的 artifacts/ 目录}"
 export ITERATION="tp1-bf16-baseline"
 export CUDA_VISIBLE_DEVICES=0  # 运行前替换为动态锁定的空闲 GPU 卡号
 export SGLANG_PORT=30000

@@ -9,7 +9,7 @@ Disaggregated prefill-decode serving and tiered key-value (KV) cache pools frequ
 
 ## Motivation
 
-In prefill-decode (P/D) disaggregation or remote KV caching, engineers often estimate transfer time simply by dividing KV byte volume by a 100–400 Gbps RDMA NIC or NVLink rating. In real paged-attention engines, however, a single request's KV cache is fragmented across dozens of transformer layers and hundreds of non-contiguous 16-token virtual blocks. Naively issuing one RDMA work request per `(layer, page)` slice—or registering host/device buffers on the critical path—drowns the CPU and NIC doorbell queue in thousands of tiny descriptors, achieving a small fraction of peak link throughput.
+In prefill-decode (P/D) disaggregation or remote KV caching, engineers often estimate transfer time simply by dividing KV byte volume by a 100–400 Gbps RDMA NIC or NVLink rating. In real paged-attention engines, however, a single request's KV cache is fragmented across dozens of transformer layers and hundreds of non-contiguous 16-token virtual blocks. Naively issuing one RDMA work request per `(layer, page)` slice (or registering host/device buffers on the critical path) drowns the CPU and NIC doorbell queue in thousands of tiny descriptors, achieving a small fraction of peak link throughput.
 
 At the same time, matching raw byte counts between a prefill producer and a decode consumer does not guarantee valid tensor contents. When endpoints differ in tensor-parallel degree, block size, dimension ordering, attention architecture (such as grouped-query attention versus multi-head latent attention or Mamba recurrent states), or FP8 quantization scale layouts, blindly copying memory slabs either silently corrupts decoded tokens or forces expensive staging-buffer gather and transpose passes that negate the fast interconnect.
 
@@ -42,7 +42,7 @@ At runtime, a Mooncake Transfer Engine connector executes transfers in four comp
 1. Pre-register local HBM/DRAM arenas once at startup, open the remote peer's segment handle, and translate matched logical cache block IDs into physical source and destination byte intervals.
 2. Sort and coalesce adjacent source-destination intervals, allocate a transfer batch handle, and submit the merged descriptor list.
 3. Keep both source eviction locks and destination block reservations pinned while the batch is in flight, publishing destination block readiness to the scheduler only after hardware completion notifications arrive.
-4. Release the batch handle and memory protections strictly after terminal completion—even on request timeout or cancellation—so an evicted or reassigned page is never overwritten mid-DMA.
+4. Release the batch handle and memory protections strictly after terminal completion (even on request timeout or cancellation) so an evicted or reassigned page is never overwritten mid-DMA.
 
 When composing tiers via vLLM's `MultiConnector`, every sub-connector is queried on lookup: any pending sub-lookup holds the composite lookup pending, loads pull exclusively from the first sub-connector in configuration order that reports matched tokens (neither unioning partial prefix hits across tiers nor racing for fastest bandwidth), and saves fan out across all sub-connectors while aggregating asynchronous completion. LMCache's multiprocess retrieval path similarly pairs token-scatter kernels with CUDA stream-ordered lock release, while NVIDIA Dynamo's `kvbm-physical` transfer crate isolates transport executors and event notifications behind explicit ownership handles.
 

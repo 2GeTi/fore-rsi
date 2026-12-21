@@ -54,6 +54,7 @@ __all__ = [
 ]
 
 HOST_CONFIG_ENV_VAR = "FORERSI_HOST_CONFIG"
+HOST_STARTUP_TIMEOUT_SECONDS = 60.0
 STANDBY_RESUME_TIMEOUT_SECONDS = 10.0
 
 
@@ -237,6 +238,11 @@ async def resume_existing_workflow(
             await terminal.prepare()
             return True
 
+        if not standby:
+            from forersi.workflow_runtimes.quota_recovery import activate_due_quota_profile
+
+            activate_due_quota_profile(session_dir)
+
         if session.get("standby_live") and standby:
             setup_logging(config.logging)
             await terminal.start_server()
@@ -417,11 +423,15 @@ async def start_interactive_host(
 ) -> None:
     """Spawn the detached workflow host subprocess and wait until it publishes its PID in `runtime/workflow.json`.
 
+    Called by `run_new_workflow` (`mode="run"`) and `resume_existing_workflow` (`mode="resume"` or
+    `mode="standby"`). Reaps and terminates `host` if cancelled or if startup exceeds
+    `HOST_STARTUP_TIMEOUT_SECONDS`.
+
     Host handshake:
         spawn `python -P -m forersi.sessions.host <mode> <workspace_id> ...`
-            --> poll `runtime/workflow.json` until `(pid, created_at)` matches spawned child
-                (or its Windows virtual-environment redirector's descendant)
+            --> poll `runtime/workflow.json` up to `HOST_STARTUP_TIMEOUT_SECONDS`
                 +-- CancelledError --> stop/terminate child and wait before re-raising
+                +-- startup deadline exceeded --> terminate/kill & reap child --> raise RuntimeError
                 +-- child exited early without publishing --> raise RuntimeError pointing to `runtime/workflow.log`
                 +-- published --> spawn daemon reaper thread --> return
     """
@@ -487,34 +497,59 @@ async def start_interactive_host(
             WorkflowState.STOPPED.value,
         )
 
-    async def wait_for_record() -> None:
+    async def wait_for_record(*, deadline: float | None) -> bool:
         poll_interval = 0.015
         while not record_published() and host.poll() is None:
+            if deadline is not None and monotonic() >= deadline:
+                return False
             await asyncio.sleep(poll_interval)
             poll_interval = min(WorkflowConfig.STOP_POLL_INTERVAL_SECONDS, poll_interval * 1.8)
+        return record_published()
 
+    async def terminate_unstarted_host() -> None:
+        if host.poll() is None:
+            with suppress(OSError):
+                host.terminate()
+            try:
+                await asyncio.wait_for(asyncio.to_thread(host.wait), timeout=2.0)
+            except TimeoutError:
+                with suppress(OSError):
+                    host.kill()
+                await asyncio.to_thread(host.wait)
+        else:
+            await asyncio.to_thread(host.wait)
+
+    startup_deadline = monotonic() + HOST_STARTUP_TIMEOUT_SECONDS
+    published = False
+    timed_out = False
     try:
-        await wait_for_record()
+        published = await wait_for_record(deadline=startup_deadline)
+        if not published and host.poll() is None:
+            timed_out = True
+            await terminate_unstarted_host()
     except asyncio.CancelledError:
         if os.name == "nt":
-            await wait_for_record()
+            await wait_for_record(deadline=monotonic() + 2.0)
             if record_published():
                 await WorkflowRunner.stop_workflow_session(
                     cast(str, config.session),
                     config.output_dir,
                 )
-        elif host.poll() is None:
-            host.terminate()
-        await asyncio.to_thread(host.wait)
+        await terminate_unstarted_host()
         raise
 
     status = host.poll()
-    if not record_published() or (status is not None and status != 0):
+    if timed_out or not published or (status is not None and status != 0):
         with suppress(OSError):
             if boot_log_path.is_file() and (boot_bytes := boot_log_path.read_bytes()):
                 with log_path.open("ab") as log_stream:
                     log_stream.write(boot_bytes)
             boot_log_path.unlink(missing_ok=True)
+        if timed_out:
+            raise RuntimeError(
+                f"Workflow host did not publish startup state within {HOST_STARTUP_TIMEOUT_SECONDS:.0f}s; "
+                f"see {log_path}."
+            )
         raise RuntimeError(
             f"Workflow host exited with status {status} before startup finished; see {log_path}."
         )
@@ -569,6 +604,10 @@ async def run_interactive_host(
     )
     explicit_elastic_slots = bool({"--elastic-slots", "--no-elastic-slots"} & supplied_options)
     resume = mode in ("resume", "standby")
+    if mode == "resume":
+        from forersi.workflow_runtimes.quota_recovery import activate_due_quota_profile
+
+        activate_due_quota_profile(session_dir)
     if resume:
         if (saved_session := WorkflowRunner.read_workflow_session(session_dir)) is not None:
             saved_wd = saved_session.get("working_directory")

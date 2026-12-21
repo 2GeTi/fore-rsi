@@ -23,6 +23,35 @@ JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 RESUME_THREAD_FAILED = 0xFFFFFFFF
 
 
+class JobBasicLimits(ctypes.Structure):
+    """Win32 JOBOBJECT_BASIC_LIMIT_INFORMATION layout."""
+
+    _fields_ = [
+        ("process_time_limit", ctypes.c_int64),
+        ("job_time_limit", ctypes.c_int64),
+        ("flags", wintypes.DWORD),
+        ("min_working_set", ctypes.c_size_t),
+        ("max_working_set", ctypes.c_size_t),
+        ("active_process_limit", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t),
+        ("priority_class", wintypes.DWORD),
+        ("scheduling_class", wintypes.DWORD),
+    ]
+
+
+class JobExtendedLimits(ctypes.Structure):
+    """Win32 JOBOBJECT_EXTENDED_LIMIT_INFORMATION layout, including IO_COUNTERS."""
+
+    _fields_ = [
+        ("basic_limits", JobBasicLimits),
+        ("io_counters", ctypes.c_uint64 * 6),
+        ("process_memory_limit", ctypes.c_size_t),
+        ("job_memory_limit", ctypes.c_size_t),
+        ("peak_process_memory", ctypes.c_size_t),
+        ("peak_job_memory", ctypes.c_size_t),
+    ]
+
+
 class WindowsProcessJob:
     """Own a kill-on-close job for one headless invocation and its descendants."""
 
@@ -86,35 +115,6 @@ def owned_handle(handle: int | None) -> Generator[int]:
         yield handle
     finally:
         kernel32.CloseHandle(handle)
-
-
-class JobBasicLimits(ctypes.Structure):
-    """Win32 JOBOBJECT_BASIC_LIMIT_INFORMATION layout."""
-
-    _fields_ = [
-        ("process_time_limit", ctypes.c_int64),
-        ("job_time_limit", ctypes.c_int64),
-        ("flags", wintypes.DWORD),
-        ("min_working_set", ctypes.c_size_t),
-        ("max_working_set", ctypes.c_size_t),
-        ("active_process_limit", wintypes.DWORD),
-        ("affinity", ctypes.c_size_t),
-        ("priority_class", wintypes.DWORD),
-        ("scheduling_class", wintypes.DWORD),
-    ]
-
-
-class JobExtendedLimits(ctypes.Structure):
-    """Win32 JOBOBJECT_EXTENDED_LIMIT_INFORMATION layout, including IO_COUNTERS."""
-
-    _fields_ = [
-        ("basic_limits", JobBasicLimits),
-        ("io_counters", ctypes.c_uint64 * 6),
-        ("process_memory_limit", ctypes.c_size_t),
-        ("job_memory_limit", ctypes.c_size_t),
-        ("peak_process_memory", ctypes.c_size_t),
-        ("peak_job_memory", ctypes.c_size_t),
-    ]
 
 
 kernel32: Any = None

@@ -10,7 +10,9 @@ seeding `#0` directly from the strongest verified prior node without re-benchmar
 and reconstructing reclaimed checkouts from Git snapshots or archived `workspace.patch`) should be
 adopted into the new pool, verified by `Checker` before any node is committed. Imported non-`mature`
 plateau and half-finished nodes are committed as immutable `status="retired"` snapshots so subsequent
-work opens a new child node (`parent_exploration_ids=["<imported_id>"]`) instead of mutating them in place:
+work opens a new child node anchored on a `mature` frontier node or `"0"` alongside the snapshot
+(`parent_exploration_ids=["0", "<imported_id>"]`, `primary_parent_id="<imported_id>"`) instead of
+mutating them in place:
 
     Explorer calls `submit_reference_adoption(nodes=[...], knowledge_sessions=[...], rationale=...)`
         --> `plan_reference_adoption()` validates root ancestry, verified checkouts, & projected DAG
@@ -65,16 +67,16 @@ from forersi.workflow_runtimes.shared_docs import (
     SharedDocs,
 )
 from forersi.workflow_runtimes.types import RequiredText, SingleLineText
-from forersi.workflow_runtimes.workspace_patches import (
-    apply_archived_workspace_patch,
-    resolve_live_item_checkout,
-    resolve_parent_checkout_source,
-)
+from forersi.workflow_runtimes.workspace_patches import apply_archived_workspace_patch
 from forersi.workflow_runtimes.workspace_provisioning import (
     commit_dirty_git_checkout,
     compute_workspace_fingerprint,
     provision_workspace_checkout_readonly,
     remove_provisioned_workspace,
+)
+from forersi.workflow_runtimes.workspace_reclamation import (
+    resolve_live_item_checkout,
+    resolve_parent_checkout_source,
 )
 
 if TYPE_CHECKING:
@@ -94,6 +96,44 @@ __all__ = [
 ]
 
 MAX_COPIED_ARTIFACT_BYTES = 64 * 1024 * 1024
+AUTHORITATIVE_SHARED_DOCS: tuple[str, ...] = (
+    "target_profile.md",
+    "research_corpus.md",
+    "experiment_runbook.md",
+    "operator_intent.md",
+    "decision_ledger.md",
+    "upstream_graduation.md",
+)
+STUDY_ONLY_SHARED_DOCS: frozenset[str] = frozenset(
+    {
+        "target_profile.md",
+        "experiment_runbook.md",
+        "operator_intent.md",
+    }
+)
+WORKGROUP_CHAT_SHARED_FILENAMES: frozenset[str] = frozenset(
+    {
+        "explorers.md",
+        "experimenters.md",
+        "watchdogs.md",
+        "checkers.md",
+        "supervisors.md",
+        "maintainers.md",
+        "curators.md",
+    }
+)
+REFERENCE_RUNBOOK_NOTE_RE = re.compile(
+    r"^> Inherited from reference session `[^`]+`:[^\n]*\n+",
+    flags=re.MULTILINE,
+)
+ADOPTION_HEADER_RE = re.compile(
+    r"^\*\*Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
+    flags=re.DOTALL,
+)
+ADOPTION_FOOTER_RE = re.compile(
+    r"\n+---\s*\n+\*\*Adopted from reference session `[^`]+`.*$",
+    flags=re.DOTALL,
+)
 
 
 class ReferenceNodeSelection(BaseModel):
@@ -106,8 +146,8 @@ class ReferenceNodeSelection(BaseModel):
     )
     exploration_id: RequiredText = Field(
         description=(
-            "Exploration ID in that reference session (pass the strongest verified node alone to "
-            "seed `#0` directly, or include `'0'` / a settled root ancestor when adopting multiple "
+            "Exploration ID in that reference session (pass the strongest `mature` node alone to "
+            "seed `#0` directly, or include `'0'` / a `mature` root ancestor when adopting "
             "frontier, plateau, stepping-stone, or interrupted partial/pending branches)."
         )
     )
@@ -122,11 +162,11 @@ class ReferenceAdoptionSubmission(BaseModel):
         default_factory=list,
         description=(
             "Selected nodes from one compatible `--reference` session to materialize in this "
-            "session's pool: `mature` nodes, `retired` frontier/plateau/stepping-stone nodes, or "
-            "interrupted partial/queued code snapshots backed by a checkout, Git snapshot, or "
-            "`workspace.patch` (pass the strongest verified prior node alone to seed `#0` directly, "
-            "or include `'0'` alongside additional branches; imported non-`mature` snapshots stay "
-            "immutable so follow-up work opens a new child node; use `[]` when protocols differ)."
+            "session's pool (`nodes` must include at least one `status == 'mature'` node or "
+            "baseline `'0'` from the reference session): pass the strongest `mature` prior node "
+            "alone to seed `#0` directly, or include `'0'` / a `mature` ancestor alongside "
+            "`retired` plateau/stepping-stone or interrupted partial/queued snapshots; use `[]` "
+            "when protocols differ."
         ),
     )
     knowledge_sessions: list[SingleLineText] = Field(
@@ -190,17 +230,10 @@ def plan_reference_adoption(
     if not ref_by_name:
         raise ValueError("No `--reference` sessions are attached to this workflow.")
 
-    knowledge_refs: list[ReferenceSession] = []
-    seen_kb: set[str] = set()
-    for session_name in submission.knowledge_sessions:
-        if session_name not in ref_by_name:
-            available = ", ".join(sorted(ref_by_name))
-            raise ValueError(
-                f"Unknown reference session {session_name!r} in knowledge_sessions (available: {available})."
-            )
-        if session_name not in seen_kb:
-            seen_kb.add(session_name)
-            knowledge_refs.append(ref_by_name[session_name])
+    knowledge_refs = [
+        require_reference_session(ref_by_name, name, "knowledge_sessions")
+        for name in dict.fromkeys(submission.knowledge_sessions)
+    ]
 
     if not submission.nodes and not knowledge_refs:
         raise ValueError(
@@ -218,13 +251,10 @@ def plan_reference_adoption(
 
     # Stage 1: Require all adopted pool nodes to come from one reference session with a common root
     # so all imported measurements share a single, self-consistent comparison basis.
-    node_sessions = {entry.session for entry in submission.nodes}
-    for session_name in node_sessions:
-        if session_name not in ref_by_name:
-            available = ", ".join(sorted(ref_by_name))
-            raise ValueError(
-                f"Unknown reference session {session_name!r} in nodes (available: {available})."
-            )
+    node_sessions = {
+        require_reference_session(ref_by_name, entry.session, "nodes").name
+        for entry in submission.nodes
+    }
     if len(node_sessions) > 1:
         raise ValueError(
             "All adopted pool nodes must come from a single `--reference` session so baseline #0 "
@@ -232,13 +262,11 @@ def plan_reference_adoption(
         )
 
     ref = ref_by_name[next(iter(node_sessions))]
-    requested_ids: list[str] = []
     seen_ids: set[str] = set()
     for entry in submission.nodes:
         if entry.exploration_id in seen_ids:
             raise ValueError(f"Duplicate exploration_id {entry.exploration_id!r} in nodes.")
         seen_ids.add(entry.exploration_id)
-        requested_ids.append(entry.exploration_id)
 
     # Stage 2: Load the reference pool read-only and verify every selected node is non-rejected,
     # free of pending cleanup, rooted on a verified settled node (or reference `#0`), and backed
@@ -271,6 +299,25 @@ def plan_reference_adoption(
             f"Exploration ID(s) not found in reference session {ref.name!r}: {', '.join(sorted(missing))}."
         )
 
+    has_mature_or_baseline_anchor = any(
+        item.status == "mature"
+        or (
+            item.exploration_id == BASELINE_ID
+            and item.status != "rejected"
+            and not item.cleanup_pending
+        )
+        for item in ordered_selected
+    )
+    if not has_mature_or_baseline_anchor:
+        selected_desc = ", ".join(
+            f"#{item.exploration_id} ({item.status})" for item in ordered_selected
+        )
+        raise ValueError(
+            f"Selected reference node(s) [{selected_desc}] in {ref.name!r} contain neither a "
+            "`status == 'mature'` node nor baseline `'0'`; include at least one `mature` frontier "
+            "node or `'0'` as a verified anchor when adopting non-mature snapshots."
+        )
+
     ancestors_map = compute_ancestors_map(ref_items)
     root_old_id = ordered_selected[0].exploration_id
     assert root_old_id is not None
@@ -289,44 +336,6 @@ def plan_reference_adoption(
                 "include '0' as the common root."
             )
 
-    def resolve_reference_node_source(
-        target_id: str,
-    ) -> tuple[Path, Path | None, NodeSnapshotRef | None, bool] | None:
-        target_item = ref_pool.get(target_id)
-        live_ws = resolve_live_item_checkout(ref_pool, target_id)
-        live_drifted = (
-            live_ws is not None
-            and target_item.verified_workspace_fingerprint is not None
-            and compute_workspace_fingerprint(live_ws) != target_item.verified_workspace_fingerprint
-        )
-        if live_ws is not None and not live_drifted:
-            return live_ws, None, None, False
-        target_patch = ref_pool.item_directory(target_id, target_item.name) / "workspace.patch"
-        real_patch = (
-            target_patch.resolve()
-            if target_patch.is_file() and not target_patch.is_symlink()
-            else None
-        )
-        if node_snapshot := resolve_node_snapshot_ref(
-            ref_pool,
-            target_id,
-            exclude_workspace=live_ws if live_drifted else None,
-        ):
-            real_source = (
-                node_snapshot.repo_checkout or node_snapshot.bundle_path or node_snapshot.common_dir
-            )
-            if real_source is not None and real_source.exists():
-                return real_source, real_patch, node_snapshot, False
-        if resolved := resolve_parent_checkout_source(
-            ref_pool,
-            target_id,
-            exclude_workspace=live_ws if live_drifted else None,
-        ):
-            return resolved[0], resolved[1], None, False
-        if live_ws is not None:
-            return live_ws, None, None, live_drifted
-        return None
-
     resolved_sources: dict[str, tuple[Path, Path | None, NodeSnapshotRef | None, bool]] = {}
     for idx, item in enumerate(ordered_selected):
         assert item.exploration_id is not None
@@ -338,7 +347,7 @@ def plan_reference_adoption(
                 f"(cleanup_pending={item.cleanup_pending}) and cannot be adopted."
             )
         item_dir = ref_pool.item_directory(old_id, item.name)
-        resolved_source = resolve_reference_node_source(old_id)
+        resolved_source = resolve_reference_node_source(ref_pool, old_id)
         source_drifted = resolved_source[3] if resolved_source is not None else False
         submitted_matches_verified = (
             item.verified_workspace_fingerprint is None
@@ -373,7 +382,7 @@ def plan_reference_adoption(
                     and anc.exploration_id is not None
                     and (
                         resolved_ancestor_source := resolve_reference_node_source(
-                            anc.exploration_id
+                            ref_pool, anc.exploration_id
                         )
                     )
                     is not None
@@ -562,18 +571,12 @@ def commit_reference_adoption(
                     --> copy bounded `artifacts/` & write `experiment_report.json`
                 --> `rollback.pop_all()` on full success (or unwind created workspaces on error)
     """
+
     for ref in plan.knowledge_sessions:
         import_reference_knowledge(ref.directory, workflow.knowledge_base)
 
     if not plan.nodes:
-        for ref in plan.knowledge_sessions:
-            copy_reference_shared_docs(
-                ref.directory,
-                workflow.shared_directory,
-                dest_session_dir=workflow.session_directory,
-                reference_name=ref.name,
-                include_study_docs=False,
-            )
+        copy_extra_knowledge_shared_docs(plan.knowledge_sessions, workflow=workflow)
         return []
 
     revision = workflow.task.current_task
@@ -799,17 +802,14 @@ def commit_reference_adoption(
         dest_session_dir=workflow.session_directory,
         reference_name=plan.nodes[0].reference.name,
     )
-    for ref in plan.knowledge_sessions:
-        if ref.directory != plan.nodes[0].reference.directory:
-            copy_reference_shared_docs(
-                ref.directory,
-                workflow.shared_directory,
-                dest_session_dir=workflow.session_directory,
-                reference_name=ref.name,
-                include_study_docs=False,
-            )
-    workflow.reference_profile_needs_refresh = workflow.has_target_profile()
-    workflow.reference_runbook_needs_refresh = workflow.has_experiment_runbook()
+    copy_extra_knowledge_shared_docs(
+        plan.knowledge_sessions,
+        workflow=workflow,
+        exclude_dir=plan.nodes[0].reference.directory,
+    )
+    workflow.reference_profile_needs_refresh = (
+        workflow.target_profile_path.is_file() and workflow.target_profile_path.stat().st_size > 0
+    )
 
     logger.info(
         "Adopted {} node(s) ({}) from reference session '{}'.",
@@ -823,6 +823,45 @@ def commit_reference_adoption(
 # ------------------------------------------------------------------
 # Workspace cloning, evidence remapping, and knowledge import helpers
 # ------------------------------------------------------------------
+
+
+def resolve_reference_node_source(
+    ref_pool: ExplorationPool,
+    target_id: str,
+) -> tuple[Path, Path | None, NodeSnapshotRef | None, bool] | None:
+    """Resolve live checkout, Git snapshot, or parent+patch source for `target_id` in `ref_pool`."""
+    target_item = ref_pool.get(target_id)
+    live_ws = resolve_live_item_checkout(ref_pool, target_id)
+    live_drifted = (
+        live_ws is not None
+        and target_item.verified_workspace_fingerprint is not None
+        and compute_workspace_fingerprint(live_ws) != target_item.verified_workspace_fingerprint
+    )
+    if live_ws is not None and not live_drifted:
+        return live_ws, None, None, False
+    target_patch = ref_pool.item_directory(target_id, target_item.name) / "workspace.patch"
+    real_patch = (
+        target_patch.resolve() if target_patch.is_file() and not target_patch.is_symlink() else None
+    )
+    if node_snapshot := resolve_node_snapshot_ref(
+        ref_pool,
+        target_id,
+        exclude_workspace=live_ws if live_drifted else None,
+    ):
+        real_source = (
+            node_snapshot.repo_checkout or node_snapshot.bundle_path or node_snapshot.common_dir
+        )
+        if real_source is not None and real_source.exists():
+            return real_source, real_patch, node_snapshot, False
+    if resolved := resolve_parent_checkout_source(
+        ref_pool,
+        target_id,
+        exclude_workspace=live_ws if live_drifted else None,
+    ):
+        return resolved[0], resolved[1], None, False
+    if live_ws is not None:
+        return live_ws, None, None, live_drifted
+    return None
 
 
 def reserve_workspace_directory(workspaces_root: Path, directory_name: str) -> Path:
@@ -895,20 +934,9 @@ def remap_measurements(
     dest_workspace: Path,
 ) -> list[ExperimentMetricResult]:
     """Remap `measurement.parents` IDs to `new_id_map` and rewrite copied local evidence paths."""
-
-    def rewrite_evidence(raw: str) -> str:
-        return rewrite_reference_local_paths(
-            raw,
-            source_item_dir=source_item_dir,
-            source_workspace=source_workspace,
-            dest_item_dir=dest_item_dir,
-            dest_workspace=dest_workspace,
-        )
-
     remapped: list[ExperimentMetricResult] = []
-    seen_parent_ids: set[str]
     for m in measurements:
-        seen_parent_ids = set()
+        seen_parent_ids: set[str] = set()
         new_parents: list[ParentMetricValue] = []
         for parent in m.parents:
             mapped_pid = new_id_map.get(parent.exploration_id)
@@ -919,7 +947,13 @@ def remap_measurements(
                 ParentMetricValue(
                     exploration_id=mapped_pid,
                     value=parent.value,
-                    evidence=rewrite_evidence(parent.evidence),
+                    evidence=rewrite_reference_local_paths(
+                        parent.evidence,
+                        source_item_dir=source_item_dir,
+                        source_workspace=source_workspace,
+                        dest_item_dir=dest_item_dir,
+                        dest_workspace=dest_workspace,
+                    ),
                 )
             )
         remapped.append(
@@ -930,17 +964,90 @@ def remap_measurements(
                 direction=m.direction,
                 status=m.status,
                 value=m.value,
-                evidence=rewrite_evidence(m.evidence),
+                evidence=rewrite_reference_local_paths(
+                    m.evidence,
+                    source_item_dir=source_item_dir,
+                    source_workspace=source_workspace,
+                    dest_item_dir=dest_item_dir,
+                    dest_workspace=dest_workspace,
+                ),
                 parents=new_parents,
             )
         )
     return remapped
 
 
-REFERENCE_RUNBOOK_NOTE_RE = re.compile(
-    r"^> Inherited from reference session `[^`]+`:[^\n]*\n+",
-    flags=re.MULTILINE,
-)
+def require_reference_session(
+    ref_by_name: dict[str, ReferenceSession],
+    session_name: str,
+    field_name: str,
+) -> ReferenceSession:
+    """Resolve `session_name` inside `ref_by_name`, raising `ValueError` if unattached."""
+    if (matched := ref_by_name.get(session_name)) is None:
+        available = ", ".join(sorted(ref_by_name))
+        raise ValueError(
+            f"Unknown reference session {session_name!r} in {field_name} (available: {available})."
+        )
+    return matched
+
+
+def copy_extra_knowledge_shared_docs(
+    knowledge_sessions: tuple[ReferenceSession, ...],
+    *,
+    workflow: TaskDefaultWorkflow,
+    exclude_dir: Path | None = None,
+) -> None:
+    """Import non-study shared documents from additional `knowledge_sessions`."""
+    for ref in knowledge_sessions:
+        if ref.directory != exclude_dir:
+            copy_reference_shared_docs(
+                ref.directory,
+                workflow.shared_directory,
+                dest_session_dir=workflow.session_directory,
+                reference_name=ref.name,
+                include_study_docs=False,
+            )
+
+
+def archive_reference_shared_tree(src_root: Path, archive_root: Path) -> int:
+    """Archive `<reference>/shared/` read-only into `<session>/runtime/reference_shared_archive/<ref>/`."""
+    archived_count = 0
+    for candidate in sorted(src_root.rglob("*")):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(src_root):
+            continue
+        rel = resolved.relative_to(src_root)
+        if any(part in (".git", "__pycache__") for part in rel.parts):
+            continue
+        target = (archive_root / rel).resolve()
+        if not target.is_relative_to(archive_root):
+            continue
+        with suppress(OSError):
+            if resolved.stat().st_size > MAX_COPIED_ARTIFACT_BYTES:
+                continue
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if target.exists():
+                target.chmod(0o600)
+            shutil.copy2(resolved, target)
+            is_exec = bool(resolved.stat().st_mode & 0o111)
+            target.chmod(0o500 if is_exec else 0o400)
+            archived_count += 1
+    return archived_count
+
+
+def is_explicitly_referenced_in_authoritative_docs(
+    rel: Path,
+    authoritative_corpus: str,
+) -> bool:
+    """Return True when `rel` is explicitly cited inside authoritative `shared/` study/runbook docs."""
+    if not authoritative_corpus:
+        return False
+    rel_posix = rel.as_posix()
+    if rel_posix in authoritative_corpus or f"shared/{rel_posix}" in authoritative_corpus:
+        return True
+    return len(rel.parts) == 1 and rel.name in authoritative_corpus
 
 
 def copy_reference_shared_docs(
@@ -951,7 +1058,7 @@ def copy_reference_shared_docs(
     reference_name: str | None = None,
     include_study_docs: bool = True,
 ) -> int:
-    """Copy reusable `<reference>/shared/` tools and docs into `dest_shared_dir`, rewriting local session paths."""
+    """Archive `<reference>/shared/` read-only and import only authoritative docs and referenced harnesses."""
     src_docs = SharedDocs(reference_dir)
     dest_root = dest_shared_dir.resolve()
     ref_session_str = str(reference_dir.resolve())
@@ -959,85 +1066,94 @@ def copy_reference_shared_docs(
         dest_session_dir.resolve() if dest_session_dir is not None else dest_root.parent.resolve()
     )
     dest_session_str = str(dest_session_resolved)
-    ref_label = (reference_name or reference_dir.resolve().name).strip()
+    ref_label = (reference_name or reference_dir.resolve().name).strip() or "reference"
+    archive_root = (
+        dest_session_resolved / "runtime" / "reference_shared_archive" / ref_label
+    ).resolve()
     copied = 0
 
-    if src_docs.directory.is_dir() and not src_docs.directory.is_symlink():
-        src_root = src_docs.directory.resolve()
-        for candidate in sorted(src_root.rglob("*")):
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(src_root):
-                continue
-            rel = resolved.relative_to(src_root)
-            if any(
-                part.startswith(".")
-                or part == "__pycache__"
-                or part.lower() in EPHEMERAL_SHARED_DIRS
-                for part in rel.parts[:-1]
-            ) or resolved.name.startswith("."):
-                continue
-            if rel.parts and rel.parts[0] == MESSAGES_DIR_NAME:
-                continue
-            if not include_study_docs and rel in (
-                Path("target_profile.md"),
-                Path("experiment_runbook.md"),
-            ):
-                continue
-            if resolved.suffix.lower() not in TEXT_EXTENSIONS:
-                continue
+    if not src_docs.directory.is_dir() or src_docs.directory.is_symlink():
+        return 0
+
+    src_root = src_docs.directory.resolve()
+    archived_files = archive_reference_shared_tree(src_root, archive_root)
+
+    authoritative_texts: list[str] = []
+    for doc_name in AUTHORITATIVE_SHARED_DOCS:
+        doc_candidate = src_root / doc_name
+        if doc_candidate.is_file() and not doc_candidate.is_symlink():
+            with suppress(OSError, UnicodeDecodeError):
+                authoritative_texts.append(
+                    doc_candidate.read_text(encoding="utf-8", errors="replace")
+                )
+    authoritative_corpus = "\n".join(authoritative_texts)
+
+    for candidate in sorted(src_root.rglob("*")):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(src_root):
+            continue
+        rel = resolved.relative_to(src_root)
+        if any(
+            part.startswith(".") or part == "__pycache__" or part.lower() in EPHEMERAL_SHARED_DIRS
+            for part in rel.parts[:-1]
+        ) or resolved.name.startswith("."):
+            continue
+        if rel.parts and rel.parts[0] in (MESSAGES_DIR_NAME, "workgroups", "direct"):
+            continue
+        if rel.name.lower() in WORKGROUP_CHAT_SHARED_FILENAMES:
+            continue
+
+        rel_posix = rel.as_posix()
+        is_authoritative_doc = rel_posix in AUTHORITATIVE_SHARED_DOCS
+        if is_authoritative_doc and not include_study_docs and rel_posix in STUDY_ONLY_SHARED_DOCS:
+            continue
+        if not is_authoritative_doc:
             if PER_ITEM_WRAPPER_RE.search(resolved.stem):
                 continue
-            target = (dest_root / rel).resolve()
-            if not target.is_relative_to(dest_root) or target.exists():
+            if not is_explicitly_referenced_in_authoritative_docs(rel, authoritative_corpus):
                 continue
-            with suppress(OSError):
-                size = resolved.stat().st_size
-                if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    raw_text = resolved.read_text(encoding="utf-8", errors="replace")
-                    updated_text = raw_text.replace(ref_session_str, dest_session_str)
-                    dest_name = dest_session_resolved.name
-                    if ref_label and dest_name and ref_label != dest_name:
-                        for mutable_sub in ("candidates/", "runs/", "locks/", "scripts/"):
-                            updated_text = updated_text.replace(
-                                f"/{ref_label}/{mutable_sub}",
-                                f"/{dest_name}/{mutable_sub}",
-                            )
-                    if rel == Path("experiment_runbook.md"):
-                        stripped = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
-                        note = (
-                            f"> Inherited from reference session `{ref_label}`: before launching "
-                            f"Wave 1, isolate all remote run/lock paths and `#0` baseline mirror "
-                            f"references under session `{dest_session_resolved.name}` (never writing "
-                            f"into read-only `{ref_label}` directories).\n\n"
+
+        if resolved.suffix.lower() not in TEXT_EXTENSIONS:
+            continue
+        target = (dest_root / rel).resolve()
+        if not target.is_relative_to(dest_root) or target.exists():
+            continue
+        with suppress(OSError):
+            size = resolved.stat().st_size
+            if 0 < size <= MAX_SHARED_PREVIEW_BYTES:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                raw_text = resolved.read_text(encoding="utf-8", errors="replace")
+                updated_text = raw_text.replace(ref_session_str, dest_session_str)
+                dest_name = dest_session_resolved.name
+                if ref_label and dest_name and ref_label != dest_name:
+                    for mutable_sub in ("candidates/", "runs/", "locks/", "scripts/"):
+                        updated_text = updated_text.replace(
+                            f"/{ref_label}/{mutable_sub}",
+                            f"/{dest_name}/{mutable_sub}",
                         )
-                        updated_text = note + stripped
-                    elif rel == Path("target_profile.md"):
-                        stripped = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
-                        note = (
-                            f"> Inherited from reference session `{ref_label}`: verify and refresh "
-                            f"the active hot-path files and measured bottleneck breakdown against "
-                            f"session `{dest_session_resolved.name}`'s adopted `#0` checkout so "
-                            "stale assumptions from earlier generations do not mislead branches.\n\n"
-                        )
-                        updated_text = note + stripped
-                    write_private_text(target, updated_text)
-                    with suppress(OSError):
-                        shutil.copymode(resolved, target)
-                    copied += 1
+                if rel_posix in ("experiment_runbook.md", "target_profile.md"):
+                    stripped_body = REFERENCE_RUNBOOK_NOTE_RE.sub("", updated_text).lstrip("\n")
+                    archive_banner = (
+                        f"> Inherited from reference session `{ref_label}` "
+                        f"(full prior `shared/` archived read-only at `{archive_root}`).\n\n"
+                    )
+                    updated_text = archive_banner + stripped_body
+                write_private_text(target, updated_text)
+                with suppress(OSError):
+                    shutil.copymode(resolved, target)
+                copied += 1
+
+    if archived_files or copied:
+        logger.info(
+            "Archived {} file(s) from reference '{}' shared/ to '{}' and imported {} active shared file(s).",
+            archived_files,
+            ref_label,
+            archive_root,
+            copied,
+        )
     return copied
-
-
-ADOPTION_HEADER_RE = re.compile(
-    r"^\*\*Adopted from reference session `[^`]+`[^\n]*\n(?:.*?\n)?---\s*\n+",
-    flags=re.DOTALL,
-)
-ADOPTION_FOOTER_RE = re.compile(
-    r"\n+---\s*\n+\*\*Adopted from reference session `[^`]+`.*$",
-    flags=re.DOTALL,
-)
 
 
 def strip_adoption_provenance(markdown_text: str) -> str:
@@ -1081,34 +1197,22 @@ def resolve_reference_explorer_model(
 
 
 def lookup_saved_member_model(
-    session_dir: Path,
-    workgroup_name: str | None,
-    agent_name: str,
+    session_dir: Path, workgroup_name: str | None, agent_name: str
 ) -> str | None:
     """Read `(workgroup_name, agent_name)`'s primary model from saved `agent_states.json` or `usage.json`."""
-    states_path = session_dir / "runtime" / "agent_states.json"
-    with suppress(OSError, ValueError):
-        states = json.loads(states_path.read_text(encoding="utf-8"))
-        for entry in states.get("members", ()):
-            if not isinstance(entry, dict):
-                continue
-            if (
-                entry.get("agent") == agent_name
-                and (not workgroup_name or entry.get("workgroup") == workgroup_name)
-                and (model := str(entry.get("model") or "").strip())
-            ):
-                return model
-    usage_path = session_dir / "runtime" / "usage.json"
-    with suppress(OSError, ValueError):
-        usage = json.loads(usage_path.read_text(encoding="utf-8"))
-        for entry in usage.get("members", ()):
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("agent") == agent_name and (
-                not workgroup_name or entry.get("workgroup") == workgroup_name
-            ):
-                by_model = entry.get("by_model")
-                if isinstance(by_model, dict) and by_model:
+    for filename, is_usage in (("agent_states.json", False), ("usage.json", True)):
+        with suppress(OSError, ValueError):
+            payload = json.loads((session_dir / "runtime" / filename).read_text(encoding="utf-8"))
+            for entry in payload.get("members", ()):
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("agent") != agent_name
+                    or (workgroup_name and entry.get("workgroup") != workgroup_name)
+                ):
+                    continue
+                if not is_usage and (model := str(entry.get("model") or "").strip()):
+                    return model
+                if is_usage and isinstance(by_model := entry.get("by_model"), dict) and by_model:
                     best = max(
                         by_model.items(),
                         key=lambda kv: (
@@ -1117,7 +1221,11 @@ def lookup_saved_member_model(
                     )[0]
                     if best:
                         return str(best)
-                models = entry.get("models")
-                if isinstance(models, list) and models and models[0]:
+                if (
+                    is_usage
+                    and isinstance(models := entry.get("models"), list)
+                    and models
+                    and models[0]
+                ):
                     return str(models[0])
     return None

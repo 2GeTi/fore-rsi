@@ -7,6 +7,7 @@ from pkgutil import resolve_name
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
     from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
     from forersi.workflows.sidecar.checker.workflow import SidecarCheckerWorkflow
     from forersi.workflows.sidecar.knowledge.workflow import SidecarKnowledgeWorkflow
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     from forersi.workflows.task.inference.workflow import TaskInferenceWorkflow
 
 LAZY_EXPORTS = {
+    "ForersiMaintainWorkflow": "forersi.workflows.maintain.default.workflow:ForersiMaintainWorkflow",
     "RsiDefaultWorkflow": "forersi.workflows.rsi.default.workflow:RsiDefaultWorkflow",
     "SidecarCheckerWorkflow": "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow",
     "SidecarKnowledgeWorkflow": "forersi.workflows.sidecar.knowledge.workflow:SidecarKnowledgeWorkflow",
@@ -24,6 +26,7 @@ LAZY_EXPORTS = {
 }
 
 __all__ = [
+    "ForersiMaintainWorkflow",
     "RsiDefaultWorkflow",
     "SidecarCheckerWorkflow",
     "SidecarKnowledgeWorkflow",

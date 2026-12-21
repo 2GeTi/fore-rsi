@@ -234,7 +234,8 @@ def copy_knowledge_tree(source_kb_dir: Path, destination_kb_dir: Path) -> Path:
         remove_directory_tree(dst)
     dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
 
-    def ignore_names(_dir: str, names: list[str]) -> set[str]:
+    def ignore_names(directory: str, names: list[str]) -> set[str]:
+        _ = directory
         return {n for n in names if n in IGNORED_KNOWLEDGE_ASSET_NAMES or n.endswith(".pyc")}
 
     shutil.copytree(src, dst, symlinks=False, ignore=ignore_names)

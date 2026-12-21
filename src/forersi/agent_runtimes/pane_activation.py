@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from collections.abc import Coroutine
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
@@ -167,7 +168,7 @@ class PaneActivationManager:
 
     async def refresh_snapshot_views(self) -> None:
         """Sync `attached_clients` and `viewed_pane_ids` from `session.snapshot` across platforms."""
-        with suppress(Exception):
+        with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
             snapshot = await terminal_session_snapshot(self.terminal_session_name)
             if snapshot is None:
                 return

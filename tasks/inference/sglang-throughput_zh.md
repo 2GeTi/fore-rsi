@@ -6,11 +6,11 @@
 
 ## 任务要求
 
-- 模型与引擎：`Qwen/Qwen3.5-35B-A3B`（保持 BF16 精度），基于 SGLang 运行，上下文窗口 `262,144`。
+- 模型与引擎：`Qwen/Qwen3.5-35B-A3B`（保持 BF16 精度），基于 SGLang 运行，上下文窗口为 262,144。
 - 优化指标：提高并发 1 与 16 下的输出吞吐（tokens/s），降低每输出 token 平均耗时（TPOT，ms/token），两档并发分别报告。
 - 硬件预算：单服务最多使用 2 张 NVIDIA A100 GPU、32 核 CPU 与 250 GB 内存；全队并行实验最多同时使用 4 张 A100（算子微探针可单卡运行）。
-- 可改范围：双卡 BF16 预算内的算法、算子内核、缓存布局、调度策略、投机机制、并行方式与启动参数。
-- 评测规范：常规吞吐测 `random`，多轮会话验收测 `StudyChat`，可能影响生成质量的改动加测 `GSM8K`；数据集、请求数、随机种子与采样参数保持与 `#0` 一致。
+- 可改范围：双卡 BF16 预算内的算法、算子内核、缓存布局、调度策略、投机执行、并行方式与启动参数。
+- 评测一致性：日常吞吐筛查运行 `random`，多轮对话验收运行 `StudyChat`。凡可能改变输出分布的改动均需加测 `GSM8K`，且数据集、请求数、随机种子与采样参数保持与 `#0` 一致。
 - 时间预算：24 小时。
 
 ## Agent 团队
@@ -19,11 +19,11 @@
 
 ## 启动候选服务
 
-在候选 SGLang 代码目录与分配的 GPU 上使用独立端口和 `ITERATION` 启动服务：
+在候选 SGLang 代码目录与分配的 GPU 上使用独立端口和迭代标识启动服务：
 
 ```bash
 export MODEL_ID="Qwen/Qwen3.5-35B-A3B"
-export ARTIFACTS_DIR="${ARTIFACTS_DIR:?请设为当前探索条目的 artifacts/ 目录}"
+export ARTIFACTS_DIR="${ARTIFACTS_DIR:?设为当前探索节点的 artifacts/ 目录}"
 export ITERATION="tp2-bf16"
 export SGLANG_PORT=30000
 export MODEL_SERVICE_URL="http://127.0.0.1:${SGLANG_PORT}/v1/chat/completions"

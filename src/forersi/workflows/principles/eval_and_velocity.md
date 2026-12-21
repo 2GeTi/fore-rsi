@@ -3,25 +3,28 @@ SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 -->
 
-# Evaluation Parity, Cost Economy, and Research Velocity
+# Evaluation Parity, Reference-Frame Discipline, and Compute Economy
 
-This reference captures ForeRSI principles for running task optimization and experimental pipelines across inference, scientific simulation, design, and machine-learning domains.
+This guide governs empirical research, algorithm design, systems optimization, and benchmark workflows across quantitative and non-scalar tasks.
 
-## Starting Floor and True Ceiling
+## 1. Stand on the Highest Permissible Floor (Firsthand Raw Content & Primary-Source Absorption)
 
-- Start from the strongest permissible open-source implementation, packages, and verified `--reference` assets as the baseline floor rather than reimplementing weak prototypes from scratch.
-- Target the dominant physical or algorithmic bottleneck with one clear causal thesis per branch, and synthesize winning orthogonal branches into combined frontiers promptly.
-- Keep general orchestration domain-agnostic across GPU, CPU, non-scalar design, and benchmark workloads; place domain-specific tools in domain workflows or session `shared/` scripts.
+- Proactively inspect firsthand raw content beyond `git diff` and re-read principles in full without waiting for reminders: `git diff` only locates changed files, so never judge self-checks or reviews from diff hunks alone. At startup/handoff, direction selection, conclusion, before editing sensitive modules, after compaction, and during review/oversight, read complete post-edit source files on disk plus upstream callers and downstream consumers end to end, read complete rendered prompts and full doc sections outside the diff, open raw experimental output files (`artifacts/`, step-by-step or sample-by-sample behavior distributions, and raw execution logs rather than secondhand summaries or counters), re-read primary principle and style guides in full, and state the governing principles aloud in your output and reflection.
+- Compare `#0`, discovered permissible external implementations, mature solvers, or demonstration assets, and target ceilings side by side before choosing a direction. Distrust pretraining priors: query `research_search` (`openalex`, `snowball`, `openreview`, `github_repos`, `github_issues`) across adjacent disciplines and mathematical isomorphisms, using abstracts (`abstract_filter_only`) strictly as a negative filter. Whenever network reachability is `open` (never bypassing sandboxes when `search_only` or `offline`), call `research_fetch_fulltext` (`arxiv_fulltext` into `SharedCache.literature_dir` or shallow `github_clone` into `SharedCache.repos_dir`) and check license and data-leakage rules upfront.
+- Whenever a substantially stronger protocol-compliant external codebase, solver, checkpoint, or high-quality demonstration dataset exists, read its complete core modules directly to reproduce, warm-start, or absorb it at parity (`adopted_conditions=[]` stepping stone or direct advance) before layering original improvements, registering calibrated anchors into `shared/reference_landmarks.json` via `complete_primary_study(discovered_landmarks=...)`. On open unknown problems with no external implementation, redesign the dominant bottleneck structure directly rather than micro-tuning single variables on a weak baseline far below the target ceiling.
 
-## Measurement Integrity and Calibration
+## 2. Separate Contract Smoke Checks from Bottleneck Capability Probes
 
-- Require 100% workload, dataset, and evaluation parity against `#0` for any `status="valid"` measurement; mark partial screens as `status="reference"` and truncated or broken runs as `status="failed"` with `value=None`.
-- Judge candidate priority independently from code diffs, physical analysis, and historical calibration rather than anchoring on an author's unverified projected gain.
-- Track predicted gain versus actual measured gain across recent runs, avoid scoring the exact same `(item, workspace, frontier)` twice, and use `defer` or `supersede` freely when stronger frontiers overtake queued items.
-- Never let an unverified `publish=False` retirement write an absolute "infeasible" rule into shared `knowledge_base/` without primary physical disproof.
+- Contract smoke checks (clean compilation, valid export format, zero exit code, or latency within budget) verify wiring hygiene only and never serve as evidence that a mechanism works.
+- Every fast discriminating probe (`<5-15s` in `shared/` or workspace for task/workflow runs; `<3s` against real on-disk session data or live processes in infrastructure maintenance) must directly test the core mechanism's true capability ceiling and key intermediate physical observables on a representative hard sub-problem, confirming its maximum achievable gain can substantially narrow the gap to the target ceiling. Falsify and pivot immediately when ceiling math or the probe reveals only marginal headroom, maintaining `shared/target_profile.md` as a live falsifiable model (`cold_start`, `calibrate_baseline`, `refresh_reference_ceiling`, `restudy_impasse`) without malleable self-authored assertions.
 
-## Fast Screening and Compute Economy
+## 3. Train Thoroughly to Target Level, Dissect Raw Output Behavior, and Judge Generalization Causally
 
-- Verify `shared/target_profile.md`, `shared/experiment_runbook.md`, resource locks, and `#0` smoke checks before unleashing parallel workers so Wave 1 does not trigger hardware contention or NFS stalls.
-- Reuse warm processes, compiled caches, and copy-on-write workspaces; continuously upgrade `shared/` screening harnesses across later waves to cut iteration latency and token cost.
-- Fix recoverable harness or environment defects in `shared/` instead of bouncing candidates back with repeated transient failures.
+- Any route requiring training or iterative optimization must track target-metric convergence trajectories and train thoroughly until reaching the expected target level: neither cut runs short prematurely to submit under-trained low-level scores for promotion, nor grind blindly once the convergence asymptote clearly plateaus far below the expected target (stop early and diagnose root causes instead).
+- After any probe or full evaluation finishes, never judge or request promotion from a single scalar summary delta alone. Open raw output files in `artifacts/` directly to dissect actual system behavior distributions and loss breakdowns across concrete timesteps, sample buckets, or core sub-stages, verifying that the intended mechanism genuinely triggers without degenerate actions, trivial collapse, or silent fallbacks.
+- Judge generalization by underlying causal logic first (rejecting ad-hoc item patches, unmotivated constants or seeds lacking derivation or in-fold fitting, truncated workloads, and repetitive same-mechanism tweaking without rigid numeric checklists), reserving leak-free split or perturbation checks for causally sound ideas with finite-sample uncertainty. Enforce 100% workload, dataset, precision, and completion parity against `#0` for every `status="valid"` measurement (`"reference"` for partial screens; `"failed"` with `value=None` for truncated or errored runs).
+
+## 4. Elastic Compute Economy and Shared/Parallel Execution
+
+- Keep cold-start foundation work (`#0`, `target_profile.md`, `experiment_runbook.md`) on a single worker, scaling parallel slots across orthogonal hypotheses and free `ExperimentResources.units` while reusing warm processes, compiled caches, `SharedCache` datasets, and copy-on-write worktrees (terminating full process trees on cleanup).
+- Fit noise handling to task properties, startup cost, and shared/parallel execution reality: apply zero timing ceremony when scores do not depend on runtime speed; on runtime-sensitive tasks over shared hosts, exclude non-timed startup overhead, sustain routine slot parallelism without idle waiting, screen with deterministic work observables, confirm close relative comparisons under matched load, and bank verified relative wins under busier ambient load as `adopted_conditions=[]` stepping stones when hard task resource ceilings remain satisfied.

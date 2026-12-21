@@ -31,7 +31,6 @@ type PrincipleTopic = Literal[
     "code_style",
     "doc_style",
     "code_review",
-    "decisions",
 ]
 
 WHEEL_TOPIC_FILENAMES: dict[PrincipleTopic, str] = {
@@ -47,7 +46,6 @@ REPO_DOC_OVERRIDES: dict[PrincipleTopic, str] = {
     "code_style": "docs/code-style.md",
     "doc_style": "docs/doc-style.md",
     "code_review": "docs/code-review.md",
-    "decisions": "docs/architecture-decisions.md",
 }
 
 

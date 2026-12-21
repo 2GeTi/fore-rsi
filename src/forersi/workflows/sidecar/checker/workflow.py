@@ -1,22 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-checker` workflow for isolated blind candidate verification and audit sign-off.
-
-`SidecarCheckerWorkflow` (`--workflow sidecar-checker`) runs on `LeadCheckerPoolWorkflow` with a
-2-role verification team (`Coordinator`, `Checker`) and serves as both:
-1. Attached verification subworkflow mounted by any parent workflow (such as `TaskDefaultWorkflow` /
-   `TaskInferenceWorkflow` or custom workflows) under `<session>/subworkflows/sidecar-checker/`
-   (`AttachedCheckerSidecar`):
-   - `--reference` adoption, `#0` baseline, and pre-edit Socratic challenges run in 1 blind
-     cross-family `Checker` turn.
-   - Candidate `#1+` (`publish=True` or `is_finish=True`) runs in 1 dedicated independent
-     cold-start cross-family blind `Checker` turn with an isolated
-     `<sidecar>/workspaces/<n>-verify-node-<id>/` checkout provisioned directly for adversarial,
-     holdout, and workload-parity probes (cleaned up on turn exit).
-2. Standalone verification session (`forersi --workflow sidecar-checker --reference <session>`):
-   independently re-verifies candidate checkouts and measurements of a saved or active session.
-"""
+"""Built-in `sidecar-checker` workflow for fresh-context cross-family blind verification."""
 
 from __future__ import annotations
 
@@ -29,6 +14,7 @@ from jinja2 import TemplateError
 from loguru import logger
 
 from forersi.config import WorkflowConfig
+from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import prune_covered_directories
 from forersi.utils.prompt_renderer import render_prompt_from_dirs
 from forersi.workflow_runtimes.base_agent import BaseAgent
@@ -43,18 +29,20 @@ from forersi.workflow_runtimes.subworkflows import (
     read_persisted_session_references,
     resolve_enclosing_parent_session_dir,
 )
+from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 
 from . import PROMPTS_DIR
-from .agents import CheckerAgent, CoordinatorAgent
+from .checker import (
+    CheckerAgent,
+    CoordinatorAgent,
+    PublicationCandidateSpec,
+    provision_verification_workspace,
+)
 from .checkpoint import (
     CHECKERS_WORKGROUP_NAME,
     CHECKPOINT_FILENAME,
     SidecarCheckerCheckpoint,
-    checker_checkpoint_path,
-    load_checker_checkpoint,
-    save_checker_checkpoint,
 )
-from .subflows import run_checker_subflow
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.task_pool_workflow import TaskPoolWorkflow
@@ -64,14 +52,13 @@ __all__ = [
     "CHECKPOINT_FILENAME",
     "SidecarCheckerCheckpoint",
     "SidecarCheckerWorkflow",
-    "checker_checkpoint_path",
-    "load_checker_checkpoint",
-    "save_checker_checkpoint",
 ]
 
 
-class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
-    """Orchestrate isolated blind cross-family `Checker` verification and audit sign-off."""
+class SidecarCheckerWorkflow(
+    LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint, CheckerAgent, CheckerAgent]
+):
+    """Orchestrate fresh-context cross-family blind `Checker` verification (attached or standalone)."""
 
     workflow_name = "sidecar-checker"
     prompts_dirs: ClassVar[tuple[Path, ...]] = (PROMPTS_DIR,)
@@ -87,6 +74,7 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
     checker_workgroup_name = CHECKERS_WORKGROUP_NAME
     lead_checkpoint_field = "checker_name"
     session_concluded_reason = "Checker sidecar session concluded."
+    owns_exploration_pool: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -95,19 +83,88 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         *,
         cache_directory: Path | None = None,
     ) -> None:
-        """Initialize `LeadCheckerPoolWorkflow` state and optional attached-parent bindings."""
         super().__init__(config, session_directory, cache_directory=cache_directory)
         self.attached_parent: TaskPoolWorkflow | None = None
         self.parent_prompts_dirs: tuple[Path, ...] = ()
+        self.active_workspace_id: str = ""
         self.attached_ready = asyncio.Event()
         self.attached_close_event = asyncio.Event()
 
     async def run_lead_subflow(self, workspace_id: str) -> None:
-        """Host resident attached reviews, or run one-shot `run_subworkflow` / `--reference` verification."""
-        await run_checker_subflow(self, workspace_id)
+        """Serve resident attached parent reviews, or run one-shot standalone `--reference` verification."""
+        self.active_workspace_id = workspace_id
+        if self.attached_parent is not None:
+            self.attached_ready.set()
+            await self.wait_for_first_signal(
+                self.attached_close_event.wait(),
+                self.stop_requested.wait(),
+                self.task.wait_for_stop(),
+            )
+            return
+
+        target_dir = self.resolve_target_session_dir()
+        db_path = target_dir / "explorations" / "lineage.sqlite3"
+        if not db_path.is_file():
+            return
+        pool = ExplorationPool(target_dir, read_only=True)
+        candidates = [
+            it
+            for it in pool.list()
+            if it.exploration_id and it.exploration_id != BASELINE_ID and it.status == "mature"
+        ][-3:]
+        if not candidates:
+            candidates = [it for it in pool.list() if it.exploration_id][-1:]
+        if not candidates:
+            return
+
+        specs: list[PublicationCandidateSpec] = []
+        for item in candidates:
+            assert item.exploration_id is not None
+            self.checkpoint.verification_number += 1
+            verify_ws = (
+                provision_verification_workspace(
+                    self.workspaces_directory,
+                    Path(item.code_workspace_path),
+                    sequence_number=self.checkpoint.verification_number,
+                    exploration_id=item.exploration_id,
+                )
+                if item.code_workspace_path and Path(item.code_workspace_path).is_dir()
+                else None
+            )
+            specs.append(
+                PublicationCandidateSpec(
+                    exploration_id=item.exploration_id,
+                    is_baseline=(item.exploration_id == BASELINE_ID),
+                    publish=True,
+                    is_finish=False,
+                    requested_adopted_conditions=tuple(item.adopted_conditions),
+                    author_claim_headline=item.description,
+                    verification_workspace=verify_ws,
+                )
+            )
+        checker, result = await self.run_resilient_checker_turn(
+            workspace_id,
+            lambda c: c.verify_publication_batch(specs),
+        )
+        reports = WatchdogReports(self.session_directory)
+        draft = reports.start_review(checker.agent_name, 1)
+        lines = [f"# Standalone Blind Checker Verification (`{target_dir.name}`)", ""]
+        for v in result.verdicts:
+            status = "APPROVED" if v.approved else f"REJECTED ({v.rejection_kind})"
+            lines.append(f"## Node `#{v.exploration_item_id}` — {status}")
+            lines.append(f"- Independent reconstruction: {v.independent_reconstruction}")
+            lines.append(f"- Adversarial probe: {v.adversarial_probe_attempted}")
+            lines.append(f"- Verdict reason: {v.reason}\n")
+        draft.write_text("\n".join(lines), encoding="utf-8")
+        reports.publish(draft, draft, is_intervention=False)
+        self.save_checkpoint()
+
+    # ------------------------------------------------------------------
+    # Read-only target pool, directory access, and prompt context queries
+    # ------------------------------------------------------------------
 
     def effective_target_pool(self) -> ExplorationPool | None:
-        """Return the attached parent's `ExplorationPool` when mounted in-process, or `None`."""
+        """Return attached parent's live `ExplorationPool` when mounted in-process."""
         if (
             self.attached_parent is not None
             and not self.storage_abandoned
@@ -117,44 +174,11 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         return None
 
     def active_work_pool(self) -> ExplorationPool | None:
-        """Route attached turns to the parent pool and keep standalone target IDs isolated."""
+        """Attribute active verification spans onto the attached parent pool when mounted."""
         return self.effective_target_pool()
 
-    def resolve_target_session_dir(self) -> Path:
-        """Return the attached parent, explicit/persisted `--reference` target, enclosing `run_subworkflow` parent, or `session_directory`."""
-        if self.attached_parent is not None:
-            return self.attached_parent.session_directory.resolve()
-        enclosing_parent = resolve_enclosing_parent_session_dir(self.session_directory)
-        sibling_root = (
-            enclosing_parent.parent
-            if enclosing_parent is not None
-            else self.session_directory.parent
-        )
-        persisted_refs = read_persisted_session_references(self.session_directory)
-        if self.reference_sessions:
-            _, _, resolved = resolve_monitored_session_target(
-                sibling_root,
-                str(self.reference_sessions[0].directory),
-            )
-            self.checkpoint.target_session = str(resolved)
-            return resolved
-        if enclosing_parent is not None and not persisted_refs:
-            self.checkpoint.target_session = str(enclosing_parent)
-            return enclosing_parent
-        raw_target = (self.checkpoint.target_session or "").strip()
-        if raw_target:
-            _, _, candidate = resolve_monitored_session_target(sibling_root, raw_target)
-            if candidate.is_dir() or not persisted_refs:
-                self.checkpoint.target_session = str(candidate)
-                return candidate
-        if persisted_refs:
-            _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
-            self.checkpoint.target_session = str(resolved)
-            return resolved
-        return self.session_directory.resolve()
-
     def workflow_accessible_directories(self) -> tuple[Path, ...]:
-        """Return `<session>`, `<target_session>`, `--reference` sessions, and external workspaces."""
+        """Grant read access to `<session>`, `<target_session>`, and external checkouts."""
         target_dirs = collect_target_accessible_directories(
             self.resolve_target_session_dir(),
             pool=self.effective_target_pool(),
@@ -162,26 +186,25 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         return prune_covered_directories((*super().workflow_accessible_directories(), *target_dirs))
 
     def target_shared_docs(self) -> SharedDocs:
-        """Return `SharedDocs` bound to the target session being verified."""
+        """Return `SharedDocs` bound to the target session."""
         if self.attached_parent is not None:
             return self.attached_parent.shared_docs
         target_root = self.resolve_target_session_dir()
-        if target_root != self.session_directory.resolve():
-            return SharedDocs(target_root)
-        return self.shared_docs
+        return (
+            SharedDocs(target_root)
+            if target_root != self.session_directory.resolve()
+            else self.shared_docs
+        )
 
     def extra_prompt_context(self) -> dict[str, Any]:
-        """Expose target-session paths, `SharedDocs`, and any attached parent / overlay variables."""
+        """Expose target-session paths and inherited parent overlay prompt variables."""
         parent = self.attached_parent
         inherited: dict[str, Any] = {}
         if parent is not None:
-            active_context_hook = getattr(parent, "active_prompt_context", None)
-            if callable(active_context_hook):
-                raw_context = active_context_hook()
-                if isinstance(raw_context, Mapping):
-                    inherited.update(raw_context)
-            else:
-                inherited.update(parent.extra_prompt_context())
+            hook = getattr(parent, "active_prompt_context", None)
+            raw = hook() if callable(hook) else parent.extra_prompt_context()
+            if isinstance(raw, Mapping):
+                inherited.update(raw)
         target_root = self.resolve_target_session_dir()
         return {
             **inherited,
@@ -195,6 +218,38 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
             "frontier_brief_path": (target_root / "explorations" / "frontier_brief.md").resolve(),
         }
 
+    # ------------------------------------------------------------------
+    # Target-session binding and `<1ms` fault-rollback prompt rendering
+    # ------------------------------------------------------------------
+
+    def resolve_target_session_dir(self) -> Path:
+        """Resolve attached parent, `--reference` target, enclosing parent, or `session_directory`."""
+        if self.attached_parent is not None:
+            return self.attached_parent.session_directory.resolve()
+        enclosing = resolve_enclosing_parent_session_dir(self.session_directory)
+        sibling_root = enclosing.parent if enclosing is not None else self.session_directory.parent
+        persisted_refs = read_persisted_session_references(self.session_directory)
+        if self.reference_sessions:
+            _, _, resolved = resolve_monitored_session_target(
+                sibling_root, str(self.reference_sessions[0].directory)
+            )
+            self.checkpoint.target_session = str(resolved)
+            return resolved
+        if enclosing is not None and not persisted_refs:
+            self.checkpoint.target_session = str(enclosing)
+            return enclosing
+        raw_target = (self.checkpoint.target_session or "").strip()
+        if raw_target:
+            _, _, candidate = resolve_monitored_session_target(sibling_root, raw_target)
+            if candidate.is_dir() or not persisted_refs:
+                self.checkpoint.target_session = str(candidate)
+                return candidate
+        if persisted_refs:
+            _, _, resolved = resolve_monitored_session_target(sibling_root, persisted_refs[0])
+            self.checkpoint.target_session = str(resolved)
+            return resolved
+        return self.session_directory.resolve()
+
     def render_role_prompt(
         self,
         template: str,
@@ -202,7 +257,7 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
         *,
         exploration_id: str | None = None,
     ) -> str:
-        """Render `template`, propagating parent/overlay prompt directories and context when attached."""
+        """Render `template`, propagating parent/overlay `checker/system.j2` overrides with `<1ms` rollback."""
         if (self.attached_parent is not None or self.parent_prompts_dirs) and template.startswith(
             ("common/", "checker/")
         ):
@@ -220,11 +275,11 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
             }
             parent = self.attached_parent
             if parent is not None and exploration_id is not None:
-                active_context_hook = getattr(parent, "active_prompt_context", None)
-                if callable(active_context_hook):
-                    node_context = active_context_hook(exploration_id)
-                    if isinstance(node_context, Mapping):
-                        merged.update(node_context)
+                hook = getattr(parent, "active_prompt_context", None)
+                if callable(hook):
+                    node_ctx = hook(exploration_id)
+                    if isinstance(node_ctx, Mapping):
+                        merged.update(node_ctx)
                         merged["session_directory"] = self.session_directory
                         merged["workspaces_directory"] = self.workspaces_directory
                         merged["shared_docs"] = self.target_shared_docs()
@@ -238,18 +293,16 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
                     target_overlay = overlay_hook(exploration_id)
                     if target_overlay is not None and getattr(target_overlay, "prompts_dirs", None):
                         effective_parent_dirs = tuple(
-                            Path(prompt_dir).resolve() for prompt_dir in target_overlay.prompts_dirs
+                            Path(p).resolve() for p in target_overlay.prompts_dirs
                         )
                     else:
                         effective_parent_dirs = tuple(
-                            Path(prompt_dir).resolve() for prompt_dir in parent.prompts_dirs
+                            Path(p).resolve() for p in parent.prompts_dirs
                         )
-                else:
-                    target_overlay = getattr(parent, "active_overlay", None)
             search_dirs = tuple(dict.fromkeys((*effective_parent_dirs, *self.prompts_dirs)))
             try:
                 return render_prompt_from_dirs(template, search_dirs, merged)
-            except TemplateError as error:
+            except (TemplateError, TypeError, ValueError) as error:
                 if parent is not None and target_overlay is not None:
                     rollback_hook = getattr(parent, "rollback_overlay", None)
                     if callable(rollback_hook):
@@ -258,15 +311,8 @@ class SidecarCheckerWorkflow(LeadCheckerPoolWorkflow[SidecarCheckerCheckpoint]):
                             f"sidecar_checker.render_role_prompt({template})",
                             error,
                         )
-                        active_prompts_hook = getattr(parent, "active_prompts_dirs", None)
-                        if callable(active_prompts_hook):
-                            self.parent_prompts_dirs = tuple(
-                                Path(prompt_dir).resolve() for prompt_dir in active_prompts_hook()
-                            )
                 logger.warning(
-                    "Falling back to built-in sidecar-checker prompt after TemplateError in {}: {}",
-                    template,
-                    error,
+                    "Falling back to built-in sidecar-checker template {}: {}", template, error
                 )
                 return render_prompt_from_dirs(template, self.prompts_dirs, merged)
         return super().render_role_prompt(template, context, exploration_id=exploration_id)

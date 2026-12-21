@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from statistics import median
 from time import monotonic
 
 from forersi.agent_runtimes.saved_transcript import (
@@ -30,39 +31,62 @@ from forersi.agent_runtimes.saved_transcript import (
 )
 from forersi.agent_runtimes.usage import collect_session_usage
 from forersi.config import WorkflowConfig
-from forersi.reporting import BASELINE_ID
-from forersi.reporting.frontier_brief import FRONTIER_BRIEF_FILENAME, MATURE_ARCHIVE_FILENAME
-from forersi.utils.paths import prune_covered_directories, write_private_text
+from forersi.utils.paths import prune_covered_directories
+from forersi.workflow_runtimes.experiment_report import EXPERIMENT_REPORT_FILENAME
 from forersi.workflow_runtimes.exploration_pool import (
-    ACTIVE_EXPLORATION_STATUSES,
     EXPLORATION_DB_FILENAME,
     EXPLORATIONS_DIR_NAME,
+    ExplorationItem,
     ExplorationPool,
+    compute_settled_since_primary_advance,
     database_commit_token,
 )
+from forersi.workflow_runtimes.inflight_pulse import (
+    InFlightPulseMonitor,
+    InFlightWakeCriteria,
+    MemberInFlightPulse,
+)
+from forersi.workflow_runtimes.metric_comparisons import (
+    FRONTIER_BRIEF_FILENAME,
+    MATURE_ARCHIVE_FILENAME,
+    comparable_groups,
+    group_measurements,
+)
 from forersi.workflow_runtimes.session_location import is_foreign_os_path
+from forersi.workflow_runtimes.shared_docs import SHARED_DIR_NAME
 from forersi.workflow_runtimes.task import TASK_DIR_NAME, Task
+from forersi.workflow_runtimes.task_state import read_reference_landmarks
+from forersi.workflow_runtimes.turn1_briefing import (
+    read_kick_respawn_counts,
+    read_planned_rotation_counts,
+)
+from forersi.workflow_runtimes.types import BASELINE_ID
 from forersi.workflow_runtimes.watchdog_reports import WatchdogReports
 from forersi.workflow_runtimes.workflow_runner import WorkflowRunner
 
 __all__ = [
+    "InFlightPulseMonitor",
+    "InFlightWakeCriteria",
+    "MemberInFlightPulse",
     "SessionMonitor",
     "SessionSnapshot",
     "build_monitored_session_context",
     "capture_session_snapshot",
     "collect_target_accessible_directories",
+    "count_settled_candidates_behind_external_reference",
+    "count_trailing_non_mature_candidates",
+    "derive_session_checkin_horizon_seconds",
     "evaluate_wakeup_reasons",
     "filter_non_report_primary_paths",
-    "is_derived_summary_report_path",
     "resolve_monitored_session_target",
     "summarize_session_agent_conversations",
-    "write_and_summarize_monitored_context",
 ]
 
 MONITOR_POLL_SECONDS = 0.5
 MAX_CACHED_POOL_SNAPSHOTS = 128
 POOL_SNAPSHOT_CACHE_LOCK = threading.Lock()
 POOL_SNAPSHOT_CACHE: OrderedDict[Path, tuple[tuple[object, ...], PoolCounters]] = OrderedDict()
+SHARED_INFLIGHT_PULSE_MONITOR = InFlightPulseMonitor()
 DERIVED_SUMMARY_REPORT_FILENAMES: frozenset[str] = frozenset(
     {
         "experiment_report.md",
@@ -89,6 +113,10 @@ class PoolCounters:
     stage_evaluations_count: int = 0
     completed_stages_count: int = 0
     failed_attempts: int = 0
+    non_advancing_streak: int = 0
+    external_reference_lag_count: int = 0
+    settled_node_p50_seconds: float = 0.0
+    min_active_estimated_seconds: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +137,8 @@ class SessionSnapshot:
     active_workflow_error: str | None = None
     experiment_blocker: str | None = None
     live_running_agents: int = 0
+    target_profile_ready: bool = False
+    experiment_runbook_ready: bool = False
     baseline_settled: bool = False
     total_items: int = 0
     queued_items: int = 0
@@ -119,8 +149,13 @@ class SessionSnapshot:
     stage_evaluations_count: int = 0
     completed_stages_count: int = 0
     failed_attempts: int = 0
+    non_advancing_streak: int = 0
+    external_reference_lag_count: int = 0
+    settled_node_p50_seconds: float = 0.0
+    min_active_estimated_seconds: int | None = None
     watchdog_reports_count: int = 0
     watchdog_interventions_count: int = 0
+    kick_respawns_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         """Convert this snapshot into a JSON-serializable dictionary."""
@@ -142,10 +177,34 @@ class SessionMonitor:
                 +-- monotonic() >= deadline                --> wake (`scheduled_check_window`)
     """
 
-    def __init__(self, output_dir: Path) -> None:
-        """Bind default `output_dir` holding sibling or child monitored session directories."""
+    def __init__(
+        self,
+        output_dir: Path,
+        *,
+        pulse_criteria: InFlightWakeCriteria | None = None,
+    ) -> None:
+        """Bind default `output_dir` and zero-LLM `InFlightPulseMonitor`."""
         self.output_dir = output_dir.resolve()
         self.seen_baseline_settled_sessions: set[str] = set()
+        self.seen_target_profile_sessions: set[str] = set()
+        self.seen_experiment_runbook_sessions: set[str] = set()
+        self.pulse_monitor = InFlightPulseMonitor(pulse_criteria)
+
+    def sample_inflight_pulses(self, session_ref: str | None) -> tuple[MemberInFlightPulse, ...]:
+        """Sample incremental mid-turn JSONL and workspace diff pulses for `session_ref`."""
+        if not session_ref or not session_ref.strip():
+            return ()
+        _, _, session_dir = resolve_monitored_session_target(self.output_dir, session_ref.strip())
+        return self.pulse_monitor.sample_session(session_dir)
+
+    async def sample_inflight_pulses_async(
+        self,
+        session_ref: str | None,
+    ) -> tuple[MemberInFlightPulse, ...]:
+        """Sample incremental `MemberInFlightPulse` snapshots off the event loop."""
+        if not session_ref or not session_ref.strip():
+            return ()
+        return await asyncio.to_thread(self.sample_inflight_pulses, session_ref)
 
     def snapshot(self, session_ref: str | None) -> SessionSnapshot | None:
         """Capture the current `SessionSnapshot` for `session_ref`, or `None` when unset."""
@@ -165,15 +224,19 @@ class SessionMonitor:
         session_ref: str | None,
         *,
         extra_session_refs: Sequence[str] = (),
-        timeout_seconds: float,
+        timeout_seconds: float | None = None,
         wake_after_events: int = 1,
         min_routine_interval_seconds: float = 0.0,
+        wake_on_cold_start_files: bool = False,
+        wake_on_stagnation_streaks: bool = False,
+        stall_threshold: int = 3,
         wake_on_watchdog_reports: bool = True,
+        wake_on_inflight_pulses: bool = True,
+        include_stage_delta: bool = True,
         interrupt_event: asyncio.Event | None = None,
         on_poll: Callable[[], None] | None = None,
     ) -> tuple[SessionSnapshot | None, list[str]]:
-        """Block with zero LLM spend until an urgent fault, debounced progress delta, or `timeout_seconds`."""
-        bounded_timeout = max(0.2, float(timeout_seconds))
+        """Block with zero LLM spend until an urgent fault, causal milestone, pulse signal, or check window."""
         event_target = max(1, int(wake_after_events))
         targets: list[str] = []
         for candidate in (session_ref, *extra_session_refs):
@@ -181,19 +244,38 @@ class SessionMonitor:
                 targets.append(candidate.strip())
 
         baselines: dict[str, SessionSnapshot] = {}
+        primary_snap: SessionSnapshot | None = None
         for ref in targets:
             snap = await self.snapshot_async(ref)
             if snap is not None:
+                if primary_snap is None:
+                    primary_snap = snap
                 baselines[ref] = snap
                 if snap.baseline_settled:
                     self.seen_baseline_settled_sessions.add(snap.session_directory)
+                if snap.target_profile_ready:
+                    self.seen_target_profile_sessions.add(snap.session_directory)
+                if snap.experiment_runbook_ready:
+                    self.seen_experiment_runbook_sessions.add(snap.session_directory)
+                if wake_on_inflight_pulses and snap.exists and snap.live_running_agents > 0:
+                    initial_pulses = await self.sample_inflight_pulses_async(ref)
+                    self.pulse_monitor.seed_baseline(snap.session_directory, initial_pulses)
+
+        resolved_timeout: float | None
+        if timeout_seconds is not None:
+            resolved_timeout = max(0.2, float(timeout_seconds))
+        else:
+            derived = derive_session_checkin_horizon_seconds(primary_snap)
+            resolved_timeout = float(derived) if derived is not None else None
 
         started_at = monotonic()
         routine_ready_at = started_at + max(
             0.0,
-            min(float(min_routine_interval_seconds), bounded_timeout),
+            min(float(min_routine_interval_seconds), resolved_timeout)
+            if resolved_timeout is not None
+            else float(min_routine_interval_seconds),
         )
-        deadline = started_at + bounded_timeout
+        deadline = started_at + resolved_timeout if resolved_timeout is not None else None
         while True:
             if on_poll is not None:
                 on_poll()
@@ -201,7 +283,8 @@ class SessionMonitor:
                 return await self.snapshot_async(session_ref), ["operator_or_stop_signal"]
 
             now = monotonic()
-            allow_routine = now >= routine_ready_at
+            deadline_reached = deadline is not None and now >= deadline
+            allow_routine = now >= routine_ready_at or deadline_reached
             for ref in targets:
                 baseline = baselines.get(ref)
                 current = await self.snapshot_async(ref)
@@ -214,12 +297,39 @@ class SessionMonitor:
                     baseline_already_seen=(
                         current.session_directory in self.seen_baseline_settled_sessions
                     ),
-                    allow_routine=allow_routine or now >= deadline,
+                    target_profile_already_seen=(
+                        current.session_directory in self.seen_target_profile_sessions
+                    ),
+                    experiment_runbook_already_seen=(
+                        current.session_directory in self.seen_experiment_runbook_sessions
+                    ),
+                    allow_routine=allow_routine,
+                    wake_on_cold_start_files=wake_on_cold_start_files,
+                    wake_on_stagnation_streaks=wake_on_stagnation_streaks,
+                    stall_threshold=stall_threshold,
                     wake_on_watchdog_reports=wake_on_watchdog_reports,
+                    include_stage_delta=include_stage_delta,
                 )
+                if (
+                    wake_on_inflight_pulses
+                    and allow_routine
+                    and current.exists
+                    and current.live_running_agents > 0
+                ):
+                    pulses = await self.sample_inflight_pulses_async(ref)
+                    reasons.extend(
+                        self.pulse_monitor.evaluate_wakeup_signals(
+                            current.session_directory,
+                            pulses,
+                        )
+                    )
                 if reasons:
                     if "baseline_settled" in reasons:
                         self.seen_baseline_settled_sessions.add(current.session_directory)
+                    if "cold_start_target_profile_ready" in reasons:
+                        self.seen_target_profile_sessions.add(current.session_directory)
+                    if "cold_start_experiment_runbook_ready" in reasons:
+                        self.seen_experiment_runbook_sessions.add(current.session_directory)
                     prefix = (
                         f"[{current.session_name}] "
                         if len(targets) > 1 and ref != session_ref
@@ -228,10 +338,14 @@ class SessionMonitor:
                     tagged = [f"{prefix}{r}" if prefix else r for r in reasons]
                     return current, tagged
 
-            if now >= deadline:
+            if deadline_reached:
                 return await self.snapshot_async(session_ref), ["scheduled_check_window"]
 
-            sleep_slice = min(MONITOR_POLL_SECONDS, max(0.05, deadline - now))
+            sleep_slice = (
+                min(MONITOR_POLL_SECONDS, max(0.05, deadline - now))
+                if deadline is not None
+                else MONITOR_POLL_SECONDS
+            )
             if interrupt_event is not None:
                 try:
                     await asyncio.wait_for(interrupt_event.wait(), timeout=sleep_slice)
@@ -242,14 +356,47 @@ class SessionMonitor:
                 await asyncio.sleep(sleep_slice)
 
 
+def derive_session_checkin_horizon_seconds(
+    snapshot: SessionSnapshot | None,
+    *,
+    active_estimated_seconds: Sequence[int] = (),
+    fallback_elapsed_seconds: float = 0.0,
+) -> int | None:
+    """Derive a same-order fallback check-in interval from observed active leases or settled node p50.
+
+    Returns `None` when neither active experiment estimates nor settled node durations nor positive
+    session elapsed runtime exist yet, avoiding hardcoded magic-second constants.
+    """
+    positive_estimates = [int(est) for est in active_estimated_seconds if int(est) > 0]
+    if (
+        snapshot is not None
+        and snapshot.min_active_estimated_seconds is not None
+        and snapshot.min_active_estimated_seconds > 0
+    ):
+        positive_estimates.append(int(snapshot.min_active_estimated_seconds))
+    if positive_estimates:
+        return max(1, min(positive_estimates))
+    if snapshot is not None and snapshot.settled_node_p50_seconds > 0:
+        return max(1, round(snapshot.settled_node_p50_seconds))
+    if fallback_elapsed_seconds > 0:
+        return max(1, round(fallback_elapsed_seconds))
+    return None
+
+
 def evaluate_wakeup_reasons(
     baseline: SessionSnapshot,
     current: SessionSnapshot,
     *,
     event_target: int,
     baseline_already_seen: bool = False,
+    target_profile_already_seen: bool = False,
+    experiment_runbook_already_seen: bool = False,
     allow_routine: bool = True,
+    wake_on_cold_start_files: bool = False,
+    wake_on_stagnation_streaks: bool = False,
+    stall_threshold: int = 3,
     wake_on_watchdog_reports: bool = True,
+    include_stage_delta: bool = True,
 ) -> list[str]:
     """Compare `current` against `baseline`, separating immediate lifecycle faults from progress deltas."""
     reasons: list[str] = []
@@ -268,6 +415,20 @@ def evaluate_wakeup_reasons(
     if not allow_routine:
         return reasons
 
+    if wake_on_cold_start_files:
+        if (
+            not target_profile_already_seen
+            and not baseline.target_profile_ready
+            and current.target_profile_ready
+        ):
+            reasons.append("cold_start_target_profile_ready")
+        if (
+            not experiment_runbook_already_seen
+            and not baseline.experiment_runbook_ready
+            and current.experiment_runbook_ready
+        ):
+            reasons.append("cold_start_experiment_runbook_ready")
+
     if not baseline_already_seen and not baseline.baseline_settled and current.baseline_settled:
         reasons.append("baseline_settled")
 
@@ -277,14 +438,39 @@ def evaluate_wakeup_reasons(
     ):
         reasons.append("inner_watchdog_intervention_published")
 
+    if current.kick_respawns_count > baseline.kick_respawns_count:
+        kick_delta = current.kick_respawns_count - baseline.kick_respawns_count
+        reasons.append(f"inner_kick_respawn_published(kicks=+{kick_delta})")
+
     settled_delta = max(0, current.settled_items - baseline.settled_items)
     failed_delta = max(0, current.failed_attempts - baseline.failed_attempts)
-    stage_delta = max(0, current.stage_evaluations_count - baseline.stage_evaluations_count)
+    stage_delta = (
+        max(0, current.stage_evaluations_count - baseline.stage_evaluations_count)
+        if include_stage_delta
+        else 0
+    )
     if settled_delta + failed_delta + stage_delta >= event_target:
         parts = [f"settled=+{settled_delta}", f"failed=+{failed_delta}"]
         if stage_delta > 0:
             parts.append(f"stages=+{stage_delta}")
         reasons.append(f"inner_progress_advanced({','.join(parts)})")
+
+    if wake_on_stagnation_streaks:
+        threshold = max(1, int(stall_threshold))
+        if (
+            current.non_advancing_streak >= threshold
+            and current.non_advancing_streak >= baseline.non_advancing_streak + threshold
+        ):
+            reasons.append(f"frontier_stall_streak(non_advancing={current.non_advancing_streak})")
+        if (
+            current.external_reference_lag_count >= threshold
+            and current.external_reference_lag_count
+            >= baseline.external_reference_lag_count + threshold
+        ):
+            reasons.append(
+                "external_reference_lag_streak("
+                f"settled_behind_reference={current.external_reference_lag_count})"
+            )
     return reasons
 
 
@@ -410,9 +596,16 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
     running_agents = sum(1 for row in live_agents if row.get("state") in ("running", "queued"))
 
     counters = read_cached_pool_counters(session_dir)
+    shared_dir = session_dir / SHARED_DIR_NAME
+    target_profile_ready = (shared_dir / "target_profile.md").is_file()
+    experiment_runbook_ready = (shared_dir / "experiment_runbook.md").is_file()
     watchdog_store = WatchdogReports(session_dir)
     watchdog_reports_count = len(watchdog_store.published_names())
     watchdog_interventions_count = len(watchdog_store.intervention_names())
+    kick_counts = read_kick_respawn_counts(
+        session_dir / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+    )
+    kick_respawns_count = sum(kick_counts.values())
     return SessionSnapshot(
         session_name=session_name,
         session_directory=str(session_dir),
@@ -428,6 +621,8 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         active_workflow_error=active_workflow_error,
         experiment_blocker=counters.experiment_blocker,
         live_running_agents=running_agents,
+        target_profile_ready=target_profile_ready,
+        experiment_runbook_ready=experiment_runbook_ready,
         baseline_settled=counters.baseline_settled,
         total_items=counters.total_items,
         queued_items=counters.queued_items,
@@ -438,8 +633,13 @@ def capture_session_snapshot(output_dir: Path, session_ref: str) -> SessionSnaps
         stage_evaluations_count=counters.stage_evaluations_count,
         completed_stages_count=counters.completed_stages_count,
         failed_attempts=counters.failed_attempts,
+        non_advancing_streak=counters.non_advancing_streak,
+        external_reference_lag_count=counters.external_reference_lag_count,
+        settled_node_p50_seconds=counters.settled_node_p50_seconds,
+        min_active_estimated_seconds=counters.min_active_estimated_seconds,
         watchdog_reports_count=watchdog_reports_count,
         watchdog_interventions_count=watchdog_interventions_count,
+        kick_respawns_count=kick_respawns_count,
     )
 
 
@@ -469,6 +669,10 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
     failed_attempts = 0
     baseline_settled = False
     experiment_blocker: str | None = None
+    non_advancing_streak = 0
+    external_reference_lag_count = 0
+    settled_durations: list[float] = []
+    active_estimates: list[int] = []
     try:
         pool = ExplorationPool(session_dir, read_only=True)
         items, session_progress = pool.read_progress()
@@ -483,21 +687,51 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
                 queued_items += 1
             elif item.status == "experimenting":
                 experimenting_items += 1
+                if exploration_id:
+                    report_file = pool.item_file(
+                        exploration_id,
+                        EXPERIMENT_REPORT_FILENAME,
+                        name=item.name,
+                    )
+                    if report_file.is_file():
+                        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                            payload = json.loads(report_file.read_text(encoding="utf-8"))
+                            if isinstance(payload, Mapping):
+                                raw_est = payload.get("estimated_seconds")
+                                if (
+                                    isinstance(raw_est, int | float)
+                                    and not isinstance(raw_est, bool)
+                                    and int(raw_est) > 0
+                                ):
+                                    active_estimates.append(int(raw_est))
             elif item.status == "mature":
                 mature_items += 1
                 if exploration_id != BASELINE_ID:
                     settled_items += 1
                     if item.reused_from is not None:
                         reused_settled_items += 1
+                dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
+                if dur is not None and dur > 0:
+                    settled_durations.append(float(dur))
             elif item.status in ("retired", "rejected"):
                 settled_items += 1
                 if item.reused_from is not None:
                     reused_settled_items += 1
+                dur = item.node_duration_seconds(None) or item.total_experiment_seconds()
+                if dur is not None and dur > 0:
+                    settled_durations.append(float(dur))
             stage_evaluations_count += len(item.prior_stage_evaluations)
             completed_stages_count += len(item.prior_stage_durations)
             if exploration_id:
                 failed_attempts += pool.archived_attempt_count(exploration_id, name=item.name)
-    except Exception:
+        non_advancing_streak = max(
+            count_trailing_non_mature_candidates(items),
+            compute_settled_since_primary_advance(items),
+        )
+        external_reference_lag_count = count_settled_candidates_behind_external_reference(
+            session_dir, items
+        )
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
         return PoolCounters()
 
     counters = PoolCounters(
@@ -512,6 +746,12 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
         stage_evaluations_count=stage_evaluations_count,
         completed_stages_count=completed_stages_count,
         failed_attempts=failed_attempts,
+        non_advancing_streak=non_advancing_streak,
+        external_reference_lag_count=external_reference_lag_count,
+        settled_node_p50_seconds=(
+            round(float(median(settled_durations)), 1) if settled_durations else 0.0
+        ),
+        min_active_estimated_seconds=min(active_estimates) if active_estimates else None,
     )
     if post_token is not None and post_token == token:
         with POOL_SNAPSHOT_CACHE_LOCK:
@@ -520,6 +760,115 @@ def read_cached_pool_counters(session_dir: Path) -> PoolCounters:
             while len(POOL_SNAPSHOT_CACHE) > MAX_CACHED_POOL_SNAPSHOTS:
                 POOL_SNAPSHOT_CACHE.popitem(last=False)
     return counters
+
+
+def count_trailing_non_mature_candidates(items: Sequence[ExplorationItem]) -> int:
+    """Count consecutive settled non-baseline candidate nodes at the tail that failed to reach `mature`."""
+    settled = [
+        item
+        for item in items
+        if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired")
+    ]
+    streak = 0
+    for item in reversed(settled):
+        if item.status == "retired":
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def collect_comparable_external_landmarks(session_dir: Path) -> list[tuple[str, str, float]]:
+    """Collect `(condition, metric, value)` external reference anchors from task revisions and `shared/`."""
+    anchors: list[tuple[str, str, float]] = []
+    for entry in read_reference_landmarks(session_dir):
+        if isinstance(entry, tuple) and len(entry) >= 4:
+            cond, metric, _, val = entry[0], entry[1], entry[2], entry[3]
+            if (
+                isinstance(cond, str)
+                and isinstance(metric, str)
+                and isinstance(val, int | float)
+                and not isinstance(val, bool)
+            ):
+                anchors.append((cond.strip(), metric.strip(), float(val)))
+        else:
+            cond = getattr(entry, "condition", None)
+            metric = getattr(entry, "metric", None)
+            val = getattr(entry, "value", None)
+            reproducible = getattr(entry, "reproducible_in_env", None)
+            if (
+                reproducible is not False
+                and isinstance(cond, str)
+                and isinstance(metric, str)
+                and isinstance(val, int | float)
+                and not isinstance(val, bool)
+            ):
+                anchors.append((cond.strip(), metric.strip(), float(val)))
+
+    calibrated_file = session_dir / SHARED_DIR_NAME / "reference_landmarks.json"
+    if calibrated_file.is_file():
+        with suppress(OSError, UnicodeError, json.JSONDecodeError):
+            raw = json.loads(calibrated_file.read_text(encoding="utf-8"))
+            entries = (
+                raw.get("landmarks")
+                if isinstance(raw, Mapping)
+                else (raw if isinstance(raw, list) else None)
+            )
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, Mapping) or entry.get("reproducible_in_env") is False:
+                        continue
+                    cond = entry.get("condition")
+                    metric = entry.get("metric")
+                    val = entry.get("value")
+                    if (
+                        isinstance(cond, str)
+                        and cond.strip()
+                        and isinstance(metric, str)
+                        and metric.strip()
+                        and isinstance(val, int | float)
+                        and not isinstance(val, bool)
+                    ):
+                        anchors.append((cond.strip(), metric.strip(), float(val)))
+    return anchors
+
+
+def count_settled_candidates_behind_external_reference(
+    session_dir: Path,
+    items: Sequence[ExplorationItem],
+) -> int:
+    """Return settled candidate count while any comparable axis still trails a known external floor/target."""
+    item_list = list(items)
+    settled_candidates = [
+        item
+        for item in item_list
+        if item.exploration_id != BASELINE_ID and item.status in ("mature", "retired", "rejected")
+    ]
+    if not settled_candidates:
+        return 0
+    anchors = collect_comparable_external_landmarks(session_dir)
+    if not anchors:
+        return 0
+    _, groups = group_measurements(item_list, include_stage_history=False)
+    groups = comparable_groups(item_list, groups)
+    for key, observations in groups.items():
+        valid_vals = [
+            float(obs.measurement.value)
+            for obs in observations
+            if obs.measurement.value is not None
+        ]
+        if not valid_vals:
+            continue
+        condition, metric, _, direction = key
+        matched_vals = [val for c, m, val in anchors if c == condition and m == metric]
+        if not matched_vals:
+            continue
+        if direction == "higher":
+            if max(valid_vals) < max(matched_vals):
+                return len(settled_candidates)
+        elif min(valid_vals) > min(matched_vals):
+            return len(settled_candidates)
+    return 0
 
 
 def is_derived_summary_report_path(candidate_path: str | Path) -> bool:
@@ -552,6 +901,13 @@ def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, o
                 scan_targets.append((f"subworkflows/{child_dir.name}/", child_dir))
 
     for member_prefix, root_directory in scan_targets:
+        wf_runtime_dir = (
+            root_directory
+            / WorkflowConfig.RUNTIME_DIR_NAME
+            / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+        )
+        planned_counts = read_planned_rotation_counts(wf_runtime_dir)
+        kick_counts = read_kick_respawn_counts(wf_runtime_dir)
         for workgroup_name, agent_name in sorted(discover_saved_members(root_directory)):
             transcripts = list_saved_member_transcript_files(
                 root_directory,
@@ -561,12 +917,24 @@ def summarize_session_agent_conversations(session_dir: Path) -> list[dict[str, o
             if not transcripts:
                 continue
             ordered_paths = [str(transcript_path) for transcript_path in transcripts]
+            local_member = f"{workgroup_name}/{agent_name}"
+            total_resets = max(0, len(ordered_paths) - 1)
+            planned_rotations = min(total_resets, planned_counts.get(local_member, 0))
+            kick_respawns = min(
+                max(0, total_resets - planned_rotations),
+                kick_counts.get(local_member, 0),
+            )
             rows.append(
                 {
-                    "member": f"{member_prefix}{workgroup_name}/{agent_name}",
+                    "member": f"{member_prefix}{local_member}",
                     "workgroup": workgroup_name,
                     "conversation_count": len(ordered_paths),
-                    "reset_count": max(0, len(ordered_paths) - 1),
+                    "reset_count": total_resets,
+                    "planned_rotation_count": planned_rotations,
+                    "kick_respawn_count": kick_respawns,
+                    "unexpected_reset_count": max(
+                        0, total_resets - planned_rotations - kick_respawns
+                    ),
                     "latest_transcript_path": ordered_paths[-1],
                     "all_transcript_paths": ordered_paths,
                 }
@@ -583,7 +951,7 @@ def build_monitored_session_context(
     """Return objective ground-truth file paths, node velocity, usage, and transcript paths for `session_ref`."""
     if not session_ref or not session_ref.strip():
         return None
-    with suppress(Exception):
+    with suppress(OSError, sqlite3.Error, ValueError, KeyError, TypeError):
         _, _, session_dir = resolve_monitored_session_target(
             default_output_dir,
             session_ref.strip(),
@@ -594,6 +962,7 @@ def build_monitored_session_context(
         db_path = session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME
         items = []
         metric_progress = []
+        target_pool: ExplorationPool | None = None
         if db_path.is_file():
             target_pool = ExplorationPool(session_dir, read_only=True)
             items = target_pool.list()
@@ -606,7 +975,7 @@ def build_monitored_session_context(
         configured_units = 0
         budget_status: dict[str, object] | None = None
         if (session_dir / WorkflowConfig.RUNTIME_DIR_NAME / TASK_DIR_NAME).is_dir():
-            with suppress(Exception):
+            with suppress(OSError, ValueError, KeyError, TypeError):
                 saved_task = Task(session_dir, auto_start_clock=False)
                 saved_task.base_elapsed_seconds = max(saved_task.base_elapsed_seconds, active_secs)
                 if live_task is not None:
@@ -637,16 +1006,13 @@ def build_monitored_session_context(
         nodes_summary: list[dict[str, object]] = []
         explorations_dir = (session_dir / EXPLORATIONS_DIR_NAME).resolve()
         workspaces_dir = (session_dir / "workspaces").resolve()
-        target_pool_for_paths = (
-            ExplorationPool(session_dir, read_only=True) if db_path.is_file() else None
-        )
         for item in items:
             exploration_id = item.exploration_id or ""
             node_usage = usage.by_node.get(exploration_id)
             artifacts_dir: str | None = None
             patch_path: str | None = None
-            if target_pool_for_paths is not None and exploration_id:
-                item_dir = target_pool_for_paths.item_directory(exploration_id, item.name)
+            if target_pool is not None and exploration_id:
+                item_dir = target_pool.item_directory(exploration_id, item.name)
                 candidate_artifacts = (item_dir / "artifacts").resolve()
                 if candidate_artifacts.is_dir():
                     artifacts_dir = str(candidate_artifacts)
@@ -683,14 +1049,47 @@ def build_monitored_session_context(
                 }
             )
         conversations = summarize_session_agent_conversations(session_dir)
-        stateful_resets = {
-            str(row["member"]): reset_count
+        non_stateful_workgroups = {"auditors", "checkers", "global"}
+        non_stateful_prefixes = ("auditors/", "checkers/", "global/")
+
+        def is_stateful_worker_row(row: Mapping[str, object]) -> bool:
+            workgroup = str(row.get("workgroup") or "")
+            member = str(row.get("member") or "")
+            return (
+                workgroup not in non_stateful_workgroups
+                and not member.startswith(non_stateful_prefixes)
+                and not any(f"/{prefix}" in member for prefix in non_stateful_prefixes)
+            )
+
+        planned_rotations = {
+            str(row["member"]): planned_count
             for row in conversations
-            if isinstance(reset_count := row.get("reset_count"), int)
-            and reset_count > 0
-            and str(row.get("workgroup") or "") not in {"checkers", "global"}
-            and not str(row.get("member", "")).startswith(("checkers/", "global/"))
+            if isinstance(planned_count := row.get("planned_rotation_count"), int)
+            and planned_count > 0
+            and is_stateful_worker_row(row)
         }
+        stateful_resets = {
+            str(row["member"]): unexpected_count
+            for row in conversations
+            if isinstance(unexpected_count := row.get("unexpected_reset_count"), int)
+            and unexpected_count > 0
+            and is_stateful_worker_row(row)
+        }
+        kick_respawns = {
+            str(row["member"]): kick_count
+            for row in conversations
+            if isinstance(kick_count := row.get("kick_respawn_count"), int)
+            and kick_count > 0
+            and is_stateful_worker_row(row)
+        }
+        inflight_pulses = [
+            pulse.to_dict()
+            for pulse in SHARED_INFLIGHT_PULSE_MONITOR.sample_session(
+                session_dir,
+                live_agents=live_agents,
+                items=items,
+            )
+        ]
         watchdog_paths = [str(p.resolve()) for p in WatchdogReports(session_dir).list()]
         coord_transcripts = [
             p
@@ -763,7 +1162,10 @@ def build_monitored_session_context(
                     for harness_key, stats in usage.by_harness.items()
                 },
             },
+            "planned_context_rotations": planned_rotations,
+            "kick_respawns": kick_respawns,
             "stateful_role_resets": stateful_resets,
+            "inflight_pulses": inflight_pulses,
             "live_agents": live_agents,
             "agent_conversations": conversations,
         }
@@ -854,187 +1256,3 @@ def read_runtime_files(session_dir: Path) -> tuple[dict[str, object], list[dict[
                             }
                         )
     return session_info, live_agents
-
-
-def write_and_summarize_monitored_context(
-    session_directory: Path,
-    full_context: Mapping[str, object] | None,
-    *,
-    coverage_cursor: Mapping[str, object] | None = None,
-    filename: str = "target_context_snapshot.json",
-    max_json_bytes: int = 3000,
-) -> tuple[Path | None, dict[str, object] | None]:
-    """Persist full monitored `target_context` on disk and return an `O(1)` `<=3 KB` prompt summary."""
-    if not full_context:
-        return None, None
-    snapshot_path = (
-        session_directory.expanduser().resolve() / WorkflowConfig.RUNTIME_DIR_NAME / filename
-    )
-    snapshot_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private_text(
-        snapshot_path,
-        json.dumps(dict(full_context), ensure_ascii=False, indent=2, default=str) + "\n",
-    )
-
-    raw_nodes = full_context.get("nodes_summary")
-    nodes = (
-        [row for row in raw_nodes if isinstance(row, Mapping)]
-        if isinstance(raw_nodes, list)
-        else []
-    )
-    active_nodes = [
-        row for row in nodes if str(row.get("status") or "") in ACTIVE_EXPLORATION_STATUSES
-    ]
-    settled_nodes = [
-        row for row in nodes if str(row.get("status") or "") not in ACTIVE_EXPLORATION_STATUSES
-    ]
-    mature_count = sum(1 for row in nodes if row.get("status") == "mature")
-    retired_count = sum(1 for row in nodes if row.get("status") == "retired")
-
-    raw_transcripts = full_context.get("all_transcript_paths")
-    transcripts = (
-        [str(p) for p in raw_transcripts if isinstance(p, str)]
-        if isinstance(raw_transcripts, list)
-        else []
-    )
-    raw_reports = full_context.get("watchdog_report_paths")
-    watchdog_reports = (
-        [str(p) for p in raw_reports if isinstance(p, str)] if isinstance(raw_reports, list) else []
-    )
-    raw_metrics = full_context.get("metric_progress")
-    metric_rows = (
-        [row for row in raw_metrics if isinstance(row, Mapping)]
-        if isinstance(raw_metrics, list)
-        else []
-    )
-    raw_usage = full_context.get("usage")
-    usage_map = raw_usage if isinstance(raw_usage, Mapping) else {}
-    raw_budget_status = full_context.get("budget_status")
-    budget_status_map = (
-        dict(raw_budget_status)
-        if isinstance(raw_budget_status, Mapping) and raw_budget_status
-        else None
-    )
-    raw_resets = full_context.get("stateful_role_resets")
-    resets_map = raw_resets if isinstance(raw_resets, Mapping) else {}
-    disk_free = full_context.get("disk_free_gib")
-
-    anomalies: list[str] = []
-    if resets_map:
-        anomalies.append(f"stateful_role_resets={dict(resets_map)}")
-    if isinstance(disk_free, (int, float)) and float(disk_free) < 8.0:
-        anomalies.append(f"low_disk_free_gib={disk_free}")
-
-    def compact_node_row(row: Mapping[str, object], *, name_limit: int) -> dict[str, object]:
-        raw_parents = row.get("parents")
-        entry: dict[str, object] = {
-            "id": str(row.get("id") or ""),
-            "name": str(row.get("name") or "")[:name_limit],
-            "status": row.get("status"),
-            "parents": list(raw_parents) if isinstance(raw_parents, (list, tuple)) else [],
-        }
-        for key in ("turns", "cost_usd", "experiment_seconds"):
-            val = row.get(key)
-            if val:
-                entry[key] = val
-        return entry
-
-    def compact_leader_row(row: Mapping[str, object]) -> dict[str, object]:
-        return {
-            key: row.get(key)
-            for key in ("condition", "metric", "best_id", "best_value", "settled_since_best")
-            if row.get(key) is not None
-        }
-
-    def build_summary(
-        *,
-        node_limit: int,
-        name_limit: int,
-        leader_limit: int,
-        report_limit: int,
-        transcript_limit: int,
-        include_extra_paths: bool,
-    ) -> dict[str, object]:
-        selected_active = active_nodes[: min(6, node_limit)]
-        remaining_slots = max(0, node_limit - len(selected_active))
-        selected_settled = settled_nodes[-remaining_slots:] if remaining_slots > 0 else []
-        selected_nodes = [
-            compact_node_row(row, name_limit=name_limit)
-            for row in (*selected_active, *selected_settled)
-        ]
-        summary: dict[str, object] = {
-            "snapshot_path": str(snapshot_path),
-            "session_directory": full_context.get("session_directory"),
-            "database_path": full_context.get("database_path"),
-            "counts": {
-                "total_nodes": len(nodes),
-                "mature_nodes": mature_count,
-                "retired_nodes": retired_count,
-                "active_nodes": len(active_nodes),
-                "transcript_files": len(transcripts),
-                "watchdog_reports": len(watchdog_reports),
-            },
-            "active_or_recent_nodes": selected_nodes,
-            "frontier_leaders": [compact_leader_row(row) for row in metric_rows[:leader_limit]],
-            "usage": {
-                key: usage_map.get(key)
-                for key in (
-                    "active_seconds",
-                    "total_turns",
-                    "total_tokens",
-                    "cost_usd",
-                    "time_weighted_unit_utilization",
-                )
-                if usage_map.get(key) is not None
-            },
-            "disk_free_gib": disk_free,
-            "active_anomalies": anomalies,
-            "recent_watchdog_reports": watchdog_reports[-report_limit:] if report_limit > 0 else [],
-            "all_transcript_paths": transcripts[-transcript_limit:] if transcript_limit > 0 else [],
-        }
-        if budget_status_map is not None:
-            summary["budget_status"] = budget_status_map
-        if include_extra_paths:
-            for key in (
-                "shared_directory",
-                "operator_intent_path",
-                "knowledge_base_directory",
-                "report_path",
-                "frontier_brief_path",
-            ):
-                if full_context.get(key) is not None:
-                    summary[key] = full_context.get(key)
-        if coverage_cursor:
-            summary["coverage_cursor"] = dict(coverage_cursor)
-        return summary
-
-    summary = build_summary(
-        node_limit=12,
-        name_limit=48,
-        leader_limit=4,
-        report_limit=5,
-        transcript_limit=4,
-        include_extra_paths=True,
-    )
-    budgets = (
-        (10, 36, 4, 3, 2, True),
-        (6, 28, 3, 2, 1, True),
-        (4, 24, 2, 1, 1, False),
-        (2, 20, 1, 0, 1, False),
-        (0, 16, 0, 0, 1, False),
-    )
-    for node_lim, name_lim, leader_lim, report_lim, tx_lim, extra_paths in budgets:
-        if (
-            len(json.dumps(summary, ensure_ascii=False, default=str).encode("utf-8"))
-            <= max_json_bytes
-        ):
-            break
-        summary = build_summary(
-            node_limit=node_lim,
-            name_limit=name_lim,
-            leader_limit=leader_lim,
-            report_limit=report_lim,
-            transcript_limit=tx_lim,
-            include_extra_paths=extra_paths,
-        )
-    return snapshot_path, summary

@@ -1,0 +1,540 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
+
+"""SQLite schema specification, WAL commit tokens, row serialization, and transactional file helpers.
+
+Owns the single canonical `explorations` table column specification (generating `CREATE TABLE`,
+`INSERT`, and `UPDATE` statements without duplicated column lists), 28B+24B WAL commit-token
+detection, recursive-CTE DAG cycle checks, and `ExitStack`-paired item file helpers.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Collection, Sequence
+from contextlib import ExitStack, suppress
+from os import SEEK_END
+from pathlib import Path
+from stat import S_ISREG
+
+from pydantic import BaseModel, ValidationError
+
+from forersi.utils.paths import write_private_text
+from forersi.workflow_runtimes.experiment_report import (
+    EXPERIMENT_REPORT_FILENAME,
+    ExperimentMetricResult,
+    StageEvaluationRecord,
+)
+from forersi.workflow_runtimes.exploration_pool.models import (
+    PROGRESS_FILENAME,
+    ExplorationItem,
+    progress_markdown,
+)
+from forersi.workflow_runtimes.session_location import rebase_workspace_path_string
+
+__all__ = [
+    "ADDITIVE_EXPLORATION_COLUMNS",
+    "CREATE_EXPLORATIONS_TABLE_SQL",
+    "INSERT_EXPLORATION_SQL",
+    "SQLITE_BUSY_TIMEOUT_SECONDS",
+    "UPDATE_EXPLORATION_SQL",
+    "allocate_item_workspace",
+    "ancestor_ids_for_parents",
+    "append_record_file",
+    "database_commit_token",
+    "downgrade_measurements_to_failed",
+    "item_from_row",
+    "next_evaluation_step",
+    "read_items",
+    "read_submission",
+    "row_values",
+    "sync_progress_file",
+    "sync_report_json_measurements",
+    "validate_exploration_schema",
+    "validate_parent_links",
+]
+
+SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
+
+EXPLORATION_TABLE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("exploration_id", "TEXT PRIMARY KEY NOT NULL"),
+    ("task_revision_number", "INTEGER NOT NULL"),
+    ("name", "TEXT NOT NULL"),
+    ("description", "TEXT NOT NULL"),
+    ("status", "TEXT NOT NULL"),
+    ("parent_exploration_ids", "TEXT NOT NULL"),
+    ("required_parent_exploration_id", "TEXT"),
+    ("provisioned_from_parent_id", "TEXT"),
+    ("code_workspace_path", "TEXT"),
+    ("submitted_workspace_fingerprint", "TEXT"),
+    ("verified_workspace_fingerprint", "TEXT"),
+    ("experiment_spec", "TEXT"),
+    ("experiment_result", "TEXT"),
+    ("branch_stop_reason", "TEXT"),
+    ("cleanup_pending", "INTEGER NOT NULL DEFAULT 0"),
+    ("reused_from", "TEXT"),
+    ("started_at_seconds", "REAL"),
+    ("measured_at_seconds", "REAL"),
+    ("completed_at_seconds", "REAL"),
+    ("active_work_seconds", "REAL"),
+    ("active_work_started_at_seconds", "REAL"),
+    ("evaluation_step", "INTEGER"),
+    ("prior_stage_evaluations", "TEXT NOT NULL DEFAULT '[]'"),
+    ("experiment_commands", "TEXT NOT NULL DEFAULT '[]'"),
+    ("estimated_seconds", "INTEGER"),
+    ("prior_stage_durations", "TEXT NOT NULL DEFAULT '[]'"),
+    ("prior_stage_unit_durations", "TEXT NOT NULL DEFAULT '[]'"),
+    ("experiment_duration_seconds", "INTEGER"),
+    ("experiment_unit_seconds", "INTEGER"),
+    ("required_units", "INTEGER NOT NULL DEFAULT 1"),
+    ("target_metrics", "TEXT NOT NULL DEFAULT '[]'"),
+    ("experiment_summary", "TEXT"),
+    ("measurements", "TEXT NOT NULL DEFAULT '[]'"),
+    ("analysis_summary", "TEXT"),
+    ("adopted_conditions", "TEXT NOT NULL DEFAULT '[]'"),
+    ("workgroup_name", "TEXT"),
+    ("explorer_name", "TEXT"),
+    ("explorer_model", "TEXT"),
+    ("checker_name", "TEXT"),
+    ("checker_model", "TEXT"),
+    ("experimenter_name", "TEXT"),
+    ("experimenter_model", "TEXT"),
+    ("workflow_source", "TEXT"),
+    ("mechanism_family", "TEXT NOT NULL DEFAULT ''"),
+    ("external_refs", "TEXT NOT NULL DEFAULT '[]'"),
+)
+
+ADDITIVE_EXPLORATION_COLUMNS: dict[str, str] = {
+    "required_parent_exploration_id": "TEXT",
+    "provisioned_from_parent_id": "TEXT",
+    "explorer_model": "TEXT",
+    "checker_model": "TEXT",
+    "experimenter_model": "TEXT",
+    "workflow_source": "TEXT",
+    "prior_stage_unit_durations": "TEXT NOT NULL DEFAULT '[]'",
+    "experiment_unit_seconds": "INTEGER",
+    "submitted_workspace_fingerprint": "TEXT",
+    "verified_workspace_fingerprint": "TEXT",
+    "active_work_seconds": "REAL",
+    "active_work_started_at_seconds": "REAL",
+    "mechanism_family": "TEXT NOT NULL DEFAULT ''",
+    "external_refs": "TEXT NOT NULL DEFAULT '[]'",
+}
+
+EXPLORATION_COLUMN_NAMES: tuple[str, ...] = tuple(name for name, _ in EXPLORATION_TABLE_COLUMNS)
+EXPECTED_EXPLORATION_COLUMNS: frozenset[str] = frozenset(EXPLORATION_COLUMN_NAMES)
+
+CREATE_EXPLORATIONS_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS explorations (\n    "
+    + ",\n    ".join(f"{name} {definition}" for name, definition in EXPLORATION_TABLE_COLUMNS)
+    + "\n)"
+)
+
+INSERT_EXPLORATION_SQL = (
+    "INSERT INTO explorations ("
+    + ", ".join(EXPLORATION_COLUMN_NAMES)
+    + ") VALUES ("
+    + ", ".join(f":{name}" for name in EXPLORATION_COLUMN_NAMES)
+    + ")"
+)
+
+UPDATE_EXPLORATION_SQL = (
+    "UPDATE explorations SET "
+    + ", ".join(f"{name}=:{name}" for name in EXPLORATION_COLUMN_NAMES if name != "exploration_id")
+    + " WHERE exploration_id=:exploration_id"
+)
+
+JSON_SERIALIZED_COLUMNS: tuple[str, ...] = (
+    "parent_exploration_ids",
+    "experiment_commands",
+    "prior_stage_durations",
+    "prior_stage_unit_durations",
+    "prior_stage_evaluations",
+    "target_metrics",
+    "measurements",
+    "adopted_conditions",
+    "external_refs",
+)
+
+
+def database_commit_token(database_path: Path) -> tuple[object, ...] | None:
+    """Read SQLite's file-change counter and WAL salt/size header without holding open descriptors.
+
+    Combines `lineage.sqlite3`'s 32-bit change counter (`bytes[24:28]`) with `lineage.sqlite3-wal`'s
+    checkpoint/salt header (`bytes[12:24]`) and byte length so both in-process and external commits
+    invalidate `ExplorationPool`'s RAM cache deterministically across Linux, macOS, and Windows.
+    """
+    try:
+        db_stat = database_path.stat()
+        with database_path.open("rb") as db_stream:
+            db_header = db_stream.read(28)
+    except OSError:
+        return None
+    change_counter = db_header[24:28] if len(db_header) >= 28 else b""
+    wal_path = database_path.with_name(f"{database_path.name}-wal")
+    wal_size = 0
+    wal_mtime = 0
+    wal_header = b""
+    try:
+        wal_stat = wal_path.stat()
+        wal_size = wal_stat.st_size
+        # An empty 0-byte `-wal` file carries zero uncommitted frames; normalize its mtime to 0 so
+        # merely opening a read connection never perturbs the commit token.
+        if wal_size > 0:
+            wal_mtime = wal_stat.st_mtime_ns
+            if wal_size >= 24:
+                with wal_path.open("rb") as wal_stream:
+                    wal_header = wal_stream.read(24)[12:24]
+    except OSError:
+        pass
+    return (
+        db_stat.st_ino,
+        db_stat.st_size,
+        db_stat.st_mtime_ns,
+        change_counter,
+        wal_size,
+        wal_mtime,
+        wal_header,
+    )
+
+
+def validate_exploration_schema(database: sqlite3.Connection) -> None:
+    """Verify that the `explorations` SQLite table matches `EXPECTED_EXPLORATION_COLUMNS`."""
+    columns = {
+        row["name"] for row in database.execute("PRAGMA table_info(explorations)").fetchall()
+    }
+    required_columns = EXPECTED_EXPLORATION_COLUMNS - frozenset(ADDITIVE_EXPLORATION_COLUMNS)
+    if not required_columns.issubset(columns) or not columns.issubset(EXPECTED_EXPLORATION_COLUMNS):
+        raise ValueError("ExplorationPool 'explorations' table uses an incompatible schema.")
+
+
+def ancestor_ids_for_parents(database: sqlite3.Connection, parents: Sequence[str]) -> set[str]:
+    """Return all direct and transitive ancestor IDs reachable from `parents`."""
+    if not parents:
+        return set()
+    rows = database.execute(
+        """WITH RECURSIVE ancestors(id) AS (
+               SELECT value FROM json_each(:parents)
+               UNION
+               SELECT parent.value FROM ancestors
+               JOIN explorations AS item ON item.exploration_id = ancestors.id
+               CROSS JOIN json_each(item.parent_exploration_ids) AS parent
+           )
+           SELECT id FROM ancestors""",
+        {"parents": json.dumps(list(parents))},
+    ).fetchall()
+    return {row["id"] for row in rows}
+
+
+def validate_parent_links(
+    database: sqlite3.Connection,
+    exploration_id: str,
+    parents: list[str],
+) -> None:
+    """Verify via recursive CTE that linking `exploration_id` under `parents` introduces no cycle.
+
+    Called inside `ExplorationPool.add` and `ExplorationPool.update` write transactions;
+    external parent IDs absent from the table are treated as leaf ancestors.
+    """
+    if exploration_id in ancestor_ids_for_parents(database, parents):
+        raise ValueError(f"Exploration {exploration_id!r} cannot be its own ancestor.")
+
+
+def next_evaluation_step(database: sqlite3.Connection) -> int:
+    """Allocate the next 1-based monotonic evaluation step across active and archived stages."""
+    max_step = 0
+    for row in database.execute(
+        "SELECT evaluation_step, prior_stage_evaluations FROM explorations"
+    ):
+        step = row["evaluation_step"]
+        if isinstance(step, int) and step > max_step:
+            max_step = step
+        raw_prior = row["prior_stage_evaluations"]
+        if raw_prior:
+            with suppress(ValueError, TypeError):
+                for entry in json.loads(raw_prior):
+                    if isinstance(entry, dict):
+                        pstep = entry.get("evaluation_step")
+                        if isinstance(pstep, int) and pstep > max_step:
+                            max_step = pstep
+    return max_step + 1
+
+
+def row_values(item: ExplorationItem) -> dict[str, object]:
+    """Serialize one validated `ExplorationItem` into SQLite named-parameter bindings."""
+    return {
+        "exploration_id": item.exploration_id,
+        "task_revision_number": item.task_revision_number,
+        "name": item.name,
+        "description": item.description,
+        "status": item.status,
+        "branch_stop_reason": item.branch_stop_reason,
+        "cleanup_pending": item.cleanup_pending,
+        "reused_from": item.reused_from,
+        "started_at_seconds": item.started_at_seconds,
+        "measured_at_seconds": item.measured_at_seconds,
+        "completed_at_seconds": item.completed_at_seconds,
+        "active_work_seconds": item.active_work_seconds,
+        "active_work_started_at_seconds": item.active_work_started_at_seconds,
+        "evaluation_step": item.evaluation_step,
+        "prior_stage_evaluations": json.dumps(
+            [stage.model_dump(mode="json") for stage in item.prior_stage_evaluations],
+            ensure_ascii=False,
+        ),
+        "parent_exploration_ids": json.dumps(item.parent_exploration_ids, ensure_ascii=False),
+        "required_parent_exploration_id": item.required_parent_exploration_id,
+        "provisioned_from_parent_id": item.provisioned_from_parent_id,
+        "code_workspace_path": item.code_workspace_path,
+        "submitted_workspace_fingerprint": item.submitted_workspace_fingerprint,
+        "verified_workspace_fingerprint": item.verified_workspace_fingerprint,
+        "experiment_spec": item.experiment_spec,
+        "experiment_commands": json.dumps(item.experiment_commands, ensure_ascii=False),
+        "estimated_seconds": item.estimated_seconds,
+        "prior_stage_durations": json.dumps(item.prior_stage_durations, ensure_ascii=False),
+        "prior_stage_unit_durations": json.dumps(
+            item.prior_stage_unit_durations, ensure_ascii=False
+        ),
+        "experiment_duration_seconds": item.experiment_duration_seconds,
+        "experiment_unit_seconds": item.experiment_unit_seconds,
+        "required_units": item.required_units,
+        "target_metrics": json.dumps(
+            [target.model_dump(mode="json") for target in item.target_metrics],
+            ensure_ascii=False,
+        ),
+        "experiment_result": item.experiment_result,
+        "experiment_summary": item.experiment_summary,
+        "measurements": json.dumps(
+            [measurement.model_dump(mode="json") for measurement in item.measurements],
+            ensure_ascii=False,
+        ),
+        "analysis_summary": item.analysis_summary,
+        "adopted_conditions": json.dumps(item.adopted_conditions, ensure_ascii=False),
+        "workgroup_name": item.workgroup_name,
+        "explorer_name": item.explorer_name,
+        "explorer_model": item.explorer_model,
+        "checker_name": item.checker_name,
+        "checker_model": item.checker_model,
+        "experimenter_name": item.experimenter_name,
+        "experimenter_model": item.experimenter_model,
+        "workflow_source": item.workflow_source,
+        "mechanism_family": item.mechanism_family,
+        "external_refs": json.dumps(item.external_refs, ensure_ascii=False),
+    }
+
+
+def item_from_row(
+    row: sqlite3.Row,
+    *,
+    session_directory: Path | None = None,
+) -> ExplorationItem:
+    """Deserialize a SQLite `explorations` row into an `ExplorationItem`."""
+    fields = dict(row)
+    for key in JSON_SERIALIZED_COLUMNS:
+        if fields.get(key) is not None:
+            fields[key] = json.loads(fields[key])
+    if fields.get("mechanism_family") is None:
+        fields["mechanism_family"] = ""
+    if fields.get("external_refs") is None:
+        fields["external_refs"] = []
+    if "cleanup_pending" in fields:
+        fields["cleanup_pending"] = bool(fields["cleanup_pending"])
+    if fields.get("required_units") is None:
+        fields["required_units"] = 1
+    if session_directory is not None and isinstance(fields.get("code_workspace_path"), str):
+        raw_exploration_id = fields.get("exploration_id")
+        fields["code_workspace_path"] = rebase_workspace_path_string(
+            fields["code_workspace_path"],
+            session_directory,
+            exploration_id=str(raw_exploration_id) if raw_exploration_id is not None else None,
+        )
+    return ExplorationItem.model_validate(fields)
+
+
+def read_items(
+    database: sqlite3.Connection,
+    task_revision_number: int | None = None,
+    *,
+    session_directory: Path | None = None,
+) -> list[ExplorationItem]:
+    """Query exploration items in numeric-then-lexical ID order within `database`'s snapshot."""
+    query = "SELECT * FROM explorations"
+    parameters = () if task_revision_number is None else (task_revision_number,)
+    if parameters:
+        query += " WHERE task_revision_number = ?"
+    query += """ ORDER BY exploration_id GLOB '*[^0-9]*',
+        CASE WHEN exploration_id NOT GLOB '*[^0-9]*' THEN length(ltrim(exploration_id, '0')) END,
+        CASE WHEN exploration_id NOT GLOB '*[^0-9]*' THEN ltrim(exploration_id, '0') END, exploration_id"""
+    return [
+        item_from_row(row, session_directory=session_directory)
+        for row in database.execute(query, parameters)
+    ]
+
+
+def require_record_file(path: Path) -> None:
+    """Ensure `path` is an existing regular file with no symlink hops along its path."""
+    path = path.absolute()
+    if path.resolve(strict=True) != path or not S_ISREG(path.stat().st_mode):
+        raise OSError(
+            f"Expected a regular file at the assigned path, not a link or directory: {path}"
+        )
+
+
+def read_submission[Submission: BaseModel](path: Path, model: type[Submission]) -> Submission:
+    """Validate a JSON deliverable file at `path` against `model`, rejecting symlinks and formatting errors."""
+    try:
+        require_record_file(path)
+        return model.model_validate_json(path.read_bytes())
+    except OSError as error:
+        raise ValueError(f"Cannot read submission at {path}: {error.strerror or error}.") from error
+    except ValidationError as error:
+        problems = "; ".join(
+            f"{'.'.join(map(str, entry['loc'])) or 'file'}: {entry['msg']}"
+            for entry in error.errors(include_input=False, include_url=False)
+        )
+        raise ValueError(f"Invalid submission at {path}: {problems}") from error
+
+
+def allocate_item_workspace(workspace_root: Path, directory_name: str, undo: ExitStack) -> Path:
+    """Create `<workspace_root>/<directory_name>` matching an item's `explorations/` directory."""
+    root = workspace_root.resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    candidate = root / directory_name
+    suffix = 2
+    while candidate.exists() and (not candidate.is_dir() or any(candidate.iterdir())):
+        candidate = root / f"{directory_name}--{suffix}"
+        suffix += 1
+    created = not candidate.exists()
+    candidate.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if created:
+        undo.callback(candidate.rmdir)
+    return candidate.resolve()
+
+
+def truncate_record(path: Path, size: int) -> None:
+    """Restore `path` to byte length `size` when rolling back an aborted `write_transaction`."""
+    with path.open("r+b") as record:
+        record.truncate(size)
+
+
+def append_record_file(path: Path, entry: str, undo: ExitStack) -> None:
+    """Append `entry` to regular file `path` and register a byte-offset truncation callback on `undo`."""
+    require_record_file(path)
+    with path.open("r+b") as record:
+        size = record.seek(0, SEEK_END)
+        undo.callback(truncate_record, path, size)
+        record.write((entry.rstrip("\n") + "\n").encode("utf-8"))
+
+
+def sync_progress_file(
+    directory: Path,
+    before_item: ExplorationItem,
+    after_item: ExplorationItem,
+    undo: ExitStack,
+    *,
+    only_if_exists: bool = False,
+) -> None:
+    """Rewrite `<directory>/progress.md` when `after_item` changes its rendered Markdown summary."""
+    progress_path = directory / PROGRESS_FILENAME
+    if only_if_exists and not progress_path.is_file():
+        return
+    before_text = progress_markdown(before_item)
+    after_text = progress_markdown(after_item)
+    if before_text != after_text:
+        write_private_text(progress_path, after_text)
+        undo.callback(write_private_text, progress_path, before_text)
+
+
+def downgrade_measurements_to_failed(
+    measurements: Sequence[ExperimentMetricResult],
+    prior_stage_evaluations: Sequence[StageEvaluationRecord],
+    *,
+    tag_prefix: str,
+    reason: str,
+    target_conditions: Collection[str] | None = None,
+) -> tuple[
+    list[ExperimentMetricResult],
+    list[StageEvaluationRecord],
+    list[str],
+    bool,
+    bool,
+]:
+    """Downgrade matching `valid`/`reference` measurements to `failed` across active and prior stages."""
+    affected_conditions: list[str] = []
+
+    def rewrite_rows(
+        rows: Sequence[ExperimentMetricResult],
+    ) -> tuple[list[ExperimentMetricResult], bool]:
+        changed = False
+        rewritten: list[ExperimentMetricResult] = []
+        for row in rows:
+            if row.status in ("valid", "reference") and (
+                target_conditions is None or row.condition in target_conditions
+            ):
+                changed = True
+                if row.condition not in affected_conditions:
+                    affected_conditions.append(row.condition)
+                prior_val = (
+                    f"{row.value} {row.unit}".strip() if row.value is not None else row.status
+                )
+                tag = f"[{tag_prefix} {row.status} ({prior_val}): {reason}]"
+                evidence = row.evidence or ""
+                updated_evidence = evidence if tag in evidence else f"{evidence} {tag}".strip()
+                rewritten.append(
+                    row.model_copy(
+                        update={
+                            "status": "failed",
+                            "value": None,
+                            "evidence": updated_evidence,
+                        }
+                    )
+                )
+            else:
+                rewritten.append(row)
+        return rewritten, changed
+
+    new_measurements, active_changed = rewrite_rows(measurements)
+    new_prior_evals: list[StageEvaluationRecord] = []
+    prior_changed = False
+    for stage_record in prior_stage_evaluations:
+        stage_rows, stage_modified = rewrite_rows(stage_record.measurements)
+        if stage_modified:
+            prior_changed = True
+            new_prior_evals.append(stage_record.model_copy(update={"measurements": stage_rows}))
+        else:
+            new_prior_evals.append(stage_record)
+    return new_measurements, new_prior_evals, affected_conditions, active_changed, prior_changed
+
+
+def sync_report_json_measurements(
+    directory: Path,
+    new_measurements: Sequence[ExperimentMetricResult],
+    new_prior_evals: Sequence[StageEvaluationRecord],
+    *,
+    active_changed: bool,
+    prior_changed: bool,
+    undo: ExitStack,
+) -> None:
+    """Synchronize downgraded `measurements` into `experiment_report.json` and `stage-*.json` files."""
+
+    def rewrite_json_file(json_path: Path, rows: Sequence[ExperimentMetricResult]) -> None:
+        if not json_path.is_file():
+            return
+        with suppress(OSError, ValueError):
+            before_json = json_path.read_text(encoding="utf-8")
+            parsed = json.loads(before_json)
+            if isinstance(parsed, dict):
+                parsed["measurements"] = [metric.model_dump(mode="json") for metric in rows]
+                after_json = json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
+                if after_json != before_json:
+                    write_private_text(json_path, after_json)
+                    undo.callback(write_private_text, json_path, before_json)
+
+    if active_changed:
+        rewrite_json_file(directory / EXPERIMENT_REPORT_FILENAME, new_measurements)
+    if prior_changed:
+        for stage_record in new_prior_evals:
+            for stage_file in sorted(
+                directory.glob(f"experiment_report.stage-{stage_record.stage}-*.json")
+            ):
+                rewrite_json_file(stage_file, stage_record.measurements)

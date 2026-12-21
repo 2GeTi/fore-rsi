@@ -17,10 +17,10 @@ Observable symptoms include branches hand-writing slow Triton reductions when a 
 
 Select upstream reference sources according to the physical layer responsible for the current bottleneck:
 
-1. Model, artifact, and operator bottlenecks (`attention`, `MLA`, `linear/recurrent state`, `MoE`, `quantization`, `speculative decoding`, `sampling`) are best answered by reading the target model's `config.json` alongside public model hubs (whenever task rules allow adopting stronger published artifacts), specialized kernel repositories (`FlashAttention`, `FlashInfer`, `Flash Linear Attention`, `DeepEP`, `CUTLASS/CuTe`, `Triton`, `TileLang`, `AITER`, `mcoplib`), and vendor architecture guides (`Hopper`/`Blackwell`, `CDNA`, `MACA`).
-2. Single-instance scheduling, CUDA Graph, and KV-pool bottlenecks live inside engine cores (`vLLM`, `SGLang`, `TensorRT-LLM`, `LMDeploy`, `llama.cpp`, `MLC LLM`) and PyTorch Inductor/CUDA Graph capture internals.
-3. Multi-replica routing, tiered KV offloading, and P/D or attention-FFN disaggregation live in distributed serving and transport projects (`Dynamo`, `llm-d`, `AIBrix`, `LMCache`, `Mooncake`, `NIXL`, `3FS`, `FastAFD`, `UCX`, `UCCL`, `NCCL`/`RCCL`).
-4. Attribution and workload fidelity depend on matching native profilers (`Nsight Systems`, `Nsight Compute`, `PyTorch Profiler`, `rocprofv3`, `mcTracer`, `Perfetto`) with realistic arrival/context traces (`Azure`, `BurstGPT`, `LMSYS-Chat-1M`, `Mooncake FAST25`, `RULER`, `LongBench`) and standardized evaluators (`AIPerf`, `GuideLLM`, `MLPerf`, `InferenceX`).
+1. Model, artifact, and operator bottlenecks (attention, MLA, linear or recurrent state, MoE, quantization, speculative decoding, and sampling) are best answered by reading the target model's `config.json` alongside public model hubs (whenever task rules allow adopting stronger published artifacts), specialized kernel repositories (FlashAttention, FlashInfer, Flash Linear Attention, DeepEP, CUTLASS/CuTe, Triton, TileLang, AITER, and mcoplib), and vendor architecture guides (Hopper, Blackwell, CDNA, and MACA).
+2. Single-instance scheduling, CUDA Graph, and KV-pool bottlenecks live inside engine cores (vLLM, SGLang, TensorRT-LLM, LMDeploy, `llama.cpp`, and MLC LLM) and PyTorch Inductor/CUDA Graph capture internals.
+3. Multi-replica routing, tiered KV offloading, and P/D or attention-FFN disaggregation live in distributed serving and transport projects (Dynamo, `llm-d`, AIBrix, LMCache, Mooncake, NIXL, 3FS, FastAFD, UCX, UCCL, and NCCL/RCCL).
+4. Attribution and workload fidelity depend on matching native profilers (Nsight Systems, Nsight Compute, PyTorch Profiler, `rocprofv3`, `mcTracer`, and Perfetto) with realistic arrival/context traces (Azure, BurstGPT, LMSYS-Chat-1M, Mooncake FAST25, RULER, and LongBench) and standardized evaluators (AIPerf, GuideLLM, MLPerf, and InferenceX).
 
 Always check commit hashes, GPU architecture targets (`SM80` vs `SM90` vs `SM100`/`SM120`, `CDNA3/4`, `MACA`), and precision requirements (`BF16`, `FP8`, `NVFP4`, `MXFP4`, `INT8`) before assuming an upstream optimization or checkpoint transfers to the current host.
 
@@ -44,7 +44,7 @@ Always check commit hashes, GPU architecture targets (`SM80` vs `SM90` vs `SM100
 
 ## Boundaries and Exceptions
 
-When running inside a task with a pinned local engine checkout or offline cluster network, inspect the already-installed package versions (`pip list`, `git rev-parse HEAD`) and built-in `task/inference/knowledge_base/knowledge/` index first before fetching external repositories. Never upgrade global shared environment packages in place during an experiment if doing so mutates baseline `#0` reproducibility—test candidate library builds inside isolated worktrees or `PYTHONPATH` overlays.
+When running inside a task with a pinned local engine checkout or offline cluster network, inspect the already-installed package versions (`pip list`, `git rev-parse HEAD`) and built-in `task/inference/knowledge_base/knowledge/` index first before fetching external repositories. Never upgrade global shared environment packages in place during an experiment if doing so mutates baseline `#0` reproducibility; test candidate library builds inside isolated worktrees or `PYTHONPATH` overlays.
 
 ## Examples and References
 

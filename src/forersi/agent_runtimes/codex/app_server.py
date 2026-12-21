@@ -15,19 +15,27 @@ from secrets import token_urlsafe
 from typing import Any, Literal
 from uuid import uuid4
 
-import psutil
 from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
+from forersi.agent_runtimes.account_profiles import (
+    default_harness_config_dir,
+    resolve_profile_config_dir,
+)
 from forersi.agent_runtimes.codex.threads import CodexThread
 from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.config import AgentConfig
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS, read_stream_line
+from forersi.utils.process import (
+    BACKGROUND_PROCESS_FLAGS,
+    read_stream_line,
+    terminate_process_tree,
+)
 
 __all__ = [
     "CodexAppServer",
     "CodexAppServerError",
+    "resolve_codex_auto_compact_tokens",
 ]
 
 
@@ -54,7 +62,8 @@ class CodexAppServer:
             --> parse bound port from stderr --> open WebSocket & start `read_messages()`
             --> RPC `initialize` + notification `initialized`
         open_member()
-            --> RPC `config/read` --> `thread/resume` | `thread/start` | `thread/fork` --> CodexThread
+            --> RPC `config/read` [+ `configRequirements/read` if `web_search` unset]
+            --> `thread/resume` | `thread/start` | `thread/fork` --> CodexThread
         submit_message(client_id, mode)
             +-- "queue" --> `thread/queue/add` (`item/started` later maps `client_id -> turnId`)
             +-- "start" --> `turn/start` on an idle private worker
@@ -100,9 +109,11 @@ class CodexAppServer:
         # Maps each registered `clientUserMessageId` to the native `turnId` consuming it (`None` until started).
         self.pending_inputs: dict[str, str | None] = {}
         self.completed_step_turns: set[str] = set()
+        self.preempted_turns: set[str] = set()
         self.in_flight_items: dict[str, str] = {}
         self.reconciled_turns: set[str] = set()
         self.active_subagent_turns: set[tuple[str, str]] = set()
+        self.last_auto_compact_tokens: int | None = None
         self.collab_running_threads: set[str] = set()
         self.known_subagent_threads: set[str] = set()
         self.settled = asyncio.Condition()
@@ -142,6 +153,13 @@ class CodexAppServer:
                 --> read bound port from stderr --> connect Bearer WebSocket --> start `read_messages`
                 --> RPC `initialize` --> notify `initialized` (or `close()` on any startup failure)
         """
+        effective_dir = (
+            Path(codex_home).expanduser() if codex_home else resolve_profile_config_dir("codex")
+        )
+        child_env = {**os.environ, "CODEX_HOME": str(effective_dir)}
+        with suppress(OSError):
+            if effective_dir.resolve() != default_harness_config_dir("codex").resolve():
+                child_env.pop("OPENAI_API_KEY", None)
         self.process = await asyncio.create_subprocess_exec(
             str(executable),
             "app-server",
@@ -152,11 +170,12 @@ class CodexAppServer:
             "capability-token",
             "--ws-token-sha256",
             sha256(self.token.encode()).hexdigest(),
-            env=None if codex_home is None else {**os.environ, "CODEX_HOME": codex_home},
+            env=child_env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
             limit=self.STDERR_STREAM_LIMIT_BYTES,
+            start_new_session=(os.name != "nt"),
             creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         # Port 0 lets the OS assign a free port atomically; read the bound port from stderr, then
@@ -213,7 +232,7 @@ class CodexAppServer:
         Called by `CodexAgentRuntime.bind_conversation()` before attaching the TUI pane.
 
         Thread allocation flow:
-            `config/read` --> resolve active model & context/compaction overrides
+            `config/read` --> resolve active model, context/compaction & unset `web_search`
                 +-- `thread_id` present --> `thread/resume(excludeTurns=True)`
                 +-- fresh member        --> `thread/start(historyMode="paginated")`
         """
@@ -223,23 +242,60 @@ class CodexAppServer:
             native, thread_id=thread_id, requested_model=model
         )
         overrides: dict[str, Any] = {}
-        if native["model_context_window"] is None:
-            window = self.resolve_context_window(
-                native,
-                active_model,
-                target=context_window_tokens,
-            )
-            if window is not None:
-                overrides["model_context_window"] = window
+        resolved_window = resolve_codex_context_window(
+            native,
+            self.codex_home,
+            active_model,
+            target=context_window_tokens,
+        )
+        if native["model_context_window"] is None and resolved_window is not None:
+            overrides["model_context_window"] = resolved_window
         if (
             native["model_auto_compact_token_limit"] is None
             and native.get("model_post_turn_compact_threshold_percent") is None
         ):
             overrides["model_post_turn_compact_threshold_percent"] = auto_compact_percent
+        self.last_auto_compact_tokens = resolve_codex_auto_compact_tokens(
+            native,
+            self.codex_home,
+            active_model,
+            context_window_tokens=context_window_tokens,
+            auto_compact_percent=auto_compact_percent,
+        )
+        features = native.get("features")
+        if native.get("web_search") is None and (
+            not isinstance(features, dict)
+            or (
+                features.get("web_search_cached") is not True
+                and features.get("web_search_request") is not False
+                and features.get("web_search") is not False
+            )
+        ):
+            try:
+                requirements = (await self.request("configRequirements/read", {})).get(
+                    "requirements"
+                )
+            except CodexAppServerError:
+                requirements = False
+            if requirements is not False:
+                allowed_modes = (
+                    requirements.get("allowedWebSearchModes")
+                    if isinstance(requirements, dict)
+                    else None
+                )
+                if allowed_modes is None or (
+                    isinstance(allowed_modes, list) and "live" in allowed_modes
+                ):
+                    overrides["web_search"] = "live"
 
         parameters: dict[str, Any] = {"config": overrides, "cwd": cwd}
         if self.writable_roots:
-            overrides["sandbox_workspace_write"] = {"writable_roots": list(self.writable_roots)}
+            native_sandbox_write = native.get("sandbox_workspace_write")
+            workspace_write = (
+                dict(native_sandbox_write) if isinstance(native_sandbox_write, dict) else {}
+            )
+            workspace_write["writable_roots"] = list(self.writable_roots)
+            overrides["sandbox_workspace_write"] = workspace_write
         if effort is not None:
             overrides["model_reasoning_effort"] = effort
         if thread_id is not None:
@@ -335,6 +391,62 @@ class CodexAppServer:
                 self.pending_inputs[client_id] = response["turn"]["id"]
                 if mode == "start" and self.on_prompt_accepted is not None:
                     self.on_prompt_accepted()
+
+    async def preempt_and_steer_turn(self, message: str) -> str:
+        """Interrupt active foreground Codex turns/subagents immediately and start a steered turn.
+
+        Reserves the replacement `clientUserMessageId` in `self.pending_inputs` before sending
+        `turn/interrupt` so `wait_for_settle()` stays continuously blocked across the mid-turn
+        interruption and only resolves once the steered continuation turn completes.
+        """
+        thread_id = self.thread_id
+        if thread_id is None or self.connection is None or not self.pending_inputs:
+            raise RuntimeError("Codex member has no active workflow turn to preempt.")
+        active_turn_ids = [tid for tid in set(self.pending_inputs.values()) if tid is not None]
+        active_subagents = list(self.active_subagent_turns)
+        steer_client_id = str(uuid4())
+        self.pending_inputs[steer_client_id] = None
+        self.preempted_turns.update(active_turn_ids)
+        try:
+            for sub_tid, sub_turn in active_subagents:
+                with suppress(CodexAppServerError):
+                    await self.request(
+                        "turn/interrupt",
+                        {"threadId": sub_tid, "turnId": sub_turn},
+                    )
+            for turn_id in active_turn_ids:
+                with suppress(CodexAppServerError):
+                    await self.request(
+                        "turn/interrupt",
+                        {"threadId": thread_id, "turnId": turn_id},
+                    )
+            if active_turn_ids:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(2.0), self.settled:
+                        await self.settled.wait_for(
+                            lambda: (
+                                self.connection is None
+                                or not any(
+                                    tid in self.pending_inputs.values() for tid in active_turn_ids
+                                )
+                            )
+                        )
+            response = await self.request(
+                "turn/start",
+                {
+                    "threadId": thread_id,
+                    "clientUserMessageId": steer_client_id,
+                    "input": [{"type": "text", "text": message}],
+                },
+            )
+            if steer_client_id in self.pending_inputs:
+                self.pending_inputs[steer_client_id] = response["turn"]["id"]
+            return steer_client_id
+        except BaseException:
+            async with self.settled:
+                self.pending_inputs.pop(steer_client_id, None)
+                self.settled.notify_all()
+            raise
 
     async def interrupt_completed_turns(self) -> None:
         """Interrupt idle submitted turns and reconcile a missing completion on the next wake.
@@ -604,10 +716,15 @@ class CodexAppServer:
                 self.reconciled_turns.remove(turn_id)
                 return
             self.bind_turn_inputs(turn)
-            was_completed_step = turn_id in self.completed_step_turns
+            was_intentional_interrupt = (
+                turn_id in self.completed_step_turns or turn_id in self.preempted_turns
+            )
             self.completed_step_turns.discard(turn_id)
+            self.preempted_turns.discard(turn_id)
             accepted_statuses = (
-                {"completed", "interrupted", "cancelled"} if was_completed_step else {"completed"}
+                {"completed", "interrupted", "cancelled"}
+                if was_intentional_interrupt
+                else {"completed"}
             )
             error = (
                 None
@@ -617,6 +734,7 @@ class CodexAppServer:
         elif method == "error" and not parameters["willRetry"]:
             turn_id = parameters["turnId"]
             self.completed_step_turns.discard(turn_id)
+            self.preempted_turns.discard(turn_id)
             error = parameters["error"]["message"]
         else:
             return
@@ -745,44 +863,6 @@ class CodexAppServer:
         first = models[0] if models and isinstance(models[0], dict) else None
         return first["id"] if first and isinstance(first.get("id"), str) else None
 
-    def resolve_context_window(
-        self,
-        native: dict[str, Any],
-        active_model: str | None,
-        *,
-        target: int = AgentConfig.CONTEXT_WINDOW_TOKENS,
-    ) -> int | None:
-        """Resolve `min(target, max_capacity)` for `active_model` in Codex.
-
-        Priority order:
-            `model_catalog_json` set?
-                +-- Yes --> `min(target, entry.max_context_window or entry.context_window)` (or `None`)
-                +-- No  --> OpenAI catalog provider (`models_cache.json`)?
-                                +-- Hit  --> `min(target, entry.max_context_window or entry.context_window)`
-                                +-- Miss --> `resolve_model_context_window(active_model, target=target)`
-                                             (`None` when unrecognized so Codex keeps its native window)
-        """
-        if catalog_setting := native.get("model_catalog_json"):
-            catalog_path = Path(str(catalog_setting)).expanduser()
-            if not catalog_path.is_absolute():
-                catalog_path = self.codex_home / catalog_path
-            return catalog_context_window(catalog_path, active_model, target=target)
-
-        provider_name = native.get("model_provider")
-        provider_config = (native.get("model_providers") or {}).get(provider_name) or {}
-        uses_openai_catalog = (
-            provider_name in (None, "openai", "openai-http")
-            and not provider_config.get("base_url")
-            and not provider_config.get("model_catalog_url")
-        )
-        if uses_openai_catalog:
-            cached = catalog_context_window(
-                self.codex_home / "models_cache.json", active_model, target=target
-            )
-            if cached is not None:
-                return cached
-        return resolve_model_context_window(active_model, target=target)
-
     @staticmethod
     async def read_diagnostics(stream: asyncio.StreamReader) -> None:
         """Forward `codex app-server` stderr lines to `logger.debug` until EOF."""
@@ -790,40 +870,77 @@ class CodexAppServer:
             logger.debug("Codex app-server: {}", line.decode(errors="replace").rstrip())
 
 
-async def terminate_process_tree(
-    process: asyncio.subprocess.Process,
+def resolve_codex_auto_compact_tokens(
+    native: dict[str, Any],
+    codex_home: Path,
+    active_model: str | None,
     *,
-    timeout: float,
-) -> None:
-    """Terminate `process` gracefully, escalating to `SIGKILL` on its tree after `timeout`.
+    context_window_tokens: int,
+    auto_compact_percent: int,
+) -> int:
+    """Compute Codex's effective auto-compaction token budget from `native` config and catalogs."""
+    explicit_limit = native.get("model_auto_compact_token_limit")
+    if (
+        isinstance(explicit_limit, int)
+        and not isinstance(explicit_limit, bool)
+        and explicit_limit > 0
+    ):
+        return explicit_limit
+    explicit_window = native.get("model_context_window")
+    if (
+        isinstance(explicit_window, int)
+        and not isinstance(explicit_window, bool)
+        and explicit_window > 0
+    ):
+        window = explicit_window
+    else:
+        window = (
+            resolve_codex_context_window(
+                native, codex_home, active_model, target=context_window_tokens
+            )
+            or context_window_tokens
+        )
+    raw_pct = native.get("model_post_turn_compact_threshold_percent")
+    pct = (
+        raw_pct
+        if isinstance(raw_pct, int) and not isinstance(raw_pct, bool) and 1 <= raw_pct <= 100
+        else auto_compact_percent
+    )
+    return max(1, window * pct // 100)
 
-    Called by `CodexAppServer.close()`. Gives `codex app-server` `timeout` seconds to exit cleanly
-    after `terminate()`. Captures descendants before their parent exits so tool/plugin children
-    are reaped even after normal server termination; escalates on timeout or cancellation.
-    """
-    if process.returncode is not None:
-        await process.wait()
-        return
-    children: list[psutil.Process] = []
-    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-        children = psutil.Process(process.pid).children(recursive=True)
-    with suppress(ProcessLookupError):
-        process.terminate()
-    try:
-        with suppress(TimeoutError):
-            async with asyncio.timeout(timeout):
-                await process.wait()
-    finally:
-        # Reap the captured tree even if the parent exits before its plugin/tool children.
-        for child in children:
-            with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-                child.kill()
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-        await process.wait()
-        if children:
-            await asyncio.to_thread(psutil.wait_procs, children, timeout=1.0)
+
+def resolve_codex_context_window(
+    native: dict[str, Any],
+    codex_home: Path,
+    active_model: str | None,
+    *,
+    target: int,
+) -> int | None:
+    """Resolve `min(target, max_capacity)` for `active_model` across Codex catalogs and defaults."""
+    if catalog_setting := native.get("model_catalog_json"):
+        catalog_path = Path(str(catalog_setting)).expanduser()
+        if not catalog_path.is_absolute():
+            catalog_path = codex_home / catalog_path
+        return catalog_context_window(catalog_path, active_model, target=target)
+
+    providers = native.get("model_providers")
+    provider_name = native.get("model_provider")
+    provider_config = (
+        providers.get(provider_name) if isinstance(providers, dict) and provider_name else None
+    ) or {}
+    uses_openai_catalog = (
+        provider_name in (None, "openai", "openai-http")
+        and isinstance(provider_config, dict)
+        and not provider_config.get("base_url")
+        and not provider_config.get("model_catalog_url")
+    )
+    if uses_openai_catalog:
+        cached = catalog_context_window(
+            codex_home / "models_cache.json", active_model, target=target
+        )
+        if cached is not None:
+            return cached
+    return resolve_model_context_window(active_model, target=target)
 
 
 def catalog_context_window(

@@ -1,35 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Workflow-agnostic 3-zone Agent Team topology canvas with pre-baked O(1) comet animations.
+"""Workflow-agnostic 3-zone Agent Team topology canvas and Coordinator refresh confirmation modal.
 
-`AgentTeamGraph` lays out any built-in workflow, evolved workflow, or custom meta-workflow from
-live `runtime/agent_states.json`, `ExplorationPool`, `WatchdogReports`, and `checkpoint.json`
-without hardcoding workflow-specific role topologies:
+`AgentTeamGraph` renders pre-computed `AgentTeamSnapshot` domain snapshots (from `team_snapshot.py`)
+onto `VirtualizedCardCanvas` with O(1) pre-baked comet animations:
 - Column 0 (`Control` / `Control & oversight`): `global` entry agent(s) plus auxiliary oversight or
   review sub-pools when three or more non-global pools are active.
-- Column 1: primary upstream role pool (for example `explorers`, `supervisors`, or custom pools).
-- Bus (`x=77..83`): orthogonal collaboration wires connecting Column 1 and Column 2 whenever two
-  pools share an active `#ID` node or publish an `active_links` handoff via `team_graph_metadata()`.
-- Column 2: partner/downstream role pool (for example `experimenters`, `checkers`, or custom pools)
-  with live utilization, hardware leases, and `pool_queues` badges.
+- Columns `1..M`: horizontal role pools connected by orthogonal collaboration wires across `BUS_WIDTH`
+  buses whenever two pools share an active `#ID` node or publish an `active_links` handoff.
 """
 
-import re
-from collections.abc import Mapping, Sequence
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import ClassVar
 
 from rich.text import Text
-from textual import events
-from textual.geometry import Offset, Region, Size
-from textual.strip import Strip
-from textual.timer import Timer
+from textual import events, on
+from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import Horizontal, Vertical
+from textual.geometry import Offset, Region
+from textual.screen import ModalScreen
+from textual.widgets import Button, Static
 
 from forersi.agent_runtimes.usage_store import infer_role_name
 
-from .exploration_graph import (
-    ANIMATION_INTERVAL_SECONDS,
+from .canvas_view import (
     ARROWHEAD,
     BOX_LINE_GLYPHS,
     BRIDGE_CROSS_GLYPH,
@@ -38,10 +37,12 @@ from .exploration_graph import (
     LINE_RIGHT,
     LINE_UP,
     BakedCometBox,
-    CanvasPanScrollView,
-    CanvasSurfaceProxy,
+    VirtualizedCardCanvas,
     bake_comet_box,
+    compose_box_and_wire_row,
+    format_left_right_card_line,
     node_midpoint,
+    padded_card_line,
 )
 from .i18n import (
     COLOR_AMBER,
@@ -53,14 +54,25 @@ from .i18n import (
     format_model_effort_badge,
 )
 from .resource_status import read_resource_telemetry
-
-if TYPE_CHECKING:
-    from forersi.workflow_runtimes.exploration_pool import ExplorationItem
+from .team_snapshot import (
+    AgentMemberSnapshot,
+    AgentTeamSnapshot,
+    QuotaNoticeSnapshot,
+    build_agent_team_snapshot,
+    count_working_members,
+    effective_member_state,
+    humanize_custom_step,
+    layout_pool_columns,
+    partition_team_workgroups,
+    route_bus_wire,
+)
 
 __all__ = [
     "AgentMemberSnapshot",
     "AgentTeamGraph",
     "AgentTeamSnapshot",
+    "CoordinatorRefreshModal",
+    "QuotaNoticeSnapshot",
     "build_agent_team_snapshot",
 ]
 
@@ -74,71 +86,11 @@ WG_X = CTRL_X + CTRL_WIDTH + 3
 WG_WIDTH = 40
 BUS_X0 = WG_X + WG_WIDTH
 BUS_WIDTH = 7
-EXP_X = BUS_X0 + BUS_WIDTH
 EXP_WIDTH = 34
 
 TEAM_CARD_HEIGHT = 4
 PENDING_BOX_HEIGHT = 3
 TEAM_ROW_GAP = 1
-
-REPORT_STEM_RE = re.compile(r"^(.+)-review-\d+\.md$")
-AUTO_WORKGROUP_RE = re.compile(r"^workgroup-\d+$")
-
-
-@dataclass(frozen=True, slots=True)
-class AgentMemberSnapshot:
-    """Immutable view of one live or checkpointed workflow agent for `AgentTeamGraph`."""
-
-    workgroup: str
-    agent: str
-    role: str
-    state: str
-    step: str | None = None
-    model: str | None = None
-    effort: str | None = None
-    item_ids: tuple[str, ...] = ()
-    slot_stage: str | None = None
-    leased_units: tuple[str, ...] = ()
-    monitoring_gpu: bool = False
-    active_subagents: int = 0
-    max_subagents: int | None = None
-
-    @property
-    def item_id(self) -> str | None:
-        """Return the primary active `#ID` node for single-item callers, or `None`."""
-        return self.item_ids[0] if self.item_ids else None
-
-
-@dataclass(frozen=True, slots=True)
-class QuotaNoticeSnapshot:
-    """Live partial or full harness/model quota depletion and active failover target summary."""
-
-    harness: str
-    whole_harness: bool = False
-    models: tuple[str, ...] = ()
-    reset_hint: str | None = None
-    active_fallbacks: tuple[str, ...] = ()
-    reason: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class AgentTeamSnapshot:
-    """Workflow-neutral team topology snapshot combining `agent_states.json`, checkpoint, and pool."""
-
-    members: tuple[AgentMemberSnapshot, ...] = ()
-    pending_explorer_slots: int = 0
-    explorer_slots: tuple[int, int | str] | None = None
-    queued_experiment_ids: tuple[str, ...] = ()
-    pending_conclusion_ids: tuple[str, ...] = ()
-    experiment_authors: tuple[tuple[str, str], ...] = ()
-    authored_workgroups: tuple[str, ...] = ()
-    watchdog_review_count: int = 0
-    reports_by_agent: tuple[tuple[str, int], ...] = ()
-    control_pools: tuple[str, ...] = ()
-    pool_queues: tuple[tuple[str, tuple[str, ...]], ...] = ()
-    active_links: tuple[tuple[str, str], ...] = ()
-    auth_required_harnesses: tuple[str, ...] = ()
-    quota_notices: tuple[QuotaNoticeSnapshot, ...] = ()
 
 
 @dataclass(slots=True)
@@ -155,44 +107,23 @@ class TeamPlacedCard:
     painted_tick: int | None = field(default=None, repr=False)
 
 
-class AgentTeamGraph(CanvasPanScrollView):
-    """Virtualized multi-pool canvas rendering any workflow or meta-workflow team topology.
-
-    Uses `ScrollView` line virtualization (`render_line`), cached per-row `Strip`s, pre-baked
-    `BakedCometBox` frames, and viewport culling so animation ticks run in O(visible_rows).
-    """
+class AgentTeamGraph(VirtualizedCardCanvas[TeamPlacedCard]):
+    """Virtualized multi-pool canvas rendering any workflow or meta-workflow team topology."""
 
     DEFAULT_CSS = """
     AgentTeamGraph { height: 1fr; }
     """
 
     def __init__(self) -> None:
-        """Initialize empty canvas buffers, Strip cache, and paused animation timer."""
+        """Initialize team wire buffers and snapshot state above `VirtualizedCardCanvas`."""
         super().__init__()
-        self.canvas_surface = CanvasSurfaceProxy(self)
-        self.canvas_width = 0
-        self.canvas_height = 0
         self.header_row: Text | None = None
         self.box_lines: dict[tuple[int, int], tuple[int, Text]] = {}
         self.edge_h_cells: dict[tuple[int, int], int] = {}
         self.edge_v_cells: dict[tuple[int, int], int] = {}
         self.arrows_right: set[tuple[int, int]] = set()
-        self.cards: list[TeamPlacedCard] = []
-        self.active_nodes: list[TeamPlacedCard] = []
         self.member_regions: dict[Region, AgentMemberSnapshot] = {}
-        self.canvas_rows: list[Text] = []
-        self.row_strips: list[Strip | None] = []
-        self.anim_tick = 0
-        self.anim_timer: Timer | None = None
         self.snapshot: AgentTeamSnapshot = AgentTeamSnapshot()
-
-    def on_mount(self) -> None:
-        """Create the paused animation timer resumed only while active cards are visible."""
-        super().on_mount()
-        self.anim_timer = self.set_interval(
-            ANIMATION_INTERVAL_SECONDS, self.advance_animation, pause=True
-        )
-        self.sync_animation_timer()
 
     def show_team(
         self,
@@ -203,6 +134,7 @@ class AgentTeamGraph(CanvasPanScrollView):
     ) -> None:
         """Partition pools data-driven into columns, bake cards, route collaboration wires, and flush."""
         old_size = (self.canvas_width, self.canvas_height)
+        self.snapshot = snapshot
         self.box_lines = {}
         self.edge_h_cells = {}
         self.edge_v_cells = {}
@@ -241,10 +173,9 @@ class AgentTeamGraph(CanvasPanScrollView):
         ctrl_title_key = "Control & oversight" if col0_aux_groups else "Control"
         cards_top_y = TEAM_PAD_Y + HEADER_ROWS
 
-        # Column 0: `global` entry agents + oversight/review sub-pools (`watchdogs`, `checkers`, or `control_pools`).
         ctrl_y = cards_top_y
         for entry_member in global_members:
-            card = self.build_singleton_card(
+            card = self.build_control_column_card(
                 entry_member,
                 x=CTRL_X,
                 y=ctrl_y,
@@ -252,6 +183,7 @@ class AgentTeamGraph(CanvasPanScrollView):
                 live=live,
                 completed=completed,
                 review_count=reports_by_agent.get(entry_member.agent, 0),
+                in_aux_pool=False,
             )
             self.place_card(card)
             ctrl_y += card.height + TEAM_ROW_GAP
@@ -273,7 +205,7 @@ class AgentTeamGraph(CanvasPanScrollView):
                     if (aux_wg == "watchdogs" and len(aux_members) == 1)
                     else 0
                 )
-                aux_card = self.build_aux_pool_card(
+                aux_card = self.build_control_column_card(
                     aux_member,
                     x=CTRL_X,
                     y=ctrl_y,
@@ -281,11 +213,11 @@ class AgentTeamGraph(CanvasPanScrollView):
                     live=live,
                     completed=completed,
                     review_count=reports_by_agent.get(aux_member.agent, fallback_reviews),
+                    in_aux_pool=True,
                 )
                 self.place_card(aux_card)
                 ctrl_y += aux_card.height + TEAM_ROW_GAP
 
-        # Columns 1..M: Dynamic horizontal role pools separated by `BUS_WIDTH` wire buses.
         stage_headers: list[Text] = []
         prev_wg: str | None = None
         prev_bus_x0 = 0
@@ -481,7 +413,10 @@ class AgentTeamGraph(CanvasPanScrollView):
                 q_str += "…"
             cell.append(f" · {self.app.tr('Queued')} {q_str}", style=COLOR_AMBER)
         if workgroup == "experimenters":
-            res_snap = read_resource_telemetry(self.app.session_directory, self.app.items)
+            res_snap = getattr(self.app, "resource_telemetry", None) or read_resource_telemetry(
+                self.app.session_directory,
+                self.app.items,
+            )
             if res_snap.configured_count > 0:
                 slot_txt = (
                     self.app.tr("Slots {busy}/{online} ({total})").format(
@@ -508,7 +443,6 @@ class AgentTeamGraph(CanvasPanScrollView):
     ) -> Text:
         """Render row 0 titling Column 0 and all `1..M` stage pool columns."""
         row = Text(" " * CTRL_X, no_wrap=True)
-
         ctrl_cell = Text(self.app.tr(ctrl_title_key), style="bold dim", no_wrap=True)
         ctrl_cell.truncate(CTRL_WIDTH, overflow="ellipsis", pad=True)
         row.append_text(ctrl_cell)
@@ -544,7 +478,7 @@ class AgentTeamGraph(CanvasPanScrollView):
             )
             return card, member.item_ids
 
-        card, tracked = self.build_pool_worker_card(
+        return self.build_pool_worker_card(
             member,
             x=x,
             y=y,
@@ -554,9 +488,62 @@ class AgentTeamGraph(CanvasPanScrollView):
             queued_ids=queued_experiment_ids,
             review_count=review_count,
         )
-        return card, tracked
 
-    def build_singleton_card(
+    def bake_team_member_card(
+        self,
+        member: AgentMemberSnapshot,
+        *,
+        x: int,
+        y: int,
+        width: int,
+        color: str,
+        muted: bool,
+        working: bool,
+        eff_state: str,
+        top_line: Text,
+        status_text: str,
+        status_style: str,
+    ) -> TeamPlacedCard:
+        """Bake a 4-row team member card with `model ↗` rail badge and live spinner/comet state."""
+        model_tag = format_model_effort_badge(
+            member.model,
+            member.effort,
+            max_cells=max(8, width - 5),
+        )
+        base_glyph = (
+            "✕" if eff_state == "failed" else ("!" if eff_state == "auth_required" else "○")
+        )
+
+        def build_interior(spinner: str | None) -> list[Text]:
+            glyph = spinner if (spinner is not None and working) else base_glyph
+            status_row = padded_card_line(
+                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
+                width,
+            )
+            return [top_line, status_row]
+
+        baked = bake_comet_box(
+            width=width,
+            height=TEAM_CARD_HEIGHT,
+            color=color,
+            selected=False,
+            muted=muted,
+            working=working,
+            interior_builder=build_interior,
+            header_right=f"{model_tag} ↗" if model_tag else "↗",
+            header_right_style="dim",
+        )
+        return TeamPlacedCard(
+            x=x,
+            y=y,
+            width=width,
+            height=TEAM_CARD_HEIGHT,
+            working=working,
+            baked=baked,
+            member=member,
+        )
+
+    def build_control_column_card(
         self,
         member: AgentMemberSnapshot,
         *,
@@ -566,147 +553,84 @@ class AgentTeamGraph(CanvasPanScrollView):
         live: bool,
         completed: bool,
         review_count: int = 0,
+        in_aux_pool: bool = False,
     ) -> TeamPlacedCard:
-        """Build a four-row entry or oversight card with its model in the border."""
+        """Build a 4-row Column 0 entry or auxiliary oversight/review card."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and eff_state in ("running", "queued")
         auth_needed = eff_state == "auth_required"
-        is_entry = member.workgroup == "global"
+        is_entry = not in_aux_pool and member.workgroup == "global"
+        refresh_due = (
+            live
+            and is_entry
+            and member.rotation_recommended
+            and not working
+            and not auth_needed
+            and eff_state not in ("paused", "retired", "failed")
+        )
+        active_color = (
+            COLOR_LAVENDER
+            if is_entry
+            else (
+                COLOR_SKY if (not in_aux_pool or member.workgroup == "watchdogs") else COLOR_AMBER
+            )
+        )
         color = (
             COLOR_ROSE
             if eff_state == "failed"
             else (
                 COLOR_AMBER
-                if auth_needed
-                else (COLOR_LAVENDER if is_entry else (COLOR_SKY if working else "default"))
+                if (auth_needed or refresh_due)
+                else (active_color if (is_entry or working) else "default")
             )
         )
-        muted = eff_state in ("paused", "sleeping", "retired") and not working
-        model_tag = format_member_model(member, max_cells=max(8, width - 5))
+        muted_states = ("paused", "sleeping") if in_aux_pool else ("paused", "sleeping", "retired")
+        muted = eff_state in muted_states and not working
 
-        name_line = padded_box_line(
-            Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
-            width=width,
-        )
-        status_text = self.describe_member_activity(member, eff_state)
-        if review_count > 0 and not working and not auth_needed:
-            reviews_note = self.app.tr("{count} reviews").format(count=review_count)
-            status_text = f"{status_text} · {reviews_note}"
+        if in_aux_pool:
+            item_badge = " ".join(f"#{eid}" for eid in member.item_ids) if working else ""
+            top_line = format_left_right_card_line(
+                left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
+                right=Text(item_badge, style=f"bold {active_color}", no_wrap=True),
+                width=width,
+            )
+        else:
+            top_line = padded_card_line(
+                Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
+                width,
+            )
 
-        base_glyph = "✕" if eff_state == "failed" else ("!" if auth_needed else "○")
+        if refresh_due:
+            status_text = self.app.tr("Compacted {count}x (press R to refresh)").format(
+                count=max(2, member.compaction_events)
+            )
+        else:
+            status_text = self.describe_member_activity(member, eff_state)
+            if review_count > 0 and not working and not auth_needed:
+                reviews_note = self.app.tr("{count} reviews").format(count=review_count)
+                status_text = f"{status_text} · {reviews_note}"
+
         status_style = (
             "dim"
             if muted
             else (
                 f"bold {color}"
-                if (working or auth_needed) and color != "default"
-                else (color if color != "default" else "")
+                if (working or auth_needed or refresh_due) and color != "default"
+                else (color if (not in_aux_pool and color != "default") else "")
             )
         )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_glyph
-            s_row = padded_box_line(
-                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
-                width=width,
-            )
-            return [name_line, s_row]
-
-        baked = bake_comet_box(
-            width=width,
-            height=TEAM_CARD_HEIGHT,
-            color=color,
-            selected=False,
-            muted=muted,
-            working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{model_tag} ↗" if model_tag else "↗",
-            header_right_style="dim",
-        )
-        return TeamPlacedCard(
+        return self.bake_team_member_card(
+            member,
             x=x,
             y=y,
             width=width,
-            height=TEAM_CARD_HEIGHT,
-            working=working,
-            baked=baked,
-            member=member,
-        )
-
-    def build_aux_pool_card(
-        self,
-        member: AgentMemberSnapshot,
-        *,
-        x: int,
-        y: int,
-        width: int,
-        live: bool,
-        completed: bool,
-        review_count: int = 0,
-    ) -> TeamPlacedCard:
-        """Build a 4-row member card inside a Column 0 auxiliary sub-pool (`Oversight` / `Review`)."""
-        eff_state = effective_member_state(member.state, live=live, completed=completed)
-        working = live and eff_state in ("running", "queued")
-        auth_needed = eff_state == "auth_required"
-        active_color = COLOR_SKY if member.workgroup == "watchdogs" else COLOR_AMBER
-        color = (
-            COLOR_ROSE
-            if eff_state == "failed"
-            else (COLOR_AMBER if auth_needed else (active_color if working else "default"))
-        )
-        muted = eff_state in ("paused", "sleeping") and not working
-        item_badge = " ".join(f"#{eid}" for eid in member.item_ids) if working else ""
-        model_tag = format_member_model(member, max_cells=max(8, width - 5))
-
-        top_line = format_left_right_box_line(
-            left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
-            right=Text(item_badge, style=f"bold {active_color}", no_wrap=True),
-            width=width,
-        )
-        status_text = self.describe_member_activity(member, eff_state)
-        if review_count > 0 and not working and not auth_needed:
-            reviews_note = self.app.tr("{count} reviews").format(count=review_count)
-            status_text = f"{status_text} · {reviews_note}"
-        base_glyph = "✕" if eff_state == "failed" else ("!" if auth_needed else "○")
-        status_style = (
-            "dim"
-            if muted
-            else (
-                f"bold {COLOR_AMBER}"
-                if auth_needed
-                else (f"bold {active_color}" if working else "")
-            )
-        )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_glyph
-            s_row = padded_box_line(
-                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
-                width=width,
-            )
-            return [top_line, s_row]
-
-        baked = bake_comet_box(
-            width=width,
-            height=TEAM_CARD_HEIGHT,
             color=color,
-            selected=False,
             muted=muted,
             working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{model_tag} ↗" if model_tag else "↗",
-            header_right_style="dim",
-        )
-        return TeamPlacedCard(
-            x=x,
-            y=y,
-            width=width,
-            height=TEAM_CARD_HEIGHT,
-            working=working,
-            baked=baked,
-            member=member,
+            eff_state=eff_state,
+            top_line=top_line,
+            status_text=status_text,
+            status_style=status_style,
         )
 
     def build_pool_worker_card(
@@ -724,10 +648,8 @@ class AgentTeamGraph(CanvasPanScrollView):
         """Build a general pool worker card showing model, `#ID` badge, step, and optional review count."""
         ex_state = effective_member_state(member.state, live=live, completed=completed)
         working = live and ex_state in ("running", "queued")
-
         item_id = member.item_id
-        stage = member.slot_stage
-        awaiting_exp = live and stage == "await_experiment" and item_id is not None
+        awaiting_exp = live and member.slot_stage == "await_experiment" and item_id is not None
         is_queued = awaiting_exp and item_id in queued_ids
 
         if ex_state == "failed":
@@ -751,14 +673,11 @@ class AgentTeamGraph(CanvasPanScrollView):
             if awaiting_exp and not is_queued
             else (COLOR_AMBER if is_queued else ("dim" if muted else f"bold {COLOR_BLUE}"))
         )
-
         ex_label = self.describe_member_activity(member, ex_state, queued_ids=queued_ids)
         if review_count > 0 and not working and not awaiting_exp:
             reviews_note = self.app.tr("{count} reviews").format(count=review_count)
             ex_label = f"{ex_label} · {reviews_note}"
-        ex_model_tag = format_member_model(member, max_cells=max(8, width - 5))
-
-        top_line = format_left_right_box_line(
+        top_line = format_left_right_card_line(
             left=Text(
                 member.agent,
                 style="bold" if working else ("dim" if (muted and not awaiting_exp) else ""),
@@ -766,9 +685,6 @@ class AgentTeamGraph(CanvasPanScrollView):
             ),
             right=Text(item_badge, style=badge_style, no_wrap=True),
             width=width,
-        )
-        base_ex_glyph = (
-            "✕" if ex_state == "failed" else ("!" if ex_state == "auth_required" else "○")
         )
         ex_status_style = (
             f"bold {COLOR_AMBER}"
@@ -779,41 +695,24 @@ class AgentTeamGraph(CanvasPanScrollView):
                 else (COLOR_SKY if awaiting_exp else ("dim" if muted else ""))
             )
         )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_ex_glyph
-            s_row = padded_box_line(
-                Text(f"{glyph} {ex_label}", style=ex_status_style, no_wrap=True),
-                width=width,
-            )
-            return [top_line, s_row]
-
-        baked = bake_comet_box(
-            width=width,
-            height=TEAM_CARD_HEIGHT,
-            color=color,
-            selected=False,
-            muted=muted,
-            working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{ex_model_tag} ↗" if ex_model_tag else "↗",
-            header_right_style="dim",
-        )
         wire_ids = (
             member.item_ids
             if (working or awaiting_exp or (member.workgroup != "explorers" and member.item_ids))
             else ()
         )
         return (
-            TeamPlacedCard(
+            self.bake_team_member_card(
+                member,
                 x=x,
                 y=y,
                 width=width,
-                height=TEAM_CARD_HEIGHT,
+                color=color,
+                muted=muted,
                 working=working,
-                baked=baked,
-                member=member,
+                eff_state=ex_state,
+                top_line=top_line,
+                status_text=ex_label,
+                status_style=ex_status_style,
             ),
             wire_ids,
         )
@@ -831,10 +730,9 @@ class AgentTeamGraph(CanvasPanScrollView):
         """Build a resource-leasing worker card showing model, compute leases, and active `#ID` runs."""
         eff_state = effective_member_state(member.state, live=live, completed=completed)
         active_ids = member.item_ids
-        turn_active = live and eff_state in ("running", "queued")
-        gpu_active = live and member.monitoring_gpu and bool(active_ids)
-        working = turn_active or gpu_active
-
+        working = live and (
+            eff_state in ("running", "queued") or (member.monitoring_gpu and bool(active_ids))
+        )
         if eff_state == "failed":
             color, muted = COLOR_ROSE, False
         elif eff_state == "auth_required":
@@ -848,7 +746,6 @@ class AgentTeamGraph(CanvasPanScrollView):
 
         item_badge = " ".join(f"#{eid}" for eid in active_ids)
         units_str = ", ".join(member.leased_units)
-        model_tag = format_member_model(member, max_cells=max(8, width - 5))
         right_chip = Text(no_wrap=True)
         if units_str and item_badge:
             right_chip.append(units_str, style="dim" if muted else COLOR_SKY)
@@ -859,15 +756,12 @@ class AgentTeamGraph(CanvasPanScrollView):
         elif units_str:
             right_chip.append(units_str, style="dim" if muted else COLOR_SKY)
 
-        top_line = format_left_right_box_line(
+        top_line = format_left_right_card_line(
             left=Text(member.agent, style="dim" if muted else "bold", no_wrap=True),
             right=right_chip,
             width=width,
         )
         status_text = self.describe_member_activity(member, eff_state)
-        base_glyph = (
-            "✕" if eff_state == "failed" else ("!" if eff_state == "auth_required" else "○")
-        )
         status_style = (
             "dim"
             if muted
@@ -881,35 +775,18 @@ class AgentTeamGraph(CanvasPanScrollView):
                 )
             )
         )
-
-        def build_interior(spinner: str | None) -> list[Text]:
-            glyph = spinner if (spinner is not None and working) else base_glyph
-            s_row = padded_box_line(
-                Text(f"{glyph} {status_text}", style=status_style, no_wrap=True),
-                width=width,
-            )
-            return [top_line, s_row]
-
-        baked = bake_comet_box(
-            width=width,
-            height=TEAM_CARD_HEIGHT,
-            color=color,
-            selected=False,
-            muted=muted,
-            working=working,
-            interior_builder=build_interior,
-            header_left="",
-            header_right=f"{model_tag} ↗" if model_tag else "↗",
-            header_right_style="dim",
-        )
-        return TeamPlacedCard(
+        return self.bake_team_member_card(
+            member,
             x=x,
             y=y,
             width=width,
-            height=TEAM_CARD_HEIGHT,
+            color=color,
+            muted=muted,
             working=working,
-            baked=baked,
-            member=member,
+            eff_state=eff_state,
+            top_line=top_line,
+            status_text=status_text,
+            status_style=status_style,
         )
 
     def paint_pending_slots_box(self, x: int, y: int, width: int, count: int) -> None:
@@ -921,7 +798,7 @@ class AgentTeamGraph(CanvasPanScrollView):
         top = Text("╭" + lbl + ("┄" * fill) + "╮", style="dim", no_wrap=True)
         mid = Text.assemble(
             ("┆", "dim"),
-            padded_box_line(Text(f"◌ {sub}", style="dim", no_wrap=True), width=width),
+            padded_card_line(Text(f"◌ {sub}", style="dim", no_wrap=True), width),
             ("┆", "dim"),
         )
         bot = Text("╰" + "┄" * (width - 2) + "╯", style="dim", no_wrap=True)
@@ -963,29 +840,6 @@ class AgentTeamGraph(CanvasPanScrollView):
         for offset, line in enumerate(card.baked.frame(tick)):
             self.box_lines[card.x, card.y + offset] = (card.width, line)
 
-    def localize_group_badge(self, workgroup: str, role: str | None = None) -> str:
-        """Return a localized or humanized card border badge for any built-in or custom workgroup."""
-        clean_wg = (
-            f"{role.lower()}s" if (AUTO_WORKGROUP_RE.match(workgroup) and role) else workgroup
-        )
-        if self.app.language != "zh":
-            return clean_wg
-        builtin_zh = {
-            "global": "全局",
-            "watchdogs": "巡检池",
-            "supervisors": "监督池",
-            "explorers": "探索池",
-            "checkers": "审查池",
-            "experimenters": "实验池",
-        }
-        if zh := builtin_zh.get(workgroup):
-            return zh
-        role_raw = role or infer_role_name(clean_wg.rstrip("s"), {})
-        tr_role = self.app.tr(role_raw)
-        if tr_role != role_raw:
-            return f"{tr_role}池"
-        return clean_wg
-
     def describe_member_activity(
         self,
         member: AgentMemberSnapshot,
@@ -998,27 +852,38 @@ class AgentTeamGraph(CanvasPanScrollView):
         active_ids = member.item_ids
         item_tag = ", ".join(f"#{eid}" for eid in active_ids) if active_ids else ""
         if eff_state == "running":
+            study_label = (
+                self.app.tr("Preparing cluster & runbook…")
+                if member.workgroup == "experimenters"
+                else (
+                    self.app.tr("Auditing codebase & eval rules…")
+                    if member.workgroup == "watchdogs"
+                    else self.app.tr("Studying framework…")
+                )
+            )
+            implement_label = (
+                self.app.tr("Implementing {item}…").format(item=item_tag)
+                if item_tag
+                else self.app.tr("Implementing…")
+            )
+            blind_check_label = (
+                self.app.tr("Auditing {item} publication…").format(item=item_tag)
+                if item_tag
+                else self.app.tr("Auditing publication batch…")
+            )
             step_map = {
                 "parse_task": self.app.tr("Parsing task…"),
                 "handle_team_inbox": self.app.tr("Handling escalation…"),
                 "resume_guidance": self.app.tr("Confirming resume plan…"),
-                "study_framework": (
-                    self.app.tr("Preparing cluster & runbook…")
-                    if member.workgroup == "experimenters"
-                    else (
-                        self.app.tr("Auditing codebase & eval rules…")
-                        if member.workgroup == "watchdogs"
-                        else self.app.tr("Studying framework…")
-                    )
-                ),
+                "study_framework": study_label,
+                "study_primary": study_label,
+                "study_environment": study_label,
                 "prepare_baseline": self.app.tr("Preparing #0 baseline…"),
                 "check_reference_adoption": self.app.tr("Reviewing reference adoption…"),
+                "adopt_reference": self.app.tr("Reviewing reference adoption…"),
                 "select_direction": self.app.tr("Selecting direction…"),
-                "exploration": (
-                    self.app.tr("Implementing {item}…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Implementing…")
-                ),
+                "exploration": implement_label,
+                "implement_and_probe": implement_label,
                 "run_experiment": (
                     self.app.tr("Running {item}…").format(item=item_tag)
                     if item_tag
@@ -1030,11 +895,8 @@ class AgentTeamGraph(CanvasPanScrollView):
                     if item_tag
                     else self.app.tr("Analyzing results…")
                 ),
-                "check_publication": (
-                    self.app.tr("Auditing {item} publication…").format(item=item_tag)
-                    if item_tag
-                    else self.app.tr("Auditing publication batch…")
-                ),
+                "check_publication": blind_check_label,
+                "blind_check": blind_check_label,
                 "check_workflow": (
                     self.app.tr("Auditing {item} publication…").format(item=item_tag)
                     if item_tag
@@ -1092,24 +954,6 @@ class AgentTeamGraph(CanvasPanScrollView):
         }
         return self.app.tr(state_labels.get(eff_state, eff_state.capitalize()))
 
-    # ------------------------------------------------------------------
-    # Virtualized ScrollView rendering & viewport-culled 11 FPS animation
-    # ------------------------------------------------------------------
-
-    def sync_animation_timer(self) -> None:
-        """Run the 14.3 FPS animation timer only while viewed locally by an active terminal client."""
-        if self.anim_timer is None:
-            return
-        if (
-            self.active_nodes
-            and self.display
-            and getattr(self.app, "viewer_active", True)
-            and not getattr(self.app, "ssh_pty_viewer_active", False)
-        ):
-            self.anim_timer.resume()
-        else:
-            self.anim_timer.pause()
-
     def vertical_pad_offset(self) -> int:
         """Keep top header anchored cleanly with a 0 or centered offset on tall viewports."""
         view_h = self.scrollable_content_region.height
@@ -1117,103 +961,17 @@ class AgentTeamGraph(CanvasPanScrollView):
             return min(1, (view_h - self.canvas_height) // 2)
         return 0
 
-    def visible_doc_range(self) -> tuple[int, int]:
-        """Return `[doc_top, doc_bottom)` currently visible inside the scroll viewport."""
-        view_h = max(1, self.scrollable_content_region.height or self.size.height)
-        v_pad = self.vertical_pad_offset()
-        doc_top = max(0, int(self.scroll_offset.y) - v_pad)
-        doc_bottom = min(self.canvas_height, doc_top + view_h + 1)
-        return doc_top, doc_bottom
-
-    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
-        """Sync any newly scrolled-into-view active cards to `self.anim_tick` before drawing."""
-        if self.active_nodes and round(old_value) != round(new_value):
-            doc_top, doc_bottom = self.visible_doc_range()
-            for card in self.active_nodes:
-                if (
-                    card.working
-                    and card.painted_tick != self.anim_tick
-                    and card.y + card.height > doc_top
-                    and card.y < doc_bottom
-                ):
-                    self.paint_card(card)
-                    for row_y in range(
-                        max(0, card.y), min(len(self.canvas_rows), card.y + card.height)
-                    ):
-                        self.canvas_rows[row_y] = self.build_canvas_row(row_y)
-                        if row_y < len(self.row_strips):
-                            self.row_strips[row_y] = None
-        super().watch_scroll_y(old_value, new_value)
-
-    def advance_animation(self) -> None:
-        """Advance pre-baked comets and spinners ONLY on cards overlapping the visible viewport."""
-        if (
-            not self.active_nodes
-            or not self.display
-            or not getattr(self.app, "viewer_active", True)
-            or getattr(self.app, "ssh_pty_viewer_active", False)
-        ):
-            if self.anim_timer is not None:
-                self.anim_timer.pause()
-            return
-        if not self.is_mounted or not self.is_on_screen:
-            return
-        if not self.app.show_live_progress:
-            for card in self.active_nodes:
-                card.working = False
-                self.paint_card(card)
-                for row_y in range(
-                    max(0, card.y), min(len(self.canvas_rows), card.y + card.height)
-                ):
-                    self.canvas_rows[row_y] = self.build_canvas_row(row_y)
-                    if row_y < len(self.row_strips):
-                        self.row_strips[row_y] = None
-            self.active_nodes.clear()
-            self.sync_animation_timer()
-            self.refresh()
-            return
-
-        self.anim_tick += 1
-        doc_top, doc_bottom = self.visible_doc_range()
-        dirty_min: int | None = None
-        dirty_max = -1
-        for card in self.active_nodes:
-            if card.y + card.height <= doc_top or card.y >= doc_bottom:
-                continue
-            self.paint_card(card)
-            r0 = max(doc_top, card.y)
-            r1 = min(doc_bottom, card.y + card.height)
-            for row_y in range(r0, r1):
-                if 0 <= row_y < len(self.canvas_rows):
-                    self.canvas_rows[row_y] = self.build_canvas_row(row_y)
-                    if row_y < len(self.row_strips):
-                        self.row_strips[row_y] = None
-            if dirty_min is None or r0 < dirty_min:
-                dirty_min = r0
-            dirty_max = max(dirty_max, r1)
-        if dirty_min is not None and dirty_max > dirty_min:
-            v_pad = self.vertical_pad_offset()
-            screen_y = dirty_min + v_pad - int(self.scroll_offset.y)
-            self.refresh(Region(0, max(0, screen_y), self.size.width, dirty_max - dirty_min))
-
-    def render_line(self, y: int) -> Strip:
-        """Render visible viewport row `y` from cached `Strip`s in O(1)."""
-        view_w = self.scrollable_content_region.width
-        if view_w <= 0 or not self.canvas_rows:
-            return Strip.blank(max(0, view_w), self.rich_style)
-        scroll_x, scroll_y = self.scroll_offset
-        doc_y = scroll_y + y - self.vertical_pad_offset()
-        if doc_y < 0 or doc_y >= self.canvas_height:
-            return Strip.blank(view_w, self.rich_style)
-        strip = self.row_strips[doc_y]
-        if strip is None:
-            segments = list(self.canvas_rows[doc_y].render(self.app.console))
-            strip = Strip(segments, self.canvas_width)
-            self.row_strips[doc_y] = strip
-        cropped = strip.crop(scroll_x, scroll_x + view_w)
-        if cropped.cell_length < view_w:
-            cropped = cropped.extend_cell_length(view_w, self.rich_style)
-        return cropped.apply_style(self.rich_style)
+    def resolve_wire_cell(self, x: int, y: int) -> tuple[str, str | None]:
+        """Return `(glyph, style)` for team bus wire cell `(x, y)`."""
+        if (x, y) in self.arrows_right:
+            return ARROWHEAD, f"bold {COLOR_SKY}"
+        h_mask = self.edge_h_cells.get((x, y), 0)
+        v_mask = self.edge_v_cells.get((x, y), 0)
+        if h_mask == (LINE_LEFT | LINE_RIGHT) and v_mask == (LINE_UP | LINE_DOWN):
+            return BRIDGE_CROSS_GLYPH, COLOR_SKY
+        if mask := (h_mask | v_mask):
+            return BOX_LINE_GLYPHS.get(mask, " "), COLOR_SKY
+        return " ", None
 
     def build_canvas_row(self, y: int) -> Text:
         """Compose horizontal canvas row `y` across zone headers, boxes, and live `#ID` wires."""
@@ -1221,620 +979,97 @@ class AgentTeamGraph(CanvasPanScrollView):
             hdr = self.header_row.copy()
             hdr.truncate(self.canvas_width, overflow="ellipsis", pad=True)
             return hdr
-        row = Text(no_wrap=True)
-        run_chars: list[str] = []
-        run_style: str | None = None
-        x = 0
-        while x < self.canvas_width:
-            box_entry = self.box_lines.get((x, y))
-            if box_entry is not None:
-                box_w, box_line = box_entry
-                if run_chars:
-                    row.append("".join(run_chars), style=run_style)
-                    run_chars.clear()
-                    run_style = None
-                row.append_text(box_line)
-                x += box_w
-                continue
-            if (x, y) in self.arrows_right:
-                char, style = ARROWHEAD, f"bold {COLOR_SKY}"
-            else:
-                h_mask = self.edge_h_cells.get((x, y), 0)
-                v_mask = self.edge_v_cells.get((x, y), 0)
-                if h_mask == (LINE_LEFT | LINE_RIGHT) and v_mask == (LINE_UP | LINE_DOWN):
-                    char, style = BRIDGE_CROSS_GLYPH, COLOR_SKY
-                elif mask := (h_mask | v_mask):
-                    char, style = BOX_LINE_GLYPHS.get(mask, " "), COLOR_SKY
-                else:
-                    char, style = " ", None
-            if style != run_style and run_chars:
-                row.append("".join(run_chars), style=run_style)
-                run_chars.clear()
-            run_style = style
-            run_chars.append(char)
-            x += 1
-        if run_chars:
-            row.append("".join(run_chars), style=run_style)
-        return row
-
-    def flush_canvas(self, *, layout_changed: bool) -> None:
-        """Reset cached `Strip`s and update `virtual_size` when canvas dimensions change."""
-        self.row_strips = [None] * len(self.canvas_rows)
-        if layout_changed or self.virtual_size != Size(self.canvas_width, self.canvas_height):
-            self.virtual_size = Size(self.canvas_width, self.canvas_height)
-        self.refresh()
+        return compose_box_and_wire_row(
+            self.canvas_width,
+            y,
+            self.box_lines,
+            self.resolve_wire_cell,
+        )
 
 
-def partition_team_workgroups(
-    members: Sequence[AgentMemberSnapshot],
-    *,
-    include_pending_explorers: bool,
-) -> tuple[list[AgentMemberSnapshot], list[tuple[str, list[AgentMemberSnapshot]]]]:
-    """Group `members` into `global` entry members and ordered non-global workgroup pools."""
-    global_members = sorted(
-        (m for m in members if m.workgroup == "global"),
-        key=lambda m: member_number_key(m.agent),
-    )
-    grouped: dict[str, list[AgentMemberSnapshot]] = {}
-    for member in members:
-        if member.workgroup == "global":
-            continue
-        grouped.setdefault(member.workgroup, []).append(member)
+class CoordinatorRefreshModal(ModalScreen[bool]):
+    """Lightweight user-confirmation dialog for in-place lossless `Coordinator` session refresh."""
 
-    if not grouped and not include_pending_explorers and len({m.role for m in global_members}) > 1:
-        entry_role = global_members[0].role
-        kept_global = [m for m in global_members if m.role == entry_role]
-        for member in global_members:
-            if member.role != entry_role:
-                grouped.setdefault(f"{member.role.lower()}s", []).append(member)
-        global_members = kept_global
-
-    if include_pending_explorers and "explorers" not in grouped:
-        grouped["explorers"] = []
-
-    non_global_groups = [
-        (wg, sorted(wg_members, key=lambda m: member_number_key(m.agent)))
-        for wg, wg_members in grouped.items()
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel", show=False),
+        Binding("enter,r", "confirm", show=False),
     ]
-    return global_members, non_global_groups
 
-
-def layout_pool_columns(
-    non_global_groups: Sequence[tuple[str, list[AgentMemberSnapshot]]],
-    *,
-    control_pools: frozenset[str],
-    active_links: Sequence[tuple[str, str]],
-) -> tuple[
-    list[tuple[str, list[AgentMemberSnapshot]]],
-    list[tuple[str, list[AgentMemberSnapshot]]],
-]:
-    """Partition workgroups into Column 0 control sub-pools and `1..M` horizontal stage columns.
-
-    When three or more non-global pools exist, oversight/gatekeeper pools (`watchdogs`, `checkers`,
-    or explicit `control_pools` from `team_graph_metadata()`) stack compactly under Column 0 while
-    all remaining role pools lay out left-to-right across `1..M` columns ordered by collaboration
-    links (`active_links` or `explorers -> experimenters`).
-    """
-    if not non_global_groups:
-        return [], []
-
-    default_ctrl = control_pools | (
-        {"watchdogs", "checkers"} if len(non_global_groups) >= 3 else set()
-    )
-    aux_groups = [(wg, ms) for wg, ms in non_global_groups if wg in default_ctrl]
-    stage_raw = [(wg, ms) for wg, ms in non_global_groups if wg not in default_ctrl]
-    if not stage_raw:
-        return [], list(non_global_groups)
-
-    by_name = dict(stage_raw)
-    ordered_names: list[str] = []
-    if "explorers" in by_name:
-        ordered_names.append("explorers")
-    for src, dst in active_links:
-        if src in by_name and src not in ordered_names:
-            ordered_names.append(src)
-        if dst in by_name and dst not in ordered_names:
-            ordered_names.append(dst)
-    for wg, _ in stage_raw:
-        if wg != "experimenters" and wg not in ordered_names:
-            ordered_names.append(wg)
-    if "experimenters" in by_name and "experimenters" not in ordered_names:
-        ordered_names.append("experimenters")
-
-    return aux_groups, [(wg, by_name[wg]) for wg in ordered_names]
-
-
-def count_working_members(
-    members: Sequence[AgentMemberSnapshot],
-    *,
-    live: bool,
-    completed: bool,
-) -> int:
-    """Count actively running or queued members in `members`."""
-    if not live:
-        return 0
-    return sum(
-        1
-        for m in members
-        if effective_member_state(m.state, live=live, completed=completed) in ("running", "queued")
-        or (m.monitoring_gpu and bool(m.item_ids))
-    )
-
-
-def humanize_custom_step(step: str, item_tag: str) -> str:
-    """Format an arbitrary custom workflow step identifier (`synthesize_code` -> `Synthesize code…`)."""
-    words = step.strip().replace("-", "_").split("_")
-    cleaned = " ".join(w for w in words if w).capitalize() or "Running"
-    return f"{cleaned} {item_tag}…" if item_tag else f"{cleaned}…"
-
-
-def build_agent_team_snapshot(
-    raw_states: Mapping[str, Any] | None,
-    raw_checkpoint: Mapping[str, Any] | None,
-    *,
-    items: Sequence["ExplorationItem"] = (),
-    explorer_slots: tuple[int, int | str] | None = None,
-    watchdog_review_count: int = 0,
-    report_names: Sequence[str] = (),
-) -> AgentTeamSnapshot:
-    """Merge live `agent_states.json`, `checkpoint.json`, reports, and pool items generically."""
-    slot_meta: dict[str, tuple[str | None, str | None]] = {}
-    experimenter_items: dict[str, list[str]] = {}
-    experimenter_units: dict[str, list[str]] = {}
-    pending_conclusion_ids: list[str] = []
-    pending_slots = 0
-    saved_members: dict[tuple[str, str], tuple[str, str]] = {}
-    checkpoint_agent_items: dict[str, str] = {}
-    pool_queues: dict[str, list[str]] = {}
-    active_links: list[tuple[str, str]] = []
-    control_pools: list[str] = []
-
-    if isinstance(raw_states, Mapping):
-        if isinstance(raw_ctrl := raw_states.get("control_pools"), list):
-            for wg_item in raw_ctrl:
-                if (
-                    isinstance(wg_item, str)
-                    and wg_item.strip()
-                    and wg_item.strip() not in control_pools
-                ):
-                    control_pools.append(wg_item.strip())
-        if isinstance(raw_pq := raw_states.get("pool_queues"), Mapping):
-            for wg_key, q_list in raw_pq.items():
-                if isinstance(wg_key, str) and isinstance(q_list, list):
-                    tokens = [str(x).strip() for x in q_list if str(x).strip()]
-                    if tokens:
-                        pool_queues[wg_key] = tokens
-        if isinstance(raw_links := raw_states.get("active_links"), list):
-            for link in raw_links:
-                if isinstance(link, Mapping):
-                    src = str(link.get("from_workgroup") or "").strip()
-                    dst = str(link.get("to_workgroup") or "").strip()
-                    if src and dst and (src, dst) not in active_links:
-                        active_links.append((src, dst))
-
-    observing_cid: str | None = None
-    if isinstance(raw_checkpoint, Mapping):
-        if obs_raw := raw_checkpoint.get("observing_candidate_id"):
-            observing_cid = str(obs_raw)
-        for ck_key, ck_val in raw_checkpoint.items():
-            if ck_key.endswith("_name") and isinstance(ck_val, str) and ck_val.strip():
-                role_stem = ck_key.removesuffix("_name")
-                ag_name = ck_val.strip()
-                wg_name = "global" if role_stem == "coordinator" else f"{role_stem}s"
-                role_title = infer_role_name(role_stem, {})
-                saved_members[wg_name, ag_name] = (role_title, "paused")
-                if observing_cid and role_stem == "supervisor":
-                    checkpoint_agent_items.setdefault(ag_name, observing_cid)
-            elif ck_key.endswith("_pool_agents"):
-                role_stem = ck_key.removesuffix("_pool_agents")
-                wg_name = f"{role_stem}s"
-                role_title = infer_role_name(role_stem, {})
-                names = (
-                    list(ck_val.keys())
-                    if isinstance(ck_val, Mapping)
-                    else (ck_val if isinstance(ck_val, list) else [])
-                )
-                for raw_ag in names:
-                    if raw_ag and str(raw_ag).strip():
-                        saved_members[wg_name, str(raw_ag).strip()] = (role_title, "paused")
-            elif ck_key.endswith("_orders") and isinstance(ck_val, list):
-                for order in ck_val:
-                    if not isinstance(order, Mapping):
-                        continue
-                    oid = str(order.get("order_id") or "").strip()
-                    ostatus = str(order.get("status") or "")
-                    target_wg = infer_order_workgroup(order, saved_members)
-                    if ostatus in ("pending", "rework_requested") and oid and target_wg:
-                        bucket = pool_queues.setdefault(target_wg, [])
-                        if oid not in bucket:
-                            bucket.append(oid)
-                    elif ostatus == "in_progress":
-                        ocid = str(order.get("candidate_id") or "").strip()
-                        for field_k, field_v in order.items():
-                            if (
-                                field_k.startswith("assigned_")
-                                and isinstance(field_v, str)
-                                and field_v.strip()
-                                and ocid
-                            ):
-                                checkpoint_agent_items[field_v.strip()] = ocid
-
-        if isinstance(expl_slots := raw_checkpoint.get("explorer_pool_slots"), list):
-            for entry in expl_slots:
-                if not isinstance(entry, Mapping):
-                    continue
-                ex = str(entry.get("explorer_name") or "")
-                awaiting_id = (
-                    str(entry["awaiting_experiment_id"])
-                    if entry.get("awaiting_experiment_id") is not None
-                    else None
-                )
-                stage = (
-                    "await_experiment"
-                    if awaiting_id is not None
-                    else (str(entry.get("stage") or "") or None)
-                )
-                item_id = (
-                    awaiting_id
-                    if awaiting_id is not None
-                    else (str(entry["item_id"]) if entry.get("item_id") is not None else None)
-                )
-                if ex:
-                    slot_meta[ex] = (stage, item_id)
-                    saved_members["explorers", ex] = ("Explorer", "paused")
-        if isinstance(ready_list := raw_checkpoint.get("pending_conclusion_items"), list):
-            for raw_id in ready_list:
-                if raw_id is not None and str(raw_id) and str(raw_id) not in pending_conclusion_ids:
-                    pending_conclusion_ids.append(str(raw_id))
-        if isinstance(deferred_pubs := raw_checkpoint.get("pending_baseline_publications"), list):
-            for raw_pub in deferred_pubs:
-                if isinstance(raw_pub, Mapping):
-                    pub_id = raw_pub.get("item_id")
-                    if (
-                        pub_id is not None
-                        and str(pub_id)
-                        and str(pub_id) not in pending_conclusion_ids
-                    ):
-                        pending_conclusion_ids.append(str(pub_id))
-        if isinstance(runs := raw_checkpoint.get("interrupted_runs"), Mapping):
-            for item_id_key, run_val in runs.items():
-                if not isinstance(run_val, Mapping):
-                    continue
-                owner = str(run_val.get("owner") or "")
-                agent_name = owner.rpartition("/")[2] or owner
-                if not agent_name:
-                    continue
-                eid_str = str(item_id_key)
-                id_bucket = experimenter_items.setdefault(agent_name, [])
-                if eid_str not in id_bucket:
-                    id_bucket.append(eid_str)
-                raw_units = run_val.get("units")
-                if isinstance(raw_units, list):
-                    unit_bucket = experimenter_units.setdefault(agent_name, [])
-                    for u in raw_units:
-                        if u and str(u) not in unit_bucket:
-                            unit_bucket.append(str(u))
-
-    queued_ids: list[str] = []
-    experiment_authors: dict[str, str] = {}
-    authored_workgroups: list[str] = []
-    checker_active_items: dict[str, tuple[int, str]] = {}
-    for item in items:
-        eid = item.exploration_id
-        if eid is None:
-            continue
-        if item.workgroup_name and item.workgroup_name not in authored_workgroups:
-            authored_workgroups.append(item.workgroup_name)
-        if item.explorer_name:
-            experiment_authors[eid] = item.explorer_name
-        if item.status == "queued_for_experiment":
-            queued_ids.append(eid)
-            if (
-                eid == "0"
-                and item.explorer_name
-                and slot_meta.get(item.explorer_name, (None, None))[1] is None
-            ):
-                slot_meta[item.explorer_name] = ("await_experiment", eid)
-        elif item.status == "experimenting":
-            if item.experimenter_name:
-                id_bucket = experimenter_items.setdefault(item.experimenter_name, [])
-                if eid not in id_bucket:
-                    id_bucket.append(eid)
-            if (
-                eid == "0"
-                and item.explorer_name
-                and slot_meta.get(item.explorer_name, (None, None))[1] is None
-            ):
-                slot_meta[item.explorer_name] = ("await_experiment", eid)
-        elif item.checker_name and item.status in ("exploring", "mature"):
-            cand = (int(eid) if eid.isdecimal() else -1, eid)
-            prior = checker_active_items.get(item.checker_name)
-            if prior is None or cand > prior:
-                checker_active_items[item.checker_name] = cand
-
-    reports_by_agent: dict[str, int] = {}
-    for fname in report_names:
-        if match := REPORT_STEM_RE.match(fname):
-            ag_stem = match.group(1)
-            reports_by_agent[ag_stem] = reports_by_agent.get(ag_stem, 0) + 1
-
-    def resolve_exp_leases(agent_name: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
-        ids = tuple(
-            sorted(
-                experimenter_items.get(agent_name, ()),
-                key=lambda k: (0, int(k)) if k.isdecimal() else (1, k),
-            )
-        )
-        units = tuple(experimenter_units.get(agent_name, ()))
-        return (ids, units, bool(ids))
-
-    members: list[AgentMemberSnapshot] = []
-    seen: set[tuple[str, str]] = set()
-    auth_harnesses: set[str] = set()
-    quota_notices: list[QuotaNoticeSnapshot] = []
-    if isinstance(raw_states, Mapping):
-        if isinstance(raw_states.get("auth_required_harnesses"), list):
-            for raw_h in raw_states["auth_required_harnesses"]:
-                if isinstance(raw_h, str) and raw_h.strip():
-                    auth_harnesses.add(raw_h.strip())
-        if isinstance(raw_states.get("quota_notices"), list):
-            for raw_qn in raw_states["quota_notices"]:
-                if isinstance(raw_qn, Mapping) and raw_qn.get("harness"):
-                    raw_models = raw_qn.get("models")
-                    raw_fb = raw_qn.get("active_fallbacks")
-                    quota_notices.append(
-                        QuotaNoticeSnapshot(
-                            harness=str(raw_qn["harness"]).strip(),
-                            whole_harness=bool(raw_qn.get("whole_harness")),
-                            models=(
-                                tuple(str(m) for m in raw_models if m)
-                                if isinstance(raw_models, list)
-                                else ()
-                            ),
-                            reset_hint=(
-                                str(raw_qn["reset_hint"]).strip()
-                                if raw_qn.get("reset_hint")
-                                else None
-                            ),
-                            active_fallbacks=(
-                                tuple(str(f) for f in raw_fb if f)
-                                if isinstance(raw_fb, list)
-                                else ()
-                            ),
-                            reason=str(raw_qn.get("reason") or ""),
-                        )
-                    )
-    raw_list: Sequence[Any] = (
-        raw_states.get("members", ())
-        if isinstance(raw_states, Mapping) and isinstance(raw_states.get("members"), list)
-        else ()
-    )
-    for raw in raw_list:
-        if not isinstance(raw, Mapping):
-            continue
-        wg = str(raw.get("workgroup") or "")
-        ag = str(raw.get("agent") or "")
-        role = str(raw.get("role") or "")
-        state = str(raw.get("state") or "ready")
-        if (
-            state == "auth_required"
-            and isinstance(raw.get("harness"), str)
-            and raw["harness"].strip()
-        ):
-            auth_harnesses.add(raw["harness"].strip())
-        if not wg or not ag or not role:
-            continue
-        seen.add((wg, ag))
-        stage, slot_item_id = slot_meta.get(ag, (None, None))
-        exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
-        step_name = str(raw["step"]) if raw.get("step") else None
-        raw_ids = raw.get("item_ids")
-        live_item_ids = (
-            tuple(str(nid) for nid in raw_ids if nid is not None and str(nid))
-            if isinstance(raw_ids, list)
-            else ()
-        )
-        if wg == "experimenters" or units:
-            member_item_ids = exp_item_ids or live_item_ids
-        elif wg == "checkers":
-            if state not in ("running", "queued") or step_name == "check_reference_adoption":
-                member_item_ids = ()
-            elif live_item_ids:
-                member_item_ids = live_item_ids
-            else:
-                ck_match = checker_active_items.get(ag)
-                member_item_ids = (ck_match[1],) if ck_match is not None else ()
-        else:
-            fallback_cid = slot_item_id or checkpoint_agent_items.get(ag)
-            member_item_ids = (
-                live_item_ids
-                or exp_item_ids
-                or ((fallback_cid,) if fallback_cid is not None else ())
-            )
-        is_resource_pool = wg == "experimenters" or bool(units)
-        if state == "ready" and wg != "global" and role != "Coordinator" and step_name:
-            state = "running"
-        members.append(
-            AgentMemberSnapshot(
-                workgroup=wg,
-                agent=ag,
-                role=role,
-                state=state,
-                step=step_name,
-                model=str(raw["model"]) if raw.get("model") else None,
-                effort=str(raw["effort"]) if raw.get("effort") else None,
-                item_ids=member_item_ids,
-                slot_stage=stage,
-                leased_units=units if is_resource_pool else (),
-                monitoring_gpu=monitoring_gpu if is_resource_pool else False,
-                active_subagents=(
-                    max(0, int(raw["active_subagents"]))
-                    if isinstance(raw.get("active_subagents"), int)
-                    else 0
-                ),
-                max_subagents=(
-                    int(raw["max_subagents"]) if isinstance(raw.get("max_subagents"), int) else None
-                ),
-            )
-        )
-
-    if saved_members:
-        live_default = "sleeping" if members else None
-        wg_uniform_models: dict[str, tuple[str | None, str | None]] = {}
-        by_wg_models: dict[str, set[tuple[str | None, str | None]]] = {}
-        for existing in members:
-            if existing.model:
-                by_wg_models.setdefault(existing.workgroup, set()).add(
-                    (existing.model, existing.effort)
-                )
-        for wg_key, pairs in by_wg_models.items():
-            if len(pairs) == 1:
-                wg_uniform_models[wg_key] = next(iter(pairs))
-        for (wg, ag), (role, fallback_state) in saved_members.items():
-            if (wg, ag) in seen:
-                continue
-            stage, slot_item_id = slot_meta.get(ag, (None, None))
-            exp_item_ids, units, monitoring_gpu = resolve_exp_leases(ag)
-            fallback_cid = slot_item_id or checkpoint_agent_items.get(ag)
-            saved_item_ids = exp_item_ids or ((fallback_cid,) if fallback_cid is not None else ())
-            is_resource_pool = wg == "experimenters" or bool(units)
-            inherited_model, inherited_effort = wg_uniform_models.get(wg, (None, None))
-            members.append(
-                AgentMemberSnapshot(
-                    workgroup=wg,
-                    agent=ag,
-                    role=role,
-                    state=live_default or fallback_state,
-                    model=inherited_model,
-                    effort=inherited_effort,
-                    item_ids=saved_item_ids,
-                    slot_stage=stage,
-                    leased_units=units if is_resource_pool else (),
-                    monitoring_gpu=monitoring_gpu if is_resource_pool else False,
-                )
-            )
-
-    if explorer_slots is not None and isinstance(explorer_slots[1], int):
-        active_explorers = {
-            m.agent for m in members if m.workgroup == "explorers" and m.state != "retired"
+    CSS = """
+    CoordinatorRefreshModal {
+        align: center middle;
+        background: transparent;
+        #coord-refresh-dialog {
+            width: 72;
+            max-width: 94%;
+            height: auto;
+            background: $background;
+            color: $text;
+            border: round #c27803;
+            padding: 1 2;
         }
-        pending_slots = max(0, explorer_slots[1] - len(active_explorers))
+        #coord-refresh-title {
+            text-style: bold;
+            margin-bottom: 1;
+        }
+        #coord-refresh-body {
+            margin-bottom: 1;
+        }
+        #coord-refresh-actions {
+            height: 1;
+            align-horizontal: right;
+        }
+        #coord-refresh-actions > Button {
+            height: 1;
+            min-height: 1;
+            width: auto;
+            min-width: 0;
+            margin-left: 1;
+            padding: 0 1;
+            border: none !important;
+            text-style: bold;
+        }
+        #coord-refresh-confirm {
+            background: #2563eb !important;
+            color: #ffffff !important;
+        }
+        #coord-refresh-cancel {
+            background: $panel !important;
+            color: $text !important;
+        }
+    }
+    """
 
-    return AgentTeamSnapshot(
-        members=tuple(members),
-        pending_explorer_slots=pending_slots,
-        explorer_slots=explorer_slots,
-        queued_experiment_ids=tuple(queued_ids),
-        pending_conclusion_ids=tuple(pending_conclusion_ids),
-        experiment_authors=tuple(experiment_authors.items()),
-        authored_workgroups=tuple(authored_workgroups),
-        watchdog_review_count=watchdog_review_count,
-        reports_by_agent=tuple(reports_by_agent.items()),
-        control_pools=tuple(control_pools),
-        pool_queues=tuple((wg, tuple(qs)) for wg, qs in pool_queues.items() if qs),
-        active_links=tuple(active_links),
-        auth_required_harnesses=tuple(sorted(auth_harnesses)),
-        quota_notices=tuple(quota_notices),
-    )
+    def __init__(
+        self,
+        *,
+        title_text: str,
+        body_text: str,
+        confirm_label: str,
+        cancel_label: str,
+    ) -> None:
+        """Bind localized dialog strings for operator confirmation."""
+        super().__init__()
+        self.title_text = title_text
+        self.body_text = body_text
+        self.confirm_label = confirm_label
+        self.cancel_label = cancel_label
 
+    def compose(self) -> ComposeResult:
+        """Compose title, Class-1 carry-over explanation, and Confirm / Cancel buttons."""
+        with Vertical(id="coord-refresh-dialog"):
+            yield Static(self.title_text, id="coord-refresh-title")
+            yield Static(self.body_text, id="coord-refresh-body")
+            with Horizontal(id="coord-refresh-actions"):
+                yield Button(self.cancel_label, id="coord-refresh-cancel")
+                yield Button(self.confirm_label, id="coord-refresh-confirm")
 
-def infer_order_workgroup(
-    order: Mapping[str, Any],
-    saved_members: Mapping[tuple[str, str], tuple[str, str]],
-) -> str | None:
-    """Infer which workgroup owns a checkpointed `*_orders` entry without hardcoded role names."""
-    for field_key in order:
-        if field_key.startswith("assigned_"):
-            role_stem = field_key.removeprefix("assigned_")
-            if role_stem:
-                return f"{role_stem}s"
-    non_global = [wg for wg, _ in saved_members if wg not in ("global", "supervisors", "watchdogs")]
-    return non_global[0] if non_global else None
+    @on(Button.Pressed, "#coord-refresh-confirm")
+    def action_confirm(self) -> None:
+        """Confirm lossless in-place Coordinator rotation."""
+        self.dismiss(True)
 
-
-def effective_member_state(raw_state: str, *, live: bool, completed: bool) -> str:
-    """Prevent non-running sessions from showing resident members as `retired` (`Finished`)."""
-    if live:
-        return raw_state
-    if raw_state == "failed":
-        return "failed"
-    if completed and raw_state == "retired":
-        return "retired"
-    return "paused"
-
-
-def format_member_model(
-    member: AgentMemberSnapshot,
-    *,
-    max_cells: int | None = None,
-) -> str:
-    """Format `model · effort` cleanly without duplicate embedded effort tokens."""
-    return format_model_effort_badge(member.model, member.effort, max_cells=max_cells)
-
-
-def padded_box_line(content: Text, *, width: int) -> Text:
-    """Truncate or right-pad `content` to `width - 4` inner cells with 1-space inner margins."""
-    inner_w = max(4, width - 4)
-    fitted = content.copy()
-    fitted.no_wrap = True
-    fitted.truncate(inner_w, overflow="ellipsis", pad=True)
-    return Text.assemble(" ", fitted, " ")
-
-
-def format_left_right_box_line(*, left: Text, right: Text, width: int) -> Text:
-    """Pair `left` and right-aligned `right` inside `width - 4` inner cells."""
-    inner_w = max(8, width - 4)
-    if not right.plain:
-        return padded_box_line(left, width=width)
-    l_copy = left.copy()
-    r_copy = right.copy()
-    if l_copy.cell_len + r_copy.cell_len + 2 > inner_w:
-        max_right = max(4, inner_w - min(l_copy.cell_len, max(8, inner_w // 2)) - 2)
-        if r_copy.cell_len > max_right:
-            r_copy.truncate(max_right, overflow="ellipsis")
-        max_left = max(6, inner_w - r_copy.cell_len - 2)
-        if l_copy.cell_len > max_left:
-            l_copy.truncate(max_left, overflow="ellipsis")
-    gap = max(2, inner_w - l_copy.cell_len - r_copy.cell_len)
-    return padded_box_line(Text.assemble(l_copy, " " * gap, r_copy), width=width)
-
-
-def member_number_key(name: str) -> tuple[int, str]:
-    """Sort `explorer-2` / `experimenter-2` numerically by trailing `-<N>` suffix."""
-    head, sep, tail = name.rpartition("-")
-    if sep and tail.isdecimal():
-        return (int(tail), head)
-    return (0, name)
-
-
-def route_bus_wire(
-    h_cells: dict[tuple[int, int], int],
-    v_cells: dict[tuple[int, int], int],
-    start: tuple[int, int],
-    end: tuple[int, int],
-    pivot_x: int,
-) -> None:
-    """Route a crossing-aware orthogonal connector across the Column 1 -> Column 2 bus."""
-    x0, y0 = start
-    x1, y1 = end
-    if x1 < x0:
-        return
-    if y0 == y1:
-        for x in range(x0, x1 + 1):
-            h_cells[x, y0] = h_cells.get((x, y0), 0) | LINE_LEFT | LINE_RIGHT
-        return
-    px = max(x0, min(x1, pivot_x))
-    h_cells[x0, y0] = h_cells.get((x0, y0), 0) | LINE_LEFT
-    for x in range(x0, px):
-        h_cells[x, y0] = h_cells.get((x, y0), 0) | LINE_RIGHT
-        h_cells[x + 1, y0] = h_cells.get((x + 1, y0), 0) | LINE_LEFT
-    step = 1 if y1 > y0 else -1
-    out_bit = LINE_DOWN if step > 0 else LINE_UP
-    in_bit = LINE_UP if step > 0 else LINE_DOWN
-    for y in range(y0, y1, step):
-        v_cells[px, y] = v_cells.get((px, y), 0) | out_bit
-        v_cells[px, y + step] = v_cells.get((px, y + step), 0) | in_bit
-    for x in range(px, x1):
-        h_cells[x, y1] = h_cells.get((x, y1), 0) | LINE_RIGHT
-        h_cells[x + 1, y1] = h_cells.get((x + 1, y1), 0) | LINE_LEFT
-    h_cells[x1, y1] = h_cells.get((x1, y1), 0) | LINE_RIGHT
+    @on(Button.Pressed, "#coord-refresh-cancel")
+    def action_cancel(self) -> None:
+        """Cancel Coordinator rotation without touching the live terminal pane."""
+        self.dismiss(False)

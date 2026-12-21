@@ -42,27 +42,6 @@ CONTROL_KEY = "__forersi_hot_cmd__"
 ACTIVE_TRANSACTIONS: list[tuple[HotRebindTransaction, bool]] = []
 
 
-def install_sglang_worker_hook() -> None:
-    """Register `LazySchedulerHookFinder` on `sys.meta_path` when `FORERSI_SGLANG_HOT_HOOK=1`.
-
-    Called from `sitecustomize.py` inside every Python worker process at interpreter startup.
-
-    Hook flow:
-        interpreter starts --> sitecustomize calls install_sglang_worker_hook()
-                           --> registers MetaPathFinder (0 torch/CUDA imports before worker spawn)
-                           --> worker imports sglang.srt.managers.scheduler
-                           --> wrap Scheduler.set_internal_state across all TP ranks
-    """
-    if os.environ.get("FORERSI_SGLANG_HOT_HOOK", "0").strip() != "1":
-        return
-    target_mod = sys.modules.get(LazySchedulerHookFinder.TARGET_MODULE)
-    if target_mod is not None:
-        patch_scheduler_module(target_mod)
-        return
-    if not any(isinstance(finder, LazySchedulerHookFinder) for finder in sys.meta_path):
-        sys.meta_path.insert(0, LazySchedulerHookFinder())
-
-
 class LazySchedulerHookFinder(importlib.abc.MetaPathFinder):
     """Intercept `sglang.srt.managers.scheduler` post-import without touching other modules."""
 
@@ -103,6 +82,95 @@ class LazySchedulerHookFinder(importlib.abc.MetaPathFinder):
 
         spec.loader = PostImportLoader()
         return spec
+
+
+def install_sglang_worker_hook() -> None:
+    """Register `LazySchedulerHookFinder` on `sys.meta_path` when `FORERSI_SGLANG_HOT_HOOK=1`.
+
+    Called from `sitecustomize.py` inside every Python worker process at interpreter startup.
+
+    Hook flow:
+        interpreter starts --> sitecustomize calls install_sglang_worker_hook()
+                           --> registers MetaPathFinder (0 torch/CUDA imports before worker spawn)
+                           --> worker imports sglang.srt.managers.scheduler
+                           --> wrap Scheduler.set_internal_state across all TP ranks
+    """
+    if os.environ.get("FORERSI_SGLANG_HOT_HOOK", "0").strip() != "1":
+        return
+    target_mod = sys.modules.get(LazySchedulerHookFinder.TARGET_MODULE)
+    if target_mod is not None:
+        patch_scheduler_module(target_mod)
+        return
+    if not any(isinstance(finder, LazySchedulerHookFinder) for finder in sys.meta_path):
+        sys.meta_path.insert(0, LazySchedulerHookFinder())
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for generating `sitecustomize.py` and driving live SGLang hot swaps."""
+    parser = argparse.ArgumentParser(description="SGLang All-Rank Hot-Rebind Hook & Client")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_inst = sub.add_parser("install-hook", help="Write sitecustomize.py into --hook-dir")
+    p_inst.add_argument("--hook-dir", type=Path, required=True)
+
+    default_scratch = Path(os.environ.get("FORERSI_SGLANG_HOT_DIR", "/tmp/forersi_sglang_hot"))
+    for name in ("ping", "stats", "reset-counts", "rollback", "commit"):
+        p = sub.add_parser(name)
+        p.add_argument("--url", default="http://127.0.0.1:30000")
+        p.add_argument("--scratch-dir", type=Path, default=default_scratch)
+        p.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
+        if name == "rollback":
+            p.add_argument("--all", action="store_true")
+
+    p_pol = sub.add_parser("policy", help="Update live out-of-graph scheduler parameters")
+    p_pol.add_argument("--url", default="http://127.0.0.1:30000")
+    p_pol.add_argument(
+        "--updates-json", required=True, help="JSON dict, e.g. '{\"chunked_prefill_size\": 8192}'"
+    )
+    p_pol.add_argument("--recapture-graphs", action="store_true")
+    p_pol.add_argument("--scratch-dir", type=Path, default=default_scratch)
+    p_pol.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
+
+    p_app = sub.add_parser("apply", help="Hot-rebind modified .py files from --candidate-dir")
+    p_app.add_argument("--url", default="http://127.0.0.1:30000")
+    p_app.add_argument("--base-dir", type=Path, required=True)
+    p_app.add_argument("--candidate-dir", type=Path, required=True)
+    p_app.add_argument("--no-recapture", action="store_true")
+    p_app.add_argument("--scratch-dir", type=Path, default=default_scratch)
+    p_app.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
+
+    args = parser.parse_args(argv)
+    if args.cmd == "install-hook":
+        site_fp = write_sitecustomize_hook(args.hook_dir.resolve())
+        print(json.dumps({"hook_dir": str(args.hook_dir.resolve()), "sitecustomize": str(site_fp)}))
+        return 0
+
+    if args.cmd == "apply":
+        modules = diff_python_modules(args.base_dir.resolve(), args.candidate_dir.resolve())
+        payload: dict[str, Any] = {
+            "action": "hot_code",
+            "modules": modules,
+            "recapture_graphs": not args.no_recapture,
+        }
+    elif args.cmd == "policy":
+        payload = {
+            "action": "hot_policy",
+            "updates": json.loads(args.updates_json),
+            "recapture_graphs": args.recapture_graphs,
+        }
+    elif args.cmd == "rollback":
+        payload = {"action": "rollback", "all": bool(args.all)}
+    else:
+        payload = {"action": args.cmd.replace("-", "_")}
+
+    reply = send_sglang_command(
+        args.url,
+        payload,
+        scratch_dir=args.scratch_dir.resolve(),
+        admin_api_key=args.admin_key,
+    )
+    print(json.dumps(reply, ensure_ascii=False, indent=2))
+    return 0 if reply.get("ok") else 1
 
 
 def patch_scheduler_module(module: ModuleType) -> None:
@@ -164,10 +232,10 @@ def execute_worker_command(scheduler: Any, recv_req: Any, cmd_file: Path) -> Any
 
     if status_path and getattr(scheduler, "tp_rank", 0) == 0:
         Path(str(status_path)).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-    return make_state_response(recv_req, bool(result.get("ok")), result)
+    return make_state_response(recv_req, ok=bool(result.get("ok")), info=result)
 
 
-def make_state_response(recv_req: Any, ok: bool, info: dict[str, Any]) -> Any:
+def make_state_response(recv_req: Any, *, ok: bool, info: dict[str, Any]) -> Any:
     """Construct SGLang's `SetInternalStateReqOutput` across upstream SGLang versions."""
     from sglang.srt.managers.io_struct import SetInternalStateReqOutput
 
@@ -388,23 +456,8 @@ def collect_worker_stats(scheduler: Any) -> dict[str, Any]:
 
 def diff_python_modules(base_dir: Path, candidate_dir: Path) -> list[dict[str, str]]:
     """Collect modified `.py` files between `base_dir` and `candidate_dir` without requiring `.git`."""
-    ignored_dirs = {".git", "__pycache__", "build", "dist", ".venv", ".mypy_cache", ".ruff_cache"}
-
-    def list_py_files(root: Path) -> dict[str, Path]:
-        found: dict[str, Path] = {}
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                d for d in dirnames if d not in ignored_dirs and not d.endswith(".egg-info")
-            ]
-            rel_dir = Path(dirpath).relative_to(root)
-            for fname in filenames:
-                if fname.endswith(".py"):
-                    rel_posix = (rel_dir / fname).as_posix()
-                    found[rel_posix] = Path(dirpath) / fname
-        return found
-
-    base_files = list_py_files(base_dir)
-    cand_files = list_py_files(candidate_dir)
+    base_files = list_python_files(base_dir)
+    cand_files = list_python_files(candidate_dir)
 
     for rel in sorted(set(base_files) - set(cand_files)):
         raise ColdRestartRequiredError(f"Deleted Python file {rel} requires a worker restart.")
@@ -437,6 +490,20 @@ def diff_python_modules(base_dir: Path, candidate_dir: Path) -> list[dict[str, s
             entry["original_source"] = base_fp.read_text(encoding="utf-8")
         modules.append(entry)
     return modules
+
+
+def list_python_files(root: Path) -> dict[str, Path]:
+    """Walk `root` and map relative POSIX paths to `.py` files outside build/cache directories."""
+    ignored_dirs = {".git", "__pycache__", "build", "dist", ".venv", ".mypy_cache", ".ruff_cache"}
+    found: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in ignored_dirs and not d.endswith(".egg-info")]
+        rel_dir = Path(dirpath).relative_to(root)
+        for fname in filenames:
+            if fname.endswith(".py"):
+                rel_posix = (rel_dir / fname).as_posix()
+                found[rel_posix] = Path(dirpath) / fname
+    return found
 
 
 def send_sglang_command(
@@ -505,74 +572,6 @@ def write_sitecustomize_hook(hook_dir: Path) -> Path:
         encoding="utf-8",
     )
     return site_fp
-
-
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for generating `sitecustomize.py` and driving live SGLang hot swaps."""
-    parser = argparse.ArgumentParser(description="SGLang All-Rank Hot-Rebind Hook & Client")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_inst = sub.add_parser("install-hook", help="Write sitecustomize.py into --hook-dir")
-    p_inst.add_argument("--hook-dir", type=Path, required=True)
-
-    default_scratch = Path(os.environ.get("FORERSI_SGLANG_HOT_DIR", "/tmp/forersi_sglang_hot"))
-    for name in ("ping", "stats", "reset-counts", "rollback", "commit"):
-        p = sub.add_parser(name)
-        p.add_argument("--url", default="http://127.0.0.1:30000")
-        p.add_argument("--scratch-dir", type=Path, default=default_scratch)
-        p.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
-        if name == "rollback":
-            p.add_argument("--all", action="store_true")
-
-    p_pol = sub.add_parser("policy", help="Update live out-of-graph scheduler parameters")
-    p_pol.add_argument("--url", default="http://127.0.0.1:30000")
-    p_pol.add_argument(
-        "--updates-json", required=True, help="JSON dict, e.g. '{\"chunked_prefill_size\": 8192}'"
-    )
-    p_pol.add_argument("--recapture-graphs", action="store_true")
-    p_pol.add_argument("--scratch-dir", type=Path, default=default_scratch)
-    p_pol.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
-
-    p_app = sub.add_parser("apply", help="Hot-rebind modified .py files from --candidate-dir")
-    p_app.add_argument("--url", default="http://127.0.0.1:30000")
-    p_app.add_argument("--base-dir", type=Path, required=True)
-    p_app.add_argument("--candidate-dir", type=Path, required=True)
-    p_app.add_argument("--no-recapture", action="store_true")
-    p_app.add_argument("--scratch-dir", type=Path, default=default_scratch)
-    p_app.add_argument("--admin-key", default=os.environ.get("SGLANG_ADMIN_API_KEY", ""))
-
-    args = parser.parse_args(argv)
-    if args.cmd == "install-hook":
-        site_fp = write_sitecustomize_hook(args.hook_dir.resolve())
-        print(json.dumps({"hook_dir": str(args.hook_dir.resolve()), "sitecustomize": str(site_fp)}))
-        return 0
-
-    if args.cmd == "apply":
-        modules = diff_python_modules(args.base_dir.resolve(), args.candidate_dir.resolve())
-        payload: dict[str, Any] = {
-            "action": "hot_code",
-            "modules": modules,
-            "recapture_graphs": not args.no_recapture,
-        }
-    elif args.cmd == "policy":
-        payload = {
-            "action": "hot_policy",
-            "updates": json.loads(args.updates_json),
-            "recapture_graphs": args.recapture_graphs,
-        }
-    elif args.cmd == "rollback":
-        payload = {"action": "rollback", "all": bool(args.all)}
-    else:
-        payload = {"action": args.cmd.replace("-", "_")}
-
-    reply = send_sglang_command(
-        args.url,
-        payload,
-        scratch_dir=args.scratch_dir.resolve(),
-        admin_api_key=args.admin_key,
-    )
-    print(json.dumps(reply, ensure_ascii=False, indent=2))
-    return 0 if reply.get("ok") else 1
 
 
 if __name__ == "__main__":

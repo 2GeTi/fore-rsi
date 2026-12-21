@@ -1,20 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Built-in `sidecar-watchdog` workflow for continuous telemetry oversight and blind-checked interventions."""
+"""Built-in `sidecar-watchdog` workflow for zero-idle-token Priority-0 work-logic oversight."""
 
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .agents.auditor.tools import (
-        MatureNodeDemotionSpec,
-        MeasurementInvalidationSpec,
-        QueuedExperimentCancellationSpec,
-        WatchdogAuditDecision,
-    )
-    from .agents.checker.tools import InterventionCheckDecision
     from .attach import ATTACHED_WATCHDOG_SIDECAR_NAME, run_attached_watchdog_sidecar
+    from .watchdog_loop import AuditorAgent, CoordinatorAgent, WatchdogDecision
     from .workflow import SidecarWatchdogWorkflow
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -24,18 +18,16 @@ __all__ = [
     "ATTACHED_WATCHDOG_SIDECAR_NAME",
     "PACKAGE_DIR",
     "PROMPTS_DIR",
-    "InterventionCheckDecision",
-    "MatureNodeDemotionSpec",
-    "MeasurementInvalidationSpec",
-    "QueuedExperimentCancellationSpec",
+    "AuditorAgent",
+    "CoordinatorAgent",
     "SidecarWatchdogWorkflow",
-    "WatchdogAuditDecision",
+    "WatchdogDecision",
     "run_attached_watchdog_sidecar",
 ]
 
 
 def __getattr__(name: str) -> object:
-    """Lazily resolve `SidecarWatchdogWorkflow`, `run_attached_watchdog_sidecar`, and schema types."""
+    """Lazily resolve `SidecarWatchdogWorkflow`, `run_attached_watchdog_sidecar`, and schemas."""
     if name == "SidecarWatchdogWorkflow":
         from .workflow import SidecarWatchdogWorkflow
 
@@ -44,17 +36,8 @@ def __getattr__(name: str) -> object:
         from . import attach
 
         return getattr(attach, name)
-    if name == "InterventionCheckDecision":
-        from .agents.checker.tools import InterventionCheckDecision
+    if name in ("AuditorAgent", "CoordinatorAgent", "WatchdogDecision"):
+        from . import watchdog_loop
 
-        return InterventionCheckDecision
-    if name in (
-        "MatureNodeDemotionSpec",
-        "MeasurementInvalidationSpec",
-        "QueuedExperimentCancellationSpec",
-        "WatchdogAuditDecision",
-    ):
-        from .agents.auditor import tools as auditor_tools
-
-        return getattr(auditor_tools, name)
+        return getattr(watchdog_loop, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

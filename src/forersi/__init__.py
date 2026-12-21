@@ -34,8 +34,6 @@ if TYPE_CHECKING:
     from forersi.workflow_runtimes.base_agent import (
         AgentState,
         BaseAgent,
-        ExpectedToolCalls,
-        InboxMessage,
     )
     from forersi.workflow_runtimes.base_workflow import BaseWorkflow, SharedCache
     from forersi.workflow_runtimes.knowledge_base import (
@@ -57,6 +55,10 @@ if TYPE_CHECKING:
         SharedDocs,
         SharedVisibilityScope,
     )
+    from forersi.workflow_runtimes.step_tools import (
+        ExpectedToolCalls,
+        InboxMessage,
+    )
     from forersi.workflow_runtimes.subworkflows import (
         SubworkflowBinding,
         SubworkflowResult,
@@ -65,6 +67,15 @@ if TYPE_CHECKING:
         BaseCoordinatorAgent,
         TaskPoolWorkflow,
     )
+    from forersi.workflow_runtimes.turn1_briefing import (
+        AttributionCategory,
+        DeadEndAutopsy,
+        HandoffSection,
+        KickDirective,
+        Turn1Briefing,
+        VerifiedFact,
+    )
+    from forersi.workflow_runtimes.turn_errors import AgentKickedTurnError
     from forersi.workflow_runtimes.workgroup import Workgroup, Workgroups
     from forersi.workflows.maintain.default.workflow import ForersiMaintainWorkflow
     from forersi.workflows.rsi.default.workflow import RsiDefaultWorkflow
@@ -78,14 +89,19 @@ LAZY_EXPORTS = {
     "AgentAllocation": "forersi.workflow_runtimes.agent_scheduler:AgentAllocation",
     "AgentConfig": "forersi.config:AgentConfig",
     "AgentHarness": "forersi.config:AgentHarness",
+    "AgentKickedTurnError": "forersi.workflow_runtimes.turn_errors:AgentKickedTurnError",
     "AgentScheduler": "forersi.workflow_runtimes.agent_scheduler:AgentScheduler",
     "AgentState": "forersi.workflow_runtimes.base_agent:AgentState",
     "AgentTool": "forersi.agent_runtimes.tool_mcp:AgentTool",
+    "AttributionCategory": "forersi.workflow_runtimes.turn1_briefing:AttributionCategory",
     "BaseAgent": "forersi.workflow_runtimes.base_agent:BaseAgent",
     "BaseCoordinatorAgent": "forersi.workflow_runtimes.task_pool_workflow:BaseCoordinatorAgent",
     "BaseWorkflow": "forersi.workflow_runtimes.base_workflow:BaseWorkflow",
-    "ExpectedToolCalls": "forersi.workflow_runtimes.base_agent:ExpectedToolCalls",
-    "InboxMessage": "forersi.workflow_runtimes.base_agent:InboxMessage",
+    "DeadEndAutopsy": "forersi.workflow_runtimes.turn1_briefing:DeadEndAutopsy",
+    "ExpectedToolCalls": "forersi.workflow_runtimes.step_tools:ExpectedToolCalls",
+    "HandoffSection": "forersi.workflow_runtimes.turn1_briefing:HandoffSection",
+    "InboxMessage": "forersi.workflow_runtimes.step_tools:InboxMessage",
+    "KickDirective": "forersi.workflow_runtimes.turn1_briefing:KickDirective",
     "KnowledgeBase": "forersi.workflow_runtimes.knowledge_base:KnowledgeBase",
     "KnowledgeEntry": "forersi.workflow_runtimes.knowledge_base:KnowledgeEntry",
     "KnowledgeKind": "forersi.workflow_runtimes.knowledge_base:KnowledgeKind",
@@ -112,6 +128,8 @@ LAZY_EXPORTS = {
     "TaskInferenceWorkflow": "forersi.workflows.task.inference.workflow:TaskInferenceWorkflow",
     "TaskPoolWorkflow": "forersi.workflow_runtimes.task_pool_workflow:TaskPoolWorkflow",
     "TokenUsage": "forersi.agent_runtimes.usage:TokenUsage",
+    "Turn1Briefing": "forersi.workflow_runtimes.turn1_briefing:Turn1Briefing",
+    "VerifiedFact": "forersi.workflow_runtimes.turn1_briefing:VerifiedFact",
     "Workgroup": "forersi.workflow_runtimes.workgroup:Workgroup",
     "Workgroups": "forersi.workflow_runtimes.workgroup:Workgroups",
     "WorkflowConfig": "forersi.config:WorkflowConfig",
@@ -128,15 +146,20 @@ __all__ = [
     "AgentAllocation",
     "AgentConfig",
     "AgentHarness",
+    "AgentKickedTurnError",
     "AgentScheduler",
     "AgentState",
     "AgentTool",
+    "AttributionCategory",
     "BaseAgent",
     "BaseCoordinatorAgent",
     "BaseWorkflow",
+    "DeadEndAutopsy",
     "ExpectedToolCalls",
     "ForersiMaintainWorkflow",
+    "HandoffSection",
     "InboxMessage",
+    "KickDirective",
     "KnowledgeBase",
     "KnowledgeEntry",
     "KnowledgeKind",
@@ -162,6 +185,8 @@ __all__ = [
     "TaskInferenceWorkflow",
     "TaskPoolWorkflow",
     "TokenUsage",
+    "Turn1Briefing",
+    "VerifiedFact",
     "WorkflowConfig",
     "WorkflowState",
     "Workgroup",

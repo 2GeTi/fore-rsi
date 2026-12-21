@@ -30,18 +30,18 @@ class TaskInferenceWorkflow(TaskDefaultWorkflow):
 
     Specialization architecture:
         Coordinator      --> lock fixed model/dtype, chip & deployment budget, and live cluster/workload
-                             targets into versioned `TaskSubmission`s
+                             targets into versioned `TaskSubmission`s and `shared/operator_intent.md`
         Explorers        --> reuse `shared/target_profile.md` from `--reference` when compatible, or
-                             on cold start run `#0` baseline setup in parallel with peer `target_profile.md`
-                             (when Explorer quota >= 2) inspecting model `config.json` & engine hot paths once
+                             run single-writer `STUDY_PRIMARY` + `#0` baseline setup before dynamic `1 -> K -> 1`
+                             slot scaling across orthogonal kernel/runtime tracks
         Experimenter     --> reuse `shared/experiment_runbook.md` when compatible, or inspect live chip
                              SKU, interconnect (`topo`), NUMA, & caches in parallel --> `experiment_runbook.md`
         Workgroups       --> maintain continuous warm conversations, consult `knowledge_base` +
                              `target_profile.md` + `experiment_runbook.md` on demand
                              --> screen kernels/slices fast (`reference`) --> verify warm-server parity (`valid`)
                              --> synthesize orthogonal `mature` wins into one customized inference codebase
-        sidecar-checker  --> 1-step isolated cross-family blind `Checker` verification & sign-off
-        sidecar-watchdog --> zero-idle-token `Auditor` telemetry pulses + blind-checked `Checker` repairs
+        sidecar-checker  --> 1-step isolated cross-family blind `Checker` verification & co-checked `KnowledgeNote`s
+        sidecar-watchdog --> zero-idle-token Priority-0 `Watchdog` pulse circuit-breaker (`kick_and_respawn`, `preempt_and_steer`)
     """
 
     workflow_name = "task-inference"

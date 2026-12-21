@@ -5,11 +5,11 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Design Inference Optimizations Across Kernels, Engine Scheduling, Routing, and Disaggregation
 
-An inference bottleneck observed at one layer often originates from—or shifts immediately to—an adjacent execution, scheduling, routing, or cluster-placement boundary. Frame candidate designs with explicit data, state, and control ownership across layers, verify micro-optimizations under full service batching and streaming, and re-profile after each adopted gain as the critical path moves.
+An inference bottleneck observed at one layer often originates from, or shifts immediately to, an adjacent execution, scheduling, routing, or cluster-placement boundary. Frame candidate designs with explicit data, state, and control ownership across layers, verify micro-optimizations under full service batching and streaming, and re-profile after each adopted gain as the critical path moves.
 
 ## Motivation
 
-Inference systems couple microsecond GPU kernels with millisecond Python/Rust schedulers, multi-gigabyte KV/state pools, stateful HTTP/SSE routers, and multi-minute replica scaling loops. Optimizing one layer in isolation routinely produces local wins that vanish—or turn into regressions—inside the full service: a custom fused operator breaks `torch.compile` or CUDA Graph capture in the model runner; a larger prefill chunk accelerates client concurrency-`1` TTFT while blowing up concurrency-`16` decode tail ITL; aggressive cache-affinity routing overloads one replica's queue past the saved prefill time; or adding prefill workers in a disaggregated P/D deployment piles up unconsumed KV transfers when decode memory or NIC fan-in is the true bottleneck.
+Inference systems couple microsecond GPU kernels with millisecond Python/Rust schedulers, multi-gigabyte KV/state pools, stateful HTTP/SSE routers, and multi-minute replica scaling loops. Optimizing one layer in isolation routinely produces local wins that vanish (or turn into regressions) inside the full service: a custom fused operator breaks `torch.compile` or CUDA Graph capture in the model runner; a larger prefill chunk accelerates client concurrency-`1` TTFT while blowing up concurrency-`16` decode tail ITL; aggressive cache-affinity routing overloads one replica's queue past the saved prefill time; or adding prefill workers in a disaggregated P/D deployment piles up unconsumed KV transfers when decode memory or NIC fan-in is the true bottleneck.
 
 Warning signs appear when branches tune parameters within a single class without tracing callers and consumers, report standalone kernel speedups without checking service-level batching and memory side effects, or stack multiple cross-layer edits without defining which component owns reservations, aborts, and buffer lifetimes.
 
@@ -28,10 +28,10 @@ Before implementing a cross-cutting change, account for four conservation checks
 ## Practice
 
 1. Trace producer-consumer contracts end to end before editing: inspect tensor shapes, stride/scale conventions, stream synchronization, graph-capture eligibility, and request cancellation/flush hooks across the caller, target module, and consumer.
-2. Compare alternative ownership boundaries explicitly when diagnosing a bottleneck—for example, deciding whether `TP=2` collective stalls should be solved by custom P2P `all_reduce` kernels (operator layer), compute-communication overlap (engine layer), or switching to `DP=2, TP=1` with prefix-aware routing (routing + cluster layer).
+2. Compare alternative ownership boundaries explicitly when diagnosing a bottleneck: for example, deciding whether `TP=2` collective stalls should be solved by custom P2P `all_reduce` kernels (operator layer), compute-communication overlap (engine layer), or switching to `DP=2, TP=1` with prefix-aware routing (routing + cluster layer).
 3. Validate bottom-up, then audit full-service integration:
    - Use standalone real-shape harnesses (`reference` status) to verify numerical fidelity and isolated operator/transfer speed quickly.
-   - Immediately inspect full-service behavior (`valid` status) across target client concurrencies (concurrency `1` and concurrency `N`) to check whether padding, graph bucketing, host scheduling, KV memory displacement, or streaming serialization diluted the local speedup—fixing integration friction at its owning boundary rather than abandoning a sound mechanism prematurely.
+   - Immediately inspect full-service behavior (`valid` status) across target client concurrencies (concurrency `1` and concurrency `N`) to check whether padding, graph bucketing, host scheduling, KV memory displacement, or streaming serialization diluted the local speedup, fixing integration friction at its owning boundary rather than abandoning a sound mechanism prematurely.
 4. Re-attribute remaining costs after each `mature` milestone: accelerating GEMMs exposes host launch gaps or collectives; eliminating launch gaps exposes detokenization or router queueing. Capture a brief targeted profile whenever a major shift changes the dominant stage.
 
 ## Boundaries and Exceptions
@@ -40,4 +40,4 @@ Respect the task's mutable scope and deployment budget: in single-instance engin
 
 ## Examples and References
 
-On a multi-GPU MoE serving task, observing slow decode steps inside `all_reduce` could prompt kernel-only tuning, yet cross-layer inspection often reveals two larger wins first: pinning each rank's process and first-touch buffers to its GPU-local NUMA node eliminates 3–4 ms of host arrival skew inside collectives, and—when model weights plus target-context KV fit on fewer ranks—replacing cross-PCIe `TP=2` with two `TP=1` data-parallel replicas eliminates per-layer barriers altogether while doubling aggregate concurrency-`16` throughput. Detailed mechanism notes for each layer are indexed in `../knowledge/index.md`.
+On a multi-GPU MoE serving task, observing slow decode steps inside `all_reduce` could prompt kernel-only tuning, yet cross-layer inspection often reveals two larger wins first: pinning each rank's process and first-touch buffers to its GPU-local NUMA node eliminates 3–4 ms of host arrival skew inside collectives, and, when model weights plus target-context KV fit on fewer ranks, replacing cross-PCIe `TP=2` with two `TP=1` data-parallel replicas eliminates per-layer barriers altogether while doubling aggregate concurrency-`16` throughput. Detailed mechanism notes for each layer are indexed in `../knowledge/index.md`.

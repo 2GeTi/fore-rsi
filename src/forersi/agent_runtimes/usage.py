@@ -11,6 +11,7 @@ Coordinates read-only transcript usage collection across `pi`, `codex`, `claude`
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
@@ -81,6 +82,7 @@ __all__ = [
     "format_usd",
     "latest_member_prompt_tokens",
     "normalize_harness_usage_map",
+    "normalize_short_harness",
     "read_active_elapsed_seconds",
     "read_fast_initial_session_usage",
     "read_saved_session_usage",
@@ -289,7 +291,7 @@ def collect_session_usage(
         )
 
         if (session_dir / EXPLORATIONS_DIR_NAME / EXPLORATION_DB_FILENAME).is_file():
-            with suppress(Exception):
+            with suppress(OSError, sqlite3.Error, ValueError):
                 own_items = ExplorationPool(session_dir, read_only=True).list()
     exp_seconds, exp_unit_seconds = sum_experiment_compute(own_items, None)
     resolved_by_node = (

@@ -24,17 +24,6 @@ __all__ = [
 ]
 
 
-def resolve_forersi_macos_icon() -> Path | None:
-    """Locate the ForeRSI macOS Dock icon PNG from user config or packaged TUI assets."""
-    user_override = user_config_dir() / "forersi-macos-icon.png"
-    if user_override.is_file():
-        return user_override
-    packaged = Path(__file__).resolve().parent / "assets" / "forersi-macos-icon.png"
-    if packaged.is_file():
-        return packaged
-    return None
-
-
 def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = None) -> Path:
     """Materialize a zero-copy APFS `ForeRSI.app` wrapper over `Ghostty.app` so macOS Dock says `ForeRSI`."""
     info_src = ghostty_app / "Contents" / "Info.plist"
@@ -142,6 +131,17 @@ def ensure_forersi_ghostty_bundle(ghostty_app: Path, icon_png: Path | None = Non
         return ghostty_app
 
 
+def resolve_forersi_macos_icon() -> Path | None:
+    """Locate the ForeRSI macOS Dock icon PNG from user config or packaged TUI assets."""
+    user_override = user_config_dir() / "forersi-macos-icon.png"
+    if user_override.is_file():
+        return user_override
+    packaged = Path(__file__).resolve().parent / "assets" / "forersi-macos-icon.png"
+    if packaged.is_file():
+        return packaged
+    return None
+
+
 def ghostty_configured_keys() -> frozenset[str]:
     """Return the set of explicitly configured keys in the user's Ghostty config files."""
     app_support = Path.home() / "Library" / "Application Support" / "com.mitchellh.ghostty"
@@ -192,7 +192,7 @@ def apple_terminal_font_size() -> float | None:
                     size = float(obj["NSSize"])
                     if 8.0 <= size <= 28.0:
                         return size
-    except Exception:
+    except (OSError, plistlib.InvalidFileException, ValueError, TypeError, KeyError):
         return None
     return None
 

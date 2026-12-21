@@ -67,6 +67,7 @@ REMOTE_RESPONDER_FILE = Path(__file__).with_name("remote_responder.py")
 MAX_CACHED_REMOTE_MIRRORS = 16
 REMOTE_MIRROR_MAX_AGE_SECONDS = 7 * 86_400
 MAX_PROTOCOL_FRAME_BYTES = 134_217_728
+REMOTE_HANDSHAKE_TIMEOUT_SECONDS = 60.0
 LOCAL_VIEWER_TRANSIENT_RUNTIME_FILES: frozenset[str] = frozenset(
     {
         ".client-kitty",
@@ -149,10 +150,12 @@ class RemoteSessionMirror:
                     self.process.stdin.write(encode_remote_responder_stdin_line())
                     await self.process.stdin.drain()
                 first_frame = await read_next_protocol_frame(
-                    self.process, ssh_target=self.ssh_target
+                    self.process,
+                    ssh_target=self.ssh_target,
+                    timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
                 )
                 break
-            except (RuntimeError, ValueError) as error:
+            except (RuntimeError, TimeoutError, ValueError) as error:
                 last_error = error
                 await self.close()
             except BaseException:
@@ -173,7 +176,9 @@ class RemoteSessionMirror:
                     break
                 assert self.process is not None
                 current_frame = await read_next_protocol_frame(
-                    self.process, ssh_target=self.ssh_target
+                    self.process,
+                    ssh_target=self.ssh_target,
+                    timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
                 )
                 if current_frame.get("type") == "error":
                     raise RuntimeError(
@@ -419,7 +424,7 @@ class RemoteSessionMirror:
                         self.schedule_member_pane_sync()
             except asyncio.CancelledError:
                 raise
-            except Exception as error:
+            except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError) as error:
                 logger.debug(
                     "SSH mirror focus listener disconnected ({}): {}",
                     self.local_session_name,
@@ -436,7 +441,7 @@ class RemoteSessionMirror:
                 await self.synchronize_member_panes()
             except asyncio.CancelledError:
                 raise
-            except Exception as error:
+            except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError) as error:
                 logger.debug(
                     "Background SSH mirror pane hydration failed ({}): {}",
                     self.ssh_target,
@@ -630,7 +635,7 @@ class RemoteSessionMirror:
         active_process = self.process
         self.process = None
         if active_process.returncode is None:
-            with suppress(Exception):
+            with suppress(OSError, RuntimeError):
                 if active_process.stdin is not None:
                     active_process.stdin.write(b'{"cmd":"quit"}\n')
                     await active_process.stdin.drain()
@@ -728,9 +733,13 @@ async def run_oneshot_remote_query(
                 process.stdin.write(responder_line)
                 await process.stdin.drain()
                 process.stdin.close()
-            frame = await read_next_protocol_frame(process, ssh_target=ssh_target)
+            frame = await read_next_protocol_frame(
+                process,
+                ssh_target=ssh_target,
+                timeout_seconds=REMOTE_HANDSHAKE_TIMEOUT_SECONDS,
+            )
             break
-        except (RuntimeError, ValueError) as error:
+        except (RuntimeError, TimeoutError, ValueError) as error:
             last_error = error
         finally:
             try:
@@ -747,35 +756,31 @@ async def run_oneshot_remote_query(
     return frame
 
 
-async def terminate_subprocess_cleanly(process: asyncio.subprocess.Process) -> None:
-    """Escalate `terminate()` -> `kill()` so a lingering SSH subprocess never leaks."""
-    if process.returncode is not None:
-        return
-    with suppress(ProcessLookupError):
-        process.terminate()
-    with suppress(Exception):
-        await asyncio.wait_for(process.wait(), timeout=2.0)
-    if process.returncode is None:
-        with suppress(ProcessLookupError):
-            process.kill()
-        with suppress(Exception):
-            await process.wait()
-
-
 async def read_next_protocol_frame(
     process: asyncio.subprocess.Process,
     *,
     ssh_target: str,
+    timeout_seconds: float | None = None,
 ) -> dict[str, object]:
     """Read stdout lines skipping any login banner until the next `FORERSI_SYNC:` JSON frame."""
     assert process.stdout is not None
     prefix_bytes = REMOTE_PROTOCOL_PREFIX.encode("utf-8")
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
     while True:
-        raw_line = await read_stream_line(process.stdout, max_line_bytes=MAX_PROTOCOL_FRAME_BYTES)
+        read_coro = read_stream_line(process.stdout, max_line_bytes=MAX_PROTOCOL_FRAME_BYTES)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"SSH handshake with {ssh_target} timed out after {timeout_seconds:.0f}s."
+                )
+            raw_line = await asyncio.wait_for(read_coro, timeout=remaining)
+        else:
+            raw_line = await read_coro
         if not raw_line or not raw_line.endswith(b"\n"):
             stderr_text = ""
             if process.stderr is not None:
-                with suppress(Exception):
+                with suppress(OSError, TimeoutError):
                     stderr_bytes = await asyncio.wait_for(process.stderr.read(), timeout=1.0)
                     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
             detail = f": {stderr_text}" if stderr_text else ""
@@ -789,6 +794,21 @@ async def read_next_protocol_frame(
         parsed = json.loads(json_slice)
         if isinstance(parsed, dict):
             return parsed
+
+
+async def terminate_subprocess_cleanly(process: asyncio.subprocess.Process) -> None:
+    """Escalate `terminate()` -> `kill()` so a lingering SSH subprocess never leaks."""
+    if process.returncode is not None:
+        return
+    with suppress(ProcessLookupError, OSError):
+        process.terminate()
+    with suppress(TimeoutError, ProcessLookupError, OSError):
+        await asyncio.wait_for(process.wait(), timeout=2.0)
+    if process.returncode is None:
+        with suppress(ProcessLookupError, OSError):
+            process.kill()
+        with suppress(ProcessLookupError, OSError):
+            await process.wait()
 
 
 def local_mirror_identity(ssh_target: str, remote_session_name: str) -> tuple[str, Path]:

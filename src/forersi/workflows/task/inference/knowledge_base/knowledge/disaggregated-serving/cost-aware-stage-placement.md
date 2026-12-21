@@ -5,13 +5,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Reduce Serving Cost Through Profiled Heterogeneous Stage Placement
 
-Prompt prefill, autoregressive decode attention, and sparse mixture-of-experts layers exhibit sharply different compute-to-memory-bandwidth ratios across accelerator models. Mapping disaggregated serving stages onto profiled compute-oriented versus bandwidth-oriented GPUs—subject to compatible data formats and state-transfer links—raises compliant throughput per dollar over single-SKU clusters. This approach is supported by published MegaScale-Infer and FastAFD system evaluations alongside upstream AIBrix, NVIDIA Dynamo, and `llm-d` planner source analysis.
+Prompt prefill, autoregressive decode attention, and sparse mixture-of-experts layers exhibit sharply different compute-to-memory-bandwidth ratios across accelerator models. Mapping disaggregated serving stages onto profiled compute-oriented versus bandwidth-oriented GPUs (subject to compatible data formats and state-transfer links) raises compliant throughput per dollar over single-SKU clusters. This approach is supported by published MegaScale-Infer and FastAFD system evaluations alongside upstream AIBrix, NVIDIA Dynamo, and `llm-d` planner source analysis.
 
 ## Motivation
 
 Buying or renting the GPU stock-keeping unit (SKU) with the highest peak floating-point operations per second (FLOPs) does not yield the lowest dollar cost for every stage of large language model inference. Prompt prefill and heavily batched mixture-of-experts (MoE) feed-forward blocks demand dense matrix compute, whereas single-token decode attention is overwhelmingly bottlenecked by high-bandwidth memory (HBM) read throughput and large key-value (KV) cache capacity. Running bandwidth-starved decode attention on a compute-priced GPU wastes expensive matrix units, while running compute-heavy expert layers on a bandwidth-focused SKU with lower peak FLOPs leaves memory buses underused.
 
-Disaggregated architectures—such as prefill-decode (P/D) separation, encoder-prefill-decode (E/P/D) pipelines, and attention-FFN disaggregation (AFD, which splits attention from feed-forward networks on every layer)—let operators assign different GPU SKUs to each stage. However, greedily picking the cheapest isolated GPU per kernel hits an immediate end-to-end bottleneck: if a bargain prefill or interconnect link cannot feed downstream decode replicas fast enough—or if cross-SKU data formats lack compatible transfer connectors—the entire pipeline stalls behind its slowest stage or breaches time-per-output-token (TPOT) service-level objectives (SLOs).
+Disaggregated architectures, such as prefill-decode (P/D) separation, encoder-prefill-decode (E/P/D) pipelines, and attention-FFN disaggregation (AFD, which splits attention from feed-forward networks on every layer), let operators assign different GPU SKUs to each stage. However, greedily picking the cheapest isolated GPU per kernel hits an immediate end-to-end bottleneck: if a bargain prefill or interconnect link cannot feed downstream decode replicas fast enough (or if cross-SKU data formats lack compatible transfer connectors) the entire pipeline stalls behind its slowest stage or breaches time-per-output-token (TPOT) service-level objectives (SLOs).
 
 ## Principles and Analysis
 
@@ -26,7 +26,7 @@ Heterogeneous stage placement separates hardware feasibility from cost-optimal c
 
    subject to per-stage SLO-compliant throughput capacity, device memory ceilings, interconnect payload bandwidth, and end-to-end latency budgets.
 
-End-to-end pipeline throughput is strictly bounded by the minimum stage capacity along a request's complete path. For example, `1` prefill worker sustaining `8 requests/s` paired with `2` decode workers sustaining `4 requests/s` each forms a balanced `8 requests/s` pipeline. Swapping the prefill GPU for a lower-priced SKU that sustains only `5 requests/s` caps the entire cluster at `5 requests/s`—wasting `37.5%` of the unchanged decode pool—whereas swapping decode onto a small-VRAM SKU shrinks resident KV batch size and drives up TPOT violations.
+End-to-end pipeline throughput is strictly bounded by the minimum stage capacity along a request's complete path. For example, `1` prefill worker sustaining `8 requests/s` paired with `2` decode workers sustaining `4 requests/s` each forms a balanced `8 requests/s` pipeline. Swapping the prefill GPU for a lower-priced SKU that sustains only `5 requests/s` caps the entire cluster at `5 requests/s`, wasting `37.5%` of the unchanged decode pool, whereas swapping decode onto a small-VRAM SKU shrinks resident KV batch size and drives up TPOT violations.
 
 ## Method
 

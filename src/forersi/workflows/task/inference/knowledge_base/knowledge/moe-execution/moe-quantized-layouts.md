@@ -39,7 +39,7 @@ In FlashInfer (commit `a8e747c3c1f7dfe5d51fab3883824b15da6829b7`), quantized MoE
 ## Results and Boundaries
 
 - Traffic vs schedule trade-offs: low-bit weights and quantized EP dispatch shrink HBM reads and network payloads, yet introduce scale reads, activation quantization kernels, and packing constraints. Shrinking the combine return wire format can even slow down small-batch decode if it forces a less efficient warp return partition inside fused persistent kernels (see [small-batch megakernels](small-batch-megakernels.md)).
-- Verification and operational boundaries: comparing kernel output against a reference dequantize-to-`FP32` computation on the exact same quantized tensors validates that bit packing, `gate`/`up` ordering, and scale layouts are interpreted identically—separating kernel wiring bugs from checkpoint quantization loss and combine cancellation noise. Finally, backend packing and scratch workspaces consume HBM that otherwise serves KV cache pages, so optimal format selection depends jointly on batch regime, hardware generation, accuracy tolerance, and memory headroom rather than nominal bit count alone.
+- Verification and operational boundaries: comparing kernel output against a reference dequantize-to-`FP32` computation on the exact same quantized tensors validates that bit packing, `gate`/`up` ordering, and scale layouts are interpreted identically, separating kernel wiring bugs from checkpoint quantization loss and combine cancellation noise. Finally, backend packing and scratch workspaces consume HBM that otherwise serves KV cache pages, so optimal format selection depends jointly on batch regime, hardware generation, accuracy tolerance, and memory headroom rather than nominal bit count alone.
 
 ## References
 

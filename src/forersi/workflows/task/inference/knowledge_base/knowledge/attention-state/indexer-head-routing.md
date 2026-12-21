@@ -50,7 +50,7 @@ The author patch packages target `vLLM 0.17.0`, `Transformers 5.2.0`, and `TileL
 ## Results and Boundaries
 
 - Measured scope and applicability: MISA applies directly to off-the-shelf `DeepSeek-V3.2` and `GLM-5` checkpoints without fine-tuning, cutting head-key dot-product arithmetic at long contexts under the evaluated `8`-head, `1,024`-block, `8,192`-to-`2,048` two-stage setup (reporting selection compute savings and retrieval fidelity rather than a universal end-to-end serving throughput multiplier).
-- Trade-offs and boundaries: maintaining pooled summaries, selecting heads, and running two-stage reranking add fixed kernel stages that short prompts fail to amortize. Once head pruning shrinks dot-product compute, shared-key HBM reads and top-k selection latency become the next ceilings. Furthermore, rare single-token needles averaged across `1,024`-token blocks can diverge from exact full-head DSA selection—an algorithmic approximation separate from `FP8`/`FP4` index-key quantization error and downstream MLA cache quantization.
+- Trade-offs and boundaries: maintaining pooled summaries, selecting heads, and running two-stage reranking add fixed kernel stages that short prompts fail to amortize. Once head pruning shrinks dot-product compute, shared-key HBM reads and top-k selection latency become the next ceilings. Furthermore, rare single-token needles averaged across `1,024`-token blocks can diverge from exact full-head DSA selection, an algorithmic approximation separate from `FP8`/`FP4` index-key quantization error and downstream MLA cache quantization.
 
 ## References
 

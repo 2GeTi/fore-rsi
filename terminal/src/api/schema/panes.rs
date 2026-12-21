@@ -34,6 +34,8 @@ crate::cli::projection::cli_params! {
         pub argv: Vec<String> => Field::new(Vec::new()).input(binding::managed_command()),
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         pub env: HashMap<String, String> => Field::new(HashMap::new()).input(binding::environment()),
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub unset_env: Vec<String> => Field::new(Vec::new()).input(binding::unset_environment()),
         /// Reconcile this managed pane in zero-PTY dormant mode without spawning a child process.
         #[serde(default, skip_serializing_if = "super::is_false")]
         pub dormant: bool => Field::new(false).input(binding::boolean("dormant", true)),

@@ -10,7 +10,7 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
@@ -280,6 +280,7 @@ class WorkflowRunner:
         # host's identity, so a request written after publication is never discarded.
         self.resume_request_path(self.session_dir).unlink(missing_ok=True)
         self.stop_request_path(self.session_dir).unlink(missing_ok=True)
+        self.workflow.coordinator_rotate_request_path(self.session_dir).unlink(missing_ok=True)
         if self.workflow.standby and self.prior_state is not None:
             self.write_session_record(self.prior_state, process, standby=True)
         else:
@@ -331,8 +332,98 @@ class WorkflowRunner:
                 stop_request.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
-    # Cross-process session observation, stop, and deletion
+    # Canonical session directory, process identity, and read-only queries
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def session_directory(output_dir: Path, session_name: str) -> Path:
+        """Validate `session_name` as a single path component and return `<output_dir>/<session_name>`."""
+        if session_name in {"", ".", ".."} or Path(session_name).name != session_name:
+            raise ValueError("Workflow session name must be a single directory name.")
+        return output_dir / session_name
+
+    @staticmethod
+    def runtime_directory(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime` holding host, harness, task, and workflow internals."""
+        return session_directory / WorkflowConfig.RUNTIME_DIR_NAME
+
+    @staticmethod
+    def harnesses_directory(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/harnesses` holding per-CLI adapter bindings."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HARNESSES_DIR_NAME
+        )
+
+    @staticmethod
+    def session_record_path(output_dir: Path, session_name: str) -> Path:
+        """Validate `session_name` and return `<output_dir>/<session_name>/runtime/workflow.json`."""
+        return (
+            WorkflowRunner.runtime_directory(
+                WorkflowRunner.session_directory(output_dir, session_name)
+            )
+            / WorkflowConfig.SESSION_RECORD_NAME
+        )
+
+    @staticmethod
+    def host_log_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/workflow.log` for detached host diagnostics."""
+        return WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HOST_LOG_NAME
+
+    @staticmethod
+    def resume_request_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/.resume-request` for standby wakeups."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.RESUME_REQUEST_NAME
+        )
+
+    @staticmethod
+    def stop_request_path(session_directory: Path) -> Path:
+        """Return `<session_directory>/runtime/.stop-request` for UI pause/terminate requests."""
+        return (
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.STOP_REQUEST_NAME
+        )
+
+    @staticmethod
+    def has_valid_process_identity(pid: object, process_created_at: object) -> bool:
+        """Return whether `(pid, process_created_at)` holds a positive integer PID and finite timestamp."""
+        if type(pid) is not int or pid <= 0 or type(process_created_at) not in (int, float):
+            return False
+        assert isinstance(process_created_at, int | float)
+        return math.isfinite(process_created_at)
+
+    @staticmethod
+    def observe_workflow_state(
+        state: WorkflowState,
+        pid: object,
+        process_created_at: object,
+    ) -> WorkflowState:
+        """Resolve a recorded `RUNNING` state to `RUNNING`, `INTERRUPTED`, or `UNKNOWN` via PID check."""
+        if state != WorkflowState.RUNNING:
+            return state
+        if not WorkflowRunner.has_valid_process_identity(pid, process_created_at):
+            return WorkflowState.UNKNOWN
+        try:
+            process = WorkflowRunner.matching_workflow_process(
+                cast(int, pid), cast(float, process_created_at)
+            )
+        except psutil.AccessDenied:
+            return WorkflowState.UNKNOWN
+        return WorkflowState.RUNNING if process is not None else WorkflowState.INTERRUPTED
+
+    @staticmethod
+    def matching_workflow_process(pid: int, process_created_at: float) -> psutil.Process | None:
+        """Return the live non-zombie `psutil.Process` matching `(pid, process_created_at)`, or `None`."""
+        try:
+            process = psutil.Process(pid)
+            if (
+                process_create_time(process) == process_created_at
+                and process.is_running()
+                and process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+            ):
+                return process
+        except psutil.NoSuchProcess:
+            pass
+        return None
 
     @staticmethod
     def list_workflow_sessions(output_dir: Path) -> list[dict[str, object]]:
@@ -408,6 +499,56 @@ class WorkflowRunner:
         BaseWorkflow.validate_saved_session(session_directory)
         return record
 
+    @classmethod
+    def infer_saved_workflow_name(
+        cls,
+        session_directory: Path | None,
+        record: Mapping[str, object] | None = None,
+    ) -> str:
+        """Infer saved `workflow_name` from `record` or legacy `checkpoint.json` keys.
+
+        Preserves 100% compatibility across existing sessions and minimal fixtures created before
+        `WorkflowConfig.DEFAULT_WORKFLOW_NAME` switched to `'rsi-default'`.
+        """
+        effective_record = record
+        if effective_record is None and session_directory is not None:
+            record_file = (
+                cls.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+            )
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                if record_file.is_file():
+                    parsed = json.loads(record_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        effective_record = parsed
+        if isinstance(effective_record, Mapping):
+            saved_name = effective_record.get("workflow_name")
+            if isinstance(saved_name, str) and saved_name.strip():
+                return saved_name.strip()
+        if session_directory is not None:
+            checkpoint_file = (
+                cls.runtime_directory(session_directory)
+                / WorkflowConfig.WORKFLOW_RUNTIME_DIR_NAME
+                / "checkpoint.json"
+            )
+            with suppress(OSError, UnicodeError, json.JSONDecodeError):
+                if checkpoint_file.is_file():
+                    checkpoint = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+                    if isinstance(checkpoint, dict):
+                        if (
+                            "active_inner_session" in checkpoint
+                            or "managed_inner_sessions" in checkpoint
+                        ):
+                            return "rsi-default"
+                        if "curator_name" in checkpoint or "sync_target_dir" in checkpoint:
+                            return "sidecar-knowledge"
+                        if "active_candidate_id" in checkpoint:
+                            return "forersi-maintain"
+                        if "verification_number" in checkpoint:
+                            return "sidecar-checker"
+                        if "target_session" in checkpoint:
+                            return "sidecar-watchdog"
+        return WorkflowConfig.LEGACY_SAVED_WORKFLOW_FALLBACK
+
     @staticmethod
     def validate_saved_session_directory(session_directory: Path) -> None:
         """Validate `runtime/workflow.json`, harness name, stores, and resumable workflow checkpoint."""
@@ -415,7 +556,7 @@ class WorkflowRunner:
         from forersi.workflow_runtimes.loader import validate_saved_workflow_session
 
         record = WorkflowRunner.validate_reference_session_directory(session_directory)
-        workflow_name = str(record.get("workflow_name") or WorkflowConfig.DEFAULT_WORKFLOW_NAME)
+        workflow_name = WorkflowRunner.infer_saved_workflow_name(session_directory, record)
         raw_spec = str(record.get("workflow_spec") or workflow_name).strip()
         session_root = session_directory.resolve()
         spec = rebase_workflow_spec(
@@ -467,7 +608,7 @@ class WorkflowRunner:
         )
         session: dict[str, object] = {
             "session_name": effective_session_name,
-            "workflow_name": record["workflow_name"],
+            "workflow_name": WorkflowRunner.infer_saved_workflow_name(session_directory, record),
         }
         if isinstance(workflow_spec := record.get("workflow_spec"), str) and workflow_spec:
             session["workflow_spec"] = workflow_spec
@@ -542,7 +683,7 @@ class WorkflowRunner:
         prior_session_name = str(record.get("session_name") or "").strip() or None
         conflicts: list[str] = []
         if "--workflow" in supplied_options:
-            workflow_name = str(record.get("workflow_name") or "")
+            workflow_name = WorkflowRunner.infer_saved_workflow_name(session_root, record)
             raw_saved_spec = str(record.get("workflow_spec") or workflow_name)
             saved_specs = {raw_saved_spec, workflow_name}
             if raw_saved_spec:
@@ -806,7 +947,7 @@ class WorkflowRunner:
             record.get("process_created_at"),
         )
         sibling_output_dir = resolve_session_sibling_root(session_root)
-        workflow_name = str(record["workflow_name"])
+        workflow_name = WorkflowRunner.infer_saved_workflow_name(session_root, record)
         raw_saved_spec = str(record.get("workflow_spec") or workflow_name)
         workflow_spec = (
             overrides.workflow_name
@@ -1219,56 +1360,58 @@ class WorkflowRunner:
             SharedCache(cache_root).prune_worktrees()
 
     # ------------------------------------------------------------------
-    # Canonical session directory and process identity helpers
+    # Session record mutations and host lifecycle supervision
     # ------------------------------------------------------------------
 
     @staticmethod
-    def session_directory(output_dir: Path, session_name: str) -> Path:
-        """Validate `session_name` as a single path component and return `<output_dir>/<session_name>`."""
-        if session_name in {"", ".", ".."} or Path(session_name).name != session_name:
-            raise ValueError("Workflow session name must be a single directory name.")
-        return output_dir / session_name
-
-    @staticmethod
-    def runtime_directory(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime` holding host, harness, task, and workflow internals."""
-        return session_directory / WorkflowConfig.RUNTIME_DIR_NAME
-
-    @staticmethod
-    def harnesses_directory(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime/harnesses` holding per-CLI adapter bindings."""
-        return (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HARNESSES_DIR_NAME
-        )
-
-    @staticmethod
-    def session_record_path(output_dir: Path, session_name: str) -> Path:
-        """Validate `session_name` and return `<output_dir>/<session_name>/runtime/workflow.json`."""
-        return (
-            WorkflowRunner.runtime_directory(
-                WorkflowRunner.session_directory(output_dir, session_name)
-            )
-            / WorkflowConfig.SESSION_RECORD_NAME
-        )
-
-    @staticmethod
-    def host_log_path(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime/workflow.log` for detached host diagnostics."""
-        return WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.HOST_LOG_NAME
-
-    @staticmethod
-    def resume_request_path(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime/.resume-request` for standby wakeups."""
-        return (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.RESUME_REQUEST_NAME
-        )
-
-    @staticmethod
-    def stop_request_path(session_directory: Path) -> Path:
-        """Return `<session_directory>/runtime/.stop-request` for UI pause/terminate requests."""
-        return (
-            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.STOP_REQUEST_NAME
-        )
+    def update_session_record_fields(
+        session_directory: Path,
+        updates: Mapping[str, object],
+        *,
+        output_dir: Path | None = None,
+        preserve_mtime_when_not_running: bool = True,
+    ) -> None:
+        """Atomically update fields in `runtime/workflow.json` while preserving paused countdown `mtime`."""
+        if not updates:
+            return
+        candidates = [
+            WorkflowRunner.runtime_directory(session_directory) / WorkflowConfig.SESSION_RECORD_NAME
+        ]
+        if output_dir is not None:
+            with suppress(ValueError):
+                candidates.append(
+                    WorkflowRunner.session_record_path(output_dir, session_directory.name)
+                )
+        seen_paths: set[Path] = set()
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            resolved_path = candidate.resolve()
+            if resolved_path in seen_paths:
+                continue
+            seen_paths.add(resolved_path)
+            try:
+                original_stat = resolved_path.stat()
+                payload = json.loads(resolved_path.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    continue
+                if all(payload.get(key) == value for key, value in updates.items()):
+                    continue
+                preserve_mtime = preserve_mtime_when_not_running and (
+                    str(payload.get("state") or "") != WorkflowState.RUNNING.value
+                )
+                payload.update(updates)
+                write_private_text(
+                    resolved_path,
+                    json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                )
+                if preserve_mtime:
+                    os.utime(
+                        resolved_path,
+                        ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+                    )
+            except (OSError, ValueError):
+                continue
 
     async def run_supervised_workflow(
         self,
@@ -1320,6 +1463,8 @@ class WorkflowRunner:
                         if not workflow.cancelling():
                             workflow.cancel()
                         return
+                    with suppress(OSError, sqlite3.Error, ValueError, RuntimeError):
+                        await self.workflow.poll_operator_chat_lifecycle()
 
             watcher = tasks.create_task(watch_host_lifecycle())
             try:
@@ -1344,48 +1489,6 @@ class WorkflowRunner:
         if not isinstance(data, dict):
             return False
         return data.get("pid") == host_pid or data.get("standby_pid") == host_pid
-
-    @staticmethod
-    def has_valid_process_identity(pid: object, process_created_at: object) -> bool:
-        """Return whether `(pid, process_created_at)` holds a positive integer PID and finite timestamp."""
-        if type(pid) is not int or pid <= 0 or type(process_created_at) not in (int, float):
-            return False
-        assert isinstance(process_created_at, int | float)
-        return math.isfinite(process_created_at)
-
-    @staticmethod
-    def observe_workflow_state(
-        state: WorkflowState,
-        pid: object,
-        process_created_at: object,
-    ) -> WorkflowState:
-        """Resolve a recorded `RUNNING` state to `RUNNING`, `INTERRUPTED`, or `UNKNOWN` via PID check."""
-        if state != WorkflowState.RUNNING:
-            return state
-        if not WorkflowRunner.has_valid_process_identity(pid, process_created_at):
-            return WorkflowState.UNKNOWN
-        try:
-            process = WorkflowRunner.matching_workflow_process(
-                cast(int, pid), cast(float, process_created_at)
-            )
-        except psutil.AccessDenied:
-            return WorkflowState.UNKNOWN
-        return WorkflowState.RUNNING if process is not None else WorkflowState.INTERRUPTED
-
-    @staticmethod
-    def matching_workflow_process(pid: int, process_created_at: float) -> psutil.Process | None:
-        """Return the live non-zombie `psutil.Process` matching `(pid, process_created_at)`, or `None`."""
-        try:
-            process = psutil.Process(pid)
-            if (
-                process_create_time(process) == process_created_at
-                and process.is_running()
-                and process.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
-            ):
-                return process
-        except psutil.NoSuchProcess:
-            pass
-        return None
 
     def write_session_record(
         self,

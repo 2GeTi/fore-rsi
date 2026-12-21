@@ -15,7 +15,7 @@ window.FORERSI_SITE_COPY = {
     heroEyebrow: "The best user of AI is AI itself",
     heroTitleHtml: 'Recursive self-improvement<br class="desk-br" /> for agent teams',
     heroDesc:
-      "Agent teams explore ideas in parallel, verify gains through experiments, and evolve their own workflows.",
+      "A CLI and terminal workspace coordinating Claude Code, Codex, Antigravity, and Pi in isolated Git worktrees to run real benchmarks, pass blind review, and evolve workflows.",
     copy: "Copy",
     copied: "Copied",
     btnStart: "Get started",
@@ -60,7 +60,7 @@ window.FORERSI_SITE_COPY = {
     tr1Tag: "SGLang / Qwen3.5-35B (2×A100)",
     tr1Title: "c16 P95 streaming",
     tr1Delta: "+98.9%",
-    tr1Sub: "67.7 → 134.7 tok/s",
+    tr1Sub: "67.7 to 134.7 tok/s",
     tr1B0: "#0 TP2 BF16 baseline",
     tr1B1: "#1 Adaptive MTP step",
     tr1B2: "#4 CUDA supergraph",
@@ -69,7 +69,7 @@ window.FORERSI_SITE_COPY = {
     trqTag: "Kaggle / Google Quantum AI",
     trqTitle: "Quantum compilation",
     trqDelta: "33.6×",
-    trqSub: "1.0 → 33.6× score",
+    trqSub: "1.0 to 33.6× score",
     trqB0: "#0 Official baseline",
     trqB1: "#18 Tower-field & QROM",
     trqB2: "#29 3-circuit source merge",
@@ -79,7 +79,7 @@ window.FORERSI_SITE_COPY = {
     tr2Tag: "Kaggle / House Prices (CPU)",
     tr2Title: "Holdout error log\u2011RMSE",
     tr2Delta: "-21.9%",
-    tr2Sub: "0.1462 → 0.1142",
+    tr2Sub: "0.1462 to 0.1142",
     tr2B0: "#0 Ridge baseline",
     tr2B1: "#2 Pre-split encoding",
     tr2B1Val: "Leakage blocked ✕",
@@ -135,7 +135,7 @@ window.FORERSI_SITE_COPY = {
     },
     snippets: {
       cpu: {
-        summary: "Run from any directory with the bundled MIT Ames Housing dataset (no clone, GPU, or signup):",
+        summary: "Run the bundled CPU dataset directly with task-default (omit --workflow for default rsi-default supervision):",
         code:
 `# Built-in CPU dataset (no GPU/signup)
 forersi --session house-prices \\
@@ -185,7 +185,7 @@ forersi stop --session sglang-throughput`,
     heroEyebrow: "最好的 AI 使用者，是 AI 自己",
     heroTitleHtml: '面向 Agent 团队的<br class="desk-br" />递归自我改进框架',
     heroDesc:
-      "让 Agent 团队并行探索方案、运行实验并合并有效改动，同时在运行中持续改进工作流本身。",
+      "调度 Claude Code、Codex、Antigravity 与 Pi 在隔离 Git 工作树中并行改码、运行实验并经独立盲审推进的命令行与终端工作区。",
     copy: "复制",
     copied: "已复制",
     btnStart: "快速开始",
@@ -230,7 +230,7 @@ forersi stop --session sglang-throughput`,
     tr1Tag: "SGLang / Qwen3.5-35B (2×A100)",
     tr1Title: "并发 16 P95 交互速度",
     tr1Delta: "+98.9%",
-    tr1Sub: "67.7 → 134.7 tok/s",
+    tr1Sub: "67.7 至 134.7 tok/s",
     tr1B0: "#0 起始基线",
     tr1B1: "#1 两档自适应步长",
     tr1B2: "#4 变宽验证超级图",
@@ -239,7 +239,7 @@ forersi stop --session sglang-throughput`,
     trqTag: "Kaggle / Google Quantum AI",
     trqTitle: "容错量子电路编译",
     trqDelta: "33.6×",
-    trqSub: "1.0 → 33.6× 综合得分",
+    trqSub: "1.0 至 33.6× 综合得分",
     trqB0: "#0 官方起始基线",
     trqB1: "#18 塔域算术与查表编译",
     trqB2: "#29 三电路纯源码合并",
@@ -249,7 +249,7 @@ forersi stop --session sglang-throughput`,
     tr2Tag: "Kaggle / 房价预测 (CPU)",
     tr2Title: "留出集 log\u2011RMSE",
     tr2Delta: "-21.9%",
-    tr2Sub: "0.1462 → 0.1142",
+    tr2Sub: "0.1462 至 0.1142",
     tr2B0: "#0 Ridge 起始基线",
     tr2B1: "#2 切分前目标编码",
     tr2B1Val: "数据泄漏已拦截 ✕",
@@ -305,7 +305,7 @@ forersi stop --session sglang-throughput`,
     },
     snippets: {
       cpu: {
-        summary: "在任意目录直接用内置 MIT 许可 Ames 数据集启动（免克隆、免 GPU、免注册）：",
+        summary: "用 task-default 单层直跑内置 Ames 数据集（省略 --workflow 则启用默认 rsi-default 外层监督）：",
         code:
 `# 内置 CPU 数据集，免 GPU 与注册
 forersi --session house-prices \\
@@ -389,7 +389,7 @@ window.FORERSI_WALKTHROUGH = {
     tCols: ["Control & oversight", "Explorers", "Experimenters"],
     team: [
       ["✓ coordinator", "gpt-5.4", "Coordinating budgets & branch merge", "#cbd5e1"],
-      ["● watchdog-1", "gpt-5.4 (high)", "Curating session knowledge base (2 reviews)", "#a78bfa"],
+      ["● watchdog-1", "gpt-5.4 (high)", "Monitoring live progress & anomalies (2 reviews)", "#a78bfa"],
       ["✓ checker-1", "claude-opus-4-6", "Checking proposals, full files & parity", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "Concluded #4 variable-width supergraph", "#52b788"],
       ["● explorer-2", "gpt-5.4", "Testing #3 prefill MoE reduction", "#60a5fa"],
@@ -443,7 +443,7 @@ window.FORERSI_WALKTHROUGH = {
     tCols: ["全局与巡检", "探索池", "实验池"],
     team: [
       ["✓ coordinator", "gpt-5.4", "统筹资源预算与分支合流进度", "#cbd5e1"],
-      ["● watchdog-1", "gpt-5.4 (high)", "跨分支巡检并整理会话知识库（2 份报告）", "#a78bfa"],
+      ["● watchdog-1", "gpt-5.4 (high)", "跨分支巡检与异常纠偏（2 份报告）", "#a78bfa"],
       ["✓ checker-1", "claude-opus-4-6", "独立盲审候选方案、完整源码与评测条件", "#52b788"],
       ["✓ explorer-1", "gpt-5.4", "已完成 #4 变宽验证超级图结项", "#52b788"],
       ["● explorer-2", "gpt-5.4", "正在跟进 #3 预填充 MoE 归约实验", "#60a5fa"],
@@ -480,7 +480,7 @@ window.FORERSI_SCENARIOS = [
         cmd: "forersi --session sglang-throughput \\\n  --workflow task-inference \\\n  --model gpt-5.4 \\\n  --task tasks/inference/sglang-throughput.md",
         logs: [
           "✓ Session attached: outputs/sglang-throughput (2×A100, isolated worktrees)",
-          "✓ Verified #5 unified trunk: c16 P95 67.7 → 134.7 tok/s (+98.9%), GSM8K PASS",
+          "✓ Verified #5 unified trunk: c16 P95 from 67.7 to 134.7 tok/s (+98.9%), GSM8K PASS",
           "● Active branch #3 running StudyChat c16 on gpu-slot-0 (switch back to Work progress to inspect graph)",
         ],
       },
@@ -512,7 +512,7 @@ window.FORERSI_SCENARIOS = [
       },
       c0: [
         ["✓ coordinator", "gpt-5.4", { en: "Coordinating budgets & branch merge", zh: "统筹资源预算与分支合流" }, "#253349"],
-        ["● watchdog-1", "gpt-5.4 (high)", { en: "Curating knowledge base (2 reviews)", zh: "跨分支巡检与知识整理 (2 份报告)" }, "#5b4699"],
+        ["● watchdog-1", "gpt-5.4 (high)", { en: "Monitoring live progress (2 reviews)", zh: "跨分支巡检与异常纠偏 (2 份报告)" }, "#5b4699"],
         ["✓ checker-1", "claude-opus-4-6", { en: "Checking proposals & test parity", zh: "独立核查候选方案与样本一致性" }, "#1f6f43"],
       ],
       c1: [
@@ -653,7 +653,7 @@ window.FORERSI_SCENARIOS = [
         notes: {
           en: [
             "Integrated verified speculative supergraph (#4) with decode-aware prefill KV pacing into one clean codebase.",
-            "Verified across StudyChat c1, c16 (P95 interactivity 67.7 → 134.7 tok/s) and GSM8K accuracy check.",
+            "Verified across StudyChat c1, c16 (P95 interactivity lifted from 67.7 to 134.7 tok/s) and GSM8K accuracy check.",
           ],
           zh: [
             "将已验证的变宽超级图（#4）与解码优先的 KV 预填充步进策略整合为单一整洁代码库。",
@@ -663,9 +663,9 @@ window.FORERSI_SCENARIOS = [
         file: "outputs/sglang-throughput/report.md",
         diff: [
           ["h", "@@ Verified Trunk Comparison vs #0 @@"],
-          ["a", "+ c16 output_throughput : 221.6 -> 242.8 tok/s (+9.6%)"],
-          ["a", "+ c16 p95_interactivity :  67.7 -> 134.7 tok/s (+98.9%)"],
-          ["a", "+ c1  output_throughput : 155.0 -> 170.4 tok/s (+9.9%)"],
+          ["a", "+ c16 output_throughput : 221.6 to 242.8 tok/s (+9.6%)"],
+          ["a", "+ c16 p95_interactivity :  67.7 to 134.7 tok/s (+98.9%)"],
+          ["a", "+ c1  output_throughput : 155.0 to 170.4 tok/s (+9.9%)"],
           ["a", "+ gsm8k_accuracy        : PASS"],
         ],
       },
@@ -728,8 +728,8 @@ window.FORERSI_SCENARIOS = [
       zh: ["✓ 8 已成熟", "✕ 3 已驳回", "◈ 4 份巡查报告"],
     },
     summary: {
-      en: "workflow: task-default / Official overall score 1.00 → 33.58×",
-      zh: "工作流: task-default / 官方综合得分 1.00 → 33.58×",
+      en: "workflow: task-default / Official overall score 1.00 to 33.58×",
+      zh: "工作流: task-default / 官方综合得分 1.00 至 33.58×",
     },
     terminal: {
       en: {
@@ -922,8 +922,8 @@ window.FORERSI_SCENARIOS = [
     },
     cost: {
       kpis: {
-        en: [["Explored branches", "50+"], ["Official score", "1.00 → 33.58×"], ["Pure-source merge", "31.51× (#29)"], ["Holdout verifier", "100% Exact PASS"]],
-        zh: [["探索分支数", "50+"], ["官方综合得分", "1.00 → 33.58×"], ["纯源码合并里程碑", "31.51× (#29)"], ["加盐留出集校验", "100% 精确通过"]],
+        en: [["Explored branches", "50+"], ["Official score", "1.00 to 33.58×"], ["Pure-source merge", "31.51× (#29)"], ["Holdout verifier", "100% Exact PASS"]],
+        zh: [["探索分支数", "50+"], ["官方综合得分", "1.00 至 33.58×"], ["纯源码合并里程碑", "31.51× (#29)"], ["加盐留出集校验", "100% 精确通过"]],
       },
       rows: [
         ["Explorer (×4)", "318", "92.4M", "$41.80"],
@@ -955,7 +955,7 @@ window.FORERSI_SCENARIOS = [
         logs: [
           "✓ Frozen 80/20 holdout & 5-fold stratified split initialized on local 4-thread CPU",
           "✓ Checker rejected #2 pre-split target encoding (fold leakage blocked before merge)",
-          "✓ Trunk #4 verified: holdout log-RMSE 0.1462 → 0.1142 (-21.9%), exported best_submission.csv",
+          "✓ Trunk #4 verified: holdout log-RMSE reduced from 0.1462 to 0.1142 (-21.9%), exported best_submission.csv",
         ],
       },
       zh: {
@@ -963,7 +963,7 @@ window.FORERSI_SCENARIOS = [
         logs: [
           "✓ 已在本机 4 线程 CPU 冻结 80/20 留出集与 5 折分层索引",
           "✓ Checker 拦截 #2 切分前目标编码（跨折泄漏在合流前被阻断）",
-          "✓ 主干 #4 留出集误差 0.1462 → 0.1142（-21.9%），已导出 best_submission.csv",
+          "✓ 主干 #4 留出集误差从 0.1462 降至 0.1142（-21.9%），已导出 best_submission.csv",
         ],
       },
     },
@@ -985,7 +985,7 @@ window.FORERSI_SCENARIOS = [
         zh: ["全局与巡检", "探索池", "实验池"],
       },
       c0: [
-        ["✓ coordinator", "claude-sonnet", { en: "10m quickstart sprint completed", zh: "已完成 10 分钟快速迭代闭环" }, "#253349"],
+        ["✓ coordinator", "claude-sonnet", { en: "10m quickstart sprint completed", zh: "已完成 10 分钟快速建模冲刺" }, "#253349"],
         ["✓ watchdog-1", "claude-opus", { en: "Suggested log-skew + GBDT blend (#4)", zh: "建议结合偏态特征与树模型融合 (#4)" }, "#5b4699"],
         ["✓ checker-1", "gpt-5.4", { en: "Verified fold-isolated preprocessing", zh: "核查特征编码严格限制在训练折内" }, "#1f6f43"],
       ],
@@ -1095,18 +1095,18 @@ window.FORERSI_SCENARIOS = [
         notes: {
           en: [
             "Blended fold-isolated Ridge/ElasticNet predictions (#1) with GBDT predictions (#3) using weights fitted strictly on out-of-fold predictions.",
-            "Lowered holdout log-RMSE by 21.9% (0.1462 → 0.1142) and exported verified best_submission.csv.",
+            "Lowered holdout log-RMSE by 21.9% (from 0.1462 to 0.1142) and exported verified best_submission.csv.",
           ],
           zh: [
             "仅在开发集折外预测上拟合融合权重，结合线性外推能力（#1）与树模型非线性分裂（#3）。",
-            "独立留出集误差整体降低 21.9%（0.1462 → 0.1142），导出通过格式校验的 best_submission.csv。",
+            "独立留出集误差整体降低 21.9%（从 0.1462 降至 0.1142），导出通过格式校验的 best_submission.csv。",
           ],
         },
         file: "outputs/kaggle-house-prices/report.md",
         diff: [
           ["h", "@@ Kaggle House Prices Final Summary (9m 42s) @@"],
-          ["a", "+ cv_log_rmse      : 0.1448 -> 0.1131 (-21.9%)"],
-          ["a", "+ holdout_log_rmse : 0.1462 -> 0.1142 (-21.9%)"],
+          ["a", "+ cv_log_rmse      : 0.1448 to 0.1131 (-21.9%)"],
+          ["a", "+ holdout_log_rmse : 0.1462 to 0.1142 (-21.9%)"],
           ["a", "+ best_submission.csv : 1,459 valid positive rows ready to submit"],
         ],
       },

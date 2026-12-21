@@ -3,6 +3,8 @@
 
 """Jinja2 template rendering and section-joining helpers for agent prompts and reports."""
 
+from __future__ import annotations
+
 import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
@@ -24,21 +26,6 @@ __all__ = [
 ]
 
 
-def prompt_json_default(value: object) -> object:
-    """Serialize Pydantic models, dataclasses, `Path`s, `Enum`s, and sets safely in Jinja `tojson`."""
-    if isinstance(value, BaseModel):
-        return value.model_dump(mode="json")
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return dataclasses.asdict(value)
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, (set, frozenset)):
-        return sorted(value, key=str)
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-
-
 def render_prompt(
     template_path: str | Path,
     context: Mapping[str, object] | None = None,
@@ -52,6 +39,22 @@ def render_prompt(
     """
     path = Path(template_path)
     return render_prompt_from_dirs(path.name, (path.parent,), context)
+
+
+def render_prompt_from_dirs(
+    template_name: str,
+    search_dirs: Sequence[str | Path],
+    context: Mapping[str, object] | None = None,
+) -> str:
+    """Render `template_name` from `search_dirs` with `<workflow_name>/...` template inheritance.
+
+    Called by `TaskPoolWorkflow.render_role_prompt` and `render_prompt`. Searches `search_dirs` in
+    priority order and mounts built-in workflows under their self-declared `<workflow_name>/...`
+    prefixes (`task-default/...`, `task-inference/...`, `rsi-default/...`, `sidecar-watchdog/...`,
+    `sidecar-checker/...`, `sidecar-knowledge/...`).
+    """
+    environment = build_prompt_environment(search_dirs)
+    return environment.get_template(template_name).render(context or {})
 
 
 def build_prompt_environment(search_dirs: Sequence[str | Path]):
@@ -75,11 +78,10 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
         if declared:
             prefixed[declared] = loader
 
-    for decl in discover_builtin_workflows().values():
-        builtin_prompts = decl.package_dir / "prompts"
+    for declaration in discover_builtin_workflows().values():
+        builtin_prompts = declaration.package_dir / "prompts"
         if builtin_prompts.is_dir():
-            loader = FileSystemLoader(builtin_prompts)
-            prefixed[decl.workflow_name] = loader
+            prefixed[declaration.workflow_name] = FileSystemLoader(builtin_prompts)
     principles_dir = Path(__file__).resolve().parent.parent / "workflows" / "principles"
     if principles_dir.is_dir():
         prefixed["principles"] = FileSystemLoader(principles_dir)
@@ -96,22 +98,25 @@ def build_prompt_environment(search_dirs: Sequence[str | Path]):
     return environment
 
 
-def render_prompt_from_dirs(
-    template_name: str,
-    search_dirs: Sequence[str | Path],
-    context: Mapping[str, object] | None = None,
-) -> str:
-    """Render `template_name` from `search_dirs` with `<workflow_name>/...` template inheritance.
-
-    Called by `TaskPoolWorkflow.render_role_prompt` and `render_prompt`. Searches `search_dirs` in
-    priority order and mounts built-in workflows under their self-declared `<workflow_name>/...`
-    prefixes (`task-default/...`, `task-inference/...`, `rsi-default/...`, `sidecar-watchdog/...`,
-    `sidecar-checker/...`, `sidecar-knowledge/...`).
-    """
-    environment = build_prompt_environment(search_dirs)
-    return environment.get_template(template_name).render(context or {})
-
-
 def merge_prompts(prompts: Iterable[str]) -> str:
-    """Join non-empty rendered prompt blocks with `\n\n`, trimming surrounding whitespace."""
+    """Join non-empty rendered prompt blocks with `\\n\\n`, trimming surrounding whitespace."""
     return "\n\n".join(prompt.strip() for prompt in prompts if prompt.strip())
+
+
+def prompt_json_default(value: object) -> object:
+    """Serialize Pydantic models, dataclasses, `Path`s, `Enum`s, and sets safely in Jinja `tojson`."""
+    from jinja2 import Undefined
+
+    if isinstance(value, Undefined):
+        value._fail_with_undefined_error()
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (set, frozenset)):
+        return sorted(value, key=str)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")

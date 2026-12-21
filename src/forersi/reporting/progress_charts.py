@@ -16,19 +16,22 @@ editorial axes with luminous sapphire-cyan vertical gradient fills and external 
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import math
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from forersi.utils.paths import write_private_bytes
+from forersi.utils.paths import write_private_bytes, write_private_text
 
 from . import BASELINE_ID, MeasuredBaseline, Observation
 from .chart_animation import encode_animated_apng, enrich_animated_svg
@@ -43,13 +46,12 @@ from .chart_layout import (
     ChartScale,
     ChartSessionMeta,
     ChartXAxis,
+    NodeResourceEntry,
     ResolvedXAxis,
     build_chart_scale,
     clip_by_visual_units,
-    compute_inflection_weights,
     compute_search_frontier,
     format_mathtext_scientific,
-    format_milestone_step_tick,
     has_meaningful_time_axis,
     humanize_identifier,
     infer_fallback_meta,
@@ -58,8 +60,9 @@ from .chart_layout import (
     place_search_callouts,
     resolve_milestone_coordinates,
     resolve_search_coordinates,
+    select_milestone_callout_indices,
     select_milestone_chain,
-    select_spaced_indices,
+    select_search_callout_indices,
     visual_text_units,
 )
 
@@ -72,13 +75,8 @@ if TYPE_CHECKING:
     from matplotlib.transforms import Bbox
 
 __all__ = [
-    "ChartSessionMeta",
-    "ChartXAxis",
-    "build_chart_scale",
-    "has_meaningful_time_axis",
     "render_alternate_axis_charts",
     "render_progress_charts",
-    "select_milestone_chain",
 ]
 
 CURVE_BLUE = "#1668dc"
@@ -87,7 +85,12 @@ PEAK_RING_CYAN = "#0ea5e9"
 BASELINE_CORAL = "#e05263"
 REFERENCE_INDIGO = "#6366f1"
 GRID_LINE = "#eaecf0"
+CHART_MANIFEST_FILENAME = ".chart-manifest.json"
+MAX_CACHED_CHART_BUNDLES = 512
+
 CHART_RENDER_LOCK = threading.Lock()
+CHART_CACHE_LOCK = threading.Lock()
+CHART_BUNDLE_CACHE: OrderedDict[tuple[object, ...], tuple[bytes, bytes]] = OrderedDict()
 
 
 def render_progress_charts(
@@ -104,6 +107,7 @@ def render_progress_charts(
     write_svg: bool = True,
     animate: bool = True,
     dpi: int = 240,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str]:
     """Render `<stem>-milestones.{png,svg}` and `<stem>-search.{png,svg}` into `directory`.
 
@@ -111,6 +115,13 @@ def render_progress_charts(
     `ProgressChartsView` (`animate=False` single-frame static PNG for terminal Kitty overlays).
     Supports `x_axis="auto"` (`step` milestones + `time` search when timestamps exist) and explicit
     `time`, `step`, `cost`, `calls`, `tokens`, and `compute` X-axes.
+
+    Chart rendering & caching flow:
+        build quantized series & axis cache keys --> check in-memory LRU & disk `.chart-manifest.json`
+            --> [cache miss] acquire `CHART_RENDER_LOCK` & configure Matplotlib Agg canvas
+                --> draw static backdrop (`rgba_base`) + frontier/scatter/callout artists
+                --> capture raw RGBA & SVG buffers and clear Figure inside lock
+            --> encode APNG & animated SVG outside lock --> atomically write PNG/SVG & manifest
     """
     effective_meta = meta or infer_fallback_meta(title, observations)
     has_time = has_meaningful_time_axis(observations, baseline, effective_meta)
@@ -136,6 +147,7 @@ def render_progress_charts(
         write_svg=write_svg,
         animate=animate,
         dpi=dpi,
+        cache_directory=cache_directory,
     )
 
 
@@ -150,8 +162,9 @@ def render_alternate_axis_charts(
     *,
     meta: ChartSessionMeta | None = None,
     write_svg: bool = True,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str] | None:
-    """Render `<stem>-time-milestones.{png,svg}` and `<stem>-step-search.{png,svg}` when session timing exists."""
+    """Render `<stem>-time-milestones.{png,svg}` and `<stem>-step-search.{png,svg}` when timing exists."""
     effective_meta = meta or infer_fallback_meta(title, observations)
     if not has_meaningful_time_axis(observations, baseline, effective_meta):
         return None
@@ -169,6 +182,7 @@ def render_alternate_axis_charts(
         baseline=baseline,
         meta=effective_meta,
         write_svg=write_svg,
+        cache_directory=cache_directory,
     )
 
 
@@ -188,12 +202,11 @@ def render_chart_pair(
     write_svg: bool = True,
     animate: bool = True,
     dpi: int = 240,
+    cache_directory: Path | None = None,
 ) -> tuple[str, str]:
-    """Render or serve from LRU cache one `(milestones, search)` PNG/APNG + optional SVG pair."""
+    """Render or serve from LRU/disk cache one `(milestones, search)` PNG/APNG + optional SVG pair."""
     milestones_path = directory / milestones_name
     search_path = directory / search_name
-    milestones_svg_path = milestones_path.with_suffix(".svg")
-    search_svg_path = search_path.with_suffix(".svg")
 
     base_sig = build_chart_series_key(
         title, direction, observations, baseline_index, baseline, meta
@@ -236,121 +249,89 @@ def render_chart_pair(
 
     from matplotlib import rc_context
 
+    disk_cache_dir = cache_directory if cache_directory is not None else directory
+    milestones_digest = chart_cache_key_digest(milestones_key)
+    search_digest = chart_cache_key_digest(search_key)
+
+    m_encoder: Callable[[], tuple[bytes, bytes]] | None = None
+    s_encoder: Callable[[], tuple[bytes, bytes]] | None = None
     with CHART_RENDER_LOCK:
-        cached_milestones = lookup_cached_chart_bundle(milestones_key)
-        cached_search = lookup_cached_chart_bundle(search_key)
+        cached_milestones = lookup_cached_chart_bundle(milestones_key) or lookup_disk_chart_bundle(
+            disk_cache_dir, milestones_name, milestones_digest, write_svg=write_svg
+        )
+        cached_search = lookup_cached_chart_bundle(search_key) or lookup_disk_chart_bundle(
+            disk_cache_dir, search_name, search_digest, write_svg=write_svg
+        )
         if cached_milestones is not None and cached_search is not None:
-            write_chart_bundle(
-                milestones_path,
-                milestones_svg_path,
-                cached_milestones,
-                write_svg=write_svg,
-            )
-            write_chart_bundle(
-                search_path,
-                search_svg_path,
-                cached_search,
-                write_svg=write_svg,
-            )
-            return milestones_name, search_name
-
-        families = resolve_chart_fonts()
-        scale = build_chart_scale(direction, observations, baseline, render_meta)
-        with (
-            rc_context(
-                {
-                    "font.family": "sans-serif",
-                    "font.sans-serif": families,
-                    "axes.unicode_minus": False,
-                    "mathtext.fontset": "dejavusans",
-                    "mathtext.default": "regular",
-                    "svg.fonttype": "none",
-                }
-            ),
-            warnings.catch_warnings(),
-        ):
-            warnings.filterwarnings(
-                "ignore", message=r"Glyph .* missing from font", category=UserWarning
-            )
-            if cached_milestones is not None:
-                m_bundle = cached_milestones
-            else:
-                m_bundle = render_milestones_chart(
-                    milestones_path.stem,
-                    title,
-                    direction,
-                    observations,
-                    baseline_index,
-                    baseline,
-                    scale,
-                    render_meta,
-                    x_axis=milestones_axis,
-                    animate=animate,
-                    write_svg=write_svg,
-                    dpi=dpi,
+            store_cached_chart_bundle(milestones_key, cached_milestones)
+            store_cached_chart_bundle(search_key, cached_search)
+        else:
+            families = resolve_chart_fonts()
+            scale = build_chart_scale(direction, baseline, render_meta)
+            with (
+                rc_context(
+                    {
+                        "font.family": "sans-serif",
+                        "font.sans-serif": families,
+                        "axes.unicode_minus": False,
+                        "mathtext.fontset": "dejavusans",
+                        "mathtext.default": "regular",
+                        "svg.fonttype": "none",
+                    }
+                ),
+                warnings.catch_warnings(),
+            ):
+                warnings.filterwarnings(
+                    "ignore", message=r"Glyph .* missing from font", category=UserWarning
                 )
-                store_cached_chart_bundle(milestones_key, m_bundle)
-            write_chart_bundle(
-                milestones_path,
-                milestones_svg_path,
-                m_bundle,
-                write_svg=write_svg,
-            )
+                if cached_milestones is None:
+                    m_encoder = render_milestones_chart(
+                        milestones_path.stem,
+                        title,
+                        direction,
+                        observations,
+                        baseline_index,
+                        baseline,
+                        scale,
+                        render_meta,
+                        x_axis=milestones_axis,
+                        animate=animate,
+                        write_svg=write_svg,
+                        dpi=dpi,
+                    )
+                if cached_search is None:
+                    s_encoder = render_search_chart(
+                        search_path.stem,
+                        title,
+                        direction,
+                        observations,
+                        baseline,
+                        scale,
+                        render_meta,
+                        x_axis=search_axis,
+                        animate=animate,
+                        write_svg=write_svg,
+                        dpi=dpi,
+                    )
 
-            if cached_search is not None:
-                s_bundle = cached_search
-            else:
-                s_bundle = render_search_chart(
-                    search_path.stem,
-                    title,
-                    direction,
-                    observations,
-                    baseline,
-                    scale,
-                    render_meta,
-                    x_axis=search_axis,
-                    animate=animate,
-                    write_svg=write_svg,
-                    dpi=dpi,
-                )
-                store_cached_chart_bundle(search_key, s_bundle)
-            write_chart_bundle(
-                search_path,
-                search_svg_path,
-                s_bundle,
-                write_svg=write_svg,
-            )
+    for png_path, cache_key, cached, encoder in (
+        (milestones_path, milestones_key, cached_milestones, m_encoder),
+        (search_path, search_key, cached_search, s_encoder),
+    ):
+        if cached is not None:
+            bundle = cached
+        else:
+            assert encoder is not None
+            bundle = encoder()
+            store_cached_chart_bundle(cache_key, bundle)
+        write_chart_bundle(png_path, png_path.with_suffix(".svg"), bundle, write_svg=write_svg)
+
+    record_disk_chart_digests(
+        directory,
+        disk_cache_dir,
+        {milestones_name: milestones_digest, search_name: search_digest},
+    )
     return milestones_name, search_name
-
-
-def write_chart_bundle(
-    png_path: Path,
-    svg_path: Path,
-    bundle: tuple[bytes, bytes],
-    *,
-    write_svg: bool,
-) -> None:
-    """Atomically write cached `(apng_bytes, svg_bytes)` to `png_path` and optionally `svg_path`."""
-    png_bytes, svg_bytes = bundle
-    write_private_bytes(png_path, png_bytes)
-    if write_svg:
-        write_private_bytes(svg_path, svg_bytes)
-
-
-def format_plain_axis_number(val: float) -> str:
-    """Format a clean plain numeric tick without redundant unit suffixes or `1e+13` dumps."""
-    if abs(val) < 1e-9:
-        return "0"
-    if abs(val) >= 1_000_000 or (0.0 < abs(val) < 1e-3):
-        return format_mathtext_scientific(val, max_decimals=2)
-    if abs(val - round(val)) < 1e-5:
-        return f"{round(val):,}"
-    return f"{val:.2f}".rstrip("0").rstrip(".")
-
-
-# ---------------------------------------------------------------------------
-# Chart 1: Milestone progression (`*-milestones.{png,svg}`)
-# ---------------------------------------------------------------------------
 
 
 def render_milestones_chart(
@@ -367,49 +348,32 @@ def render_milestones_chart(
     animate: bool = True,
     write_svg: bool = True,
     dpi: int = 240,
-) -> tuple[bytes, bytes]:
+) -> Callable[[], tuple[bytes, bytes]]:
     """Render an animated APNG (or single-frame static PNG) + optional SVG milestone curve."""
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-    from matplotlib.lines import Line2D
-    from matplotlib.ticker import FuncFormatter, MaxNLocator
-
-    figure = Figure(figsize=(8.6, 4.8), dpi=dpi, facecolor=PAPER_BG)
-    canvas = FigureCanvasAgg(figure)
-    axis = figure.add_axes((0.105, 0.145, 0.855, 0.720))
-    axis.set_facecolor(PAPER_BG)
-
+    figure, canvas, axis = create_chart_figure(meta, fallback_title, dpi=dpi)
     stops = select_milestone_chain(observations, baseline, baseline_index, scale, meta)
-    set_editorial_header(figure, meta, fallback_title)
-
     if not stops:
         draw_empty_notice(
             axis,
             "暂无有效测量" if meta.is_zh else "No validated measurements yet",
         )
-        return export_static_fallback_bundle(figure, canvas)
+        return export_static_chart_bundle(figure, canvas, write_svg=write_svg)
 
     ys = [stop.y for stop in stops]
     y_min_data, y_max_data = min(ys), max(ys)
-    visible_refs = filter_horizon_references(
-        meta,
+    visible_refs = configure_y_axis_and_horizon_refs(
+        axis,
         scale,
+        meta,
+        raw_min_y=y_min_data,
         min_y=y_min_data,
         max_y=y_max_data,
         direction=direction,
+        top_pad_ratio=0.25,
+        grid_zorder=0.6,
+        draw_baseline=scale.baseline_y is not None,
+        baseline_zorder=1.6,
     )
-    if visible_refs:
-        ref_ys_data = [scale.to_y(rv) for _, rv in visible_refs]
-        y_min_ext = min(y_min_data, *ref_ys_data)
-        y_max_ext = max(y_max_data, *ref_ys_data)
-    else:
-        y_min_ext, y_max_ext = y_min_data, y_max_data
-    span = max(y_max_ext - y_min_ext, max(abs(y_max_ext) * 0.14, 1.0))
-    low_bound = y_min_ext - span * 0.12
-    if y_min_data >= 0.0 and low_bound < 0.0:
-        low_bound = -span * 0.035 if y_min_ext < span * 0.055 else 0.0
-    high_bound = y_max_ext + span * 0.25
-    axis.set_ylim(low_bound, high_bound)
 
     is_continuous = x_axis in CONTINUOUS_X_AXES
     xs, end_x, x_label, _ = resolve_milestone_coordinates(
@@ -436,122 +400,39 @@ def render_milestones_chart(
     else:
         x_left = -0.42
         x_right = max(0.60, (len(stops) - 1) + 0.48)
-
     axis.set_xlim(x_left, x_right)
-    axis.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
-    axis.yaxis.set_major_formatter(
-        FuncFormatter(
-            lambda val, _: (
-                "" if (y_min_data >= 0.0 and val < -1e-9) else format_plain_axis_number(val)
-            )
-        )
-    )
-    axis.grid(
-        which="major",
-        axis="y",
-        color=GRID_LINE,
-        lw=0.85,
-        linestyle="-",
-        zorder=0.6,
-    )
-    axis.set_ylabel(
-        scale.y_label,
-        fontsize=10.2,
-        fontweight=FONT_SEMIBOLD,
-        color=INK_SLATE,
-        labelpad=9,
-    )
 
-    if scale.baseline_y is not None:
-        base_line = axis.axhline(
-            scale.baseline_y,
-            color=BASELINE_CORAL,
-            lw=1.25,
-            linestyle=(0, (5, 3)),
-            alpha=0.82,
-            zorder=1.6,
-        )
-        base_line.set_gid("forersi-baseline-line")
-
-    weights = compute_inflection_weights(
-        ys,
-        synthesis_flags=[not s.is_baseline and len(s.parent_ids) >= 2 for s in stops],
+    node_pixels = [
+        (float(px), float(py))
+        for px, py in (axis.transData.transform((x, y)) for x, y in zip(xs, ys, strict=True))
+    ]
+    annotated_indices = select_milestone_callout_indices(node_pixels, ys, stops)
+    attach_series_legend(
+        axis,
+        has_baseline=scale.baseline_y is not None,
+        has_best=True,
+        best_has_markers=True,
+        has_trials=False,
+        is_zh=meta.is_zh,
     )
-    # Pre-configure X ticks, axes frame, top-right legend, and external reference lines so
-    # `rgba_base` captures the complete static backdrop in one clean draw pass.
-    legend_handles: list[Line2D] = []
-    legend_labels: list[str] = []
-    if scale.baseline_y is not None:
-        legend_handles.append(Line2D([0], [0], color=BASELINE_CORAL, lw=1.3, linestyle=(0, (5, 3))))
-        legend_labels.append("基线" if meta.is_zh else "Baseline")
-    legend_handles.append(
-        Line2D(
-            [0],
-            [0],
-            color=CURVE_BLUE,
-            lw=2.3,
-            marker="o",
-            markersize=5.2,
-            markerfacecolor=CURVE_BLUE,
-            markeredgecolor=PAPER_BG,
-            markeredgewidth=1.0,
-        )
-    )
-    legend_labels.append("当前最优" if meta.is_zh else "Best")
-    attach_top_right_legend(axis, legend_handles, legend_labels)
 
     if is_continuous:
-        tick_steps = [1, 2, 3, 5, 10] if x_axis in ("time", "compute") else [1, 2, 2.5, 5, 10]
-        axis.xaxis.set_major_locator(
-            MaxNLocator(nbins=6, steps=tick_steps, integer=(x_axis == "calls"))
-        )
-        axis.xaxis.set_major_formatter(
-            FuncFormatter(lambda val, _: "" if val < -1e-9 else format_plain_axis_number(val))
-        )
+        configure_continuous_x_axis(axis, x_axis)
     else:
-        prelim_pixels = [
-            (float(px), float(py))
-            for px, py in (axis.transData.transform((x, y)) for x, y in zip(xs, ys, strict=True))
-        ]
-        prelim_idx = select_spaced_indices(
-            prelim_pixels,
-            weights,
-            include_first=True,
-            max_intermediate=5 if len(stops) <= 6 else 4,
-            min_px_dist=76.0 if len(stops) <= 6 else 118.0,
-            min_dx_px=48.0 if len(stops) <= 6 else 108.0,
-        )
-        tick_idx = list(range(len(stops))) if len(stops) <= 8 else sorted(prelim_idx)
-        axis.set_xticks(
-            [xs[i] for i in tick_idx],
-            [format_milestone_step_tick(i) for i in tick_idx],
-        )
-    axis.set_xlabel(
-        x_label,
-        fontsize=10.2,
-        fontweight=FONT_SEMIBOLD,
-        color=INK_SLATE,
-        labelpad=8,
-    )
-    style_clean_axes(axis)
+        tick_idx = list(range(len(stops))) if len(stops) <= 8 else sorted(annotated_indices)
+        axis.set_xticks([xs[i] for i in tick_idx], [str(i) for i in tick_idx])
+    style_clean_axes(axis, x_label=x_label)
 
-    canvas.draw()
-    renderer = canvas.get_renderer()
-    ref_line_ys, ref_boxes = draw_external_reference_lines(
+    renderer, ref_line_ys, ref_boxes, rgba_base = capture_chart_backdrop(
+        canvas,
         axis,
-        renderer,
         visible_refs,
         scale=scale,
         x_left=x_left,
         x_right=x_right,
         direction=direction,
     )
-    if ref_line_ys:
-        canvas.draw()
-        renderer = canvas.get_renderer()
-    rgba_base = np.asarray(canvas.buffer_rgba()).copy()
 
-    # Dynamic data & callout layers.
     if len(xs) >= 2:
         fill_floor = scale.baseline_y if scale.baseline_y is not None else ys[0]
         fill_xs = [*xs, tail_end[0]] if tail_end is not None else list(xs)
@@ -565,29 +446,7 @@ def render_milestones_chart(
             step_post=False,
         )
 
-    (glow_line,) = axis.plot(
-        xs,
-        ys,
-        color=CURVE_GLOW_CYAN,
-        lw=6.2,
-        alpha=0.22,
-        solid_capstyle="round",
-        solid_joinstyle="round",
-        zorder=3.8,
-    )
-    glow_line.set_gid("forersi-frontier-glow")
-
-    (curve_line,) = axis.plot(
-        xs,
-        ys,
-        color=CURVE_BLUE,
-        lw=2.45,
-        solid_capstyle="round",
-        solid_joinstyle="round",
-        zorder=4.1,
-    )
-    curve_line.set_gid("forersi-frontier-curve")
-
+    draw_frontier_curve(axis, xs, ys, step_post=False, zorder_base=3.8)
     if tail_end is not None:
         (tail_line,) = axis.plot(
             [xs[-1], tail_end[0]],
@@ -600,73 +459,20 @@ def render_milestones_chart(
         )
         tail_line.set_gid("forersi-frontier-tail")
 
-    node_pixels = [
-        (float(px), float(py))
-        for px, py in (axis.transData.transform((x, y)) for x, y in zip(xs, ys, strict=True))
-    ]
-    annotated_indices = select_spaced_indices(
-        node_pixels,
-        weights,
-        include_first=True,
-        max_intermediate=5 if len(stops) <= 6 else 4,
-        min_px_dist=76.0 if len(stops) <= 6 else 118.0,
-        min_dx_px=48.0 if len(stops) <= 6 else 108.0,
-    )
-
     peak_idx = (
         max(range(len(ys)), key=lambda i: ys[i])
         if direction == "higher"
         else min(range(len(ys)), key=lambda i: ys[i])
     )
-    minor_idx = [i for i in range(len(stops)) if i not in annotated_indices and i != peak_idx]
-    major_idx = [i for i in range(len(stops)) if i in annotated_indices and i != peak_idx]
-    if minor_idx:
-        sc_minor = axis.scatter(
-            [xs[i] for i in minor_idx],
-            [ys[i] for i in minor_idx],
-            s=28,
-            marker="o",
-            facecolor=CURVE_BLUE,
-            edgecolor=PAPER_BG,
-            linewidth=1.0,
-            zorder=5.0,
-        )
-        sc_minor.set_gid("forersi-nodes-minor")
-    if major_idx:
-        sc_major = axis.scatter(
-            [xs[i] for i in major_idx],
-            [ys[i] for i in major_idx],
-            s=50,
-            marker="o",
-            facecolor=CURVE_BLUE,
-            edgecolor=PAPER_BG,
-            linewidth=1.5,
-            zorder=5.2,
-        )
-        sc_major.set_gid("forersi-nodes-major")
-
-    peak_halo = axis.scatter(
-        [xs[peak_idx]],
-        [ys[peak_idx]],
-        s=175,
-        marker="o",
-        facecolor=(56 / 255.0, 189 / 255.0, 248 / 255.0, 0.22),
-        edgecolor=PEAK_RING_CYAN,
-        linewidth=1.15,
-        zorder=5.3,
+    draw_frontier_nodes_and_peak(
+        axis,
+        xs,
+        ys,
+        annotated_indices=annotated_indices,
+        peak_index=peak_idx,
+        minor_size=28,
+        zorder_base=5.0,
     )
-    peak_halo.set_gid("forersi-peak-halo")
-    peak_core = axis.scatter(
-        [xs[peak_idx]],
-        [ys[peak_idx]],
-        s=66,
-        marker="o",
-        facecolor=CURVE_BLUE,
-        edgecolor=PAPER_BG,
-        linewidth=1.85,
-        zorder=5.5,
-    )
-    peak_core.set_gid("forersi-peak-node")
 
     place_milestone_callouts(
         axis,
@@ -699,11 +505,6 @@ def render_milestones_chart(
     )
 
 
-# ---------------------------------------------------------------------------
-# Chart 2: Search trajectory & Pareto step-frontier (`*-search.{png,svg}`)
-# ---------------------------------------------------------------------------
-
-
 def render_search_chart(
     scope_key: str,
     fallback_title: str,
@@ -717,19 +518,11 @@ def render_search_chart(
     animate: bool = True,
     write_svg: bool = True,
     dpi: int = 240,
-) -> tuple[bytes, bytes]:
+) -> Callable[[], tuple[bytes, bytes]]:
     """Render an animated APNG (or single-frame static PNG) + optional SVG search trajectory figure."""
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-    from matplotlib.lines import Line2D
-    from matplotlib.ticker import FuncFormatter, MaxNLocator
+    from matplotlib.ticker import MaxNLocator
 
-    figure = Figure(figsize=(8.6, 4.8), dpi=dpi, facecolor=PAPER_BG)
-    canvas = FigureCanvasAgg(figure)
-    axis = figure.add_axes((0.105, 0.145, 0.855, 0.720))
-    axis.set_facecolor(PAPER_BG)
-    set_editorial_header(figure, meta, fallback_title)
-
+    figure, canvas, axis = create_chart_figure(meta, fallback_title, dpi=dpi)
     valid_rows = [
         row
         for row in observations
@@ -740,16 +533,15 @@ def render_search_chart(
         for row in observations
         if row.measurement.status == "reference" and row.measurement.value is not None
     ]
-
     if not valid_rows and not ref_numeric and baseline is None:
         draw_empty_notice(
             axis,
             "暂无测量数据" if meta.is_zh else "No numeric measurements yet",
         )
-        return export_static_fallback_bundle(figure, canvas)
+        return export_static_chart_bundle(figure, canvas, write_svg=write_svg)
 
     numeric_ys = [
-        scale.to_y(row.measurement.value)
+        row.measurement.value
         for row in (*valid_rows, *ref_numeric)
         if row.measurement.value is not None
     ]
@@ -772,23 +564,19 @@ def render_search_chart(
     else:
         min_y, max_y = raw_min_y, raw_max_y
 
-    visible_refs = filter_horizon_references(
-        meta,
+    visible_refs = configure_y_axis_and_horizon_refs(
+        axis,
         scale,
+        meta,
+        raw_min_y=raw_min_y,
         min_y=min_y,
         max_y=max_y,
         direction=direction,
+        top_pad_ratio=0.24,
+        grid_zorder=0.5,
+        draw_baseline=baseline is not None and scale.baseline_y is not None,
+        baseline_zorder=2.0,
     )
-    if visible_refs:
-        ref_ys_data = [scale.to_y(rv) for _, rv in visible_refs]
-        min_y = min(min_y, *ref_ys_data)
-        max_y = max(max_y, *ref_ys_data)
-    span = max(max_y - min_y, max(abs(max_y) * 0.16, 1.0))
-    y_bottom = min_y - span * 0.12
-    if raw_min_y >= 0.0 and y_bottom < 0.0:
-        y_bottom = -span * 0.035 if min_y < span * 0.055 else 0.0
-    y_top = max_y + span * 0.24
-    axis.set_ylim(y_bottom, y_top)
 
     is_continuous = x_axis in CONTINUOUS_X_AXES
     x_by_row, baseline_x, end_x, x_label, _ = resolve_search_coordinates(
@@ -809,50 +597,14 @@ def render_search_chart(
     plateau_end = max(max_x, max(all_xs, default=0.0) + x_span * 0.02)
     x_right = plateau_end + (x_span * 0.045 if is_continuous else max(0.50, x_span * 0.05))
     x_left_pad = x_span * 0.035 if is_continuous else max(0.38, x_span * 0.03)
-    axis.set_xlim(min_x - x_left_pad, x_right)
-
-    axis.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
-    axis.yaxis.set_major_formatter(
-        FuncFormatter(
-            lambda val, _: (
-                "" if (raw_min_y >= 0.0 and val < -1e-9) else format_plain_axis_number(val)
-            )
-        )
-    )
+    x_left = min_x - x_left_pad
+    axis.set_xlim(x_left, x_right)
 
     if is_continuous:
-        tick_steps = [1, 2, 3, 5, 10] if x_axis in ("time", "compute") else [1, 2, 2.5, 5, 10]
-        axis.xaxis.set_major_locator(
-            MaxNLocator(nbins=6, steps=tick_steps, integer=(x_axis == "calls"))
-        )
-        axis.xaxis.set_major_formatter(
-            FuncFormatter(lambda val, _: "" if val < -1e-9 else format_plain_axis_number(val))
-        )
+        configure_continuous_x_axis(axis, x_axis)
     else:
         axis.xaxis.set_major_locator(MaxNLocator(nbins=8, integer=True))
-    axis.grid(
-        which="major",
-        axis="y",
-        color=GRID_LINE,
-        lw=0.85,
-        linestyle="-",
-        zorder=0.5,
-    )
-    axis.set_ylabel(
-        scale.y_label,
-        fontsize=10.2,
-        fontweight=FONT_SEMIBOLD,
-        color=INK_SLATE,
-        labelpad=9,
-    )
-    axis.set_xlabel(
-        x_label,
-        fontsize=10.2,
-        fontweight=FONT_SEMIBOLD,
-        color=INK_SLATE,
-        labelpad=8,
-    )
-    style_clean_axes(axis)
+    style_clean_axes(axis, x_label=x_label)
 
     frontier_steps, step_xs, step_ys = compute_search_frontier(
         valid_rows,
@@ -873,58 +625,25 @@ def render_search_chart(
         *ref_numeric,
     ]
 
-    if baseline is not None and scale.baseline_y is not None:
-        base_line = axis.axhline(
-            scale.baseline_y,
-            color=BASELINE_CORAL,
-            lw=1.25,
-            linestyle=(0, (5, 3)),
-            alpha=0.82,
-            zorder=2.0,
-        )
-        base_line.set_gid("forersi-baseline-line")
-
-    legend_handles: list[Artist] = []
-    legend_labels: list[str] = []
-    if baseline is not None and scale.baseline_y is not None:
-        legend_handles.append(Line2D([0], [0], color=BASELINE_CORAL, lw=1.3, linestyle=(0, (5, 3))))
-        legend_labels.append("基线" if meta.is_zh else "Baseline")
-    if len(step_xs) >= 2:
-        legend_handles.append(Line2D([0], [0], color=CURVE_BLUE, lw=2.3))
-        legend_labels.append("当前最优" if meta.is_zh else "Best")
-    if non_frontier_trials:
-        legend_handles.append(
-            Line2D(
-                [0],
-                [0],
-                linestyle="none",
-                marker="o",
-                markersize=4.8,
-                markerfacecolor=VALID_DOT,
-                markeredgecolor="none",
-                alpha=0.55,
-            )
-        )
-        legend_labels.append("实验点" if meta.is_zh else "Trials")
-    attach_top_right_legend(axis, legend_handles, legend_labels)
-
-    canvas.draw()
-    renderer = canvas.get_renderer()
-    ref_line_ys, ref_boxes = draw_external_reference_lines(
+    attach_series_legend(
         axis,
-        renderer,
+        has_baseline=baseline is not None and scale.baseline_y is not None,
+        has_best=len(step_xs) >= 2,
+        best_has_markers=False,
+        has_trials=bool(non_frontier_trials),
+        is_zh=meta.is_zh,
+    )
+
+    renderer, ref_line_ys, ref_boxes, rgba_base = capture_chart_backdrop(
+        canvas,
+        axis,
         visible_refs,
         scale=scale,
-        x_left=min_x - x_left_pad,
+        x_left=x_left,
         x_right=x_right,
         direction=direction,
     )
-    if ref_line_ys:
-        canvas.draw()
-        renderer = canvas.get_renderer()
-    rgba_base = np.asarray(canvas.buffer_rgba()).copy()
 
-    # Dynamic data & callout layers.
     step_poly_pts: list[tuple[float, float]] = []
     if len(step_xs) >= 2:
         if scale.baseline_y is not None:
@@ -936,25 +655,7 @@ def render_search_chart(
                 direction=direction,
                 step_post=True,
             )
-        (step_glow,) = axis.step(
-            step_xs,
-            step_ys,
-            where="post",
-            color=CURVE_GLOW_CYAN,
-            lw=6.2,
-            alpha=0.22,
-            zorder=4.2,
-        )
-        step_glow.set_gid("forersi-frontier-glow")
-        (step_curve,) = axis.step(
-            step_xs,
-            step_ys,
-            where="post",
-            color=CURVE_BLUE,
-            lw=2.45,
-            zorder=4.5,
-        )
-        step_curve.set_gid("forersi-frontier-curve")
+        draw_frontier_curve(axis, step_xs, step_ys, step_post=True, zorder_base=4.2)
         for idx in range(len(step_xs) - 1):
             step_poly_pts.append((float(step_xs[idx]), float(step_ys[idx])))
             step_poly_pts.append((float(step_xs[idx + 1]), float(step_ys[idx])))
@@ -964,7 +665,7 @@ def render_search_chart(
         sc_trials = axis.scatter(
             [x_by_row[id(row)] for row in non_frontier_trials],
             [
-                scale.to_y(row.measurement.value)
+                row.measurement.value
                 for row in non_frontier_trials
                 if row.measurement.value is not None
             ],
@@ -995,92 +696,40 @@ def render_search_chart(
                 peak_data_pt = (float(base_steps[0].x), float(base_steps[0].y))
 
         if all_jumps:
-            peak_jump = (
-                max(all_jumps, key=lambda s: s.y)
+            peak_idx = (
+                max(range(len(all_jumps)), key=lambda i: all_jumps[i].y)
                 if direction == "higher"
-                else min(all_jumps, key=lambda s: s.y)
+                else min(range(len(all_jumps)), key=lambda i: all_jumps[i].y)
             )
+            peak_jump = all_jumps[peak_idx]
             peak_data_pt = (float(peak_jump.x), float(peak_jump.y))
             jump_pixels = [
                 (float(px), float(py))
                 for px, py in (axis.transData.transform((s.x, s.y)) for s in all_jumps)
             ]
-            all_jump_ys = [
-                *([scale.baseline_y] if scale.baseline_y is not None else []),
-                *(s.y for s in all_jumps),
-            ]
-            jump_weights = (
-                compute_inflection_weights(all_jump_ys)[1:]
-                if len(all_jump_ys) > len(all_jumps)
-                else compute_inflection_weights([s.y for s in all_jumps])
-            )
-            chosen_jump_idx = select_spaced_indices(
+            chosen_jump_idx = select_search_callout_indices(
                 jump_pixels,
-                jump_weights,
-                include_first=False,
-                max_intermediate=4 if len(all_jumps) <= 5 else 3,
-                min_px_dist=84.0 if len(all_jumps) <= 5 else 124.0,
-                min_dx_px=56.0 if len(all_jumps) <= 5 else 112.0,
+                all_jumps,
+                baseline_y=scale.baseline_y,
             )
-            minor_jumps = [
-                s
-                for i, s in enumerate(all_jumps)
-                if i not in chosen_jump_idx and s is not peak_jump
-            ]
-            major_jumps = [
-                s for i, s in enumerate(all_jumps) if i in chosen_jump_idx and s is not peak_jump
-            ]
-            if minor_jumps:
-                sc_minor = axis.scatter(
-                    [s.x for s in minor_jumps],
-                    [s.y for s in minor_jumps],
-                    s=26,
-                    facecolor=CURVE_BLUE,
-                    edgecolor=PAPER_BG,
-                    linewidth=1.0,
-                    zorder=5.5,
-                )
-                sc_minor.set_gid("forersi-nodes-minor")
-            if major_jumps:
-                sc_major = axis.scatter(
-                    [s.x for s in major_jumps],
-                    [s.y for s in major_jumps],
-                    s=50,
-                    facecolor=CURVE_BLUE,
-                    edgecolor=PAPER_BG,
-                    linewidth=1.5,
-                    zorder=5.6,
-                )
-                sc_major.set_gid("forersi-nodes-major")
+            draw_frontier_nodes_and_peak(
+                axis,
+                [s.x for s in all_jumps],
+                [s.y for s in all_jumps],
+                annotated_indices=chosen_jump_idx,
+                peak_index=peak_idx,
+                minor_size=26,
+                zorder_base=5.5,
+            )
 
-            peak_halo = axis.scatter(
-                [peak_jump.x],
-                [peak_jump.y],
-                s=175,
-                facecolor=(56 / 255.0, 189 / 255.0, 248 / 255.0, 0.22),
-                edgecolor=PEAK_RING_CYAN,
-                linewidth=1.15,
-                zorder=5.65,
-            )
-            peak_halo.set_gid("forersi-peak-halo")
-            peak_core = axis.scatter(
-                [peak_jump.x],
-                [peak_jump.y],
-                s=66,
-                facecolor=CURVE_BLUE,
-                edgecolor=PAPER_BG,
-                linewidth=1.85,
-                zorder=5.75,
-            )
-            peak_core.set_gid("forersi-peak-node")
-
-            extra_pts: list[tuple[float, float]] = []
-            for row in non_frontier_trials:
-                if row.measurement.value is not None:
-                    px, py = axis.transData.transform(
-                        (x_by_row[id(row)], scale.to_y(row.measurement.value))
-                    )
-                    extra_pts.append((float(px), float(py)))
+            extra_pts = [
+                (float(px), float(py))
+                for row in non_frontier_trials
+                if row.measurement.value is not None
+                for px, py in (
+                    axis.transData.transform((x_by_row[id(row)], row.measurement.value)),
+                )
+            ]
             place_search_callouts(
                 axis,
                 renderer,
@@ -1093,6 +742,7 @@ def render_search_chart(
                 reserved_boxes=ref_boxes,
                 extra_reference_ys=ref_line_ys,
                 extra_point_pixels=extra_pts,
+                annotated_indices=chosen_jump_idx,
             )
 
     x_lo_callout = step_xs[0] if step_xs else min_x
@@ -1111,6 +761,317 @@ def render_search_chart(
         animate=animate,
         write_svg=write_svg,
     )
+
+
+# ---------------------------------------------------------------------------
+# Shared Matplotlib figure, axis, marker, gradient, and bundle exporters
+# ---------------------------------------------------------------------------
+
+
+def create_chart_figure(
+    meta: ChartSessionMeta,
+    fallback_title: str,
+    *,
+    dpi: int,
+) -> tuple[Figure, FigureCanvasAgg, Axes]:
+    """Create a standard 8.6x4.8 publication `Figure`, Agg canvas, and editorial header."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=(8.6, 4.8), dpi=dpi, facecolor=PAPER_BG)
+    canvas = FigureCanvasAgg(figure)
+    axis = figure.add_axes((0.105, 0.145, 0.855, 0.720))
+    axis.set_facecolor(PAPER_BG)
+    set_editorial_header(figure, meta, fallback_title)
+    return figure, canvas, axis
+
+
+def configure_y_axis_and_horizon_refs(
+    axis: Axes,
+    scale: ChartScale,
+    meta: ChartSessionMeta,
+    *,
+    raw_min_y: float,
+    min_y: float,
+    max_y: float,
+    direction: str,
+    top_pad_ratio: float,
+    grid_zorder: float,
+    draw_baseline: bool,
+    baseline_zorder: float,
+) -> list[tuple[str, float]]:
+    """Configure Y bounds, tick formatter, grid, Y label, and baseline line; return visible refs."""
+    from matplotlib.ticker import FuncFormatter, MaxNLocator
+
+    visible_refs = filter_horizon_references(
+        meta,
+        min_y=min_y,
+        max_y=max_y,
+        direction=direction,
+    )
+    if visible_refs:
+        ref_ys = [rv for _, rv in visible_refs]
+        y_min_ext = min(min_y, *ref_ys)
+        y_max_ext = max(max_y, *ref_ys)
+    else:
+        y_min_ext, y_max_ext = min_y, max_y
+
+    floor_frac = 0.14 if top_pad_ratio >= 0.245 else 0.16
+    span = max(y_max_ext - y_min_ext, max(abs(y_max_ext) * floor_frac, 1.0))
+    low_bound = y_min_ext - span * 0.12
+    if raw_min_y >= 0.0 and low_bound < 0.0:
+        low_bound = -span * 0.035 if y_min_ext < span * 0.055 else 0.0
+    axis.set_ylim(low_bound, y_max_ext + span * top_pad_ratio)
+
+    axis.yaxis.set_major_locator(MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]))
+    axis.yaxis.set_major_formatter(
+        FuncFormatter(
+            lambda val, _: (
+                "" if (raw_min_y >= 0.0 and val < -1e-9) else format_plain_axis_number(val)
+            )
+        )
+    )
+    axis.grid(
+        which="major",
+        axis="y",
+        color=GRID_LINE,
+        lw=0.85,
+        linestyle="-",
+        zorder=grid_zorder,
+    )
+    axis.set_ylabel(
+        scale.y_label,
+        fontsize=10.2,
+        fontweight=FONT_SEMIBOLD,
+        color=INK_SLATE,
+        labelpad=9,
+    )
+    if draw_baseline and scale.baseline_y is not None:
+        base_line = axis.axhline(
+            scale.baseline_y,
+            color=BASELINE_CORAL,
+            lw=1.25,
+            linestyle=(0, (5, 3)),
+            alpha=0.82,
+            zorder=baseline_zorder,
+        )
+        base_line.set_gid("forersi-baseline-line")
+    return visible_refs
+
+
+def configure_continuous_x_axis(axis: Axes, x_axis: ResolvedXAxis) -> None:
+    """Configure major locator and non-negative numeric tick formatter for a continuous X-axis."""
+    from matplotlib.ticker import FuncFormatter, MaxNLocator
+
+    tick_steps = [1, 2, 3, 5, 10] if x_axis in ("time", "compute") else [1, 2, 2.5, 5, 10]
+    axis.xaxis.set_major_locator(
+        MaxNLocator(nbins=6, steps=tick_steps, integer=(x_axis == "calls"))
+    )
+    axis.xaxis.set_major_formatter(
+        FuncFormatter(lambda val, _: "" if val < -1e-9 else format_plain_axis_number(val))
+    )
+
+
+def capture_chart_backdrop(
+    canvas: FigureCanvasAgg,
+    axis: Axes,
+    visible_refs: Sequence[tuple[str, float]],
+    *,
+    scale: ChartScale,
+    x_left: float,
+    x_right: float,
+    direction: str,
+) -> tuple[RendererBase, list[float], list[Bbox], np.ndarray]:
+    """Draw external reference lines onto the static backdrop and return `(renderer, ref_ys, ref_boxes, rgba_base)`."""
+    canvas.draw()
+    renderer = canvas.get_renderer()
+    fig_w = float(axis.figure.bbox.width)
+    if fig_w > 0 and axis.yaxis.label.get_text():
+        ylabel_x0 = float(axis.yaxis.label.get_window_extent(renderer).x0)
+        min_pad_px = fig_w * 0.018
+        if ylabel_x0 < min_pad_px:
+            pos = axis.get_position()
+            new_left = min(0.185, pos.x0 + (min_pad_px - ylabel_x0) / fig_w)
+            delta = new_left - pos.x0
+            if delta > 1e-4:
+                axis.set_position((new_left, pos.y0, pos.width - delta, pos.height))
+                for header_txt in axis.figure.texts:
+                    hx, hy = header_txt.get_position()
+                    if abs(hx - pos.x0) < 1e-3:
+                        header_txt.set_position((new_left, hy))
+                canvas.draw()
+                renderer = canvas.get_renderer()
+    ref_line_ys, ref_boxes = draw_external_reference_lines(
+        axis,
+        renderer,
+        visible_refs,
+        scale=scale,
+        x_left=x_left,
+        x_right=x_right,
+        direction=direction,
+    )
+    if ref_line_ys:
+        canvas.draw()
+        renderer = canvas.get_renderer()
+    return renderer, ref_line_ys, ref_boxes, np.asarray(canvas.buffer_rgba()).copy()
+
+
+def draw_frontier_nodes_and_peak(
+    axis: Axes,
+    xs: Sequence[float],
+    ys: Sequence[float],
+    *,
+    annotated_indices: set[int],
+    peak_index: int,
+    minor_size: float,
+    zorder_base: float,
+) -> None:
+    """Render minor nodes, annotated major nodes, and crowned peak beacon onto `axis`."""
+    minor_idx = [i for i in range(len(xs)) if i not in annotated_indices and i != peak_index]
+    major_idx = [i for i in range(len(xs)) if i in annotated_indices and i != peak_index]
+    if minor_idx:
+        sc_minor = axis.scatter(
+            [xs[i] for i in minor_idx],
+            [ys[i] for i in minor_idx],
+            s=minor_size,
+            marker="o",
+            facecolor=CURVE_BLUE,
+            edgecolor=PAPER_BG,
+            linewidth=1.0,
+            zorder=zorder_base,
+        )
+        sc_minor.set_gid("forersi-nodes-minor")
+    if major_idx:
+        sc_major = axis.scatter(
+            [xs[i] for i in major_idx],
+            [ys[i] for i in major_idx],
+            s=50,
+            marker="o",
+            facecolor=CURVE_BLUE,
+            edgecolor=PAPER_BG,
+            linewidth=1.5,
+            zorder=zorder_base + 0.15,
+        )
+        sc_major.set_gid("forersi-nodes-major")
+
+    peak_halo = axis.scatter(
+        [xs[peak_index]],
+        [ys[peak_index]],
+        s=175,
+        marker="o",
+        facecolor=(56 / 255.0, 189 / 255.0, 248 / 255.0, 0.22),
+        edgecolor=PEAK_RING_CYAN,
+        linewidth=1.15,
+        zorder=zorder_base + 0.25,
+    )
+    peak_halo.set_gid("forersi-peak-halo")
+    peak_core = axis.scatter(
+        [xs[peak_index]],
+        [ys[peak_index]],
+        s=66,
+        marker="o",
+        facecolor=CURVE_BLUE,
+        edgecolor=PAPER_BG,
+        linewidth=1.85,
+        zorder=zorder_base + 0.35,
+    )
+    peak_core.set_gid("forersi-peak-node")
+
+
+def export_static_chart_bundle(
+    figure: Figure,
+    canvas: FigureCanvasAgg,
+    *,
+    write_svg: bool,
+) -> Callable[[], tuple[bytes, bytes]]:
+    """Export single-frame static PNG + optional SVG bytes and clear `figure` inside the render lock."""
+    png_buf = io.BytesIO()
+    canvas.print_png(png_buf)
+    svg_bytes = b""
+    if write_svg:
+        svg_buf = io.StringIO()
+        figure.savefig(svg_buf, format="svg")
+        svg_bytes = svg_buf.getvalue().encode("utf-8")
+    figure.clear()
+    bundle = (png_buf.getvalue(), svg_bytes)
+    return lambda: bundle
+
+
+def finalize_kinetic_bundle(
+    figure: Figure,
+    canvas: FigureCanvasAgg,
+    axis: Axes,
+    *,
+    rgba_base: np.ndarray,
+    scope_key: str,
+    frontier_data_pts: Sequence[tuple[float, float]],
+    peak_data_pt: tuple[float, float] | None,
+    callout_delays: dict[str, float],
+    animate: bool = True,
+    write_svg: bool = True,
+) -> Callable[[], tuple[bytes, bytes]]:
+    """Capture Matplotlib buffers under lock and return a GIL-releasing encoder closure."""
+    if not animate:
+        return export_static_chart_bundle(figure, canvas, write_svg=write_svg)
+
+    canvas.draw()
+    rgba_final = np.asarray(canvas.buffer_rgba()).copy()
+    fig_h = float(figure.bbox.height)
+    fig_w = float(figure.bbox.width)
+    px_to_pt = 72.0 / float(figure.dpi)
+
+    frontier_img_pts = [
+        (float(px), float(fig_h - py_mpl))
+        for dx, dy in frontier_data_pts
+        for px, py_mpl in (axis.transData.transform((dx, dy)),)
+    ]
+
+    peak_img_pt: tuple[float, float] | None = None
+    peak_svg_pt: tuple[float, float] | None = None
+    if peak_data_pt is not None:
+        p_px, p_py_mpl = axis.transData.transform(peak_data_pt)
+        img_y = float(fig_h - p_py_mpl)
+        peak_img_pt = (float(p_px), img_y)
+        peak_svg_pt = (float(p_px) * px_to_pt, img_y * px_to_pt)
+
+    ax_x0 = round(axis.bbox.x0)
+    ax_x1 = round(axis.bbox.x1)
+    ax_y_bot = round(fig_h - axis.bbox.y0)
+    reveal_bounds_px = (
+        max(0, ax_x0 - 24),
+        max(0, round(fig_h * 0.115)),
+        min(round(fig_w), ax_x1 + 32),
+        min(round(fig_h), ax_y_bot + 16),
+    )
+    reveal_x0_pt = float(axis.bbox.x0) * px_to_pt
+
+    svg_buf = io.StringIO()
+    figure.savefig(svg_buf, format="svg")
+    svg_raw = svg_buf.getvalue()
+    figure.clear()
+
+    def encode_outside_lock() -> tuple[bytes, bytes]:
+        animated_svg = (
+            enrich_animated_svg(
+                svg_raw,
+                scope_key=scope_key,
+                reveal_x0_pt=reveal_x0_pt,
+                peak_pt=peak_svg_pt,
+                callout_delays=callout_delays,
+            )
+            if write_svg
+            else b""
+        )
+        animated_apng = encode_animated_apng(
+            rgba_base,
+            rgba_final,
+            frontier_img_pts=frontier_img_pts,
+            peak_img_pt=peak_img_pt,
+            reveal_bounds_px=reveal_bounds_px,
+        )
+        return animated_apng, animated_svg
+
+    return encode_outside_lock
 
 
 def tag_callout_artists(
@@ -1134,103 +1095,33 @@ def tag_callout_artists(
     return delays
 
 
-def export_static_fallback_bundle(
-    figure: Figure,
-    canvas: FigureCanvasAgg,
-) -> tuple[bytes, bytes]:
-    """Export clean static PNG + SVG bytes when a series has no numeric data yet."""
-    png_buf = io.BytesIO()
-    canvas.print_png(png_buf)
-    svg_buf = io.StringIO()
-    figure.savefig(svg_buf, format="svg")
-    figure.clear()
-    return png_buf.getvalue(), svg_buf.getvalue().encode("utf-8")
-
-
-def finalize_kinetic_bundle(
-    figure: Figure,
-    canvas: FigureCanvasAgg,
-    axis: Axes,
+def write_chart_bundle(
+    png_path: Path,
+    svg_path: Path,
+    bundle: tuple[bytes, bytes],
     *,
-    rgba_base: np.ndarray,
-    scope_key: str,
-    frontier_data_pts: Sequence[tuple[float, float]],
-    peak_data_pt: tuple[float, float] | None,
-    callout_delays: dict[str, float],
-    animate: bool = True,
-    write_svg: bool = True,
-) -> tuple[bytes, bytes]:
-    """Render final poster buffer, enrich vector SVG animations, and encode APNG or single-frame PNG."""
-    if not animate:
-        png_buf = io.BytesIO()
-        canvas.print_png(png_buf)
-        svg_bytes = b""
-        if write_svg:
-            svg_buf = io.StringIO()
-            figure.savefig(svg_buf, format="svg")
-            svg_bytes = svg_buf.getvalue().encode("utf-8")
-        figure.clear()
-        return png_buf.getvalue(), svg_bytes
-
-    canvas.draw()
-    rgba_final = np.asarray(canvas.buffer_rgba()).copy()
-    fig_h = float(figure.bbox.height)
-    fig_w = float(figure.bbox.width)
-    px_to_pt = 72.0 / float(figure.dpi)
-
-    frontier_img_pts: list[tuple[float, float]] = []
-    for dx, dy in frontier_data_pts:
-        px, py_mpl = axis.transData.transform((dx, dy))
-        frontier_img_pts.append((float(px), float(fig_h - py_mpl)))
-
-    peak_img_pt: tuple[float, float] | None = None
-    peak_svg_pt: tuple[float, float] | None = None
-    if peak_data_pt is not None:
-        p_px, p_py_mpl = axis.transData.transform(peak_data_pt)
-        img_y = float(fig_h - p_py_mpl)
-        peak_img_pt = (float(p_px), img_y)
-        peak_svg_pt = (float(p_px) * px_to_pt, img_y * px_to_pt)
-
-    ax_x0 = round(axis.bbox.x0)
-    ax_x1 = round(axis.bbox.x1)
-    ax_y_bot = round(fig_h - axis.bbox.y0)
-    reveal_bounds_px = (
-        max(0, ax_x0 - 24),
-        max(0, round(fig_h * 0.115)),
-        min(round(fig_w), ax_x1 + 32),
-        min(round(fig_h), ax_y_bot + 16),
-    )
-    reveal_x0_pt = float(axis.bbox.x0) * px_to_pt
-
-    svg_buf = io.StringIO()
-    figure.savefig(svg_buf, format="svg")
-    figure.clear()
-
-    animated_svg = enrich_animated_svg(
-        svg_buf.getvalue(),
-        scope_key=scope_key,
-        reveal_x0_pt=reveal_x0_pt,
-        peak_pt=peak_svg_pt,
-        callout_delays=callout_delays,
-    )
-    animated_apng = encode_animated_apng(
-        rgba_base,
-        rgba_final,
-        frontier_img_pts=frontier_img_pts,
-        peak_img_pt=peak_img_pt,
-        reveal_bounds_px=reveal_bounds_px,
-    )
-    return animated_apng, animated_svg
+    write_svg: bool,
+) -> None:
+    """Atomically write cached `(apng_bytes, svg_bytes)` to `png_path` and optionally `svg_path`."""
+    png_bytes, svg_bytes = bundle
+    write_private_bytes(png_path, png_bytes)
+    if write_svg:
+        write_private_bytes(svg_path, svg_bytes)
 
 
-# ---------------------------------------------------------------------------
-# Editorial header, luminous vertical gradient fill, frame styling, and LRU cache
-# ---------------------------------------------------------------------------
+def format_plain_axis_number(val: float) -> str:
+    """Format a clean plain numeric tick without redundant unit suffixes or `1e+13` dumps."""
+    if abs(val) < 1e-9:
+        return "0"
+    if abs(val) >= 1_000_000 or (0.0 < abs(val) < 1e-3):
+        return format_mathtext_scientific(val, max_decimals=2)
+    if abs(val - round(val)) < 1e-5:
+        return f"{round(val):,}"
+    return f"{val:.2f}".rstrip("0").rstrip(".")
 
 
 def filter_horizon_references(
     meta: ChartSessionMeta,
-    scale: ChartScale,
     *,
     min_y: float,
     max_y: float,
@@ -1242,7 +1133,6 @@ def filter_horizon_references(
     span = max(max_y - min_y, max(abs(max_y) * 0.15, 1.0))
     kept: list[tuple[str, float]] = []
     for label, raw_val in meta.reference_lines:
-        ref_y = scale.to_y(raw_val)
         if direction == "higher":
             upper_horizon = max(max_y * 2.45, max_y + span * 0.90)
             lower_horizon = min_y - span * 0.50
@@ -1251,7 +1141,7 @@ def filter_horizon_references(
             lower_horizon = (
                 min(min_y / 2.45, min_y - span * 0.90) if min_y > 0 else (min_y - span * 0.90)
             )
-        if lower_horizon <= ref_y <= upper_horizon:
+        if lower_horizon <= raw_val <= upper_horizon:
             kept.append((label, raw_val))
     return kept
 
@@ -1275,7 +1165,7 @@ def draw_external_reference_lines(
     halo = [pe.withStroke(linewidth=2.8, foreground=PAPER_BG, alpha=0.94)]
     ranked = sorted(
         visible_refs,
-        key=lambda item: scale.to_y(item[1]),
+        key=lambda item: item[1],
         reverse=(direction == "higher"),
     )
     base_py = (
@@ -1290,15 +1180,14 @@ def draw_external_reference_lines(
     for label, raw_val in ranked:
         if len(chosen_ys_px) >= 3:
             break
-        ref_y = scale.to_y(raw_val)
-        py = float(axis.transData.transform((x_left, ref_y))[1])
+        py = float(axis.transData.transform((x_left, raw_val))[1])
         if base_py is not None and abs(py - base_py) < 14.0:
             continue
         if any(abs(py - prev_py) < 28.0 for prev_py in chosen_ys_px):
             continue
 
         axis.axhline(
-            ref_y,
+            raw_val,
             color=REFERENCE_INDIGO,
             lw=1.1,
             linestyle=(0, (4, 2.5)),
@@ -1308,7 +1197,7 @@ def draw_external_reference_lines(
         short_lbl = clip_by_visual_units(label, 12.0) if visual_text_units(label) > 12.0 else label
         txt = axis.annotate(
             f"{short_lbl}  {scale.badge_text(raw_val)}",
-            xy=(label_x, ref_y),
+            xy=(label_x, raw_val),
             xytext=(0.0, 2.5),
             textcoords="offset points",
             ha="right",
@@ -1360,12 +1249,95 @@ def set_editorial_header(
     )
 
 
-def attach_top_right_legend(
+def draw_frontier_curve(
     axis: Axes,
-    handles: Sequence[Artist],
-    labels: Sequence[str],
+    xs: Sequence[float],
+    ys: Sequence[float],
+    *,
+    step_post: bool,
+    zorder_base: float,
+) -> None:
+    """Plot the paired cyan glow + sapphire frontier curve (`forersi-frontier-{glow,curve}`)."""
+    if step_post:
+        (glow_line,) = axis.step(
+            xs, ys, where="post", color=CURVE_GLOW_CYAN, lw=6.2, alpha=0.22, zorder=zorder_base
+        )
+        (curve_line,) = axis.step(
+            xs, ys, where="post", color=CURVE_BLUE, lw=2.45, zorder=zorder_base + 0.3
+        )
+    else:
+        (glow_line,) = axis.plot(
+            xs,
+            ys,
+            color=CURVE_GLOW_CYAN,
+            lw=6.2,
+            alpha=0.22,
+            solid_capstyle="round",
+            solid_joinstyle="round",
+            zorder=zorder_base,
+        )
+        (curve_line,) = axis.plot(
+            xs,
+            ys,
+            color=CURVE_BLUE,
+            lw=2.45,
+            solid_capstyle="round",
+            solid_joinstyle="round",
+            zorder=zorder_base + 0.3,
+        )
+    glow_line.set_gid("forersi-frontier-glow")
+    curve_line.set_gid("forersi-frontier-curve")
+
+
+def attach_series_legend(
+    axis: Axes,
+    *,
+    has_baseline: bool,
+    has_best: bool,
+    best_has_markers: bool,
+    has_trials: bool,
+    is_zh: bool,
 ) -> None:
     """Attach a borderless horizontal legend right-aligned on the title band."""
+    from matplotlib.lines import Line2D
+
+    handles: list[Artist] = []
+    labels: list[str] = []
+    if has_baseline:
+        handles.append(Line2D([0], [0], color=BASELINE_CORAL, lw=1.3, linestyle=(0, (5, 3))))
+        labels.append("基线" if is_zh else "Baseline")
+    if has_best:
+        if best_has_markers:
+            handles.append(
+                Line2D(
+                    [0],
+                    [0],
+                    color=CURVE_BLUE,
+                    lw=2.3,
+                    marker="o",
+                    markersize=5.2,
+                    markerfacecolor=CURVE_BLUE,
+                    markeredgecolor=PAPER_BG,
+                    markeredgewidth=1.0,
+                )
+            )
+        else:
+            handles.append(Line2D([0], [0], color=CURVE_BLUE, lw=2.3))
+        labels.append("当前最优" if is_zh else "Best")
+    if has_trials:
+        handles.append(
+            Line2D(
+                [0],
+                [0],
+                linestyle="none",
+                marker="o",
+                markersize=4.8,
+                markerfacecolor=VALID_DOT,
+                markeredgecolor="none",
+                alpha=0.55,
+            )
+        )
+        labels.append("实验点" if is_zh else "Trials")
     if not labels:
         return
     legend = axis.legend(
@@ -1421,13 +1393,12 @@ def draw_gradient_area(
     steps = 144
     t = np.linspace(0.0, 1.0, steps)
     ramp = t if direction == "higher" else (1.0 - t)
-    alphas = 0.016 + 0.235 * (ramp**1.12)
-    rgba = np.zeros((steps, 1, 4), dtype=float)
-    # Blend smoothly from deep sapphire (#1668dc) near the base to sky cyan (#0ea5e9) at the crest.
-    rgba[:, 0, 0] = (22.0 * (1.0 - 0.35 * ramp) + 14.0 * (0.35 * ramp)) / 255.0
-    rgba[:, 0, 1] = (104.0 * (1.0 - 0.55 * ramp) + 165.0 * (0.55 * ramp)) / 255.0
-    rgba[:, 0, 2] = (220.0 * (1.0 - 0.55 * ramp) + 233.0 * (0.55 * ramp)) / 255.0
-    rgba[:, 0, 3] = np.clip(alphas, 0.0, 0.26)
+    alphas = np.clip(0.016 + 0.235 * (ramp**1.12), 0.0, 0.26)
+    rgba = np.empty((steps, 1, 4), dtype=np.uint8)
+    rgba[:, 0, 0] = np.round(22.0 * (1.0 - 0.35 * ramp) + 14.0 * (0.35 * ramp)).astype(np.uint8)
+    rgba[:, 0, 1] = np.round(104.0 * (1.0 - 0.55 * ramp) + 165.0 * (0.55 * ramp)).astype(np.uint8)
+    rgba[:, 0, 2] = np.round(220.0 * (1.0 - 0.55 * ramp) + 233.0 * (0.55 * ramp)).astype(np.uint8)
+    rgba[:, 0, 3] = np.round(alphas * 255.0).astype(np.uint8)
 
     xlim_saved = axis.get_xlim()
     ylim_saved = axis.get_ylim()
@@ -1436,7 +1407,7 @@ def draw_gradient_area(
         extent=(x0, x1, y0, y1),
         origin="lower",
         aspect="auto",
-        interpolation="bicubic",
+        interpolation="bilinear",
         zorder=1.8,
     )
     img.set_gid("forersi-gradient-area")
@@ -1447,8 +1418,16 @@ def draw_gradient_area(
     axis.set_ylim(ylim_saved)
 
 
-def style_clean_axes(axis: Axes) -> None:
+def style_clean_axes(axis: Axes, *, x_label: str | None = None) -> None:
     """Apply modern open editorial frame (bottom spine + horizontal grid, zero Y-tick stubs)."""
+    if x_label is not None:
+        axis.set_xlabel(
+            x_label,
+            fontsize=10.2,
+            fontweight=FONT_SEMIBOLD,
+            color=INK_SLATE,
+            labelpad=8,
+        )
     for side in ("top", "right", "left"):
         axis.spines[side].set_visible(False)
     axis.spines["bottom"].set_visible(True)
@@ -1505,20 +1484,22 @@ def resolve_chart_fonts() -> list[str]:
         "Source Han Sans SC",
         "WenQuanYi Micro Hei",
         "WenQuanYi Zen Hei",
-        "Droid Sans Fallback",
         "Microsoft YaHei",
         "Heiti SC",
         "STHeiti",
         "Arial Unicode MS",
         "Helvetica Neue",
         "Helvetica",
+        "DejaVu Sans",
+        "Droid Sans Fallback",
     )
-    return [*(name for name in preferred if name in available), "DejaVu Sans"]
+    resolved = [name for name in preferred if name in available]
+    return resolved if "DejaVu Sans" in resolved else [*resolved, "DejaVu Sans"]
 
 
-MAX_CACHED_CHART_BUNDLES = 512
-CHART_CACHE_LOCK = threading.Lock()
-CHART_BUNDLE_CACHE: OrderedDict[tuple[object, ...], tuple[bytes, bytes]] = OrderedDict()
+# ---------------------------------------------------------------------------
+# Bounded in-memory LRU and on-disk `.chart-manifest.json` bundle cache
+# ---------------------------------------------------------------------------
 
 
 def build_chart_series_key(
@@ -1579,7 +1560,6 @@ def build_chart_series_key(
         meta.metric,
         meta.unit,
         meta.is_zh,
-        meta.is_evolving,
         meta.baseline_name,
         meta.reference_lines,
         obs_tuple,
@@ -1590,7 +1570,7 @@ def quantize_chart_active_seconds(
     active_seconds: float | None,
     observations: Sequence[Observation],
     baseline: MeasuredBaseline | None,
-    resource_ledger: Sequence[object] = (),
+    resource_ledger: Sequence[NodeResourceEntry] = (),
 ) -> float | None:
     """Coarsely bucket trailing `active_seconds` so 1-second clock ticks do not bust chart caches."""
     if active_seconds is None or active_seconds <= 0.0:
@@ -1607,21 +1587,20 @@ def quantize_chart_active_seconds(
     ):
         obs_times.append(float(baseline.source.measured_at_seconds))
     for entry in resource_ledger:
-        if getattr(entry, "placed", False):
-            entry_sec = getattr(entry, "measured_at_seconds", None)
-            if isinstance(entry_sec, int | float) and entry_sec > 0.0:
-                obs_times.append(float(entry_sec))
+        if (
+            entry.placed
+            and entry.measured_at_seconds is not None
+            and entry.measured_at_seconds > 0.0
+        ):
+            obs_times.append(float(entry.measured_at_seconds))
     max_obs_sec = max(obs_times, default=0.0)
     if active_seconds <= max_obs_sec:
         return max_obs_sec
     if active_seconds < 120.0:
-        bucket = math.floor(active_seconds / 30.0) * 30.0
-        return max(max_obs_sec, bucket)
+        return max(max_obs_sec, math.floor(active_seconds / 30.0) * 30.0)
     if active_seconds < 7200.0:
-        bucket = math.floor(active_seconds / 120.0) * 120.0
-        return max(max_obs_sec, 120.0, bucket)
-    bucket = math.floor(active_seconds / 600.0) * 600.0
-    return max(max_obs_sec, 7200.0, bucket)
+        return max(max_obs_sec, 120.0, math.floor(active_seconds / 120.0) * 120.0)
+    return max(max_obs_sec, 7200.0, math.floor(active_seconds / 600.0) * 600.0)
 
 
 def build_axis_budget_key(
@@ -1634,26 +1613,6 @@ def build_axis_budget_key(
 ) -> tuple[object, ...]:
     """Return strictly the axis-specific inputs that affect plotted coordinates on `axis`."""
     quantized_time = round(quantized_active_sec, 1) if quantized_active_sec is not None else None
-    if axis == "time":
-        return (
-            "time",
-            quantized_time,
-            tuple(
-                (
-                    entry.exploration_id,
-                    entry.index,
-                    entry.stage,
-                    round(entry.measured_at_seconds, 2)
-                    if entry.measured_at_seconds is not None
-                    else None,
-                    entry.evaluation_step,
-                    entry.node_duration_seconds,
-                    entry.reused_from,
-                )
-                for entry in meta.resource_ledger
-                if entry.placed
-            ),
-        )
     if axis == "step":
         has_completion = any(
             obs.evaluation_step is not None
@@ -1662,76 +1621,26 @@ def build_axis_budget_key(
             for obs in observations
         )
         return ("step", meta.total_explorations if (is_search and not has_completion) else None)
-    if axis == "cost":
-        return (
-            "cost",
-            quantized_time,
-            round(meta.total_cost_usd, 4),
-            tuple(
-                (
-                    entry.exploration_id,
-                    entry.index,
-                    entry.stage,
-                    entry.placed,
-                    round(entry.measured_at_seconds, 2)
-                    if entry.measured_at_seconds is not None
-                    else None,
-                    entry.evaluation_step,
-                    entry.node_duration_seconds,
-                    entry.reused_from,
-                    round(entry.cost_usd, 6),
-                )
-                for entry in meta.resource_ledger
-            ),
-        )
-    if axis == "calls":
-        return (
-            "calls",
-            quantized_time,
-            meta.total_turns,
-            tuple(
-                (
-                    entry.exploration_id,
-                    entry.index,
-                    entry.stage,
-                    entry.placed,
-                    round(entry.measured_at_seconds, 2)
-                    if entry.measured_at_seconds is not None
-                    else None,
-                    entry.evaluation_step,
-                    entry.node_duration_seconds,
-                    entry.reused_from,
-                    entry.turns,
-                )
-                for entry in meta.resource_ledger
-            ),
-        )
-    if axis == "tokens":
-        return (
-            "tokens",
-            quantized_time,
-            meta.total_tokens,
-            tuple(
-                (
-                    entry.exploration_id,
-                    entry.index,
-                    entry.stage,
-                    entry.placed,
-                    round(entry.measured_at_seconds, 2)
-                    if entry.measured_at_seconds is not None
-                    else None,
-                    entry.evaluation_step,
-                    entry.node_duration_seconds,
-                    entry.reused_from,
-                    entry.tokens,
-                )
-                for entry in meta.resource_ledger
-            ),
-        )
+
+    axis_totals_and_fields: dict[
+        str, tuple[int | float | None, Callable[[NodeResourceEntry], int | float | None]]
+    ] = {
+        "time": (None, lambda _e: None),
+        "cost": (round(meta.total_cost_usd, 4), lambda e: round(e.cost_usd, 6)),
+        "calls": (meta.total_turns, lambda e: e.turns),
+        "tokens": (meta.total_tokens, lambda e: e.tokens),
+        "compute": (meta.experiment_unit_seconds, lambda e: e.compute_unit_seconds),
+    }
+    session_total, extract_value = axis_totals_and_fields[axis]
+    entries = (
+        [entry for entry in meta.resource_ledger if entry.placed]
+        if axis == "time"
+        else meta.resource_ledger
+    )
     return (
-        "compute",
+        axis,
         quantized_time,
-        meta.experiment_unit_seconds,
+        session_total,
         tuple(
             (
                 entry.exploration_id,
@@ -1744,9 +1653,9 @@ def build_axis_budget_key(
                 entry.evaluation_step,
                 entry.node_duration_seconds,
                 entry.reused_from,
-                entry.compute_unit_seconds,
+                extract_value(entry),
             )
-            for entry in meta.resource_ledger
+            for entry in entries
         ),
     )
 
@@ -1767,3 +1676,64 @@ def store_cached_chart_bundle(key: tuple[object, ...], bundle: tuple[bytes, byte
         CHART_BUNDLE_CACHE.move_to_end(key)
         while len(CHART_BUNDLE_CACHE) > MAX_CACHED_CHART_BUNDLES:
             CHART_BUNDLE_CACHE.popitem(last=False)
+
+
+def chart_cache_key_digest(key: tuple[object, ...]) -> str:
+    """Return a compact 128-bit digest identifying all visual inputs in `key`."""
+    return hashlib.blake2b(repr(key).encode("utf-8"), digest_size=16).hexdigest()
+
+
+def read_disk_chart_manifest(directory: Path) -> dict[str, str]:
+    """Read `<directory>/.chart-manifest.json`, returning `{png_filename: digest}`."""
+    manifest_path = directory / CHART_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return {}
+    with suppress(OSError, UnicodeError, json.JSONDecodeError):
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return {
+                str(k): str(v)
+                for k, v in parsed.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+    return {}
+
+
+def lookup_disk_chart_bundle(
+    cache_dir: Path,
+    png_name: str,
+    expected_digest: str,
+    *,
+    write_svg: bool,
+) -> tuple[bytes, bytes] | None:
+    """Load `(png_bytes, svg_bytes)` from `cache_dir` when `.chart-manifest.json` matches `expected_digest`."""
+    if read_disk_chart_manifest(cache_dir).get(png_name) != expected_digest:
+        return None
+    png_file = cache_dir / png_name
+    svg_file = png_file.with_suffix(".svg")
+    if not png_file.is_file() or (write_svg and not svg_file.is_file()):
+        return None
+    with suppress(OSError):
+        return png_file.read_bytes(), (svg_file.read_bytes() if write_svg else b"")
+    return None
+
+
+def record_disk_chart_digests(
+    staging_dir: Path,
+    fallback_dir: Path,
+    updates: dict[str, str],
+) -> None:
+    """Persist live `{png_filename: digest}` entries into `<staging_dir>/.chart-manifest.json`."""
+    with CHART_CACHE_LOCK:
+        merged = (
+            read_disk_chart_manifest(fallback_dir)
+            if staging_dir == fallback_dir
+            else read_disk_chart_manifest(staging_dir)
+        )
+        merged.update(updates)
+        live = {name: digest for name, digest in merged.items() if (staging_dir / name).is_file()}
+        with suppress(OSError):
+            write_private_text(
+                staging_dir / CHART_MANIFEST_FILENAME,
+                json.dumps(live, sort_keys=True) + "\n",
+            )

@@ -2,5 +2,9 @@
 SPDX-License-Identifier: Apache-2.0
 SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 #}
+{% if global_situation_snapshot is defined and global_situation_snapshot %}
+{{ global_situation_snapshot }}
 
-Read the task file at {{ startup_task_file | tojson }} as a co-owner of the whole session outcome: preserve the user's verbatim requirements, expand implied deliverable quality, iteration-efficiency, and symmetric-path expectations into `task_comments` (`shared/operator_intent.md`), never invent artificial numeric target caps on open objectives, size roles, Watchdog cadence, and hardware cleanly to the session budget and expected horizon for high-velocity parallel exploration, and call `submit_task` directly once ready (never issue placeholder, dry-run, or type-check tool calls).
+{% endif %}Read the task declaration at {{ startup_task_file | tojson }} in full, reflect from the user's perspective on what real-world outcome and `Effectiveness × Efficiency ÷ Cost` working mode matter most, and call `submit_task` directly:
+- Preserve every user requirement, constraint, and implicit expectation verbatim in `goal` and `task_comments` (`shared/operator_intent.md`) rather than paraphrasing them away, and write comprehensive `task_comments` articulating: (1) genuine hard value and exact acceptance targets vs worthless gaming or glue shortcuts, (2) the physical/engineering objective, cross-disciplinary open-source ceiling research expectations, and `<5-15s` discriminating probe discipline, (3) execution cadence (single elite slot for `STUDY_PRIMARY`, `#0`, or `--reference` ceiling refresh before scaling parallel orthogonal tracks), and (4) symmetric acceptance invariants.
+- Size `agent_team.roles` and `experiment_resources.units` cleanly to the authorized hardware and budget (enabling cross-family `Checker` and adaptive `Watchdog` at `quota: 1` unless explicitly disabled), without inventing artificial numeric target caps on open-ended objectives.

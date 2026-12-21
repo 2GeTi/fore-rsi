@@ -1,14 +1,189 @@
+//! Plugin-backed pane lifecycle (`plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close`)
+//! across popup, overlay, split, zoomed, and tab placements.
+
 use ratatui::layout::Direction;
 
 use super::super::responses::{encode_error, encode_success};
+use super::manifest::{
+    effective_platforms, ensure_platform_supported, normalize_action_id, normalize_plugin_id,
+};
+use super::{invalid_plugin_id, plugin_manifest_available};
 use crate::api::schema::{
-    InstalledPluginInfo, PluginInvocationContext, PluginManifestPane, PluginPaneInfo,
-    PluginPaneOpenParams, PluginPanePlacement, ResponseResult,
+    InstalledPluginInfo, PluginInvocationContext, PluginManifestPane, PluginPaneCloseParams,
+    PluginPaneFocusParams, PluginPaneInfo, PluginPaneOpenParams, PluginPanePlacement,
+    ResponseResult,
 };
 use crate::app::App;
 
 impl App {
-    pub(super) fn open_plugin_popup_pane(
+    pub(in crate::app::api) fn handle_plugin_pane_open(
+        &mut self,
+        id: String,
+        params: PluginPaneOpenParams,
+    ) -> String {
+        if let Err(err) = self.refresh_installed_plugins() {
+            return encode_error(id, "plugin_registry_load_failed", err.to_string());
+        }
+        let Some(plugin_id) = normalize_plugin_id(&params.plugin_id) else {
+            return invalid_plugin_id(id);
+        };
+        let Some(plugin) = self.state.installed_plugins.get(&plugin_id).cloned() else {
+            return encode_error(id, "plugin_not_found", "plugin not found");
+        };
+        if !plugin_manifest_available(&plugin) {
+            return encode_error(
+                id,
+                "plugin_manifest_unavailable",
+                format!("plugin {plugin_id} manifest is unavailable"),
+            );
+        }
+        if !plugin.enabled {
+            return encode_error(
+                id,
+                "plugin_disabled",
+                format!("plugin {plugin_id} is disabled"),
+            );
+        }
+        let Some(entrypoint) = normalize_action_id(&params.entrypoint) else {
+            return encode_error(id, "invalid_plugin_entrypoint", "invalid entrypoint id");
+        };
+        let Some(mut pane) = plugin
+            .panes
+            .iter()
+            .find(|pane| pane.id == entrypoint)
+            .cloned()
+        else {
+            return encode_error(
+                id,
+                "plugin_pane_not_found",
+                format!("plugin pane entrypoint '{entrypoint}' not found"),
+            );
+        };
+        if let Err((code, message)) = ensure_platform_supported(
+            effective_platforms(&pane.platforms, &plugin.platforms),
+            "plugin pane",
+        ) {
+            return encode_error(id, code, message);
+        }
+        pane.command[0] = crate::plugin_command::program_for_cwd(
+            &pane.command[0],
+            std::path::Path::new(&plugin.plugin_root),
+        )
+        .display()
+        .to_string();
+        let placement = params.placement.unwrap_or(pane.placement);
+        if placement != PluginPanePlacement::Popup
+            && (params.width.is_some() || params.height.is_some())
+        {
+            return encode_error(
+                id,
+                "invalid_params",
+                "width and height are only supported when placement is popup",
+            );
+        }
+        if placement == PluginPanePlacement::Popup && self.state.popup_pane.is_some() {
+            return encode_error(id, "ui_busy", "a popup pane is already open");
+        }
+        match placement {
+            PluginPanePlacement::Overlay | PluginPanePlacement::Popup => {
+                if params.workspace_id.is_some()
+                    || params.target_pane_id.is_some()
+                    || params.direction.is_some()
+                {
+                    return encode_error(
+                        id,
+                        "invalid_params",
+                        "overlay and popup plugin panes target the active pane",
+                    );
+                }
+            }
+            PluginPanePlacement::Split | PluginPanePlacement::Zoomed => {
+                if params.workspace_id.is_some() {
+                    return encode_error(
+                        id,
+                        "invalid_params",
+                        "split and zoomed plugin panes target an existing pane; use target_pane_id",
+                    );
+                }
+            }
+            PluginPanePlacement::Tab => {
+                if params.target_pane_id.is_some() || params.direction.is_some() {
+                    return encode_error(
+                        id,
+                        "invalid_params",
+                        "tab plugin panes support workspace_id but not target_pane_id or direction",
+                    );
+                }
+            }
+        }
+
+        match placement {
+            PluginPanePlacement::Overlay => {
+                self.open_plugin_overlay_pane(id, params, &plugin, pane)
+            }
+            PluginPanePlacement::Popup => self.open_plugin_popup_pane(id, params, &plugin, pane),
+            PluginPanePlacement::Split | PluginPanePlacement::Zoomed => {
+                self.open_plugin_split_pane(id, params, &plugin, pane, placement)
+            }
+            PluginPanePlacement::Tab => self.open_plugin_tab(id, params, &plugin, pane),
+        }
+    }
+
+    pub(in crate::app::api) fn handle_plugin_pane_focus(
+        &mut self,
+        id: String,
+        params: PluginPaneFocusParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
+        };
+        if !self.state.plugin_panes.contains_key(&pane_id) {
+            return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
+        }
+        self.state.focus_pane_in_workspace(ws_idx, pane_id);
+        self.state.mode = crate::app::Mode::Terminal;
+        let Some(record) = self.state.plugin_panes.get(&pane_id).cloned() else {
+            return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
+        };
+        let Some(pane) = self.pane_info(ws_idx, pane_id) else {
+            return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
+        };
+        encode_success(
+            id,
+            ResponseResult::PluginPaneFocused {
+                plugin_pane: PluginPaneInfo {
+                    plugin_id: record.plugin_id,
+                    entrypoint: record.entrypoint,
+                    pane,
+                },
+            },
+        )
+    }
+
+    pub(in crate::app::api) fn handle_plugin_pane_close(
+        &mut self,
+        id: String,
+        params: PluginPaneCloseParams,
+    ) -> String {
+        let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
+        };
+        if !self.state.plugin_panes.contains_key(&pane_id) {
+            return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
+        }
+        let pane_id = params.pane_id;
+        if let Err(response) = self.close_pane(
+            id.clone(),
+            &crate::api::schema::PaneTarget {
+                pane_id: pane_id.clone(),
+            },
+        ) {
+            return response;
+        }
+        encode_success(id, ResponseResult::PluginPaneClosed { pane_id })
+    }
+
+    fn open_plugin_popup_pane(
         &mut self,
         id: String,
         params: PluginPaneOpenParams,
@@ -41,7 +216,7 @@ impl App {
         encode_success(id, ResponseResult::Ok {})
     }
 
-    pub(super) fn open_plugin_overlay_pane(
+    fn open_plugin_overlay_pane(
         &mut self,
         id: String,
         params: PluginPaneOpenParams,
@@ -79,7 +254,7 @@ impl App {
         )
     }
 
-    pub(super) fn open_plugin_split_pane(
+    fn open_plugin_split_pane(
         &mut self,
         id: String,
         params: PluginPaneOpenParams,
@@ -182,7 +357,7 @@ impl App {
         )
     }
 
-    pub(super) fn open_plugin_tab(
+    fn open_plugin_tab(
         &mut self,
         id: String,
         params: PluginPaneOpenParams,

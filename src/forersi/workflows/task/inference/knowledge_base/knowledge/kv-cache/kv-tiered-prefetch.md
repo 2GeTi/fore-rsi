@@ -11,7 +11,7 @@ Offloading evicted key-value (KV) cache pages to host DRAM, local NVMe SSDs, or 
 
 GPU high-bandwidth memory (HBM) holds only a few dozen gigabytes of spare KV blocks after model weights load, causing multi-turn chat sessions and shared enterprise document prefixes to evict rapidly under traffic bursts. Tiered caching engines extend capacity by demoting cold KV blocks to pinned host DRAM (L1/L2), local NVMe drives, or disaggregated cluster memory pools, achieving high nominal cache-hit percentages across large working sets.
 
-However, a high cache-hit rate does not automatically improve TTFT. Pulling a 1 GiB cached prefix synchronously over a contended PCIe bus or network link before layer 0 begins executing—while paying index lookup, host buffer staging, and queue delays—frequently takes longer than running dense Tensor Core prefill on modern accelerators. Furthermore, poorly implemented host-to-device (H2D) copy kernels or uncoordinated transparent hugepage compaction can steal GPU streaming multiprocessors (SMs) and host memory bandwidth from active decode batches, turning a supposed cache hit into both slower TTFT and spiked inter-token latency.
+However, a high cache-hit rate does not automatically improve TTFT. Pulling a 1 GiB cached prefix synchronously over a contended PCIe bus or network link before layer 0 begins executing (while paying index lookup, host buffer staging, and queue delays) frequently takes longer than running dense Tensor Core prefill on modern accelerators. Furthermore, poorly implemented host-to-device (H2D) copy kernels or uncoordinated transparent hugepage compaction can steal GPU streaming multiprocessors (SMs) and host memory bandwidth from active decode batches, turning a supposed cache hit into both slower TTFT and spiked inter-token latency.
 
 ## Principles and Analysis
 
@@ -23,7 +23,7 @@ First-token latency on a lower-tier cache hit decomposes as:
 T_hit = T_lookup + T_queue + T_stage + max(0, T_copy - T_overlap) + T_remaining
 ```
 
-A tiered restore wins only when `T_hit` is strictly smaller than recomputing prefill over the same `N` tokens. Here `T_overlap` counts actual concurrent GPU computation executing while data moves—merely calling an asynchronous submit API without overlapping compute provides zero `T_overlap` credit, and concurrent background saves or active decode traffic reduce effective copy bandwidth below nominal link ratings.
+A tiered restore wins only when `T_hit` is strictly smaller than recomputing prefill over the same `N` tokens. Here `T_overlap` counts actual concurrent GPU computation executing while data moves, merely calling an asynchronous submit API without overlapping compute provides zero `T_overlap` credit, and concurrent background saves or active decode traffic reduce effective copy bandwidth below nominal link ratings.
 
 In a layerwise prefetch pipeline, the engine restores layer 0 first, runs layer 0 projection and suffix attention while prefetching layer 1 in the background, and stalls only when layer `i + 1` has not yet arrived. In steady state, per-layer exposed time approaches `max(T_layer_copy, T_layer_compute)` plus pipeline fill and drain tails. Whole-prefix onboarding before forward execution forfeits intra-request layer overlap (though it can overlap with prior batch iterations), while SSD-to-DRAM-to-HBM restores introduce a three-stage pipeline where host memory bandwidth saturation can serialize seemingly independent transfers.
 

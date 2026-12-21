@@ -78,6 +78,12 @@ sidecar-watchdog = "forersi.workflows.sidecar.watchdog.workflow:SidecarWatchdogW
 sidecar-checker = "forersi.workflows.sidecar.checker.workflow:SidecarCheckerWorkflow"
 sidecar-knowledge = "forersi.workflows.sidecar.knowledge.workflow:SidecarKnowledgeWorkflow"
 
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.24,<2",
+]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 include-package-data = false
@@ -89,9 +95,11 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "*" = [
+    "README.md",
     "prompts/**/*.j2",
     "knowledge_base/**/*",
 ]
+"forersi" = ["py.typed"]
 "forersi.reporting" = ["templates/*.j2"]
 "forersi.ui.tui" = ["assets/*.png"]
 "forersi.workflow_runtimes" = ["templates/knowledge_base/*.md"]
@@ -125,5 +133,14 @@ ignore = [
 "src/forersi/workflows/**/knowledge_base/**/*.py" = ["E402"]
 
 [tool.ty.src]
-include = ["src/forersi"]
+include = ["src/forersi", "tests"]
 exclude = ["src/forersi/workflows/**/knowledge_base/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+markers = [
+    "e2e: End-to-end packaged lifecycle tests driving forersi-terminal and detached hosts.",
+]

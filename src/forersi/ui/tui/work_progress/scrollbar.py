@@ -15,7 +15,7 @@ from textual import events
 from textual.scrollbar import ScrollBar, ScrollBarRender, ScrollTo
 from textual.widget import Widget
 
-from .exploration_graph import HORIZONTAL_WHEEL_CELLS
+from .canvas_view import HORIZONTAL_WHEEL_CELLS
 
 __all__ = [
     "ThinScrollBarRender",
@@ -26,21 +26,6 @@ __all__ = [
 DEFAULT_SCROLLBAR_BACK = Color.parse("#555555")
 DEFAULT_SCROLLBAR_BAR = Color.parse("bright_magenta")
 PENDING_GRAB_POSITIONS: WeakKeyDictionary[ScrollBar, float] = WeakKeyDictionary()
-
-
-def install_thin_scrollbar() -> None:
-    """Bind `ThinScrollBarRender` and 1:1 mouse/trackpad handlers onto Textual's `ScrollBar`."""
-    if ScrollBar.renderer is ThinScrollBarRender:
-        return
-    scrollbar_cls: Any = ScrollBar
-    scrollbar_cls.renderer = ThinScrollBarRender
-    scrollbar_cls._on_mouse_down = scrollbar_mouse_down
-    scrollbar_cls._on_mouse_capture = scrollbar_mouse_capture
-    scrollbar_cls._on_mouse_move = scrollbar_mouse_move
-    scrollbar_cls._on_mouse_scroll_up = scrollbar_mouse_scroll_up
-    scrollbar_cls._on_mouse_scroll_down = scrollbar_mouse_scroll_down
-    scrollbar_cls._on_mouse_scroll_left = scrollbar_mouse_scroll_left
-    scrollbar_cls._on_mouse_scroll_right = scrollbar_mouse_scroll_right
 
 
 class ThinScrollBarRender(ScrollBarRender):
@@ -87,6 +72,21 @@ class ThinScrollBarRender(ScrollBarRender):
             if row_idx + 1 < thickness:
                 rows.append(Segment.line())
         return Segments(rows, new_lines=False)
+
+
+def install_thin_scrollbar() -> None:
+    """Bind `ThinScrollBarRender` and 1:1 mouse/trackpad handlers onto Textual's `ScrollBar`."""
+    if ScrollBar.renderer is ThinScrollBarRender:
+        return
+    scrollbar_cls: Any = ScrollBar
+    scrollbar_cls.renderer = ThinScrollBarRender
+    scrollbar_cls._on_mouse_down = scrollbar_mouse_down
+    scrollbar_cls._on_mouse_capture = scrollbar_mouse_capture
+    scrollbar_cls._on_mouse_move = scrollbar_mouse_move
+    scrollbar_cls._on_mouse_scroll_up = scrollbar_mouse_scroll_up
+    scrollbar_cls._on_mouse_scroll_down = scrollbar_mouse_scroll_down
+    scrollbar_cls._on_mouse_scroll_left = scrollbar_mouse_scroll_left
+    scrollbar_cls._on_mouse_scroll_right = scrollbar_mouse_scroll_right
 
 
 def scrollbar_thumb_metrics(

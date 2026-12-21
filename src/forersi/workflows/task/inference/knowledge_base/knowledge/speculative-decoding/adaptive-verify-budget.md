@@ -41,7 +41,7 @@ This vLLM snapshot supports `EAGLE`, Multi-Token Prediction (`MTP`), `DFlash`, `
 
 ## Results and Boundaries
 
-- Operational behavior and empirical findings: confidence-guided truncation cuts wasted target compute on low-survival draft tails during congested or long-context batches while preserving deep verification on predictable requests. Conversely, under light concurrency where spare GPU compute makes verifying full `K`-token chains nearly free, contributor benchmarks in vLLM `RFC #48202` report neutral (null) speedups from truncation—motivating load- and saturation-aware cost curves rather than treating shorter verification budgets as universally faster.
+- Operational behavior and empirical findings: confidence-guided truncation cuts wasted target compute on low-survival draft tails during congested or long-context batches while preserving deep verification on predictable requests. Conversely, under light concurrency where spare GPU compute makes verifying full `K`-token chains nearly free, contributor benchmarks in vLLM `RFC #48202` report neutral (null) speedups from truncation, motivating load- and saturation-aware cost curves rather than treating shorter verification budgets as universally faster.
 - Failure modes and boundaries: adaptive allocation adds confidence scoring, variable-length query packing, and estimator bookkeeping on every step. If live traffic context lengths diverge sharply from the `8192`-token startup profile, if online survival estimates become miscalibrated after a domain shift, or if coarse CUDA graph padding buckets absorb the trimmed token rows, allocation overhead can outweigh target compute savings.
 
 ## References

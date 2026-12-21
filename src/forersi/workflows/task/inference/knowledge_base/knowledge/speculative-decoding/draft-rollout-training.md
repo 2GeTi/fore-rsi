@@ -5,13 +5,13 @@ SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
 # Improve Draft Rollouts Through Self-Conditioned Training
 
-Autoregressive feature-conditioned draft heads trained strictly on ground-truth target hidden states suffer severe exposure mismatch at serving time as soon as they roll out past step one onto their own predicted hidden states. Self-conditioned multi-step rollout training (`EAGLE-3`) aligns draft hidden-state feedback against on-policy target continuations—and pairs with exact chat-template and `BOS` token parity—to sustain acceptance depth in production. This training and deployment discipline is backed by published EAGLE-3 evaluations, SpecForge training recipe analysis, and merged vLLM and SGLang serving fixes.
+Autoregressive feature-conditioned draft heads trained strictly on ground-truth target hidden states suffer severe exposure mismatch at serving time as soon as they roll out past step one onto their own predicted hidden states. Self-conditioned multi-step rollout training (`EAGLE-3`) aligns draft hidden-state feedback against on-policy target continuations (and pairs with exact chat-template and `BOS` token parity) to sustain acceptance depth in production. This training and deployment discipline is backed by published EAGLE-3 evaluations, SpecForge training recipe analysis, and merged vLLM and SGLang serving fixes.
 
 ## Motivation
 
 Feature-conditioned speculative drafters (such as `EAGLE` or single-layer Multi-Token Prediction heads) achieve fast, accurate first-token guesses by conditioning a tiny one-layer Transformer directly on the target model's rich internal hidden representations rather than raw tokens alone. During live multi-step drafting of `K = 4..6` tokens, however, the target model has not run on the unverified future positions yet: step `1` consumes a genuine verified target feature vector, while steps `2` through `K` must feed the draft head's own approximate output hidden vectors back into itself.
 
-If offline training only ever feeds clean, ground-truth target hidden features at every sequence position (standard teacher forcing), the draft head never learns to recover from its own noisy hidden-state approximations. In production serving, first-slot acceptance (`a[1]`) looks strong while acceptance at slots `2`, `3`, and `4` collapses—and scaling up the draft head's parameter count slows down every serial draft step without curing the train-versus-serve input distribution mismatch.
+If offline training only ever feeds clean, ground-truth target hidden features at every sequence position (standard teacher forcing), the draft head never learns to recover from its own noisy hidden-state approximations. In production serving, first-slot acceptance (`a[1]`) looks strong while acceptance at slots `2`, `3`, and `4` collapses, and scaling up the draft head's parameter count slows down every serial draft step without curing the train-versus-serve input distribution mismatch.
 
 ## Principles and Analysis
 
@@ -43,7 +43,7 @@ In the pinned SpecForge toolkit (`docs/sections/basic_usage/training.md` and `RE
 ## Results and Boundaries
 
 - Rollout stability vs offline pipeline cost: self-conditioned training raises multi-step survival `a[2..K]` at zero extra serving-time operator overhead compared with standard `EAGLE` inference, at the offline cost of on-policy response generation, multi-layer feature capture, and multi-step unrolled training. Offline feature dumps save repeated target compute across training sweeps but freeze the data distribution; fine-tuning the target model, changing target quantization formats, or switching execution backends can shift internal hidden-state geometry and degrade a frozen `EAGLE-3` checkpoint.
-- Formatting and preamble sensitivity: acceptance depth in production is acutely sensitive to prompt preamble alignment independent of offline training loss. Double-applying a chat template or mismatching leading `BOS` tokens between feature capture, benchmark clients, and live serving shifts positional feature alignment and depresses acceptance—as illustrated by merged vLLM `PR #25916` (`2025-10-02`, commit `1cab2f9cad22807150c93b4b5635ff884884ca5a`), which added `--skip-chat-template` specifically so pre-templated benchmark datasets match serving tokenization cleanly.
+- Formatting and preamble sensitivity: acceptance depth in production is acutely sensitive to prompt preamble alignment independent of offline training loss. Double-applying a chat template or mismatching leading `BOS` tokens between feature capture, benchmark clients, and live serving shifts positional feature alignment and depresses acceptance, as illustrated by merged vLLM `PR #25916` (`2025-10-02`, commit `1cab2f9cad22807150c93b4b5635ff884884ca5a`), which added `--skip-chat-template` specifically so pre-templated benchmark datasets match serving tokenization cleanly.
 
 ## References
 

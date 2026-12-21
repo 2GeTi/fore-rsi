@@ -13,7 +13,12 @@ from typing import Any, Literal
 
 import httpx2
 
-from forersi.agent_runtimes.account_profiles import active_credential_file, profile_config
+from forersi.agent_runtimes.account_profiles import (
+    SIGNED_OUT_PROFILE_ID,
+    active_account_profile_id,
+    profile_config,
+    resolve_profile_config_dir,
+)
 
 __all__ = ["parse_balances", "pi_balance_keys", "query_pi_balances"]
 
@@ -28,11 +33,14 @@ ENDPOINTS = {
 }
 
 
-def pi_balance_keys() -> dict[str, str]:
+def pi_balance_keys(*, profile_id: str | None = None) -> dict[str, str]:
     """Resolve API keys once per profile, without running commands or guessing a region."""
-    path = active_credential_file("pi")
-    if path is None:
+    effective_id = (
+        active_account_profile_id("pi") if profile_id is None else (profile_id.strip() or "default")
+    )
+    if effective_id == SIGNED_OUT_PROFILE_ID:
         return {}
+    path = resolve_profile_config_dir("pi", effective_id) / "auth.json"
     credentials = profile_config(path)
     models = profile_config(path.with_name("models.json"))
     if credentials is None or models is None:
@@ -59,7 +67,8 @@ def pi_balance_keys() -> dict[str, str]:
             if env == "MOONSHOT_API_KEY" and provider != region:
                 continue
             saved = entry.get("env") if entry else None
-            key = (saved.get(env) if isinstance(saved, dict) else None) or os.environ.get(env)
+            ambient = os.environ.get(env) if effective_id == "default" else None
+            key = (saved.get(env) if isinstance(saved, dict) else None) or ambient
         if (
             isinstance(key, str)
             and key

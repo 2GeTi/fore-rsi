@@ -46,8 +46,8 @@ In the pinned SonicMoE repository (`sonicmoe/functional/forward.py` and `benchma
 
 ## Results and Boundaries
 
-- Bandwidth and evaluation context: gather fusion eliminates the `[T * K, H]` permuted input HBM round-trip, and `SwiGLU` epilogue fusion eliminates the `[T * K, 2 * I]` pre-activation HBM round-trip, while contiguous `FC2` output intentionally trades one `[T * K, H]` reduction read for full asynchronous TMA epilogue overlap. Note that the SonicMoE paper evaluates primarily training throughput and backward-pass activation memory footprint—backward activation memory savings do not directly translate into inference decode memory or latency numbers.
-- Scope and boundaries: SonicMoE's paper also proposes an optional token-rounding router to snap `m_e` counts to tile multiples, which modifies logical expert selection and requires training co-design—unlike the exact routing-preserving kernel path documented here. At small inference batch sizes where `m_e` is tiny, tile underfill, weight-read bandwidth, and final `K`-way reduction remain exposed even after gather and activation fusion.
+- Bandwidth and evaluation context: gather fusion eliminates the `[T * K, H]` permuted input HBM round-trip, and `SwiGLU` epilogue fusion eliminates the `[T * K, 2 * I]` pre-activation HBM round-trip, while contiguous `FC2` output intentionally trades one `[T * K, H]` reduction read for full asynchronous TMA epilogue overlap. Note that the SonicMoE paper evaluates primarily training throughput and backward-pass activation memory footprint, backward activation memory savings do not directly translate into inference decode memory or latency numbers.
+- Scope and boundaries: SonicMoE's paper also proposes an optional token-rounding router to snap `m_e` counts to tile multiples, which modifies logical expert selection and requires training co-design, unlike the exact routing-preserving kernel path documented here. At small inference batch sizes where `m_e` is tiny, tile underfill, weight-read bandwidth, and final `K`-way reduction remain exposed even after gather and activation fusion.
 
 ## References
 

@@ -13,8 +13,7 @@ from forersi.config import WorkflowConfig
 from forersi.workflow_runtimes.subworkflows import subworkflows_directory
 from forersi.workflow_runtimes.task import TaskRevision, TaskSubmission
 
-from .agents.auditor import AuditorAgent
-from .agents.checker import CheckerAgent
+from .watchdog_loop import AuditorAgent
 from .workflow import SidecarWatchdogWorkflow
 
 if TYPE_CHECKING:
@@ -30,14 +29,17 @@ __all__ = [
 ATTACHED_WATCHDOG_SIDECAR_NAME = "sidecar-watchdog"
 
 
-async def run_attached_watchdog_sidecar(
-    parent: TaskPoolWorkflow,
-) -> None:
+async def run_attached_watchdog_sidecar(parent: TaskPoolWorkflow) -> None:
     """Supervise `<session>/subworkflows/sidecar-watchdog/` whenever `parent` allocates `Watchdog` quota.
 
-    When `Watchdog` is omitted or has `quota == 0`, sleeps at zero cost on `quota_changed` without
-    spawning a subworkflow directory. When enabled, mounts `SidecarWatchdogWorkflow` under
-    `<session>/subworkflows/sidecar-watchdog/` and stops it cleanly when `parent` shuts down.
+    Called as a background coroutine by `TaskDefaultWorkflow.run_workflow` and
+    `ForersiMaintainWorkflow.run_lead_subflow`. Sleeps at zero tokens whenever `Watchdog` quota is
+    `0` and stops the attached subworkflow cleanly when the parent session pauses or concludes:
+
+        build_watchdog_sidecar_submission(parent, revision)
+            +-- [Watchdog quota == 0] --> 0-token wait on quota_changed / stop_requested
+            +-> [Watchdog quota >= 1] --> parent.run_subworkflow(SidecarWatchdogWorkflow)
+                                              --> stop cleanly on parent stop or await quota change
     """
     while (
         not parent.shutting_down
@@ -48,19 +50,9 @@ async def run_attached_watchdog_sidecar(
         submission = (
             build_watchdog_sidecar_submission(parent, revision) if revision is not None else None
         )
-        effective_interval_fn = getattr(parent, "effective_watchdog_interval_seconds", None)
-        interval = (
-            effective_interval_fn(
-                revision.task_submission.agent_team.watchdog_interval_seconds,
-                time_budget=revision.task_submission.constraints.time_budget,
-            )
-            if callable(effective_interval_fn) and revision is not None
-            else 1800
-        )
-        if submission is None or interval <= 0:
-            quota_event = parent.agent_scheduler.quota_changed
+        if submission is None:
             await parent.wait_for_first_signal(
-                quota_event.wait(),
+                parent.agent_scheduler.quota_changed.wait(),
                 parent.stop_requested.wait(),
                 parent.task.wait_for_stop(),
             )
@@ -97,7 +89,7 @@ async def run_attached_watchdog_sidecar(
         )
         mark_running = getattr(parent, "mark_watchdog_sidecar_running", None)
         if callable(mark_running):
-            mark_running(True)
+            mark_running(running=True)
         run_task = asyncio.create_task(
             parent.run_subworkflow(
                 SidecarWatchdogWorkflow,
@@ -125,17 +117,16 @@ async def run_attached_watchdog_sidecar(
             elif run_task in done:
                 await run_task
                 if callable(mark_running):
-                    mark_running(False)
+                    mark_running(running=False)
                 if not parent.shutting_down and not parent.task.should_stop:
-                    quota_event = parent.agent_scheduler.quota_changed
                     await parent.wait_for_first_signal(
-                        quota_event.wait(),
+                        parent.agent_scheduler.quota_changed.wait(),
                         parent.stop_requested.wait(),
                         parent.task.wait_for_stop(),
                     )
         finally:
             if callable(mark_running):
-                mark_running(False)
+                mark_running(running=False)
             if not stop_watcher.done():
                 stop_watcher.cancel()
             if not run_task.done():
@@ -155,10 +146,6 @@ def build_watchdog_sidecar_submission(
     raw_watchdog_allocs = list(effective_roles.get("Watchdog", ()))
     if not any(alloc.quota != 0 for alloc in raw_watchdog_allocs):
         return None
-    raw_checker_allocs = list(effective_roles.get("Checker", ()))
-    if not any(alloc.quota != 0 for alloc in raw_checker_allocs):
-        active_wd = next(alloc for alloc in raw_watchdog_allocs if alloc.quota != 0)
-        raw_checker_allocs = [active_wd.model_copy(update={"quota": 1}), *raw_checker_allocs]
 
     sidecar_team = parent_sub.agent_team.model_copy(
         update={
@@ -167,23 +154,12 @@ def build_watchdog_sidecar_submission(
                     alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
                     for alloc in raw_watchdog_allocs
                 ],
-                CheckerAgent.role_name: [
-                    alloc.model_copy(update={"quota": 1 if alloc.quota != 0 else 0})
-                    for alloc in raw_checker_allocs
-                ],
             },
         }
     )
     sidecar_constraints = parent_sub.constraints.model_copy(
-        update={
-            "time_budget": None,
-            "token_budget": None,
-            "cost_budget": None,
-        }
+        update={"time_budget": None, "token_budget": None, "cost_budget": None}
     )
     return parent_sub.model_copy(
-        update={
-            "agent_team": sidecar_team,
-            "constraints": sidecar_constraints,
-        }
+        update={"agent_team": sidecar_team, "constraints": sidecar_constraints}
     )

@@ -12,10 +12,8 @@ an abrupt host crash) never leaves dangling external references.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 from contextlib import closing, suppress
 from pathlib import Path
@@ -28,7 +26,6 @@ from forersi.utils.paths import (
     write_private_bytes,
     write_private_text,
 )
-from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
 from forersi.workflow_runtimes.git_lineage import snapshot_portable_git_lineage
 from forersi.workflow_runtimes.session_location import (
     HOST_LOCATION_MARKER_NAME,
@@ -42,6 +39,7 @@ from forersi.workflow_runtimes.session_location import (
     resolve_local_workflow_spec_dir,
 )
 from forersi.workflow_runtimes.starter_tasks import builtin_task_data_files
+from forersi.workflow_runtimes.workspace_provisioning import list_non_ignored_workspace_files
 
 __all__ = [
     "snapshot_active_workflow_overlay",
@@ -50,17 +48,19 @@ __all__ = [
     "snapshot_portable_session_assets",
 ]
 
-PORTABLE_WORKFLOW_IGNORE = (
-    ".git",
-    ".venv",
-    "venv",
-    "node_modules",
-    "build",
-    "dist",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
+PORTABLE_WORKFLOW_IGNORE = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "build",
+        "dist",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
 )
 
 
@@ -214,21 +214,13 @@ def snapshot_external_baseline_workspace(
         and saved_meta.get("signature") == current_signature
     ):
         if baseline_status == "mature" and saved_meta.get("settled_mature") is not True:
-            with suppress(OSError):
-                meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                write_private_text(
-                    meta_path,
-                    json.dumps(
-                        {
-                            "source": str(resolved_source),
-                            "settled_mature": True,
-                            "record_mtime_ns": baseline_record_mtime_ns,
-                            "signature": current_signature,
-                        },
-                        ensure_ascii=False,
-                    )
-                    + "\n",
-                )
+            write_portable_baseline_meta(
+                meta_path,
+                resolved_source=resolved_source,
+                settled_mature=True,
+                record_mtime_ns=baseline_record_mtime_ns,
+                signature=current_signature,
+            )
         return None
 
     copied = copy_portable_directory_atomic(
@@ -239,21 +231,13 @@ def snapshot_external_baseline_workspace(
         mark_git_pointer=(resolved_source / ".git").exists(),
     )
     if copied is not None:
-        with suppress(OSError):
-            meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_private_text(
-                meta_path,
-                json.dumps(
-                    {
-                        "source": str(resolved_source),
-                        "settled_mature": baseline_status == "mature",
-                        "record_mtime_ns": baseline_record_mtime_ns,
-                        "signature": current_signature,
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n",
-            )
+        write_portable_baseline_meta(
+            meta_path,
+            resolved_source=resolved_source,
+            settled_mature=baseline_status == "mature",
+            record_mtime_ns=baseline_record_mtime_ns,
+            signature=current_signature,
+        )
     return copied
 
 
@@ -286,16 +270,43 @@ def snapshot_portable_harness_storage(session_directory: Path) -> None:
         )
         for harness_key, storage_subdir in HARNESS_STORAGE_DIRS.items():
             if harness_key == "codex" or (harnesses_root / storage_subdir).is_dir():
-                with suppress(Exception):
+                with suppress(OSError, ValueError, RuntimeError, sqlite3.Error):
                     get_agent_runtime_class(harness_key).snapshot_portable_storage(target_dir)
 
 
-def snapshot_builtin_task_data(source_task: Path, target_data_dir: Path) -> None:
-    """Copy declared packaged starter-task `data/` files into `<session>/runtime/task/data/` idempotently.
+# ------------------------------------------------------------------
+# Stage helpers: atomic directory staging and portable source signatures
+# ------------------------------------------------------------------
 
-    Scoped strictly to declared packaged starter files (`builtin_task_data_files`) so arbitrary
-    user `data/` files are never copied, and skips files whose contents already match on disk.
-    """
+
+def write_portable_baseline_meta(
+    meta_path: Path,
+    *,
+    resolved_source: Path,
+    settled_mature: bool,
+    record_mtime_ns: int,
+    signature: list[int],
+) -> None:
+    """Persist `<session>/runtime/.portable-baseline.json` metadata."""
+    with suppress(OSError):
+        meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_text(
+            meta_path,
+            json.dumps(
+                {
+                    "source": str(resolved_source),
+                    "settled_mature": settled_mature,
+                    "record_mtime_ns": record_mtime_ns,
+                    "signature": signature,
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+        )
+
+
+def snapshot_builtin_task_data(source_task: Path, target_data_dir: Path) -> None:
+    """Copy declared packaged starter-task `data/` files into `<session>/runtime/task/data/` idempotently."""
     packaged_files = builtin_task_data_files(source_task)
     if not packaged_files:
         return
@@ -318,9 +329,8 @@ def snapshot_builtin_task_data(source_task: Path, target_data_dir: Path) -> None
 def collect_portable_excluded_roots(resolved_source: Path, session_root: Path) -> list[Path]:
     """Return ForeRSI session/output/cache roots that sit strictly inside `resolved_source`."""
     resolved_session = session_root.resolve()
-    candidates: list[Path] = [resolved_session]
     output_root = resolved_session.parent.resolve()
-    candidates.append(output_root)
+    candidates: list[Path] = [resolved_session, output_root]
 
     record_file = (
         resolved_session / WorkflowConfig.RUNTIME_DIR_NAME / WorkflowConfig.SESSION_RECORD_NAME
@@ -355,15 +365,13 @@ def copy_portable_directory_atomic(
     replace_existing: bool,
     mark_git_pointer: bool,
 ) -> Path | None:
-    """Atomically snapshot `source_directory` into `target_directory`, honoring `.gitignore` and excluding nested ForeRSI `outputs/`/`cache/`."""
+    """Atomically snapshot `source_directory` into `target_directory`, honoring `.gitignore` and exclusions."""
     resolved_source = source_directory.expanduser().resolve()
     excluded_roots = collect_portable_excluded_roots(resolved_source, session_root)
-
-    ignored_names = frozenset(PORTABLE_WORKFLOW_IGNORE)
-    relative_files = enumerate_portable_relative_files(
+    relative_files = list_non_ignored_workspace_files(
         resolved_source,
+        skipped_dirs=PORTABLE_WORKFLOW_IGNORE,
         excluded_roots=excluded_roots,
-        ignored_names=ignored_names,
     )
 
     staging_parent: Path | None = None
@@ -415,85 +423,6 @@ def copy_portable_directory_atomic(
             remove_directory_tree(staging_parent, ignore_errors=True)
 
 
-def enumerate_portable_relative_files(
-    resolved_source: Path,
-    *,
-    excluded_roots: list[Path],
-    ignored_names: frozenset[str],
-) -> list[str]:
-    """Return sorted relative POSIX file paths under `resolved_source`, honoring `.gitignore` and `excluded_roots`."""
-    if (resolved_source / ".git").exists():
-        with suppress(OSError, subprocess.SubprocessError):
-            listed_process = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(resolved_source),
-                    "ls-files",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "-z",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
-            if listed_process.returncode == 0:
-                selected_git_paths: list[str] = []
-                seen_paths: set[str] = set()
-                for raw_entry in listed_process.stdout.split(b"\x00"):
-                    if not raw_entry:
-                        continue
-                    relative_posix = raw_entry.decode("utf-8", errors="surrogateescape").replace(
-                        "\\", "/"
-                    )
-                    if relative_posix in seen_paths:
-                        continue
-                    parts = relative_posix.split("/")
-                    if any(part in ("", ".", "..") or part in ignored_names for part in parts):
-                        continue
-                    candidate_file = resolved_source / relative_posix
-                    if candidate_file.is_symlink() or not candidate_file.is_file():
-                        continue
-                    if any(is_inside(candidate_file, excluded) for excluded in excluded_roots):
-                        continue
-                    seen_paths.add(relative_posix)
-                    selected_git_paths.append(relative_posix)
-                selected_git_paths.sort()
-                return selected_git_paths
-
-    walked_paths: list[str] = []
-    with suppress(OSError):
-        for walk_root, directory_names, file_names in os.walk(resolved_source, followlinks=False):
-            current_root = Path(walk_root)
-            if any(is_inside(current_root, excluded) for excluded in excluded_roots):
-                directory_names[:] = []
-                continue
-            directory_names[:] = [
-                directory_name
-                for directory_name in sorted(directory_names)
-                if directory_name not in ignored_names
-                and not (current_root / directory_name).is_symlink()
-                and not any(
-                    is_inside(current_root / directory_name, excluded)
-                    for excluded in excluded_roots
-                )
-            ]
-            for file_name in sorted(file_names):
-                if file_name in ignored_names:
-                    continue
-                candidate_file = current_root / file_name
-                if candidate_file.is_symlink():
-                    continue
-                if any(is_inside(candidate_file, excluded) for excluded in excluded_roots):
-                    continue
-                walked_paths.append(candidate_file.relative_to(resolved_source).as_posix())
-    return walked_paths
-
-
 def baseline_record_mtime(session_root: Path) -> int:
     """Return `mtime_ns` of `<session>/explorations/0-*/record.md` (or `0` when absent)."""
     explorations_dir = session_root / "explorations"
@@ -515,10 +444,10 @@ def compute_portable_source_signature(
 ) -> list[int]:
     """Compute `[file_count, total_bytes, xor_digest]` across portable `#0` files during baseline setup."""
     excluded_roots = collect_portable_excluded_roots(resolved_source, session_root)
-    relative_files = enumerate_portable_relative_files(
+    relative_files = list_non_ignored_workspace_files(
         resolved_source,
+        skipped_dirs=PORTABLE_WORKFLOW_IGNORE,
         excluded_roots=excluded_roots,
-        ignored_names=frozenset(PORTABLE_WORKFLOW_IGNORE),
     )
     file_count = 0
     total_bytes = 0

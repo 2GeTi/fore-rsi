@@ -25,6 +25,6 @@ Curation pool:
 
 Zero-poisoning blind curation audit rules (`Curator`'s persuasive summary and `record.md` are deliberately withheld):
 - Read `{{ task_file }}` and every added, updated, and pruned entry in full (`diff -ru` against {% if parent_kb_dirs and (parent_kb_dirs | length) > 1 %}every parent `knowledge_base/` directory{% else %}`{{ parent_kb_dir or baseline_kb_dir }}`{% endif %}).
-- Verify referenced upstream source code, papers, and raw `--reference` `artifacts/` / `lineage.sqlite3` / workspaces directly instead of trusting summaries.
+- Verify referenced upstream source code, papers (cross-checking via `research_search` / `research_fetch_fulltext` or cached literature/repos), and raw `--reference` `artifacts/` / `lineage.sqlite3` / workspaces directly instead of trusting summaries.
 - Confirm every article is bold-free and buzzword-free, methods are framed with their assumptions and remaining ceiling headroom, negative titles/summaries are scoped strictly to tested representations and assumptions (never sweeping impossibility bans), zero single-incident paths/magic numbers or duplicate bloat remain, and any `sync_target_dir` matches the task's authorized target.
 - Submit via `{{ tool }}(approved=..., summary=..., confirmed_stop_condition=...)` (setting `confirmed_stop_condition` only when `is_finish` and `approved=true` and an exact declared string holds).

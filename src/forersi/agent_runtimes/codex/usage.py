@@ -10,7 +10,7 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -317,7 +317,11 @@ def collect_single_codex_member(
         if (
             active_thread_id
             and active_thread_id in rollout.name
-            and (snap.prompt_trace.latest_prompt_tokens > 0 or active_prompt_trace is None)
+            and (
+                snap.prompt_trace.call_count > 0
+                or snap.prompt_trace.compaction_events > 0
+                or active_prompt_trace is None
+            )
         ):
             active_prompt_trace = replace(
                 snap.prompt_trace,
@@ -351,6 +355,7 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
         CodexThread,
         find_mirrored_codex_rollouts,
         open_thread_index,
+        resolve_recorded_codex_home,
     )
 
     try:
@@ -361,15 +366,21 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
         return 0
 
     native_rollouts: list[Path] = []
-    with suppress(OSError, sqlite3.Error, ValueError), open_thread_index() as index:
-        row = index.execute(
-            "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
-            "WHERE workflow = ? AND member = ?",
-            (str(session_dir), id_file.name),
-        ).fetchone()
+    with (
+        suppress(OSError, sqlite3.Error, ValueError),
+        open_thread_index() as index,
+        closing(
+            index.execute(
+                "SELECT thread_id, codex_home, sqlite_home, log_dir FROM codex_threads "
+                "WHERE workflow = ? AND member = ?",
+                (str(session_dir), id_file.name),
+            )
+        ) as cursor,
+    ):
+        row = cursor.fetchone()
         if row is not None and row[0] == saved_thread_id:
             thread_id, codex_home, sqlite_home, log_dir = row
-            home = Path(codex_home)
+            home = resolve_recorded_codex_home(codex_home, sqlite_home)
             native_rollouts = [
                 rollout
                 for rollout in CodexThread(
@@ -396,7 +407,7 @@ def latest_codex_prompt_tokens(session_dir: Path, codex_dir: Path, stem: str) ->
             pricing_overrides={},
             apply_record=apply_codex_record,
         )
-        if snap.prompt_trace.latest_prompt_tokens > 0:
+        if snap.prompt_trace.call_count > 0 or snap.prompt_trace.compaction_events > 0:
             latest = snap.prompt_trace.latest_prompt_tokens
     return max(0, latest)
 
@@ -406,12 +417,18 @@ def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
     # Break import cycle: base_workflow -> usage -> codex.usage -> codex.threads -> sessions.manager.
     from forersi.agent_runtimes.codex.threads import open_thread_index
 
-    with suppress(OSError, sqlite3.Error), open_thread_index() as index:
-        rows = index.execute(
-            "SELECT DISTINCT member FROM codex_thread_history WHERE workflow = ? "
-            "UNION SELECT DISTINCT member FROM codex_subagent_threads WHERE workflow = ?",
-            (str(session_dir), str(session_dir)),
-        ).fetchall()
+    with (
+        suppress(OSError, sqlite3.Error),
+        open_thread_index() as index,
+        closing(
+            index.execute(
+                "SELECT DISTINCT member FROM codex_thread_history WHERE workflow = ? "
+                "UNION SELECT DISTINCT member FROM codex_subagent_threads WHERE workflow = ?",
+                (str(session_dir), str(session_dir)),
+            )
+        ) as cursor,
+    ):
+        rows = cursor.fetchall()
         return tuple(str(row[0]) for row in rows if row and isinstance(row[0], str))
     return ()
 
@@ -419,6 +436,12 @@ def discover_codex_history_members(session_dir: Path) -> tuple[str, ...]:
 def apply_codex_record(ledger: IncrementalFileLedger, parsed: dict[str, object]) -> None:
     """Fold one Codex rollout JSONL row into `ledger` in O(1)."""
     rec_type, payload = parsed.get("type"), parsed.get("payload")
+    payload_type = payload.get("type") if isinstance(payload, dict) else None
+    if rec_type in ("compacted", "context_compacted") or (
+        rec_type == "event_msg" and payload_type in ("compacted", "context_compacted")
+    ):
+        ledger.prompt_tracker.record_compaction()
+        return
     if not isinstance(payload, dict):
         return
     if rec_type == "session_meta":

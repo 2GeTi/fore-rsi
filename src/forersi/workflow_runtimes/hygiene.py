@@ -17,28 +17,21 @@ or bilingual docs) or brittle style heuristics:
 from __future__ import annotations
 
 import ast
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-import jinja2
-
-from forersi.workflow_runtimes.knowledge_base import (
-    KNOWLEDGE_BASE_DIR_NAME,
-    validate_knowledge_tree,
-)
-
 __all__ = [
     "EXCLUDED_WALK_DIRECTORIES",
     "WorkflowHygieneReport",
-    "check_module_dunder_all_exports",
     "check_workflow_hygiene",
-    "find_pycache_ghost_directories",
     "find_stray_build_artifacts",
     "has_excluded_directory",
 ]
 
+KNOWLEDGE_BASE_DIR_NAME = "knowledge_base"
 EXCLUDED_WALK_DIRECTORIES: frozenset[str] = frozenset(
     {
         ".git",
@@ -63,15 +56,6 @@ class WorkflowHygieneReport:
     root_directory: str
     inspected_paths: tuple[str, ...]
     violations: tuple[str, ...]
-
-    def format_summary(self) -> str:
-        """Render a concise multi-line summary of mechanical hygiene violations."""
-        lines = [
-            f"Inspected files: {len(self.inspected_paths)} | Violations: {len(self.violations)}"
-        ]
-        for violation in self.violations[:30]:
-            lines.append(f"  - {violation}")
-        return "\n".join(lines)
 
 
 def check_workflow_hygiene(
@@ -112,16 +96,21 @@ def check_workflow_hygiene(
         target_paths=target_paths,
         files=files,
     )
-    for kb_root in checked_kb_roots:
-        rel_kb = (
-            kb_root.relative_to(resolved_root).as_posix()
-            if kb_root.is_relative_to(resolved_root)
-            else str(kb_root)
-        )
-        try:
-            validate_knowledge_tree(kb_root, source=knowledge_source)
-        except Exception as error:
-            violations.append(f"Invalid knowledge tree `{rel_kb}`: {error}")
+    if checked_kb_roots:
+        from forersi.workflow_runtimes.knowledge_base import validate_knowledge_tree
+
+        for kb_root in checked_kb_roots:
+            rel_kb = (
+                kb_root.relative_to(resolved_root).as_posix()
+                if kb_root.is_relative_to(resolved_root)
+                else str(kb_root)
+            )
+            try:
+                validate_knowledge_tree(kb_root, source=knowledge_source)
+            except (OSError, UnicodeError, ValueError) as error:
+                violations.append(f"Invalid knowledge tree `{rel_kb}`: {error}")
+
+    import jinja2
 
     jinja_environment = jinja2.Environment()
     inspected_rel_paths: list[str] = []
@@ -282,7 +271,10 @@ def find_stray_build_artifacts(worktree_root: Path) -> list[str]:
     if not resolved.is_dir():
         return []
     stray: list[str] = []
-    for candidate_name in ("dist", "build", "_site"):
+    candidate_names = ["dist", "build", "_site", "terminal/vendor/libghostty-vt/.zig-cache"]
+    if not (bool(os.environ.get("CI")) or os.environ.get("GITHUB_ACTIONS") == "true"):
+        candidate_names.append("terminal/target")
+    for candidate_name in candidate_names:
         if (resolved / candidate_name).exists():
             stray.append(candidate_name)
     for egg_info in sorted(resolved.glob("*.egg-info")):

@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the ForeRSI project
 
-"""Host-serialized Git worktree and CoW workspace provisioning primitives."""
+"""Host-serialized Git worktree, CoW checkout provisioning, and workspace fingerprinting primitives.
+
+Owns per-repository `git worktree` serialization (`acquire_git_worktree_lock`), binary-stdin Git
+subprocess invocation (`run_git`), CoW/worktree/standalone checkout materialization, non-ignored
+workspace file enumeration, and deterministic content fingerprinting.
+"""
 
 from __future__ import annotations
 
@@ -12,14 +17,13 @@ import subprocess
 import sys
 import threading
 from collections import Counter
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from loguru import logger
 
-from forersi.reporting import BASELINE_ID
 from forersi.utils.paths import (
     remove_directory_tree,
     replace_path,
@@ -27,16 +31,19 @@ from forersi.utils.paths import (
     write_private_text,
 )
 from forersi.utils.process import BACKGROUND_PROCESS_FLAGS
+from forersi.workflow_runtimes.types import BASELINE_ID
 
 if TYPE_CHECKING:
     from forersi.workflow_runtimes.exploration_pool import ExplorationItem, ExplorationPool
 
 __all__ = [
     "acquire_git_worktree_lock",
+    "clean_git_subprocess_env",
     "commit_dirty_git_checkout",
     "compute_workspace_fingerprint",
     "frontier_leader_exploration_ids",
     "has_nested_git_marker",
+    "init_standalone_git_from_fetch",
     "inside_directory",
     "is_git_commit_ancestor",
     "is_git_working_tree_dirty",
@@ -44,6 +51,7 @@ __all__ = [
     "is_imported_code_snapshot",
     "is_populated_checkout_directory",
     "is_screen_verified_lookahead",
+    "list_non_ignored_workspace_files",
     "move_git_worktree",
     "provision_workspace_checkout",
     "provision_workspace_checkout_readonly",
@@ -53,11 +61,11 @@ __all__ = [
     "remove_provisioned_workspace",
     "resolve_git_common_dir",
     "resolve_git_head",
+    "run_git",
     "safe_checkout_entry",
     "safe_regular_checkout_file",
     "same_directory",
     "settled_trunk_exploration_ids",
-    "validate_deliverable_workspace_fingerprint",
 ]
 
 IGNORED_OVERLAY_PARTS = frozenset(
@@ -109,6 +117,9 @@ FINGERPRINT_SKIPPED_DIRS = frozenset(
     }
 )
 
+GIT_WORKTREE_GUARD = threading.Lock()
+GIT_WORKTREE_LOCKS: dict[str, threading.Lock] = {}
+
 
 class BytesHasher(Protocol):
     """Minimal incremental digest interface satisfied by `hashlib.sha256()` objects."""
@@ -118,8 +129,9 @@ class BytesHasher(Protocol):
         ...
 
 
-GIT_WORKTREE_GUARD = threading.Lock()
-GIT_WORKTREE_LOCKS: dict[str, threading.Lock] = {}
+# ------------------------------------------------------------------
+# Public workspace provisioning, worktree lifecycle, and Git primitives
+# ------------------------------------------------------------------
 
 
 def provision_workspace_checkout(
@@ -130,46 +142,20 @@ def provision_workspace_checkout(
 ) -> bool:
     """Materialize an isolated checkout at `dest_workspace` from `source_workspace`.
 
+    Called by Explorer/Maintenance workspace allocation and `workspace_patches`.
+
     Provisioning flow:
         validate `source_workspace` & `dest_workspace` (non-overlapping; empty unless `overwrite_non_empty`)
             +-- `(src / ".git").exists()` --> `clone_git_worktree_with_overlay` (locked per `common_dir`)
             +-- plain directory / fallback --> APFS `cp -cR` / Linux `cp --reflink=auto` CoW clone
                                                --> fallback `shutil.copytree` (excluding `.git`/caches)
     """
-    if (
-        not source_workspace.is_dir()
-        or source_workspace.is_symlink()
-        or dest_workspace.is_symlink()
-    ):
-        return False
-    src = source_workspace.resolve()
-    dest = dest_workspace.resolve()
-    if src == dest or dest.is_relative_to(src) or src.is_relative_to(dest):
-        return False
-    if dest.exists():
-        if not dest.is_dir():
-            return False
-        if not overwrite_non_empty and any(dest.iterdir()):
-            return False
-
-    if (src / ".git").exists() and clone_git_worktree_with_overlay(src, dest):
-        return True
-
-    if dest.exists():
-        remove_directory_tree(dest, ignore_errors=True)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if not (src / ".git").exists() and clone_cow_directory(src, dest):
-        return True
-    if dest.exists():
-        remove_directory_tree(dest, ignore_errors=True)
-    shutil.copytree(
-        src,
-        dest,
-        symlinks=False,
-        ignore_dangling_symlinks=True,
-        ignore=shutil.ignore_patterns(*IGNORED_OVERLAY_PARTS),
+    return materialize_workspace_checkout(
+        source_workspace,
+        dest_workspace,
+        overwrite_non_empty=overwrite_non_empty,
+        standalone_git=False,
     )
-    return True
 
 
 def provision_workspace_checkout_readonly(
@@ -178,41 +164,16 @@ def provision_workspace_checkout_readonly(
     *,
     overwrite_non_empty: bool = False,
 ) -> bool:
-    """Materialize a standalone checkout at `dest_workspace` without mutating `source_workspace` or its `.git`."""
-    if (
-        not source_workspace.is_dir()
-        or source_workspace.is_symlink()
-        or dest_workspace.is_symlink()
-    ):
-        return False
-    src = source_workspace.resolve()
-    dest = dest_workspace.resolve()
-    if src == dest or dest.is_relative_to(src) or src.is_relative_to(dest):
-        return False
-    if dest.exists():
-        if not dest.is_dir():
-            return False
-        if not overwrite_non_empty and any(dest.iterdir()):
-            return False
+    """Materialize a standalone checkout at `dest_workspace` without mutating `source_workspace` or its `.git`.
 
-    if (src / ".git").exists() and clone_standalone_git_with_overlay(src, dest):
-        return True
-
-    if dest.exists():
-        remove_directory_tree(dest, ignore_errors=True)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if not (src / ".git").exists() and clone_cow_directory(src, dest):
-        return True
-    if dest.exists():
-        remove_directory_tree(dest, ignore_errors=True)
-    shutil.copytree(
-        src,
-        dest,
-        symlinks=False,
-        ignore_dangling_symlinks=True,
-        ignore=shutil.ignore_patterns(*IGNORED_OVERLAY_PARTS),
+    Called by `--reference` adoption and read-only `sidecar-checker` verification checkouts.
+    """
+    return materialize_workspace_checkout(
+        source_workspace,
+        dest_workspace,
+        overwrite_non_empty=overwrite_non_empty,
+        standalone_git=True,
     )
-    return True
 
 
 def remove_provisioned_workspace(
@@ -238,34 +199,27 @@ def prune_git_worktrees(repo_or_worktree: Path) -> None:
 def prune_git_common_dir(common_dir: Path) -> None:
     """Execute `git worktree prune` while holding the per-repository lock for `common_dir`."""
     with acquire_git_worktree_lock(common_dir), suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(
-            ["git", "-C", str(common_dir), "worktree", "prune"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=15,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        run_git(common_dir, ["worktree", "prune"], timeout=15)
 
 
 def move_git_worktree(common_dir: Path, source: Path, destination: Path) -> bool:
     """Move a linked Git worktree aside or restore it without vacating its `<common_dir>/worktrees/<name>` slot.
 
-    git worktree move --> success
-        +-- locked or contains submodules --> hold temporary lock --> `replace_path(source, destination)`
-            --> update `gitdir` backlink (and relative `.git` pointer if parent changed), undoing rename on error
+    Move flow:
+        `git worktree move` --> success
+            +-- locked or contains submodules --> hold temporary `locked` marker
+                --> `replace_path(source, destination)`
+                --> rewrite `gitdir` backlink (and relative `.git` pointer if parent changed),
+                    undoing rename on error
     """
     with acquire_git_worktree_lock(common_dir):
         if destination.exists():
             return False
         try:
-            result = subprocess.run(
-                ["git", "-C", str(common_dir), "worktree", "move", str(source), str(destination)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            result = run_git(
+                common_dir,
+                ["worktree", "move", str(source), str(destination)],
                 timeout=30,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
         except (OSError, subprocess.SubprocessError):
             return False
@@ -341,22 +295,11 @@ def remove_git_worktree(common_dir: Path, backup: Path) -> None:
     with acquire_git_worktree_lock(common_dir):
         admin_dir = read_git_worktree_admin_dir(backup, common_dir)
         try:
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(common_dir),
-                    "worktree",
-                    "remove",
-                    "--force",
-                    "--force",
-                    str(backup),
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            run_git(
+                common_dir,
+                ["worktree", "remove", "--force", "--force", str(backup)],
                 timeout=30,
                 check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
         except (OSError, subprocess.SubprocessError) as error:
             logger.warning("Could not remove worktree {} via git, falling back: {}", backup, error)
@@ -365,33 +308,7 @@ def remove_git_worktree(common_dir: Path, backup: Path) -> None:
                 with suppress(OSError):
                     (admin_dir / "locked").unlink(missing_ok=True)
             with suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    ["git", "-C", str(common_dir), "worktree", "prune"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=15,
-                    check=False,
-                    creationflags=BACKGROUND_PROCESS_FLAGS,
-                )
-
-
-def read_git_worktree_admin_dir(checkout: Path, common_dir: Path) -> Path | None:
-    """Return the `<common_dir>/worktrees/<name>` admin directory linked by `checkout / '.git'`."""
-    git_pointer = checkout / ".git"
-    if not git_pointer.is_file() or git_pointer.is_symlink():
-        return None
-    with suppress(OSError):
-        raw_line = git_pointer.read_text(encoding="utf-8", errors="replace").strip()
-        if not raw_line.lower().startswith("gitdir:"):
-            return None
-        target_raw = raw_line.split(":", 1)[1].strip()
-        if not target_raw:
-            return None
-        admin_dir = (checkout / target_raw).resolve()
-        worktrees_root = (common_dir / "worktrees").resolve()
-        if admin_dir.is_dir() and admin_dir.parent == worktrees_root:
-            return admin_dir
-    return None
+                run_git(common_dir, ["worktree", "prune"], timeout=15)
 
 
 @contextmanager
@@ -424,21 +341,133 @@ def acquire_git_worktree_lock(common_dir: Path) -> Generator[None]:
                     os.close(fd)
 
 
+def clean_git_subprocess_env() -> dict[str, str]:
+    """Return a copy of `os.environ` stripped of ambient `GIT_*` index/dir overrides."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE"}
+    }
+
+
+def run_git(
+    cwd: Path | None,
+    args: Sequence[str],
+    *,
+    git_flags: Sequence[str] = (),
+    input_text: str | None = None,
+    input_bytes: bytes | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 30.0,
+    check: bool = False,
+    binary: bool = False,
+) -> subprocess.CompletedProcess[Any]:
+    """Run one non-interactive `git` subprocess without Windows text-mode CRLF `stdin` translation."""
+    if input_text is not None and input_bytes is not None:
+        raise ValueError("Pass at most one of `input_text` or `input_bytes` to `run_git`.")
+    cmd = ["git", *git_flags, *(["-C", str(cwd)] if cwd is not None else []), *args]
+    stdin_bytes = input_text.encode("utf-8") if input_text is not None else input_bytes
+    proc = subprocess.run(
+        cmd,
+        stdin=None if stdin_bytes is not None else subprocess.DEVNULL,
+        input=stdin_bytes,
+        capture_output=True,
+        env=dict(env) if env is not None else None,
+        timeout=timeout,
+        check=False,
+        creationflags=BACKGROUND_PROCESS_FLAGS,
+    )
+    if binary:
+        if check and proc.returncode != 0:
+            raise subprocess.CalledProcessError(
+                proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+            )
+        return proc
+    stdout_text = proc.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    stderr_text = proc.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, output=stdout_text, stderr=stderr_text
+        )
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout_text, stderr_text)
+
+
+def prepare_clean_destination(dest: Path, *, overwrite_non_empty: bool) -> bool:
+    """Validate `dest` for standalone materialization, clearing it first only when `overwrite_non_empty` is set."""
+    if not dest.exists():
+        return True
+    if not dest.is_dir() or (not overwrite_non_empty and any(dest.iterdir())):
+        return False
+    remove_directory_tree(dest, ignore_errors=True)
+    return not dest.exists()
+
+
+def init_standalone_git_from_fetch(
+    dest: Path,
+    source: Path,
+    refspec: str,
+    *,
+    target_ref: str = "FETCH_HEAD",
+    fallback_fetch_head: bool = False,
+    overwrite_non_empty: bool = False,
+) -> str | None:
+    """Initialize a standalone Git repo at `dest`, fetch `refspec` from `source`, and detach onto `target_ref`.
+
+    Cleans `dest` automatically on any fetch, verification, or checkout failure and returns the
+    checked-out commit SHA (or `None` when validation or Git commands fail).
+    """
+    if not prepare_clean_destination(dest, overwrite_non_empty=overwrite_non_empty):
+        return None
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        run_git(dest, ["init", "--quiet"], timeout=30, check=True)
+        run_git(
+            dest,
+            ["fetch", "--no-tags", "--quiet", str(source), refspec],
+            timeout=60,
+            check=True,
+        )
+        candidate_refs = (
+            (target_ref, "FETCH_HEAD")
+            if fallback_fetch_head and target_ref != "FETCH_HEAD"
+            else (target_ref,)
+        )
+        resolved_sha: str | None = None
+        for ref_candidate in candidate_refs:
+            verify_proc = run_git(
+                dest,
+                ["rev-parse", "--verify", f"{ref_candidate}^{{commit}}"],
+                timeout=10,
+            )
+            if verify_proc.returncode == 0 and (sha := verify_proc.stdout.strip()):
+                resolved_sha = sha
+                break
+        if resolved_sha is None:
+            remove_directory_tree(dest, ignore_errors=True)
+            return None
+        run_git(
+            dest,
+            ["checkout", "--detach", "--force", "-q", resolved_sha],
+            timeout=60,
+            check=True,
+        )
+        return resolved_sha
+    except (OSError, subprocess.SubprocessError):
+        remove_directory_tree(dest, ignore_errors=True)
+        return None
+
+
+# ------------------------------------------------------------------
+# Read-only Git, frontier-lineage, path, and fingerprint queries
+# ------------------------------------------------------------------
+
+
 def resolve_git_common_dir(checkout: Path) -> Path | None:
     """Return the resolved Git `common_dir` for `checkout`, or `None` if not a Git repository."""
     if not checkout.exists():
         return None
     with suppress(OSError, subprocess.SubprocessError):
-        proc = subprocess.run(
-            ["git", "-C", str(checkout), "rev-parse", "--git-common-dir"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=10,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        proc = run_git(checkout, ["rev-parse", "--git-common-dir"], timeout=10, check=True)
         if raw := proc.stdout.strip():
             return (checkout / raw).resolve()
     return None
@@ -449,16 +478,7 @@ def resolve_git_head(checkout: Path) -> str | None:
     if not (checkout / ".git").exists():
         return None
     with suppress(OSError, subprocess.SubprocessError):
-        proc = subprocess.run(
-            ["git", "-C", str(checkout), "rev-parse", "HEAD"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=10,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        proc = run_git(checkout, ["rev-parse", "HEAD"], timeout=10, check=True)
         if sha := proc.stdout.strip():
             return sha
     return None
@@ -467,15 +487,11 @@ def resolve_git_head(checkout: Path) -> str | None:
 def is_git_working_tree_dirty(checkout: Path) -> bool:
     """Return True if Git `checkout` has tracked modifications or untracked files."""
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
+        proc = run_git(
+            checkout,
+            ["status", "--porcelain", "--untracked-files=all"],
             timeout=10,
             check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError):
         return True
@@ -485,13 +501,10 @@ def is_git_working_tree_dirty(checkout: Path) -> bool:
 def is_git_commit_ancestor(checkout: Path, base_commit: str) -> bool:
     """Return True if `base_commit` is an ancestor of `HEAD` inside Git `checkout`."""
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(checkout), "merge-base", "--is-ancestor", base_commit, "HEAD"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
+        proc = run_git(
+            checkout,
+            ["merge-base", "--is-ancestor", base_commit, "HEAD"],
             timeout=10,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -504,46 +517,16 @@ def commit_dirty_git_checkout(checkout: Path, commit_message: str) -> None:
     if not (resolved / ".git").exists():
         return
     with suppress(OSError, subprocess.SubprocessError):
-        status = subprocess.run(
-            ["git", "-C", str(resolved), "status", "--porcelain"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=10,
-            check=False,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        status = run_git(resolved, ["status", "--porcelain"], timeout=10)
         if not status.stdout.strip():
             return
-        subprocess.run(
-            ["git", "-C", str(resolved), "add", "-A"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
+        run_git(resolved, ["add", "-A"], timeout=15, check=True)
+        run_git(
+            resolved,
+            ["commit", "-q", "--no-gpg-sign", "-m", commit_message],
+            git_flags=("-c", "user.name=ForeRSI", "-c", "user.email=forersi@local"),
             timeout=15,
             check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.name=ForeRSI",
-                "-c",
-                "user.email=forersi@local",
-                "-C",
-                str(resolved),
-                "commit",
-                "-q",
-                "--no-gpg-sign",
-                "-m",
-                commit_message,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=15,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
 
 
@@ -654,6 +637,30 @@ def is_populated_checkout_directory(raw_path: str | Path | None) -> bool:
     return False
 
 
+def safe_checkout_entry(root: Path, rel_str: str) -> Path | None:
+    """Return `root / rel_str` without resolving a leaf symlink when no parent escapes `root`."""
+    rel = Path(rel_str)
+    if rel.is_absolute() or not rel.parts:
+        return None
+    current = root
+    for part in rel.parts[:-1]:
+        if part in ("", ".", ".."):
+            return None
+        current = current / part
+        if current.is_symlink():
+            return None
+    leaf = rel.parts[-1]
+    if leaf in ("", ".", ".."):
+        return None
+    candidate = current / leaf
+    try:
+        if not candidate.parent.resolve().is_relative_to(root):
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
 def safe_regular_checkout_file(root: Path, rel_str: str) -> Path | None:
     """Return `root / rel_str` when every hop is symlink-free and ends at a regular file."""
     target = safe_checkout_entry(root, rel_str)
@@ -677,6 +684,99 @@ def same_directory(left: Path, right: Path) -> bool:
         return False
 
 
+def list_non_ignored_workspace_files(
+    root: Path,
+    *,
+    skipped_dirs: Collection[str],
+    ignored_suffixes: tuple[str, ...] = (),
+    excluded_roots: Sequence[Path] = (),
+    max_files: int | None = None,
+    use_git_ls_files: bool = True,
+    skip_egg_info: bool = False,
+) -> list[str]:
+    """Return sorted non-symlink relative POSIX file paths under `root`, honoring `.gitignore` and exclusions."""
+    resolved_root = root.resolve()
+    skipped_set = frozenset(skipped_dirs)
+    lower_suffixes = tuple(suffix.lower() for suffix in ignored_suffixes)
+    resolved_excluded = tuple(path.resolve() for path in excluded_roots)
+
+    def is_excluded_path(candidate: Path) -> bool:
+        return bool(resolved_excluded) and any(
+            same_directory(candidate, excluded) or inside_directory(candidate, excluded)
+            for excluded in resolved_excluded
+        )
+
+    def is_skipped_rel_path(rel_posix: str) -> bool:
+        if not rel_posix:
+            return True
+        if lower_suffixes and rel_posix.lower().endswith(lower_suffixes):
+            return True
+        parts = rel_posix.split("/")
+        return any(
+            part in ("", ".", "..", ".git")
+            or part in skipped_set
+            or (skip_egg_info and part.lower().endswith(".egg-info"))
+            for part in parts
+        )
+
+    if use_git_ls_files and (resolved_root / ".git").exists():
+        with suppress(OSError, subprocess.SubprocessError):
+            listed = run_git(
+                resolved_root,
+                ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                timeout=15,
+                binary=True,
+            )
+            if listed.returncode == 0:
+                git_paths: list[str] = []
+                seen_paths: set[str] = set()
+                for raw_entry in listed.stdout.split(b"\x00"):
+                    if not raw_entry:
+                        continue
+                    rel_posix = raw_entry.decode("utf-8", errors="surrogateescape").replace(
+                        "\\", "/"
+                    )
+                    if rel_posix in seen_paths or is_skipped_rel_path(rel_posix):
+                        continue
+                    candidate = resolved_root / rel_posix
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                    if is_excluded_path(candidate):
+                        continue
+                    seen_paths.add(rel_posix)
+                    git_paths.append(rel_posix)
+                git_paths.sort()
+                return git_paths[:max_files] if max_files is not None else git_paths
+
+    rel_paths: list[str] = []
+    with suppress(OSError):
+        for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+            current_dir = Path(dirpath)
+            if is_excluded_path(current_dir):
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                name
+                for name in sorted(dirnames)
+                if name not in skipped_set
+                and not (skip_egg_info and name.lower().endswith(".egg-info"))
+                and not (current_dir / name).is_symlink()
+                and not is_excluded_path(current_dir / name)
+            ]
+            for filename in sorted(filenames):
+                if max_files is not None and len(rel_paths) >= max_files:
+                    return rel_paths
+                if filename in skipped_set:
+                    continue
+                candidate = current_dir / filename
+                if candidate.is_symlink() or is_excluded_path(candidate):
+                    continue
+                rel_posix = candidate.relative_to(resolved_root).as_posix()
+                if not is_skipped_rel_path(rel_posix):
+                    rel_paths.append(rel_posix)
+    return rel_paths
+
+
 def compute_workspace_fingerprint(checkout: Path) -> str | None:
     """Return a deterministic content fingerprint for `checkout` (`git:<head>[+<sha>]` or `tree:<sha>`).
 
@@ -692,41 +792,6 @@ def compute_workspace_fingerprint(checkout: Path) -> str | None:
         if head_rev is not None:
             return compute_git_workspace_fingerprint(resolved, head_rev)
     return compute_tree_workspace_fingerprint(resolved)
-
-
-def validate_deliverable_workspace_fingerprint(
-    item: ExplorationItem,
-    checkout: Path | None,
-    current_fp: str | None,
-) -> None:
-    """Reject publication when `checkout` drifted during measurement, vanished, or diverged."""
-    if item.drifted_during_measurement():
-        raise ValueError(
-            f"Deliverable checkout `{checkout or '(none)'}` lacks a verified measurement "
-            "fingerprint because the workspace drifted during evaluation. Re-measure on the "
-            "clean checkout before publishing."
-        )
-    expected_fp = item.verified_workspace_fingerprint or item.submitted_workspace_fingerprint
-    if expected_fp is None:
-        return
-    fp_kind = (
-        "verified measurement" if item.verified_workspace_fingerprint is not None else "submitted"
-    )
-    if checkout is None or not checkout.is_dir():
-        raise ValueError(
-            f"Deliverable checkout `{checkout or '(none)'}` is missing after {fp_kind} "
-            f"(`{expected_fp}`). Restore the expected tree or re-measure before publishing."
-        )
-    if current_fp is None:
-        raise ValueError(
-            f"Deliverable checkout `{checkout}` could not be fingerprinted against its {fp_kind} "
-            f"fingerprint (`{expected_fp}`). Restore a valid checkout or re-measure before publishing."
-        )
-    if current_fp != expected_fp:
-        raise ValueError(
-            f"Deliverable checkout `{checkout}` (`{current_fp}`) drifted from its {fp_kind} "
-            f"fingerprint (`{expected_fp}`). Restore the expected tree or re-measure before publishing."
-        )
 
 
 def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> bool:
@@ -746,22 +811,85 @@ def is_ignored_fingerprint_rel_path(rel_str: str, *, untracked: bool = True) -> 
 
 
 # ------------------------------------------------------------------
-# Git worktree overlay, CoW cloning, fingerprinting, and path helpers
+# Stage helpers: checkout materialization, CoW cloning, and digesting
 # ------------------------------------------------------------------
+
+
+def materialize_workspace_checkout(
+    source_workspace: Path,
+    dest_workspace: Path,
+    *,
+    overwrite_non_empty: bool,
+    standalone_git: bool,
+) -> bool:
+    """Shared Git/CoW/copytree provisioning implementation for linked and standalone checkouts."""
+    if (
+        not source_workspace.is_dir()
+        or source_workspace.is_symlink()
+        or dest_workspace.is_symlink()
+    ):
+        return False
+    src = source_workspace.resolve()
+    dest = dest_workspace.resolve()
+    if src == dest or dest.is_relative_to(src) or src.is_relative_to(dest):
+        return False
+    if dest.exists():
+        if not dest.is_dir():
+            return False
+        if not overwrite_non_empty and any(dest.iterdir()):
+            return False
+
+    if (src / ".git").exists():
+        git_cloner = (
+            clone_standalone_git_with_overlay if standalone_git else clone_git_worktree_with_overlay
+        )
+        if git_cloner(src, dest):
+            return True
+
+    if dest.exists():
+        remove_directory_tree(dest, ignore_errors=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not (src / ".git").exists() and clone_cow_directory(src, dest):
+        return True
+    if dest.exists():
+        remove_directory_tree(dest, ignore_errors=True)
+    shutil.copytree(
+        src,
+        dest,
+        symlinks=False,
+        ignore_dangling_symlinks=True,
+        ignore=shutil.ignore_patterns(*IGNORED_OVERLAY_PARTS),
+    )
+    return True
+
+
+def read_git_worktree_admin_dir(checkout: Path, common_dir: Path) -> Path | None:
+    """Return the `<common_dir>/worktrees/<name>` admin directory linked by `checkout / '.git'`."""
+    git_pointer = checkout / ".git"
+    if not git_pointer.is_file() or git_pointer.is_symlink():
+        return None
+    with suppress(OSError):
+        raw_line = git_pointer.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw_line.lower().startswith("gitdir:"):
+            return None
+        target_raw = raw_line.split(":", 1)[1].strip()
+        if not target_raw:
+            return None
+        admin_dir = (checkout / target_raw).resolve()
+        worktrees_root = (common_dir / "worktrees").resolve()
+        if admin_dir.is_dir() and admin_dir.parent == worktrees_root:
+            return admin_dir
+    return None
 
 
 def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
     """Create a locked detached `git worktree` at `dest` and replay dirty/untracked files from `src`."""
     try:
-        rev_proc = subprocess.run(
-            ["git", "-C", str(src), "rev-parse", "HEAD", "--git-common-dir"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
+        rev_proc = run_git(
+            src,
+            ["rev-parse", "HEAD", "--git-common-dir"],
             timeout=15,
             check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
         )
         lines = [line.strip() for line in rev_proc.stdout.splitlines() if line.strip()]
         if len(lines) < 2:
@@ -778,30 +906,12 @@ def clone_git_worktree_with_overlay(src: Path, dest: Path) -> bool:
             if dest.exists():
                 remove_directory_tree(dest, ignore_errors=True)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                ["git", "-C", str(common_dir), "worktree", "prune"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(common_dir),
-                    "worktree",
-                    "add",
-                    "--detach",
-                    str(dest),
-                    head_rev,
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            run_git(common_dir, ["worktree", "prune"], timeout=15)
+            run_git(
+                common_dir,
+                ["worktree", "add", "--detach", str(dest), head_rev],
                 timeout=60,
                 check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
         copy_git_dirty_overlay(src, dest)
         return True
@@ -814,34 +924,9 @@ def clone_standalone_git_with_overlay(src: Path, dest: Path) -> bool:
     """Clone `src` into a standalone Git repo at `dest` via read-only `git fetch`, replaying dirty files."""
     if resolve_git_head(src) is None:
         return False
+    if init_standalone_git_from_fetch(dest, src, "HEAD", overwrite_non_empty=True) is None:
+        return False
     try:
-        if dest.exists():
-            remove_directory_tree(dest, ignore_errors=True)
-        dest.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["git", "-C", str(dest), "init", "--quiet"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        subprocess.run(
-            ["git", "-C", str(dest), "fetch", "--no-tags", "--quiet", str(src), "HEAD"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=60,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
-        subprocess.run(
-            ["git", "-C", str(dest), "checkout", "--detach", "--force", "-q", "FETCH_HEAD"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=60,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
         copy_git_dirty_overlay(src, dest)
         return True
     except (OSError, subprocess.SubprocessError):
@@ -851,13 +936,12 @@ def clone_standalone_git_with_overlay(src: Path, dest: Path) -> bool:
 
 def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
     """Replay dirty, deleted, and untracked entries from Git checkout `src` onto `dest`."""
-    status_proc = subprocess.run(
-        ["git", "-C", str(src), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
+    status_proc = run_git(
+        src,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
         timeout=30,
         check=True,
-        creationflags=BACKGROUND_PROCESS_FLAGS,
+        binary=True,
     )
     tokens = status_proc.stdout.split(b"\x00")
     idx = 0
@@ -875,8 +959,7 @@ def copy_git_dirty_overlay(src: Path, dest: Path) -> None:
             orig_target = safe_checkout_entry(dest, orig_str)
             if orig_target is not None and (orig_target.is_symlink() or orig_target.is_file()):
                 orig_target.unlink(missing_ok=True)
-        rel_parts = Path(rel_str).parts
-        if any(part in IGNORED_OVERLAY_PARTS for part in rel_parts):
+        if any(part in IGNORED_OVERLAY_PARTS for part in Path(rel_str).parts):
             continue
         src_entry = safe_checkout_entry(src, rel_str)
         dest_entry = safe_checkout_entry(dest, rel_str)
@@ -922,31 +1005,12 @@ def clone_cow_git_worktree(
             if dest.exists():
                 remove_directory_tree(dest, ignore_errors=True)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                ["git", "-C", str(common_dir), "worktree", "prune"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15,
-                check=False,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
-            )
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(common_dir),
-                    "worktree",
-                    "add",
-                    "--no-checkout",
-                    "--detach",
-                    str(dest),
-                    head_rev,
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+            run_git(common_dir, ["worktree", "prune"], timeout=15)
+            run_git(
+                common_dir,
+                ["worktree", "add", "--no-checkout", "--detach", str(dest), head_rev],
                 timeout=30,
                 check=True,
-                creationflags=BACKGROUND_PROCESS_FLAGS,
             )
         if entries:
             cp_cmd = (
@@ -963,14 +1027,7 @@ def clone_cow_git_worktree(
                 creationflags=BACKGROUND_PROCESS_FLAGS,
             )
         sanitize_cow_worktree_tree(src, dest)
-        subprocess.run(
-            ["git", "-C", str(dest), "reset", "--mixed", "-q", "HEAD"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
-        )
+        run_git(dest, ["reset", "--mixed", "-q", "HEAD"], timeout=30, check=True)
         return True
     except (OSError, subprocess.SubprocessError):
         remove_provisioned_workspace(dest, src)
@@ -1052,40 +1109,15 @@ def sanitize_cloned_symlink(src: Path, dest: Path, link_path: Path) -> None:
     link_path.unlink(missing_ok=True)
 
 
-def safe_checkout_entry(root: Path, rel_str: str) -> Path | None:
-    """Return `root / rel_str` without resolving a leaf symlink when no parent escapes `root`."""
-    rel = Path(rel_str)
-    if rel.is_absolute() or not rel.parts:
-        return None
-    current = root
-    for part in rel.parts[:-1]:
-        if part in ("", ".", ".."):
-            return None
-        current = current / part
-        if current.is_symlink():
-            return None
-    leaf = rel.parts[-1]
-    if leaf in ("", ".", ".."):
-        return None
-    candidate = current / leaf
-    try:
-        if not candidate.parent.resolve().is_relative_to(root):
-            return None
-    except OSError:
-        return None
-    return candidate
-
-
 def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | None:
     """Hash Git `head_rev` plus non-ignored dirty, deleted, and untracked entries under `resolved`."""
     try:
-        status_proc = subprocess.run(
-            ["git", "-C", str(resolved), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
+        status_proc = run_git(
+            resolved,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
             timeout=30,
             check=True,
-            creationflags=BACKGROUND_PROCESS_FLAGS,
+            binary=True,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1125,30 +1157,19 @@ def compute_git_workspace_fingerprint(resolved: Path, head_rev: str) -> str | No
 
 def compute_tree_workspace_fingerprint(resolved: Path) -> str | None:
     """Hash non-ignored regular files under a non-Git workspace directory `resolved`."""
-    rel_paths: list[str] = []
-    with suppress(OSError):
-        for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
-            current_dir = Path(dirpath)
-            dirnames[:] = sorted(
-                name
-                for name in dirnames
-                if name not in FINGERPRINT_SKIPPED_DIRS
-                and not name.lower().endswith(".egg-info")
-                and not (current_dir / name).is_symlink()
-            )
-            for filename in sorted(filenames):
-                candidate = current_dir / filename
-                if candidate.is_symlink():
-                    continue
-                rel = candidate.relative_to(resolved).as_posix()
-                if is_ignored_fingerprint_rel_path(rel):
-                    continue
-                rel_paths.append(rel)
-                if len(rel_paths) > MAX_FINGERPRINT_FILES:
-                    log_fingerprint_file_overflow(resolved, rel_paths, is_git_workspace=False)
-                    return None
+    rel_paths = list_non_ignored_workspace_files(
+        resolved,
+        skipped_dirs=FINGERPRINT_SKIPPED_DIRS,
+        ignored_suffixes=FINGERPRINT_IGNORED_SUFFIXES,
+        max_files=MAX_FINGERPRINT_FILES + 1,
+        use_git_ls_files=False,
+        skip_egg_info=True,
+    )
+    if len(rel_paths) > MAX_FINGERPRINT_FILES:
+        log_fingerprint_file_overflow(resolved, rel_paths, is_git_workspace=False)
+        return None
     hasher = hashlib.sha256()
-    for rel_posix in sorted(rel_paths):
+    for rel_posix in rel_paths:
         hash_workspace_entry(hasher, resolved, rel_posix)
     return f"tree:{hasher.hexdigest()[:16]}"
 

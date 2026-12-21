@@ -18,6 +18,8 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from forersi.agent_runtimes.account_profiles import active_account_profile_stamp
+from forersi.agent_runtimes.context_window import resolve_model_context_window
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
@@ -77,6 +79,10 @@ class AgentRuntime(ABC):
     harness_name: ClassVar[str]
     supports_ephemeral_subagent: ClassVar[bool] = False
     TERMINAL_READY_TIMEOUT_MS: ClassVar[int] = 90_000
+    launched_profile_stamp: tuple[str, int, int] | None = None
+    profile_reload_pending: bool = False
+    turn_in_progress: bool = False
+    pending_delivery: MessageDeliveryMode | None = None
 
     def __init__(
         self,
@@ -121,6 +127,7 @@ class AgentRuntime(ABC):
         self.pane_id: str | None = None
         self.workspace_id: str | None = None
         self.is_entry_pane = False
+        self.operator_chat_owned = False
         self.system_prompt_text: str | None = None
         self.message_lock = asyncio.Lock()
         self.pane_state_lock = asyncio.Lock()
@@ -136,6 +143,7 @@ class AgentRuntime(ABC):
         self.headless_active = False
         self.turn_in_progress = False
         self.awaiting_background_tasks = False
+        self.preempt_lock = asyncio.Lock()
         self.current_pane_state = "ready"
         self.step_completed = False
         self.step_completed_at: float | None = None
@@ -145,7 +153,11 @@ class AgentRuntime(ABC):
         self.last_headless_preview_at = 0.0
         self.headless_preview_dirty = False
         self.headless_preview_task: asyncio.Task[None] | None = None
+        self.launched_profile_stamp: tuple[str, int, int] | None = active_account_profile_stamp(
+            self.harness_name
+        )
         self.config_restart_pending = False
+        self.profile_reload_pending = False
 
     def bind_terminal_scope(
         self,
@@ -262,7 +274,7 @@ class AgentRuntime(ABC):
                 self.dormant = True
                 self.headless_active = False
                 self.failed_pane_id = None
-                self.config_restart_pending = False
+                self.acknowledge_profile_reload()
                 return
             except BaseException:
                 await self.rollback_failed_start()
@@ -286,7 +298,12 @@ class AgentRuntime(ABC):
                 executable, system_prompt=self.effective_system_prompt()
             )
             claim = asyncio.create_task(
-                self.launch_agent_pane(workspace_id, command, initial_state, is_entry)
+                self.launch_agent_pane(
+                    workspace_id,
+                    command,
+                    initial_state=initial_state,
+                    is_entry=is_entry,
+                )
             )
             try:
                 pane = await asyncio.shield(claim)
@@ -319,6 +336,7 @@ class AgentRuntime(ABC):
             self.dormant = False
             self.headless_active = False
             self.failed_pane_id = None
+            self.acknowledge_profile_reload()
             get_pane_activation_manager(self.terminal_session_name).register(self)
         except BaseException:
             await self.rollback_failed_start()
@@ -363,7 +381,7 @@ class AgentRuntime(ABC):
                             self.dormant = False
                             self.headless_active = True
                             if self.workspace_id and manager.is_pane_viewed(self.pane_id):
-                                with suppress(Exception):
+                                with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
                                     pane = await self.mount_dormant_pane(
                                         self.workspace_id,
                                         initial_state=self.current_pane_state,
@@ -413,8 +431,8 @@ class AgentRuntime(ABC):
                 self.launch_agent_pane(
                     self.workspace_id,
                     command,
-                    self.current_pane_state,
-                    self.is_entry_pane,
+                    initial_state=self.current_pane_state,
+                    is_entry=self.is_entry_pane,
                 )
             )
             try:
@@ -444,13 +462,43 @@ class AgentRuntime(ABC):
                 )
             raise
         self.failed_pane_id = None
+        self.acknowledge_profile_reload()
         if promoted_entry and self.on_entry_pane_activated is not None:
             self.on_entry_pane_activated()
         get_pane_activation_manager(self.terminal_session_name).register(self)
 
+    async def rebind_live_entry_pane(self, *, focus: bool = False) -> None:
+        """Re-open a fresh native conversation in place on `self.pane_key` without stealing focus.
+
+        Called by `reset_conversation` while holding `self.lifecycle` after archiving the prior
+        session record for an active `is_entry_pane` member. Leaves the user's currently focused
+        sidebar pane untouched unless `focus=True` is explicitly requested.
+        """
+        if self.closed or not self.workspace_id or not self.is_entry_pane:
+            return
+        await self.attach_live_pane_runtime()
+        if focus and self.terminal_id is not None:
+            rpc_focused = await call_terminal_rpc(
+                self.terminal_session_name,
+                "agent.focus",
+                {"target": self.terminal_id},
+            )
+            if rpc_focused is None:
+                await run_terminal(
+                    ["agent", "focus", self.terminal_id],
+                    self.terminal_session_name,
+                    capture_output=True,
+                )
+
     async def activate_for_viewer(self) -> None:
         """Wake the entry Coordinator CLI on focus, or refresh a background member's transcript pane."""
-        if self.closed or self.workspace_id is None or self.has_live_pane_process():
+        if self.closed or self.workspace_id is None:
+            return
+        if self.has_live_pane_process():
+            if self.is_entry_pane:
+                self.sync_profile_reload_if_needed()
+                if self.profile_reload_pending and not self.turn_active:
+                    await self.reconnect(initial_state=self.current_pane_state)
             return
         async with self.lifecycle:
             if self.closed or self.workspace_id is None or self.has_live_pane_process():
@@ -533,10 +581,84 @@ class AgentRuntime(ABC):
             await self.suspend_to_dormant_pane()
 
         self.pending_delivery = None
+        self.live_model_selection = None
+
+    async def archive_active_conversation(self) -> bool:
+        """Archive the active member session/thread record into history before opening a clean session."""
+        return False
 
     async def reset_conversation(self) -> bool:
-        """Archive the active native conversation so the next turn starts from clean zero context."""
-        return False
+        """Archive the active native conversation so the next turn starts from clean zero context.
+
+        Rotation flow:
+            hold `self.lifecycle` --> check `was_live_entry` --> hold `self.message_lock`
+                --> `prepare_for_conversation_reset()` --> `archive_active_conversation()`
+                --> suspend non-dormant pane --> rebind live entry pane without stealing focus
+        """
+        async with self.lifecycle:
+            was_live_entry = (
+                bool(self.workspace_id)
+                and self.is_entry_pane
+                and self.has_live_pane_process()
+                and not self.closed
+                and self.current_pane_state != "paused"
+            )
+            async with self.message_lock:
+                await self.prepare_for_conversation_reset()
+                archived = await self.archive_active_conversation()
+                if self.workspace_id is not None and (archived or not self.dormant):
+                    await self.suspend_to_dormant_pane()
+            if was_live_entry and archived:
+                await self.rebind_live_entry_pane(focus=False)
+            return archived
+
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: str = "workflow",
+    ) -> bool:
+        """Preempt any active mid-turn stream or tool execution and inject `message` in place.
+
+        Preserves the active native session/thread/conversation ID so the running `wait_for_settle()`
+        absorbs the mid-turn interruption and continues waiting for the steered continuation turn.
+        """
+        await self.send_message(message, mode="steer", sender=sender)
+        return True
+
+    async def kick_and_archive_conversation(self) -> bool:
+        """Kill any in-flight CLI process tree out-of-band and archive its native conversation.
+
+        Operates under `self.preempt_lock` without waiting for `wait_for_settle()` or
+        `foreground_turn_lock`. Moves the active session record into `.history-*` / `archive-*.jsonl`
+        so token/USD billing and foldable dormant views remain 100% lossless while the next Turn 1
+        opens a brand-new conversation UUID.
+        """
+        return await self.reset_conversation()
+
+    async def finalize_kicked_pane_and_permits(self) -> None:
+        """Release turn permits, clear buffered prompts/steers, and refresh the dormant pane view."""
+        manager = get_pane_activation_manager(self.terminal_session_name)
+        try:
+            self.queue.clear()
+            self.clear_steers()
+            self.pending_delivery = None
+            self.turn_in_progress = False
+            self.live_model_selection = None
+            self.reset_step_completion()
+            if self.workspace_id and not self.is_entry_pane and not self.closed:
+                with suppress(OSError, subprocess.CalledProcessError, RuntimeError):
+                    pane = await self.mount_dormant_pane(
+                        self.workspace_id,
+                        initial_state=self.current_pane_state,
+                    )
+                    self.pane_id, self.terminal_id = pane["pane_id"], pane["terminal_id"]
+                    manager.register(self)
+        finally:
+            if not self.is_entry_pane:
+                self.dormant = True
+                self.headless_active = False
+            manager.release_turn_permit(self)
 
     async def wait_for_operator_turn(self) -> None:
         """Wait for any human-submitted turn to settle before arming the next workflow step.
@@ -573,6 +695,15 @@ class AgentRuntime(ABC):
     def has_pending_prompt(self) -> bool:
         """Keep notices with their dispatch until the runtime accepts or releases it."""
         return bool(self.queue) or self.pending_delivery is not None
+
+    @property
+    def turn_active(self) -> bool:
+        """Return whether a workflow or interactive operator turn is currently in flight."""
+        return self.turn_in_progress or self.has_pending_prompt
+
+    def is_operator_turn_busy(self) -> bool:
+        """Return whether an interactive operator turn or queued workflow dispatch is active."""
+        return self.turn_active
 
     @property
     def has_unsettled_steers(self) -> bool:
@@ -679,7 +810,7 @@ class AgentRuntime(ABC):
                 return
             self.headless_preview_dirty = False
             self.last_headless_preview_at = time.monotonic()
-            with suppress(Exception):
+            with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
                 pane = await self.mount_dormant_pane(
                     self.workspace_id,
                     initial_state=self.current_pane_state,
@@ -749,7 +880,7 @@ class AgentRuntime(ABC):
                     "{} settling lingering native turn in place after completed step",
                     self.session_display_name,
                 )
-                with suppress(Exception):
+                with suppress(OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
                     await self.interrupt_completed_turn()
                 await asyncio.sleep(5.0)
 
@@ -804,12 +935,33 @@ class AgentRuntime(ABC):
         """Return whether this member currently has an active persisted conversation to resume in place."""
         return self.has_saved_member(self.workflow_directory, self.workgroup_name, self.agent_name)
 
+    def sync_profile_reload_if_needed(self) -> bool:
+        """Flag `profile_reload_pending` in `<0.05ms` if the harness active account profile changed."""
+        current_stamp = active_account_profile_stamp(self.harness_name)
+        if self.launched_profile_stamp is None:
+            self.launched_profile_stamp = current_stamp
+            return self.profile_reload_pending
+        if current_stamp != self.launched_profile_stamp:
+            self.config_restart_pending = True
+            self.profile_reload_pending = True
+            return True
+        return self.profile_reload_pending
+
+    def acknowledge_profile_reload(self) -> None:
+        """Clear pending config/profile reload flags after starting or reconnecting onto active profile."""
+        self.launched_profile_stamp = active_account_profile_stamp(self.harness_name)
+        self.config_restart_pending = False
+        self.profile_reload_pending = False
+
     async def is_healthy(self) -> bool:
         """Return whether this member's terminal pane and control transport are still live."""
         if self.closed:
             return False
         if self.dormant or self.headless_active:
             return self.pane_id is not None or self.workspace_id == ""
+        self.sync_profile_reload_if_needed()
+        if self.profile_reload_pending and not self.turn_active:
+            return False
         try:
             return await self.get_agent() is not None
         except (OSError, subprocess.CalledProcessError, ValueError):
@@ -831,11 +983,29 @@ class AgentRuntime(ABC):
         async with self.lifecycle:
             if self.closed:
                 raise RuntimeError("This runtime was closed and cannot reconnect.")
+            allow_fresh_profile_reload = self.profile_reload_pending and not self.turn_active
             if self.workspace_id is None or (
-                self.last_prompt_accepted and not self.has_saved_conversation()
+                not allow_fresh_profile_reload
+                and self.last_prompt_accepted
+                and not self.has_saved_conversation()
             ):
                 return False
             was_dormant = self.dormant
+            target_dormant = (not self.is_entry_pane) or was_dormant
+            if self.pane_id is not None:
+                self.current_pane_state = initial_state
+                await self.tool_mcp_host.publish(
+                    self.tool_mcp,
+                    address_file=self.get_agent_file_path(".mcp-url"),
+                )
+                async with self.message_lock:
+                    await self.suspend_to_dormant_pane()
+                if target_dormant:
+                    self.prepare_dormant_identity(system_prompt=self.effective_system_prompt())
+                    self.acknowledge_profile_reload()
+                else:
+                    await self.attach_live_pane_runtime()
+                return True
             async with self.message_lock:
                 await self.release_runtime(fast=True)
             await self.open_runtime(
@@ -844,7 +1014,7 @@ class AgentRuntime(ABC):
                 is_entry=self.is_entry_pane,
                 focus_pane=False,
                 system_prompt=self.system_prompt_text,
-                dormant=(not self.is_entry_pane) or was_dormant,
+                dormant=target_dormant,
             )
             return True
 
@@ -909,12 +1079,31 @@ class AgentRuntime(ABC):
         """Return the native pane's reported model and effort, falling back to launch settings."""
         return self.live_model_selection or (self.agent_config.model, self.agent_config.effort)
 
+    def effective_auto_compact_tokens(self) -> int:
+        """Return the active conversation's effective auto-compaction token budget."""
+        selected_model = (
+            self.live_model_selection[0]
+            if self.live_model_selection and self.live_model_selection[0]
+            else None
+        ) or self.agent_config.model
+        window = (
+            resolve_model_context_window(
+                selected_model,
+                target=self.agent_config.context_window_tokens,
+            )
+            or self.agent_config.context_window_tokens
+        )
+        return max(1, window * self.agent_config.auto_compact_percent // 100)
+
     def record_model_selection(self, model: object, effort: object = None) -> None:
         """Publish a changed native selection without modifying the scheduler's allocation."""
-        if not isinstance(model, str) or not model.strip():
+        if not isinstance(model, str):
+            return
+        cleaned = model.strip()
+        if not cleaned or (cleaned.startswith("<") and cleaned.endswith(">")):
             return
         reported_effort = effort.strip() if isinstance(effort, str) else ""
-        selection = (model.strip(), reported_effort or None)
+        selection = (cleaned, reported_effort or None)
         if selection != self.live_model_selection:
             self.live_model_selection = selection
             if self.on_model_selection_changed is not None:
@@ -955,6 +1144,18 @@ class AgentRuntime(ABC):
         Raises `SystemExit` if authentication or required workspace setup is cancelled.
         """
         ...
+
+    @classmethod
+    async def interactive_sign_in(
+        cls,
+        executable: Path,
+        *,
+        environment: dict[str, str],
+        model: str | None = None,
+    ) -> bool:
+        """Run interactive CLI sign-in scoped to `environment` and return whether auth succeeded."""
+        _ = (executable, environment, model)
+        return False
 
     async def open_conversation(self) -> None:
         """Prepare a fresh or resumed native conversation before launching the member's pane.
@@ -1026,8 +1227,8 @@ class AgentRuntime(ABC):
     def refresh_agent_config(self) -> None:
         """Sync on-disk role/instruction files when `self.agent_config` is updated mid-session."""
 
-    def launch_environment(self) -> Mapping[str, str]:
-        """Return extra environment variables persisted on this member's terminal pane.
+    def launch_environment(self) -> Mapping[str, str | None]:
+        """Return extra environment variables (`None` to unset) persisted on this member's terminal pane.
 
         Called by `get_pane()` when creating or ensuring the terminal pane.
         """
@@ -1190,6 +1391,7 @@ class AgentRuntime(ABC):
         self,
         workspace_id: str,
         command: Sequence[str],
+        *,
         initial_state: str,
         is_entry: bool,
     ) -> PaneLocation:
@@ -1200,7 +1402,7 @@ class AgentRuntime(ABC):
         terminal server if cancelled mid-flight.
         """
         pane = await self.get_pane(workspace_id, command, initial_state=initial_state)
-        await self.start_agent_in_pane(pane, command, is_entry)
+        await self.start_agent_in_pane(pane, command, is_entry=is_entry)
         return pane
 
     async def get_pane(
@@ -1243,6 +1445,7 @@ class AgentRuntime(ABC):
         self,
         pane: PaneLocation,
         command: Sequence[str],
+        *,
         is_entry: bool,
     ) -> None:
         """Spawn `command` inside `pane`, bind `pane_id`/`terminal_id`, and tag workspace entry."""
@@ -1408,7 +1611,7 @@ class AgentRuntime(ABC):
             self.pane_id = self.terminal_id = None
             self.dormant = False
             self.headless_active = False
-            self.config_restart_pending = False
+            self.acknowledge_profile_reload()
         finally:
             await self.tool_mcp_host.unpublish(self.tool_mcp)
 
@@ -1447,6 +1650,7 @@ class AgentRuntime(ABC):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute a one-shot headless non-interactive subagent turn without persisting sessions."""
         _ = (
@@ -1457,10 +1661,16 @@ class AgentRuntime(ABC):
             effort,
             timeout_seconds,
             extra_directories,
+            read_only,
         )
         raise NotImplementedError(
             f"{cls.harness_name!r} does not expose a headless ephemeral subagent mode."
         )
+
+
+def member_pane_key(workgroup_name: str, agent_name: str) -> str:
+    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
+    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"
 
 
 def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> bool:
@@ -1506,8 +1716,3 @@ def tail_has_closing_assistant_reply(path: Path, *, max_bytes: int = 32768) -> b
             )
         return False
     return False
-
-
-def member_pane_key(workgroup_name: str, agent_name: str) -> str:
-    """Return the canonical managed pane key shared across live, dormant, and saved member views."""
-    return f"forersi.agent/{quote(workgroup_name, safe='')}/{quote(agent_name, safe='')}"

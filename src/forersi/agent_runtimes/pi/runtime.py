@@ -25,12 +25,17 @@ from starlette.responses import Response
 
 from forersi.agent_runtimes.account_profiles import (
     PI_AMBIENT_KEY_ENV_VARS,
+    apply_harness_profile_environment,
+    default_harness_config_dir,
+    harness_launch_environment_overrides,
     has_local_pi_credentials,
+    resolve_profile_config_dir,
 )
 from forersi.agent_runtimes.authentication import (
     CANCELLED_SIGN_IN,
     run_auth_probe,
     run_interactive_login,
+    run_isolated_or_default_sign_in,
 )
 from forersi.agent_runtimes.base_runtime import (
     AgentRuntime,
@@ -39,6 +44,7 @@ from forersi.agent_runtimes.base_runtime import (
 from forersi.agent_runtimes.ephemeral import (
     DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
     EphemeralSubagentResult,
+    iter_jsonl_dicts,
     run_headless_cli,
     spawn_headless_tree,
     terminate_ephemeral_tree,
@@ -55,6 +61,16 @@ __all__ = [
     "PiAgentRuntime",
     "has_local_pi_credentials",
 ]
+
+
+class IpcEndpoint(TypedDict):
+    """Bearer capability token, private token file, and `0700` Unix socket or loopback port."""
+
+    token: str
+    token_file: str
+    socket_dir: NotRequired[str]
+    socket_path: NotRequired[str]
+    port: NotRequired[int]
 
 
 class PiAgentRuntime(AgentRuntime):
@@ -106,8 +122,11 @@ class PiAgentRuntime(AgentRuntime):
         self.ipc_endpoint: IpcEndpoint | None = None
         self.pending_settled_seq: int | None = None
         self.session_id: str | None = None
+        self.live_context_window_tokens: int | None = None
         self.headless_process: asyncio.subprocess.Process | None = None
         self.headless_job = None
+        self.preempt_restart_event: asyncio.Event | None = None
+        self.kicked_in_flight = False
         self.tool_mcp.custom_route("/model", methods=["POST"])(self.on_model_event)
         self.session_directory = self.get_agent_file_path("").resolve()
 
@@ -123,7 +142,7 @@ class PiAgentRuntime(AgentRuntime):
         """
         return await get_or_install_cli(
             cls.harness_name,
-            pi_agent_directory() / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
+            default_harness_config_dir("pi") / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
             "https://pi.dev/install.ps1" if os.name == "nt" else "https://pi.dev/install.sh",
         )
 
@@ -142,17 +161,30 @@ class PiAgentRuntime(AgentRuntime):
                                   +-- Yes --> run `pi auth login <provider> [--api-key]`
                                           --> re-verify `check_credentials` --> return or abort
         """
-        environment = (
-            {"PI_CODING_AGENT_DIR": str(pi_agent_directory())}
-            if os.environ.get("PI_CODING_AGENT_DIR")
-            else {}
-        )
+        environment = apply_harness_profile_environment("pi")
         ready, provider = await cls.check_credentials(
             executable, model=model, environment=environment
         )
         if ready:
             return
+        if not await run_isolated_or_default_sign_in(
+            "pi",
+            lambda env: cls.interactive_sign_in(
+                executable, environment=env, model=model, provider=provider
+            ),
+        ):
+            raise SystemExit(CANCELLED_SIGN_IN)
 
+    @classmethod
+    async def interactive_sign_in(
+        cls,
+        executable: Path,
+        *,
+        environment: dict[str, str],
+        model: str | None = None,
+        provider: str | None = None,
+    ) -> bool:
+        """Open Pi's `login.ts` provider picker and run `pi auth login` inside `environment`."""
         with TemporaryDirectory(prefix="forersi-pi-login-") as directory:
             choice_file = Path(directory) / "choice.json"
             selector_command = [
@@ -174,40 +206,34 @@ class PiAgentRuntime(AgentRuntime):
             if provider is not None:
                 selector_command.extend(["--forersi-login-provider", provider])
             if await run_interactive_login(selector_command, environment=environment) != 0:
-                raise SystemExit(CANCELLED_SIGN_IN)
+                return False
             if not choice_file.is_file():
                 if provider is not None:
-                    # Ambient-credential providers print setup instructions via `pi auth login`.
                     await run_interactive_login(
                         [str(executable), "auth", "login", provider],
                         environment=environment,
                     )
-                raise SystemExit(CANCELLED_SIGN_IN)
+                return False
             choice = json.loads(choice_file.read_bytes())
 
         login_command = [str(executable), "auth", "login", str(choice["provider"])]
         if choice.get("api_key"):
             login_command.append("--api-key")
         if await run_interactive_login(login_command, environment=environment) != 0:
-            raise SystemExit(CANCELLED_SIGN_IN)
+            return False
         ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
-        if not ready:
-            raise SystemExit(CANCELLED_SIGN_IN)
+        return ready
 
     @classmethod
     async def can_open_standby(cls, *, model: str | None = None) -> bool:
         """Return non-interactively whether `pi` is installed and has configured credentials."""
         executable = find_installed_cli(
             cls.harness_name,
-            pi_agent_directory() / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
+            default_harness_config_dir("pi") / "bin" / ("pi.cmd" if os.name == "nt" else "pi"),
         )
         if executable is None:
             return False
-        environment = (
-            {"PI_CODING_AGENT_DIR": str(pi_agent_directory())}
-            if os.environ.get("PI_CODING_AGENT_DIR")
-            else {}
-        )
+        environment = apply_harness_profile_environment("pi")
         try:
             ready, _ = await cls.check_credentials(executable, model=model, environment=environment)
             return ready
@@ -259,7 +285,9 @@ class PiAgentRuntime(AgentRuntime):
             launch_arguments.extend(["--mode", "rpc"])
         else:
             # Pi deduplicates extensions by path; reuse the user's installed terminal hook if present.
-            hook = pi_agent_directory() / "extensions" / "herdr-agent-state.ts"
+            hook = (
+                resolve_profile_config_dir("pi").resolve() / "extensions" / "herdr-agent-state.ts"
+            )
             if not hook.is_file():
                 hook = terminal_executable().with_name(hook.name)
             launch_arguments.extend(["--extension", str(hook)])
@@ -278,7 +306,8 @@ class PiAgentRuntime(AgentRuntime):
             write_private_text(instructions, system_prompt)
         if instructions.is_file():
             launch_arguments.extend(["--append-system-prompt", str(instructions)])
-        return [str(executable), *self.tool_mcp_args(), *launch_arguments]
+        self.acknowledge_profile_reload()
+        return [str(executable), *launch_arguments, *self.tool_mcp_args()]
 
     async def open_headless_turn(self) -> bool:
         """Start a PTY-less `pi --mode rpc` daemon bound to `ipc.ts` and `tool_mcp.ts`."""
@@ -292,7 +321,9 @@ class PiAgentRuntime(AgentRuntime):
             system_prompt=self.effective_system_prompt(),
             headless=True,
         )
-        environment = {**os.environ, **self.launch_environment()}
+        environment = apply_harness_profile_environment(
+            "pi", extra_overrides=self.launch_environment()
+        )
         self.headless_process, self.headless_job = await spawn_headless_tree(
             command,
             cwd=Path.cwd(),
@@ -335,7 +366,7 @@ class PiAgentRuntime(AgentRuntime):
         if process is None:
             return
         if process.stdin is not None:
-            with suppress(Exception):
+            with suppress(OSError):
                 process.stdin.close()
         if process.returncode is None and os.name != "nt":
             with suppress(ProcessLookupError, PermissionError, OSError):
@@ -354,33 +385,95 @@ class PiAgentRuntime(AgentRuntime):
         if system_prompt is not None:
             write_private_text(self.get_agent_file_path(".instructions.md"), system_prompt)
 
-    async def reset_conversation(self) -> bool:
-        """Archive the active Pi `session.jsonl` so the next turn opens a clean conversation."""
-        async with self.lifecycle, self.message_lock:
-            await self.prepare_for_conversation_reset()
-            archived = False
-            self.session_id = None
-            record = self.session_directory / "session.jsonl"
-            if record.is_file():
-                archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
-                await asyncio.to_thread(replace_path, record, archive_path)
-                archived = True
-            if self.workspace_id is not None and (archived or not self.dormant):
-                await self.suspend_to_dormant_pane()
-            return archived
+    async def archive_active_conversation(self) -> bool:
+        """Move `session.jsonl` to `archive-<hex>.jsonl` and clear cached session watermarks."""
+        self.session_id = None
+        self.live_context_window_tokens = None
+        record = self.session_directory / "session.jsonl"
+        if not record.is_file():
+            return False
+        archive_path = self.session_directory / f"archive-{uuid4().hex}.jsonl"
+        await asyncio.to_thread(replace_path, record, archive_path)
+        return True
+
+    async def preempt_and_steer(
+        self,
+        message: str,
+        *,
+        sender: str = "workflow",
+    ) -> bool:
+        """Abort Pi's active mid-turn stream/tool in place (or restart RPC on same `.jsonl`) and steer."""
+        _ = sender
+        if not message.strip():
+            raise ValueError("Pi preempt_and_steer requires a non-empty message.")
+        async with self.preempt_lock:
+            if self.closed or self.dormant or self.pending_settled_seq is None:
+                raise RuntimeError("Pi member has no active workflow turn to preempt.")
+            if self.ipc_endpoint is not None:
+                try:
+                    async with asyncio.timeout(1.5), self.ipc_client() as client:
+                        response = await client.post("/preempt", json={"message": message})
+                        if response.status_code == 409:
+                            raise RuntimeError(response.json()["error"])
+                        response.raise_for_status()
+                        after = response.json().get("after")
+                        if isinstance(after, int) and self.pending_settled_seq is not None:
+                            self.pending_settled_seq = min(self.pending_settled_seq, after)
+                        return True
+                except (OSError, TimeoutError, httpx2.HTTPError):
+                    if not self.headless_active:
+                        raise
+
+            if not self.headless_active:
+                raise RuntimeError("Pi TUI IPC endpoint is unavailable for preemption.")
+            restart_gate = asyncio.Event()
+            self.preempt_restart_event = restart_gate
+            try:
+                await self.stop_headless_process()
+                self.cleanup_ipc_endpoint()
+                await self.open_headless_turn()
+                async with self.ipc_client() as client:
+                    response = await client.post(
+                        "/message",
+                        json={"message": message, "mode": "queue"},
+                    )
+                    response.raise_for_status()
+                    self.pending_settled_seq = int(response.json()["after"])
+            finally:
+                self.preempt_restart_event = None
+                restart_gate.set()
+            return True
+
+    async def kick_and_archive_conversation(self) -> bool:
+        """Kill any active Pi process tree out-of-band and archive `session.jsonl`."""
+        async with self.preempt_lock:
+            self.kicked_in_flight = self.turn_in_progress or self.pending_settled_seq is not None
+            self.pending_settled_seq = None
+            try:
+                if self.headless_active or self.headless_process is not None:
+                    await self.stop_headless_process()
+                    self.cleanup_ipc_endpoint()
+                elif not self.dormant:
+                    await self.stop_agent_runtime(fast=True)
+                else:
+                    self.cleanup_ipc_endpoint()
+                return await self.archive_active_conversation()
+            finally:
+                await self.finalize_kicked_pane_and_permits()
 
     def refresh_agent_config(self) -> None:
-        """Rewrite `.instructions.md` when `max_subagents` changes on a live/parked Pi member."""
+        """Rewrite `.instructions.md` and schedule reconnect when `max_subagents` or active profile changes."""
+        self.sync_profile_reload_if_needed()
         instructions = self.get_agent_file_path(".instructions.md")
         if instructions.is_file() and (prompt := self.effective_system_prompt()) is not None:
             write_private_text(instructions, prompt)
 
-    def launch_environment(self) -> dict[str, str]:
-        """Expose `PI_CODING_AGENT_DIR` and allow interactive trust prompts only on the entry pane."""
-        environment = {"FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0"}
-        if os.environ.get("PI_CODING_AGENT_DIR"):
-            environment["PI_CODING_AGENT_DIR"] = str(pi_agent_directory())
-        return environment
+    def launch_environment(self) -> dict[str, str | None]:
+        """Expose `PI_CODING_AGENT_DIR`, unset ambient keys on isolated profiles, and set entry flag."""
+        return {
+            **harness_launch_environment_overrides("pi"),
+            "FORERSI_PI_INTERACTIVE_ENTRY": "1" if self.is_entry_pane else "0",
+        }
 
     async def wait_for_dispatch_ready(self, agent: dict[str, object]) -> None:
         """Wait for Pi's `ipc.ts` socket and `herdr-agent-state.ts` session report to agree.
@@ -427,6 +520,7 @@ class PiAgentRuntime(AgentRuntime):
         if self.dormant and mode == "steer":
             raise RuntimeError("Pi member has no active workflow turn to steer.")
         if mode == "queue":
+            self.kicked_in_flight = False
             await self.ensure_turn_ready()
             self.last_prompt_accepted = False
         async with self.message_lock:
@@ -450,6 +544,13 @@ class PiAgentRuntime(AgentRuntime):
                 if mode == "queue":
                     self.last_prompt_accepted = True
 
+    @property
+    def turn_active(self) -> bool:
+        """Return whether a Pi turn is currently preparing, in flight, or queued."""
+        return (
+            self.turn_in_progress or self.pending_settled_seq is not None or self.has_pending_prompt
+        )
+
     async def wait_for_settle(self) -> None:
         """Wait until `ipc.ts` reports that all turns up to `pending_settled_seq` have settled.
 
@@ -458,31 +559,53 @@ class PiAgentRuntime(AgentRuntime):
         body only when `agent_settled` fires, so long tool calls or benchmarks never time out.
         """
         if self.pending_settled_seq is None:
+            if self.kicked_in_flight:
+                self.kicked_in_flight = False
+                raise RuntimeError("Pi workflow turn terminated by kick_and_respawn.")
             raise RuntimeError("Submit a Pi message before waiting for settle.")
-        async with self.ipc_client() as client:
-            timeout = httpx2.Timeout(**(client.timeout.as_dict() | {"read": None}))
-            while (after := self.pending_settled_seq) is not None:
-                request = client.build_request(
-                    "GET", "/settled", params={"after": after}, timeout=timeout
-                )
-                async with asyncio.timeout(self.readiness_timeout_seconds):
-                    response = await client.send(request, stream=True)
-                try:
-                    response.raise_for_status()
-                    await response.aread()
-                    result = response.json()
-                finally:
-                    await response.aclose()
-                async with self.message_lock:
-                    if self.pending_settled_seq == after:
-                        self.pending_settled_seq = None
-                        if problem := result.get("input_required"):
-                            raise RuntimeError(problem)
-                        if error := result.get("error"):
-                            raise RuntimeError(error)
-                        if result["aborted"]:
-                            raise RuntimeError("Pi's workflow turn was aborted.")
-                        return
+        while (after := self.pending_settled_seq) is not None:
+            restart_gate = self.preempt_restart_event
+            if restart_gate is not None:
+                await restart_gate.wait()
+                continue
+            try:
+                async with self.ipc_client() as client:
+                    timeout = httpx2.Timeout(**(client.timeout.as_dict() | {"read": None}))
+                    request = client.build_request(
+                        "GET", "/settled", params={"after": after}, timeout=timeout
+                    )
+                    async with asyncio.timeout(self.readiness_timeout_seconds):
+                        response = await client.send(request, stream=True)
+                    try:
+                        response.raise_for_status()
+                        await response.aread()
+                        result = response.json()
+                    finally:
+                        await response.aclose()
+            except (OSError, httpx2.HTTPError) as error:
+                if self.preempt_restart_event is not None:
+                    await self.preempt_restart_event.wait()
+                    continue
+                if self.kicked_in_flight:
+                    self.kicked_in_flight = False
+                    raise RuntimeError(
+                        "Pi workflow turn terminated by kick_and_respawn."
+                    ) from error
+                raise
+            async with self.message_lock:
+                if self.kicked_in_flight:
+                    self.kicked_in_flight = False
+                    self.pending_settled_seq = None
+                    raise RuntimeError("Pi workflow turn terminated by kick_and_respawn.")
+                if self.pending_settled_seq == after:
+                    self.pending_settled_seq = None
+                    if problem := result.get("input_required"):
+                        raise RuntimeError(problem)
+                    if error := result.get("error"):
+                        raise RuntimeError(error)
+                    if result["aborted"]:
+                        raise RuntimeError("Pi's workflow turn was aborted.")
+                    return
 
     async def interrupt_completed_turn(self) -> None:
         """Settle an idle post-submission Pi turn in place via `POST /complete-step`."""
@@ -526,6 +649,30 @@ class PiAgentRuntime(AgentRuntime):
         """Return whether this Pi member currently has an active `session.jsonl` to resume in place."""
         return self.record_file.is_file()
 
+    def record_model_selection(self, model: object, effort: object = None) -> None:
+        """Clear cached Pi `contextWindow` whenever the active model slug changes."""
+        prior_model = self.live_model_selection[0] if self.live_model_selection else None
+        super().record_model_selection(model, effort)
+        current_model = self.live_model_selection[0] if self.live_model_selection else None
+        if current_model != prior_model:
+            self.live_context_window_tokens = None
+
+    def effective_auto_compact_tokens(self) -> int:
+        """Return Pi's effective auto-compaction budget from live `contextWindow` or catalog limits."""
+        target = self.agent_config.context_window_tokens
+        pct = self.agent_config.auto_compact_percent
+        if self.live_context_window_tokens is not None:
+            return max(1, self.live_context_window_tokens * pct // 100)
+        selected = (self.model_selection()[0] or "").strip().lower()
+        if selected.startswith("openai-codex/") and (
+            "gpt-5.4" in selected or "gpt-5.5" in selected
+        ):
+            return max(1, min(target, 272_000) * pct // 100)
+        slug = selected.rsplit("/", 1)[-1]
+        if slug.startswith("claude-") and "[1m]" not in slug:
+            return max(1, min(target, 200_000) * pct // 100)
+        return super().effective_auto_compact_tokens()
+
     async def on_model_event(self, request: Request) -> Response:
         """Accept a model selection from this member's Pi extension over its private endpoint."""
         try:
@@ -535,12 +682,18 @@ class PiAgentRuntime(AgentRuntime):
         if not isinstance(selection, dict):
             return Response(status_code=400)
         self.record_model_selection(selection.get("model"), selection.get("effort"))
+        raw_window = selection.get("contextWindow")
+        if isinstance(raw_window, int) and not isinstance(raw_window, bool) and raw_window > 0:
+            self.live_context_window_tokens = raw_window
         return Response(status_code=204)
 
     async def is_healthy(self) -> bool:
         """Return whether the Pi pane (or headless RPC daemon) and its `ipc.ts` `/state` are live."""
         if self.dormant:
             return await super().is_healthy()
+        self.sync_profile_reload_if_needed()
+        if self.config_restart_pending and not self.turn_active:
+            return False
         if self.ipc_endpoint is None or not await super().is_healthy():
             return False
         if self.headless_active and (
@@ -741,9 +894,9 @@ class PiAgentRuntime(AgentRuntime):
         effort: ReasoningEffort | None = None,
         timeout_seconds: float | None = DEFAULT_EPHEMERAL_TIMEOUT_SECONDS,
         extra_directories: Sequence[Path] = (),
+        read_only: bool = False,
     ) -> EphemeralSubagentResult:
         """Execute `pi -p --mode json --no-session --no-approve --no-mcp`."""
-        _ = extra_directories
         excluded = [
             "ask_question",
             "ask_user",
@@ -755,6 +908,14 @@ class PiAgentRuntime(AgentRuntime):
             "exit_plan_mode",
             "subagent",
         ]
+        if read_only:
+            excluded.extend(["bash", "write", "edit"])
+        has_extra_dirs = any(Path(item).exists() for item in extra_directories)
+        tool_flags = (
+            ["--no-tools"]
+            if (read_only and not has_extra_dirs)
+            else ["--exclude-tools", ",".join(excluded)]
+        )
         cmd = [
             str(executable),
             "-p",
@@ -764,16 +925,18 @@ class PiAgentRuntime(AgentRuntime):
             "--no-approve",
             "--no-mcp",
             "--no-extensions",
-            "--exclude-tools",
-            ",".join(excluded),
+            *tool_flags,
         ]
         if model is not None:
             cmd.extend(["--model", model])
         if effort is not None:
             cmd.extend(["--thinking", effort])
-        cmd.extend(["--", prompt])
         stdout, stderr, code, timed_out = await run_headless_cli(
-            cmd, cwd=cwd, stdin_text=None, timeout_seconds=timeout_seconds
+            cmd,
+            cwd=cwd,
+            stdin_text=prompt,
+            env=apply_harness_profile_environment("pi"),
+            timeout_seconds=timeout_seconds,
         )
         parsed = parse_pi_ephemeral_jsonl(stdout, fallback_model=model)
         if timed_out:
@@ -798,16 +961,7 @@ def parse_pi_ephemeral_jsonl(
     out = 0
     cost_sum = 0.0
     saw_json = False
-    for raw_line in stdout.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(record, dict):
-            continue
+    for record in iter_jsonl_dicts(stdout):
         saw_json = True
         msg = record.get("message")
         if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -850,20 +1004,3 @@ def parse_pi_ephemeral_jsonl(
         output_tokens=out,
         provider_cost_usd=cost_sum if cost_sum > 0.0 else None,
     )
-
-
-class IpcEndpoint(TypedDict):
-    """Bearer capability token, private token file, and `0700` Unix socket or loopback port."""
-
-    token: str
-    token_file: str
-    socket_dir: NotRequired[str]
-    socket_path: NotRequired[str]
-    port: NotRequired[int]
-
-
-def pi_agent_directory() -> Path:
-    """Return Pi's active profile directory (`$PI_CODING_AGENT_DIR` or `~/.pi/agent`)."""
-    if override := os.environ.get("PI_CODING_AGENT_DIR"):
-        return Path(override).expanduser().absolute()
-    return Path.home() / ".pi" / "agent"

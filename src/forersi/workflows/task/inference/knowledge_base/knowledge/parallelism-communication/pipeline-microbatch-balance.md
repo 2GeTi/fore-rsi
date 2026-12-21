@@ -15,7 +15,7 @@ However, cutting inter-node communication volume does not automatically speed up
 
 ## Principles and Analysis
 
-Independent client requests—or non-dependent prompt chunks—can occupy distinct pipeline stages concurrently. Consider an idealized forward-only inference pipeline with `P` stages of equal duration `t` processing `M` independent microbatches back to back, ignoring inter-stage transfer time, scheduling overhead, and stage imbalance:
+Independent client requests (or non-dependent prompt chunks) can occupy distinct pipeline stages concurrently. Consider an idealized forward-only inference pipeline with `P` stages of equal duration `t` processing `M` independent microbatches back to back, ignoring inter-stage transfer time, scheduling overhead, and stage imbalance:
 
 ```text
 total_window = (M + P - 1) * t
@@ -28,7 +28,7 @@ Notice that this forward-only occupancy expression describes inference wave fill
 
 ### Design
 
-A multi-node deployment confines high-frequency TP reductions within intra-node NVLink islands and chains consecutive layer slices into PP stages across nodes. Each stage stores only its assigned layer weights and local attention key-value (KV) cache blocks. Point-to-point handoffs between adjacent stages must carry the model's complete inter-layer state—often both hidden activations and separate residual streams—rather than assuming a single tensor interface.
+A multi-node deployment confines high-frequency TP reductions within intra-node NVLink islands and chains consecutive layer slices into PP stages across nodes. Each stage stores only its assigned layer weights and local attention key-value (KV) cache blocks. Point-to-point handoffs between adjacent stages must carry the model's complete inter-layer state (often both hidden activations and separate residual streams) rather than assuming a single tensor interface.
 
 Stage boundaries should equalize wall-clock stage execution time rather than dividing layer counts evenly. Stage `0` runs input embeddings, the final stage runs large vocabulary logits projections (LM head) and token sampling, and intermediate stages can vary with context-dependent attention or mixture-of-experts (MoE) routing skew. Engines should configure uneven layer counts per stage using supported partition flags rather than ad-hoc module surgery, while keeping multiple tokens of the same autoregressive sequence serialized across steps so KV cache updates and sampling remain causally consistent.
 
@@ -38,7 +38,7 @@ A forward-only serving pipeline coordinates five runtime invariants:
 
 1. Stage `0` admits a ready microbatch of independent sequences (or prefill chunks) and executes its local embedding and transformer layers.
 2. Each stage transmits the exact intermediate activation and residual tuple to the next stage, which waits on transport completion before launching its local layers.
-3. Microbatch metadata—request IDs, sequence positions, and paged KV block tables—travels consistently alongside every stage handoff.
+3. Microbatch metadata (request IDs, sequence positions, and paged KV block tables) travels consistently alongside every stage handoff.
 4. The final stage computes vocabulary logits and samples the next token, returning sampled token IDs and scheduler state to stage `0` before that request becomes eligible for its next decode iteration.
 5. Inter-stage send/receive buffers are recycled only after both sender transmission and downstream consumer reads complete, and request cancellation propagates across all stages currently holding in-flight microbatches for that request.
 

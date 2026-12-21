@@ -10,7 +10,7 @@ import re
 import unicodedata
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol, cast
 
 from rich.cells import cell_len, chop_cells
 from rich.console import (
@@ -29,6 +29,7 @@ from rich.syntax import Syntax
 from rich.text import Text, TextType
 from textual import events
 from textual.app import App
+from textual.containers import Vertical
 from textual.content import Content
 from textual.geometry import Size
 from textual.selection import Selection
@@ -50,6 +51,7 @@ __all__ = [
     "FORERSI_ANSI_LIGHT_THEME",
     "PROSE_MAX_WIDTH",
     "TABLE_MAX_WIDTH",
+    "WORK_PROGRESS_APP_CSS",
     "CleanCodeBlock",
     "CleanHeading",
     "CleanMarkdown",
@@ -57,8 +59,11 @@ __all__ = [
     "DisclosureBody",
     "MaxWidthBlock",
     "OverviewNoteBlock",
+    "ProgressDivider",
+    "ProgressPanels",
     "ProseText",
     "SelectableBody",
+    "SplitPanelHost",
     "clean_goal_display",
     "clean_inline_latex",
     "display_cell_len",
@@ -99,113 +104,170 @@ ANSI_THEME_ALIASES: dict[str, str] = {
 }
 ACTIVE_SYNTAX_LIGHT_THEME = False
 
+CJK_WORD_UNIT_RE = re.compile(
+    r"\s*(?:"
+    r"[（《【「『“‘]*"
+    r"[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
+    r"[，。、；：！？）》】」』”’…—·]*"
+    r"|"
+    r"[^\s\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+"
+    r"[，。、；：！？）》】」』”’…]*"
+    r")\s*"
+)
+MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
+MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
+INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
 
-def syntax_theme_for_light(light_theme: bool) -> str:
-    """Return the Rich `Syntax` ANSI theme matching `light_theme`."""
-    return "ansi_light" if light_theme else "ansi_dark"
-
-
-def set_active_syntax_light_theme(light_theme: bool) -> None:
-    """Sync the active dark/light syntax palette used by Rich `CleanCodeBlock` renders."""
-    global ACTIVE_SYNTAX_LIGHT_THEME
-    ACTIVE_SYNTAX_LIGHT_THEME = bool(light_theme)
-
-
-def install_forersi_ansi_themes(app: App[Any]) -> None:
-    """Register ANSI-background themes (`Screen` `ansi_default`) with crisp dark/light `$surface` & `$panel` fills."""
-    app.register_theme(
-        Theme(
-            name=FORERSI_ANSI_DARK_THEME,
-            primary="#2f6fed",
-            secondary="#0ea5e9",
-            warning="#f59e0b",
-            error="#e11d48",
-            success="#10b981",
-            accent="#22c55e",
-            foreground="ansi_default",
-            background="ansi_default",
-            surface="#1e2430",
-            panel="#283244",
-            dark=True,
-            variables={
-                "text": "ansi_default",
-                "text-muted": "#94a3b8",
-                "text-disabled": "#64748b",
-            },
-        )
-    )
-    app.register_theme(
-        Theme(
-            name=FORERSI_ANSI_LIGHT_THEME,
-            primary="#2563eb",
-            secondary="#0284c7",
-            warning="#b45309",
-            error="#be123c",
-            success="#047857",
-            accent="#059669",
-            foreground="ansi_default",
-            background="ansi_default",
-            surface="#e6ebf2",
-            panel="#d8e0ec",
-            dark=False,
-            variables={
-                "text": "ansi_default",
-                "text-muted": "#64748b",
-                "text-disabled": "#94a3b8",
-            },
-        )
-    )
-
-
-def read_client_light_signal(session_directory: Path | None) -> bool | None:
-    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
-    if session_directory is None:
-        return None
-    current = session_directory.resolve()
-    candidates = [current]
-    while current.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
-        current = current.parent.parent
-        candidates.append(current)
-    for root_dir in candidates:
-        marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
-        with suppress(OSError, UnicodeError):
-            if marker.is_file():
-                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
-                if raw == "1":
-                    return True
-                if raw == "0":
-                    return False
-    return None
-
-
-def resolve_tui_theme_config(session_directory: Path | None = None) -> tuple[bool, str]:
-    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, live `.client-light`, or `COLORFGBG`."""
-    env_theme = (os.environ.get("TEXTUAL_THEME") or "").strip()
-    if env_theme:
-        mapped = ANSI_THEME_ALIASES.get(env_theme, env_theme)
-        return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
-    client_light = read_client_light_signal(session_directory)
-    if client_light is not None:
-        return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
-    colorfgbg = (os.environ.get("COLORFGBG") or "").strip()
-    if ";" in colorfgbg and colorfgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
-        return True, FORERSI_ANSI_LIGHT_THEME
-    return True, FORERSI_ANSI_DARK_THEME
-
-
-def format_action_button(
-    label: str,
-    *,
-    action: str,
-    color: str = COLOR_BLUE,
-) -> Text:
-    """Build a crisp bracketed `[label]` clickable Rich action pill with full-span `@click` metadata."""
-    meta = {"@click": action}
-    pill = Text(no_wrap=True)
-    pill.append("[", style=Style(color=color, dim=True, meta=meta))
-    pill.append(label, style=Style(color=color, bold=True, meta=meta))
-    pill.append("]", style=Style(color=color, dim=True, meta=meta))
-    return pill
+WORK_PROGRESS_APP_CSS = """
+Screen { background: $background; color: $text; }
+Screen *:disabled, Screen *:disabled:can-focus {
+    opacity: 1 !important;
+    text-opacity: 1 !important;
+}
+Screen > .screen--selection { background: #dbeafe; color: #1e3a8a; }
+Screen * {
+    scrollbar-size: 1 1;
+    scrollbar-background: $background;
+    scrollbar-background-hover: $background;
+    scrollbar-background-active: $background;
+    scrollbar-color: $text-muted;
+    scrollbar-color-hover: #2f6fed;
+    scrollbar-color-active: #2f6fed;
+    link-style: none;
+    link-background: transparent;
+    link-background-hover: transparent;
+    link-color-hover: #2f6fed;
+    link-style-hover: underline;
+}
+Tooltip, Tooltip:ansi, Toast, Toast:ansi {
+    background: $surface;
+    color: $text;
+    border: round #64748b;
+    padding: 0 1;
+}
+ToastRack, ToastRack:ansi {
+    background: transparent;
+}
+#masthead { height: 2; padding: 0 2; }
+#graph-tabs { height: 2; width: auto; }
+#graph-tabs > #tabs-scroll,
+#graph-tabs #tabs-list-bar,
+#graph-tabs #tabs-list { width: auto; min-width: 0; }
+#graph-tabs Underline { width: 100%; }
+#session-status { width: 1fr; height: 1; padding: 0 1; content-align: right top; text-wrap: nowrap; text-overflow: ellipsis; }
+#session-cost { width: auto; height: 1; padding: 0 0 0 1; text-wrap: nowrap; }
+#toggle-details,
+#toggle-details:hover,
+#toggle-details.-active,
+#toggle-details:focus,
+#graph-zoom > Button,
+#graph-zoom > Button:hover,
+#graph-zoom > Button:focus,
+#graph-zoom > Button.-active {
+    height: 1;
+    min-height: 1;
+    border: none !important;
+    background: $surface !important;
+    tint: transparent;
+    text-style: bold !important;
+}
+#graph-zoom { width: auto; height: 1; padding: 0 1; }
+#graph-zoom > Button { width: 5; min-width: 5; margin-left: 1; padding: 0; color: $text; }
+#graph-zoom > #graph-zoom-reset { width: 8; min-width: 8; color: #2f6fed; }
+#toggle-details { width: 5; min-width: 5; margin-right: 2; padding: 0; color: #2f6fed; }
+#toggle-details:hover, #graph-zoom > Button:hover {
+    background: #2563eb !important;
+    color: #ffffff !important;
+}
+#graph-zoom > Button:disabled,
+#graph-zoom > Button:disabled:hover,
+#graph-zoom > Button:disabled:focus {
+    height: 1;
+    min-height: 1;
+    border: none !important;
+    background: $surface !important;
+    color: $text-disabled !important;
+    tint: transparent;
+    text-style: dim !important;
+}
+#pause-bar {
+    height: 1;
+    margin: 0 2 1 2;
+    padding: 0 1;
+    background: $surface;
+    color: $text;
+    align-vertical: middle;
+}
+#pause-bar-text {
+    width: 1fr;
+    min-width: 0;
+    height: 1;
+    color: $text;
+    content-align: left middle;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+#pause-bar > Button,
+#pause-bar > Button:hover,
+#pause-bar > Button:focus,
+#pause-bar > Button.-active {
+    width: auto;
+    min-width: 0;
+    height: 1;
+    min-height: 1;
+    margin-left: 1;
+    padding: 0;
+    border: none !important;
+    tint: transparent;
+    text-style: bold !important;
+}
+#pause-btn-primary {
+    background: #2563eb !important;
+    color: #ffffff !important;
+    text-style: bold;
+}
+#pause-btn-primary:hover,
+#pause-btn-primary:focus,
+#pause-btn-primary.-active {
+    background: #1d4ed8 !important;
+    color: #ffffff !important;
+}
+.pause-secondary-btn {
+    background: $panel !important;
+    color: $text !important;
+    text-style: bold;
+}
+.pause-secondary-btn:hover,
+.pause-secondary-btn:focus,
+.pause-secondary-btn.-active {
+    background: #2563eb !important;
+    color: #ffffff !important;
+    text-style: bold;
+}
+#progress-panels { height: 1fr; }
+#graphs { height: 1fr; padding: 0 2; overflow: hidden; }
+#details { height: 1fr; }
+#empty { height: 1fr; width: 1fr; content-align: left middle; color: $text-muted; }
+#panel-divider { height: 1; }
+#resize-handle { height: 1; width: 1fr; color: $text-muted; }
+#resize-handle:hover, #resize-handle.-dragging { color: #2f6fed; }
+#detail-bar { height: 2; padding: 0 2; }
+#detail-tabs { height: 2; width: 1fr; }
+#detail-switcher { height: 1fr; }
+.detail-pane { height: 1fr; padding: 1 2; }
+Tab { height: 1; padding: 0 1; background: $background; }
+Tab:hover { color: #2f6fed; background: $background; }
+Tab.-active, #detail-tabs:focus .-active, #graph-tabs:focus .-active {
+    color: #2f6fed;
+    background: $background;
+    text-style: bold;
+}
+#detail-tabs .underline--bar, #detail-tabs:focus .underline--bar,
+#graph-tabs .underline--bar, #graph-tabs:focus .underline--bar {
+    color: #2f6fed;
+    background: $background;
+}
+"""
 
 
 class SelectableBody(Static):
@@ -422,59 +484,6 @@ class CleanCodeBlock(CodeBlock):
             yield newline
 
 
-CJK_WORD_UNIT_RE = re.compile(
-    r"\s*(?:"
-    r"[（《【「『“‘]*"
-    r"[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
-    r"[，。、；：！？）》】」』”’…—·]*"
-    r"|"
-    r"[^\s\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+"
-    r"[，。、；：！？）》】」』”’…]*"
-    r")\s*"
-)
-
-
-def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
-    """Compute wrap break offsets across mixed CJK and Latin text without orphan punctuation."""
-    if width <= 1 or not text:
-        return []
-    breaks: list[int] = []
-    cell_offset = 0
-    pos = 0
-    while match := CJK_WORD_UNIT_RE.match(text, pos):
-        start, end = match.span()
-        token = match.group(0)
-        pos = end
-        stripped_len = cell_len(token.rstrip())
-        full_len = cell_len(token)
-        if cell_offset + stripped_len <= width:
-            cell_offset += full_len
-            continue
-        if stripped_len > width:
-            if fold:
-                if cell_offset and start:
-                    breaks.append(start)
-                chunks = chop_cells(token, width=width)
-                offset = start
-                for idx, chunk in enumerate(chunks):
-                    if idx > 0 and offset:
-                        breaks.append(offset)
-                    if idx == len(chunks) - 1:
-                        cell_offset = cell_len(chunk)
-                    else:
-                        offset += len(chunk)
-            else:
-                if start:
-                    breaks.append(start)
-                cell_offset = full_len
-        elif cell_offset and start:
-            breaks.append(start)
-            cell_offset = full_len
-        else:
-            cell_offset += full_len
-    return breaks
-
-
 class ProseText(Text):
     """`rich.text.Text` subclass wrapping mixed Chinese and English prose smoothly at full width."""
 
@@ -575,6 +584,252 @@ class CleanMarkdown(Markdown):
         )
 
 
+class SplitPanelHost(Protocol):
+    """Split-panel resize callbacks implemented by `WorkProgressApp`."""
+
+    def begin_split_drag(self) -> None:
+        """Suspend overlays while dragging `ProgressDivider`."""
+        ...
+
+    def end_split_drag(self) -> None:
+        """Restore overlays once `ProgressDivider` dragging ends."""
+        ...
+
+    def resize_panels(self, screen_y: int) -> None:
+        """Update upper/lower panel split from mouse `screen_y`."""
+        ...
+
+    def apply_split(self) -> None:
+        """Reapply current upper/lower split heights after container resize."""
+        ...
+
+
+class ProgressDivider(Static):
+    """Draggable horizontal `─` rule separating `#graphs` and `#details`."""
+
+    ALLOW_SELECT = False
+
+    def __init__(self) -> None:
+        """Initialize the divider handle in its non-dragging state."""
+        super().__init__(id="resize-handle")
+        self.dragging = False
+        self.hovered = False
+
+    @property
+    def split_host(self) -> SplitPanelHost:
+        """Return the owning `SplitPanelHost` (`WorkProgressApp`) instance."""
+        return cast("SplitPanelHost", self.app)
+
+    def render(self) -> Text:
+        """Fill the divider width with horizontal box-drawing characters (`━` when hovered/dragging)."""
+        glyph = "━" if (self.hovered or self.dragging) and not self.disabled else "─"
+        return Text(glyph * self.size.width)
+
+    def on_enter(self) -> None:
+        """Highlight with a bold rule as soon as the pointer enters the divider row."""
+        if not self.hovered:
+            self.hovered = True
+            self.refresh()
+
+    def on_leave(self) -> None:
+        """Restore the resting hairline rule when the pointer leaves and is not dragging."""
+        if self.hovered:
+            self.hovered = False
+            self.refresh()
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        """Begin mouse-capture resizing when left-clicked."""
+        if event.button == 1 and not self.disabled:
+            self.dragging = True
+            self.add_class("-dragging")
+            self.split_host.begin_split_drag()
+            self.capture_mouse()
+            self.refresh()
+            event.stop()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        """Update panel heights continuously while dragging."""
+        if self.dragging:
+            self.split_host.resize_panels(event.screen_offset.y)
+            event.stop()
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        """Commit the final split position and release mouse capture."""
+        if self.dragging:
+            self.dragging = False
+            self.remove_class("-dragging")
+            self.split_host.resize_panels(event.screen_offset.y)
+            self.release_mouse()
+            self.split_host.end_split_drag()
+            self.refresh()
+            event.stop()
+
+    def on_mouse_release(self, _event: events.MouseRelease) -> None:
+        """Clear drag styling cleanly if mouse capture is released externally."""
+        if self.dragging:
+            self.dragging = False
+            self.remove_class("-dragging")
+            self.split_host.end_split_drag()
+            self.refresh()
+
+
+class ProgressPanels(Vertical):
+    """Vertical split container reapplying `SplitPanelHost.apply_split()` on terminal resize."""
+
+    def on_resize(self) -> None:
+        """Recompute upper-graph and lower-detail heights whenever the pane dimensions change."""
+        cast("SplitPanelHost", self.app).apply_split()
+
+
+def install_forersi_ansi_themes(app: App[Any]) -> None:
+    """Register ANSI-background themes (`Screen` `ansi_default`) with crisp dark/light `$surface` & `$panel` fills."""
+    app.register_theme(
+        Theme(
+            name=FORERSI_ANSI_DARK_THEME,
+            primary="#2f6fed",
+            secondary="#0ea5e9",
+            warning="#f59e0b",
+            error="#e11d48",
+            success="#10b981",
+            accent="#22c55e",
+            foreground="ansi_default",
+            background="ansi_default",
+            surface="#1e2430",
+            panel="#283244",
+            dark=True,
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#94a3b8",
+                "text-disabled": "#64748b",
+            },
+        )
+    )
+    app.register_theme(
+        Theme(
+            name=FORERSI_ANSI_LIGHT_THEME,
+            primary="#2563eb",
+            secondary="#0284c7",
+            warning="#b45309",
+            error="#be123c",
+            success="#047857",
+            accent="#059669",
+            foreground="ansi_default",
+            background="ansi_default",
+            surface="#e6ebf2",
+            panel="#d8e0ec",
+            dark=False,
+            variables={
+                "text": "ansi_default",
+                "text-muted": "#64748b",
+                "text-disabled": "#94a3b8",
+            },
+        )
+    )
+
+
+def resolve_tui_theme_config(session_directory: Path | None = None) -> tuple[bool, str]:
+    """Resolve `(ansi_color, theme_name)` from `TEXTUAL_THEME`, live `.client-light`, or `COLORFGBG`."""
+    env_theme = (os.environ.get("TEXTUAL_THEME") or "").strip()
+    if env_theme:
+        mapped = ANSI_THEME_ALIASES.get(env_theme, env_theme)
+        return mapped in (FORERSI_ANSI_DARK_THEME, FORERSI_ANSI_LIGHT_THEME), mapped
+    client_light = read_client_light_signal(session_directory)
+    if client_light is not None:
+        return True, (FORERSI_ANSI_LIGHT_THEME if client_light else FORERSI_ANSI_DARK_THEME)
+    colorfgbg = (os.environ.get("COLORFGBG") or "").strip()
+    if ";" in colorfgbg and colorfgbg.rsplit(";", 1)[-1].strip() in ("7", "15"):
+        return True, FORERSI_ANSI_LIGHT_THEME
+    return True, FORERSI_ANSI_DARK_THEME
+
+
+def read_client_light_signal(session_directory: Path | None) -> bool | None:
+    """Read `<root_session>/runtime/.client-light` synced by `forersi-terminal`, or `None` when absent."""
+    if session_directory is None:
+        return None
+    current = session_directory.resolve()
+    candidates = [current]
+    while current.parent.name == WorkflowConfig.SUBWORKFLOWS_DIR_NAME:
+        current = current.parent.parent
+        candidates.append(current)
+    for root_dir in candidates:
+        marker = root_dir / WorkflowConfig.RUNTIME_DIR_NAME / CLIENT_LIGHT_FILENAME
+        with suppress(OSError, UnicodeError):
+            if marker.is_file():
+                raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw == "1":
+                    return True
+                if raw == "0":
+                    return False
+    return None
+
+
+def set_active_syntax_light_theme(light_theme: bool) -> None:
+    """Sync the active dark/light syntax palette used by Rich `CleanCodeBlock` renders."""
+    global ACTIVE_SYNTAX_LIGHT_THEME
+    ACTIVE_SYNTAX_LIGHT_THEME = bool(light_theme)
+
+
+def syntax_theme_for_light(light_theme: bool) -> str:
+    """Return the Rich `Syntax` ANSI theme matching `light_theme`."""
+    return "ansi_light" if light_theme else "ansi_dark"
+
+
+def format_action_button(
+    label: str,
+    *,
+    action: str,
+    color: str = COLOR_BLUE,
+) -> Text:
+    """Build a crisp bracketed `[label]` clickable Rich action pill with full-span `@click` metadata."""
+    meta = {"@click": action}
+    pill = Text(no_wrap=True)
+    pill.append("[", style=Style(color=color, dim=True, meta=meta))
+    pill.append(label, style=Style(color=color, bold=True, meta=meta))
+    pill.append("]", style=Style(color=color, dim=True, meta=meta))
+    return pill
+
+
+def divide_cjk_line(text: str, width: int, *, fold: bool = True) -> list[int]:
+    """Compute wrap break offsets across mixed CJK and Latin text without orphan punctuation."""
+    if width <= 1 or not text:
+        return []
+    breaks: list[int] = []
+    cell_offset = 0
+    pos = 0
+    while match := CJK_WORD_UNIT_RE.match(text, pos):
+        start, end = match.span()
+        token = match.group(0)
+        pos = end
+        stripped_len = cell_len(token.rstrip())
+        full_len = cell_len(token)
+        if cell_offset + stripped_len <= width:
+            cell_offset += full_len
+            continue
+        if stripped_len > width:
+            if fold:
+                if cell_offset and start:
+                    breaks.append(start)
+                chunks = chop_cells(token, width=width)
+                offset = start
+                for idx, chunk in enumerate(chunks):
+                    if idx > 0 and offset:
+                        breaks.append(offset)
+                    if idx == len(chunks) - 1:
+                        cell_offset = cell_len(chunk)
+                    else:
+                        offset += len(chunk)
+            else:
+                if start:
+                    breaks.append(start)
+                cell_offset = full_len
+        elif cell_offset and start:
+            breaks.append(start)
+            cell_offset = full_len
+        else:
+            cell_offset += full_len
+    return breaks
+
+
 def section_heading(title: str, subtitle: str = "") -> Text:
     """Build a calm `▍ Title  subtitle` visual anchor for major sections."""
     heading = Text()
@@ -649,11 +904,6 @@ def normalize_prose_markdown(text: str) -> str:
                 updated = updated.replace('\\"', '"')
             normalized.append(updated)
     return "".join(normalized)
-
-
-MARKDOWN_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\([^()\n]+\)")
-MARKDOWN_EMPH_RE = re.compile(r"(\*\*|__)(.+?)\1")
-INLINE_CODE_SPAN_RE = re.compile(r"`([^`\n]+)`")
 
 
 def format_inline_code_title(
